@@ -15,7 +15,7 @@ import {
     type XlsxWorkbookWriteJob,
 } from '../xlsx-workbook-write-job';
 import { build_fixture_xlsx, cell, representative_workbook, row } from './helpers/xlsx-structure-fixture';
-import { open_xlsx, part_text, type OpenXlsx } from './helpers/xlsx-viewer';
+import { open_xlsx, part_text, with_parts, type OpenXlsx } from './helpers/xlsx-viewer';
 import { fake_viewer_host } from './mocks/host-ports';
 import * as vscode_mock from './mocks/vscode';
 
@@ -175,6 +175,26 @@ describe('a save whose workbook is written off the controller thread', () => {
         expect(viewer.warning).toHaveBeenCalledWith(
             'The file changed before the save could finish. No pending edits were written; try saving again.',
         );
+    });
+
+    it('refuses to write over bytes a refresh adopted while the workbook was written, even at the same size and time', async () => {
+        const raw = representative_workbook();
+        const other = with_parts(raw, { 'xl/worksheets/sheet2.xml': part_text(raw, 'xl/worksheets/sheet2.xml')!.replace('</sheetData>', '<row r="40"><c r="A40"><v>1</v></c></row></sheetData>') });
+        let viewer!: OpenXlsx;
+        const snapshots = () => viewer.messages().filter((message) => message.type === 'workbookSnapshot').length;
+        const { host } = cloning_host(async () => {
+            // Same stat as before: only a content check can tell.
+            vscode_mock.__setStatImplementation(async () => ({ size: raw.length, mtime: 1 }));
+            viewer.file.bytes = other;
+            const before = snapshots();
+            void vscode_mock.__getWatchers()[0]!.__fireChange();
+            await vi.waitFor(() => expect(snapshots()).toBeGreaterThan(before), { timeout: 10_000, interval: 5 });
+        });
+        viewer = await open_xlsx(raw, { host, state: HEADER_ON });
+        const result = await viewer.save([{ sheetIndex: 0, cells: { '3:1': { value: '70', base: '7' } } }]);
+        expect(result).toMatchObject({ success: false });
+        expect(viewer.file.writes).toHaveLength(0);
+        expect(viewer.file.bytes).toBe(other);
     });
 
     it('writes nothing when the viewer closes while the workbook is written', async () => {

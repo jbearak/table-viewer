@@ -59,12 +59,12 @@ import { prepare_csv_serializer, serialize_delimited_values } from './serialize-
 import {
     create_xlsx_formula_write_plan,
     capture_xlsx_append_row_format,
+    write_xlsx_workbook_cell_edits,
     xlsx_append_style_dependency_fingerprint,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
 import {
-    run_xlsx_workbook_write_job,
     xlsx_workbook_write_job,
     type XlsxWorkbookWriterPort,
 } from './xlsx-workbook-write-job';
@@ -2084,13 +2084,12 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     );
                 }
             }
-            // Only plain data reaches the writer, which may run on another thread.
+            // A host writer may run on another thread, so it gets only plain data.
             const write = (
                 options?: Parameters<typeof xlsx_workbook_write_job>[2],
-            ): Uint8Array | Promise<Uint8Array> => {
-                const job = xlsx_workbook_write_job(raw, planned, options);
-                return input.xlsx_workbook_writer?.write(job) ?? run_xlsx_workbook_write_job(job);
-            };
+            ): Uint8Array | Promise<Uint8Array> => input.xlsx_workbook_writer === undefined
+                ? write_xlsx_workbook_cell_edits(raw, planned, options)
+                : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, options));
             if (!structural_save) {
                 return write(
                     formula_write_plan || structured_column_renames.length > 0 ? {
@@ -13247,6 +13246,10 @@ export function attach_viewer(
                 return;
             }
 
+            // A refresh that adopts other bytes from here on bumps this, even
+            // when they keep the size and mtime the final stat compares.
+            const verified_physical_revision = file_coordinator.authority().physicalRevision;
+
             // `current_raw` is now known to be the bytes this session parsed, so
             // it is the correct base for a splice as well as for the comparison
             // above. A CSV plan ignores it and re-serializes from the source.
@@ -13433,6 +13436,7 @@ export function attach_viewer(
             if (
                 final_stat.mtime !== verified_stat.mtime
                 || final_stat.size !== verified_stat.size
+                || file_coordinator.authority().physicalRevision !== verified_physical_revision
             ) {
                 await refuse_as_external_change();
                 return;
