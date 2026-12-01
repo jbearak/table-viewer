@@ -178,7 +178,12 @@ describe('worksheet element bounds', () => {
     it('finds a token at every offset around the JS search prefix', () => {
         for (const needle of ['?', '</c']) {
             for (let offset = 0; offset < 300; offset++) {
-                const xml = Buffer.from(`${'x'.repeat(offset)}${needle}xx`, 'ascii');
+                const text = `${'x'.repeat(offset)}${needle}xx`;
+                const outer = Buffer.from(`<<<${text}<<<`, 'ascii');
+                // A plain view at a nonzero byteOffset, as CFB hands the scanner.
+                const xml = offset % 2 === 0
+                    ? Buffer.from(text, 'ascii')
+                    : new Uint8Array(outer.buffer, outer.byteOffset + 3, text.length);
                 const end = offset + needle.length;
                 for (const from of [0, 1, offset, offset + 1]) {
                     const expected = from <= offset ? offset : -1;

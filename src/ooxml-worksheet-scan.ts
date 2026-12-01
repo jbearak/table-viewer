@@ -39,7 +39,10 @@ const ASCII_NEEDLES = new Map<string, Buffer>();
  */
 const JS_SEARCH_PREFIX = 128;
 
-/** Byte search for an ASCII XML token wholly inside `[from, to)`. */
+/**
+ * Byte search for a non-empty ASCII XML token wholly inside `[from, to)`.
+ * `from` is a non-negative integer offset, never Buffer's count-from-the-end.
+ */
 export function index_of_bytes(
     xml: Uint8Array,
     needle: string,
