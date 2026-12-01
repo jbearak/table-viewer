@@ -64,6 +64,8 @@ describe('an XLSX workbook write job', () => {
             const job = structuredClone(xlsx_workbook_write_job(raw, worksheets));
             expect(Buffer.from(run_xlsx_workbook_write_job(job)).equals(Buffer.from(expected))).toBe(true);
         },
+        // The UN DESA workbook takes ~1 s alone and passed 5 s on a loaded CI runner.
+        60_000,
     );
 
     it('rebuilds a structural refusal with its worksheet, and any other error with its message', () => {
