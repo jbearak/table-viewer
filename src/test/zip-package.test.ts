@@ -224,6 +224,20 @@ describe('lazy XLSX ZIP packages', () => {
             .toEqual(Buffer.from('<new/>'));
     });
 
+    it('writes an added member with the standard CRC-32 in both headers', () => {
+        const content = Buffer.alloc(1000);
+        for (let index = 0; index < content.length; index += 1) {
+            content[index] = (index * 131 + 7) & 0xff;
+        }
+        const zip = ZipPackage.open(readFileSync('src/test/fixtures/basic.xlsx'));
+        zip.add('/xl/new-part.bin', content);
+        const saved = zip.write();
+        const { central, local } = zip_member(saved, 'xl/new-part.bin');
+        const expected = test_crc32(content);
+        expect(u32(saved, central + 16)).toBe(expected);
+        expect(u32(saved, local + 14)).toBe(expected);
+    });
+
     it.each(['signed', 'unsigned'] as const)(
         'accepts and preserves a valid %s data descriptor',
         (descriptor) => {
