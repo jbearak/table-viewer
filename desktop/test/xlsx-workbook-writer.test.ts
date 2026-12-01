@@ -74,7 +74,10 @@ describe('the desktop XLSX workbook writer', () => {
         const { port, paths, fallbacks } = writer({ resource_limits: { maxOldGenerationSizeMb: 4, maxYoungGenerationSizeMb: 1 } });
         const large = new Uint8Array(readFileSync(join(__dirname, '..', '..', 'src', 'test', 'fixtures', 'undesa_pd_2024_wcu_country_data_survey-based.xlsx')));
         await expect(port.write(xlsx_workbook_write_job(large, [{ sheetIndex: 3, edits: [{ row: 1, col: 1, value: 'x' }] }])))
-            .rejects.toMatchObject({ code: 'ERR_WORKER_OUT_OF_MEMORY' });
+            .rejects.toMatchObject({
+                code: 'ERR_WORKER_OUT_OF_MEMORY',
+                message: 'There is not enough memory to save this workbook.',
+            });
         expect(paths).toEqual([]);
         expect(fallbacks).toEqual([]);
     }, 60_000);

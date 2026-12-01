@@ -250,6 +250,18 @@ jobs:
           node ../../scripts/validate-update-metadata.mjs latest-portable.yml "$VERSION" "table-viewer-${VERSION}-x64-portable.exe" --strict
           node ../../scripts/validate-update-metadata.mjs latest-portable-arm64.yml "$VERSION" "table-viewer-${VERSION}-arm64-portable.exe" --strict
 
+      # The app starts its XLSX write worker by path inside app.asar. Run it
+      # there with the packaged binary, which reads the archive as the app does.
+      - name: Packaged XLSX write worker
+        shell: bash
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+        run: >-
+          "dist/desktop-packages/win-unpacked/Table Viewer.exe"
+          desktop/packaged-xlsx-worker-probe.mjs
+          "dist/desktop-packages/win-unpacked/resources/app.asar"
+          src/test/fixtures/basic.xlsx
+
       # Packaging success does not prove that the assisted NSIS installer can
       # install, register, launch, and remove the app. Exercise the host-native
       # setup executable in an isolated per-user directory. The script polls the

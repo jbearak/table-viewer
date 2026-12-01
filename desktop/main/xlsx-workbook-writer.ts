@@ -54,7 +54,11 @@ export function create_worker_xlsx_workbook_writer(
             const reply = await run_in_worker(options.worker_path, job, options.resource_limits).catch((error: unknown) => {
                 // Running out of memory there would only freeze, or crash,
                 // the main process here.
-                if ((error as { code?: unknown } | null)?.code === 'ERR_WORKER_OUT_OF_MEMORY') throw error;
+                if ((error as { code?: unknown } | null)?.code === 'ERR_WORKER_OUT_OF_MEMORY') {
+                    throw Object.assign(new Error('There is not enough memory to save this workbook.'), {
+                        code: 'ERR_WORKER_OUT_OF_MEMORY',
+                    });
+                }
                 // Otherwise the worker could not start, load, or receive the
                 // job, or it died. `job.raw` was copied, not moved, so the
                 // same write can still run here.
