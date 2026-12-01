@@ -312,6 +312,32 @@ describe('a save whose workbook is written off the controller thread', () => {
         expect(viewer.file.bytes).toBe(other);
     });
 
+    it('refuses a header change while the workbook is written, so the save\'s authority holds', async () => {
+        const raw = representative_workbook();
+        let viewer!: OpenXlsx;
+        const snapshots = () => viewer.messages().filter((message) => message.type === 'workbookSnapshot') as unknown as {
+            snapshot: { generation: number; sourceGeneration: number };
+        }[];
+        const { host } = cloning_host(async () => {
+            const basis = snapshots().at(-1)!.snapshot;
+            await vscode_mock.__getPanels()[0]!.__receive({
+                type: 'setExcelFirstRowHeader',
+                sheetIndex: 0,
+                sheetName: 'Data',
+                enabled: false,
+                requestId: 'header-off',
+                generation: basis.generation,
+                sourceGeneration: basis.sourceGeneration,
+            });
+        });
+        viewer = await open_xlsx(raw, { host, state: HEADER_ON });
+        const result = await viewer.save([{ sheetIndex: 0, cells: { '3:1': { value: '70', base: '7' } } }]);
+        expect(result).toMatchObject({ success: true });
+        expect(viewer.file.writes).toHaveLength(1);
+        expect(viewer.durable().excelFirstRowHeaders).toEqual({ Data: 'on' });
+        expect(JSON.stringify(viewer.messages())).toContain('Wait for the save to finish before changing the header row.');
+    });
+
     it('writes nothing when the viewer closes while the workbook is written', async () => {
         const raw = representative_workbook();
         let viewer!: OpenXlsx;
