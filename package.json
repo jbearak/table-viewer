@@ -285,6 +285,7 @@
   },
   "overrides": {
     "brace-expansion": "5.0.12",
+    "glob@^13": "14.0.6",
     "js-yaml": "4.3.2",
     "minimatch": "11.0.9",
     "serialize-javascript": "7.1.4"
