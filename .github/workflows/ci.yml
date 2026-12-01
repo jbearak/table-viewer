@@ -303,7 +303,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The desktop app writes large XLSX workbooks on a worker thread that it
-      # starts by path; check the built worker runs on Windows too.
+      # starts by path; check a worker built the same way starts and writes on
+      # Windows too. Packaging (windows-packaging) checks app.asar carries it.
       - name: XLSX write worker
         run: npx vitest run desktop/test/xlsx-workbook-writer.test.ts
 

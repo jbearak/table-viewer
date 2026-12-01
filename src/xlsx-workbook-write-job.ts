@@ -40,7 +40,9 @@ export interface XlsxWorkbookWriterPort {
 export function xlsx_workbook_write_job(
     raw: Uint8Array,
     worksheets: readonly XlsxWorksheetCellEdits[],
-    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies'>,
+    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure'> & {
+        readonly structure?: Omit<NonNullable<XlsxWorkbookWriteOptions['structure']>, 'onRestructured'>;
+    },
 ): XlsxWorkbookWriteJob {
     return {
         raw,
