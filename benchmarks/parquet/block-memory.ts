@@ -5,7 +5,7 @@
 // --packages=external) inside the repository, then:
 //   node --expose-gc block-memory.js <file.parquet>
 // With no file, writes and measures a plain-text and a binary file in memory.
-import { writeParquet } from '@jbearak/dta-parser';
+import { writeParquet } from 'dta-parser-1.1';
 import { FileParquetDataSource } from '../../src/data-source/file-parquet-source';
 import { ParquetDataSource, type ParquetReaderSource } from '../../src/data-source/parquet-source';
 

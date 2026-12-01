@@ -39,7 +39,6 @@ describe('wasm packages\' third-party notices', () => {
         });
         const dta = readFileSync(join(dir, 'THIRD-PARTY-NOTICES-dta-parser.txt'), 'utf8');
         expect(dta).toMatch(/^Third-party notices for @jbearak\/dta-parser/u);
-        expect(dta).toContain('zstd');
         const pq = readFileSync(join(dir, 'THIRD-PARTY-NOTICES-pqparser.txt'), 'utf8');
         expect(pq).toMatch(/^Third-party notices for pqparser/u);
         expect(pq).toContain('brotli');

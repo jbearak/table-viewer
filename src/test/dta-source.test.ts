@@ -1089,6 +1089,15 @@ describe('DtaDataSource', () => {
         expect(rows[0][0]?.formatted).toBe('Café');
     });
 
+    // dta-parser 4.0 works out each label word's encoding (its ADR 0048); string
+    // values stay Windows-1252. 0x82 is é in DOS code page 850 and ‚ in 1252.
+    it('reads a code page 850 value label in a legacy file as written', async () => {
+        const source = await DtaDataSource.create(build_legacy_dta_fixture(0, 0, 0x82));
+        const row = source.read_rows(0, 0, 1).rows[0];
+        expect(row[0]?.formatted).toBe('Café');
+        expect(row[1]?.raw).toBe('caf‚');
+    });
+
     it('reads a legacy value-label table through the file-backed descriptor', async () => {
         await with_temporary_dta(build_legacy_dta_fixture(), async (file_path) => {
             const source = await FileDtaDataSource.open(file_path);

@@ -21,8 +21,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { test, expect } from '@playwright/test';
 import type { ElectronApplication, Page } from '@playwright/test';
-import { MISSING, type Missing } from '@jbearak/dta-parser';
-import { writeParquetFile } from '@jbearak/dta-parser/node';
+// dta-parser 1.2 dropped the Parquet writer; 1.1's makes the fixtures. Its
+// /node entry loads the current dta-parser, so write the bytes here.
+import { MISSING, writeParquet, type Missing } from 'dta-parser-1.1';
 import { isolated_user_data, launch_app } from './smoke-helpers';
 
 const VIEWER_URL_PREFIX = 'tv-app://viewer';
@@ -88,7 +89,7 @@ async function copied_grid(launched: ElectronApplication): Promise<string> {
 
 test('opens a Parquet file and shows labels, .a, dates, and zoned timestamps', async () => {
     const file = path.join(directory, 'survey.parquet');
-    writeParquetFile(file, {
+    fs.writeFileSync(file, writeParquet({
         valueLabels: {
             yesno: new Map<number | Missing, string>([[0, 'No'], [1, 'Yes'], [MISSING['.a'], 'Refused']]),
         },
@@ -104,7 +105,7 @@ test('opens a Parquet file and shows labels, .a, dates, and zoned timestamps', a
                 values: [1_709_301_600_123_456, 0, null],
             },
         ],
-    });
+    }));
     const user_data = isolated_user_data('tv-parquet-smoke-user-');
     try {
         const launched = await launch_app(user_data, [file]);

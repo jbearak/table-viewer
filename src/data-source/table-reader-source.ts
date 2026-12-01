@@ -5,6 +5,7 @@ import {
     MISSING,
     formatValue,
     isMissing,
+    missingCodes,
     missingValue,
     type Cell,
     type Column,
@@ -207,7 +208,14 @@ export interface TableShape {
  * columns take other kinds overrides `render_window`, `read_raw_range`, and
  * `render_raw_cell` rather than adding a branch to them.
  */
-export class TableReaderSource<R extends TableReader = TableReader> implements DataSource {
+/**
+ * The reader calls this source makes. dta-parser 1.2 added
+ * `valueLabelNames`, `characteristics` and `notes` to `TableReader`;
+ * pqparser's Parquet reader has none of them, and nothing here calls them.
+ */
+export type SourceReader = Omit<TableReader, 'valueLabelNames' | 'characteristics' | 'notes'>;
+
+export class TableReaderSource<R extends SourceReader = SourceReader> implements DataSource {
     protected readonly _meta: WorkbookMeta;
     protected readonly nobs: number;
     protected readonly variables: readonly Variable[];
@@ -590,8 +598,9 @@ export class TableReaderSource<R extends TableReader = TableReader> implements D
         );
         decoded.forEach((column, k) => {
             const strl = this.variables[columns[k]].type === 'strL';
+            const codes = column.kind === 'number' ? missingCodes(column) : undefined;
             for (let i = 0; i < count; i++) {
-                rows[i][k] = this.canonicalize(cell_of(column, i), strl, start + i, columns[k]);
+                rows[i][k] = this.canonicalize(cell_of(column, codes, i), strl, start + i, columns[k]);
             }
         });
         return rows;
@@ -719,8 +728,9 @@ export class TableReaderSource<R extends TableReader = TableReader> implements D
             const variable = this.variables[columns[k]];
             const labels = this.labels_of(columns[k]);
             const strl = variable.type === 'strL';
+            const codes = column.kind === 'number' ? missingCodes(column) : undefined;
             for (let i = 0; i < count; i++) {
-                if (column.kind === 'number' && column.missing[i] === 0) {
+                if (column.kind === 'number' && codes![i] === 0) {
                     // The common cell, built whole: one object of one shape,
                     // not a raw cell that grows three more fields.
                     const value = column.values[i];
@@ -733,8 +743,8 @@ export class TableReaderSource<R extends TableReader = TableReader> implements D
                 }
                 let raw_cell: RawCell;
                 let formatted: string;
-                if (column.kind === 'number') {
-                    const missing = missing_value(column.missing[i]);
+                if (codes !== undefined) {
+                    const missing = missing_value(codes[i]);
                     raw_cell = raw_stata_missing_cell(missing.missing);
                     formatted = labels?.get(missing) ?? missing.missing;
                 } else {
@@ -809,9 +819,10 @@ export class TableReaderSource<R extends TableReader = TableReader> implements D
     }
 }
 
-function cell_of(column: Column, row: number): Cell {
+/** A cell of `column`; `codes` is `missingCodes(column)` for a number column. */
+function cell_of(column: Column, codes: Uint8Array | undefined, row: number): Cell {
     if (column.kind === 'string') return column.values[row];
-    const code = column.missing[row];
+    const code = codes![row];
     return code === 0 ? column.values[row] : missing_value(code);
 }
 
