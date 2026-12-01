@@ -329,12 +329,33 @@ class CompactIgnorableRanges implements IgnorableRangeIndex {
     }
 }
 
+/**
+ * `index_of_bytes(xml, open, from, to)` for an opener that starts with `<`.
+ *
+ * Worksheet markup is dense in `<` and nearly free of `!` and `?`, so a native
+ * search for `<!--` stops at every tag only to reject it. Searching for the
+ * rest of the opener and checking the `<` before it skips the tags instead.
+ * A single-byte probe first settles the common case, a range with no `!` or
+ * `?` at all, without the setup cost of a multi-byte search.
+ */
+function index_of_opener(xml: Uint8Array, open: string, from: number, to: number): number {
+    let pos = index_of_bytes(xml, open[1], from + 1, to);
+    if (pos === -1) return -1;
+    const rest = open.slice(1);
+    while (true) {
+        const at = index_of_bytes(xml, rest, pos, to);
+        if (at === -1) return -1;
+        if (xml[at - 1] === LESS_THAN) return at - 1;
+        pos = at + 1;
+    }
+}
+
 /** Ranges inside `[from, to)` whose contents are text rather than markup. */
 export function ignorable_ranges(xml: Uint8Array, from: number, to: number): IgnorableRangeIndex {
     const cursors = [
-        { open: '<!--', close: '-->', start: index_of_bytes(xml, '<!--', from, to) },
-        { open: '<![CDATA[', close: ']]>', start: index_of_bytes(xml, '<![CDATA[', from, to) },
-        { open: '<?', close: '?>', start: index_of_bytes(xml, '<?', from, to) },
+        { open: '<!--', close: '-->', start: index_of_opener(xml, '<!--', from, to) },
+        { open: '<![CDATA[', close: ']]>', start: index_of_opener(xml, '<![CDATA[', from, to) },
+        { open: '<?', close: '?>', start: index_of_opener(xml, '<?', from, to) },
     ];
     const out = new CompactIgnorableRanges();
     let resume = from;
@@ -359,7 +380,7 @@ export function ignorable_ranges(xml: Uint8Array, from: number, to: number): Ign
         // directly to `resume` so memory follows emitted ranges, not raw matches.
         for (const cursor of cursors) {
             if (cursor.start !== -1 && cursor.start < resume) {
-                cursor.start = index_of_bytes(xml, cursor.open, resume, to);
+                cursor.start = index_of_opener(xml, cursor.open, resume, to);
             }
         }
     }

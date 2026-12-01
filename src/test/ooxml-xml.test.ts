@@ -114,6 +114,61 @@ describe('worksheet element bounds', () => {
         expect(find_first_element(xml, 'f')).toMatchObject({ start: close });
     });
 
+    it('finds the same ranges as a naive search over random bounded fragments', () => {
+        const naive_index = (xml: Uint8Array, needle: string, from: number, to: number): number => {
+            for (let at = from; at + needle.length <= to; at++) {
+                let match = true;
+                for (let i = 0; i < needle.length; i++) {
+                    if (xml[at + i] !== needle.charCodeAt(i)) { match = false; break; }
+                }
+                if (match) return at;
+            }
+            return -1;
+        };
+        const naive_ranges = (xml: Uint8Array, from: number, to: number): Array<[number, number]> => {
+            const pairs = [['<!--', '-->'], ['<![CDATA[', ']]>'], ['<?', '?>']] as const;
+            const out: Array<[number, number]> = [];
+            let resume = from;
+            while (resume < to) {
+                let best: { start: number; open: string; close: string } | undefined;
+                for (const [open, close] of pairs) {
+                    const start = naive_index(xml, open, resume, to);
+                    if (start !== -1 && (!best || start < best.start)) best = { start, open, close };
+                }
+                if (!best) break;
+                const close_start = naive_index(xml, best.close, best.start + best.open.length, to);
+                const end = close_start === -1 ? to : Math.min(to, close_start + best.close.length);
+                const previous = out[out.length - 1];
+                if (previous && (best.start <= previous[1]
+                    || naive_index(xml, '<', previous[1], best.start) === -1)) {
+                    previous[1] = end;
+                } else {
+                    out.push([best.start, end]);
+                }
+                resume = end;
+            }
+            return out;
+        };
+        const tokens = ['<!--', '-->', '<![CDATA[', ']]>', '<?', '?>', '<!', '<', '!', '?', '-', ']', '<row>', 'x'];
+        let seed = 0x2545f491;
+        const random = (limit: number): number => {
+            seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+            return (seed >>> 8) % limit;
+        };
+        for (let sample = 0; sample < 5_000; sample++) {
+            let text = '';
+            const count = random(16);
+            for (let i = 0; i < count; i++) text += tokens[random(tokens.length)];
+            const xml = Buffer.from(text, 'utf8');
+            const from = random(xml.length + 1);
+            const to = from + random(xml.length - from + 1);
+            const ranges = ignorable_ranges(xml, from, to);
+            const actual: Array<[number, number]> = [];
+            for (let i = 0; i < ranges.length; i++) actual.push([ranges.start_at(i), ranges.end_at(i)]);
+            expect(actual, `${JSON.stringify(text)} [${from}, ${to})`).toEqual(naive_ranges(xml, from, to));
+        }
+    });
+
     it('coalesces dense adjacent ignored ranges', () => {
         const comments = '<!---->'.repeat(100_000);
         const xml = Buffer.from(`${comments}<f>1</f>`, 'utf8');
