@@ -2,7 +2,10 @@
 // libraries write text by default: <rows> rows of <columns> columns, half
 // text (20 distinct words each) and half doubles. Run inside the repository:
 //   node benchmarks/parquet/gen-dictionary-text.mjs out.parquet 200000 100
-import { writeParquetFile } from '@jbearak/dta-parser/node';
+// dta-parser 1.2 dropped the Parquet writer; 1.1's is kept for fixtures. Its
+// /node entry loads the current dta-parser, so write the bytes here.
+import { writeFileSync } from 'node:fs';
+import { writeParquet } from 'dta-parser-1.1';
 const [out, rows_arg, columns_arg] = process.argv.slice(2);
 const rows = Number(rows_arg);
 const columns = Number(columns_arg);
@@ -19,4 +22,4 @@ for (let c = 0; c < columns; c++) {
         variables.push({ name: `x${c}`, type: 'double', values });
     }
 }
-writeParquetFile(out, { variables });
+writeFileSync(out, writeParquet({ variables }));

@@ -274,7 +274,7 @@
     "package": "vsce package --no-dependencies"
   },
   "dependencies": {
-    "@jbearak/dta-parser": "^1.1.0",
+    "@jbearak/dta-parser": "^4.0.0",
     "canvas-hypertxt": "^1.0.3",
     "cfb": "^1.2.2",
     "electron-updater": "6.8.9",
@@ -304,6 +304,7 @@
     "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.9.2",
+    "dta-parser-1.1": "npm:@jbearak/dta-parser@1.1.0",
     "electron": "43.8.13",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.1",

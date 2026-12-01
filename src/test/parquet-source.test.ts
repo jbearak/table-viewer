@@ -11,7 +11,7 @@ import {
     type ValueLabels,
     type WriteDataset,
     type WriteVariable,
-} from '@jbearak/dta-parser';
+} from 'dta-parser-1.1';
 import { openParquet, type ParquetReader } from 'pqparser';
 import { cells_exactly_equal } from '../cell-display';
 import { align_sheet } from '../diff-compare/row-alignment';

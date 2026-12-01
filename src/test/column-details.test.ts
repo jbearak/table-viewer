@@ -2,17 +2,17 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { formatValue, writeDta } from '@jbearak/dta-parser';
+// dta-parser 1.2 dropped the Parquet writer; 1.1's makes the Parquet fixtures.
 import {
     MISSING,
-    formatValue,
-    writeDta,
     writeParquet,
     type ColumnChunk,
     type Missing,
     type ParquetVariable,
     type Statistic,
     type ValueLabels,
-} from '@jbearak/dta-parser';
+} from 'dta-parser-1.1';
 import {
     MAX_COLUMN_DETAILS_BYTES,
     capped_column_details,
