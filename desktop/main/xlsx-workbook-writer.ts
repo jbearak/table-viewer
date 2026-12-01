@@ -1,0 +1,91 @@
+// Writes XLSX workbooks on a worker thread, so a large save does not freeze
+// every window while the package is rebuilt. The controller still owns every
+// check, the disk write, and host state; the worker only turns bytes and edits
+// into bytes.
+import { Worker } from 'node:worker_threads';
+import {
+    run_xlsx_workbook_write_job,
+    xlsx_workbook_write_error,
+    type XlsxWorkbookWriteFailure,
+    type XlsxWorkbookWriteJob,
+    type XlsxWorkbookWriterPort,
+} from '../../src/xlsx-workbook-write-job';
+
+export type XlsxWorkbookWriteReply =
+    | { readonly ok: true; readonly bytes: Uint8Array }
+    | { readonly ok: false; readonly failure: XlsxWorkbookWriteFailure };
+
+/** Where a write ran: a test or log can tell a worker write from a fallback. */
+export type XlsxWorkbookWritePath = 'worker' | 'inProcess' | 'fallback';
+
+export interface WorkerXlsxWorkbookWriterOptions {
+    /** The built worker script. */
+    readonly worker_path: string;
+    /**
+     * Smaller packages are written on the calling thread: there a write takes
+     * about as long as starting a worker.
+     */
+    readonly min_worker_bytes: number;
+    /** Told when the worker could not run and the write ran in-process instead. */
+    readonly on_fallback: (error: unknown) => void;
+    readonly on_write?: (path: XlsxWorkbookWritePath) => void;
+}
+
+/** Packages under 1 MiB are written in-process. */
+export const DEFAULT_MIN_WORKER_BYTES = 1024 * 1024;
+
+export function create_worker_xlsx_workbook_writer(
+    options: WorkerXlsxWorkbookWriterOptions,
+): XlsxWorkbookWriterPort {
+    const in_process = (job: XlsxWorkbookWriteJob, path: XlsxWorkbookWritePath): Uint8Array => {
+        const bytes = run_xlsx_workbook_write_job(job);
+        options.on_write?.(path);
+        return bytes;
+    };
+    return {
+        async write(job) {
+            if (job.raw.byteLength < options.min_worker_bytes) return in_process(job, 'inProcess');
+            const reply = await run_in_worker(options.worker_path, job).catch((error: unknown) => {
+                // The worker never answered: it could not start, load, or
+                // receive the job, or it died. `job.raw` was copied, not
+                // moved, so the same write can still run here.
+                options.on_fallback(error);
+                return undefined;
+            });
+            if (reply === undefined) return in_process(job, 'fallback');
+            options.on_write?.('worker');
+            if (!reply.ok) throw xlsx_workbook_write_error(reply.failure);
+            return reply.bytes;
+        },
+    };
+}
+
+/** Resolves with the worker's one reply; rejects if it never gives one. */
+function run_in_worker(worker_path: string, job: XlsxWorkbookWriteJob): Promise<XlsxWorkbookWriteReply> {
+    return new Promise((resolve, reject) => {
+        const worker = new Worker(worker_path);
+        // A write in flight must not keep a quitting app alive.
+        worker.unref();
+        let settled = false;
+        const settle = (finish: () => void): void => {
+            if (settled) return;
+            settled = true;
+            worker.removeAllListeners();
+            // Keep a listener so a late error cannot become an uncaught exception.
+            worker.on('error', () => {});
+            void worker.terminate();
+            finish();
+        };
+        worker.once('message', (reply: XlsxWorkbookWriteReply) => settle(() => resolve(reply)));
+        worker.once('messageerror', (error) => settle(() => reject(error)));
+        worker.once('error', (error) => settle(() => reject(error)));
+        worker.once('exit', (code) => settle(() => reject(
+            new Error(`The XLSX write worker exited with code ${code} before replying`),
+        )));
+        try {
+            worker.postMessage(job);
+        } catch (error) {
+            settle(() => reject(error));
+        }
+    });
+}

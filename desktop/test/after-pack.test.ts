@@ -30,6 +30,8 @@ async function fixture(machine: number) {
     helper.writeUInt32LE(512, 64 + 24 + 240 + 16);
     helper.writeUInt32LE(512, 64 + 24 + 240 + 20);
     await fs.writeFile(join(resources, 'windows-portable-update-helper.exe'), helper);
+    await fs.mkdir(join(resources, 'app', 'dist', 'desktop'), { recursive: true });
+    await fs.writeFile(join(resources, 'app', 'dist', 'desktop', 'xlsx-workbook-write-worker.js'), 'worker');
     return root;
 }
 
@@ -48,6 +50,16 @@ describe('desktop after-pack validation', () => {
             electronPlatformName: 'win32', appOutDir: root, arch,
             packager: { appInfo: { productFilename: 'Table Viewer' } },
         })).resolves.toBeUndefined();
+    });
+
+    it('rejects an app without the XLSX write worker', async () => {
+        const root = await fixture(0x8664);
+        await fs.rm(join(root, 'resources', 'app', 'dist', 'desktop', 'xlsx-workbook-write-worker.js'));
+        const { default: after_pack } = await load_after_pack();
+        await expect(after_pack({
+            electronPlatformName: 'win32', appOutDir: root, arch: 1,
+            packager: { appInfo: { productFilename: 'Table Viewer' } },
+        })).rejects.toThrow('xlsx-workbook-write-worker.js');
     });
 
     it('rejects a helper built for the other Windows architecture', async () => {

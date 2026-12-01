@@ -16,6 +16,7 @@
 import { open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Arch } from 'builder-util';
+import { statFile } from '@electron/asar';
 
 // Contents/Resources destinations from electron-builder.yml's extraResources.
 const REQUIRED_NOTICES = [
@@ -25,6 +26,10 @@ const REQUIRED_NOTICES = [
     'LICENSES.chromium.html',
 ];
 const WINDOWS_PORTABLE_UPDATE_HELPER = 'windows-portable-update-helper.exe';
+// Loaded by path from main.js's directory (desktop/main/xlsx-workbook-writer.ts).
+// Without it every large XLSX save falls back to the main thread, which works
+// and so would go unnoticed.
+const XLSX_WRITE_WORKER = join('dist', 'desktop', 'xlsx-workbook-write-worker.js');
 const PE_MACHINE = new Map([
     [Arch.x64, 0x8664],
     [Arch.arm64, 0xaa64],
@@ -82,6 +87,26 @@ function resources_dir(context) {
     return join(context.appOutDir, 'resources');
 }
 
+/** The app's own files are in `app.asar`, or in `app/` when asar is off. */
+async function app_has_nonempty_file(resources, relative_path) {
+    const archive = join(resources, 'app.asar');
+    try {
+        await stat(archive);
+    } catch {
+        try {
+            return (await stat(join(resources, 'app', relative_path))).size > 0;
+        } catch {
+            return false;
+        }
+    }
+    try {
+        const entry = statFile(archive, relative_path, false);
+        return 'size' in entry && entry.size > 0;
+    } catch {
+        return false;
+    }
+}
+
 export default async function after_pack(context) {
     const resources = resources_dir(context);
 
@@ -96,6 +121,12 @@ export default async function after_pack(context) {
         } catch {
             missing.push(name);
         }
+    }
+
+    if (!await app_has_nonempty_file(resources, XLSX_WRITE_WORKER)) {
+        throw new Error(
+            `Packaged app is missing ${XLSX_WRITE_WORKER}; desktop/build.mjs builds it beside main.js.`,
+        );
     }
 
     if (missing.length > 0) {

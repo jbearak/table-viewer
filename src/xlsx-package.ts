@@ -852,6 +852,44 @@ export function create_xlsx_formula_write_plan(
     });
 }
 
+/** A formula write plan's contents as plain data, which survives structured clone. */
+export interface XlsxFormulaWritePlanContents {
+    readonly sheetCount: number;
+    readonly invalidations: readonly XlsxFormulaCacheAddress[];
+    readonly results: readonly XlsxFormulaCacheResult[];
+}
+
+/** The plan's contents, to send to another thread; the symbol key would not survive. */
+export function xlsx_formula_write_plan_contents(plan: XlsxFormulaWritePlan): XlsxFormulaWritePlanContents {
+    return plan[XLSX_FORMULA_WRITE_PLAN];
+}
+
+/** Rebuild a plan from {@link xlsx_formula_write_plan_contents}, checking each address and value again. */
+export function restore_xlsx_formula_write_plan(contents: XlsxFormulaWritePlanContents): XlsxFormulaWritePlan {
+    const { sheetCount } = contents;
+    if (!Number.isSafeInteger(sheetCount) || sheetCount < 0) throw new Error('Invalid formula calculation plan');
+    const address = (cell: XlsxFormulaCacheAddress): XlsxFormulaCacheAddress => {
+        if (
+            !Number.isSafeInteger(cell.sheetIndex) || cell.sheetIndex < 0 || cell.sheetIndex >= sheetCount
+            || !Number.isSafeInteger(cell.row) || cell.row < 0 || cell.row >= 1_048_576
+            || !Number.isSafeInteger(cell.column) || cell.column < 0 || cell.column >= 16_384
+        ) throw new Error('Invalid formula cache address');
+        return Object.freeze({ sheetIndex: cell.sheetIndex, row: cell.row, column: cell.column });
+    };
+    return Object.freeze({
+        [XLSX_FORMULA_WRITE_PLAN]: Object.freeze({
+            sheetCount,
+            invalidations: Object.freeze(contents.invalidations.map(address)),
+            results: Object.freeze(contents.results.map((result) => {
+                if (typeof result.value !== 'string' || !Number.isFinite(Number(result.value))) {
+                    throw new Error('Invalid formula cache result');
+                }
+                return Object.freeze({ ...address(result), value: result.value });
+            })),
+        }),
+    });
+}
+
 /** One worksheet a structural save restructures: its validated layouts and new rows' and columns' formats. */
 export interface XlsxStructuralWorksheet {
     readonly sheetIndex: number;

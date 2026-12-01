@@ -728,7 +728,7 @@ describe('Pending Columns at the writer', () => {
             columnMap: [0, 1, 2, 4, 5, 6],
             insertedColumns: [{ pendingColumnId: 'col-a', column: 3 }, { pendingColumnId: 'col-b', column: 7 }],
         });
-        const saved = plan.produce(raw);
+        const saved = plan.produce(raw) as Uint8Array;
         source.close();
         const data = part_text(saved, 'xl/worksheets/sheet1.xml')!;
         const rows = rows_of(data);

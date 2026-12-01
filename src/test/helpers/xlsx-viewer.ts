@@ -12,6 +12,7 @@ import { ZipPackage } from '../../zip-package';
 import { versioned_state_store } from './versioned-state-store';
 import * as vscode_mock from '../mocks/vscode';
 import { fake_viewer_host } from '../mocks/host-ports';
+import type { ViewerHost } from '../../host-ports';
 
 export const FILE = '/tmp/xlsx-structural-save-host.xlsx';
 
@@ -102,6 +103,8 @@ export async function open_xlsx(
         readonly structuralEditingEnabled?: boolean;
         /** Defaults to the `.xlsx` profile. */
         readonly profile?: ReturnType<typeof profile_for>;
+        /** Defaults to `fake_viewer_host`. */
+        readonly host?: ViewerHost;
     } = {},
 ): Promise<OpenXlsx & { readonly store: ReturnType<typeof versioned_state_store> }> {
     const file = options.disk ?? disk(bytes);
@@ -112,7 +115,7 @@ export async function open_xlsx(
         vscode_mock.Uri.file(FILE) as unknown as vscode.Uri,
         with_in_memory_authority_transactions(state.store),
         options.profile ?? profile_for(FILE),
-        fake_viewer_host,
+        options.host ?? fake_viewer_host,
         { structuralEditingEnabled: options.structuralEditingEnabled ?? true },
     );
     panel.onDidDispose(() => controller.dispose());

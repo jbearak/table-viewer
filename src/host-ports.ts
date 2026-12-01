@@ -6,6 +6,7 @@ import type { FileRefreshWatcherFactory } from './file-refresh-watcher';
 import type { GitLfsPointer } from './git-lfs-pointer';
 import type { ResourceUriLike } from './resource-identity';
 import { table_format_for } from './table-format';
+import type { XlsxWorkbookWriterPort } from './xlsx-workbook-write-job';
 
 /** Minimal disposable, structurally compatible with vscode.Disposable. */
 export interface Disposable {
@@ -175,6 +176,8 @@ export interface ViewerHost {
     /** Absent on hosts that cannot run git-lfs; pointers are then reported
      *  without a resolve action rather than not reported at all. */
     readonly gitLfs?: GitLfsPort;
+    /** Absent on hosts that write XLSX workbooks on the calling thread. */
+    readonly xlsxWorkbookWriter?: XlsxWorkbookWriterPort;
 }
 
 /** ',' for .csv (and anything else), '\t' for .tsv — chosen by extension. */

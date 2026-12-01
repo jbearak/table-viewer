@@ -243,7 +243,7 @@ describe('formulas in inserted rows of a CSV or TSV file', () => {
             source,
             file_path: '/tmp/data.csv',
             worksheets: [{ sheet_index: 0, edits: {}, wanted_bases: new Set(), structural_changes: structural }],
-        }).produce(bytes));
+        }).produce(bytes) as Uint8Array);
         expect(await save(typed)).toBe('h,v\ns1,1\ns2,2\n=SUM(B2:B4),\ns3,3\ns4,4\ns5,5\n');
         const salvaged = planned(keep_inserted_rows_at_end(typed, ctx, 100)).next;
         expect(await save(salvaged)).toBe('h,v\ns1,1\ns2,2\ns3,3\ns4,4\ns5,5\n=SUM(B2:B4),\n');
