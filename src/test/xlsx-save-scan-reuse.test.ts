@@ -156,20 +156,26 @@ describe('OOXML save scan reuse', () => {
         expect(scan_counts.formulaWalks).toBe(2);
     });
 
+    const shared_a = { kind: 'shared', start_row: 0, start_col: 0, end_row: 2, end_col: 0 };
+    const array_b = { kind: 'array', start_row: 0, start_col: 1, end_row: 1, end_col: 1 };
+    const array_c = { kind: 'array', start_row: 0, start_col: 2, end_row: 1, end_col: 2 };
     it.each([
-        ['plain formulas', FORMULA_ROWS],
+        ['plain formulas', FORMULA_ROWS, []],
         ['commented and CDATA formulas', '<!-- <f t="array" ref="A1:A2">x</f> -->'
-            + '<x><![CDATA[<f>1</f>]]></x>'],
-        ['near-miss names and empty formulas', '<fills/><fx/><f/><f></f>'],
+            + '<x><![CDATA[<f>1</f>]]></x>', []],
+        ['near-miss names and empty formulas', '<fills/><fx/><f/><f></f>', []],
+        ['a shared master then an array', '<f t="shared" ref="A1:A3" si="0">1</f>'
+            + '<f t="array" ref="B1:B2">2</f>', [shared_a, array_b]],
         ['an unterminated grouped tail', '<f t="shared" ref="A1:A3" si="0">1</f>'
-            + '<f t="array" ref="B1:B2"'],
-        ['a tag-shaped attribute', '<f t="array" ref="C1:C2" x="<f">1</f>'],
-    ])('summarizes %s exactly as the separate walks did', (_label, markup) => {
+            + '<f t="array" ref="B1:B2"', [shared_a]],
+        ['a tag-shaped attribute', '<f t="array" ref="C1:C2" x="<f">1</f>', [array_c]],
+    ])('summarizes %s exactly as the separate walks did', (_label, markup, ranges) => {
         const xml = Buffer.from(markup);
         const summary = formula_tag_summary(xml);
 
         expect(summary.xml).toBe(xml);
         expect(summary.count).toBe(formula_count(xml));
+        expect(summary.grouped_ranges).toEqual(ranges);
     });
 
     it('counts an unterminated tail tag without reading it as a grouped range', () => {
