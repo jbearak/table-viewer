@@ -4,6 +4,7 @@ import {
     cells_present,
     col_index_to_letter,
     formula_count,
+    formula_tag_summary,
     set_dimension_row_extent,
     update_formula_cached_values,
     writable_worksheet_sheet_data,
@@ -175,8 +176,16 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
     const structural_xml = request.row_changes
         ? apply_row_changes(request.worksheet_xml, request.row_changes)
         : request.worksheet_xml;
+    const content_changed = cell_edits.length > 0 || structurally_changed;
+    // When the writer reads the source bytes, one `<f` walk answers both its
+    // grouped-formula lookup and the formula count below.
+    const source_formulas = cell_edits.length > 0 && structural_xml === request.worksheet_xml
+        ? formula_tag_summary(request.worksheet_xml)
+        : undefined;
+    const source_formula_count = source_formulas?.count
+        ?? (content_changed ? formula_count(request.worksheet_xml) : 0);
     let worksheet_xml = cell_edits.length > 0
-        ? apply_cell_edits(structural_xml, cell_edits, request.write_options)
+        ? apply_cell_edits(structural_xml, cell_edits, request.write_options, source_formulas)
         : structural_xml;
     const invalidations = request.write_options.formula_result_invalidations ?? [];
     const structural_cache_targets = invalidations.length > 0
@@ -224,13 +233,15 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
         relationships_xml = result.rels_xml;
     }
 
-    const formula_removed = (cell_edits.length > 0 || structurally_changed)
-        && formula_count(worksheet_xml) < formula_count(request.worksheet_xml);
+    // A source with no formulas cannot lose one, so its output needs no count.
+    const formula_removed = content_changed
+        && source_formula_count > 0
+        && formula_count(worksheet_xml) < source_formula_count;
     return {
         worksheet_xml,
         relationships_xml,
         formula_removed,
-        calculation_chain_stale: (cell_edits.length > 0 || structurally_changed) && (
+        calculation_chain_stale: content_changed && (
             formula_removed
             || structurally_changed
             || cell_edits.some((edit) => (

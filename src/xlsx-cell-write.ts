@@ -464,7 +464,7 @@ function is_grouped_formula_kind(value: string | null): value is GroupedFormulaK
 }
 
 /** A grouped formula's `ref` range, half-inclusive of nothing — both corners count. */
-interface GroupedRange {
+export interface GroupedRange {
     readonly kind: GroupedFormulaKind;
     readonly start_row: number;
     readonly start_col: number;
@@ -492,14 +492,52 @@ const CELL_RANGE_RE = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/;
  * is billions of entries for a workbook we may not even be editing near.
  */
 function grouped_formula_ranges(xml: Uint8Array): GroupedRange[] {
+    return formula_tag_summary(xml).grouped_ranges;
+}
+
+/** Both answers one live `<f` walk gives for exactly these bytes. */
+export interface FormulaTagSummary {
+    /** Identity of the bytes summarized; reuse only for this same array. */
+    readonly xml: Uint8Array;
+    /** What `formula_count(xml)` returns. */
+    readonly count: number;
+    readonly grouped_ranges: GroupedRange[];
+}
+
+/**
+ * Count formulas and collect grouped-formula ranges in one pass over `xml`.
+ *
+ * The two answers keep their own rules. The count takes every live `<f` at a
+ * tag boundary, exactly as `formula_count` does. Ranges come only from the tags
+ * `live_tags` would yield: it resumes after each tag's `>` and stops at the
+ * first unterminated `<f`, so a malformed tail adds to the count but not to
+ * the ranges.
+ */
+export function formula_tag_summary(xml: Uint8Array): FormulaTagSummary {
     const ranges: GroupedRange[] = [];
     // Same reason `scan_rows` skips these: a commented-out array formula is text,
     // and treating it as a live range refuses an edit to a cell that is not in one.
     const ignorable = ignorable_ranges(xml, 0, xml.length);
-    for (const tag of live_tags(xml, 'f', 0, xml.length, ignorable)) {
-        const kind = get_tag_attr(xml, tag.start, tag.end, 't');
+    let count = 0;
+    let pos = 0;
+    let next_tag_from = 0;
+    let tags_ended = false;
+    while (true) {
+        const at = indexOf_live(xml, '<f', pos, ignorable);
+        if (at === -1) break;
+        pos = at + 2;
+        if (!is_tag_boundary(xml[at + 2])) continue;
+        count += 1;
+        if (tags_ended || at < next_tag_from) continue;
+        const tag_end = find_tag_end(xml, at, xml.length);
+        if (tag_end === -1 || tag_end >= xml.length) {
+            tags_ended = true;
+            continue;
+        }
+        next_tag_from = tag_end + 1;
+        const kind = get_tag_attr(xml, at, tag_end + 1, 't');
         if (!is_grouped_formula_kind(kind)) continue;
-        const ref = get_tag_attr(xml, tag.start, tag.end, 'ref')?.match(CELL_RANGE_RE);
+        const ref = get_tag_attr(xml, at, tag_end + 1, 'ref')?.match(CELL_RANGE_RE);
         if (!ref) continue;
         const start_col = letter_to_index(ref[1]);
         const start_row = Number(ref[2]) - 1;
@@ -511,7 +549,7 @@ function grouped_formula_ranges(xml: Uint8Array): GroupedRange[] {
             end_row: ref[4] !== undefined ? Number(ref[4]) - 1 : start_row,
         });
     }
-    return ranges;
+    return { xml, count, grouped_ranges: ranges };
 }
 
 const GROUPED_RANGE_ROW_BASE = 1_048_576;
@@ -1501,119 +1539,127 @@ function direct_spreadsheet_child(
         )));
 }
 
-/** Visit cache rewrites in worksheet order without retaining one object per follower. */
-function visit_formula_cache_splices(
+type CellVisitor = NonNullable<ScanRowsOptions['on_cell']>;
+
+/**
+ * Build a per-cell visitor that reports cache rewrites in worksheet order
+ * without retaining one object per follower. Each call starts fresh, so one
+ * visitor serves exactly one in-order scan of `sheet_data`.
+ */
+function formula_cache_splice_visitor(
     xml: Uint8Array,
-    sheet_data: Span,
     sheet_data_namespace: FormulaNamespaceState,
     wanted: ReadonlySet<string>,
     values: ReadonlyMap<string, string>,
-    grouped_ranges: readonly GroupedRange[],
+    grouped: GroupedFormulaRangeIndex | undefined,
     visit: FormulaCacheSpliceVisitor,
-): void {
-    if (wanted.size === 0) return;
+): CellVisitor {
     let owner_start = -1;
     let owner_namespace: FormulaNamespaceState | undefined;
-    const selected_groups = grouped_ranges.filter((range) =>
-        range.kind !== 'shared'
-        && wanted.has(`${range.start_row}:${range.start_col}`));
-    const grouped = selected_groups.length > 0
-        ? new GroupedFormulaRangeIndex(selected_groups)
-        : undefined;
-    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-        on_cell: (row, col, cell, owner) => {
-            let formula: Span | null = null;
-            let key: string | undefined;
-            const grouped_cell = grouped?.has(row, col) === true;
-            if (!grouped_cell) {
-                key = `${row}:${col}`;
-                if (!wanted.has(key)) return;
-            }
-            if (owner.start !== owner_start) {
-                owner_start = owner.start;
-                owner_namespace = extend_formula_namespace_state(
-                    xml,
-                    owner,
-                    sheet_data_namespace,
-                );
-            }
-            const cell_namespace = extend_formula_namespace_state(
+    return (row, col, cell, owner) => {
+        let formula: Span | null = null;
+        let key: string | undefined;
+        const grouped_cell = grouped?.has(row, col) === true;
+        if (!grouped_cell) {
+            key = `${row}:${col}`;
+            if (!wanted.has(key)) return;
+        }
+        if (owner.start !== owner_start) {
+            owner_start = owner.start;
+            owner_namespace = extend_formula_namespace_state(
                 xml,
-                cell,
-                owner_namespace,
+                owner,
+                sheet_data_namespace,
             );
-            if (!grouped_cell) {
-                formula = direct_spreadsheet_child(
-                    xml,
-                    cell,
-                    cell_namespace,
-                    'f',
-                )?.element ?? null;
-                if (!formula) return;
-            }
-            key ??= `${row}:${col}`;
-            const replacement = values.get(key);
-            if (replacement !== undefined) {
-                const open_tag = utf8_text(xml, cell.start, cell.inner_start);
-                const numeric_open_tag = remove_attr(open_tag, 't');
-                if (numeric_open_tag !== open_tag) {
-                    visit(cell.start, cell.inner_start, numeric_open_tag);
-                }
-            }
-            const value = direct_spreadsheet_child(
-                xml,
-                cell,
-                cell_namespace,
-                'v',
-            )?.element;
-            if (value) {
-                if (replacement === undefined) {
-                    visit(value.start, value.end, '');
-                } else if (value.inner_start === value.end) {
-                    const value_name = span_qname(xml, value, 'v');
-                    const opening = utf8_text(xml, value.start, value.end)
-                        .replace(/\/\s*>$/, '>');
-                    visit(
-                        value.start,
-                        value.end,
-                        `${opening}${encode_xml(replacement)}</${value_name}>`,
-                    );
-                } else {
-                    visit(value.inner_start, value.inner_end, encode_xml(replacement));
-                }
-                return;
-            }
-            if (replacement === undefined) return;
-            formula ??= direct_spreadsheet_child(
+        }
+        const cell_namespace = extend_formula_namespace_state(
+            xml,
+            cell,
+            owner_namespace,
+        );
+        if (!grouped_cell) {
+            formula = direct_spreadsheet_child(
                 xml,
                 cell,
                 cell_namespace,
                 'f',
             )?.element ?? null;
-            if (formula) {
-                const cell_name = span_qname(xml, cell, 'c');
-                const colon = cell_name.indexOf(':');
-                const value_name = colon === -1 ? 'v' : `${cell_name.slice(0, colon)}:v`;
-                visit(
-                    formula.end,
-                    formula.end,
-                    `<${value_name}>${encode_xml(replacement)}</${value_name}>`,
-                );
+            if (!formula) return;
+        }
+        key ??= `${row}:${col}`;
+        const replacement = values.get(key);
+        if (replacement !== undefined) {
+            const open_tag = utf8_text(xml, cell.start, cell.inner_start);
+            const numeric_open_tag = remove_attr(open_tag, 't');
+            if (numeric_open_tag !== open_tag) {
+                visit(cell.start, cell.inner_start, numeric_open_tag);
             }
-        },
-    });
+        }
+        const value = direct_spreadsheet_child(
+            xml,
+            cell,
+            cell_namespace,
+            'v',
+        )?.element;
+        if (value) {
+            if (replacement === undefined) {
+                visit(value.start, value.end, '');
+            } else if (value.inner_start === value.end) {
+                const value_name = span_qname(xml, value, 'v');
+                const opening = utf8_text(xml, value.start, value.end)
+                    .replace(/\/\s*>$/, '>');
+                visit(
+                    value.start,
+                    value.end,
+                    `${opening}${encode_xml(replacement)}</${value_name}>`,
+                );
+            } else {
+                visit(value.inner_start, value.inner_end, encode_xml(replacement));
+            }
+            return;
+        }
+        if (replacement === undefined) return;
+        formula ??= direct_spreadsheet_child(
+            xml,
+            cell,
+            cell_namespace,
+            'f',
+        )?.element ?? null;
+        if (formula) {
+            const cell_name = span_qname(xml, cell, 'c');
+            const colon = cell_name.indexOf(':');
+            const value_name = colon === -1 ? 'v' : `${cell_name.slice(0, colon)}:v`;
+            visit(
+                formula.end,
+                formula.end,
+                `<${value_name}>${encode_xml(replacement)}</${value_name}>`,
+            );
+        }
+    };
+}
+
+/**
+ * A cache rewrite split at its two passes. `measure`, when present, must see
+ * one complete in-order scan of `sheet_data` in `xml` before `write` runs; it
+ * is absent when nothing can change. The measuring scan may be another scan
+ * of the same bytes, such as validation.
+ */
+interface FormulaCacheRewrite {
+    readonly measure?: CellVisitor;
+    write(): Uint8Array;
 }
 
 /** Two-pass cache rewrite: one output buffer and O(group index + update map) heap. */
-function rewrite_formula_cached_values(
+function prepare_formula_cache_rewrite(
     xml: Uint8Array,
     sheet_data: Span,
     wanted: ReadonlySet<string>,
     values: ReadonlyMap<string, string>,
-    grouped_ranges = grouped_formula_ranges(xml),
-): Uint8Array {
+    grouped_ranges: readonly GroupedRange[],
+): FormulaCacheRewrite {
+    const unchanged: FormulaCacheRewrite = { write: () => xml };
     const worksheet = find_first_element_by_local_name(xml, 'worksheet');
-    if (worksheet === null) return xml;
+    if (worksheet === null) return unchanged;
     const worksheet_namespace = extend_formula_namespace_state(
         xml,
         worksheet.element,
@@ -1625,47 +1671,104 @@ function rewrite_formula_cached_values(
         sheet_data,
         worksheet_namespace,
     );
+    if (wanted.size === 0) return unchanged;
+    const selected_groups = grouped_ranges.filter((range) =>
+        range.kind !== 'shared'
+        && wanted.has(`${range.start_row}:${range.start_col}`));
+    const grouped = selected_groups.length > 0
+        ? new GroupedFormulaRangeIndex(selected_groups)
+        : undefined;
+    const visitor = (visit: FormulaCacheSpliceVisitor): CellVisitor =>
+        formula_cache_splice_visitor(xml, sheet_data_namespace, wanted, values, grouped, visit);
+
     let delta = 0;
     let splice_count = 0;
     let previous_end = 0;
-    visit_formula_cache_splices(
-        xml,
-        sheet_data,
-        sheet_data_namespace,
-        wanted,
-        values,
-        grouped_ranges,
-        (start, end, text) => {
+    return {
+        measure: visitor((start, end, text) => {
             if (start < previous_end) throw new RangeError(`Overlapping UTF-8 splice at byte ${start}`);
             previous_end = end;
             delta += Buffer.byteLength(text, 'utf8') - (end - start);
             splice_count += 1;
+        }),
+        write: () => {
+            if (splice_count === 0) return xml;
+            const out = Buffer.allocUnsafe(xml.length + delta);
+            let input_at = 0;
+            let output_at = 0;
+            scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+                on_cell: visitor((start, end, text) => {
+                    const unchanged_bytes = xml.subarray(input_at, start);
+                    out.set(unchanged_bytes, output_at);
+                    output_at += unchanged_bytes.length;
+                    const replacement = Buffer.from(text, 'utf8');
+                    out.set(replacement, output_at);
+                    output_at += replacement.length;
+                    input_at = end;
+                }),
+            });
+            out.set(xml.subarray(input_at), output_at);
+            return out;
         },
-    );
-    if (splice_count === 0) return xml;
+    };
+}
 
-    const out = Buffer.allocUnsafe(xml.length + delta);
-    let input_at = 0;
-    let output_at = 0;
-    visit_formula_cache_splices(
+function rewrite_formula_cached_values(
+    xml: Uint8Array,
+    sheet_data: Span,
+    wanted: ReadonlySet<string>,
+    values: ReadonlyMap<string, string>,
+    grouped_ranges = grouped_formula_ranges(xml),
+): Uint8Array {
+    return run_formula_cache_rewrite(
         xml,
         sheet_data,
-        sheet_data_namespace,
-        wanted,
-        values,
-        grouped_ranges,
-        (start, end, text) => {
-            const unchanged = xml.subarray(input_at, start);
-            out.set(unchanged, output_at);
-            output_at += unchanged.length;
-            const replacement = Buffer.from(text, 'utf8');
-            out.set(replacement, output_at);
-            output_at += replacement.length;
-            input_at = end;
-        },
+        prepare_formula_cache_rewrite(xml, sheet_data, wanted, values, grouped_ranges),
     );
-    out.set(xml.subarray(input_at), output_at);
-    return out;
+}
+
+function run_formula_cache_rewrite(
+    xml: Uint8Array,
+    sheet_data: Span,
+    rewrite: FormulaCacheRewrite,
+): Uint8Array {
+    if (rewrite.measure !== undefined) {
+        scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, { on_cell: rewrite.measure });
+    }
+    return rewrite.write();
+}
+
+/**
+ * Validate `xml` and measure its cache rewrite in one scan of the same bytes.
+ * Validation's refusal still wins: an error from `prepare` or the measuring
+ * visitor is held until the scan finishes without one, as if the rewrite had
+ * been prepared and run after validation.
+ */
+function validated_formula_cache_rewrite(
+    xml: Uint8Array,
+    structure: WorksheetStructure,
+    prepare: () => FormulaCacheRewrite,
+): Uint8Array {
+    let failure: { readonly error: unknown } | undefined;
+    let rewrite: FormulaCacheRewrite | undefined;
+    try {
+        rewrite = prepare();
+    } catch (error) {
+        failure = { error };
+    }
+    const measure = rewrite?.measure;
+    assert_writable_sheet_data(xml, structure, measure === undefined ? undefined : {
+        on_cell: (row, col, cell, owner) => {
+            if (failure !== undefined) return;
+            try {
+                measure(row, col, cell, owner);
+            } catch (error) {
+                failure = { error };
+            }
+        },
+    });
+    if (failure !== undefined) throw failure.error;
+    return rewrite!.write();
 }
 
 /**
@@ -2002,23 +2105,45 @@ export function apply_cell_edits(
     xml: Uint8Array,
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
+    source_formula_tags?: FormulaTagSummary,
 ): Uint8Array;
 export function apply_cell_edits(
     source: Uint8Array | string,
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
+    /**
+     * The caller's `<f` summary of its source bytes. Used only while the
+     * writer still reads that same array, never after a rewrite. Identity
+     * cannot see in-place writes, so the caller must not change those bytes
+     * during the call.
+     */
+    source_formula_tags?: FormulaTagSummary,
 ): Uint8Array | string {
     if (edits.length === 0) return source;
     const return_text = typeof source === 'string';
     const xml = return_text ? Buffer.from(source, 'utf8') : source;
-    const updated = apply_cell_edits_bytes(xml, canonical_edits(edits), options);
+    const updated = apply_cell_edits_bytes(
+        xml,
+        canonical_edits(edits),
+        options,
+        source_formula_tags,
+    );
     return return_text ? utf8_text(updated) : updated;
+}
+
+/** Grouped ranges of `xml`, reusing the caller's summary only for these same bytes. */
+function source_grouped_ranges(
+    xml: Uint8Array,
+    summary: FormulaTagSummary | undefined,
+): GroupedRange[] {
+    return summary?.xml === xml ? summary.grouped_ranges : grouped_formula_ranges(xml);
 }
 
 function apply_cell_edits_bytes(
     xml: Uint8Array,
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
+    source_formula_tags?: FormulaTagSummary,
 ): Uint8Array {
     const structure = scan_worksheet_structure(xml);
     const sheet_data = structure.sheet_data;
@@ -2054,7 +2179,7 @@ function apply_cell_edits_bytes(
             end: element_end,
             text: `${open_tag}</${sheet_data_name}>`,
         }]);
-        return apply_cell_edits_bytes(expanded, edits, options);
+        return apply_cell_edits_bytes(expanded, edits, options, source_formula_tags);
     }
 
     // Formula caches are rewritten as a separate streaming pass before cell
@@ -2069,42 +2194,53 @@ function apply_cell_edits_bytes(
         || (grouped_formula_edit_keys.size > 0
             && options.formula_group_caches_invalidated !== true)
     ) {
-        assert_writable_sheet_data(xml, structure);
-        const direct_invalidated_formula_keys = options.formula_result_invalidations === undefined
-            ? new Set(compile_workbook_formula_graph([{
-                formulaDependencies: worksheet_formula_state(
-                    xml,
-                    sheet_data,
-                    options.sheet_name,
-                ).dependencies,
-            }]).invalidatedBy(edits.map((edit) => ({
-                sheetIndex: 0,
-                row: edit.row,
-                column: edit.col,
-            }))).forSheet(0).keys())
-            : new Set(options.formula_result_invalidations.map(
-                ({ row, column }) => `${row}:${column}`,
-            ));
-        // An edited cell's element is replaced whole below, which reads the date
-        // it holds now to fill a typed date's missing parts: leave its cache be.
-        for (const edit of edits) direct_invalidated_formula_keys.delete(`${edit.row}:${edit.col}`);
-        for (const key of grouped_formula_edit_keys) direct_invalidated_formula_keys.add(key);
-        const calculated_formula_results = new Map(
-            (options.formula_result_updates ?? []).map(
-                ({ row, column, value }) => [`${row}:${column}`, value],
-            ),
-        );
-        const rewritten = rewrite_formula_cached_values(
-            xml,
-            sheet_data,
-            direct_invalidated_formula_keys,
-            calculated_formula_results,
-        );
+        // Without a workbook plan, this sheet's formula dependencies are read
+        // between validation and the rewrite, so validation runs first on its
+        // own. A planned save has nothing in between: its validation shares
+        // the rewrite's measuring scan of these same bytes.
+        const unplanned = options.formula_result_invalidations === undefined;
+        if (unplanned) assert_writable_sheet_data(xml, structure);
+        const prepare = (): FormulaCacheRewrite => {
+            const direct_invalidated_formula_keys = unplanned
+                ? new Set(compile_workbook_formula_graph([{
+                    formulaDependencies: worksheet_formula_state(
+                        xml,
+                        sheet_data,
+                        options.sheet_name,
+                    ).dependencies,
+                }]).invalidatedBy(edits.map((edit) => ({
+                    sheetIndex: 0,
+                    row: edit.row,
+                    column: edit.col,
+                }))).forSheet(0).keys())
+                : new Set((options.formula_result_invalidations ?? []).map(
+                    ({ row, column }) => `${row}:${column}`,
+                ));
+            // An edited cell's element is replaced whole below, which reads the date
+            // it holds now to fill a typed date's missing parts: leave its cache be.
+            for (const edit of edits) direct_invalidated_formula_keys.delete(`${edit.row}:${edit.col}`);
+            for (const key of grouped_formula_edit_keys) direct_invalidated_formula_keys.add(key);
+            const calculated_formula_results = new Map(
+                (options.formula_result_updates ?? []).map(
+                    ({ row, column, value }) => [`${row}:${column}`, value],
+                ),
+            );
+            return prepare_formula_cache_rewrite(
+                xml,
+                sheet_data,
+                direct_invalidated_formula_keys,
+                calculated_formula_results,
+                source_grouped_ranges(xml, source_formula_tags),
+            );
+        };
+        const rewritten = unplanned
+            ? run_formula_cache_rewrite(xml, sheet_data, prepare())
+            : validated_formula_cache_rewrite(xml, structure, prepare);
         return apply_cell_edits_bytes(rewritten, edits, {
             ...options,
             formula_result_invalidations: [],
             formula_group_caches_invalidated: true,
-        });
+        }, source_formula_tags);
     }
 
     // Group edits by row before scanning, so cell spans are retained only for
@@ -2136,7 +2272,7 @@ function apply_cell_edits_bytes(
             ({ row, column, value }) => [`${row}:${column}`, value],
         ),
     );
-    const grouped_ranges = grouped_formula_ranges(xml);
+    const grouped_ranges = source_grouped_ranges(xml, source_formula_tags);
     const grouped_range_index = grouped_ranges.length > 0
         ? new GroupedFormulaKindIndex(grouped_ranges)
         : undefined;
