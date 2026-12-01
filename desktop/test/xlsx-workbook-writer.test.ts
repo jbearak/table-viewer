@@ -31,7 +31,11 @@ beforeAll(async () => {
 
 afterAll(() => rmSync(out_dir, { recursive: true, force: true }));
 
-function writer(options: { worker_path?: string; min_worker_bytes?: number } = {}) {
+function writer(options: {
+    worker_path?: string;
+    min_worker_bytes?: number;
+    resource_limits?: { maxOldGenerationSizeMb: number; maxYoungGenerationSizeMb: number };
+} = {}) {
     const paths: XlsxWorkbookWritePath[] = [];
     const fallbacks: unknown[] = [];
     const port = create_worker_xlsx_workbook_writer({
@@ -39,6 +43,7 @@ function writer(options: { worker_path?: string; min_worker_bytes?: number } = {
         min_worker_bytes: options.min_worker_bytes ?? 0,
         on_fallback: (error) => fallbacks.push(error),
         on_write: (path) => paths.push(path),
+        ...(options.resource_limits ? { resource_limits: options.resource_limits } : {}),
     });
     return { port, paths, fallbacks };
 }
@@ -64,6 +69,15 @@ describe('the desktop XLSX workbook writer', () => {
         expect(paths).toEqual(['worker']);
         expect(fallbacks).toEqual([]);
     });
+
+    it('rejects when the worker runs out of memory, without retrying in-process', async () => {
+        const { port, paths, fallbacks } = writer({ resource_limits: { maxOldGenerationSizeMb: 4, maxYoungGenerationSizeMb: 1 } });
+        const large = new Uint8Array(readFileSync(join(__dirname, '..', '..', 'src', 'test', 'fixtures', 'undesa_pd_2024_wcu_country_data_survey-based.xlsx')));
+        await expect(port.write(xlsx_workbook_write_job(large, [{ sheetIndex: 3, edits: [{ row: 1, col: 1, value: 'x' }] }])))
+            .rejects.toMatchObject({ code: 'ERR_WORKER_OUT_OF_MEMORY' });
+        expect(paths).toEqual([]);
+        expect(fallbacks).toEqual([]);
+    }, 60_000);
 
     it('writes in-process, and says so, when the worker cannot start', async () => {
         const { port, paths, fallbacks } = writer({ worker_path: join(out_dir, 'missing-worker.js') });

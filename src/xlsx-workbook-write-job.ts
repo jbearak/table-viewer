@@ -42,9 +42,6 @@ export function xlsx_workbook_write_job(
     worksheets: readonly XlsxWorksheetCellEdits[],
     options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies'>,
 ): XlsxWorkbookWriteJob {
-    if (options?.structure?.onRestructured !== undefined) {
-        throw new Error('A workbook write job cannot carry a callback');
-    }
     return {
         raw,
         worksheets: worksheets.map(({ sheetIndex, edits, link_edits, row_changes }) => ({

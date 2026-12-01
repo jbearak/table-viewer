@@ -62,6 +62,34 @@ describe('desktop after-pack validation', () => {
         })).rejects.toThrow('xlsx-workbook-write-worker.js');
     });
 
+    it.each([
+        ['accepts', 'worker', undefined],
+        ['rejects an empty', '', 'xlsx-workbook-write-worker.js'],
+        ['rejects a missing', undefined, 'xlsx-workbook-write-worker.js'],
+    ] as const)('%s XLSX write worker inside app.asar', async (_name, worker, error) => {
+        const root = await fixture(0x8664);
+        const resources = join(root, 'resources');
+        const app = join(resources, 'app');
+        const files = [join(app, 'main.js')];
+        await fs.writeFile(files[0]!, 'main');
+        const worker_path = join(app, 'dist', 'desktop', 'xlsx-workbook-write-worker.js');
+        if (worker === undefined) await fs.rm(worker_path);
+        else {
+            await fs.writeFile(worker_path, worker);
+            files.push(join(app, 'dist'), join(app, 'dist', 'desktop'), worker_path);
+        }
+        const { createPackageFromFiles } = await import('@electron/asar');
+        await createPackageFromFiles(app, join(resources, 'app.asar'), files);
+        await fs.rm(app, { recursive: true });
+        const { default: after_pack } = await load_after_pack();
+        const result = after_pack({
+            electronPlatformName: 'win32', appOutDir: root, arch: 1,
+            packager: { appInfo: { productFilename: 'Table Viewer' } },
+        });
+        if (error === undefined) await expect(result).resolves.toBeUndefined();
+        else await expect(result).rejects.toThrow(error);
+    });
+
     it('rejects a helper built for the other Windows architecture', async () => {
         const root = await fixture(0xaa64);
         const { default: after_pack } = await load_after_pack();

@@ -2,7 +2,7 @@
 // every window while the package is rebuilt. The controller still owns every
 // check, the disk write, and host state; the worker only turns bytes and edits
 // into bytes.
-import { Worker } from 'node:worker_threads';
+import { Worker, type ResourceLimits } from 'node:worker_threads';
 import {
     run_xlsx_workbook_write_job,
     xlsx_workbook_write_error,
@@ -29,6 +29,8 @@ export interface WorkerXlsxWorkbookWriterOptions {
     /** Told when the worker could not run and the write ran in-process instead. */
     readonly on_fallback: (error: unknown) => void;
     readonly on_write?: (path: XlsxWorkbookWritePath) => void;
+    /** Node's defaults when absent. */
+    readonly resource_limits?: ResourceLimits;
 }
 
 /**
@@ -49,10 +51,13 @@ export function create_worker_xlsx_workbook_writer(
     return {
         async write(job) {
             if (job.raw.byteLength < options.min_worker_bytes) return in_process(job, 'inProcess');
-            const reply = await run_in_worker(options.worker_path, job).catch((error: unknown) => {
-                // The worker never answered: it could not start, load, or
-                // receive the job, or it died. `job.raw` was copied, not
-                // moved, so the same write can still run here.
+            const reply = await run_in_worker(options.worker_path, job, options.resource_limits).catch((error: unknown) => {
+                // Running out of memory there would only freeze, or crash,
+                // the main process here.
+                if ((error as { code?: unknown } | null)?.code === 'ERR_WORKER_OUT_OF_MEMORY') throw error;
+                // Otherwise the worker could not start, load, or receive the
+                // job, or it died. `job.raw` was copied, not moved, so the
+                // same write can still run here.
                 options.on_fallback(error);
                 return undefined;
             });
@@ -65,9 +70,13 @@ export function create_worker_xlsx_workbook_writer(
 }
 
 /** Resolves with the worker's one reply; rejects if it never gives one. */
-function run_in_worker(worker_path: string, job: XlsxWorkbookWriteJob): Promise<XlsxWorkbookWriteReply> {
+function run_in_worker(
+    worker_path: string,
+    job: XlsxWorkbookWriteJob,
+    resource_limits: ResourceLimits | undefined,
+): Promise<XlsxWorkbookWriteReply> {
     return new Promise((resolve, reject) => {
-        const worker = new Worker(worker_path);
+        const worker = new Worker(worker_path, resource_limits === undefined ? {} : { resourceLimits: resource_limits });
         // A write in flight must not keep a quitting app alive.
         worker.unref();
         let settled = false;

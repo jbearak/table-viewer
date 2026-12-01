@@ -124,9 +124,7 @@ export default async function after_pack(context) {
     }
 
     if (!await app_has_nonempty_file(resources, XLSX_WRITE_WORKER)) {
-        throw new Error(
-            `Packaged app is missing ${XLSX_WRITE_WORKER}; desktop/build.mjs builds it beside main.js.`,
-        );
+        missing.push(`${XLSX_WRITE_WORKER} (built beside main.js by desktop/build.mjs)`);
     }
 
     if (missing.length > 0) {

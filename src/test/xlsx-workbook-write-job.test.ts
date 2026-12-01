@@ -3,7 +3,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { simulate_process_restart_for_tests } from '../viewer-controller';
+import { profile_for, simulate_process_restart_for_tests } from '../viewer-controller';
+import { current_structural_basis } from '../structural-editing-capability';
+import { observe_xlsx_structure } from '../xlsx-structural-observation';
+import { content_digest } from '../content-digest';
+import type { PendingAppendedRow } from '../pending-changes';
 import type { ViewerHost } from '../host-ports';
 import type { PerFileState, WorksheetPendingEdits } from '../types';
 import { write_xlsx_workbook_cell_edits, XlsxStructuralRefusalError } from '../xlsx-package';
@@ -72,12 +76,6 @@ describe('an XLSX workbook write job', () => {
         expect(other).not.toBeInstanceOf(XlsxStructuralRefusalError);
         expect(other.message).toBe('bad');
     });
-
-    it('refuses a structure callback, which cannot cross a thread', () => {
-        expect(() => xlsx_workbook_write_job(new Uint8Array(), [], {
-            structure: { anchors: [], worksheets: [], onRestructured: () => {} },
-        })).toThrow('callback');
-    });
 });
 
 describe('a save whose workbook is written off the controller thread', () => {
@@ -124,6 +122,123 @@ describe('a save whose workbook is written off the controller thread', () => {
         expect(in_process.result).toMatchObject({ success: true });
         expect(Buffer.from(off_thread.bytes).equals(Buffer.from(in_process.bytes))).toBe(true);
         expect(Buffer.from(off_thread.bytes).equals(Buffer.from(raw))).toBe(false);
+    });
+
+    it('writes the same bytes as an in-process save: an inserted row, an appended row, and a cell edit', async () => {
+        const raw = representative_workbook({ calcChain: true });
+        const run = async (host: ViewerHost | undefined) => {
+            const viewer = await open_xlsx(raw, { state: HEADER_ON, ...(host ? { host } : {}) });
+            const insert = await viewer.insert({ requestId: 'insert', anchor: 4, side: 'after' });
+            await viewer.settle('insert', true);
+            const append = await viewer.append('append', 1);
+            await viewer.settle('append', true);
+            const rows: PendingAppendedRow[] = [
+                {
+                    id: insert.rowIds![0]!,
+                    origin: 'insert',
+                    cells: { 0: { value: 'Grape' }, 1: { value: '4' } },
+                    formatTemplateId: insert.formatTemplate!.id,
+                    createdOrder: 1,
+                },
+                {
+                    id: append.rowIds![0]!,
+                    cells: { 0: { value: 'Kiwi' } },
+                    formatTemplateId: append.formatTemplate!.id,
+                    createdOrder: 2,
+                },
+            ];
+            const result = await viewer.save([{
+                sheetIndex: 0,
+                structural: {
+                    formatTemplates: [insert.formatTemplate!, append.formatTemplate!]
+                        .filter((template, index, all) => all.findIndex((other) => other.id === template.id) === index),
+                    appendedRows: rows,
+                    appendBasis: append.appendBasis!,
+                    rowLayout: {
+                        runs: [
+                            { kind: 'source', start: 1, count: 4 },
+                            { kind: 'pending', ids: [insert.rowIds![0]!] },
+                            { kind: 'source', start: 5, count: 2 },
+                        ],
+                        removedSourceRows: [],
+                        discardedPendingRows: [],
+                    },
+                    structuralBasis: viewer.basis(0),
+                },
+                cells: { '3:1': { value: '70', base: '7' } },
+            }]);
+            const bytes = viewer.file.bytes;
+            viewer.dispose();
+            return { result, bytes };
+        };
+        const in_process = await run(undefined);
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+        const { host, jobs } = cloning_host();
+        const off_thread = await run(host);
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]!.structure?.worksheets[0]?.insertedRowFormats.size).toBe(1);
+        expect(jobs[0]!.structure?.worksheets[0]?.appendedRowFormats).toHaveLength(1);
+        expect(off_thread.result).toMatchObject({ success: true });
+        expect(in_process.result).toMatchObject({ success: true });
+        expect(Buffer.from(off_thread.bytes).equals(Buffer.from(in_process.bytes))).toBe(true);
+    });
+
+    it('writes the same bytes as an in-process plan: inserted columns with their formats', async () => {
+        const raw = representative_workbook();
+        const path = '/tmp/pending-columns.xlsx';
+        const profile = profile_for(path);
+        const source = await profile.build_source(raw, path, HEADER_ON);
+        const basis = current_structural_basis(
+            'xlsx',
+            { digest: content_digest(raw), xlsxStructure: observe_xlsx_structure(raw) },
+            source.meta().sheets[0]!,
+            0,
+        )!;
+        const { host, jobs } = cloning_host();
+        const plan = (writer?: ViewerHost['xlsxWorkbookWriter']) => profile.plan_save!({
+            source,
+            file_path: path,
+            ...(writer ? { xlsx_workbook_writer: writer } : {}),
+            worksheets: [{
+                sheet_index: 0,
+                edits: {},
+                wanted_bases: new Set(),
+                dirty_edits: {},
+                structural_changes: {
+                    formatTemplates: [],
+                    appendedRows: [],
+                    tailRemovals: [],
+                    conflicts: [],
+                    columnLayout: {
+                        columns: [
+                            { kind: 'source', sourceColumn: 0 },
+                            { kind: 'source', sourceColumn: 1 },
+                            { kind: 'pending', pendingColumnId: 'col-a' },
+                            { kind: 'source', sourceColumn: 2 },
+                            { kind: 'source', sourceColumn: 3 },
+                            { kind: 'source', sourceColumn: 4 },
+                            { kind: 'source', sourceColumn: 5 },
+                            { kind: 'pending', pendingColumnId: 'col-b' },
+                        ],
+                        removedSourceColumns: [],
+                        discardedPendingColumns: [],
+                    },
+                    pendingColumns: [
+                        { id: 'col-a', header: 'Discount', cells: { 's:2': { value: '0.1' } }, format: { kind: 'source', sourceColumn: 1 }, createdOrder: 1 },
+                        { id: 'col-b', header: 'Note', cells: { 's:1': { value: 'first' } }, format: { kind: 'default' }, createdOrder: 2 },
+                    ],
+                    structuralBasis: basis,
+                },
+            }],
+        });
+        const in_process = plan().produce(raw) as Uint8Array;
+        const off_thread = await plan(host.xlsxWorkbookWriter).produce(raw);
+        source.close();
+        expect(jobs).toHaveLength(1);
+        expect(jobs[0]!.structure?.worksheets[0]?.insertedColumnFormats.size).toBe(2);
+        expect(Buffer.from(off_thread).equals(Buffer.from(in_process))).toBe(true);
+        expect(Buffer.from(in_process).equals(Buffer.from(raw))).toBe(false);
     });
 
     it('reports a refusal from the writer as the in-process save does', async () => {
