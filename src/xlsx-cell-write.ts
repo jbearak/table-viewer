@@ -2113,7 +2113,9 @@ export function apply_cell_edits(
     options: XlsxWriteOptions,
     /**
      * The caller's `<f` summary of its source bytes. Used only while the
-     * writer still reads that same array, never after a rewrite.
+     * writer still reads that same array, never after a rewrite. Identity
+     * cannot see in-place writes, so the caller must not change those bytes
+     * during the call.
      */
     source_formula_tags?: FormulaTagSummary,
 ): Uint8Array | string {
