@@ -4,6 +4,7 @@ import {
     find_first_element,
     ignorable_end,
     ignorable_ranges,
+    index_of_bytes,
     scan_cells,
     scan_rows,
 } from '../ooxml-worksheet-scan';
@@ -114,7 +115,7 @@ describe('worksheet element bounds', () => {
         expect(find_first_element(xml, 'f')).toMatchObject({ start: close });
     });
 
-    it('finds the same ranges as a naive search over random bounded fragments', () => {
+    it('finds the same matches and ranges as a naive search over random bounded fragments', () => {
         const naive_index = (xml: Uint8Array, needle: string, from: number, to: number): number => {
             for (let at = from; at + needle.length <= to; at++) {
                 let match = true;
@@ -149,7 +150,8 @@ describe('worksheet element bounds', () => {
             }
             return out;
         };
-        const tokens = ['<!--', '-->', '<![CDATA[', ']]>', '<?', '?>', '<!', '<', '!', '?', '-', ']', '<row>', 'x'];
+        const tokens = ['<!--', '-->', '<![CDATA[', ']]>', '<?', '?>', '<!', '<', '!', '?', '-', ']', '<row>', 'x',
+            '????', '!!!!', '<c r="A1"><v>1</v></c>'.repeat(3)];
         let seed = 0x2545f491;
         const random = (limit: number): number => {
             seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
@@ -157,15 +159,34 @@ describe('worksheet element bounds', () => {
         };
         for (let sample = 0; sample < 5_000; sample++) {
             let text = '';
-            const count = random(16);
+            const count = random(24);
             for (let i = 0; i < count; i++) text += tokens[random(tokens.length)];
             const xml = Buffer.from(text, 'utf8');
             const from = random(xml.length + 1);
             const to = from + random(xml.length - from + 1);
+            for (const needle of ['<!--', '-->', '?', '</c', '<row']) {
+                expect(index_of_bytes(xml, needle, from, to), `${needle} in ${JSON.stringify(text)} [${from}, ${to})`)
+                    .toBe(naive_index(xml, needle, from, to));
+            }
             const ranges = ignorable_ranges(xml, from, to);
             const actual: Array<[number, number]> = [];
             for (let i = 0; i < ranges.length; i++) actual.push([ranges.start_at(i), ranges.end_at(i)]);
             expect(actual, `${JSON.stringify(text)} [${from}, ${to})`).toEqual(naive_ranges(xml, from, to));
+        }
+    });
+
+    it('finds a token at every offset around the JS search prefix', () => {
+        for (const needle of ['?', '</c']) {
+            for (let offset = 0; offset < 300; offset++) {
+                const xml = Buffer.from(`${'x'.repeat(offset)}${needle}xx`, 'ascii');
+                const end = offset + needle.length;
+                for (const from of [0, 1, offset, offset + 1]) {
+                    const expected = from <= offset ? offset : -1;
+                    expect(index_of_bytes(xml, needle, from), `${needle} ${offset} ${from}`).toBe(expected);
+                    expect(index_of_bytes(xml, needle, from, end), `${needle} ${offset} ${from} end`).toBe(expected);
+                    expect(index_of_bytes(xml, needle, from, end - 1)).toBe(-1);
+                }
+            }
         }
     });
 

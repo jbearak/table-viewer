@@ -33,13 +33,31 @@ function bytes_view(xml: Uint8Array): Buffer {
 
 const ASCII_NEEDLES = new Map<string, Buffer>();
 
-/** Native byte search for an ASCII XML token in `[from, to)`. */
+/**
+ * Bytes searched in JS before a native search. Most per-cell searches end
+ * within a few bytes, where the native call's fixed cost dominates.
+ */
+const JS_SEARCH_PREFIX = 128;
+
+/** Byte search for an ASCII XML token wholly inside `[from, to)`. */
 export function index_of_bytes(
     xml: Uint8Array,
     needle: string,
     from = 0,
     to = xml.length,
 ): number {
+    const last = Math.min(to, xml.length) - needle.length;
+    const prefix_end = Math.min(last + 1, from + JS_SEARCH_PREFIX);
+    const first = needle.charCodeAt(0);
+    search: for (let i = from; i < prefix_end; i++) {
+        if (xml[i] !== first) continue;
+        for (let j = 1; j < needle.length; j++) {
+            if (xml[i + j] !== needle.charCodeAt(j)) continue search;
+        }
+        return i;
+    }
+    if (prefix_end > last) return -1;
+    from = prefix_end;
     const source = bytes_view(xml);
     const bytes = to < source.length ? source.subarray(0, to) : source;
     if (needle.length === 1) return bytes.indexOf(needle.charCodeAt(0), from);
@@ -336,17 +354,21 @@ class CompactIgnorableRanges implements IgnorableRangeIndex {
  * search for `<!--` stops at every tag only to reject it. Searching for the
  * rest of the opener and checking the `<` before it skips the tags instead.
  * A single-byte probe first settles the common case, a range with no `!` or
- * `?` at all, without the setup cost of a multi-byte search.
+ * `?` at all, without the setup cost of a multi-byte search. After a miss,
+ * the rest of a run like `????` follows a `?` rather than a `<`, so it is
+ * stepped over here instead of costing one native search per byte.
  */
 function index_of_opener(xml: Uint8Array, open: string, from: number, to: number): number {
     let pos = index_of_bytes(xml, open[1], from + 1, to);
     if (pos === -1) return -1;
     const rest = open.slice(1);
+    const second = open.charCodeAt(1);
     while (true) {
         const at = index_of_bytes(xml, rest, pos, to);
         if (at === -1) return -1;
         if (xml[at - 1] === LESS_THAN) return at - 1;
         pos = at + 1;
+        while (pos < to && xml[pos] === second) pos++;
     }
 }
 
