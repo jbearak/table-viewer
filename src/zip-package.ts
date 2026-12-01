@@ -7,7 +7,14 @@ const MAX_EOCD_SEARCH = 0xffff + 22;
 const MAX_INFLATED_ENTRY_BYTES = 256 * 1024 * 1024;
 const MAX_TOTAL_INFLATED_BYTES = 512 * 1024 * 1024;
 const INFLATE_CHUNK_BYTES = 1024 * 1024;
+// Changed entries of 4 MiB or more use DEFLATE level 3; smaller ones keep level 5.
+// On Electron 43's zlib, level 3 took about two thirds of level 5's time on
+// worksheet XML (121 ms against 181 ms for the 57 MiB worksheet in the UN DESA
+// fixture) for an entry 11-16% larger. On prefixes of that worksheet below 4 MiB,
+// level 5 cost at most about 6 ms more, so small parts stay compact.
 const CHANGED_ENTRY_DEFLATE_LEVEL = 5;
+const LARGE_CHANGED_ENTRY_BYTES = 4 * 1024 * 1024;
+const LARGE_CHANGED_ENTRY_DEFLATE_LEVEL = 3;
 
 interface ZipEntry {
     readonly name: string;
@@ -388,7 +395,11 @@ export class ZipPackage {
             }
             const compressed = method === 0
                 ? content
-                : deflateRawSync(content, { level: CHANGED_ENTRY_DEFLATE_LEVEL });
+                : deflateRawSync(content, {
+                    level: content.length >= LARGE_CHANGED_ENTRY_BYTES
+                        ? LARGE_CHANGED_ENTRY_DEFLATE_LEVEL
+                        : CHANGED_ENTRY_DEFLATE_LEVEL,
+                });
             if (compressed.length > 0xffffffff) {
                 throw new ZipPackageError('ZIP entry exceeds classic ZIP limits');
             }

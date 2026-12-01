@@ -249,6 +249,37 @@ describe('lazy XLSX ZIP packages', () => {
         },
     );
 
+    it('deflates changed members of 4 MiB or more at level 3 and smaller ones at level 5', () => {
+        const rows: string[] = [];
+        for (let row = 1; rows.length < 100_000; row += 1) {
+            rows.push(`<row r="${row}"><c r="A${row}"><v>${(row * 7919) % 100_003}</v></c></row>`);
+        }
+        const xml = Buffer.from(rows.join(''));
+        const threshold = 4 * 1024 * 1024;
+        const large = xml.subarray(0, threshold);
+        const small = xml.subarray(0, threshold - 1);
+        const raw = readFileSync('src/test/fixtures/basic.xlsx');
+        const untouched = (bytes: Uint8Array) => {
+            const { local, data, compressed_size } = zip_member(bytes, 'xl/styles.xml');
+            return Buffer.from(bytes.subarray(local, data + compressed_size));
+        };
+        const zip = ZipPackage.open(raw);
+        zip.replace('/xl/worksheets/sheet1.xml', large);
+        zip.replace('/xl/worksheets/sheet2.xml', small);
+        const saved = zip.write();
+
+        // Boolean checks: a failing toEqual on megabyte buffers builds a huge diff.
+        const stored = (name: string) => Buffer.from(compressed_member(saved, name));
+        const large_level_3 = deflateRawSync(large, { level: 3 });
+        expect(large_level_3.equals(deflateRawSync(large, { level: 5 }))).toBe(false);
+        expect(stored('xl/worksheets/sheet1.xml').equals(large_level_3)).toBe(true);
+        expect(stored('xl/worksheets/sheet2.xml').equals(deflateRawSync(small, { level: 5 }))).toBe(true);
+        const reopened = ZipPackage.open(saved);
+        expect(large.equals(reopened.read('/xl/worksheets/sheet1.xml')!)).toBe(true);
+        expect(small.equals(reopened.read('/xl/worksheets/sheet2.xml')!)).toBe(true);
+        expect(untouched(saved)).toEqual(untouched(raw));
+    });
+
     it('rejects a malformed data descriptor', () => {
         const raw = single_member_zip({
             content: Buffer.from('malformed descriptor'),
