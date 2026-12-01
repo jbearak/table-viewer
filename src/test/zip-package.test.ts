@@ -270,8 +270,9 @@ describe('lazy XLSX ZIP packages', () => {
 
         // Boolean checks: a failing toEqual on megabyte buffers builds a huge diff.
         const stored = (name: string) => Buffer.from(compressed_member(saved, name));
-        expect(deflateRawSync(large, { level: 3 }).equals(deflateRawSync(large, { level: 5 }))).toBe(false);
-        expect(stored('xl/worksheets/sheet1.xml').equals(deflateRawSync(large, { level: 3 }))).toBe(true);
+        const large_level_3 = deflateRawSync(large, { level: 3 });
+        expect(large_level_3.equals(deflateRawSync(large, { level: 5 }))).toBe(false);
+        expect(stored('xl/worksheets/sheet1.xml').equals(large_level_3)).toBe(true);
         expect(stored('xl/worksheets/sheet2.xml').equals(deflateRawSync(small, { level: 5 }))).toBe(true);
         const reopened = ZipPackage.open(saved);
         expect(large.equals(reopened.read('/xl/worksheets/sheet1.xml')!)).toBe(true);

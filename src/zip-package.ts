@@ -10,8 +10,8 @@ const INFLATE_CHUNK_BYTES = 1024 * 1024;
 // Changed entries of 4 MiB or more use DEFLATE level 3; smaller ones keep level 5.
 // On Electron 43's zlib, level 3 took about two thirds of level 5's time on
 // worksheet XML (121 ms against 181 ms for the 57 MiB worksheet in the UN DESA
-// fixture) for an entry 11-16% larger. Below 4 MiB, level 5 costs at most about
-// 6 ms more, so small parts stay compact.
+// fixture) for an entry 11-16% larger. On prefixes of that worksheet below 4 MiB,
+// level 5 cost at most about 6 ms more, so small parts stay compact.
 const CHANGED_ENTRY_DEFLATE_LEVEL = 5;
 const LARGE_CHANGED_ENTRY_BYTES = 4 * 1024 * 1024;
 const LARGE_CHANGED_ENTRY_DEFLATE_LEVEL = 3;
