@@ -12,12 +12,14 @@ import { inflateRawSync } from 'node:zlib';
 
 const EDIT = 'packaged worker probe';
 
-/** Every worksheet part's XML, read through the ZIP central directory. */
-function worksheet_texts(zip) {
+/**
+ * One part's XML, read through the ZIP central directory. The probe's fixture
+ * (src/test/fixtures/basic.xlsx) keeps its first worksheet in sheet1.xml.
+ */
+function part_text(zip, part) {
     let end = zip.length - 22;
     while (end >= 0 && zip.readUInt32LE(end) !== 0x06054b50) end -= 1;
     if (end < 0) throw new Error('The written package has no ZIP directory.');
-    const texts = [];
     let entry = zip.readUInt32LE(end + 16);
     for (let index = 0; index < zip.readUInt16LE(end + 10); index += 1) {
         const method = zip.readUInt16LE(entry + 10);
@@ -25,14 +27,20 @@ function worksheet_texts(zip) {
         const name_length = zip.readUInt16LE(entry + 28);
         const name = zip.toString('utf8', entry + 46, entry + 46 + name_length);
         const local = zip.readUInt32LE(entry + 42);
-        if (/^xl\/worksheets\/[^/]+\.xml$/.test(name)) {
+        if (name === part) {
             const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
             const data = zip.subarray(start, start + size);
-            texts.push((method === 8 ? inflateRawSync(data) : data).toString('utf8'));
+            return (method === 8 ? inflateRawSync(data) : data).toString('utf8');
         }
         entry += 46 + name_length + zip.readUInt16LE(entry + 30) + zip.readUInt16LE(entry + 32);
     }
-    return texts;
+    return undefined;
+}
+
+/** The first worksheet's A1 cell holds the edit as inline text. */
+function a1_holds_edit(zip) {
+    const cell = /<c\b[^>]*\br="A1"[^>]*>([\s\S]*?)<\/c>/.exec(part_text(zip, 'xl/worksheets/sheet1.xml') ?? '');
+    return cell !== null && /<t\b[^>]*>([^<]*)<\/t>/.exec(cell[1])?.[1] === EDIT;
 }
 
 const [archive, fixture] = process.argv.slice(2);
@@ -50,7 +58,7 @@ worker.once('error', (error) => {
 worker.once('message', (reply) => {
     clearTimeout(timer);
     const bytes = reply.ok ? Buffer.from(reply.bytes) : undefined;
-    if (!bytes || !worksheet_texts(bytes).some((xml) => xml.includes(`>${EDIT}<`))) {
+    if (!bytes || !a1_holds_edit(bytes)) {
         console.error('The XLSX write worker did not write the edit:', reply.ok ? `${bytes?.length} bytes` : reply.failure);
         process.exit(1);
     }
