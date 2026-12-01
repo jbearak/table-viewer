@@ -31,8 +31,12 @@ export interface WorkerXlsxWorkbookWriterOptions {
     readonly on_write?: (path: XlsxWorkbookWritePath) => void;
 }
 
-/** Packages under 1 MiB are written in-process. */
-export const DEFAULT_MIN_WORKER_BYTES = 1024 * 1024;
+/**
+ * Packages under 64 KiB are written in-process. A worker job costs about
+ * 17 ms beyond the write itself (Electron 43, Apple silicon), about what an
+ * in-process write of a package this size takes.
+ */
+export const DEFAULT_MIN_WORKER_BYTES = 64 * 1024;
 
 export function create_worker_xlsx_workbook_writer(
     options: WorkerXlsxWorkbookWriterOptions,

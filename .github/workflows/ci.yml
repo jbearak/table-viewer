@@ -302,6 +302,11 @@ jobs:
           cmake --build dist/native-tests/windows-portable-update-helper --config Release --target windows-portable-update-helper-test portable-update-old-fixture portable-update-new-fixture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # The desktop app writes large XLSX workbooks on a worker thread that it
+      # starts by path; check the built worker runs on Windows too.
+      - name: XLSX write worker
+        run: npx vitest run desktop/test/xlsx-workbook-writer.test.ts
+
       - name: Portable update helper integration tests
         shell: pwsh
         env:
