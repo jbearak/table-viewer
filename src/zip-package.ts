@@ -1,4 +1,4 @@
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync, inflateRawSync } from 'node:zlib';
 
 const LOCAL_FILE_HEADER = 0x04034b50;
 const CENTRAL_FILE_HEADER = 0x02014b50;
@@ -72,55 +72,6 @@ function find_eocd(bytes: Uint8Array): number {
         if (offset + 22 + comment_length === bytes.length) return offset;
     }
     return -1;
-}
-
-const CRC_TABLES = (() => {
-    const tables: Uint32Array[] = [new Uint32Array(256)];
-    for (let n = 0; n < tables[0].length; n += 1) {
-        let value = n;
-        for (let bit = 0; bit < 8; bit += 1) {
-            value = (value & 1) !== 0 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-        }
-        tables[0][n] = value >>> 0;
-    }
-    for (let slice = 1; slice < 16; slice += 1) {
-        const table = new Uint32Array(256);
-        const previous = tables[slice - 1];
-        for (let n = 0; n < table.length; n += 1) {
-            const value = previous[n];
-            table[n] = (value >>> 8) ^ tables[0][value & 0xff];
-        }
-        tables.push(table);
-    }
-    return tables;
-})();
-
-function crc32(bytes: Uint8Array): number {
-    let value = 0xffffffff;
-    let offset = 0;
-    const sliced_end = bytes.length - 15;
-    while (offset < sliced_end) {
-        value = CRC_TABLES[15][bytes[offset++] ^ (value & 0xff)]
-            ^ CRC_TABLES[14][bytes[offset++] ^ ((value >>> 8) & 0xff)]
-            ^ CRC_TABLES[13][bytes[offset++] ^ ((value >>> 16) & 0xff)]
-            ^ CRC_TABLES[12][bytes[offset++] ^ (value >>> 24)]
-            ^ CRC_TABLES[11][bytes[offset++]]
-            ^ CRC_TABLES[10][bytes[offset++]]
-            ^ CRC_TABLES[9][bytes[offset++]]
-            ^ CRC_TABLES[8][bytes[offset++]]
-            ^ CRC_TABLES[7][bytes[offset++]]
-            ^ CRC_TABLES[6][bytes[offset++]]
-            ^ CRC_TABLES[5][bytes[offset++]]
-            ^ CRC_TABLES[4][bytes[offset++]]
-            ^ CRC_TABLES[3][bytes[offset++]]
-            ^ CRC_TABLES[2][bytes[offset++]]
-            ^ CRC_TABLES[1][bytes[offset++]]
-            ^ CRC_TABLES[0][bytes[offset++]];
-    }
-    while (offset < bytes.length) {
-        value = CRC_TABLES[0][(value ^ bytes[offset++]) & 0xff] ^ (value >>> 8);
-    }
-    return (value ^ 0xffffffff) >>> 0;
 }
 
 function concat(parts: readonly Uint8Array[], total_length: number): Uint8Array {
