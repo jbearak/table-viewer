@@ -224,9 +224,7 @@ describe('lazy XLSX ZIP packages', () => {
             .toEqual(Buffer.from('<new/>'));
     });
 
-    it('writes a replaced member with the standard CRC-32 in both headers', () => {
-        // 1,000 bytes: not a multiple of 16, so any blockwise path also
-        // checksums a tail.
+    it('writes an added member with the standard CRC-32 in both headers', () => {
         const content = Buffer.alloc(1000);
         for (let index = 0; index < content.length; index += 1) {
             content[index] = (index * 131 + 7) & 0xff;
