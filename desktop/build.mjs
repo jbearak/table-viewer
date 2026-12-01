@@ -45,7 +45,12 @@ await mkdir(out_dir, { recursive: true });
 // IPC rather than being built with its own copy.
 await build({
     ...node_common,
-    entryPoints: [join(desktop_dir, 'main', 'main.ts')],
+    // The XLSX write worker is loaded by path from main.js's directory
+    // (desktop/main/xlsx-workbook-writer.ts), so it must land beside it.
+    entryPoints: [
+        join(desktop_dir, 'main', 'main.ts'),
+        join(desktop_dir, 'main', 'xlsx-workbook-write-worker.ts'),
+    ],
     define: {
         __APP_VERSION__: JSON.stringify(version),
         __INSTALL_APP_UPDATES__: JSON.stringify(install_updates),

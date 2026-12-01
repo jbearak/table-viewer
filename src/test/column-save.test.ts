@@ -84,7 +84,7 @@ async function plan(
         }],
     };
     const result = plan_csv_save(input);
-    return { output: decoder.decode(result.produce(bytes)), result };
+    return { output: decoder.decode(result.produce(bytes) as Uint8Array), result };
 }
 
 describe('raw header fields', () => {

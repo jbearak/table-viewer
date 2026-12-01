@@ -79,7 +79,7 @@ async function plan(
         }],
     };
     const result = plan_csv_save(input);
-    return { bytes, output: decoder.decode(result.produce(bytes)), result };
+    return { bytes, output: decoder.decode(result.produce(bytes) as Uint8Array), result };
 }
 
 const APPEND_TEMPLATE = { id: 'plain', format: { kind: 'none' as const } };

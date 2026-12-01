@@ -36,6 +36,10 @@ import {
     type HistoryMenuState,
 } from './history-menu-model';
 import { create_desktop_ui_port, node_file_system_port } from './desktop-host-ports';
+import {
+    create_worker_xlsx_workbook_writer,
+    DEFAULT_MIN_WORKER_BYTES,
+} from './xlsx-workbook-writer';
 import type { DesktopConfigStore } from './desktop-config';
 import {
     create_viewer_panel,
@@ -65,6 +69,13 @@ import {
     next_window_bounds,
     type WindowSize,
 } from './window-geometry';
+
+// Stateless: each large save starts its own worker. Built beside main.js.
+const desktop_xlsx_workbook_writer = create_worker_xlsx_workbook_writer({
+    worker_path: path.join(__dirname, 'xlsx-workbook-write-worker.js'),
+    min_worker_bytes: DEFAULT_MIN_WORKER_BYTES,
+    on_fallback: (error) => console.error('The XLSX write worker failed; writing on the main thread', error),
+});
 
 const ERR_ABORTED = -3;
 
@@ -1634,6 +1645,7 @@ export class ViewerWindowManager {
             config: this.config_store.config_port(),
             refreshWatcherFactory: node_file_refresh_watcher_factory,
             gitLfs: node_git_lfs_port,
+            xlsxWorkbookWriter: desktop_xlsx_workbook_writer,
         };
     }
 }

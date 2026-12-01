@@ -286,6 +286,6 @@ describe('plan_csv_save window encoding', () => {
 
         expect(events).toEqual(['encode:0']);
         expect(encoder.texts).toEqual(['\r']);
-        expect(new TextDecoder().decode(plan.produce(new Uint8Array()))).toBe('\r');
+        expect(new TextDecoder().decode(plan.produce(new Uint8Array()) as Uint8Array)).toBe('\r');
     });
 });

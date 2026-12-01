@@ -59,11 +59,15 @@ import { prepare_csv_serializer, serialize_delimited_values } from './serialize-
 import {
     create_xlsx_formula_write_plan,
     capture_xlsx_append_row_format,
-    xlsx_append_style_dependency_fingerprint,
     write_xlsx_workbook_cell_edits,
+    xlsx_append_style_dependency_fingerprint,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
+import {
+    xlsx_workbook_write_job,
+    type XlsxWorkbookWriterPort,
+} from './xlsx-workbook-write-job';
 import {
     all_workbook_formula_cells_impact,
     assert_safe_workbook_formula_edits,
@@ -440,6 +444,8 @@ export interface SavePlanInput {
     readonly cached_formula_calculation?: (
         request: FormulaCalculationRequest,
     ) => readonly FormulaCalculationResult[] | undefined;
+    /** Where an xlsx plan writes the workbook; absent writes on this thread. */
+    readonly xlsx_workbook_writer?: XlsxWorkbookWriterPort;
 }
 
 export interface SavePlan {
@@ -469,8 +475,11 @@ export interface SavePlan {
      * digest. CSV ignores it — it re-serializes the whole file from the source.
      * xlsx splices into it, which is what makes the save `putexcel`-shaped:
      * every part it does not touch is copied through byte-for-byte.
+     *
+     * A promise means the bytes are being written off this thread; the caller
+     * must check the save is still current once it settles.
      */
-    produce(raw: Uint8Array): Uint8Array;
+    produce(raw: Uint8Array): Uint8Array | Promise<Uint8Array>;
 }
 
 /** Expected structural refusal, kept distinct from writer/programming failures. */
@@ -2075,10 +2084,14 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     );
                 }
             }
+            // A host writer may run on another thread, so it gets only plain data.
+            const write = (
+                options?: Parameters<typeof xlsx_workbook_write_job>[2],
+            ): Uint8Array | Promise<Uint8Array> => input.xlsx_workbook_writer === undefined
+                ? write_xlsx_workbook_cell_edits(raw, planned, options)
+                : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, options));
             if (!structural_save) {
-                return write_xlsx_workbook_cell_edits(
-                    raw,
-                    planned,
+                return write(
                     formula_write_plan || structured_column_renames.length > 0 ? {
                         ...(formula_write_plan ? { formulaWritePlan: formula_write_plan } : {}),
                         ...(structured_column_renames.length > 0
@@ -2087,23 +2100,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     } : undefined,
                 );
             }
-            try {
-                return write_xlsx_workbook_cell_edits(raw, planned, {
-                    structure: {
-                        anchors: anchor_inputs,
-                        worksheets: planned.flatMap(({ sheetIndex, structure }) => structure === undefined ? [] : [{
-                            sheetIndex,
-                            layout: structure.layout,
-                            insertedRowFormats: structure.insertedRowFormats,
-                            appendedRowFormats: structure.appendedRowFormats,
-                            insertedColumnFormats: structure.insertedColumnFormats,
-                        }]),
-                    },
-                    ...(structured_column_renames.length > 0
-                        ? { structuredColumnRenames: structured_column_renames }
-                        : {}),
-                });
-            } catch (error) {
+            const refuse_structure = (error: unknown): never => {
                 if (!(error instanceof XlsxStructuralRefusalError)) throw error;
                 // The refusal names the worksheet it is about; one outside the
                 // save (a formula on another sheet that reads a restructured
@@ -2118,6 +2115,26 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     error.message,
                     { pendingRowIds: [], tailRemovalIds: [] },
                 );
+            };
+            try {
+                const written = write({
+                    structure: {
+                        anchors: anchor_inputs,
+                        worksheets: planned.flatMap(({ sheetIndex, structure }) => structure === undefined ? [] : [{
+                            sheetIndex,
+                            layout: structure.layout,
+                            insertedRowFormats: structure.insertedRowFormats,
+                            appendedRowFormats: structure.appendedRowFormats,
+                            insertedColumnFormats: structure.insertedColumnFormats,
+                        }]),
+                    },
+                    ...(structured_column_renames.length > 0
+                        ? { structuredColumnRenames: structured_column_renames }
+                        : {}),
+                });
+                return written instanceof Uint8Array ? written : written.catch(refuse_structure);
+            } catch (error) {
+                return refuse_structure(error);
             }
         },
         receipt: Object.freeze({
@@ -13008,6 +13025,9 @@ export function attach_viewer(
                 file_path,
                 cached_formula_calculation: (request) =>
                     save_core.cached_formula_calculation(request),
+                ...(host.xlsxWorkbookWriter === undefined
+                    ? {}
+                    : { xlsx_workbook_writer: host.xlsxWorkbookWriter }),
                 worksheets: identity.worksheets.map((worksheet) => ({
                     sheet_index: worksheet.sheetIndex,
                     edits: worksheet.edits,
@@ -13226,10 +13246,23 @@ export function attach_viewer(
                 return;
             }
 
+            // A refresh that adopts other bytes from here on bumps this, even
+            // when they keep the size and mtime the final stat compares.
+            const verified_physical_revision = file_coordinator.authority().physicalRevision;
+
             // `current_raw` is now known to be the bytes this session parsed, so
             // it is the correct base for a splice as well as for the comparison
             // above. A CSV plan ignores it and re-serializes from the source.
-            saved_bytes = plan.produce(current_raw);
+            const produced = plan.produce(current_raw);
+            if (produced instanceof Uint8Array) {
+                saved_bytes = produced;
+            } else {
+                // Written off this thread: the save may have been superseded,
+                // released, or disposed meanwhile. A changed file is caught by
+                // the final stat below, as for every other wait before the write.
+                saved_bytes = await produced;
+                if (!save_may_continue(operation)) return;
+            }
             if (
                 save_receipt !== undefined
                 && save_receipt.appendedRows.length > 0
@@ -13403,6 +13436,7 @@ export function attach_viewer(
             if (
                 final_stat.mtime !== verified_stat.mtime
                 || final_stat.size !== verified_stat.size
+                || file_coordinator.authority().physicalRevision !== verified_physical_revision
             ) {
                 await refuse_as_external_change();
                 return;
