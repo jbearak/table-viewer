@@ -174,11 +174,6 @@ export interface XlsxWriteOptions {
     }[];
     /** Internal recursion guard after grouped formula follower caches are removed. */
     readonly formula_group_caches_invalidated?: boolean;
-    /**
-     * Internal: the caller's `<f` summary of its source bytes. Used only while
-     * the writer still reads that same array, never after a rewrite.
-     */
-    readonly source_formula_tags?: FormulaTagSummary;
 }
 
 /** Encode text for XML element content, such as a formula's `<f>`. */
@@ -2102,22 +2097,35 @@ export function apply_cell_edits(
     xml: Uint8Array,
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
+    source_formula_tags?: FormulaTagSummary,
 ): Uint8Array;
 export function apply_cell_edits(
     source: Uint8Array | string,
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
+    /**
+     * The caller's `<f` summary of its source bytes. Used only while the
+     * writer still reads that same array, never after a rewrite.
+     */
+    source_formula_tags?: FormulaTagSummary,
 ): Uint8Array | string {
     if (edits.length === 0) return source;
     const return_text = typeof source === 'string';
     const xml = return_text ? Buffer.from(source, 'utf8') : source;
-    const updated = apply_cell_edits_bytes(xml, canonical_edits(edits), options);
+    const updated = apply_cell_edits_bytes(
+        xml,
+        canonical_edits(edits),
+        options,
+        source_formula_tags,
+    );
     return return_text ? utf8_text(updated) : updated;
 }
 
 /** Grouped ranges of `xml`, reusing the caller's summary only for these same bytes. */
-function source_grouped_ranges(xml: Uint8Array, options: XlsxWriteOptions): GroupedRange[] {
-    const summary = options.source_formula_tags;
+function source_grouped_ranges(
+    xml: Uint8Array,
+    summary: FormulaTagSummary | undefined,
+): GroupedRange[] {
     return summary?.xml === xml ? summary.grouped_ranges : grouped_formula_ranges(xml);
 }
 
@@ -2125,6 +2133,7 @@ function apply_cell_edits_bytes(
     xml: Uint8Array,
     edits: readonly XlsxCellEdit[],
     options: XlsxWriteOptions,
+    source_formula_tags?: FormulaTagSummary,
 ): Uint8Array {
     const structure = scan_worksheet_structure(xml);
     const sheet_data = structure.sheet_data;
@@ -2160,7 +2169,7 @@ function apply_cell_edits_bytes(
             end: element_end,
             text: `${open_tag}</${sheet_data_name}>`,
         }]);
-        return apply_cell_edits_bytes(expanded, edits, options);
+        return apply_cell_edits_bytes(expanded, edits, options, source_formula_tags);
     }
 
     // Formula caches are rewritten as a separate streaming pass before cell
@@ -2205,7 +2214,7 @@ function apply_cell_edits_bytes(
                 ({ row, column, value }) => [`${row}:${column}`, value],
             ),
         );
-        const grouped_ranges = source_grouped_ranges(xml, options);
+        const grouped_ranges = source_grouped_ranges(xml, source_formula_tags);
         const rewritten = unplanned
             ? rewrite_formula_cached_values(
                 xml,
@@ -2226,7 +2235,7 @@ function apply_cell_edits_bytes(
             ...options,
             formula_result_invalidations: [],
             formula_group_caches_invalidated: true,
-        });
+        }, source_formula_tags);
     }
 
     // Group edits by row before scanning, so cell spans are retained only for
@@ -2258,7 +2267,7 @@ function apply_cell_edits_bytes(
             ({ row, column, value }) => [`${row}:${column}`, value],
         ),
     );
-    const grouped_ranges = source_grouped_ranges(xml, options);
+    const grouped_ranges = source_grouped_ranges(xml, source_formula_tags);
     const grouped_range_index = grouped_ranges.length > 0
         ? new GroupedFormulaKindIndex(grouped_ranges)
         : undefined;

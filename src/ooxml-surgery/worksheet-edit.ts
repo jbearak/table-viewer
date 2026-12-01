@@ -177,17 +177,15 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
         ? apply_row_changes(request.worksheet_xml, request.row_changes)
         : request.worksheet_xml;
     const content_changed = cell_edits.length > 0 || structurally_changed;
-    // One `<f` walk of the source answers both the writer's grouped-formula
-    // lookup and the formula count below. The writer reuses it only while it
-    // still reads these exact bytes.
-    const source_formulas = content_changed
+    // When the writer reads the source bytes, one `<f` walk answers both its
+    // grouped-formula lookup and the formula count below.
+    const source_formulas = cell_edits.length > 0 && structural_xml === request.worksheet_xml
         ? formula_tag_summary(request.worksheet_xml)
         : undefined;
+    const source_formula_count = source_formulas?.count
+        ?? (content_changed ? formula_count(request.worksheet_xml) : 0);
     let worksheet_xml = cell_edits.length > 0
-        ? apply_cell_edits(structural_xml, cell_edits, {
-            ...request.write_options,
-            source_formula_tags: source_formulas,
-        })
+        ? apply_cell_edits(structural_xml, cell_edits, request.write_options, source_formulas)
         : structural_xml;
     const invalidations = request.write_options.formula_result_invalidations ?? [];
     const structural_cache_targets = invalidations.length > 0
@@ -236,9 +234,9 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
     }
 
     // A source with no formulas cannot lose one, so its output needs no count.
-    const formula_removed = source_formulas !== undefined
-        && source_formulas.count > 0
-        && formula_count(worksheet_xml) < source_formulas.count;
+    const formula_removed = content_changed
+        && source_formula_count > 0
+        && formula_count(worksheet_xml) < source_formula_count;
     return {
         worksheet_xml,
         relationships_xml,

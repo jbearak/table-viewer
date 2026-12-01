@@ -104,6 +104,26 @@ describe('OOXML save scan reuse', () => {
         expect(scan_counts.rowScans).toBe(3);
     });
 
+    it('keeps prototype methods on caller write options', () => {
+        class WriteOptions {
+            readonly datemode = 0 as const;
+            readonly formula_result_invalidations = [];
+            is_date_style(): boolean {
+                return false;
+            }
+        }
+
+        const out = apply_worksheet_edits({
+            worksheet_xml: worksheet(FORMULA_ROWS),
+            relationships_xml: null,
+            cell_edits: [{ row: 0, col: 1, value: '2024-01-02' }],
+            write_options: new WriteOptions(),
+        });
+
+        // HEAD before the fix copied the options and lost `is_date_style`.
+        expect(Buffer.from(out.worksheet_xml).toString()).toContain('2024-01-02');
+    });
+
     it('still refuses an implied cell after a planned cache rewrite target', () => {
         const rows = `${FORMULA_ROWS}<row r="3"><c><v>1</v></c></row>`;
 
