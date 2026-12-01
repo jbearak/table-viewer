@@ -1720,7 +1720,18 @@ function rewrite_formula_cached_values(
     values: ReadonlyMap<string, string>,
     grouped_ranges = grouped_formula_ranges(xml),
 ): Uint8Array {
-    const rewrite = prepare_formula_cache_rewrite(xml, sheet_data, wanted, values, grouped_ranges);
+    return run_formula_cache_rewrite(
+        xml,
+        sheet_data,
+        prepare_formula_cache_rewrite(xml, sheet_data, wanted, values, grouped_ranges),
+    );
+}
+
+function run_formula_cache_rewrite(
+    xml: Uint8Array,
+    sheet_data: Span,
+    rewrite: FormulaCacheRewrite,
+): Uint8Array {
     if (rewrite.measure !== undefined) {
         scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, { on_cell: rewrite.measure });
     }
@@ -1729,22 +1740,19 @@ function rewrite_formula_cached_values(
 
 /**
  * Validate `xml` and measure its cache rewrite in one scan of the same bytes.
- * Validation's refusal still wins: an error from the rewrite's setup or
+ * Validation's refusal still wins: an error from `prepare` or the measuring
  * visitor is held until the scan finishes without one, as if the rewrite had
- * run after validation.
+ * been prepared and run after validation.
  */
 function validated_formula_cache_rewrite(
     xml: Uint8Array,
     structure: WorksheetStructure,
-    sheet_data: Span,
-    wanted: ReadonlySet<string>,
-    values: ReadonlyMap<string, string>,
-    grouped_ranges: readonly GroupedRange[],
+    prepare: () => FormulaCacheRewrite,
 ): Uint8Array {
     let failure: { readonly error: unknown } | undefined;
     let rewrite: FormulaCacheRewrite | undefined;
     try {
-        rewrite = prepare_formula_cache_rewrite(xml, sheet_data, wanted, values, grouped_ranges);
+        rewrite = prepare();
     } catch (error) {
         failure = { error };
     }
@@ -2190,47 +2198,42 @@ function apply_cell_edits_bytes(
         // the rewrite's measuring scan of these same bytes.
         const unplanned = options.formula_result_invalidations === undefined;
         if (unplanned) assert_writable_sheet_data(xml, structure);
-        const direct_invalidated_formula_keys = unplanned
-            ? new Set(compile_workbook_formula_graph([{
-                formulaDependencies: worksheet_formula_state(
-                    xml,
-                    sheet_data,
-                    options.sheet_name,
-                ).dependencies,
-            }]).invalidatedBy(edits.map((edit) => ({
-                sheetIndex: 0,
-                row: edit.row,
-                column: edit.col,
-            }))).forSheet(0).keys())
-            : new Set(options.formula_result_invalidations.map(
-                ({ row, column }) => `${row}:${column}`,
-            ));
-        // An edited cell's element is replaced whole below, which reads the date
-        // it holds now to fill a typed date's missing parts: leave its cache be.
-        for (const edit of edits) direct_invalidated_formula_keys.delete(`${edit.row}:${edit.col}`);
-        for (const key of grouped_formula_edit_keys) direct_invalidated_formula_keys.add(key);
-        const calculated_formula_results = new Map(
-            (options.formula_result_updates ?? []).map(
-                ({ row, column, value }) => [`${row}:${column}`, value],
-            ),
-        );
-        const grouped_ranges = source_grouped_ranges(xml, source_formula_tags);
-        const rewritten = unplanned
-            ? rewrite_formula_cached_values(
-                xml,
-                sheet_data,
-                direct_invalidated_formula_keys,
-                calculated_formula_results,
-                grouped_ranges,
-            )
-            : validated_formula_cache_rewrite(
-                xml,
-                structure,
-                sheet_data,
-                direct_invalidated_formula_keys,
-                calculated_formula_results,
-                grouped_ranges,
+        const prepare = (): FormulaCacheRewrite => {
+            const direct_invalidated_formula_keys = unplanned
+                ? new Set(compile_workbook_formula_graph([{
+                    formulaDependencies: worksheet_formula_state(
+                        xml,
+                        sheet_data,
+                        options.sheet_name,
+                    ).dependencies,
+                }]).invalidatedBy(edits.map((edit) => ({
+                    sheetIndex: 0,
+                    row: edit.row,
+                    column: edit.col,
+                }))).forSheet(0).keys())
+                : new Set((options.formula_result_invalidations ?? []).map(
+                    ({ row, column }) => `${row}:${column}`,
+                ));
+            // An edited cell's element is replaced whole below, which reads the date
+            // it holds now to fill a typed date's missing parts: leave its cache be.
+            for (const edit of edits) direct_invalidated_formula_keys.delete(`${edit.row}:${edit.col}`);
+            for (const key of grouped_formula_edit_keys) direct_invalidated_formula_keys.add(key);
+            const calculated_formula_results = new Map(
+                (options.formula_result_updates ?? []).map(
+                    ({ row, column, value }) => [`${row}:${column}`, value],
+                ),
             );
+            return prepare_formula_cache_rewrite(
+                xml,
+                sheet_data,
+                direct_invalidated_formula_keys,
+                calculated_formula_results,
+                source_grouped_ranges(xml, source_formula_tags),
+            );
+        };
+        const rewritten = unplanned
+            ? run_formula_cache_rewrite(xml, sheet_data, prepare())
+            : validated_formula_cache_rewrite(xml, structure, prepare);
         return apply_cell_edits_bytes(rewritten, edits, {
             ...options,
             formula_result_invalidations: [],

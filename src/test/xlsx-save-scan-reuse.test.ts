@@ -131,6 +131,27 @@ describe('OOXML save scan reuse', () => {
             .toThrow(OoxmlRefusalError);
     });
 
+    it('lets a refusal win over a failure preparing the planned rewrite', () => {
+        const rows = `${FORMULA_ROWS}<row r="3"><c><v>1</v></c></row>`;
+        const write_options = {
+            datemode: 0 as const,
+            is_date_style: () => false,
+            formula_result_invalidations: [{ row: 0, column: 0 }],
+            get formula_result_updates(): never {
+                throw new Error('updates unavailable');
+            },
+        };
+        const edit = (xml: Uint8Array) => apply_worksheet_edits({
+            worksheet_xml: xml,
+            relationships_xml: null,
+            cell_edits: [{ row: 0, col: 1, value: '3' }],
+            write_options,
+        });
+
+        expect(() => edit(worksheet(rows))).toThrow(OoxmlRefusalError);
+        expect(() => edit(worksheet(FORMULA_ROWS))).toThrow('updates unavailable');
+    });
+
     it('walks a formula-free source for <f> once and skips the output count', () => {
         const out = save(worksheet('<row r="1"><c r="A1"><v>1</v></c></row>'), []);
 
