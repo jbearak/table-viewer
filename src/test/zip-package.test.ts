@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { deflateRawSync } from 'node:zlib';
 import CFB from 'cfb';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parse_xlsx, worksheet_part_paths } from '../parse-xlsx';
 import { write_xlsx_cell_edits } from '../xlsx-package';
 import { ZipPackage } from '../zip-package';
@@ -352,5 +352,49 @@ describe('lazy XLSX ZIP packages', () => {
         put_u32(corrupt, first.local + 18, overlapping_size);
         put_u32(corrupt, first.local + 22, overlapping_size);
         expect(() => ZipPackage.open(corrupt)).toThrow('Overlapping ZIP entries');
+    });
+});
+
+describe('ZipPackage.open on overlapping local headers', () => {
+    it('rejects them before copying any local extra field', () => {
+        // Every local header claims a 65 000-byte extra field running over the
+        // headers after it. Copied one by one, the fields would cost
+        // entries × 65 000 bytes before the overlap check ran.
+        const entries = 200;
+        const stride = 40;
+        const extra = 65_000;
+        const locals_size = entries * stride + extra;
+        const central_entry_size = 46 + 5;
+        const raw = new Uint8Array(locals_size + entries * central_entry_size + 22);
+        const view = new DataView(raw.buffer);
+        let central = locals_size;
+        for (let index = 0; index < entries; index += 1) {
+            const name = Buffer.from(`e${String(index).padStart(4, '0')}`);
+            const local = index * stride;
+            view.setUint32(local, 0x04034b50, true);
+            view.setUint16(local + 26, name.length, true);
+            view.setUint16(local + 28, extra, true);
+            raw.set(name, local + 30);
+            view.setUint32(central, 0x02014b50, true);
+            view.setUint16(central + 28, name.length, true);
+            view.setUint32(central + 42, local, true);
+            raw.set(name, central + 46);
+            central += central_entry_size;
+        }
+        view.setUint32(central, 0x06054b50, true);
+        view.setUint16(central + 8, entries, true);
+        view.setUint16(central + 10, entries, true);
+        view.setUint32(central + 12, entries * central_entry_size, true);
+        view.setUint32(central + 16, locals_size, true);
+
+        const from = vi.spyOn(Uint8Array, 'from');
+        try {
+            expect(() => ZipPackage.open(raw)).toThrow('Overlapping ZIP entries');
+            const copied = from.mock.calls
+                .reduce((total, [source]) => total + ((source as ArrayLike<number>).length ?? 0), 0);
+            expect(copied).toBeLessThan(raw.length);
+        } finally {
+            from.mockRestore();
+        }
     });
 });
