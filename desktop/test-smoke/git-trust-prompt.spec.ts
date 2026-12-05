@@ -23,7 +23,7 @@ test.afterEach(async () => {
 
 test.skip(process.platform === 'win32', 'the git stub is a shell script');
 
-test('declining the prompt runs no git; accepting runs it', async () => {
+test('declining the prompt runs no git; accepting runs it and is remembered', async () => {
     const repo = path.join(user_data_dir, 'repo');
     fs.mkdirSync(repo);
     execFileSync('git', ['init', '-q', repo]);
@@ -35,12 +35,20 @@ test('declining the prompt runs no git; accepting runs it', async () => {
         '',
     ].join('\n'));
 
-    // A git stub first on PATH that records each run, then defers to the real one.
+    // A git stub first on PATH that records each run and defers to the real one,
+    // except that `git lfs` fails as a retryable network error, so the test does
+    // not depend on Git LFS being installed.
     const real_git = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
     const bin = path.join(user_data_dir, 'bin');
     fs.mkdirSync(bin);
     const runs = path.join(user_data_dir, 'git-runs.log');
-    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${runs}'\nexec '${real_git}' "$@"\n`);
+    fs.writeFileSync(path.join(bin, 'git'), [
+        '#!/bin/sh',
+        `echo "$*" >> '${runs}'`,
+        'if [ "$1" = lfs ]; then echo "batch request: connection refused" >&2; exit 2; fi',
+        `exec '${real_git}' "$@"`,
+        '',
+    ].join('\n'));
     fs.chmodSync(path.join(bin, 'git'), 0o755);
     const git_runs = () => (fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : []);
 
@@ -72,5 +80,16 @@ test('declining the prompt runs no git; accepting runs it', async () => {
     await answer_prompt_with(0);
     await page.getByRole('button', { name: 'Try again' }).click();
     await expect.poll(() => git_runs()[0], { timeout: 30_000 }).toBe('rev-parse --show-toplevel');
+    expect(await prompts()).toHaveLength(2);
+
+    // The download fails (there is no LFS remote); trying again runs git
+    // without asking, because this folder is now trusted.
+    const toplevel_runs = () => git_runs().filter((run) => run === 'rev-parse --show-toplevel').length;
+    await expect(page.locator('.lfs-banner')).not.toContainText('chose not to trust this folder', { timeout: 30_000 });
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible({ timeout: 30_000 });
+    expect(toplevel_runs()).toBe(1);
+    await answer_prompt_with(1);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect.poll(toplevel_runs, { timeout: 30_000 }).toBe(2);
     expect(await prompts()).toHaveLength(2);
 });

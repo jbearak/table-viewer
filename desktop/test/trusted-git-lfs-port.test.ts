@@ -33,7 +33,7 @@ describe('create_trusted_git_lfs_port', () => {
         const port = create_trusted_git_lfs_port(recording_inner(calls), async (directory) => {
             asked.push(directory);
             return false;
-        }, resolve_link);
+        }, new Set(), resolve_link);
 
         expect(await port.pull(resource(file))).toMatchObject({ type: 'failed', reason: 'failed' });
         expect(await port.smudge(resource(file), pointer)).toMatchObject({ type: 'failed', reason: 'failed' });
@@ -41,29 +41,41 @@ describe('create_trusted_git_lfs_port', () => {
         expect(asked).toEqual([real_dir, real_dir]);
     });
 
-    test('asks again for every operation and runs git in the approved real directory', async () => {
+    test('asks once per real directory and runs git there', async () => {
         const calls: string[] = [];
-        let prompts = 0;
-        const port = create_trusted_git_lfs_port(recording_inner(calls), async () => {
-            prompts += 1;
+        const asked: string[] = [];
+        const trusted = new Set<string>();
+        const confirm = async (directory: string) => {
+            asked.push(directory);
             return true;
-        }, resolve_link);
+        };
+        const port = create_trusted_git_lfs_port(recording_inner(calls), confirm, trusted, resolve_link);
 
         await port.pull(resource(file));
         await port.smudge(resource(file), pointer);
+        // The same folder reached under its real name, from another window's port.
+        const other_window = create_trusted_git_lfs_port(recording_inner(calls), confirm, trusted, resolve_link);
+        await other_window.pull(resource(path.join(real_dir, 'other.csv')));
+        // A different folder is asked about.
+        await port.pull(resource(path.resolve('/work/elsewhere/table.csv')));
 
-        expect(prompts).toBe(2);
+        expect(asked).toEqual([real_dir, path.resolve('/work/elsewhere')]);
         const real_file = path.join(real_dir, 'table.csv');
-        expect(calls).toEqual([`pull ${real_file}`, `smudge ${real_file}`]);
+        expect(calls).toEqual([
+            `pull ${real_file}`,
+            `smudge ${real_file}`,
+            `pull ${path.join(real_dir, 'other.csv')}`,
+            `pull ${path.resolve('/work/elsewhere/table.csv')}`,
+        ]);
     });
 
     test('a directory that cannot be resolved, or a failed prompt, runs no git', async () => {
         const calls: string[] = [];
-        const unresolvable = create_trusted_git_lfs_port(recording_inner(calls), async () => true, () => undefined);
+        const unresolvable = create_trusted_git_lfs_port(recording_inner(calls), async () => true, new Set(), () => undefined);
         expect(await unresolvable.pull(resource(file))).toMatchObject({ type: 'failed' });
         const throwing = create_trusted_git_lfs_port(recording_inner(calls), async () => {
             throw new Error('window closed');
-        }, resolve_link);
+        }, new Set(), resolve_link);
         expect(await throwing.pull(resource(file))).toMatchObject({ type: 'failed' });
         expect(calls).toEqual([]);
     });
