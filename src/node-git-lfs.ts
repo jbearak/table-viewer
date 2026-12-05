@@ -30,6 +30,7 @@ import type {
     GitLfsSmudgeOutcome,
 } from './host-ports';
 import { parse_git_lfs_pointer, type GitLfsPointer } from './git-lfs-pointer';
+import { current_git_executable } from './git-executable';
 import type { ResourceUriLike } from './resource-identity';
 
 /** Generous enough for a large object over a slow link, short enough that a
@@ -81,8 +82,20 @@ interface RunOptions {
  * so "git is missing" and "git said no" are handled on the same path.
  */
 function run_git({ cwd, args, stdin, maxStdout }: RunOptions): Promise<CommandResult> {
+    // An absolute path, never a bare `git`: see git-executable.ts for why the
+    // file's directory must not take part in the lookup.
+    const git = current_git_executable();
+    if (git === undefined) {
+        return Promise.resolve({
+            code: null,
+            stdout: new Uint8Array(0),
+            stderr: '',
+            overflowed: false,
+            spawnFailed: true,
+        });
+    }
     return new Promise((resolve) => {
-        const child = spawn('git', [...args], {
+        const child = spawn(git, [...args], {
             cwd,
             // No shell: argv is passed through verbatim, so a path containing
             // shell metacharacters is data rather than syntax.
