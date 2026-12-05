@@ -71,7 +71,6 @@ test('declining the prompt runs no git; accepting runs it', async () => {
 
     await answer_prompt_with(0);
     await page.getByRole('button', { name: 'Try again' }).click();
-    await expect.poll(() => git_runs().length, { timeout: 30_000 }).toBeGreaterThan(0);
-    expect(git_runs()[0]).toBe('rev-parse --show-toplevel');
+    await expect.poll(() => git_runs()[0], { timeout: 30_000 }).toBe('rev-parse --show-toplevel');
     expect(await prompts()).toHaveLength(2);
 });

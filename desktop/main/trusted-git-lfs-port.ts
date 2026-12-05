@@ -43,8 +43,10 @@ export type ConfirmGitTrust = (directory: string) => Promise<boolean>;
  * discovers its repository from the physical working directory, so trusting a
  * symlinked path under its lexical name could approve one repository and run
  * in another; passing the resolved path on keeps the approved directory and
- * the one git runs in the same even if a symlink changes while the prompt is
- * open. It is deliberately not the repository root: finding the repository
+ * the one git runs in the same when the opened path's symlink is re-pointed
+ * while the prompt is open. A process that can rename the approved directory
+ * itself could still swap it; that needs live local write access, which is
+ * outside what this guards against. It is deliberately not the repository root: finding the repository
  * git will use means re-implementing git's discovery (`.git` files,
  * `commondir`, invalid `HEAD`s, …), and the prompt only has to name where git
  * runs.

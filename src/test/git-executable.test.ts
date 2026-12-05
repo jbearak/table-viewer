@@ -62,7 +62,7 @@ describe('node_git_lfs_port', () => {
             directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-git-plant-'));
             const marker = path.join(directory, 'planted-git-ran');
             const planted = path.join(directory, 'git');
-            fs.writeFileSync(planted, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+            fs.writeFileSync(planted, `#!/bin/sh\n: > '${marker}'\nexit 1\n`);
             fs.chmodSync(planted, 0o755);
             const file = path.join(directory, 'data.csv');
             fs.writeFileSync(file, 'a\n');
