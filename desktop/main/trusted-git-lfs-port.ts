@@ -7,8 +7,7 @@
  * can each run an arbitrary program. A folder that came from an archive or a
  * download can carry such a config. VS Code covers this with Workspace Trust
  * (the extension does not run in Restricted Mode); the desktop app has no
- * equivalent, so it asks here, once per directory per session, before the
- * first git process starts.
+ * equivalent, so it asks here before every git operation.
  *
  * The settings cannot be neutralized with `-c` overrides instead: the port
  * relies on the user's real credential helper and ssh setup, and the set of
@@ -16,97 +15,69 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { GitLfsPort } from '../../src/host-ports';
+import type { GitLfsPort, GitLfsResolveOutcome } from '../../src/host-ports';
 import type { ResourceUriLike } from '../../src/resource-identity';
 
 const DECLINED_DETAIL = 'Git was not run, because you chose not to trust this folder.';
 
-/**
- * The directory git will run in, as the OS will resolve it: git discovers its
- * repository from the physical working directory, so a symlinked path must
- * not be trusted under its lexical name.
- *
- * Deliberately not the repository root. Finding the repository git will use
- * means re-implementing git's discovery (`.git` files, `commondir`, invalid
- * `HEAD`s, ceiling directories, …), and any gap lets one approval cover a
- * different repository. Keying on the exact directory needs none of that:
- * another directory, even in the same repository, is simply asked about again.
- */
-export function trust_key_for_directory(directory: string): string {
+/** The real path of `directory`, or undefined when it cannot be resolved. */
+function real_directory(directory: string): string | undefined {
     try {
         return fs.realpathSync.native(directory);
     } catch {
-        return directory;
+        return undefined;
     }
 }
 
 /** Asks the user whether git may run in `directory`. */
 export type ConfirmGitTrust = (directory: string) => Promise<boolean>;
 
-export interface GitTrustGate {
-    /** Resolves true when git may run for a file in `directory`, asking
-     *  through `confirm` if that directory is not trusted yet. */
-    allow(directory: string, confirm: ConfirmGitTrust): Promise<boolean>;
-}
-
 /**
- * One gate per app: a directory trusted from one window is trusted in every
- * window for the rest of the session, and concurrent requests for the same
- * directory (a compare resolving both sides) share one prompt.
+ * `inner` with every operation behind a prompt naming the directory git will
+ * run in.
+ *
+ * Asked on every operation, never remembered: a folder replaced at the same
+ * path (a re-extracted archive) must not inherit an earlier approval.
+ *
+ * The directory is the real path, and it is also what git is given. Git
+ * discovers its repository from the physical working directory, so trusting a
+ * symlinked path under its lexical name could approve one repository and run
+ * in another; passing the resolved path on keeps the approved directory and
+ * the one git runs in the same even if a symlink changes while the prompt is
+ * open. It is deliberately not the repository root: finding the repository
+ * git will use means re-implementing git's discovery (`.git` files,
+ * `commondir`, invalid `HEAD`s, …), and the prompt only has to name where git
+ * runs.
  */
-export function create_git_trust_gate(
-    key_of: (directory: string) => string = trust_key_for_directory,
-): GitTrustGate {
-    const trusted = new Set<string>();
-    const pending = new Map<string, Promise<boolean>>();
-    return {
-        allow(directory, confirm) {
-            const key = key_of(directory);
-            if (trusted.has(key)) return Promise.resolve(true);
-            const existing = pending.get(key);
-            if (existing) return existing;
-            const asked = confirm(key)
-                .catch(() => false)
-                .then((allowed) => {
-                    if (allowed) trusted.add(key);
-                    return allowed;
-                })
-                .finally(() => pending.delete(key));
-            pending.set(key, asked);
-            return asked;
-        },
-    };
-}
-
-function directory_of(resource: ResourceUriLike): string | undefined {
-    const candidate = resource.fsPath;
-    return typeof candidate === 'string' && path.isAbsolute(candidate)
-        ? path.dirname(candidate)
-        : undefined;
-}
-
-/** `inner` with every operation behind `gate`. */
 export function create_trusted_git_lfs_port(
     inner: GitLfsPort,
-    gate: GitTrustGate,
     confirm: ConfirmGitTrust,
+    resolve_directory: (directory: string) => string | undefined = real_directory,
 ): GitLfsPort {
+    /** `resource` re-rooted at its approved real directory, or the outcome to
+     *  report instead of running git. */
+    const approve = async (
+        resource: ResourceUriLike,
+    ): Promise<{ readonly resource: ResourceUriLike } | { readonly refused: GitLfsResolveOutcome & { type: 'failed' } }> => {
+        const file_path = resource.fsPath;
+        // A path the inner port cannot use as a cwd is refused there, without
+        // spawning anything, so there is nothing to ask about.
+        if (typeof file_path !== 'string' || !path.isAbsolute(file_path)) return { resource };
+        const directory = resolve_directory(path.dirname(file_path));
+        if (directory === undefined) return { refused: { type: 'failed', reason: 'notARepository' } };
+        const allowed = await confirm(directory).catch(() => false);
+        if (!allowed) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
+        const real_file = path.join(directory, path.basename(file_path));
+        return { resource: { ...resource, path: real_file, fsPath: real_file } };
+    };
     return {
         async pull(resource) {
-            const directory = directory_of(resource);
-            // A path the inner port cannot use as a cwd is refused there,
-            // without spawning anything, so there is nothing to ask about.
-            if (directory !== undefined && !await gate.allow(directory, confirm)) {
-                return { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL };
-            }
-            return inner.pull(resource);
+            const approved = await approve(resource);
+            return 'refused' in approved ? approved.refused : inner.pull(approved.resource);
         },
         async smudge(resource, pointer) {
-            const directory = directory_of(resource);
-            if (directory !== undefined && !await gate.allow(directory, confirm)) {
-                return { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL };
-            }
-            return inner.smudge(resource, pointer);
+            const approved = await approve(resource);
+            return 'refused' in approved ? approved.refused : inner.smudge(approved.resource, pointer);
         },
     };
 }

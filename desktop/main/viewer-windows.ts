@@ -30,7 +30,7 @@ import {
 import { canonical_file_key } from '../../src/resource-identity';
 import { node_file_refresh_watcher_factory } from '../../src/node-file-refresh-watcher';
 import { node_git_lfs_port } from '../../src/node-git-lfs';
-import { create_git_trust_gate, create_trusted_git_lfs_port } from './trusted-git-lfs-port';
+import { create_trusted_git_lfs_port } from './trusted-git-lfs-port';
 import type { HostMessage, WebviewMessage } from '../../src/types';
 import {
     sanitized_history_menu_state,
@@ -415,9 +415,6 @@ export class ViewerWindowManager {
     /** Set once shutdown has begun (see `stop_admission`). No new viewer may be
      *  attached to the state backend after that point. */
     private admitting = true;
-    /** Directories the user has allowed git to run in this session, shared
-     *  by every window (see trusted-git-lfs-port.ts). */
-    private readonly git_trust = create_git_trust_gate();
 
     constructor(
         private readonly state_store: AuthorityFileStateStore,
@@ -1648,14 +1645,14 @@ export class ViewerWindowManager {
             }),
             config: this.config_store.config_port(),
             refreshWatcherFactory: node_file_refresh_watcher_factory,
-            gitLfs: create_trusted_git_lfs_port(node_git_lfs_port, this.git_trust, async (directory) => {
+            gitLfs: create_trusted_git_lfs_port(node_git_lfs_port, async (directory) => {
                 const { response } = await message_box({
                     type: 'warning',
                     message: 'Run Git in this folder?',
                     detail: `Downloading the contents runs Git in ${directory}, using the settings of the repository that contains it. `
                         + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from.',
                     buttons: ['Run Git', 'Cancel'],
-                    // Cancel on Enter: approving is remembered for the session.
+                    // Cancel on Enter: running Git is the step that needs a deliberate choice.
                     defaultId: 1,
                     cancelId: 1,
                     noLink: true,
