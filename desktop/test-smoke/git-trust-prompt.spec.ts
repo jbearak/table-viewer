@@ -35,12 +35,20 @@ test('declining the prompt runs no git; accepting runs it and is remembered', as
         '',
     ].join('\n'));
 
-    // A git stub first on PATH that records each run, then defers to the real one.
+    // A git stub first on PATH that records each run and defers to the real one,
+    // except that `git lfs` fails as a retryable network error, so the test does
+    // not depend on Git LFS being installed.
     const real_git = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
     const bin = path.join(user_data_dir, 'bin');
     fs.mkdirSync(bin);
     const runs = path.join(user_data_dir, 'git-runs.log');
-    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${runs}'\nexec '${real_git}' "$@"\n`);
+    fs.writeFileSync(path.join(bin, 'git'), [
+        '#!/bin/sh',
+        `echo "$*" >> '${runs}'`,
+        'if [ "$1" = lfs ]; then echo "batch request: connection refused" >&2; exit 2; fi',
+        `exec '${real_git}' "$@"`,
+        '',
+    ].join('\n'));
     fs.chmodSync(path.join(bin, 'git'), 0o755);
     const git_runs = () => (fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : []);
 

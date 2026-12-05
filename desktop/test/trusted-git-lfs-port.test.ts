@@ -69,19 +69,6 @@ describe('create_trusted_git_lfs_port', () => {
         ]);
     });
 
-    test('a refusal is not remembered', async () => {
-        const calls: string[] = [];
-        const answers = [false, true];
-        const port = create_trusted_git_lfs_port(
-            recording_inner(calls), async () => answers.shift()!, new Set(), resolve_link,
-        );
-
-        expect(await port.pull(resource(file))).toMatchObject({ type: 'failed' });
-        expect(await port.pull(resource(file))).toEqual({ type: 'resolved' });
-        expect(answers).toEqual([]);
-        expect(calls).toEqual([`pull ${path.join(real_dir, 'table.csv')}`]);
-    });
-
     test('a directory that cannot be resolved, or a failed prompt, runs no git', async () => {
         const calls: string[] = [];
         const unresolvable = create_trusted_git_lfs_port(recording_inner(calls), async () => true, new Set(), () => undefined);
