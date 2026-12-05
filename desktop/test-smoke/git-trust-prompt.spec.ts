@@ -65,7 +65,7 @@ test('declining the prompt runs no git; accepting runs it', async () => {
 
     await answer_prompt_with(1);
     await page.getByRole('button', { name: 'Download contents' }).click();
-    await expect(page.locator('.lfs-banner')).toContainText('chose not to trust this repository');
+    await expect(page.locator('.lfs-banner')).toContainText('chose not to trust this folder');
     expect(await prompts()).toEqual([expect.stringContaining(`runs Git in ${fs.realpathSync(repo)}`)]);
     expect(git_runs()).toEqual([]);
 

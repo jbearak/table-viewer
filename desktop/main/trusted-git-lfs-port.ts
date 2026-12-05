@@ -1,5 +1,5 @@
 /**
- * Asks before Git runs in a repository the user has not vouched for.
+ * Asks before Git runs in a directory the user has not vouched for.
  *
  * Downloading LFS contents runs `git` inside the opened file's repository, and
  * git honours that repository's own `.git/config`: `core.fsmonitor`,
@@ -7,7 +7,7 @@
  * can each run an arbitrary program. A folder that came from an archive or a
  * download can carry such a config. VS Code covers this with Workspace Trust
  * (the extension does not run in Restricted Mode); the desktop app has no
- * equivalent, so it asks here, once per repository per session, before the
+ * equivalent, so it asks here, once per directory per session, before the
  * first git process starts.
  *
  * The settings cannot be neutralized with `-c` overrides instead: the port
@@ -19,93 +19,60 @@ import * as path from 'node:path';
 import type { GitLfsPort } from '../../src/host-ports';
 import type { ResourceUriLike } from '../../src/resource-identity';
 
-const DECLINED_DETAIL = 'Git was not run, because you chose not to trust this repository.';
+const DECLINED_DETAIL = 'Git was not run, because you chose not to trust this folder.';
 
 /**
- * The repository git will find from `directory`: the nearest ancestor of its
- * real path holding a `.git` file (worktrees, submodules) or a `.git`
- * directory with `HEAD`, `objects` and `refs`, as git requires; or the real
- * directory itself when there is none. Found without running git, which is
- * the point.
+ * The directory git will run in, as the OS will resolve it: git discovers its
+ * repository from the physical working directory, so a symlinked path must
+ * not be trusted under its lexical name.
  *
- * The real path, because git discovers from the physical working directory:
- * walking a symlinked path's lexical parents could name (and reuse the trust
- * of) a different repository than the one whose config git then loads. The
- * same checks git applies, so an empty decoy `.git` cannot stand in for a
- * parent repository git would actually use.
+ * Deliberately not the repository root. Finding the repository git will use
+ * means re-implementing git's discovery (`.git` files, `commondir`, invalid
+ * `HEAD`s, ceiling directories, …), and any gap lets one approval cover a
+ * different repository. Keying on the exact directory needs none of that:
+ * another directory, even in the same repository, is simply asked about again.
  */
-export type EntryKind = 'file' | 'directory' | undefined;
-
-export function repository_root_for_prompt(
-    directory: string,
-    kind_of: (candidate: string) => EntryKind = entry_kind,
-    real_path: (candidate: string) => string = real_path_or_self,
-): string {
-    const start = real_path(directory);
-    let current = start;
-    for (;;) {
-        const dot_git = path.join(current, '.git');
-        const kind = kind_of(dot_git);
-        if (kind === 'file' || (kind === 'directory'
-            && ['HEAD', 'objects', 'refs'].every((name) => kind_of(path.join(dot_git, name)) !== undefined))) {
-            return current;
-        }
-        const parent = path.dirname(current);
-        if (parent === current) return start;
-        current = parent;
-    }
-}
-
-function entry_kind(candidate: string): EntryKind {
+export function trust_key_for_directory(directory: string): string {
     try {
-        const stat = fs.statSync(candidate);
-        return stat.isDirectory() ? 'directory' : 'file';
+        return fs.realpathSync.native(directory);
     } catch {
-        return undefined;
+        return directory;
     }
 }
 
-function real_path_or_self(candidate: string): string {
-    try {
-        return fs.realpathSync.native(candidate);
-    } catch {
-        return candidate;
-    }
-}
-
-/** Asks the user whether git may run in `repository`. */
-export type ConfirmGitTrust = (repository: string) => Promise<boolean>;
+/** Asks the user whether git may run in `directory`. */
+export type ConfirmGitTrust = (directory: string) => Promise<boolean>;
 
 export interface GitTrustGate {
     /** Resolves true when git may run for a file in `directory`, asking
-     *  through `confirm` if the repository is not trusted yet. */
+     *  through `confirm` if that directory is not trusted yet. */
     allow(directory: string, confirm: ConfirmGitTrust): Promise<boolean>;
 }
 
 /**
- * One gate per app: a repository trusted from one window is trusted in every
+ * One gate per app: a directory trusted from one window is trusted in every
  * window for the rest of the session, and concurrent requests for the same
- * repository (a compare resolving both sides) share one prompt.
+ * directory (a compare resolving both sides) share one prompt.
  */
 export function create_git_trust_gate(
-    root_of: (directory: string) => string = repository_root_for_prompt,
+    key_of: (directory: string) => string = trust_key_for_directory,
 ): GitTrustGate {
     const trusted = new Set<string>();
     const pending = new Map<string, Promise<boolean>>();
     return {
         allow(directory, confirm) {
-            const root = root_of(directory);
-            if (trusted.has(root)) return Promise.resolve(true);
-            const existing = pending.get(root);
+            const key = key_of(directory);
+            if (trusted.has(key)) return Promise.resolve(true);
+            const existing = pending.get(key);
             if (existing) return existing;
-            const asked = confirm(root)
+            const asked = confirm(key)
                 .catch(() => false)
                 .then((allowed) => {
-                    if (allowed) trusted.add(root);
+                    if (allowed) trusted.add(key);
                     return allowed;
                 })
-                .finally(() => pending.delete(root));
-            pending.set(root, asked);
+                .finally(() => pending.delete(key));
+            pending.set(key, asked);
             return asked;
         },
     };
