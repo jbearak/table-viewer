@@ -274,11 +274,11 @@
     "package": "vsce package --no-dependencies"
   },
   "dependencies": {
-    "@jbearak/dta-parser": "^4.0.0",
+    "@jbearak/dta-parser": "^4.0.1",
     "canvas-hypertxt": "^1.0.3",
     "cfb": "^1.2.2",
     "electron-updater": "6.8.9",
-    "pqparser": "https://github.com/jbearak/pqparser/releases/download/v0.0.3/pqparser-0.0.3.tgz",
+    "pqparser": "https://github.com/jbearak/pqparser/releases/download/v0.0.4/pqparser-0.0.4.tgz",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "ssf": "^0.11.2"
