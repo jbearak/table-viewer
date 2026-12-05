@@ -181,7 +181,12 @@ export function is_self_closing(xml: string, start: number, tag_end: number): bo
  */
 export function iter_elements(xml: string, tag: string, cb: (open_tag: string, inner: string) => void): void {
     const open = `<${tag}`;
+    const close = `</${tag}>`;
     let pos = 0;
+    // A closing tag missing after one point is missing after every later
+    // point too. Remembering that keeps a part full of unclosed elements from
+    // rescanning to its end for each one, which was quadratic in its size.
+    let closes_exhausted = false;
     while (true) {
         const start = xml.indexOf(open, pos);
         if (start === -1) break;
@@ -203,9 +208,9 @@ export function iter_elements(xml: string, tag: string, cb: (open_tag: string, i
             cb(open_tag, '');
             pos = tag_end + 1;
         } else {
-            const close = `</${tag}>`;
-            const close_pos = xml.indexOf(close, tag_end);
+            const close_pos = closes_exhausted ? -1 : xml.indexOf(close, tag_end);
             if (close_pos === -1) {
+                closes_exhausted = true;
                 pos = tag_end + 1;
                 continue;
             }
@@ -291,7 +296,10 @@ export function iter_elements_markup(
         return;
     }
     const open = `<${tag}`;
+    const close = `</${tag}>`;
     let pos = 0;
+    // As in iter_elements: no live close after one point means none later.
+    let closes_exhausted = false;
     while (true) {
         const start = xml.indexOf(open, pos);
         if (start === -1) return;
@@ -314,9 +322,9 @@ export function iter_elements_markup(
             pos = tag_end + 1;
             continue;
         }
-        const close = `</${tag}>`;
-        const close_pos = index_of_markup_in(xml, close, tag_end, ranges);
+        const close_pos = closes_exhausted ? -1 : index_of_markup_in(xml, close, tag_end, ranges);
         if (close_pos === -1) {
+            closes_exhausted = true;
             pos = tag_end + 1;
             continue;
         }
