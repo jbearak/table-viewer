@@ -28,13 +28,40 @@ function recording_inner(calls: string[]): GitLfsPort {
 }
 
 describe('repository_root_for_prompt', () => {
-    test('walks up to the nearest .git without running git', () => {
-        const exists = (candidate: string) => candidate === path.join(repo, '.git');
-        expect(repository_root_for_prompt(path.dirname(file), exists)).toBe(repo);
+    const same = (candidate: string) => candidate;
+    const tree = (entries: Record<string, 'file' | 'directory'>) =>
+        (candidate: string) => entries[candidate];
+    const dot_git = path.join(repo, '.git');
+    const valid_repo = {
+        [dot_git]: 'directory' as const,
+        [path.join(dot_git, 'HEAD')]: 'file' as const,
+        [path.join(dot_git, 'objects')]: 'directory' as const,
+        [path.join(dot_git, 'refs')]: 'directory' as const,
+    };
+
+    test('walks up to the nearest repository without running git', () => {
+        expect(repository_root_for_prompt(path.dirname(file), tree(valid_repo), same)).toBe(repo);
     });
 
-    test('falls back to the directory itself outside any repository', () => {
-        expect(repository_root_for_prompt(path.dirname(file), () => false)).toBe(path.dirname(file));
+    test('a .git file (worktree or submodule) marks a repository', () => {
+        const sub = path.join(repo, 'data');
+        expect(repository_root_for_prompt(sub, tree({ [path.join(sub, '.git')]: 'file' }), same)).toBe(sub);
+    });
+
+    test('an empty decoy .git directory does not hide the repository git would use', () => {
+        const sub = path.join(repo, 'data');
+        const decoy = { ...valid_repo, [path.join(sub, '.git')]: 'directory' as const };
+        expect(repository_root_for_prompt(sub, tree(decoy), same)).toBe(repo);
+    });
+
+    test('walks from the real path, as git does', () => {
+        const link = path.resolve('/elsewhere/link');
+        const real = (candidate: string) => (candidate === link ? path.dirname(file) : candidate);
+        expect(repository_root_for_prompt(link, tree(valid_repo), real)).toBe(repo);
+    });
+
+    test('falls back to the real directory itself outside any repository', () => {
+        expect(repository_root_for_prompt(path.dirname(file), () => undefined, same)).toBe(path.dirname(file));
     });
 });
 

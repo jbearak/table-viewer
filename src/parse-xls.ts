@@ -954,10 +954,13 @@ const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe
 function open_workbook(buffer: Buffer): OpenedWorkbook {
     const warnings: string[] = [];
 
-    // An .xls is an OLE Compound File. cfb also accepts ZIP and MAD input and
-    // inflates every ZIP entry up front, outside this module's limits, so
-    // anything without the OLE signature is refused before cfb sees it.
-    if (buffer.length < OLE_SIGNATURE.length || !buffer.subarray(0, OLE_SIGNATURE.length).equals(OLE_SIGNATURE)) {
+    // An .xls is an OLE Compound File. cfb also accepts ZIP and MAD input, and
+    // takes its ZIP path for an OLE header claiming version 0, inflating every
+    // ZIP entry up front, outside this module's limits. So only a full OLE
+    // header with major version 3 or 4 reaches cfb.
+    if (buffer.length < 512
+        || !buffer.subarray(0, OLE_SIGNATURE.length).equals(OLE_SIGNATURE)
+        || ![3, 4].includes(buffer.readUInt16LE(26))) {
         throw new Error('Not a valid .xls file');
     }
     let cfb_file: ReturnType<typeof CFB.read>;

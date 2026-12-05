@@ -1655,7 +1655,8 @@ export class ViewerWindowManager {
                     detail: `Downloading the contents runs Git in ${repository}, using that repository's own settings. `
                         + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from.',
                     buttons: ['Run Git', 'Cancel'],
-                    defaultId: 0,
+                    // Cancel on Enter: approving is remembered for the session.
+                    defaultId: 1,
                     cancelId: 1,
                     noLink: true,
                 });

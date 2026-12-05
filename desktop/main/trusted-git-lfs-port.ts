@@ -22,20 +22,54 @@ import type { ResourceUriLike } from '../../src/resource-identity';
 const DECLINED_DETAIL = 'Git was not run, because you chose not to trust this repository.';
 
 /**
- * The nearest ancestor of `directory` holding a `.git` entry (directory, or
- * file for worktrees and submodules), or `directory` itself when there is
- * none. Found without running git, which is the point.
+ * The repository git will find from `directory`: the nearest ancestor of its
+ * real path holding a `.git` file (worktrees, submodules) or a `.git`
+ * directory with `HEAD`, `objects` and `refs`, as git requires; or the real
+ * directory itself when there is none. Found without running git, which is
+ * the point.
+ *
+ * The real path, because git discovers from the physical working directory:
+ * walking a symlinked path's lexical parents could name (and reuse the trust
+ * of) a different repository than the one whose config git then loads. The
+ * same checks git applies, so an empty decoy `.git` cannot stand in for a
+ * parent repository git would actually use.
  */
+export type EntryKind = 'file' | 'directory' | undefined;
+
 export function repository_root_for_prompt(
     directory: string,
-    exists: (candidate: string) => boolean = fs.existsSync,
+    kind_of: (candidate: string) => EntryKind = entry_kind,
+    real_path: (candidate: string) => string = real_path_or_self,
 ): string {
-    let current = directory;
+    const start = real_path(directory);
+    let current = start;
     for (;;) {
-        if (exists(path.join(current, '.git'))) return current;
+        const dot_git = path.join(current, '.git');
+        const kind = kind_of(dot_git);
+        if (kind === 'file' || (kind === 'directory'
+            && ['HEAD', 'objects', 'refs'].every((name) => kind_of(path.join(dot_git, name)) !== undefined))) {
+            return current;
+        }
         const parent = path.dirname(current);
-        if (parent === current) return directory;
+        if (parent === current) return start;
         current = parent;
+    }
+}
+
+function entry_kind(candidate: string): EntryKind {
+    try {
+        const stat = fs.statSync(candidate);
+        return stat.isDirectory() ? 'directory' : 'file';
+    } catch {
+        return undefined;
+    }
+}
+
+function real_path_or_self(candidate: string): string {
+    try {
+        return fs.realpathSync.native(candidate);
+    } catch {
+        return candidate;
     }
 }
 
