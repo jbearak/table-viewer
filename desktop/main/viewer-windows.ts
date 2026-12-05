@@ -505,7 +505,7 @@ export class ViewerWindowManager {
                 preload: this.viewer_preload_path,
                 contextIsolation: true,
                 nodeIntegration: false,
-                sandbox: false,
+                sandbox: true,
             },
         });
         const web_contents = window.webContents;
