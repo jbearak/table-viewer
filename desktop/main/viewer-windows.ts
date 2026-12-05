@@ -415,6 +415,9 @@ export class ViewerWindowManager {
     /** Set once shutdown has begun (see `stop_admission`). No new viewer may be
      *  attached to the state backend after that point. */
     private admitting = true;
+    /** Real directories the user let Git run in, shared by every window and
+     *  kept for this app run only (see `create_trusted_git_lfs_port`). */
+    private readonly trusted_git_directories = new Set<string>();
 
     constructor(
         private readonly state_store: AuthorityFileStateStore,
@@ -1650,7 +1653,8 @@ export class ViewerWindowManager {
                     type: 'warning',
                     message: 'Run Git in this folder?',
                     detail: `Downloading the contents runs Git in ${directory}, using the settings of the repository that contains it. `
-                        + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from.',
+                        + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from. '
+                        + 'Table Viewer will not ask again about this folder until you quit.',
                     buttons: ['Run Git', 'Cancel'],
                     // Cancel on Enter: running Git is the step that needs a deliberate choice.
                     defaultId: 1,
@@ -1658,7 +1662,7 @@ export class ViewerWindowManager {
                     noLink: true,
                 });
                 return response === 0;
-            }),
+            }, this.trusted_git_directories),
             xlsxWorkbookWriter: desktop_xlsx_workbook_writer,
         };
     }

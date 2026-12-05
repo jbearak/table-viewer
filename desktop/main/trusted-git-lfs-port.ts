@@ -36,8 +36,13 @@ export type ConfirmGitTrust = (directory: string) => Promise<boolean>;
  * `inner` with every operation behind a prompt naming the directory git will
  * run in.
  *
- * Asked on every operation, never remembered: a folder replaced at the same
- * path (a re-extracted archive) must not inherit an earlier approval.
+ * An approval is added to `trusted` and not asked about again; the caller
+ * decides how long that set lives (the desktop app keeps one per app run, so
+ * nothing is remembered across launches). A folder replaced at the same path
+ * during that run (a re-extracted archive) keeps the approval; asking on every
+ * download guarded against that, at the cost of a prompt each time in the
+ * user's own repositories. A refusal is not remembered, so Try again asks
+ * again.
  *
  * The directory is the real path, and it is also what git is given. Git
  * discovers its repository from the physical working directory, so trusting a
@@ -54,6 +59,7 @@ export type ConfirmGitTrust = (directory: string) => Promise<boolean>;
 export function create_trusted_git_lfs_port(
     inner: GitLfsPort,
     confirm: ConfirmGitTrust,
+    trusted: Set<string>,
     resolve_directory: (directory: string) => string | undefined = real_directory,
 ): GitLfsPort {
     /** `resource` re-rooted at its approved real directory, or the outcome to
@@ -67,8 +73,11 @@ export function create_trusted_git_lfs_port(
         if (typeof file_path !== 'string' || !path.isAbsolute(file_path)) return { resource };
         const directory = resolve_directory(path.dirname(file_path));
         if (directory === undefined) return { refused: { type: 'failed', reason: 'notARepository' } };
-        const allowed = await confirm(directory).catch(() => false);
-        if (!allowed) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
+        if (!trusted.has(directory)) {
+            const allowed = await confirm(directory).catch(() => false);
+            if (!allowed) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
+            trusted.add(directory);
+        }
         const real_file = path.join(directory, path.basename(file_path));
         return { resource: { ...resource, path: real_file, fsPath: real_file } };
     };

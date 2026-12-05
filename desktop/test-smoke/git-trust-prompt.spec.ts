@@ -23,7 +23,7 @@ test.afterEach(async () => {
 
 test.skip(process.platform === 'win32', 'the git stub is a shell script');
 
-test('declining the prompt runs no git; accepting runs it', async () => {
+test('declining the prompt runs no git; accepting runs it and is remembered', async () => {
     const repo = path.join(user_data_dir, 'repo');
     fs.mkdirSync(repo);
     execFileSync('git', ['init', '-q', repo]);
@@ -72,5 +72,16 @@ test('declining the prompt runs no git; accepting runs it', async () => {
     await answer_prompt_with(0);
     await page.getByRole('button', { name: 'Try again' }).click();
     await expect.poll(() => git_runs()[0], { timeout: 30_000 }).toBe('rev-parse --show-toplevel');
+    expect(await prompts()).toHaveLength(2);
+
+    // The download fails (there is no LFS remote); trying again runs git
+    // without asking, because this folder is now trusted.
+    const toplevel_runs = () => git_runs().filter((run) => run === 'rev-parse --show-toplevel').length;
+    await expect(page.locator('.lfs-banner')).not.toContainText('chose not to trust this folder', { timeout: 30_000 });
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible({ timeout: 30_000 });
+    expect(toplevel_runs()).toBe(1);
+    await answer_prompt_with(1);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect.poll(toplevel_runs, { timeout: 30_000 }).toBe(2);
     expect(await prompts()).toHaveLength(2);
 });
