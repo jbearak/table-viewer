@@ -243,7 +243,15 @@ function formatHtmlTextContent(text: string): string {
     // 1. Replacing tabs with four spaces for consistency. Also google sheets disallows any tabs.
     // 2. Wrapping each space with a span element to prevent them from being collapsed or ignored during the
     //    paste operation
-    return text.replace(/\t/g, "    ").replace(/ {2,}/g, match => "<span> </span>".repeat(match.length));
+    // 3. Escaping markup first (fork change), so cell text such as `</td><td>` stays text instead of
+    //    becoming extra cells when the HTML flavor is pasted.
+    return escapeHtmlText(text)
+        .replace(/\t/g, "    ")
+        .replace(/ {2,}/g, match => "<span> </span>".repeat(match.length));
+}
+
+function escapeHtmlText(text: string): string {
+    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function formatHtmlAttributeContent(attrText: string): string {
@@ -303,7 +311,7 @@ function createHtmlBuffer(copyBuffer: CopyBuffer): string {
             const clipboardAttributes = clipboardHtmlAttributes(cell);
             if (cell.format === "url") {
                 lines.push(
-                    `<td ${formatStr}${clipboardAttributes}><a href="${cell.rawValue}">${formatHtmlTextContent(cell.formatted)}</a></td>`
+                    `<td ${formatStr}${clipboardAttributes}><a href=${formatHtmlAttributeContent(cell.rawValue)}>${formatHtmlTextContent(cell.formatted)}</a></td>`
                 );
             } else {
                 if (cell.format === "string-array") {

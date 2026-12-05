@@ -299,6 +299,40 @@ describe("copy-paste", () => {
         );
     });
 
+    test("markup in cell text stays text in the HTML flavor", () => {
+        const cells: GridCell[][] = [
+            [
+                {
+                    kind: GridCellKind.Text,
+                    data: "a</td><td>b & <i>c</i>",
+                    allowOverlay: true,
+                    displayData: "a</td><td>b & <i>c</i>",
+                },
+                {
+                    kind: GridCellKind.Uri,
+                    data: 'https://example.com/"><b>x</b>',
+                    allowOverlay: true,
+                    displayData: "<b>link</b>",
+                },
+            ],
+        ];
+
+        const result = getCopyBufferContents(cells, [0, 1]);
+        const decoded = decodeHTML(result.textHtml);
+
+        expect(decoded).toHaveLength(1);
+        expect(decoded?.[0]).toHaveLength(2);
+        expect(decoded?.[0][0]).toMatchObject({
+            rawValue: "a</td><td>b & <i>c</i>",
+            formatted: "a</td><td>b & <i>c</i>",
+        });
+        expect(decoded?.[0][1]).toMatchObject({
+            rawValue: 'https://example.com/"><b>x</b>',
+            formatted: "<b>link</b>",
+            format: "url",
+        });
+    });
+
     test("Bubble cell encoding", () => {
         const cells: GridCell[][] = [
             [
