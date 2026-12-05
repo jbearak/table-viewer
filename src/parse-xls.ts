@@ -942,6 +942,8 @@ interface OpenedWorkbook {
     warnings: string[];
 }
 
+const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+
 /**
  * Open an .xls workbook: validate the container, read the global tables, and
  * slice the records for each sheet. Shared by the densifying `parse_xls` and the
@@ -951,6 +953,12 @@ interface OpenedWorkbook {
 function open_workbook(buffer: Buffer): OpenedWorkbook {
     const warnings: string[] = [];
 
+    // An .xls is an OLE Compound File. cfb also accepts ZIP and MAD input and
+    // inflates every ZIP entry up front, outside this module's limits, so
+    // anything without the OLE signature is refused before cfb sees it.
+    if (buffer.length < OLE_SIGNATURE.length || !buffer.subarray(0, OLE_SIGNATURE.length).equals(OLE_SIGNATURE)) {
+        throw new Error('Not a valid .xls file');
+    }
     let cfb_file: ReturnType<typeof CFB.read>;
     try {
         cfb_file = CFB.read(buffer, { type: 'buffer' });

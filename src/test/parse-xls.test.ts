@@ -192,6 +192,15 @@ describe('parse_xls error handling', () => {
         );
     });
 
+    it('rejects a ZIP archive before the container reader inflates it', () => {
+        // cfb would otherwise read a ZIP (and MAD) as a container and inflate
+        // every entry before the missing Workbook stream is noticed.
+        const zip = fs.readFileSync(path.join(FIXTURES, 'basic.xlsx'));
+        expect(zip.subarray(0, 2).toString('latin1')).toBe('PK');
+        expect(() => parse_xls(zip)).toThrow('Not a valid .xls file');
+        expect(() => parse_xls(Buffer.from('MIME-Version: 1.0\r\n\r\n'))).toThrow('Not a valid .xls file');
+    });
+
     it('throws for empty buffer', () => {
         expect(() => parse_xls(Buffer.alloc(0))).toThrow();
     });
