@@ -311,7 +311,7 @@ function createHtmlBuffer(copyBuffer: CopyBuffer): string {
             const clipboardAttributes = clipboardHtmlAttributes(cell);
             if (cell.format === "url") {
                 lines.push(
-                    `<td ${formatStr}${clipboardAttributes}><a href=${formatHtmlAttributeContent(cell.rawValue)}>${formatHtmlTextContent(cell.formatted)}</a></td>`
+                    `<td ${formatStr}${clipboardAttributes}><a href=${formatHtmlAttributeContent(String(cell.rawValue ?? ""))}>${formatHtmlTextContent(cell.formatted)}</a></td>`
                 );
             } else {
                 if (cell.format === "string-array") {
