@@ -33,10 +33,13 @@ test('a viewer window stays on its page and opens no other window', async () => 
     const viewer_url = page.url();
 
     // Sandboxed, and it still rendered the grid above.
-    const sandboxed = await app.evaluate(({ webContents }, url) =>
-        webContents.getAllWebContents()
-            .find((contents) => contents.getURL() === url)
-            ?.getLastWebPreferences()?.sandbox, viewer_url);
+    // getLastWebPreferences exists at runtime but is missing from Electron's types.
+    const sandboxed = await app.evaluate(({ webContents }, url) => {
+        const contents = webContents.getAllWebContents().find((candidate) => candidate.getURL() === url) as
+            | { getLastWebPreferences(): { sandbox?: boolean } | null }
+            | undefined;
+        return contents?.getLastWebPreferences()?.sandbox;
+    }, viewer_url);
     expect(sandboxed).toBe(true);
 
     // Record each navigation attempt main sees, so the check below waits for

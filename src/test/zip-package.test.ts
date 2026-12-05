@@ -391,7 +391,7 @@ describe('ZipPackage.open on overlapping local headers', () => {
         try {
             expect(() => ZipPackage.open(raw)).toThrow('Overlapping ZIP entries');
             const copied = from.mock.calls
-                .reduce((total, [source]) => total + ((source as ArrayLike<number>).length ?? 0), 0);
+                .reduce((total, [source]) => total + ((source as unknown as ArrayLike<number>).length ?? 0), 0);
             expect(copied).toBeLessThan(raw.length);
         } finally {
             from.mockRestore();

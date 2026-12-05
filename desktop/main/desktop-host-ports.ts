@@ -19,13 +19,35 @@ function file_path_of(resource: ResourceUriLike): string {
     return resource.fsPath;
 }
 
+/**
+ * Only regular files are tables. A path the user opens can be a symlink to a
+ * device or a FIFO (a repository can ship one with a `.csv` name): a device
+ * like /dev/zero reports size 0 and passes the size limit, then never ends; a
+ * FIFO blocks the open itself. Every load stats before it opens, so refusing
+ * here keeps them all away from the file; `read_file` checks again through
+ * the descriptor it reads.
+ */
+function assert_regular_file(stat: fs.Stats): void {
+    if (!stat.isFile()) throw new Error('Not a regular file');
+}
+
+/** Non-blocking where the platform has it, so opening a FIFO returns at once. */
+const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+
 export const node_file_system_port: FileSystemPort = {
     async stat(resource) {
         const stat = await fs.promises.stat(file_path_of(resource));
+        assert_regular_file(stat);
         return { size: stat.size, mtime: stat.mtime.getTime() };
     },
-    read_file(resource) {
-        return fs.promises.readFile(file_path_of(resource));
+    async read_file(resource) {
+        const handle = await fs.promises.open(file_path_of(resource), READ_FLAGS);
+        try {
+            assert_regular_file(await handle.stat());
+            return await handle.readFile();
+        } finally {
+            await handle.close();
+        }
     },
     async write_file(resource, content) {
         await fs.promises.writeFile(file_path_of(resource), content);
