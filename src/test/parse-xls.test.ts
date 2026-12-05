@@ -1,3 +1,5 @@
+import { crc32 } from 'node:zlib';
+import CFB from 'cfb';
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -190,6 +192,45 @@ describe('parse_xls error handling', () => {
         expect(() => parse_xls(Buffer.from('not an xls file'))).toThrow(
             'Not a valid .xls file'
         );
+    });
+
+    it('rejects a ZIP archive before the container reader inflates it', () => {
+        // cfb would otherwise read a ZIP (and MAD) as a container and inflate
+        // every entry before the missing Workbook stream is noticed.
+        const zip = fs.readFileSync(path.join(FIXTURES, 'basic.xlsx'));
+        expect(zip.subarray(0, 2).toString('latin1')).toBe('PK');
+        expect(() => parse_xls(zip)).toThrow('Not a valid .xls file');
+        expect(() => parse_xls(Buffer.from('MIME-Version: 1.0\r\n\r\n'))).toThrow('Not a valid .xls file');
+        // An OLE signature with version 0.0 sends cfb down the same ZIP path,
+        // here to a stored ZIP placed after the 512-byte header.
+        const ole_header = Buffer.alloc(512);
+        Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(ole_header);
+        const name = Buffer.from('x');
+        const body = Buffer.from('hello');
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt32LE(crc32(body), 14);
+        local.writeUInt32LE(body.length, 18);
+        local.writeUInt32LE(body.length, 22);
+        local.writeUInt16LE(name.length, 26);
+        const central = Buffer.alloc(46);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt32LE(crc32(body), 16);
+        central.writeUInt32LE(body.length, 20);
+        central.writeUInt32LE(body.length, 24);
+        central.writeUInt16LE(name.length, 28);
+        central.writeUInt32LE(512, 42);
+        const central_offset = 512 + local.length + name.length + body.length;
+        const end = Buffer.alloc(22);
+        end.writeUInt32LE(0x06054b50, 0);
+        end.writeUInt16LE(1, 8);
+        end.writeUInt16LE(1, 10);
+        end.writeUInt32LE(central.length + name.length, 12);
+        end.writeUInt32LE(central_offset, 16);
+        const disguised = Buffer.concat([ole_header, local, name, body, central, name, end]);
+        expect(CFB.read(disguised, { type: 'buffer' }).FullPaths.some((entry) => entry.endsWith('x')))
+            .toBe(true);
+        expect(() => parse_xls(disguised)).toThrow('Not a valid .xls file');
     });
 
     it('throws for empty buffer', () => {

@@ -1299,6 +1299,22 @@ function update_settings(partial: unknown): DesktopSettings {
 }
 
 /**
+ * Keep every window on the page main loaded into it. No window navigates or
+ * opens another: pages are loaded only by `loadFile`/`loadURL` here (which
+ * do not emit `will-navigate`), and external links go through the host's
+ * validated `shell.openExternal`. So a renderer that somehow followed a link,
+ * or a file dropped onto a window, cannot replace the app's page with one that
+ * talks to its preload.
+ */
+function deny_navigation(): void {
+    app.on('web-contents-created', (_event, contents) => {
+        contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        contents.on('will-navigate', (event) => event.preventDefault());
+        contents.on('will-attach-webview', (event) => event.preventDefault());
+    });
+}
+
+/**
  * macOS themed title bar: tell each window's strip when it becomes
  * the active window, so the title dims like a native one.
  *
@@ -1961,6 +1977,8 @@ if (!got_lock) {
     // fatal — with no window on screen it would be a silent exit. Report it and
     // close the gate instead, so nothing buffered runs against a backend that
     // never arrived.
+    // Before any window can exist, including ones start_app creates early.
+    deny_navigation();
     void app.whenReady().then(start_app).catch(async (error) => {
         lifecycle.become_failed();
         // A category, never the error. This catch is reachable from a throw out

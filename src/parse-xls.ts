@@ -347,6 +347,10 @@ function read_sst(records: BiffRecord[]): string[] {
 
         const unique_count = total_buf.readUInt32LE(4);
         let abs_pos = 8;
+        // The chunk holding abs_pos. abs_pos only moves forward, so this does
+        // too; searching from the last chunk for every fragment instead made
+        // a file of many tiny CONTINUE records quadratic to open.
+        let current_chunk = 0;
 
         for (let i = 0; i < unique_count && abs_pos < total_buf.length; i++) {
             if (abs_pos + 2 > total_buf.length) {
@@ -389,12 +393,9 @@ function read_sst(records: BiffRecord[]): string[] {
 
             while (chars_remaining > 0 && abs_pos < total_buf.length) {
                 // Find which chunk we're in
-                let current_chunk = 0;
-                for (let ci = chunk_offsets.length - 1; ci >= 0; ci--) {
-                    if (abs_pos >= chunk_offsets[ci]) {
-                        current_chunk = ci;
-                        break;
-                    }
+                while (current_chunk + 1 < chunk_offsets.length
+                    && chunk_offsets[current_chunk + 1] <= abs_pos) {
+                    current_chunk += 1;
                 }
 
                 // How many bytes until the next chunk boundary?
@@ -942,6 +943,8 @@ interface OpenedWorkbook {
     warnings: string[];
 }
 
+const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+
 /**
  * Open an .xls workbook: validate the container, read the global tables, and
  * slice the records for each sheet. Shared by the densifying `parse_xls` and the
@@ -951,6 +954,15 @@ interface OpenedWorkbook {
 function open_workbook(buffer: Buffer): OpenedWorkbook {
     const warnings: string[] = [];
 
+    // An .xls is an OLE Compound File. cfb also accepts ZIP and MAD input, and
+    // takes its ZIP path for an OLE header claiming version 0, inflating every
+    // ZIP entry up front, outside this module's limits. So only a full OLE
+    // header with major version 3 or 4 reaches cfb.
+    if (buffer.length < 512
+        || !buffer.subarray(0, OLE_SIGNATURE.length).equals(OLE_SIGNATURE)
+        || ![3, 4].includes(buffer.readUInt16LE(26))) {
+        throw new Error('Not a valid .xls file');
+    }
     let cfb_file: ReturnType<typeof CFB.read>;
     try {
         cfb_file = CFB.read(buffer, { type: 'buffer' });

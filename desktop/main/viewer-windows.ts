@@ -30,6 +30,7 @@ import {
 import { canonical_file_key } from '../../src/resource-identity';
 import { node_file_refresh_watcher_factory } from '../../src/node-file-refresh-watcher';
 import { node_git_lfs_port } from '../../src/node-git-lfs';
+import { create_trusted_git_lfs_port } from './trusted-git-lfs-port';
 import type { HostMessage, WebviewMessage } from '../../src/types';
 import {
     sanitized_history_menu_state,
@@ -501,7 +502,7 @@ export class ViewerWindowManager {
                 preload: this.viewer_preload_path,
                 contextIsolation: true,
                 nodeIntegration: false,
-                sandbox: false,
+                sandbox: true,
             },
         });
         const web_contents = window.webContents;
@@ -1644,7 +1645,20 @@ export class ViewerWindowManager {
             }),
             config: this.config_store.config_port(),
             refreshWatcherFactory: node_file_refresh_watcher_factory,
-            gitLfs: node_git_lfs_port,
+            gitLfs: create_trusted_git_lfs_port(node_git_lfs_port, async (directory) => {
+                const { response } = await message_box({
+                    type: 'warning',
+                    message: 'Run Git in this folder?',
+                    detail: `Downloading the contents runs Git in ${directory}, using the settings of the repository that contains it. `
+                        + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from.',
+                    buttons: ['Run Git', 'Cancel'],
+                    // Cancel on Enter: running Git is the step that needs a deliberate choice.
+                    defaultId: 1,
+                    cancelId: 1,
+                    noLink: true,
+                });
+                return response === 0;
+            }),
             xlsxWorkbookWriter: desktop_xlsx_workbook_writer,
         };
     }

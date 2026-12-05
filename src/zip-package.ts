@@ -28,7 +28,10 @@ interface ZipEntry {
     readonly data_end: number;
     local_end: number;
     readonly central_record: Uint8Array;
-    readonly local_extra: Uint8Array;
+    /** A view into the raw bytes until the overlap check in `open` passes, a
+     *  copy after: local regions can overlap before that check, so copying
+     *  earlier would let a small archive cost entries × 64 KiB. */
+    local_extra: Uint8Array;
     replacement?: Uint8Array;
     removed?: boolean;
 }
@@ -222,10 +225,10 @@ export class ZipPackage {
                 data_end: data_offset + compressed_size,
                 local_end: 0,
                 central_record: copy(raw.subarray(offset, central_end)),
-                local_extra: copy(raw.subarray(
+                local_extra: raw.subarray(
                     local_offset + 30 + local_name_length,
                     data_offset,
-                )),
+                ),
             });
             offset = central_end;
         }
@@ -250,6 +253,9 @@ export class ZipPackage {
             }
             current.local_end = local_end;
         }
+        // The local regions are disjoint now, so these copies total at most
+        // the archive's own size.
+        for (const entry of entries) entry.local_extra = copy(entry.local_extra);
         const comment_length = u16(raw, eocd + 20);
         return new ZipPackage(
             raw,
