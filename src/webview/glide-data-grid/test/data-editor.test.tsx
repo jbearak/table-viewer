@@ -3880,6 +3880,89 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(editSpy).toHaveBeenCalledOnce();
     });
 
+    test("a cut whose clipboard HTML lost its CR moves the original values and formulas", async () => {
+        // A sanitizing clipboard re-serializes the HTML, so CR comes back as
+        // LF. The cut still matches, and the move writes what was cut.
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => {
+            const clipboardData = {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 100 },
+                ...(col === 1 && row === 2 ? { formula: '="a\rb"' } : {}),
+            };
+            const text = col === 2 && row === 2 ? "first\r\nsecond" : `${col}, ${row}`;
+            return {
+                kind: GridCellKind.Text,
+                data: text,
+                displayData: text,
+                allowOverlay: true,
+                clipboardData,
+            };
+        };
+        const editSpy = vi.fn();
+        const errorSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+                onClipboardPasteError={errorSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        fireEvent.keyDown(canvas, { key: "ArrowRight", shiftKey: true });
+        const copied = new Map<string, string>();
+        fireEvent.cut(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        const html = new DOMParser().parseFromString(copied.get("text/html")!, "text/html").body.innerHTML;
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: ["text/html"],
+                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                }]),
+            },
+        });
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(editSpy).toHaveBeenCalledWith(expect.arrayContaining([
+            expect.objectContaining({
+                location: [1, 3],
+                value: expect.objectContaining({ data: '="a\rb"' }),
+                movedFrom: [1, 2],
+            }),
+            expect.objectContaining({
+                location: [2, 3],
+                value: expect.objectContaining({ data: "first\r\nsecond" }),
+                movedFrom: [2, 2],
+            }),
+        ]), "paste");
+    });
+
     test("a refused row cut leaves the last cut on the clipboard pasteable", async () => {
         const source = "workbook-1/sheet-1/projection-1";
         const cell = ([col, row]: Item): GridCell => ({

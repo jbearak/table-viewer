@@ -3904,6 +3904,10 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                         pendingCutCellsRef.current,
                         destination_projection_generation,
                     );
+                // A matched cut moves the cells it cut. The clipboard's copy can
+                // differ in line endings (see cutSourceCells), so write the
+                // buffer recorded at cut time, which the match proved is this one.
+                if (cutSources !== undefined) data = pendingCutCellsRef.current;
                 if (data !== undefined && copyBufferContainsCut(data) && cutSources === undefined) {
                     onClipboardPasteError?.(
                         "This cut is no longer active. Cut the cells again."

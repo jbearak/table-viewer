@@ -438,8 +438,9 @@ export interface CutSourceCell {
 // The copy encodes CR as &#13;, but a clipboard that sanitizes HTML (the
 // async Clipboard API parses and re-serializes it) writes the CR literally and
 // the next parse turns it into LF. Compare line endings loosely so such a cut
-// still matches its own source cells.
-function cutComparableValue(value: CellBuffer["rawValue"] | CellBuffer["formatted"]): string {
+// still matches its own source cells; the move then writes the cut's own
+// cells, not the clipboard's copy of them.
+function cutComparableValue(value: CellBuffer["rawValue"] | CellBuffer["formatted"] | undefined): string | undefined {
     return JSON.stringify(value, (_key, item: unknown) =>
         typeof item === "string" ? item.replace(/\r\n?/g, "\n") : item);
 }
@@ -477,7 +478,7 @@ export function cutSourceCells(
                 || cutComparableValue(expected.rawValue) !== cutComparableValue(cell.rawValue)
                 || cutComparableValue(expected.formatted) !== cutComparableValue(cell.formatted)
                 || expected_metadata.source !== metadata.source
-                || expected_metadata.formula !== metadata.formula
+                || cutComparableValue(expected_metadata.formula) !== cutComparableValue(metadata.formula)
                 || expected_metadata.location[0] !== metadata.location[0]
                 || expected_metadata.location[1] !== metadata.location[1]
                 || expected_metadata.gridLocation[0] !== metadata.gridLocation[0]
