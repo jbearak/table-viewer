@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { escaped_include_pattern, node_git_lfs_port } from '../node-git-lfs';
+import { parse_git_lfs_pointer } from '../git-lfs-pointer';
 
 describe('escaped_include_pattern', () => {
     it('escapes every glob metacharacter git-lfs would interpret', () => {
@@ -56,6 +57,9 @@ const commit_all = (cwd: string): void => {
 };
 
 const NAMES = ['data[1].csv', 'star*name.csv', 'what?.csv', 'plain.csv'];
+/** Names git or a path check could misread: an option, and a `..` prefix. */
+const DASH_NAME = '-2025.csv';
+const DOTS_NAME = '..counts.csv';
 /** Committed so the refusal test names a file that really exists. */
 const COMMA_NAME = 'with,comma.csv';
 let root: string | undefined;
@@ -82,7 +86,7 @@ beforeAll(() => {
     for (let i = 0; i < 300; i += 1) rows.push(`${i},v${i}`);
     const body = `${rows.join('\n')}\n`;
     full_size = Buffer.byteLength(body);
-    for (const name of [...NAMES, COMMA_NAME, 'root.csv']) {
+    for (const name of [...NAMES, COMMA_NAME, DASH_NAME, DOTS_NAME, 'root.csv']) {
         fs.writeFileSync(path.join(src, name), body);
     }
     // Same name as a root file, one directory down.
@@ -180,5 +184,23 @@ describe('pulling a file whose name contains glob metacharacters', () => {
         // for this name, and the banner offers a retry for `failed`.
         expect(outcome).toMatchObject({ type: 'failed', reason: 'pathNotExpressible' });
         expect((outcome as { detail?: string }).detail).toContain('comma');
+    }, 60_000);
+});
+
+describe('a file whose name git or a path check could misread', () => {
+    it('pulls a name that starts with two dots', async () => {
+        if (!available) return;
+        const outcome = await node_git_lfs_port.pull(uri_for(DOTS_NAME));
+        expect(outcome).toEqual({ type: 'resolved' });
+        expect(fs.statSync(path.join(repo, DOTS_NAME)).size).toBe(full_size);
+    }, 60_000);
+
+    it('smudges a name that starts with a dash instead of reading it as an option', async () => {
+        if (!available) return;
+        const pointer = parse_git_lfs_pointer(fs.readFileSync(path.join(repo, DASH_NAME)));
+        expect(pointer).toBeDefined();
+        const outcome = await node_git_lfs_port.smudge(uri_for(DASH_NAME), pointer!);
+        expect(outcome).toMatchObject({ type: 'resolved' });
+        expect((outcome as { content: Uint8Array }).content.byteLength).toBe(full_size);
     }, 60_000);
 });

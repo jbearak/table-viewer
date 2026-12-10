@@ -203,6 +203,19 @@ describe("copy-paste", () => {
         ]);
     });
 
+    test("a copied raw value that already contains entity text pastes back unchanged", () => {
+        for (const text of ["A &amp; B", "&lt;b&gt;", "&quot;x&quot;"]) {
+            const cells = [[{
+                kind: GridCellKind.Text,
+                data: text,
+                displayData: text,
+                allowOverlay: true,
+            }]] as unknown as GridCell[][];
+            const encoded = getCopyBufferContents(cells, [0]);
+            expect(decodeHTML(encoded.textHtml)?.[0][0].rawValue).toBe(text);
+        }
+    });
+
     test("Excel for Mac public HTML exposes a cached value, not its formula", () => {
         // Captured from Excel 15 after copying a cell whose formula bar showed
         // =A2+B2. Formula identity remained in Microsoft-only pasteboard types.

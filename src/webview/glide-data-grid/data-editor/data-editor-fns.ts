@@ -156,11 +156,14 @@ export function unquote(str: string): CopyBuffer {
                 break;
         }
 
-        index++;
+        // `for…of` yields code points but the slices take UTF-16 offsets.
+        index += char.length;
     }
     if (str.length === 0) {
         current.push("");
-    } else if (start < str.length) {
+    } else if (start < str.length || current.length > 0) {
+        // `current` is non-empty here only after a final tab, whose empty
+        // field is still a cell.
         current.push(descape(str.slice(start, str.length)));
     }
     result.push(current);

@@ -18,7 +18,14 @@ export function parse_http_external_url(value: unknown): string | null {
     // Trim only plain spaces; any other whitespace is a control character and
     // rejects below (trimming first would hide embedded-control smuggling at
     // the ends).
-    const trimmed = value.replace(/^ +| +$/g, '');
+    // Index scans rather than `/ +$/`, which backtracks through every inner
+    // run of spaces and is quadratic on a crafted link.
+    let start = 0;
+    let end = value.length;
+    while (start < end && value.charCodeAt(start) === 0x20) start++;
+    while (end > start && value.charCodeAt(end - 1) === 0x20) end--;
+    if (end - start > MAX_URL_LENGTH) return null;
+    const trimmed = value.slice(start, end);
     if (trimmed === '' || trimmed.length > MAX_URL_LENGTH) return null;
     // eslint-disable-next-line no-control-regex
     if (/[\x00-\x1f\x7f]/.test(trimmed)) return null;
