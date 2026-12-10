@@ -438,16 +438,6 @@ class Stage {
             columnLayout: worksheet.changes?.columnLayout ?? source_column_layout(worksheet.sourceColumnCount),
         }, worksheet.changes === undefined ? 0 : appended_rows(worksheet.changes).length);
 
-        // Every surviving follower is translated below, whether its group then
-        // stays shared or is unshared, so master length x followers is charged
-        // first, counted as the reader counts it.
-        let expansion = 0;
-        for (const [si, cells] of groups) {
-            const length = masters.get(si)?.text.length ?? 0;
-            for (const cell of cells) if (cell.ref === null) expansion += length;
-        }
-        charge_shared_formula_expansion(this.expansion_budget, expansion);
-
         for (const [si, cells] of groups) {
             const master = masters.get(si);
             if (master === undefined) continue; // followers without a master evaluate nothing
@@ -459,14 +449,25 @@ class Stage {
             const old_position = (cell: FormulaCell) => old_of.get(`${cell.row}:${cell.column}`) ?? { row: cell.row, column: cell.column };
             const where = (cell: FormulaCell): WorkbookFormulaLocation =>
                 ({ kind: 'cell', worksheet: name, cell: cell_label(cell.row, cell.column) });
+            const is_master = (cell: FormulaCell): boolean => {
+                const old = old_position(cell);
+                return cell.ref !== null && old.row === master.row && old.column === master.column;
+            };
+
+            // Every surviving cell but the master is translated below, whether
+            // the group then stays shared or is unshared, so master length x
+            // those cells is charged first. A cell that carries a `ref` but is
+            // not the chosen master is translated too, so it is charged too.
+            let translated = 0;
+            for (const cell of cells) if (!is_master(cell)) translated += 1;
+            charge_shared_formula_expansion(this.expansion_budget, master.text.length * translated);
 
             // What each surviving cell evaluated, and its rendering.
             const evaluated: { cell: FormulaCell; text: string; rendered: string }[] = [];
             let renderable = true;
             for (const cell of cells) {
                 const old = old_position(cell);
-                const is_master = cell.ref !== null && old.row === master.row && old.column === master.column;
-                const text = is_master
+                const text = is_master(cell)
                     ? master.text
                     : translate_a1_formula(master.text, old.row - master.row, old.column - master.column);
                 const rendered = this.render(`=${text}`, index, where(cell));
