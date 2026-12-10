@@ -1120,14 +1120,7 @@ function within_pending_changes_bound(slot: WorksheetPendingEdits): WorksheetPen
     }
 }
 
-function with_current_slot_worksheet_ids(
-    slot: WorksheetPendingEdits,
-    formulas = true,
-): WorksheetPendingEdits {
-    if (!formulas) {
-        const worksheet_id = current_worksheet_id(slot.worksheetId, slot.sheetName);
-        return worksheet_id === slot.worksheetId ? slot : { ...slot, worksheetId: worksheet_id };
-    }
+function with_current_slot_worksheet_ids(slot: WorksheetPendingEdits): WorksheetPendingEdits {
     let cells: Record<string, string | CsvDirtyEntry> | undefined;
     for (const [key, entry] of Object.entries(slot.cells)) {
         if (typeof entry === 'string') continue;
@@ -1410,13 +1403,12 @@ function decode_pending_edit_slots(
         // Bringing identities stored before they carried the sheet name up to
         // date lengthens them. A draft that fit when it was written must stay
         // readable and writable, so a migration that would cross the bound
-        // falls back to the slot's own identity alone, and then to the draft as
-        // stored, which parks: kept, shown nowhere, and blocking Save.
+        // keeps the draft as stored, which parks: kept, shown nowhere, and
+        // blocking Save. Migrating part of it would leave its formulas naming
+        // bare sheetIds on a seated draft.
         const migrated = with_current_slot_worksheet_ids(decoded);
         if (migrated === decoded || within_pending_changes_bound(decoded) === undefined) return migrated;
-        return within_pending_changes_bound(migrated)
-            ?? within_pending_changes_bound(with_current_slot_worksheet_ids(decoded, false))
-            ?? decoded;
+        return within_pending_changes_bound(migrated) ?? decoded;
     });
 
     // Trailing empties carry no information; trimming keeps the persisted array

@@ -748,7 +748,7 @@ describe('drafts stored before worksheet identity carried the name', () => {
         expect(decoded_edits(JSON.parse(json))).toEqual(decoded);
     });
 
-    it('still seats a near-bound draft whose formula identities would not fit', () => {
+    it('parks a near-bound draft whose formula identities would not fit, as stored', () => {
         const name = 'N'.repeat(200);
         const target = 'T'.repeat(400);
         const slot = (value: string) => ({
@@ -772,7 +772,10 @@ describe('drafts stored before worksheet identity carried the name', () => {
         const fixed = JSON.stringify(slot('')).length;
         const stored = slot('x'.repeat(MAX_PENDING_CHANGES_ENCODED_BYTES - fixed - 300));
         const decoded = decoded_edits({ pendingEdits: { version: 2, sheets: [stored] } });
-        expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', name));
+        // Migrating only the slot's own identity would leave its formulas naming
+        // bare sheetIds; the whole draft stays as stored instead, and parks.
+        expect(decoded![0]!.worksheetId).toBe('1');
+        expect(decoded![0]!.cells).toEqual(stored.cells);
         expect(() => own_pending_structural_changes(decoded![0]!)).not.toThrow();
     });
 
