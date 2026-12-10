@@ -1,0 +1,392 @@
+// Hostile or malformed workbook parts: scan cost, element caps, reference
+// casing, package references, part encodings, and table headers.
+import { describe, expect, it } from 'vitest';
+import CFB from 'cfb';
+import { build_fixture_xlsx, cell } from './helpers/xlsx-structure-fixture';
+import { scan_xlsx_structural_support } from '../xlsx-structural-support';
+import { write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
+import { parse_xlsx } from '../parse-xlsx';
+import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
+import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
+import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
+
+const ROWS = `<row r="1">${cell('A1', 'name')}${cell('B1', 1)}</row>`
+    + `<row r="2">${cell('A2', 2)}${cell('B2', 3)}</row>`;
+
+function workbook(body: string): Uint8Array {
+    return build_fixture_xlsx({ sheets: [{ name: 'S', body }] });
+}
+
+/** Replace (or add) whole parts of a package. */
+function with_parts(raw: Uint8Array, parts: Record<string, string | Uint8Array | null>): Uint8Array {
+    const file = CFB.read(raw, { type: 'buffer' });
+    for (const [path, content] of Object.entries(parts)) {
+        const existing = CFB.find(file, path);
+        if (content === null) {
+            if (existing) CFB.utils.cfb_del(file, path);
+            continue;
+        }
+        const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content);
+        if (existing) {
+            existing.content = bytes;
+            existing.size = bytes.length;
+        } else {
+            CFB.utils.cfb_add(file, path, bytes);
+        }
+    }
+    const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true });
+    return new Uint8Array(written as ArrayBufferLike);
+}
+
+function part_text(raw: Uint8Array, path: string): string | null {
+    const entry = CFB.find(CFB.read(raw, { type: 'buffer' }), path);
+    return entry?.content ? Buffer.from(entry.content as Uint8Array).toString('utf8') : null;
+}
+
+function part_bytes(raw: Uint8Array, path: string): Buffer | null {
+    const entry = CFB.find(CFB.read(raw, { type: 'buffer' }), path);
+    return entry?.content ? Buffer.from(entry.content as Uint8Array) : null;
+}
+
+function save(raw: Uint8Array, worksheets: XlsxWorksheetCellEdits[]): Uint8Array {
+    return write_xlsx_workbook_cell_edits(raw, worksheets);
+}
+
+function fastest_ms(run: () => unknown, repeats = 3): number {
+    let best = Infinity;
+    for (let i = 0; i < repeats; i++) {
+        const start = performance.now();
+        run();
+        best = Math.min(best, performance.now() - start);
+    }
+    return best;
+}
+
+/**
+ * Time at n and 8n, after a warm-up. Linear work grows about 8x, quadratic
+ * about 64x; the bound sits well between them, and a floor on the small
+ * size keeps a sub-millisecond baseline from turning noise into a ratio.
+ */
+function expect_linear(build: (n: number) => () => unknown, n: number): void {
+    const small = build(n);
+    const large = build(8 * n);
+    small();
+    large();
+    const ratio = fastest_ms(large) / Math.max(fastest_ms(small), 2);
+    expect(ratio).toBeLessThan(24);
+}
+
+describe('quadratic scans over malformed worksheets', () => {
+    it('end tags followed by junk rather than > do not rescan the rest of the part', () => {
+        expect_linear((n) => {
+            const raw = workbook(`<sheetData><row r="1"><c r="A1"><v>1</v>${'</c '.repeat(n)}</c></row></sheetData>`);
+            return () => {
+                scan_xlsx_structural_support(raw);
+                save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]);
+            };
+        }, 4000);
+    });
+
+    it('runs of < with no tag name are scanned once', () => {
+        expect_linear((n) => {
+            const raw = workbook(`<sheetData>${ROWS}<row r="4"><c r="A4"><v>1</v></c>${'<a'.repeat(n)}</row></sheetData>`);
+            return () => {
+                scan_xlsx_structural_support(raw);
+                save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]);
+            };
+        }, 4000);
+    });
+
+    it('unclosed <f> openers are scanned once', () => {
+        expect_linear((n) => {
+            const raw = workbook(`<sheetData><row r="1"><c r="A1"><v>1</v></c>${'<f a="1">'.repeat(n)}</row></sheetData>`);
+            return () => scan_xlsx_structural_support(raw);
+        }, 3000);
+    });
+
+    it('nested <f> elements are scanned once', () => {
+        expect_linear((n) => {
+            const raw = workbook(`<sheetData><row r="1"><c r="A1">${'<f>'.repeat(n)}1${'</f>'.repeat(n)}<v>1</v></c></row></sheetData>`);
+            return () => scan_xlsx_structural_support(raw);
+        }, 2000);
+    });
+
+    it('a formula nested in another refuses structural edits on every sheet', () => {
+        const raw = build_fixture_xlsx({ sheets: [
+            { name: 'S', body: `<sheetData><row r="1"><c r="A1"><f>T!<f>A1</f></f><v>1</v></c></row></sheetData>` },
+            { name: 'T', body: `<sheetData>${ROWS}</sheetData>` },
+        ] });
+        const support = scan_xlsx_structural_support(raw);
+        expect(support.map((sheet) => sheet.rows.supported)).toEqual([false, false]);
+    });
+
+    it('hyperlink namespace bindings are read once per scan', () => {
+        expect_linear((n) => {
+            const decls = Array.from({ length: n }, (_, i) => ` xmlns:p${i}="u"`).join('');
+            const raw = with_parts(workbook(''), {
+                '/xl/worksheets/sheet1.xml': `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"${decls}><sheetData>${ROWS}</sheetData><hyperlinks>${
+    '<hyperlink ref="A1" location="S!A1"/>'.repeat(n)}</hyperlinks></worksheet>`,
+            });
+            return () => {
+                save(raw, [{ sheetIndex: 0, edits: [], link_edits: [{ row: 0, col: 1, link: { kind: 'external', target: 'https://example.com/' } }] }]);
+            };
+        }, 200);
+    });
+});
+
+const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+
+function sheet_xml(body: string): Buffer {
+    return Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="${MAIN}">${body}</worksheet>`, 'utf8');
+}
+
+function restructure(xml: Uint8Array): unknown {
+    const row_layout = insert_rows(source_row_layout(1, 2), { kind: 'source', sourceRow: 1 } as never, 'after', ['p1' as never]);
+    if (!row_layout.ok) throw new Error('layout');
+    return restructure_worksheet({
+        worksheet_xml: xml,
+        layout: { bodyStart: 1, rowLayout: row_layout.layout, columnLayout: source_column_layout(2) },
+        inserted_row_formats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
+        appended_row_formats: [],
+        inserted_column_formats: new Map(),
+    } as never);
+}
+
+describe('element counts past what a sheet can hold', () => {
+    const links = (n: number): string => `<sheetData>${ROWS}</sheetData><hyperlinks>${
+        '<hyperlink ref="A1" location="S!A1"/>'.repeat(n)}</hyperlinks>`;
+
+    it('reads up to 65,530 hyperlinks and refuses more', () => {
+        expect(scan_worksheet_hyperlinks(sheet_xml(links(65_530)))).toHaveLength(65_530);
+        expect(() => scan_worksheet_hyperlinks(sheet_xml(links(65_531)))).toThrow(/more than 65,530 <hyperlink>/);
+    });
+
+    it('refuses to open a workbook past the hyperlink limit', async () => {
+        await expect(parse_xlsx(workbook(links(65_531)))).rejects.toThrow(/more than 65,530 <hyperlink>/);
+    });
+
+    it('restructures up to 16,384 <col> elements and refuses more', () => {
+        const cols = (n: number): string => `<cols>${'<col min="1" max="1" width="9"/>'.repeat(n)}</cols><sheetData>${ROWS}</sheetData>`;
+        expect(() => restructure(sheet_xml(cols(16_384)))).not.toThrow();
+        expect(() => restructure(sheet_xml(cols(16_385)))).toThrow(WorksheetStructureRefusalError);
+        expect(() => restructure(sheet_xml(cols(16_385)))).toThrow(/more than 16,384 <col>/);
+    });
+
+    it('enforces the merge cap in the structural scan, restructure, and save', () => {
+        const merges = (n: number): string => `<sheetData>${ROWS}</sheetData><mergeCells>${
+            Array.from({ length: n }, (_, i) => `<mergeCell ref="D${i + 1}:E${i + 1}"/>`).join('')}</mergeCells>`;
+        const at_cap = workbook(merges(10_000));
+        const over = workbook(merges(10_001));
+        expect(scan_xlsx_structural_support(at_cap)).toHaveLength(1);
+        expect(() => scan_xlsx_structural_support(over)).toThrow(/more than 10,000 <mergeCell>/);
+        expect(() => restructure(sheet_xml(merges(10_000)))).not.toThrow();
+        expect(() => restructure(sheet_xml(merges(10_001)))).toThrow(/more than 10,000 <mergeCell>/);
+        const edit = [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }];
+        expect(() => save(at_cap, edit)).not.toThrow();
+        expect(() => save(over, edit)).toThrow(/more than 10,000 <mergeCell>/);
+    });
+});
+
+describe('lowercase cell references', () => {
+    it('refuses an edit to a follower of a lowercase merge', () => {
+        const raw = workbook(`<sheetData>${ROWS}</sheetData><mergeCells count="1"><mergeCell ref="a1:b1"/></mergeCells>`);
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]))
+            .toThrow(/covered by a merged cell/);
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 1, col: 1, value: 'x' }] }])).not.toThrow();
+    });
+
+    it('refuses an edit to a follower of a lowercase array formula', () => {
+        const raw = workbook(`<sheetData><row r="1">${cell('A1', 1)}<c r="B1"><f t="array" ref="b1:b2">A1:A2*2</f><v>2</v></c></row>`
+            + `<row r="2">${cell('A2', 2)}${cell('B2', 4)}</row></sheetData>`);
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 1, col: 1, value: '5' }] }])).toThrow(/array formula/);
+    });
+
+    it('reads, replaces, and clears a lowercase hyperlink ref without duplicating it', async () => {
+        const raw = build_fixture_xlsx({ sheets: [{
+            name: 'S',
+            body: `<sheetData>${ROWS}<row r="3">${cell('C3', 'link')}</row></sheetData><hyperlinks><hyperlink ref="c3" r:id="rId1"/></hyperlinks>`,
+            relationships: [{ id: 'rId1', type: 'hyperlink', target: 'https://old.example/', external: true }],
+        }] });
+        const parsed = await parse_xlsx(raw);
+        expect(JSON.stringify(parsed.data.sheets[0])).toContain('https://old.example/');
+        const replaced = save(raw, [{ sheetIndex: 0, edits: [], link_edits: [{ row: 2, col: 2, link: { kind: 'external', target: 'https://new.example/' } }] }]);
+        const sheet = part_text(replaced, '/xl/worksheets/sheet1.xml')!;
+        expect(sheet.match(/<hyperlink /g)).toHaveLength(1);
+        expect(part_text(replaced, '/xl/worksheets/_rels/sheet1.xml.rels')).not.toContain('old.example');
+        const cleared = save(raw, [{ sheetIndex: 0, edits: [], link_edits: [{ row: 2, col: 2, link: null }] }]);
+        expect(part_text(cleared, '/xl/worksheets/sheet1.xml')).not.toContain('<hyperlink ');
+    });
+
+    it('refuses to restructure a sheet with lowercase merge or hyperlink refs', () => {
+        for (const tail of ['<mergeCells count="1"><mergeCell ref="a1:b1"/></mergeCells>',
+            '<hyperlinks><hyperlink ref="c1" location="S!A1"/></hyperlinks>']) {
+            const body = `<sheetData>${ROWS}</sheetData>${tail}`;
+            expect(scan_xlsx_structural_support(workbook(body))[0].rows.supported).toBe(false);
+            expect(() => restructure(sheet_xml(body))).toThrow(WorksheetStructureRefusalError);
+        }
+    });
+
+    it('widens a lowercase dimension instead of leaving it stale', () => {
+        const raw = workbook(`<dimension ref="a1:b2"/><sheetData>${ROWS}</sheetData>`);
+        const saved = save(raw, [{ sheetIndex: 0, edits: [{ row: 4, col: 3, value: 'far' }] }]);
+        expect(part_text(saved, '/xl/worksheets/sheet1.xml')).toContain('<dimension ref="A1:D5"/>');
+    });
+});
+
+describe('calculation chain removal', () => {
+    const CALC_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain';
+    const base = (): Uint8Array => build_fixture_xlsx({
+        sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
+        calcChain: [{ sheet: 0, ref: 'B1' }],
+    });
+    /** Overwrites B1's formula, which makes the chain stale. */
+    const stale_save = (raw: Uint8Array): Uint8Array => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: '5' }] }]);
+    const patched = (edits: Array<[string, string, string]>, extra: Record<string, string | null> = {}): Uint8Array => {
+        const raw = base();
+        const parts: Record<string, string | null> = { ...extra };
+        for (const [path, from, to] of edits) {
+            const text = parts[path] ?? part_text(raw, path)!;
+            expect(text).toContain(from);
+            parts[path] = text.replace(from, to);
+        }
+        return with_parts(raw, parts);
+    };
+    const expect_gone = (out: Uint8Array, path: string): void => {
+        expect(part_bytes(out, path)).toBeNull();
+        expect(part_text(out, '/[Content_Types].xml')!.toLowerCase()).not.toContain('calc');
+        expect(part_text(out, '/xl/_rels/workbook.xml.rels')).not.toContain(CALC_TYPE);
+    };
+
+    it('removes an override whose part name differs only in case', () => {
+        expect_gone(stale_save(patched([['/[Content_Types].xml', 'PartName="/xl/calcChain.xml"', 'PartName="/xl/CALCCHAIN.xml"']])), '/xl/calcChain.xml');
+    });
+
+    it('removes a relationship whose target is percent-encoded', () => {
+        expect_gone(stale_save(patched([['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="calc%43hain.xml"']])), '/xl/calcChain.xml');
+    });
+
+    it('finds a chain stored at another path through its relationship', () => {
+        const raw = base();
+        const chain = part_text(raw, '/xl/calcChain.xml')!;
+        const moved = patched([
+            ['/[Content_Types].xml', 'PartName="/xl/calcChain.xml"', 'PartName="/xl/calc/chain.xml"'],
+            ['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="calc/chain.xml"'],
+        ], { '/xl/calcChain.xml': null, '/xl/calc/chain.xml': chain });
+        expect(part_text(moved, '/xl/calc/chain.xml')).toBe(chain);
+        expect_gone(stale_save(moved), '/xl/calc/chain.xml');
+    });
+
+    it('refuses a calcChain relationship that points at a part that is not a chain', () => {
+        const raw = patched([['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="worksheets/sheet1.xml"']]);
+        expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
+    });
+
+    it('checks every candidate even when xl/calcChain.xml is not a chain', () => {
+        const raw = patched(
+            [['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="worksheets/sheet1.xml"']],
+            { '/xl/calcChain.xml': `<?xml version="1.0"?><other xmlns="${MAIN}"/>` },
+        );
+        expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
+    });
+
+    it('refuses when a reference to the removed chain would remain', () => {
+        const raw = patched([['/[Content_Types].xml', '</Types>',
+            '<x:Override xmlns:x="urn:other" PartName="/xl/calcChain.xml" ContentType="application/xml"/></Types>']]);
+        expect(() => stale_save(raw)).toThrow(/could not be removed safely/);
+    });
+});
+
+describe('parts not encoded as UTF-8', () => {
+    const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+    const LINK_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink';
+    const latin1 = (text: string): Buffer => Buffer.from(text, 'latin1');
+    const link_edit = { row: 0, col: 0, link: { kind: 'external' as const, target: 'https://example.com/new' } };
+
+    it('refuses to edit a worksheet declared as ISO-8859-1', () => {
+        const raw = with_parts(workbook(''), {
+            '/xl/worksheets/sheet1.xml': latin1(`<?xml version="1.0" encoding="ISO-8859-1"?><worksheet xmlns="${MAIN}"><sheetData>`
+                + '<row r="1"><c r="A1"><v>1</v></c><c r="B1" t="inlineStr"><is><t>café</t></is></c></row></sheetData></worksheet>'),
+        });
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: 'héllo' }] }]))
+            .toThrow(/xl\/worksheets\/sheet1\.xml is encoded as ISO-8859-1/);
+    });
+
+    it('refuses to rewrite a Latin-1 or UTF-16 worksheet .rels', () => {
+        const rels = `<Relationships xmlns="${RELS_NS}"><Relationship Id="rId9" Type="${LINK_TYPE}" Target="https://example.com/café" TargetMode="External"/></Relationships>`;
+        const sheet = { '/xl/worksheets/sheet1.xml': sheet_xml(`<sheetData>${ROWS}</sheetData><hyperlinks><hyperlink ref="B2" r:id="rId9" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></hyperlinks>`) };
+        const as_latin1 = with_parts(workbook(''), { ...sheet,
+            '/xl/worksheets/_rels/sheet1.xml.rels': latin1(`<?xml version="1.0" encoding="iso-8859-1"?>${rels}`) });
+        expect(() => save(as_latin1, [{ sheetIndex: 0, edits: [], link_edits: [link_edit] }])).toThrow(/encoded as iso-8859-1/);
+        const as_utf16 = with_parts(workbook(''), { ...sheet,
+            '/xl/worksheets/_rels/sheet1.xml.rels': Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`<?xml version="1.0" encoding="UTF-16"?>${rels}`, 'utf16le')]) });
+        expect(() => save(as_utf16, [{ sheetIndex: 0, edits: [], link_edits: [link_edit] }])).toThrow();
+    });
+
+    it('refuses to rewrite Latin-1 content types when removing the calc chain', () => {
+        const raw = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
+            calcChain: [{ sheet: 0, ref: 'B1' }],
+        });
+        const types = part_text(raw, '/[Content_Types].xml')!.replace('encoding="UTF-8"', 'encoding="ISO-8859-1"');
+        const latin_types = with_parts(raw, { '/[Content_Types].xml': latin1(types) });
+        expect(() => save(latin_types, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: '5' }] }])).toThrow(/\[Content_Types\]\.xml is encoded/);
+    });
+
+    it('still saves when only parts it does not rewrite are Latin-1', () => {
+        const raw = workbook(`<sheetData>${ROWS}</sheetData>`);
+        const styles = part_text(raw, '/xl/styles.xml')!.replace('encoding="UTF-8"', 'encoding="ISO-8859-1"');
+        const latin_styles = with_parts(raw, { '/xl/styles.xml': latin1(styles) });
+        const out = save(latin_styles, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]);
+        expect(part_bytes(out, '/xl/styles.xml')).toEqual(latin1(styles));
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [], link_edits: [link_edit] }])).not.toThrow();
+    });
+});
+
+describe('Excel table header cells', () => {
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const body = `<sheetData><row r="1">${cell('A1', 'year')}${cell('B1', 'births')}</row>`
+        + `<row r="2">${cell('A2', 2021)}${cell('B2', 120)}</row><row r="3">${cell('A3', 2022)}${cell('B3', 98)}</row></sheetData>`;
+    const with_table = (options: { part?: string; header_rows?: string; ref?: string; rels?: boolean } = {}): Uint8Array => {
+        const raw = workbook(`${body}${options.part ?? '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>'}`);
+        return with_parts(raw, {
+            '/xl/tables/table1.xml': `<?xml version="1.0" encoding="UTF-8"?><table xmlns="${MAIN}" id="1" name="Births" displayName="Births" ref="${options.ref ?? 'A1:B3'}"`
+                + `${options.header_rows === undefined ? '' : ` headerRowCount="${options.header_rows}"`}><tableColumns count="2">`
+                + '<tableColumn id="1" name="year"/><tableColumn id="2" name="births"/></tableColumns></table>',
+            '/xl/worksheets/_rels/sheet1.xml.rels': options.rels === false ? null
+                : `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+                + `<Relationship Id="rId1" Type="${R}/table" Target="../tables/table1.xml"/></Relationships>`,
+        });
+    };
+    const edit = (raw: Uint8Array, row: number, col: number, value: string): Uint8Array =>
+        save(raw, [{ sheetIndex: 0, edits: [{ row, col, value }] }]);
+
+    it('refuses a value or formula edit to a header cell', () => {
+        const raw = with_table();
+        expect(() => edit(raw, 0, 1, 'deaths')).toThrow(/B1: it is a header of the Excel table "Births"/);
+        expect(() => edit(raw, 0, 0, '=1+1')).toThrow(/A1: it is a header/);
+        expect(() => edit(raw, 0, 0, '')).toThrow(/A1: it is a header/);
+    });
+
+    it('still edits body cells, cells outside the table, and appended rows', () => {
+        const raw = with_table();
+        expect(part_text(edit(raw, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
+        expect(() => edit(raw, 0, 3, 'note')).not.toThrow();
+        expect(() => edit(raw, 5, 0, '2030')).not.toThrow();
+    });
+
+    it('allows header-row edits when the table has no header row', () => {
+        expect(() => edit(with_table({ header_rows: '0' }), 0, 1, 'x')).not.toThrow();
+    });
+
+    it('matches the tablePart relationship id by namespace and the ref in any case', () => {
+        const raw = with_table({ part: `<tableParts count="1"><tablePart xmlns:x="${R}" x:id="rId1"/></tableParts>`, ref: 'a1:b3' });
+        expect(() => edit(raw, 0, 1, 'deaths')).toThrow(/it is a header/);
+    });
+
+    it('refuses edits when a table part cannot be followed', () => {
+        expect(() => edit(with_table({ rels: false }), 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+        const unbound = with_table({ part: '<tableParts count="1"><tablePart id="rId1"/></tableParts>' });
+        expect(() => edit(unbound, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+    });
+});

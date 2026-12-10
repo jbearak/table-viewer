@@ -1,4 +1,5 @@
 import { decode_xml } from './ooxml-xml';
+import { MAX_SHEET_MERGES } from './spreadsheet-safety';
 
 const LESS_THAN = 0x3c;
 const GREATER_THAN = 0x3e;
@@ -525,17 +526,12 @@ export function end_tag_after(
     while (pos < to) {
         const at = indexOf_live(xml, `</${name}`, pos, ranges, to);
         if (at === -1) return null;
-        const after = at + name.length + 2;
-        if (after < to && xml[after] === GREATER_THAN) return [at, after + 1];
-        let gt = after;
-        while (gt < to && xml[gt] !== GREATER_THAN) gt++;
-        if (gt < to && after < gt) {
-            let whitespace_only = true;
-            for (let i = after; i < gt; i++) {
-                if (!is_xml_whitespace(xml[i])) { whitespace_only = false; break; }
-            }
-            if (whitespace_only) return [at, gt + 1];
-        }
+        // Only whitespace may sit between the name and `>`, so the look-ahead
+        // stops at the first other byte. Scanning on to the next `>` made each
+        // `</c junk` cost the rest of the part.
+        let gt = at + name.length + 2;
+        while (gt < to && is_xml_whitespace(xml[gt])) gt++;
+        if (gt < to && xml[gt] === GREATER_THAN) return [at, gt + 1];
         pos = at + 1;
     }
     return null;
@@ -584,6 +580,8 @@ export interface QualifiedElementSpan {
 export function direct_child_elements(
     xml: Uint8Array,
     parent: Span,
+    /** Stop once more than this many children are found. */
+    limit = Infinity,
 ): QualifiedElementSpan[] {
     const out: QualifiedElementSpan[] = [];
     const ranges = ignorable_ranges(xml, parent.inner_start, parent.inner_end);
@@ -605,6 +603,7 @@ export function direct_child_elements(
         if (is_self_closing(xml, start, tag_end)) {
             const end = tag_end + 1;
             out.push({ name, element: { start, end, inner_start: end, inner_end: end } });
+            if (out.length > limit) break;
             position = end;
             continue;
         }
@@ -619,9 +618,29 @@ export function direct_child_elements(
                 inner_end: close[0],
             },
         });
+        if (out.length > limit) break;
         position = close[1];
     }
     return out;
+}
+
+/**
+ * The most children of each kind a worksheet section may hold. Past these a
+ * small compressed part can expand into millions of elements, each costing
+ * an allocation in every scan, so the scans stop and refuse instead.
+ * `<col>`: a sheet has 16,384 columns. `<hyperlink>`: Excel's per-sheet
+ * limit is 65,530. `<mergeCell>`: the reader's own cap.
+ */
+export const WORKSHEET_CHILD_LIMITS: ReadonlyMap<string, number> = new Map([
+    ['col', 16_384],
+    ['hyperlink', 65_530],
+    ['mergeCell', MAX_SHEET_MERGES],
+]);
+
+/** The message for a section holding more than its limit of `name` children. */
+export function too_many_children_message(name: string, limit: number): string {
+    return `This worksheet has more than ${limit.toLocaleString('en-US')} <${name}> elements, `
+        + 'more than Table Viewer can handle safely.';
 }
 
 /**
@@ -647,8 +666,15 @@ export function find_first_element_by_local_name(
         const first = xml[start + 1];
         if (first === undefined || first === SLASH || first === 0x21 || first === 0x3f) continue;
         let name_end = start + 1;
-        while (name_end < to && !is_tag_boundary(xml[name_end])) name_end += 1;
-        if (name_end === start + 1 || name_end >= to) continue;
+        while (name_end < to && !is_tag_boundary(xml[name_end]) && xml[name_end] !== LESS_THAN) name_end += 1;
+        // No `<` lies inside the run just scanned, so no tag starts there
+        // either: resume at its end. Rescanning from start + 1 made a run of
+        // `<a<a<a…` quadratic.
+        if (name_end >= to) return null;
+        if (name_end === start + 1 || xml[name_end] === LESS_THAN) {
+            start = name_end - 1;
+            continue;
+        }
         const name = utf8_text(xml, start + 1, name_end);
         const colon = name.lastIndexOf(':');
         if (name.slice(colon + 1) !== local_name || (colon === 0)) continue;
@@ -742,8 +768,13 @@ function next_element_start_by_local_name(
         const first = xml[i + 1];
         if (first === undefined || first === SLASH || first === 0x21 || first === 0x3f) continue;
         let name_end = i + 1;
-        while (name_end < to && !is_tag_boundary(xml[name_end])) name_end += 1;
-        if (name_end >= to || name_end === i + 1) continue;
+        while (name_end < to && !is_tag_boundary(xml[name_end]) && xml[name_end] !== LESS_THAN) name_end += 1;
+        // As in find_first_element_by_local_name: resume after the scanned run.
+        if (name_end >= to) return null;
+        if (name_end === i + 1 || xml[name_end] === LESS_THAN) {
+            i = name_end - 1;
+            continue;
+        }
         const name = utf8_text(xml, i + 1, name_end);
         const colon = name.lastIndexOf(':');
         if (colon !== 0 && name.slice(colon + 1) === local_name) return { start: i, name };
