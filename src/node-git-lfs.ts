@@ -336,7 +336,13 @@ async function repository_relative_path(file_path: string): Promise<LocatedPath>
     const relative = path.relative(real_path(root), real_path(file_path));
     // A path outside the root, or one that escapes it, is not this
     // repository's to fetch.
-    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    // `..` as a whole segment, not as a prefix: `..counts.csv` is inside.
+    if (
+        !relative
+        || relative === '..'
+        || relative.startsWith(`..${path.sep}`)
+        || path.isAbsolute(relative)
+    ) {
         return { type: 'outsideRepository' };
     }
     return { type: 'located', relative: relative.split(path.sep).join('/') };
@@ -461,7 +467,8 @@ export const node_git_lfs_port: GitLfsPort = {
             // The pointer goes in on stdin and the object comes out on stdout;
             // nothing in the working tree is written. The path argument is how
             // git-lfs picks up this file's filter configuration.
-            args: ['lfs', 'smudge', path.basename(file_path)],
+            // `--` so a name such as `-2025.csv` is not read as an option.
+            args: ['lfs', 'smudge', '--', path.basename(file_path)],
             stdin: encoder.encode(
                 'version https://git-lfs.github.com/spec/v1\n'
                 + `oid sha256:${pointer.oid}\n`

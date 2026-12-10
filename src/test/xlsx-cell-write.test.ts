@@ -17,6 +17,7 @@ import {
     iso_to_serial,
     update_formula_cached_values,
     widen_dimension,
+    worksheet_sheet_data_element,
 } from '../xlsx-cell-write';
 import { OoxmlRefusalError, type OoxmlRefusalCode } from '../ooxml-refusal';
 import { format_xlsx_edit_preview } from '../spreadsheet-format';
@@ -2061,6 +2062,34 @@ describe('apply_cell_edits', () => {
         expect(out).toContain(quoted);
         expect(out).toContain('<sheetData><row r="1"><c r="A1"><v>9</v></c></row></sheetData>');
         expect(out.replace(quoted, '').match(/<c r="A1"/g)).toHaveLength(1);
+    });
+});
+
+describe('worksheet_sheet_data_element nesting', () => {
+    // Each element used to walk every enclosing element, so these depths took
+    // minutes; they must not depend on how deep the markup nests.
+    const DEPTH = 400_000;
+    const SHEET = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">';
+    const BODY = '<sheetData><row r="1"/></sheetData></worksheet>';
+    const encode = (xml: string) => new TextEncoder().encode(xml);
+
+    it('resolves an unbound prefix without walking the enclosing elements', () => {
+        const xml = SHEET + '<q:a>'.repeat(DEPTH) + '</q:a>'.repeat(DEPTH) + BODY;
+        expect(worksheet_sheet_data_element(encode(xml))?.start).toBe(xml.indexOf(BODY));
+    });
+
+    it('finds the enclosing alternate content without walking the enclosing elements', () => {
+        const xml = SHEET + '<a>' + '<sheetData>'.repeat(DEPTH) + '</sheetData>'.repeat(DEPTH) + '</a>' + BODY;
+        expect(worksheet_sheet_data_element(encode(xml))?.start).toBe(xml.indexOf(BODY));
+    });
+
+    it('still scopes a prefix to the element that declares it', () => {
+        const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+        // `x` is bound only inside <b>, so the later <x:sheetData> is foreign.
+        const xml = SHEET + `<b xmlns:x="${ns}"><x:c/></b><x:sheetData/>` + BODY;
+        expect(worksheet_sheet_data_element(encode(xml))?.start).toBe(xml.indexOf(BODY));
+        const bound = `<worksheet xmlns:x="${ns}" xmlns="${ns}"><x:sheetData><x:row r="1"/></x:sheetData></worksheet>`;
+        expect(worksheet_sheet_data_element(encode(bound))?.start).toBe(bound.indexOf('<x:sheetData>'));
     });
 });
 

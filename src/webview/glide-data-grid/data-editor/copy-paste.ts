@@ -292,15 +292,6 @@ function clipboardHtmlAttributes(cell: CellBuffer): string {
     return ` ${fields.join(" ")}`;
 }
 
-function restoreHtmlEntities(str: string): string {
-    // Unescape all quotes, lt, gt, and other special characters
-    return str
-        .replace(/&quot;/g, '"')
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&amp;/g, "&");
-}
-
 function createHtmlBuffer(copyBuffer: CopyBuffer): string {
     const lines: string[] = [];
     lines.push(`<style type="text/css"><!--br {mso-data-placement:same-cell;}--></style>`, "<table><tbody>");
@@ -574,7 +565,9 @@ export function decodeHTML(html: string): CopyBuffer | undefined {
                 });
             } else if (attributeValue !== null) {
                 current?.push({
-                    rawValue: restoreHtmlEntities(attributeValue),
+                    // getAttribute has already decoded the entities once; decoding
+                    // again would turn a literal "&amp;" into "&".
+                    rawValue: attributeValue,
                     formatted: clone.textContent ?? "",
                     format: formatValue,
                     ...(clipboardData === undefined ? {} : { clipboardData }),

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { vscode_file_system_port, vscode_host_ui_port } from '../vscode-host-ports';
+import { vscode_file_system_port, vscode_host_ui_port, vscode_viewer_host } from '../vscode-host-ports';
 import * as vscode_mock from './mocks/vscode';
 
 beforeEach(() => {
@@ -87,4 +87,37 @@ describe('VS Code file system port', () => {
 
         expect(provider_write).toHaveBeenCalledWith(expect.objectContaining({ scheme: 'vscode-remote' }), Buffer.from('new'));
     });
+});
+
+describe('VS Code Git LFS port', () => {
+    const resource = (fsPath: string) => ({
+        scheme: 'file', authority: '', path: fsPath, query: '', fragment: '', fsPath,
+    });
+    const declined = { type: 'failed', detail: expect.stringContaining('not to trust') };
+
+    it('asks before running Git, even inside a workspace folder, and remembers an approval', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-lfs-trust-'));
+        try {
+            // Workspace Trust covers the folder, but git may load a repository
+            // it cannot vouch for, so even a repository in the folder asks.
+            fs.mkdirSync(path.join(root, '.git'));
+            vscode_mock.workspace.workspaceFolders = [{ uri: vscode_mock.Uri.file(root) }];
+            const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+                .mockResolvedValue(undefined as never);
+            const port = vscode_viewer_host.gitLfs!;
+            const file = resource(path.join(root, 'data.csv'));
+
+            expect(await port.pull(file)).toMatchObject(declined);
+            expect(warning).toHaveBeenCalledTimes(1);
+            expect(warning.mock.calls[0][0]).toBe('Run Git in this folder?');
+            expect(warning.mock.calls[0][1]).toMatchObject({ modal: true });
+
+            warning.mockResolvedValue('Run Git' as never);
+            expect(await port.pull(file)).not.toMatchObject(declined);
+            expect(await port.pull(file)).not.toMatchObject(declined);
+            expect(warning).toHaveBeenCalledTimes(2);
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    }, 30_000);
 });

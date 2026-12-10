@@ -5,9 +5,12 @@
  * git honours that repository's own `.git/config`: `core.fsmonitor`,
  * `core.sshCommand`, a `credential.helper` starting with `!`, hooks, and more
  * can each run an arbitrary program. A folder that came from an archive or a
- * download can carry such a config. VS Code covers this with Workspace Trust
- * (the extension does not run in Restricted Mode); the desktop app has no
- * equivalent, so it asks here before every git operation.
+ * download can carry such a config. Both hosts ask here. The desktop app has no
+ * Workspace Trust. In VS Code, Workspace Trust covers only the workspace
+ * folders, while git may load a repository outside them: a file opened from
+ * elsewhere, a trusted folder inside an untrusted repository, a `.git` git
+ * skips as invalid, or a linked worktree whose config lives elsewhere. Telling
+ * those apart without running git is guesswork, so the extension asks too.
  *
  * The settings cannot be neutralized with `-c` overrides instead: the port
  * relies on the user's real credential helper and ssh setup, and the set of
@@ -15,8 +18,8 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { GitLfsPort, GitLfsResolveOutcome } from '../../src/host-ports';
-import type { ResourceUriLike } from '../../src/resource-identity';
+import type { GitLfsPort, GitLfsResolveOutcome } from './host-ports';
+import type { ResourceUriLike } from './resource-identity';
 
 const DECLINED_DETAIL = 'Git was not run, because you chose not to trust this folder.';
 
@@ -62,6 +65,9 @@ export function create_trusted_git_lfs_port(
     trusted: Set<string>,
     resolve_directory: (directory: string) => string | undefined = real_directory,
 ): GitLfsPort {
+    /** Prompts still open, by directory, so concurrent requests (both sides
+     *  of a comparison) share one instead of stacking a second. */
+    const asking = new Map<string, Promise<boolean>>();
     /** `resource` re-rooted at its approved real directory, or the outcome to
      *  report instead of running git. */
     const approve = async (
@@ -74,9 +80,18 @@ export function create_trusted_git_lfs_port(
         const directory = resolve_directory(path.dirname(file_path));
         if (directory === undefined) return { refused: { type: 'failed', reason: 'notARepository' } };
         if (!trusted.has(directory)) {
-            const allowed = await confirm(directory).catch(() => false);
-            if (!allowed) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
-            trusted.add(directory);
+            let answer = asking.get(directory);
+            if (answer === undefined) {
+                // The approval is recorded before the prompt stops being
+                // shared, so no request in between asks again.
+                answer = confirm(directory).catch(() => false).then((allowed) => {
+                    if (allowed) trusted.add(directory);
+                    asking.delete(directory);
+                    return allowed;
+                });
+                asking.set(directory, answer);
+            }
+            if (!await answer) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
         }
         const real_file = path.join(directory, path.basename(file_path));
         return { resource: { ...resource, path: real_file, fsPath: real_file } };

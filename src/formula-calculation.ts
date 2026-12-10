@@ -740,7 +740,10 @@ export function* calculate_workbook_formula_steps(
             return rendered.kind === 'rendered'
                 ? rendered.text
                 : { kind: 'unknown', error: unrenderable_formula_reason(rendered.issue) };
-        } catch {
+        } catch (error) {
+            // An overflow here is the recursion's, not this formula's: it
+            // belongs to the target, which then goes uncalculated.
+            if (is_stack_overflow(error)) throw error;
             return PARSE_ERROR;
         }
     };
@@ -1160,7 +1163,15 @@ export function* calculate_workbook_formula_steps(
             calculated = yield* evaluate_cell(target);
         } catch (error) {
             if (error === CALCULATION_WORK_EXHAUSTED) return results;
-            throw error;
+            if (!is_stack_overflow(error)) throw error;
+            // Nested too deeply for the native stack (a long chain of cells
+            // each naming the next, or deep parentheses): this target gets no
+            // result, so Save leaves its cache for Excel to recalculate, and the
+            // rest still calculate. Only finished cells were memoized; the ones
+            // the overflow abandoned are still marked as being visited.
+            visiting.clear();
+            yield;
+            continue;
         }
         results.push(calculated.kind === 'number'
             ? { ...target, value: result_text(calculated.value) }
@@ -1170,6 +1181,18 @@ export function* calculate_workbook_formula_steps(
         yield;
     }
     return results;
+}
+
+/**
+ * Whether `error` is V8 running out of native stack. Usually a RangeError, but
+ * a regular expression compiled at that depth fails as a SyntaxError ending in
+ * either "Maximum call stack size exceeded" or "Stack overflow".
+ */
+function is_stack_overflow(error: unknown): boolean {
+    if (error instanceof RangeError) return error.message === 'Maximum call stack size exceeded';
+    return error instanceof SyntaxError
+        && error.message.startsWith('Invalid regular expression: ')
+        && (error.message.endsWith(': Maximum call stack size exceeded') || error.message.endsWith(': Stack overflow'));
 }
 
 /** Calculate synchronously for save planning and focused callers. */

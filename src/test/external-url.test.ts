@@ -49,4 +49,11 @@ describe('parse_http_external_url', () => {
         // ~2.6k non-ASCII chars fit the 8KiB input cap but percent-encode to ~3x.
         expect(parse_http_external_url('https://example.com/' + 'é'.repeat(6000))).toBeNull();
     });
+    it('trims in one pass, so a long run of inner spaces cannot stall it', () => {
+        // A backtracking ` +$` retries every space in the run from each start:
+        // quadratic, so this input would run for minutes, far past the timeout.
+        const spaced = 'https://example.com/a' + ' '.repeat(1_000_000) + 'b';
+        expect(parse_http_external_url(spaced)).toBeNull();
+        expect(parse_http_external_url('  https://example.com/a b  ')).toBe('https://example.com/a%20b');
+    });
 });

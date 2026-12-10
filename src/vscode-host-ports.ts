@@ -20,6 +20,7 @@ import {
     get_max_file_size_mib,
 } from './viewer-config';
 import { node_git_lfs_port } from './node-git-lfs';
+import { create_trusted_git_lfs_port } from './trusted-git-lfs-port';
 import { write_file_atomic } from './atomic-file-write';
 import { vscode_file_refresh_watcher_factory } from './vscode-file-refresh-watcher';
 import { build_webview_html } from './webview-html';
@@ -113,14 +114,33 @@ export const vscode_config_port: ConfigPort = {
     },
 };
 
+/** Directories approved until the window reloads. */
+const trusted_git_directories = new Set<string>();
+
+async function confirm_git_trust(directory: string): Promise<boolean> {
+    const choice = await vscode.window.showWarningMessage(
+        'Run Git in this folder?',
+        {
+            modal: true,
+            detail: `Downloading the contents runs Git in ${directory}, `
+                + 'using the settings of the repository that contains it. '
+                + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from. '
+                + 'Table Viewer will not ask again about this folder until the window reloads.',
+        },
+        'Run Git',
+    );
+    return choice === 'Run Git';
+}
+
 export const vscode_viewer_host: ViewerHost = {
     fs: vscode_file_system_port,
     ui: vscode_host_ui_port,
     config: vscode_config_port,
     refreshWatcherFactory: vscode_file_refresh_watcher_factory,
-    // The extension host is Node, so the shared implementation applies
-    // unchanged; there is no vscode API for LFS to prefer over it.
-    gitLfs: node_git_lfs_port,
+    // The extension host is Node, so the shared implementation applies; there
+    // is no vscode API for LFS to prefer over it. Workspace Trust does not
+    // cover every repository git may load, so it asks first, as the desktop does.
+    gitLfs: create_trusted_git_lfs_port(node_git_lfs_port, confirm_git_trust, trusted_git_directories),
 };
 
 /** Build the viewer HTML from a vscode webview + extension uri (asWebviewUri

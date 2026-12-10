@@ -1,8 +1,8 @@
 import * as path from 'node:path';
 import { describe, expect, test } from 'vitest';
-import type { GitLfsPort } from '../../src/host-ports';
-import type { ResourceUriLike } from '../../src/resource-identity';
-import { create_trusted_git_lfs_port } from '../main/trusted-git-lfs-port';
+import type { GitLfsPort } from '../host-ports';
+import type { ResourceUriLike } from '../resource-identity';
+import { create_trusted_git_lfs_port } from '../trusted-git-lfs-port';
 
 const link_dir = path.resolve('/work/link');
 const real_dir = path.resolve('/work/real');
@@ -78,5 +78,28 @@ describe('create_trusted_git_lfs_port', () => {
         }, new Set(), resolve_link);
         expect(await throwing.pull(resource(file))).toMatchObject({ type: 'failed' });
         expect(calls).toEqual([]);
+    });
+
+    test('concurrent requests for one directory share one prompt, and a refusal is asked again later', async () => {
+        const calls: string[] = [];
+        const answers: ((allowed: boolean) => void)[] = [];
+        const port = create_trusted_git_lfs_port(recording_inner(calls), () => new Promise<boolean>((resolve) => {
+            answers.push(resolve);
+        }), new Set(), resolve_link);
+
+        const first = port.pull(resource(file));
+        const second = port.smudge(resource(file), pointer);
+        await Promise.resolve();
+        expect(answers).toHaveLength(1);
+        answers[0]!(false);
+        expect(await first).toMatchObject({ type: 'failed' });
+        expect(await second).toMatchObject({ type: 'failed' });
+        expect(calls).toEqual([]);
+
+        const retry = port.pull(resource(file));
+        await Promise.resolve();
+        expect(answers).toHaveLength(2);
+        answers[1]!(true);
+        expect(await retry).toEqual({ type: 'resolved' });
     });
 });

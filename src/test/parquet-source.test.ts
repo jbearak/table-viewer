@@ -384,6 +384,14 @@ describe('Parquet cells', () => {
         expect(temporal_text(-1, { type: 'time', unit: 's' })).toBe('-1');
     });
 
+    it('shows the count for an instant whose local time falls past a Date\'s range', () => {
+        // In range as UTC, but the zone's offset pushes the local time out of it.
+        expect(temporal_text(8_640_000_000_000_000, { type: 'timestamp', unit: 'ms', timeZone: 'Asia/Kolkata' }))
+            .toBe('8640000000000000');
+        expect(temporal_text(-8_640_000_000_000_000, { type: 'timestamp', unit: 'ms', timeZone: 'America/New_York' }))
+            .toBe('-8640000000000000');
+    });
+
     it('sorts and filters 64-bit integers past 2^53 by their digits', async () => {
         const base = 2n ** 53n;
         const source = await source_of({

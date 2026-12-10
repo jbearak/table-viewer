@@ -76,6 +76,30 @@ const target = (sheetIndex: number, row: number, column: number): FormulaCalcula
 });
 
 describe('calculate_workbook_formulas', () => {
+    it('leaves a formula chain too deep for the stack uncalculated and calculates the rest', async () => {
+        // Each cell in A refers to the next one down, so calculating A1
+        // recurses through all of them and overflows the native stack. That
+        // used to fail the whole save; now only A1 goes without a result (Save
+        // leaves its cache for Excel), and B1 after it still calculates.
+        const length = 20_000;
+        const source = workbook([{ name: 'Data', rows: Array.from({ length }, (_, row) => [
+            cell('0', { formula: row === length - 1 ? '=1' : `=A${row + 2}+1`, formulaResultPending: true }),
+            ...(row === 0 ? [cell('0', { formula: '=2', formulaResultPending: true })] : []),
+        ]) }]);
+        const request = { edits: [], targets: [target(0, 0, 0), target(0, 0, 1)] };
+        const expected = [{ ...target(0, 0, 1), value: '2' }];
+        expect(calculate_workbook_formulas(source, request)).toEqual(expected);
+        expect(calculate_workbook_formulas_bounded(source, request)).toEqual(expected);
+        await expect(calculate_workbook_formulas_cooperatively(source, request, {
+            isCancelled: () => false,
+            yieldControl: async () => {},
+        })).resolves.toEqual(expected);
+        // With layouts, formulas render first, and an overflow inside the
+        // renderer is still the target's, not a parse error in some cell.
+        expect(calculate_workbook_formulas(source, { ...request, layouts: [{ bodyStart: 0, band: [] }] }))
+            .toEqual(expected);
+    });
+
     it('calculates Header Row column ranges and row intersections', () => {
         const source = workbook([{ name: 'Data', columnNames: ['Revenue', 'Units'], rows: [
             [cell('Revenue', { rawType: 'string' }), cell('Units', { rawType: 'string' })],

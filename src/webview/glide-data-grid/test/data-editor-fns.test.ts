@@ -4,6 +4,15 @@ import { expandSelection, unquote } from "../data-editor/data-editor-fns.js"; //
 import { vi, expect, describe, it, afterEach } from "vitest";
 
 describe("unquote", () => {
+    it("slices by UTF-16 offset after a character outside the BMP", () => {
+        expect(unquote("\u{1F642}\tOK").map(r => r.map(c => c.rawValue))).toEqual([["\u{1F642}", "OK"]]);
+        expect(unquote("\"\u{1F642}\"\tOK").map(r => r.map(c => c.rawValue))).toEqual([["\u{1F642}", "OK"]]);
+    });
+
+    it("keeps a trailing empty field after a final tab", () => {
+        expect(unquote("Name\t").map(r => r.map(c => c.rawValue))).toEqual([["Name", ""]]);
+    });
+
     it("should correctly unquote single line string without quotes", () => {
         const input = "hello\tworld";
         const output = unquote(input);
