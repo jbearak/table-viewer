@@ -164,6 +164,7 @@ describe('the populated-rows walk agrees with the area walk', () => {
             '0:1': pending_formula('=SUM(A2:KN400,5)'),
             '3:2': number_cell('4'),
             '3:3': text_cell('words'),
+            '7:7': { raw: 'TRUE', formatted: 'TRUE', bold: false, italic: false, rawType: 'boolean' as const },
             '150:290': number_cell('8'),
             '399:299': number_cell('0.5'),
         };
@@ -253,5 +254,23 @@ describe('the populated-rows walk agrees with the area walk', () => {
         expect(source.populated_canonical_rows(0)).toEqual(Int32Array.from([0, 29_999]));
         expect(calculate_workbook_formulas(source, { edits: [], targets: [at(0, 0)] }))
             .toEqual([{ ...at(0, 0), value: '44' }]);
+    });
+
+    it('never indexes a sheet with as many populated rows as the range spans', () => {
+        // A 1M-row sheet populated throughout: SUM(A2:J1000) crosses one read
+        // but must not walk the sheet's row list.
+        let touched = 0;
+        const populated = new Proxy({ length: 1_000_000 } as ArrayLike<number>, {
+            get: (target, key) => {
+                if (key === 'length') return target.length;
+                touched += 1;
+                return Number(key);
+            },
+        });
+        const cells = { '0:0': pending_formula('=SUM(A2:J1000)'), '4:4': number_cell('6') };
+        const source = { ...grid(1_000_000, 10, cells, { sparse: false }), populated_canonical_rows: () => populated };
+        expect(calculate_workbook_formulas(source, { edits: [], targets: [at(0, 0)] }))
+            .toEqual([{ ...at(0, 0), value: '6' }]);
+        expect(touched).toBe(0);
     });
 });

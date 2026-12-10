@@ -454,7 +454,8 @@ export function formula_calculation_workbook(
  * The interface names only edits and targets. Formula parsing, recursion,
  * cross-sheet lookup, range streaming, memoization, and error containment stay
  * behind this seam. Memory is O(targets + edits + one 8K-cell range chunk),
- * not O(the workbook or the request's point-reference count).
+ * plus, for a sparse sheet a large range reads, an index of its populated
+ * rows; not O(the workbook or the request's point-reference count).
  *
  * Yields between bounded pieces of work, so a caller that is itself a
  * generator (the Save warnings' review) can run it in the same slices.
@@ -571,22 +572,19 @@ export function* calculate_workbook_formula_steps(
     };
     const targets = new Set(request.targets.map(address_key));
     /**
-     * Per sheet, the prospective rows a range aggregate must visit, ascending,
-     * or `null` when the source holds the sheet densely. A row left out has
-     * no stored cell, no edit, and no target, so every cell in it is blank;
-     * SUM and AVERAGE skip blanks, so walking these rows gives the area's
-     * result at the cost of the populated rows. A function that counts blanks
-     * would have to add the skipped cells back.
+     * Per sheet, the prospective rows a range aggregate must visit, ascending.
+     * A row left out has no stored cell, no edit, and no target, so every
+     * cell in it is blank; SUM and AVERAGE skip blanks, so walking these rows
+     * gives the area's result at the cost of the populated rows. A function
+     * that counts blanks would have to add the skipped cells back.
      */
-    const visit_rows: (Int32Array | null | undefined)[] = [];
-    const rows_to_visit = (sheet_index: number): Int32Array | null => {
+    const visit_rows: Int32Array[] = [];
+    const rows_to_visit = function* (
+        sheet_index: number,
+        populated: ArrayLike<number>,
+    ): CalculationSteps<Int32Array> {
         const cached = visit_rows[sheet_index];
         if (cached !== undefined) return cached;
-        const populated = source.populated_canonical_rows?.(sheet_index);
-        if (populated === undefined) {
-            visit_rows[sheet_index] = null;
-            return null;
-        }
         const worksheet = workbook?.worksheets[sheet_index];
         const rows: number[] = [];
         const add = (row: number | undefined): void => {
@@ -599,10 +597,13 @@ export function* calculate_workbook_formula_steps(
             add(worksheet === undefined
                 ? populated[index]
                 : prospective_row_of(worksheet, { kind: 'source', sourceRow: populated[index] }));
+            if ((index + 1) % MAX_RANGE_CELLS_PER_READ === 0) yield;
         }
         for (const address of request.edits) if (address.sheetIndex === sheet_index) add(address.row);
         for (const address of request.targets) if (address.sheetIndex === sheet_index) add(address.row);
+        yield;
         const sorted = Int32Array.from(rows).sort();
+        yield;
         let unique = 0;
         for (let index = 0; index < sorted.length; index += 1) {
             if (unique === 0 || sorted[index] !== sorted[unique - 1]) sorted[unique++] = sorted[index];
@@ -1011,9 +1012,16 @@ export function* calculate_workbook_formula_steps(
             range: RangeValue,
             accept: (number: number) => void,
         ): CalculationSteps<Scalar | undefined> {
-            // A range past one read visits only rows that can hold a value.
-            const area = (range.lastRow - range.firstRow + 1) * (range.lastColumn - range.firstColumn + 1);
-            const sparse = area > MAX_RANGE_CELLS_PER_READ ? rows_to_visit(range.sheetIndex) : null;
+            // A range past one read, on a sheet with fewer populated rows than
+            // the range spans, visits only rows that can hold a value. A dense
+            // sheet never builds the index.
+            const span = range.lastRow - range.firstRow + 1;
+            const populated = span * (range.lastColumn - range.firstColumn + 1) > MAX_RANGE_CELLS_PER_READ
+                ? source.populated_canonical_rows?.(range.sheetIndex)
+                : undefined;
+            const sparse = populated !== undefined && populated.length < span
+                ? yield* rows_to_visit(range.sheetIndex, populated)
+                : null;
             for (
                 let column_start = range.firstColumn;
                 column_start <= range.lastColumn;
@@ -1028,15 +1036,17 @@ export function* calculate_workbook_formula_steps(
                 if (sparse !== null) {
                     let index = first_at_or_after(sparse, range.firstRow);
                     while (index < sparse.length && sparse[index] <= range.lastRow) {
+                        // One read runs from this row to the last visited row
+                        // within a read's height, through any blank rows between.
                         const row_start = sparse[index];
-                        let row_count = 1;
+                        let row_end = row_start;
+                        index += 1;
                         while (
-                            row_count < rows_per_read
-                            && index + row_count < sparse.length
-                            && sparse[index + row_count] === row_start + row_count
-                            && row_start + row_count <= range.lastRow
-                        ) row_count += 1;
-                        index += row_count;
+                            index < sparse.length
+                            && sparse[index] < row_start + rows_per_read
+                            && sparse[index] <= range.lastRow
+                        ) row_end = sparse[index++];
+                        const row_count = row_end - row_start + 1;
                         const error = yield* this.aggregate_rows(range.sheetIndex, row_start, row_count, columns, accept);
                         if (error) return error;
                         yield;
