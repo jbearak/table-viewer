@@ -4046,6 +4046,42 @@ describe('xlsx edit sessions', () => {
         expect(inventory?.conflicts ?? []).toEqual([]);
     });
 
+    it('keeps a parked cell draft through a save of another worksheet', async () => {
+        // The draft names a worksheet this workbook lacks (renamed, renumbered
+        // or deleted elsewhere), so it is parked at index 0 under People.
+        const state = versioned_state_store({
+            pendingEdits: [{
+                sheetName: 'Gone',
+                worksheetId: worksheet_identity_key('9', 'Gone'),
+                cells: { '1:0': { value: 'parked draft', base: 'Alice' } },
+            }],
+        });
+        const panel = await open_ready_xlsx(file_path, state);
+        await panel.__receive({ type: 'requestEditSession', requestId: 'x', sheetIndex: 1 });
+        const session = latest_edit_session(panel)!.editSessionId!;
+        const before = await parse_xlsx(bytes);
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: {
+                editSessionId: session,
+                saveRequestId: 'save-other',
+                worksheets: [{
+                    sheetIndex: 1,
+                    sheetName: 'Inventory',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
+                    edits: { '1:0': 'Gadget' },
+                    dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
+                }],
+            },
+        });
+        await wait_for_observable(() => save_results(panel).length > 0);
+        await controller_of(panel).drain();
+        const after = await parse_xlsx(bytes);
+        // People is untouched, and the parked draft is still durable.
+        expect(after.data.sheets[0].rows).toEqual(before.data.sheets[0].rows);
+        expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null)).toContain('parked draft');
+    });
+
     it('leaves a parked append draft alone when another worksheet takes its index', async () => {
         // A renumbering reorder parks People's draft at index 0, where
         // Inventory now sits. Reconciling the draft against Inventory's schema
