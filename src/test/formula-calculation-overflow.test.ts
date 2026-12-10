@@ -3,6 +3,8 @@
 // into a parse error memoized for one cell.
 import { expect, it, vi } from 'vitest';
 import type { DataSource, RenderedCell, WorkbookMeta } from '../data-source/interface';
+// vi.mock is hoisted above this import, so the calculator sees the mock.
+import { calculate_workbook_formulas } from '../formula-calculation';
 
 vi.mock('../formula-anchors', async (original) => {
     const actual = await original<typeof import('../formula-anchors')>();
@@ -17,8 +19,6 @@ vi.mock('../formula-anchors', async (original) => {
         },
     };
 });
-
-const { calculate_workbook_formulas } = await import('../formula-calculation');
 
 const cell = (formula: string): RenderedCell => ({
     raw: '0', formatted: '0', bold: false, italic: false, rawType: 'number', formula, formulaResultPending: true,
