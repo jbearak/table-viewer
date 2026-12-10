@@ -14322,8 +14322,10 @@ export function attach_viewer(
                     fail('First-row headers are only available for Excel worksheets.');
                     return;
                 }
-                // A header step's replay: the header state to install, by
-                // source row, with the hidden rows to change in the same write.
+                // A header target: the header state to install, by source row,
+                // with the hidden rows to change in the same write. A header
+                // step's replay sends one, and so does "Use row N as header
+                // on all sheets", which names the same file row on each sheet.
                 const target = msg.target;
                 if (
                     target !== undefined
@@ -14513,7 +14515,7 @@ export function attach_viewer(
                         targetPlanningInput: target_planning_input,
                         // Always for a target, with empty lists when it
                         // names no rows, so every target is planned by the
-                        // one rule; never for a gesture.
+                        // one rule; never for a display-row gesture.
                         ...(target === undefined
                             ? {}
                             : {

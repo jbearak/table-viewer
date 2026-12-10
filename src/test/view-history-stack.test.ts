@@ -687,7 +687,7 @@ describe('the Edit menu for a header step', () => {
             'Use row 3 as header',
             'Turn off header row',
             'Unhide rows',
-            'Use first row as header on all sheets',
+            'Use row 3 as header on all sheets',
         ]);
         let state = empty_history_stack();
         for (const action of actions) state = recorded(state, action);

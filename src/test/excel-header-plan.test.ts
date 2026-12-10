@@ -1,3 +1,4 @@
+import { header_promotion_target } from '../webview/view-history-model';
 import { describe, expect, it } from 'vitest';
 import { ExcelHeaderDataSource } from '../data-source/excel-header-source';
 import type {
@@ -838,6 +839,32 @@ describe('pure Excel header state planning', () => {
             expect(plan.state.transforms?.[0]).toBeUndefined();
             expect(plan.change).toEqual({
                 before: { mode: 'on', row: 2 }, after: { mode: 'on', row: 0 }, hidden: [], shown: [0, 1],
+            });
+        });
+
+        it('moves a header chosen further down up to an earlier row, showing the rows between', () => {
+            // "Use row 2 as header on all sheets" on a worksheet whose header is
+            // row 4 (rows 1-3 hidden), and a row hidden below it by hand.
+            const ds = source('on', rows, [[0, 1, 2, 4]]);
+            const current = {
+                excelFirstRowHeaders: { People: 'on' as const },
+                transforms: hidden([0, 1, 2, 4], ds.meta().sheets[0]),
+            };
+            const target = header_promotion_target({
+                sourceRowCount: 5,
+                hiddenRows: [0, 1, 2, 4],
+                header: ds.meta().sheets[0].excelFirstRowHeader!,
+            }, 1)!;
+            expect(target).toEqual({ mode: 'on', headerSourceRow: 1, hideRows: [], showRows: [2] });
+            const plan = plan_excel_override_state(current, ds.planning_input(), 0, 'People', 'on', {
+                headerSourceRow: 1,
+                targetInput: ds.planning_input_for_header_source('People', 1),
+                hiddenRowChange: { hide: target.hideRows!, show: target.showRows! },
+            })!;
+            expect(plan.newSheet.excelFirstRowHeader).toMatchObject({ mode: 'on', active: true, sourceRow: 1 });
+            expect(plan.state.transforms?.[0]?.hiddenRows).toEqual([0, 4]);
+            expect(plan.change).toEqual({
+                before: { mode: 'on', row: 3 }, after: { mode: 'on', row: 1 }, hidden: [], shown: [1, 2],
             });
         });
 

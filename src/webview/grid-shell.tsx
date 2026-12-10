@@ -1462,6 +1462,17 @@ export interface HighlightSelectionHandle {
     clear(): boolean;
 }
 
+/**
+ * The row the selection is on, for the Header Row button's "Use row N as
+ * header" items: a file row whose number the row gutter shows as N.
+ */
+export interface HeaderRowChoice {
+    /** The host display row, as "Use row as header" in the row menu posts it. */
+    readonly display_row: number;
+    /** The file row, 0-based: N - 1. */
+    readonly source_row: number;
+}
+
 export interface GridFocusHandle {
     /** Generation owned by the GridShell instance exposing this handle. */
     generation: number;
@@ -2021,6 +2032,8 @@ export interface GridShellProps {
     ) => void;
     on_highlight_selection_available_change?: (available: boolean) => void;
     highlight_ref?: MutableRefObject<HighlightSelectionHandle | null>;
+    /** The row the selection is on, when it is a file row; see `HeaderRowChoice`. */
+    on_header_row_choice_change?: (choice: HeaderRowChoice | undefined) => void;
 }
 
 /**
@@ -2137,6 +2150,7 @@ export function GridShell({
     on_highlight_selection = () => {},
     on_highlight_selection_available_change,
     highlight_ref,
+    on_header_row_choice_change,
 }: GridShellProps): React.JSX.Element {
     // The Worksheet Layout's columns: display columns follow column identity
     // (`s:<n>`, `p:<id>`), so widths, sorts, filters, selection, and find
@@ -4768,6 +4782,37 @@ export function GridShell({
     useEffect(() => {
         on_highlight_selection_available_change?.(highlight_selection_available);
     }, [highlight_selection_available, on_highlight_selection_available_change]);
+    // The row the selection is on (its current cell, else its first selected
+    // row), offered to the Header Row button only when it is a file row and
+    // the gutter numbers it as that file row, so "row N" means what it shows.
+    // `rows` is read defensively: tests hand GridShell stand-in selections.
+    const selected_display_row = grid_selection.current?.cell[1]
+        ?? (typeof grid_selection.rows?.first === 'function' ? grid_selection.rows.first() : undefined);
+    const header_row_choice = useMemo((): HeaderRowChoice | undefined => {
+        if (selected_display_row === undefined) return undefined;
+        const projected = pending_projection.row_at(selected_display_row);
+        if (projected?.kind !== 'source' || projected.identity === undefined) return undefined;
+        const source_row = projected.identity.sourceRow;
+        const row_number = typeof row_marker_options === 'string'
+            ? undefined
+            : row_marker_options.getRowNumber(selected_display_row);
+        if (row_number !== source_row + 1) return undefined;
+        // Host display space, as the row menu's "Use row as header" posts it.
+        const display_row = pending_projection.source_display_intervals([
+            { start: selected_display_row, end: selected_display_row },
+        ])[0]?.start;
+        return display_row === undefined ? undefined : { display_row, source_row };
+    }, [pending_projection, row_marker_options, selected_display_row]);
+    const header_choice_display_row = header_row_choice?.display_row;
+    const header_choice_source_row = header_row_choice?.source_row;
+    useEffect(() => {
+        on_header_row_choice_change?.(
+            header_choice_display_row === undefined || header_choice_source_row === undefined
+                ? undefined
+                : { display_row: header_choice_display_row, source_row: header_choice_source_row },
+        );
+    }, [header_choice_display_row, header_choice_source_row, on_header_row_choice_change]);
+    useEffect(() => () => on_header_row_choice_change?.(undefined), [on_header_row_choice_change]);
     const focused_source_column_ref = useRef<number | undefined>(
         visible_source_columns[0],
     );
