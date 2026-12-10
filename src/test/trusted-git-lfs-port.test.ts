@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type { GitLfsPort } from '../host-ports';
 import type { ResourceUriLike } from '../resource-identity';
-import { create_trusted_git_lfs_port, directory_within } from '../trusted-git-lfs-port';
+import { create_trusted_git_lfs_port, directory_within, repository_root } from '../trusted-git-lfs-port';
 
 const link_dir = path.resolve('/work/link');
 const real_dir = path.resolve('/work/real');
@@ -107,5 +107,16 @@ describe('directory_within', () => {
         expect(directory_within(root, path.resolve('/work'))).toBe(false);
         expect(directory_within(root, path.resolve('/work/repo-other'))).toBe(false);
         expect(directory_within(root, path.resolve('/elsewhere'))).toBe(false);
+    });
+});
+
+describe('repository_root', () => {
+    test('finds the nearest directory holding .git, at or above the start', () => {
+        const top = path.resolve('/r');
+        const has = (...dirs: string[]) => (candidate: string) =>
+            dirs.some((dir) => candidate === path.join(dir, '.git'));
+        expect(repository_root(path.join(top, 'a', 'b'), has(top))).toBe(top);
+        expect(repository_root(path.join(top, 'a'), has(top, path.join(top, 'a')))).toBe(path.join(top, 'a'));
+        expect(repository_root(path.join(top, 'a'), has())).toBeUndefined();
     });
 });

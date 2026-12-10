@@ -93,27 +93,45 @@ describe('VS Code Git LFS port', () => {
     const resource = (fsPath: string) => ({
         scheme: 'file', authority: '', path: fsPath, query: '', fragment: '', fsPath,
     });
+    const declined = { type: 'failed', detail: expect.stringContaining('not to trust') };
 
-    it('asks before running Git for a file outside every workspace folder', async () => {
+    it('asks before running Git unless the repository lies inside a workspace folder', async () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-lfs-trust-'));
         try {
-            const workspace = path.join(root, 'workspace');
+            // outside/          a repository, not a workspace folder
+            // outside/nested/   a workspace folder inside that repository
+            // workspace/        a workspace folder holding its own repository
             const outside = path.join(root, 'outside');
-            fs.mkdirSync(workspace);
-            fs.mkdirSync(outside);
-            vscode_mock.workspace.workspaceFolders = [{ uri: vscode_mock.Uri.file(workspace) }];
+            const nested = path.join(outside, 'nested');
+            const workspace = path.join(root, 'workspace');
+            fs.mkdirSync(path.join(outside, '.git'), { recursive: true });
+            fs.mkdirSync(nested);
+            fs.mkdirSync(path.join(workspace, '.git'), { recursive: true });
+            vscode_mock.workspace.workspaceFolders = [
+                { uri: vscode_mock.Uri.file(workspace) },
+                { uri: vscode_mock.Uri.file(nested) },
+            ];
             const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
                 .mockResolvedValue(undefined as never);
+            const port = vscode_viewer_host.gitLfs!;
 
-            const declined = await vscode_viewer_host.gitLfs!.pull(resource(path.join(outside, 'data.csv')));
-            expect(declined).toMatchObject({ type: 'failed', detail: expect.stringContaining('not to trust') });
+            expect(await port.pull(resource(path.join(outside, 'data.csv')))).toMatchObject(declined);
             expect(warning).toHaveBeenCalledTimes(1);
             expect(warning.mock.calls[0][0]).toBe('Run Git in this folder?');
+            // Trusting a folder does not trust the repository around it.
+            expect(await port.pull(resource(path.join(nested, 'data.csv')))).toMatchObject(declined);
+            expect(warning).toHaveBeenCalledTimes(2);
 
-            // Inside the workspace git runs (and finds no repository) unasked.
-            const inside = await vscode_viewer_host.gitLfs!.pull(resource(path.join(workspace, 'data.csv')));
-            expect(inside).not.toMatchObject({ detail: expect.stringContaining('not to trust') });
-            expect(warning).toHaveBeenCalledTimes(1);
+            // A repository inside a workspace folder runs git unasked, including
+            // when the folder comes from a remote host.
+            expect(await port.pull(resource(path.join(workspace, 'data.csv'))))
+                .not.toMatchObject(declined);
+            vscode_mock.workspace.workspaceFolders = [{
+                uri: { ...vscode_mock.Uri.file(workspace), scheme: 'vscode-remote' },
+            }];
+            expect(await port.pull(resource(path.join(workspace, 'data.csv'))))
+                .not.toMatchObject(declined);
+            expect(warning).toHaveBeenCalledTimes(2);
         } finally {
             fs.rmSync(root, { recursive: true, force: true });
         }

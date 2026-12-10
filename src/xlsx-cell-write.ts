@@ -1033,7 +1033,6 @@ interface NamespaceFrame {
     readonly qname: string;
     readonly default_namespace: string;
     readonly bindings: readonly NamespaceBinding[];
-    readonly start: number;
     readonly worksheet_document: boolean;
     readonly inside_sheet_data: boolean;
     /** Start of the nearest enclosing (or this) worksheet-child
@@ -1176,7 +1175,11 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
             // Stop rather than deriving writable spans from malformed nesting.
             if (frame === undefined || frame.qname !== closing_qname) break;
             stack.pop();
-            for (const binding of frame.bindings) scopes.get(binding.prefix)?.pop();
+            for (const binding of frame.bindings) {
+                const bound = scopes.get(binding.prefix);
+                bound?.pop();
+                if (bound?.length === 0) scopes.delete(binding.prefix);
+            }
             pos = tag_end + 1;
             continue;
         }
@@ -1321,7 +1324,6 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
                 qname,
                 default_namespace,
                 bindings: declarations.bindings,
-                start,
                 worksheet_document,
                 inside_sheet_data,
                 alternate_start,

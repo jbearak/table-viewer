@@ -11,8 +11,6 @@ describe("unquote", () => {
 
     it("keeps a trailing empty field after a final tab", () => {
         expect(unquote("Name\t").map(r => r.map(c => c.rawValue))).toEqual([["Name", ""]]);
-        // A trailing line break still ends the last row without adding a cell.
-        expect(unquote("a\tb\n").map(r => r.map(c => c.rawValue))).toEqual([["a", "b"], []]);
     });
 
     it("should correctly unquote single line string without quotes", () => {

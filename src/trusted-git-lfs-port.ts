@@ -8,9 +8,10 @@
  * download can carry such a config. The desktop app has no Workspace Trust, so
  * it asks here before every git operation. VS Code's Workspace Trust covers
  * only the window's workspace folders (the extension does not run in
- * Restricted Mode), so the extension asks here for a file outside all of them:
- * a file opened from elsewhere into a trusted window is otherwise run on with
- * no prompt that mentions Git.
+ * Restricted Mode), so the extension asks here when the repository git would
+ * use lies outside all of them: a file opened from elsewhere into a trusted
+ * window, or a trusted folder inside an untrusted repository, is otherwise run
+ * on with no prompt that mentions Git.
  *
  * The settings cannot be neutralized with `-c` overrides instead: the port
  * relies on the user's real credential helper and ssh setup, and the set of
@@ -34,6 +35,24 @@ export function real_directory(directory: string): string | undefined {
 
 /** Asks the user whether git may run in `directory`. */
 export type ConfirmGitTrust = (directory: string) => Promise<boolean>;
+
+/**
+ * The top of the working tree git would use from `directory`: the nearest
+ * ancestor (or `directory` itself) holding a `.git`, or undefined when there is
+ * none. Found without running git, so a host can tell whether the repository
+ * whose configuration git would load lies inside a folder it trusts. A bare
+ * repository, which git can also find, is not looked for: missing one only
+ * ever finds a root further up, or none, and so asks rather than vouches.
+ */
+export function repository_root(
+    directory: string,
+    exists: (candidate: string) => boolean = fs.existsSync,
+): string | undefined {
+    for (let current = directory; ; current = path.dirname(current)) {
+        if (exists(path.join(current, '.git'))) return current;
+        if (path.dirname(current) === current) return undefined;
+    }
+}
 
 /**
  * Whether the real directory `directory` is `parent` or lies under it. Both
