@@ -90,6 +90,27 @@ describe('range aggregation over a stretched, sparse sheet', () => {
             targets: [{ sheetIndex: 1, row: 0, column: 0 }],
         })).toEqual([{ sheetIndex: 1, row: 0, column: 0, value: '3' }]);
     });
+    it('never reads the blank rows between nearby populated rows', () => {
+        // 151 values 150 rows apart in A1:Z22501: as one read each, the gaps
+        // were read too, and the whole area overran the save-time budget.
+        const cells: Record<string, RenderedCell> = { '0:27': pending_formula('=SUM(A1:Z22501)') };
+        for (let k = 0; k <= 150; k += 1) cells[`${k * 150}:0`] = number_cell('1');
+        const source = grid(22_501, 28, cells, { sparse: true });
+        const cells_read = count_cells(source);
+        expect(calculate_workbook_formulas_bounded(source, { edits: [], targets: [{ sheetIndex: 0, row: 0, column: 27 }] }))
+            .toEqual([{ sheetIndex: 0, row: 0, column: 27, value: '151' }]);
+        expect(cells_read()).toBeLessThanOrEqual(152 * 28);
+    });
+
+    it('takes the populated-rows walk when the sheet is full elsewhere but the range is sparse', () => {
+        const cells: Record<string, RenderedCell> = { '0:27': pending_formula('=SUM(A2:Z20001)'), '5000:0': number_cell('2') };
+        for (let row = 20_001; row < 60_000; row += 1) cells[`${row}:1`] = number_cell('1');
+        const source = grid(60_000, 28, cells, { sparse: true });
+        const cells_read = count_cells(source);
+        expect(calculate_workbook_formulas_bounded(source, { edits: [], targets: [{ sheetIndex: 0, row: 0, column: 27 }] }))
+            .toEqual([{ sheetIndex: 0, row: 0, column: 27, value: '2' }]);
+        expect(cells_read()).toBeLessThan(26 * 8);
+    });
 });
 
 // --- Differential: the populated-rows walk against the area walk ---------------
@@ -256,7 +277,7 @@ describe('the populated-rows walk agrees with the area walk', () => {
             .toEqual([{ ...at(0, 0), value: '44' }]);
     });
 
-    it('never indexes a sheet with as many populated rows as the range spans', () => {
+    it('never walks the row list of a sheet with as many populated rows as the range spans', () => {
         // A 1M-row sheet populated throughout: SUM(A2:J1000) crosses one read
         // but must not walk the sheet's row list.
         let touched = 0;
@@ -271,6 +292,7 @@ describe('the populated-rows walk agrees with the area walk', () => {
         const source = { ...grid(1_000_000, 10, cells, { sparse: false }), populated_canonical_rows: () => populated };
         expect(calculate_workbook_formulas(source, { edits: [], targets: [at(0, 0)] }))
             .toEqual([{ ...at(0, 0), value: '6' }]);
-        expect(touched).toBe(0);
+        // Two binary searches count the rows in range; nothing walks the list.
+        expect(touched).toBeLessThan(64);
     });
 });
