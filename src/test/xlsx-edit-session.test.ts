@@ -2553,13 +2553,13 @@ describe('xlsx edit sessions', () => {
         });
         await wait_for_observable(() => save_results(panel).length > 0);
 
-        // The displaced duplicate is a parked draft, shown on no sheet, so the
-        // save is refused until it is restored or discarded; nothing lands on
-        // People either way.
-        expect(save_results(panel).at(-1)).toMatchObject({ success: false });
+        // The displaced duplicate names a live worksheet, so restoring can't
+        // help it and it doesn't block Save. It stays durable.
+        expect(save_results(panel).at(-1)).toMatchObject({ success: true });
         const after = await parse_xlsx(bytes);
-        expect(after.data.sheets[1].rows[1][0]?.raw).toBe('Widget');
+        expect(after.data.sheets[1].rows[1][0]?.raw).toBe('Gadget');
         expect(after.data.sheets[0].rows[1][0]?.raw).toBe('Alice');
+        expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null)).toContain('Mallory');
     });
 
     it('keeps a restored draft visible when the workbook is reordered', async () => {

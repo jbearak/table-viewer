@@ -417,24 +417,23 @@ const PARKED_DRAFT_SAVE_MESSAGE =
     + 'Restore it or discard the workbook edit session before saving.';
 
 /**
- * Whether a durable draft is parked: tagged for a worksheet that this
- * workbook doesn't seat it on, so it shows on no sheet. A parked structural
- * payload from an interrupted save is a different thing, and so is a legacy
- * untagged slot, which seats by position.
+ * Whether a durable draft is parked: tagged for a worksheet this workbook
+ * doesn't have (renamed, renumbered or removed elsewhere), so it shows on no
+ * sheet until that worksheet returns. A draft tagged for a live worksheet is
+ * not: restoring can't help a displaced duplicate, and the save's clear path
+ * leaves it alone. Nor is a parked structural payload from an interrupted
+ * save, or a legacy untagged slot, which seats by position.
  */
-function has_parked_pending_drafts(
+export function has_parked_pending_drafts(
     pending: PerFileState['pendingEdits'],
-    sheets: readonly WorksheetIdentity[],
+    sheets: readonly WorksheetIdentityInput[],
 ): boolean {
-    const reconciled = reconcile_pending_edit_sheets(pending, sheets);
-    return !!reconciled?.some((slot, index) => {
-        if (!slot || is_parked_structural_payload(slot)) return false;
-        if (slot.sheetName === undefined && slot.worksheetId === undefined) return false;
-        if (!has_any_pending_edits([slot])) return false;
-        const sheet = sheets[index];
-        return sheet === undefined
-            || pending_changes_for_sheet(reconciled, index, sheet.name, sheet.worksheetId) !== slot;
-    });
+    const lookup = worksheet_target_lookup(sheets);
+    return !!pending?.some((slot) => slot !== undefined
+        && !is_parked_structural_payload(slot)
+        && (slot.sheetName !== undefined || slot.worksheetId !== undefined)
+        && has_any_pending_edits([slot])
+        && lookup({ sheetIndex: 0, sheetName: slot.sheetName, worksheetId: slot.worksheetId }) === undefined);
 }
 
 const UNRESOLVED_STRUCTURAL_SAVE_EDIT_MESSAGE =

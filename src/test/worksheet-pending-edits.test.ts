@@ -12,6 +12,7 @@ import {
     worksheet_identity_key,
 } from '../types';
 import type { PerFileState } from '../types';
+import { has_parked_pending_drafts } from '../viewer-controller';
 import {
     MAX_PENDING_CHANGES_ENCODED_BYTES,
     own_pending_formula_reference_bases,
@@ -827,5 +828,29 @@ describe('drafts stored before worksheet identity carried the name', () => {
             sheetName: 'Costs',
             worksheetId: worksheet_identity_key('2', 'Costs'),
         });
+    });
+});
+
+describe('has_parked_pending_drafts', () => {
+    const id = worksheet_identity_key;
+    const sheets = [{ name: 'People', worksheetId: id('1', 'People') }, { name: 'Inventory', worksheetId: id('2', 'Inventory') }];
+
+    it('counts a draft tagged for a worksheet the workbook lacks', () => {
+        expect(has_parked_pending_drafts([
+            { sheetName: 'Gone', worksheetId: id('9', 'Gone'), cells: { '1:0': entry('x') } },
+        ], sheets)).toBe(true);
+    });
+
+    it('does not count a displaced duplicate tagged for a live worksheet', () => {
+        expect(has_parked_pending_drafts([
+            { sheetName: 'Inventory', cells: { '1:0': entry('loser') } },
+            { sheetName: 'Inventory', cells: { '1:0': entry('winner') } },
+        ], sheets)).toBe(false);
+    });
+
+    it('does not count seated or untagged single-sheet drafts', () => {
+        expect(has_parked_pending_drafts([{ sheetName: 'Sheet1', cells: { '0:0': entry('x') } }], [{ name: 'Sheet1' }]))
+            .toBe(false);
+        expect(has_parked_pending_drafts([{ cells: { '0:0': entry('x') } }], [{ name: 'Sheet1' }])).toBe(false);
     });
 });
