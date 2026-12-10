@@ -3030,15 +3030,18 @@ describe('write_xlsx_cell_edits', () => {
         // The one way this can be wrong without anything failing: the writer
         // resolves `sheet_index` through a different enumeration than
         // `parse_xlsx`, and the edit lands in a valid file, on the wrong sheet.
-        // The 8-sheet sample is the check, one sheet at a time.
+        // The 8-sheet sample is the check, one sheet at a time. The marker goes
+        // in the first row past the data: several sheets hold an Excel table
+        // whose header row starts at A1, and header cells refuse edits.
         const raw = readFileSync(SAMPLE);
         const before = (await parse_xlsx(raw)).data.sheets;
         for (let index = 0; index < before.length; index += 1) {
+            const row = before[index].rows.length;
             const out = write_xlsx_cell_edits(raw, index, [
-                { row: 0, col: 0, value: `marker-${index}` },
+                { row, col: 0, value: `marker-${index}` },
             ]);
             const after = (await parse_xlsx(out)).data.sheets;
-            expect(after[index].rows[0][0]!.raw, before[index].name).toBe(`marker-${index}`);
+            expect(after[index].rows[row][0]!.raw, before[index].name).toBe(`marker-${index}`);
         }
     });
 
