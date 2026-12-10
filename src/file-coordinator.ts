@@ -543,19 +543,15 @@ function register_store(
     entry.operations += 1;
     entry.stateStore ??= store;
     const work = entry.stateTail.then(async () => {
-        const legacy_provider_path = identity.kind === 'provider'
-            ? canonical_file_key(identity.uri.fsPath, identity.platform)
-            : undefined;
-        const provider_copy_id = legacy_provider_path
-            ? `provider-migration:${JSON.stringify([legacy_provider_path, entry.statePath])}`
-            : undefined;
+        // A provider resource never adopts the entry at its bare fsPath. That
+        // key is a local file's: every build that writes this store already keys
+        // provider resources by their full URI, so copying it in put a local
+        // file's draft into a different file, and Save wrote it there.
         if (!entry.stateLease) {
             entry.stateLease = store.lease_entry
                 ? await store.lease_entry(
                     entry.statePath,
                     (candidate) => canonical_state_key(entry, candidate),
-                    legacy_provider_path,
-                    provider_copy_id,
                 )
                 : undefined;
         }
@@ -569,24 +565,6 @@ function register_store(
                 entry.statePath,
                 (candidate) => canonical_state_key(entry, candidate),
             );
-        }
-        if (
-            legacy_provider_path
-            && legacy_provider_path !== entry.statePath
-            && provider_copy_id
-        ) {
-            const migration = store.copy_entry_if_absent
-                ? await store.copy_entry_if_absent(
-                    legacy_provider_path,
-                    entry.statePath,
-                    provider_copy_id,
-                )
-                : { type: 'unsupported' as const };
-            if (migration.type === 'unsupported') {
-                throw new Error(
-                    'Provider state migration requires an atomic complete-entry copy.',
-                );
-            }
         }
         if (
             identity.kind === 'file'
