@@ -273,6 +273,16 @@ function build_run_xml(
  * Excel writes it itself, and it confines the blast radius of an edit to the one
  * worksheet being saved.
  */
+/**
+ * Refuse typed text longer than Excel's per-cell limit. Text the file already
+ * held (`force_text`) or that a cut carries from another cell is left alone:
+ * refusing it would block saving a file over text no one typed here.
+ */
+function assert_typed_cell_text_length(edit: XlsxCellEdit, length: number): void {
+    if (edit.force_text || edit.movedFrom !== undefined) return;
+    assert_safe_xlsx_cell_text_length(length);
+}
+
 function build_cell_xml(
     row: number,
     col: number,
@@ -305,7 +315,8 @@ function build_cell_xml(
     if (edit.runs !== undefined && edit.runs.length > 0) {
         const cell_style = options.cell_font_style?.(xf_index ?? 0);
         if (xlsx_runs_require_inline_string(edit.runs, cell_style)) {
-            assert_safe_xlsx_cell_text_length(
+            assert_typed_cell_text_length(
+                edit,
                 edit.runs.reduce((length, run) => length + run.text.length, 0),
             );
             const font_base = options.run_font_base?.(xf_index ?? 0) ?? '';
@@ -320,7 +331,6 @@ function build_cell_xml(
     // still clears the cell rather than writing an empty string, which is what
     // the classification would have done with it anyway.
     if (edit.force_text && value !== '') {
-        assert_safe_xlsx_cell_text_length(value.length);
         return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(value)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
     const classified = classify_xlsx_cell_value(value, {
@@ -348,7 +358,7 @@ function build_cell_xml(
         case 'iso-date':
             return `<${q('c')} r="${ref}"${style_attr} t="d"><${q('v')}>${encode_xml(classified.text)}</${q('v')}></${q('c')}>`;
         case 'string':
-            assert_safe_xlsx_cell_text_length(classified.text.length);
+            assert_typed_cell_text_length(edit, classified.text.length);
             return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(classified.text)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
 }

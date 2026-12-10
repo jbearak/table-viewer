@@ -18,6 +18,7 @@ import {
     update_formula_cached_values,
     widen_dimension,
     worksheet_sheet_data_element,
+    type XlsxCellEdit,
 } from '../xlsx-cell-write';
 import { OoxmlRefusalError, type OoxmlRefusalCode } from '../ooxml-refusal';
 import { format_xlsx_edit_preview } from '../spreadsheet-format';
@@ -656,9 +657,8 @@ describe('apply_cell_edits', () => {
             [{ row: 0, col: 0, value: at_limit }],
             OPTS,
         )).toContain(at_limit);
-        for (const edit of [
+        const overlong: XlsxCellEdit[] = [
             { row: 0, col: 0, value: 'x'.repeat(32_768) },
-            { row: 0, col: 0, value: 'x'.repeat(32_768), force_text: true },
             {
                 row: 0, col: 0, value: 'x'.repeat(32_768),
                 runs: [
@@ -666,13 +666,20 @@ describe('apply_cell_edits', () => {
                     { text: 'x'.repeat(16_384) },
                 ],
             },
-        ]) {
+        ];
+        for (const edit of overlong) {
             expect(() => apply_cell_edits(
                 doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
                 [edit],
                 OPTS,
             )).toThrow('Cell text exceeds Excel\'s maximum length');
         }
+        // Text the file already held is written back as it was.
+        expect(apply_cell_edits(
+            doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+            [{ row: 0, col: 0, value: 'x'.repeat(32_768), force_text: true }],
+            OPTS,
+        )).toContain('x'.repeat(32_768));
     });
 
     it('writes an edited shared follower as an explicit formula', () => {

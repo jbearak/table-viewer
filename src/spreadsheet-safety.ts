@@ -184,10 +184,7 @@ export function assert_safe_xlsx_formula_text(value: string): void {
     }
 }
 
-/**
- * Reject cell text longer than Excel allows: Excel reports such a file as
- * damaged and cuts the text when it repairs it.
- */
+/** Reject cell text longer than Excel's documented limit of 32,767 characters per cell. */
 export function assert_safe_xlsx_cell_text_length(length: number): void {
     if (length > MAX_XLSX_CELL_TEXT_CHARACTERS) {
         throw new Error(
