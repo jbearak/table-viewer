@@ -54,6 +54,8 @@ import {
     type PendingFormulaReferenceBasis,
     type RowIdentity,
 } from './pending-changes';
+import { current_worksheet_id } from './worksheet-identity';
+export { worksheet_identity_key } from './worksheet-identity';
 import type { FormulaAnchors } from './formula-anchors';
 import type { ColumnIdentity } from './worksheet-layout';
 import { is_plain_record } from './plain-record';
@@ -1050,15 +1052,66 @@ function validate_cell_highlights(value: unknown): void {
  *  Durable state is ours, so a malformed field there is corruption: entries
  *  are held to the same strict shape as lifecycle wire identities, rejected
  *  rather than repaired the way save-ingress sanitizing repairs them. */
+/**
+ * A stored cell's formula fields with every worksheet identity in the current
+ * form (see `current_worksheet_id`); the same object when nothing changes.
+ * Durable state only: the wire always carries current identities.
+ */
+function with_current_formula_worksheet_ids<T extends {
+    readonly formulaReferenceBases?: readonly PendingFormulaReferenceBasis[];
+    readonly formulaAnchors?: FormulaAnchors;
+}>(cell: T): T {
+    let changed = false;
+    const bases = cell.formulaReferenceBases?.map((basis) => {
+        const id = current_worksheet_id(basis.targetWorksheetId, basis.targetSheetName);
+        if (id === basis.targetWorksheetId) return basis;
+        changed = true;
+        return { ...basis, targetWorksheetId: id };
+    });
+    const references = cell.formulaAnchors?.references.map((reference) => {
+        const worksheet = reference.worksheet;
+        const id = current_worksheet_id(worksheet?.worksheetId, worksheet?.sheetName);
+        if (worksheet === undefined || id === worksheet.worksheetId) return reference;
+        changed = true;
+        return { ...reference, worksheet: { ...worksheet, worksheetId: id } };
+    });
+    if (!changed) return cell;
+    return {
+        ...cell,
+        ...(bases === undefined ? {} : { formulaReferenceBases: bases }),
+        ...(references === undefined ? {} : { formulaAnchors: { ...cell.formulaAnchors!, references } }),
+    };
+}
+
+function with_current_row_formula_worksheet_ids<T extends {
+    readonly cells: Readonly<Record<string | number, Parameters<typeof with_current_formula_worksheet_ids>[0]>>;
+}>(row: T): T {
+    let cells: Record<string, unknown> | undefined;
+    for (const [column, cell] of Object.entries(row.cells)) {
+        const current = with_current_formula_worksheet_ids(cell);
+        if (current === cell) continue;
+        cells ??= { ...row.cells };
+        cells[column] = current;
+    }
+    return cells === undefined ? row : { ...row, cells };
+}
+
 function validate_edit_cells(value: unknown): Record<string, string | CsvDirtyEntry> {
     if (!is_plain_record(value)) invalid_leaf('pendingEdits');
+    let migrated: Record<string, string | CsvDirtyEntry> | undefined;
     for (const [key, entry] of Object.entries(value)) {
         if (!is_canonical_cell_key(key)) invalid_leaf('pendingEdits');
         if (typeof entry !== 'string' && !is_strict_wire_dirty_entry(entry)) {
             invalid_leaf('pendingEdits');
         }
+        if (typeof entry === 'string') continue;
+        const current = with_current_formula_worksheet_ids(entry);
+        if (current !== entry) {
+            migrated ??= { ...(value as Record<string, string | CsvDirtyEntry>) };
+            migrated[key] = current;
+        }
     }
-    return value as Record<string, string | CsvDirtyEntry>;
+    return migrated ?? value as Record<string, string | CsvDirtyEntry>;
 }
 
 // Leave enough safe-integer space for later ordered gestures. Orders compare
@@ -1271,15 +1324,16 @@ function decode_pending_edit_slots(
         if (Object.keys(cells).length === 0 && !has_pending_structural_changes(structural)) {
             return undefined;
         }
+        const worksheet_id = current_worksheet_id(slot.worksheetId, slot.sheetName);
         const decoded = {
             ...(slot.sheetName !== undefined ? { sheetName: slot.sheetName } : {}),
-            ...(slot.worksheetId !== undefined ? { worksheetId: slot.worksheetId } : {}),
+            ...(worksheet_id !== undefined ? { worksheetId: worksheet_id } : {}),
             cells,
             ...(structural.formatTemplates.length > 0
                 ? { formatTemplates: structural.formatTemplates }
                 : {}),
             ...(structural.appendedRows.length > 0
-                ? { appendedRows: structural.appendedRows }
+                ? { appendedRows: structural.appendedRows.map(with_current_row_formula_worksheet_ids) }
                 : {}),
             ...(structural.tailRemovals.length > 0
                 ? { tailRemovals: structural.tailRemovals }

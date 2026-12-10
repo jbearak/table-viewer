@@ -5553,6 +5553,13 @@ export function attach_viewer(
                 const slot = projected[sheet_index];
                 const sheet = next.meta().sheets[sheet_index];
                 if (!slot || !sheet) continue;
+                // A parked slot sits at whatever index was free, under another
+                // worksheet. Its basis describes its own worksheet, so judging
+                // it against this one would write conflicts into a draft that
+                // isn't this sheet's.
+                if (!pending_changes_for_sheet(projected, sheet_index, sheet.name, sheet.worksheetId)) {
+                    continue;
+                }
                 const structural = own_pending_structural_changes(slot);
                 const basis = structural.appendBasis;
                 // Inserted rows share the append basis their admission issued,

@@ -13,6 +13,7 @@ import { XlsxDataSource } from '../data-source/xlsx-source';
 import { ExcelHeaderDataSource } from '../data-source/excel-header-source';
 import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
 import type { CellData } from '../types';
+import { worksheet_identity_key } from '../types';
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 
@@ -306,8 +307,33 @@ describe('parse_xlsx', () => {
         const { data } = await parse_xlsx(bytes);
         const streaming = await parse_xlsx_streaming(bytes);
 
-        expect(data.sheets[0].worksheetId).toBe('1');
-        expect(streaming.sheets[0].worksheetId).toBe('1');
+        const identity = worksheet_identity_key('1', data.sheets[0].name);
+        expect(data.sheets[0].worksheetId).toBe(identity);
+        expect(streaming.sheets[0].worksheetId).toBe(identity);
+    });
+
+    it('gives a worksheet a new identity when a renumbering writer hands its sheetId to another', () => {
+        // openpyxl 3.1.5 writes sheetId as position + 1. After it moves Costs
+        // in front, Costs has sheetId 1, which was Sales's.
+        const workbook = (sheets: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>${sheets}</sheets>
+</workbook>`;
+        const before = parse_workbook_xml(workbook(
+            '<sheet name="Sales" sheetId="1" r:id="rId1"/><sheet name="Costs" sheetId="2" r:id="rId2"/>',
+        )).sheets;
+        const after = parse_workbook_xml(workbook(
+            '<sheet name="Costs" sheetId="1" r:id="rId1"/><sheet name="Sales" sheetId="2" r:id="rId2"/>',
+        )).sheets;
+        const ids_before = new Set(before.map((sheet) => sheet.worksheetId));
+        for (const sheet of after) expect(ids_before.has(sheet.worksheetId)).toBe(false);
+        // Excel keeps sheetId through a reorder, and so does the identity.
+        const excel_reorder = parse_workbook_xml(workbook(
+            '<sheet name="Costs" sheetId="2" r:id="rId2"/><sheet name="Sales" sheetId="1" r:id="rId1"/>',
+        )).sheets;
+        expect(excel_reorder.map((sheet) => sheet.worksheetId))
+            .toEqual([before[1].worksheetId, before[0].worksheetId]);
     });
 
     it('drops colliding OOXML sheet IDs so names remain distinct identities', () => {
@@ -324,7 +350,7 @@ describe('parse_xlsx', () => {
         expect(parse_workbook_xml(workbook).sheets).toEqual([
             { name: 'First', rId: 'rId1' },
             { name: 'Second', rId: 'rId2' },
-            { name: 'Third', rId: 'rId3', worksheetId: '3' },
+            { name: 'Third', rId: 'rId3', worksheetId: worksheet_identity_key('3', 'Third') },
         ]);
     });
 

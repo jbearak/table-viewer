@@ -9,6 +9,7 @@ import {
     type RenderFormulaResult,
 } from '../formula-anchors';
 import { a1_column_letters, formula_reference_tokens } from '../xlsx-formula';
+import { worksheet_identity_key } from '../types';
 import {
     anchor_context,
     append,
@@ -229,6 +230,29 @@ describe('rendering implicit anchors', () => {
                 corners: [{ row: { kind: 'edge' }, column: { kind: 'edge' } }],
             },
         ]);
+    });
+});
+
+describe('a stored anchor whose worksheet identity no longer resolves', () => {
+    it('refuses to render rather than using the sheet that now holds its sheetId', () => {
+        // Worksheet identity is the sheetId and the name together. After a
+        // rename, or a renumbering writer handing the sheetId to another sheet,
+        // the anchor names no worksheet here and must not render against one.
+        const before = [sheet('Sheet1', four), sheet('Data', insert_before(four, 1, ['p']))];
+        const stored = anchors_of('=Data!A1', before)!;
+        const anchors: FormulaAnchors = {
+            ...stored,
+            references: stored.references.map((reference) => ({
+                ...reference,
+                worksheet: { sheetIndex: 1, sheetName: 'Data', worksheetId: worksheet_identity_key('2', 'Data') },
+            })),
+        };
+        const after = anchor_context([sheet('Sheet1', four), sheet('Costs', insert_before(four, 1, ['p']))]);
+        const worksheets = after.worksheets.map((worksheet, index) => index === 1
+            ? { ...worksheet, target: { ...worksheet.target, worksheetId: worksheet_identity_key('2', 'Costs') } }
+            : worksheet);
+        expect(() => render_formula('=Data!A1', anchors, { ...after, worksheets }))
+            .toThrow('A formula anchor names a worksheet the workbook lacks.');
     });
 });
 

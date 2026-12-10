@@ -9,6 +9,7 @@ import {
     stringify_stored_per_file_state,
     with_pending_changes_for_sheet,
     with_pending_edits_for_sheet,
+    worksheet_identity_key,
 } from '../types';
 import type { PerFileState } from '../types';
 
@@ -191,7 +192,7 @@ describe('decode_stored_per_file_state — pendingEdits migration', () => {
             activeSheetIndex: 2,
             pendingEdits: [{
                 sheetName: 'S',
-                worksheetId: '7',
+                worksheetId: worksheet_identity_key('7', 'S'),
                 cells: { '1:2': entry('v', 'b') },
             }],
         };
@@ -611,5 +612,114 @@ describe('reconcile_pending_edit_sheets', () => {
 
     it('passes an absent leaf through', () => {
         expect(reconcile_pending_edit_sheets(undefined, ['A'])).toBeUndefined();
+    });
+});
+
+// openpyxl and pandas write `sheetId` as the sheet's position + 1, so after
+// they reorder or insert a sheet, each ID names a different worksheet. The
+// reader's identity is the sheetId and the name together (see parse-xlsx).
+describe('sheetId renumbered by another writer', () => {
+    const id = worksheet_identity_key;
+    const reordered = [
+        { name: 'Costs', worksheetId: id('1', 'Costs') },
+        { name: 'Sales', worksheetId: id('2', 'Sales') },
+    ];
+
+    it('does not attach a durable draft to the sheet that took its ID after a reorder', () => {
+        const pending: PerFileState['pendingEdits'] = [{
+            sheetName: 'Sales',
+            worksheetId: id('1', 'Sales'),
+            cells: { '1:0': entry('Feb', 'Jan') },
+        }];
+        const reconciled = reconcile_pending_edit_sheets(pending, reordered);
+        reordered.forEach((sheet, index) => {
+            expect(pending_changes_for_sheet(reconciled, index, sheet.name, sheet.worksheetId))
+                .toBeUndefined();
+        });
+        expect(JSON.stringify(reconciled)).toContain('Feb');
+    });
+
+    it('does not shift durable drafts onto other sheets when a sheet is inserted in front', () => {
+        const pending: PerFileState['pendingEdits'] = [
+            { sheetName: 'Sales', worksheetId: id('1', 'Sales'), cells: { '1:0': entry('sales draft', 'Jan') } },
+            { sheetName: 'Costs', worksheetId: id('2', 'Costs'), cells: { '1:0': entry('costs draft', 'Jan') } },
+        ];
+        const regenerated = [
+            { name: 'New', worksheetId: id('1', 'New') },
+            { name: 'Sales', worksheetId: id('2', 'Sales') },
+            { name: 'Costs', worksheetId: id('3', 'Costs') },
+        ];
+        const reconciled = reconcile_pending_edit_sheets(pending, regenerated);
+        regenerated.forEach((sheet, index) => {
+            expect(pending_changes_for_sheet(reconciled, index, sheet.name, sheet.worksheetId))
+                .toBeUndefined();
+        });
+        expect(sheet_index_with_pending_edits(reconciled, regenerated)).toBeUndefined();
+        expect(JSON.stringify(reconciled)).toContain('sales draft');
+        expect(JSON.stringify(reconciled)).toContain('costs draft');
+    });
+});
+
+describe('drafts stored before worksheet identity carried the name', () => {
+    it('migrates a bare sheetId to the sheetId-and-name identity on decode', () => {
+        const basis = {
+            targetSheetIndex: 1,
+            targetSheetName: 'Costs',
+            targetWorksheetId: '2',
+            provisionalStartRow: 3,
+            provisionalRowCount: 1,
+        };
+        const decoded = decoded_edits({
+            pendingEdits: [{
+                sheetName: 'Sales',
+                worksheetId: '1',
+                cells: { '1:0': { ...entry('=Costs!A4', 'Jan'), formulaReferenceBases: [basis] } },
+            }],
+        });
+        expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', 'Sales'));
+        const cell = decoded![0]!.cells['1:0'] as { formulaReferenceBases?: unknown };
+        expect(cell.formulaReferenceBases).toEqual([{
+            ...basis,
+            targetWorksheetId: worksheet_identity_key('2', 'Costs'),
+        }]);
+    });
+
+    it('leaves a current identity alone', () => {
+        const decoded = decoded_edits({
+            pendingEdits: [{
+                sheetName: 'Sales',
+                worksheetId: worksheet_identity_key('1', 'Sales'),
+                cells: { '1:0': entry('Feb', 'Jan') },
+            }],
+        });
+        expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', 'Sales'));
+    });
+
+    it('migrates the worksheet a stored Formula Anchor names', () => {
+        const decoded = decoded_edits({
+            pendingEdits: [{
+                sheetName: 'Sales',
+                worksheetId: '1',
+                cells: {
+                    '1:0': {
+                        ...entry('=Costs!A1', 'Jan'),
+                        formulaAnchors: {
+                            references: [{
+                                start: 1,
+                                end: 9,
+                                worksheet: { sheetIndex: 1, sheetName: 'Costs', worksheetId: '2' },
+                                corners: [{ row: { kind: 'fixed', row: 1 } }],
+                            }],
+                        },
+                    },
+                },
+            }],
+        });
+        const cell = decoded![0]!.cells['1:0'] as { formulaAnchors?: { references: Array<{ worksheet?: unknown }> } };
+        expect(cell.formulaAnchors?.references[0].worksheet).toEqual({
+            sheetIndex: 1,
+            sheetName: 'Costs',
+            worksheetId: worksheet_identity_key('2', 'Costs'),
+        });
     });
 });

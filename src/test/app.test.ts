@@ -15,7 +15,7 @@ import type {
     TransformIntent,
     WebviewMessage,
 } from '../types';
-import { MAX_PERSISTED_HIDDEN_ROWS, MAX_PERSISTED_ROW_HEIGHTS, transform_schema_for_sheet } from '../types';
+import { MAX_PERSISTED_HIDDEN_ROWS, MAX_PERSISTED_ROW_HEIGHTS, transform_schema_for_sheet, worksheet_identity_key } from '../types';
 import type { WorkbookMeta } from '../data-source/interface';
 import type { ExcelHeaderSnapshotResult, WorkbookSnapshot } from '../viewer-snapshot';
 import type { EditSessionStore } from '../webview/edit-session-store';
@@ -9036,6 +9036,66 @@ describe('editing session save and release', () => {
             worksheetId: '2',
             edits: { '0:0': { value: 'Gadget', base: 'Widget' } },
         }));
+    });
+
+    it('parks an edit whose worksheet another program reordered and renumbered, and refuses Save', async () => {
+        // openpyxl writes sheetId by position, so moving Costs in front hands it
+        // Sales's sheetId. The reader's identity carries the name too, so the
+        // Sales edit must not follow the bare ID onto Costs and be saved there.
+        const { post_message } = await render_app();
+        const before = make_meta(['Sales', 'Costs'], false);
+        before.sheets[0].worksheetId = worksheet_identity_key('1', 'Sales');
+        before.sheets[1].worksheetId = worksheet_identity_key('2', 'Costs');
+        await dispatch_host_message(initial_snapshot_message(before, {
+            capabilities: {
+                csvEditable: true,
+                csvEditingSupported: true,
+                csvEditSessionId: 'workbook-session',
+            },
+        }));
+        const sales_store = grid_shell_mock.latest_props!
+            .edit_session as EditSessionStore;
+        await act(async () => {
+            sales_store.commit('workbook-session', '0:0', { value: 'Feb', base: 'Jan' });
+        });
+        post_message.mockClear();
+
+        const reordered = make_meta(['Costs', 'Sales'], false);
+        reordered.sheets[0].worksheetId = worksheet_identity_key('1', 'Costs');
+        reordered.sheets[1].worksheetId = worksheet_identity_key('2', 'Sales');
+        await dispatch_host_message(refresh_snapshot_message(reordered, {
+            state: { pendingEdits: [] },
+            capabilities: {
+                csvEditable: true,
+                csvEditingSupported: true,
+                csvEditSessionId: 'workbook-session',
+            },
+        }));
+
+        // Kept, but on no sheet.
+        expect(Object.fromEntries(sales_store.snapshot())).toEqual({
+            '0:0': { value: 'Feb', base: 'Jan' },
+        });
+        expect(grid_stub().getAttribute('data-store-edits')).toBe('{}');
+        await click_sheet_tab('Sales');
+        expect(grid_stub().getAttribute('data-store-edits')).toBe('{}');
+        // Any publication names the worksheet the edit was made on, never Costs.
+        for (const [message] of post_message.mock.calls) {
+            if (message?.type !== 'pendingEditsChanged' || message.edits === null) continue;
+            expect(message).toMatchObject({
+                sheetName: 'Sales',
+                worksheetId: worksheet_identity_key('1', 'Sales'),
+            });
+        }
+        post_message.mockClear();
+        const save = grid_shell_mock.latest_props?.on_save_request as () => unknown;
+        await act(async () => { save(); });
+        expect(post_message.mock.calls.some(([message]) => message?.type === 'saveCsv'))
+            .toBe(false);
+        expect(post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringContaining('renamed'),
+        });
     });
 
     it('reattaches a returned worksheet store instead of flushing a stale parked copy', async () => {

@@ -36,6 +36,7 @@ import {
 import { iso_to_serial } from './xlsx-cell-value';
 import type { FontEntry, XfEntry, DateMode } from './spreadsheet-format';
 import type { WorkbookData, SheetData, CellData, MergeRange } from './types';
+import { worksheet_identity_key } from './worksheet-identity';
 import type { CellHyperlink, RichText } from './cell-content';
 import {
     font_style_bits,
@@ -487,6 +488,17 @@ export function parse_workbook_xml(xml: string): {
             sheet.worksheetId !== undefined
             && (worksheet_id_counts.get(sheet.worksheetId) ?? 0) > 1
         ) delete sheet.worksheetId;
+    }
+    // sheetId alone is not an identity: Excel keeps it through reorder and
+    // rename, but openpyxl and pandas rewrite it as position + 1 on every save,
+    // so after their reorder, insert or delete it names a different worksheet.
+    // Identity is the sheetId and the name together. A rename therefore reads as
+    // a new worksheet, which parks its draft; following the bare ID put drafts
+    // on another worksheet. JSON keeps the two file-supplied parts unambiguous.
+    for (const sheet of sheets) {
+        if (sheet.worksheetId !== undefined) {
+            sheet.worksheetId = worksheet_identity_key(sheet.worksheetId, sheet.name);
+        }
     }
 
     // Detect 1904 date system
