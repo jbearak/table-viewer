@@ -189,6 +189,16 @@ describe('element counts past what a sheet can hold', () => {
     });
 });
 
+describe('exact duplicate merges', () => {
+    it('neither refuses nor multiplies them on a structural save', () => {
+        const body = `<sheetData>${ROWS}</sheetData><mergeCells count="2"><mergeCell ref="C1:D1"/><mergeCell ref="C1:D1"/></mergeCells>`;
+        expect(scan_xlsx_structural_support(workbook(body))[0].rows.supported).toBe(true);
+        const result = restructure(sheet_xml(body)) as { worksheet_xml: Uint8Array };
+        const text = Buffer.from(result.worksheet_xml).toString('utf8');
+        expect(text.match(/<mergeCell /g)).toHaveLength(2);
+    });
+});
+
 describe('lowercase cell references', () => {
     it('refuses an edit to a follower of a lowercase merge', () => {
         const raw = workbook(`<sheetData>${ROWS}</sheetData><mergeCells count="1"><mergeCell ref="a1:b1"/></mergeCells>`);
