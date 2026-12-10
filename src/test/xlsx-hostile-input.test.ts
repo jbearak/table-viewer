@@ -105,6 +105,19 @@ describe('quadratic scans over malformed worksheets', () => {
         }, 3000);
     });
 
+    it('unclosed prefixed <f> openers are scanned once, under one prefix or many', () => {
+        const opener = (i: number): string => `<x:f xmlns:x="${MAIN}">`.replace(/x(?=:f|=)/g, `p${i}`);
+        for (const many of [false, true]) {
+            expect_linear((n) => {
+                const openers = Array.from({ length: n }, (_, i) => opener(many ? i : 0)).join('');
+                const raw = workbook(`<sheetData><row r="1"><c r="A1"><v>1</v></c>${openers}</row></sheetData>`);
+                return () => scan_xlsx_structural_support(raw);
+            }, 1000);
+        }
+        const unclosed = workbook(`<sheetData><row r="1"><c r="A1">${opener(0)}1<v>1</v></c></row></sheetData>`);
+        expect(scan_xlsx_structural_support(unclosed).map((sheet) => sheet.rows.supported)).toEqual([false]);
+    });
+
     it('nested <f> elements are scanned once', () => {
         expect_linear((n) => {
             const raw = workbook(`<sheetData><row r="1"><c r="A1">${'<f>'.repeat(n)}1${'</f>'.repeat(n)}<v>1</v></c></row></sheetData>`);

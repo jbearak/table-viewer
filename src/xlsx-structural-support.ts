@@ -1122,8 +1122,11 @@ function* formula_tags_by_search(
 
 /**
  * Every `<f>` in sheetData with its owning cell, or null when one formula
- * element sits inside another. Such a formula's text is not one formula, so
- * which sheets it reads cannot be known; the caller refuses the workbook.
+ * element sits inside another or never closes. Such a formula's text is not
+ * one formula, so which sheets it reads cannot be known; the caller refuses
+ * the workbook. Refusing at the first unclosed opener also keeps the scan
+ * linear: each opener searched on for its own close tag, and with a prefix
+ * per opener (`<p1:f>`, `<p2:f>`, …) no search could be shared.
  */
 function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] | null {
     const out: CellFormula[] = [];
@@ -1136,10 +1139,6 @@ function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] | 
     const tags = prefixed
         ? formula_tags_by_walk(xml, from, to, ranges)
         : formula_tags_by_search(xml, from, to, ranges);
-    // The live `</f>` found last. A search starting before it finds it again,
-    // so nested or unclosed openers share one forward scan instead of one each.
-    let close_from = -1;
-    let close: [number, number] | null = null;
     let open_until = -1;
     for (const tag of tags) {
         if (tag.start < open_until) return null;
@@ -1154,17 +1153,13 @@ function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] | 
         let text: string | undefined;
         if (!is_self_closing(xml, tag.start, tag.tagEnd)) {
             const name = utf8_text(xml, tag.start + 1, tag.nameEnd);
-            const from_here = tag.tagEnd + 1;
-            if (name !== 'f' || close_from === -1 || from_here < close_from
-                || (close !== null && from_here > close[0])) {
-                close = end_tag_after(xml, name, from_here, ranges, to);
-                close_from = name === 'f' ? from_here : -1;
-            }
-            if (close !== null) {
-                open_until = close[0];
-                const value = xml_character_data(xml, tag.tagEnd + 1, close[0]);
-                if (value !== '') text = value;
-            }
+            // Each search ends at its close, and the next opener must start
+            // past it, so the searches cover disjoint stretches.
+            const close = end_tag_after(xml, name, tag.tagEnd + 1, ranges, to);
+            if (close === null) return null;
+            open_until = close[0];
+            const value = xml_character_data(xml, tag.tagEnd + 1, close[0]);
+            if (value !== '') text = value;
         }
         out.push({ cell, kind, ...(text === undefined ? {} : { text }) });
     }
