@@ -550,8 +550,6 @@ export interface XlsxEditPreviewOptions {
     readonly force_text?: boolean;
     /** The date the cell holds now, which fills the parts a typed date leaves out. */
     readonly current_date_serial?: number;
-    /** A cut carried the value here, so it keeps its type in a Text-formatted cell. */
-    readonly moved?: boolean;
 }
 
 /** Format a dirty XLSX value exactly as its scalar save result will be displayed. */
@@ -569,7 +567,7 @@ export function format_xlsx_edit_preview(
         ),
         was_boolean: options.was_boolean,
         was_iso_date: options.was_iso_date,
-        is_text_format: options.moved !== true && is_text_number_format(format.code),
+        is_text_format: is_text_number_format(format.code),
     });
     switch (classified.kind) {
         case 'empty': return '';

@@ -62,9 +62,9 @@ const CACHED_FORMULA_RESULT_OVERHEAD = 128;
 
 function formula_edits_key(edits: readonly FormulaCalculationEdit[]): string {
     const hash = createHash('sha256');
-    for (const { sheetIndex, row, column, value, writesFormula, runs, moved } of edits) {
+    for (const { sheetIndex, row, column, value, writesFormula, runs } of edits) {
         hash.update(
-            `${sheetIndex}:${row}:${column}:${writesFormula ? 'f' : 'v'}${moved === true ? 'm' : ''}:`
+            `${sheetIndex}:${row}:${column}:${writesFormula ? 'f' : 'v'}:`
             + `${Buffer.byteLength(value, 'utf8')}:`,
         );
         hash.update(value, 'utf8');

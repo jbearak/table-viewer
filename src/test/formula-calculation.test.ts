@@ -530,11 +530,6 @@ describe('calculate_workbook_formulas', () => {
             edits: [{ ...target(0, 0, 0), value: '5', writesFormula: false }],
             targets: [target(0, 0, 1)],
         })).toEqual([{ ...target(0, 0, 1), value: '0' }]);
-        // A number a cut carries there keeps its type, as the writer stores it.
-        expect(calculate_workbook_formulas(source, {
-            edits: [{ ...target(0, 0, 0), value: '5', writesFormula: false, moved: true }],
-            targets: [target(0, 0, 1)],
-        })).toEqual([{ ...target(0, 0, 1), value: '5' }]);
     });
 
     it('fills the day a date format leaves out from the edited cell\'s date', () => {
