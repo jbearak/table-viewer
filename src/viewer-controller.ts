@@ -9041,6 +9041,10 @@ export function attach_viewer(
         }
         if (resolved_lfs_main?.oid === target.oid) return false;
         try {
+            // A pull that worked leaves the real object, which can be far past
+            // the file-size threshold the user may just have declined; only a
+            // file of pointer size is worth reading to find out.
+            if ((await host.fs.stat(uri)).size > MAX_POINTER_BYTES) return false;
             return parse_git_lfs_pointer(await host.fs.read_file(uri)) !== undefined;
         } catch {
             // Unreadable is not resolved; keep the banner and the button.
