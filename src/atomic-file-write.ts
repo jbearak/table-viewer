@@ -158,19 +158,21 @@ export async function write_file_atomic(
         } finally {
             await handle.close();
         }
-        // The caller checked the file just before calling; the write and fsync
-        // above widened that window, so check again rather than replace a
-        // change another program made meanwhile.
-        if (stat !== null) {
+        // The caller checked the file just before calling; the write, fsync
+        // and retry pauses widen that window, so check again before every
+        // replacement rather than overwrite a change another program made.
+        const assert_unchanged = async (): Promise<void> => {
+            if (stat === null) return;
             const now = await fs.promises.stat(target).catch(() => null);
             if (now === null || now.dev !== stat.dev || now.ino !== stat.ino
                 || now.size !== stat.size || now.mtimeMs !== stat.mtimeMs) {
                 throw new Error('The file changed on disk while it was being saved.');
             }
-        }
+        };
         const delays = options.rename_retry_delays_ms ?? DEFAULT_RENAME_RETRY_DELAYS_MS;
         for (let attempt = 0; ; attempt++) {
             try {
+                await assert_unchanged();
                 await fs.promises.rename(temp, target);
                 renamed = true;
                 break;
@@ -179,6 +181,7 @@ export async function write_file_atomic(
                 if (!RENAME_BUSY_CODES.has(code)) throw error;
                 if (attempt >= delays.length) {
                     await fs.promises.unlink(temp).catch(() => {});
+                    await assert_unchanged();
                     return write_in_place(target, content, `the file could not be replaced while in use (${code})`);
                 }
                 await delay(delays[attempt]);

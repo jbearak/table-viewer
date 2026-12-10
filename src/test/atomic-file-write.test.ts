@@ -179,6 +179,39 @@ describe('write_file_atomic', () => {
         expect(fs.readFileSync(file, 'utf8')).toBe('someone else, longer');
         expect(leftovers()).toEqual([]);
     });
+    it('checks for an outside change again before each rename retry', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const rename = fs.promises.rename;
+        vi.spyOn(fs.promises, 'rename')
+            .mockImplementationOnce(async () => {
+                fs.writeFileSync(file, 'someone else, longer');
+                throw errno('EBUSY');
+            })
+            .mockImplementation(rename);
+
+        await expect(write_file_atomic(file, Buffer.from('new'), { rename_retry_delays_ms: [0, 0] }))
+            .rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('someone else, longer');
+        expect(leftovers()).toEqual([]);
+    });
+
+    it('checks for an outside change again before falling back to an in-place write', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        let calls = 0;
+        vi.spyOn(fs.promises, 'rename').mockImplementation(async () => {
+            if (++calls === 2) fs.writeFileSync(file, 'someone else, longer');
+            throw errno('EPERM');
+        });
+
+        await expect(write_file_atomic(file, Buffer.from('new'), { rename_retry_delays_ms: [0] }))
+            .rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('someone else, longer');
+        expect(leftovers()).toEqual([]);
+    });
 });
 
 describe('file refresh watching across an atomic save', () => {
