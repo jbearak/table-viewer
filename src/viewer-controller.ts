@@ -5828,12 +5828,25 @@ export function attach_viewer(
         }
         if (projected && file_format.id === 'xlsx') {
             let next_slots: typeof projected | undefined;
+            // Only a slot seated on the worksheet at its index speaks for that
+            // worksheet. A parked one sits on another sheet's index, and its
+            // formulas or band would be read against the wrong worksheet.
+            const seated_slots = projected;
+            const seated = (index: number): boolean => {
+                const sheet = next.meta().sheets[index];
+                return sheet !== undefined && pending_changes_for_sheet(
+                    seated_slots,
+                    index,
+                    sheet.name,
+                    sheet.worksheetId,
+                ) !== undefined;
+            };
             for (let formula_index = 0; formula_index < projected.length; formula_index += 1) {
                 const slot = projected[formula_index];
-                if (!slot) continue;
+                if (!slot || !seated(formula_index)) continue;
                 const formula_structural = own_pending_structural_changes(slot);
                 const formula_cells = projected.flatMap((target_slot, target_index) =>
-                    target_slot
+                    target_slot && seated(target_index)
                         ? pending_formula_cells_referencing_provisional_rows(
                             formula_structural,
                             slot.cells,

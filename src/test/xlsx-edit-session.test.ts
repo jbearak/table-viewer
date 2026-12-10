@@ -4012,6 +4012,40 @@ describe('xlsx edit sessions', () => {
         ).styleFingerprint).not.toBe(baseline.styleFingerprint);
     });
 
+    it('does not read a parked append draft as the provisional rows of the sheet at its index', async () => {
+        // The Gone draft is parked at index 0, which is People. Its band
+        // starts at row 6, so Inventory's =People!A6 looked like a reference
+        // to a moved pending row and was marked ambiguous.
+        const state = versioned_state_store({
+            pendingEdits: [
+                {
+                    sheetName: 'Gone',
+                    worksheetId: worksheet_identity_key('9', 'Gone'),
+                    cells: {},
+                    formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                    appendedRows: [{ id: 'gone-row', cells: {}, formatTemplateId: 'plain', createdOrder: 1 }],
+                    tailRemovals: [],
+                    appendBasis: {
+                        sourceRowCount: 5,
+                        provisionalStartRow: 5,
+                        provisionalRowCount: 1,
+                        columnCount: 4,
+                        schemaFingerprint: 'sha256:gone',
+                    },
+                },
+                {
+                    sheetName: 'Inventory',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
+                    cells: { '1:1': { value: '=People!A6', base: '' } },
+                },
+            ],
+        });
+        const panel = await open_ready_xlsx(file_path, state);
+        const inventory = latest_snapshot(panel).state?.pendingEdits?.[1];
+        expect(inventory?.cells).toEqual({ '1:1': { value: '=People!A6', base: '' } });
+        expect(inventory?.conflicts ?? []).toEqual([]);
+    });
+
     it('leaves a parked append draft alone when another worksheet takes its index', async () => {
         // A renumbering reorder parks People's draft at index 0, where
         // Inventory now sits. Reconciling the draft against Inventory's schema
