@@ -70,6 +70,8 @@ import {
     type FormulaReferenceIssue,
 } from '../xlsx-formula';
 import { sheet_name_key } from '../sheet-name-key';
+import { charge_shared_formula_expansion } from '../shared-formula-budget';
+import { create_workbook_budget } from '../spreadsheet-safety';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
 import { formula_targets, type FormulaTargets, type StructuralFormulaLocation } from '../xlsx-structural-support';
 import { worksheet_cell_set_map, type WorksheetRestructureResult } from './worksheet-structure';
@@ -328,6 +330,8 @@ class Stage {
     readonly split: RuleSplitWorkbook;
     readonly any_live_change: boolean;
     readonly budget: Budget = { followers: 0, bytes: 0, exceeded: false };
+    /** Follower translation across the save, charged as the reader charges it. */
+    readonly expansion_budget = create_workbook_budget();
 
     constructor(readonly request: WorkbookFormulaStageRequest) {
         this.split = rule_split_workbook(request.worksheets);
@@ -433,6 +437,16 @@ class Stage {
                 ?? source_row_layout(worksheet.bodyStart, Math.max(0, worksheet.sourceRowCount - worksheet.bodyStart)),
             columnLayout: worksheet.changes?.columnLayout ?? source_column_layout(worksheet.sourceColumnCount),
         }, worksheet.changes === undefined ? 0 : appended_rows(worksheet.changes).length);
+
+        // Every surviving follower is translated below, whether its group then
+        // stays shared or is unshared, so master length x followers is charged
+        // first, counted as the reader counts it.
+        let expansion = 0;
+        for (const [si, cells] of groups) {
+            const length = masters.get(si)?.text.length ?? 0;
+            for (const cell of cells) if (cell.ref === null) expansion += length;
+        }
+        charge_shared_formula_expansion(this.expansion_budget, expansion);
 
         for (const [si, cells] of groups) {
             const master = masters.get(si);
