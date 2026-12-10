@@ -1506,6 +1506,12 @@ function defined_names(zip: ZipPackage): DefinedName[] {
     });
 }
 
+let reference_texts_checked = 0;
+/** How many part reference texts the workbook scans have checked, for tests. */
+export function reference_texts_checked_for_tests(): number {
+    return reference_texts_checked;
+}
+
 interface WorkbookRefusals {
     /** Refuses every worksheet. */
     readonly everyWorksheet?: StructuralRefusalReason;
@@ -1609,11 +1615,14 @@ function scan_workbook_parts(
     // reading (every sheet) is kept.
     // What each host-scoped part says, read once and refused per host.
     const part_texts = new Map<string, readonly string[]>();
+    /** (kind, stored part, host) whose references are already applied. */
+    const applied = new Set<string>();
     const refuse = (
         text: string,
         reason: StructuralRefusalReason,
         host_key: string | undefined,
     ): void => {
+        reference_texts_checked += 1;
         if (text.trim() === '') return;
         const targets = formula_targets(text);
         const scoped = host_key !== undefined && targets.unqualified && !targets.everySheet
@@ -1724,6 +1733,11 @@ function scan_workbook_parts(
             }
             if (key !== 'vmlDrawing' && key !== 'ctrlProp' && key !== 'table') continue;
             const cache_key = `${key}\u0000${stored(relationship.part)}`;
+            // Several relationships of one host may name the part: its
+            // references refuse the same sheets each time, so check them once.
+            const applied_key = `${cache_key}\u0000${host_key}`;
+            if (applied.has(applied_key)) continue;
+            applied.add(applied_key);
             let texts = part_texts.get(cache_key);
             if (texts === undefined) {
                 texts = referenced_texts(key, read_bytes(zip, relationship.part));

@@ -5,6 +5,7 @@ import CFB from 'cfb';
 import {
     REVIEWED_COORDINATE_FREE_EXTENSION_URIS,
     WORKSHEET_CHILD_INVENTORY,
+    reference_texts_checked_for_tests,
     scan_xlsx_structural_support,
     structural_refusal_message,
     unanchorable_formula_refusal,
@@ -692,6 +693,23 @@ describe('scan_xlsx_structural_support', () => {
             expect(refusal(vml_data.rows).message).toBe("Can't insert, delete, or move rows on this sheet: a form control on Report uses data from this sheet.");
             expect(refused(ctrl_data)).toMatchObject({ code: 'unsupported-part', partKind: 'control', host: 'Report' });
             expect_supported(other);
+        });
+
+        it('checks a table\'s formulas once per host, however many relationships name the table', () => {
+            const checked_with = (ids: number): number => {
+                const formulas = Array.from({ length: 20 }, (_, i) =>
+                    `<tableColumn id="${i + 1}" name="C${i}"><calculatedColumnFormula>SomeName+${i}</calculatedColumnFormula></tableColumn>`).join('');
+                const raw = build_xlsx({
+                    sheets: [sheet('Data'), report(Array.from({ length: ids }, () => ({ type: `${OD}/table`, target: '../tables/table1.xml' })))],
+                    parts: {
+                        'xl/tables/table1.xml': `<table xmlns="${MAIN_NS}" id="1" name="T" ref="A1:T3"><tableColumns count="20">${formulas}</tableColumns></table>`,
+                    },
+                });
+                const before = reference_texts_checked_for_tests();
+                expect(scan_xlsx_structural_support(raw)[1].rows.supported).toBe(false);
+                return reference_texts_checked_for_tests() - before;
+            };
+            expect(checked_with(50)).toBe(checked_with(1));
         });
 
         it('refuses a sheet that an Excel table\'s column formula reads', () => {
