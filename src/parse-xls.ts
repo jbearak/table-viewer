@@ -78,7 +78,13 @@ interface SheetEntry {
 }
 
 
+/** Entries a 16-bit index can name (fonts from an XF, XFs from a cell). */
+const MAX_INDEXED_ENTRIES = 65_536;
+
+let malformed_warnings = 0;
+/** Logged at most 100 times per workbook: a crafted file can hold millions. */
 function warn_malformed_record(message: string): void {
+    if (++malformed_warnings > 100) return;
     console.warn(`[parse-xls] ${message}`);
 }
 
@@ -118,6 +124,8 @@ class ScannedRecord implements BiffRecord {
         private readonly length: number,
         /** How many CONTINUE records follow this one in the stream. */
         private readonly continues: number,
+        /** Layouts already built for records of this stream, by offset. */
+        private readonly layouts?: Map<number, ChunkLayout>,
     ) {}
 
     /** The record's own bytes; for a non-string type, with its CONTINUEs appended. */
@@ -139,8 +147,19 @@ class ScannedRecord implements BiffRecord {
         return this.continues > 0;
     }
 
-    /** Copies the parts into one buffer without making a view per part. */
+    /**
+     * Copies the parts into one buffer without making a view per part, once
+     * per record: sheets can share records, and each reads `data` more than once.
+     */
     layout(): ChunkLayout {
+        const cached = this.layouts?.get(this.offset);
+        if (cached) return cached;
+        const built = this.build_layout();
+        this.layouts?.set(this.offset, built);
+        return built;
+    }
+
+    private build_layout(): ChunkLayout {
         const starts = new Float64Array(this.continues + 1);
         let pos = this.offset;
         let size = 0;
@@ -188,6 +207,8 @@ class RecordTable implements Iterable<BiffRecord> {
     private lengths = new Uint16Array(64);
     private continues = new Uint32Array(64);
     length = 0;
+    /** Bounded by the stream: each record's CONTINUE payload is copied once. */
+    private readonly layouts = new Map<number, ChunkLayout>();
 
     constructor(private readonly stream: Buffer) {}
 
@@ -225,6 +246,7 @@ class RecordTable implements Iterable<BiffRecord> {
     at(index: number): BiffRecord {
         return new ScannedRecord(
             this.types[index], this.offsets[index], this.stream, this.lengths[index], this.continues[index],
+            this.layouts,
         );
     }
 
@@ -647,6 +669,8 @@ function read_fonts(records: Iterable<BiffRecord>): FontEntry[] {
             fonts.push({ bold: false, italic: false });
         }
         fonts.push({ bold, italic });
+        // An XF names its font by a 16-bit index; later fonts are unreachable.
+        if (fonts.length >= MAX_INDEXED_ENTRIES) break;
     }
 
     return fonts;
@@ -665,6 +689,8 @@ function read_xfs(records: Iterable<BiffRecord>): XfEntry[] {
         const font_index = buf.readUInt16LE(0);
         const format_index = buf.readUInt16LE(2);
         xfs.push({ font_index, format_index });
+        // A cell names its XF by a 16-bit index; later XFs are unreachable.
+        if (xfs.length >= MAX_INDEXED_ENTRIES) break;
     }
 
     return xfs;
@@ -703,6 +729,7 @@ function read_bound_sheets(records: Iterable<BiffRecord>): SheetEntry[] {
         const char_count = buf[6];
         const result = read_biff8_string(buf, 7, char_count);
         sheets.push({ name: result.value, offset });
+        assert_safe_sheet_count(sheets.length);
     }
 
     return sheets;
@@ -1147,6 +1174,7 @@ interface OpenedWorkbook {
  * boundary detection and warning ordering are byte-identical across both paths.
  */
 function open_workbook(buffer: Buffer): OpenedWorkbook {
+    malformed_warnings = 0;
     const warnings: string[] = [];
 
     // An .xls is an OLE Compound File. Only its Workbook (BIFF8) or Book
