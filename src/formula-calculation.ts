@@ -25,6 +25,7 @@ import {
     formula_anchor_workbook,
     prospective_column_count,
     prospective_row_count,
+    prospective_row_of,
     unrenderable_formula_reason,
     type FormulaAnchorWorkbook,
     type UnrenderableFormulaReason,
@@ -274,6 +275,18 @@ const RANGE_NOT_DISPLAYABLE: Scalar = Object.freeze({
     kind: 'unknown', error: 'range cannot be displayed',
 });
 const BLANK: Scalar = Object.freeze({ kind: 'blank' });
+
+/** Index of the first entry of ascending `rows` at or after `row`. */
+function first_at_or_after(rows: Int32Array, row: number): number {
+    let low = 0;
+    let high = rows.length;
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (rows[middle] < row) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
 
 function address_key(address: FormulaCalculationAddress): string {
     return `${address.sheetIndex}:${address.row}:${address.column}`;
@@ -557,6 +570,47 @@ export function* calculate_workbook_formula_steps(
         return by_key;
     };
     const targets = new Set(request.targets.map(address_key));
+    /**
+     * Per sheet, the prospective rows a range aggregate must visit, ascending,
+     * or `null` when the source holds the sheet densely. A row left out has
+     * no stored cell, no edit, and no target, so every cell in it is blank;
+     * SUM and AVERAGE skip blanks, so walking these rows gives the area's
+     * result at the cost of the populated rows. A function that counts blanks
+     * would have to add the skipped cells back.
+     */
+    const visit_rows: (Int32Array | null | undefined)[] = [];
+    const rows_to_visit = (sheet_index: number): Int32Array | null => {
+        const cached = visit_rows[sheet_index];
+        if (cached !== undefined) return cached;
+        const populated = source.populated_canonical_rows?.(sheet_index);
+        if (populated === undefined) {
+            visit_rows[sheet_index] = null;
+            return null;
+        }
+        const worksheet = workbook?.worksheets[sheet_index];
+        const rows: number[] = [];
+        const add = (row: number | undefined): void => {
+            if (row !== undefined && Number.isSafeInteger(row) && row >= 0 && row < row_counts[sheet_index]) {
+                rows.push(row);
+            }
+        };
+        // Under layouts a source row moves, or has no prospective row once removed.
+        for (let index = 0; index < populated.length; index += 1) {
+            add(worksheet === undefined
+                ? populated[index]
+                : prospective_row_of(worksheet, { kind: 'source', sourceRow: populated[index] }));
+        }
+        for (const address of request.edits) if (address.sheetIndex === sheet_index) add(address.row);
+        for (const address of request.targets) if (address.sheetIndex === sheet_index) add(address.row);
+        const sorted = Int32Array.from(rows).sort();
+        let unique = 0;
+        for (let index = 0; index < sorted.length; index += 1) {
+            if (unique === 0 || sorted[index] !== sorted[unique - 1]) sorted[unique++] = sorted[index];
+        }
+        const visited = sorted.subarray(0, unique);
+        visit_rows[sheet_index] = visited;
+        return visited;
+    };
     const memo = new Map<string, Scalar>();
     const visiting = new Set<string>();
     let parser_work = 0;
@@ -957,6 +1011,9 @@ export function* calculate_workbook_formula_steps(
             range: RangeValue,
             accept: (number: number) => void,
         ): CalculationSteps<Scalar | undefined> {
+            // A range past one read visits only rows that can hold a value.
+            const area = (range.lastRow - range.firstRow + 1) * (range.lastColumn - range.firstColumn + 1);
+            const sparse = area > MAX_RANGE_CELLS_PER_READ ? rows_to_visit(range.sheetIndex) : null;
             for (
                 let column_start = range.firstColumn;
                 column_start <= range.lastColumn;
@@ -968,29 +1025,60 @@ export function* calculate_workbook_formula_steps(
                 );
                 const columns = Array.from({ length: column_count }, (_, i) => column_start + i);
                 const rows_per_read = Math.max(1, Math.floor(MAX_RANGE_CELLS_PER_READ / column_count));
+                if (sparse !== null) {
+                    let index = first_at_or_after(sparse, range.firstRow);
+                    while (index < sparse.length && sparse[index] <= range.lastRow) {
+                        const row_start = sparse[index];
+                        let row_count = 1;
+                        while (
+                            row_count < rows_per_read
+                            && index + row_count < sparse.length
+                            && sparse[index + row_count] === row_start + row_count
+                            && row_start + row_count <= range.lastRow
+                        ) row_count += 1;
+                        index += row_count;
+                        const error = yield* this.aggregate_rows(range.sheetIndex, row_start, row_count, columns, accept);
+                        if (error) return error;
+                        yield;
+                    }
+                    continue;
+                }
                 for (
                     let row_start = range.firstRow;
                     row_start <= range.lastRow;
                     row_start += rows_per_read
                 ) {
                     const row_count = Math.min(rows_per_read, range.lastRow - row_start + 1);
-                    const rows = read_cells(range.sheetIndex, row_start, row_count, columns);
-                    for (let row_offset = 0; row_offset < row_count; row_offset += 1) {
-                        for (let column_offset = 0; column_offset < columns.length; column_offset += 1) {
-                            const address = {
-                                sheetIndex: range.sheetIndex,
-                                row: row_start + row_offset,
-                                column: columns[column_offset],
-                            };
-                            const scalar = yield* evaluate_cell(
-                                address,
-                                rows[row_offset]?.[column_offset] ?? null,
-                            );
-                            if (scalar.kind === 'unknown') return scalar;
-                            if (scalar.kind === 'number') accept(scalar.value);
-                        }
-                    }
+                    const error = yield* this.aggregate_rows(range.sheetIndex, row_start, row_count, columns, accept);
+                    if (error) return error;
                     yield;
+                }
+            }
+            return undefined;
+        }
+
+        /** Accept the numbers in one read of consecutive rows; the first Unknown stops it. */
+        private *aggregate_rows(
+            sheet_index: number,
+            row_start: number,
+            row_count: number,
+            columns: readonly number[],
+            accept: (number: number) => void,
+        ): CalculationSteps<Scalar | undefined> {
+            const rows = read_cells(sheet_index, row_start, row_count, columns);
+            for (let row_offset = 0; row_offset < row_count; row_offset += 1) {
+                for (let column_offset = 0; column_offset < columns.length; column_offset += 1) {
+                    const address = {
+                        sheetIndex: sheet_index,
+                        row: row_start + row_offset,
+                        column: columns[column_offset],
+                    };
+                    const scalar = yield* evaluate_cell(
+                        address,
+                        rows[row_offset]?.[column_offset] ?? null,
+                    );
+                    if (scalar.kind === 'unknown') return scalar;
+                    if (scalar.kind === 'number') accept(scalar.value);
                 }
             }
             return undefined;

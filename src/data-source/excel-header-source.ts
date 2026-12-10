@@ -408,6 +408,10 @@ export class ExcelHeaderDataSource implements DataSource {
         return { startRow: start, rows };
     }
 
+    populated_canonical_rows(sheet_index: number): ArrayLike<number> | undefined {
+        return this.base.populated_canonical_rows?.(sheet_index);
+    }
+
     read_canonical_columns(
         sheet_index: number,
         start_source_row: number,
