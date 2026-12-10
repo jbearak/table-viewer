@@ -14814,7 +14814,9 @@ export function App(): React.JSX.Element {
                     || transform_ui_blocked
                     // A cheap stand-in for `header_promotion_targets`, which
                     // builds hidden-row arrays and runs on click: some sheet
-                    // has the row and does not use it already.
+                    // has the row and does not use it already, and the rows
+                    // above it can be stored as hidden (the host's own limit).
+                    || header_choice.source_row > MAX_PERSISTED_HIDDEN_ROWS
                     || !meta.sheets.some((sheet) => {
                         const header = sheet.excelFirstRowHeader;
                         return header !== undefined

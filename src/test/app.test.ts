@@ -2695,6 +2695,15 @@ describe('Excel first-row header toggle', () => {
                 ['Use row 1 as header', false],
                 ['Use row 1 as header on all 2 sheets', true],
             ]);
+            await open_scope_menu('Header row scope');
+            // Past the rows that can be stored as hidden above a header.
+            for (const sheet of meta.sheets) sheet.sourceRowCount = MAX_PERSISTED_HIDDEN_ROWS + 5;
+            await dispatch_host_message(refresh_snapshot_message(meta));
+            await choose_row({ display_row: 0, source_row: MAX_PERSISTED_HIDDEN_ROWS + 1 });
+            await open_scope_menu('Header row scope');
+            expect(menu_items().at(-1)).toEqual(
+                [`Use row ${MAX_PERSISTED_HIDDEN_ROWS + 2} as header on all 2 sheets`, true],
+            );
         });
 
         it('offers only the all-sheets item while a sort orders this sheet\'s rows', async () => {
