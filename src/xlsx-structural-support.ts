@@ -1992,7 +1992,12 @@ function unclassified_references(
     defined_name_offsets: ReadonlySet<number>,
 ): Map<number, StructuralRefusalReason> {
     const found = new Map<number, StructuralRefusalReason>();
-    const index_by_name = new Map(worksheets.map((sheet, index) => [sheet_name_key(sheet.name), index]));
+    // First of two colliding names wins, as the formula engine resolves them.
+    const index_by_name = new Map<string, number>();
+    worksheets.forEach((sheet, index) => {
+        const key = sheet_name_key(sheet.name);
+        if (!index_by_name.has(key)) index_by_name.set(key, index);
+    });
     // Every sheet name, chartsheets included: a 3D span ending on a chartsheet
     // still covers the worksheets between its endpoints.
     const workbook_text = read_text(zip, 'xl/workbook.xml');

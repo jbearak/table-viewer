@@ -307,6 +307,7 @@ export function retarget_renamed_structured_formula(
     renames: readonly StructuredFormulaColumnRename[],
 ): string {
     if (renames.length === 0) return formula;
+    const rename_keys = renames.map((rename) => sheet_name_key(rename.oldName));
     let out = '';
     let index = 0;
     let bracket_depth = 0;
@@ -366,8 +367,8 @@ export function retarget_renamed_structured_formula(
             ? formula_sheet_index
             : find_sheet_index(sheet_names, ref.sheetName);
         const column_key = sheet_name_key(ref.columnName);
-        const rename = renames.find((candidate) => candidate.sheetIndex === source_sheet
-            && sheet_name_key(candidate.oldName) === column_key);
+        const rename = renames.find((candidate, position) => candidate.sheetIndex === source_sheet
+            && rename_keys[position] === column_key);
         if (!rename) {
             out += formula.slice(index, index + parsed.length);
             index += parsed.length;
