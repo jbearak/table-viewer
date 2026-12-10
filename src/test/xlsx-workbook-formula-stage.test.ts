@@ -239,6 +239,38 @@ describe('workbook formula stage: cell formulas', () => {
         expect(formula_of(report, 'A4')).toBe('Other!A1');
     });
 
+    it('follows unquoted references to worksheets whose names start with a non-ASCII letter', () => {
+        // Excel writes `売上!A3` and `Übersicht!A3` without quotes.
+        for (const name of ['売上', 'Übersicht', '𠀋表']) {
+            const outcome = stage({
+                sheets: [
+                    {
+                        name,
+                        xml: grid(4, 1),
+                        rows: 4,
+                        columns: 1,
+                        rowLayout: (layout) => ok(delete_rows(layout, [source(1)], () => 0)),
+                    },
+                    {
+                        name: 'Report',
+                        xml: grid(0, 0, {
+                            A1: `<f>${name}!A3</f><v>0</v>`,
+                            A2: `<f>'${name}'!A3</f><v>0</v>`,
+                            A3: '<f>A3</f><v>0</v>',
+                        }),
+                        rows: 3,
+                        columns: 1,
+                    },
+                ],
+            });
+            expect(outcome.refusals).toEqual([]);
+            const report = outcome.text(SHEET2);
+            expect(formula_of(report, 'A1')).toBe(`${name}!A2`);
+            expect(formula_of(report, 'A2')).toBe(`'${name}'!A2`);
+            expect(formula_of(report, 'A3')).toBe('A3');
+        }
+    });
+
     it('refuses a formula it cannot render, names its worksheet and cell, and writes nothing', () => {
         const outcome = stage({
             sheets: [

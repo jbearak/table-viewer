@@ -162,8 +162,13 @@ function sheet_prefix_at(value: string, offset: number): SheetPrefixAttempt {
         return { scannedEnd: value.length };
     }
 
-    if (!/[A-Za-z_\\]/.test(value[offset] ?? '')) return { scannedEnd: offset };
-    let end = offset + 1;
+    // Excel leaves a worksheet name unquoted when it starts with any letter,
+    // not only an ASCII one: `売上!A3`, `Übersicht!B2`.
+    const first = value.codePointAt(offset);
+    if (first === undefined) return { scannedEnd: offset };
+    const first_char = String.fromCodePoint(first);
+    if (!/[\p{L}_\\]/u.test(first_char)) return { scannedEnd: offset };
+    let end = offset + first_char.length;
     while (end < value.length) {
         const code_point = value.codePointAt(end);
         if (code_point === undefined) break;
