@@ -564,6 +564,29 @@ describe('restructure_worksheet: the rest of the worksheet', () => {
         })).toThrow(expect.objectContaining({ code: 'filtered-column-outside-range' }));
     });
 
+    it('drops a sortState when a move carries its sort key out of the sorted range', () => {
+        // Sorted A1:C3 by B; moving B past D leaves the range A1:B3 and the key in D.
+        for (const sort of [
+            '<sortState ref="A2:C3"><sortCondition ref="B2:B3"/></sortState>',
+            '<autoFilter ref="A1:C3"><sortState ref="A2:C3"><sortCondition ref="B2:B3"/></sortState></autoFilter>',
+        ]) {
+            const result = restructure(grid(sort), {
+                bodyRows: 2,
+                columns: 4,
+                columnLayout: (layout) => ok(move_columns(layout, [source_column(1)], 'end')),
+            });
+            expect(result.text).not.toContain('sortState');
+            expect(result.text).not.toContain('sortCondition');
+        }
+        // A move that shifts the range and its key together keeps the record.
+        const kept = restructure(grid('<sortState ref="A2:C3"><sortCondition ref="B2:B3"/></sortState>'), {
+            bodyRows: 2,
+            columns: 4,
+            columnLayout: (layout) => ok(move_columns(layout, [source_column(3)], source_column(0))),
+        });
+        expect(kept.text).toContain('<sortState ref="B2:D3"><sortCondition ref="C2:C3"/></sortState>');
+    });
+
     it('drops a worksheet sortState whose range is removed and shifts one that survives', () => {
         const xml = grid('<sortState ref="A3:A4"><sortCondition ref="A3:A4"/></sortState>');
         const removed = restructure(xml, {

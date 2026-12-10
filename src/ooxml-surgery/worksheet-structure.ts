@@ -808,6 +808,11 @@ function map_interval(axes: WorksheetAxes, range: CellRange): CellRange | null {
     return { firstRow: rows.first, firstColumn: columns.first, lastRow: rows.last, lastColumn: columns.last };
 }
 
+function range_contains(outer: CellRange, inner: CellRange): boolean {
+    return outer.firstRow <= inner.firstRow && inner.lastRow <= outer.lastRow
+        && outer.firstColumn <= inner.firstColumn && inner.lastColumn <= outer.lastColumn;
+}
+
 function ranges_equal(left: CellRange, right: CellRange): boolean {
     return left.firstRow === right.firstRow && left.firstColumn === right.firstColumn
         && left.lastRow === right.lastRow && left.lastColumn === right.lastColumn;
@@ -1598,10 +1603,19 @@ function restructure_sort_state(context: SectionContext, section: QualifiedEleme
         remove_element(context, section.element);
         return;
     }
-    if (!ranges_equal(old, next)) replace_open_tag(context, section.element, replace_attr_value(open, 'ref', range_text(next)));
-    for (const condition of children_named(xml, section, ['sortCondition'])) {
+    const conditions = children_named(xml, section, ['sortCondition']).map((condition) => {
         const condition_open = opening_tag_text(xml, condition.element);
-        const mapped = interval_ref(axes, condition_open, condition.name);
+        return { condition, condition_open, mapped: interval_ref(axes, condition_open, condition.name) };
+    });
+    // A move can carry a sort key out of the range it sorted. The sortState
+    // only records the last sort (for Reapply and the filter button's arrow),
+    // so drop it rather than write a key Excel would find outside its range.
+    if (conditions.some(({ mapped }) => mapped.next !== null && !range_contains(next, mapped.next))) {
+        remove_element(context, section.element);
+        return;
+    }
+    if (!ranges_equal(old, next)) replace_open_tag(context, section.element, replace_attr_value(open, 'ref', range_text(next)));
+    for (const { condition, condition_open, mapped } of conditions) {
         if (mapped.next === null) remove_element(context, condition.element);
         else if (!ranges_equal(mapped.old, mapped.next)) {
             replace_open_tag(context, condition.element, replace_attr_value(condition_open, 'ref', range_text(mapped.next)));
