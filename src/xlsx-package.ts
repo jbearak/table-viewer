@@ -40,8 +40,8 @@ import {
     decode_xml,
     find_tag_end,
     get_attr as get_xml_attr,
-    get_text,
-    iter_elements,
+    find_element_section,
+    iter_elements_markup,
 } from './ooxml-xml';
 import { font_to_style } from './xlsx-rich-text';
 import type { CellTextStyle } from './cell-content';
@@ -140,10 +140,11 @@ interface AppendStyleTables {
 }
 
 function style_elements(styles: string, section_name: string, element_name: string): StyleElement[] {
-    const section = get_text(styles, section_name);
-    if (section === null) return [];
+    // Live markup only, as `parse_styles` reads it, so index i here is style i there.
+    const section = find_element_section(styles, section_name)?.inner;
+    if (section === undefined) return [];
     const elements: StyleElement[] = [];
-    iter_elements(section, element_name, (open, inner) => elements.push({ open, inner }));
+    iter_elements_markup(section, element_name, (open, inner) => elements.push({ open, inner }));
     return elements;
 }
 
@@ -711,9 +712,10 @@ function read_style_write_context(zip: ZipPackage): StyleWriteContext {
     const font_bases = (): string[] => {
         if (bases === undefined) {
             bases = [];
-            const fonts_section = get_text(xml, 'fonts');
+            // Live markup only, as `parse_styles` numbers the fonts.
+            const fonts_section = find_element_section(xml, 'fonts')?.inner;
             if (fonts_section) {
-                iter_elements(fonts_section, 'font', (_open, inner) => {
+                iter_elements_markup(fonts_section, 'font', (_open, inner) => {
                     bases!.push(
                         strip_style_elements(inner).replace(/<name\b/g, '<rFont'),
                     );
