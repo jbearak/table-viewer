@@ -426,7 +426,11 @@ export function create_edit_session_registry(
         left: FormulaCalculationEdit,
         right: FormulaCalculationEdit,
     ): boolean => {
-        if (left.value !== right.value || left.writesFormula !== right.writesFormula) return false;
+        if (
+            left.value !== right.value
+            || left.writesFormula !== right.writesFormula
+            || left.moved !== right.moved
+        ) return false;
         if (JSON.stringify(left.formulaAnchors ?? null) !== JSON.stringify(right.formulaAnchors ?? null)) {
             return false;
         }
@@ -455,6 +459,7 @@ export function create_edit_session_registry(
             writesFormula: xlsx_edit_writes_formula(input.value, retained_runs),
             ...(retained_runs !== undefined ? { runs: retained_runs } : {}),
             ...(input.formulaAnchors !== undefined ? { formulaAnchors: input.formulaAnchors } : {}),
+            ...(input.moved === true ? { moved: true as const } : {}),
         };
     };
     const formula_input = (entry: DirtyEntry): ReturnType<typeof calculation_input> | undefined =>
@@ -463,6 +468,7 @@ export function create_edit_session_registry(
                 value: entry.value,
                 ...(entry.valueRuns !== undefined ? { runs: entry.valueRuns.runs } : {}),
                 ...(entry.formulaAnchors !== undefined ? { formulaAnchors: entry.formulaAnchors } : {}),
+                ...(entry.movedFrom !== undefined ? { moved: true as const } : {}),
             })
             : undefined;
     const current_formula_entries = (): FormulaCalculationEdit[] => {

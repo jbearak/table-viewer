@@ -335,7 +335,10 @@ function build_cell_xml(
     }
     const classified = classify_xlsx_cell_value(value, {
         datemode: options.datemode,
-        is_text_format: is_text_number_format(options.number_format_code?.(xf_index ?? 0)),
+        // A value a cut carried here keeps its type; only typed input takes
+        // the destination's Text rule. The live calculator does the same.
+        is_text_format: edit.movedFrom === undefined
+            && is_text_number_format(options.number_format_code?.(xf_index ?? 0)),
         is_date_style: (serial) => options.is_date_style(xf_index ?? 0, serial),
         display_date_serial: (text) => {
             const code = options.number_format_code?.(xf_index ?? 0);

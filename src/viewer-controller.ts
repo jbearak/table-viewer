@@ -1934,6 +1934,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 value: edit.value,
                 writesFormula: is_xlsx_formula_edit(edit),
                 ...(edit.runs !== undefined ? { runs: edit.runs } : {}),
+                ...(edit.movedFrom !== undefined ? { moved: true as const } : {}),
             });
         }
     }

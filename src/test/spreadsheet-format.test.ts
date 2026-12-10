@@ -40,6 +40,9 @@ describe('dirty XLSX number-format preview', () => {
     it('shows what is typed into a Text-formatted cell unchanged', () => {
         expect(format_xlsx_edit_preview('1E10', { code: '@' })).toBe('1E10');
         expect(format_xlsx_edit_preview('1E10', { code: 'General' })).not.toBe('1E10');
+        // A value a cut carried keeps its type, so it formats as the number it is.
+        expect(format_xlsx_edit_preview('1E10', { code: '@' }, { moved: true }))
+            .toBe(format_xlsx_edit_preview('1E10', { code: 'General' }));
     });
 
     it.each([

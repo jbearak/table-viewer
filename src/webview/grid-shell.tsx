@@ -484,6 +484,7 @@ function cached_dirty_presentation(
             was_iso_date: cell.xlsxIsoDate,
             force_text: requires_rich,
             current_date_serial: cell_date_serial(cell),
+            moved: dirty.movedFrom !== undefined,
         })
         : undefined;
     const presentation = {

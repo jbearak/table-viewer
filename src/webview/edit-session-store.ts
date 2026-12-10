@@ -121,6 +121,8 @@ export type EditSessionFormulaChange =
 export interface EditSessionFormulaInput {
     readonly value: string;
     readonly runs?: readonly RichTextRun[];
+    /** A cut carried this value here; see `FormulaCalculationEdit.moved`. */
+    readonly moved?: true;
     readonly formulaAnchors?: DirtyEntry['formulaAnchors'];
 }
 
@@ -130,6 +132,7 @@ function formula_input(entry: DirtyEntry | undefined): EditSessionFormulaInput |
         value: entry.value,
         ...(entry.valueRuns !== undefined ? { runs: entry.valueRuns.runs } : {}),
         ...(entry.formulaAnchors !== undefined ? { formulaAnchors: entry.formulaAnchors } : {}),
+        ...(entry.movedFrom !== undefined ? { moved: true as const } : {}),
     };
 }
 
@@ -138,7 +141,7 @@ function formula_inputs_equal(
     right: EditSessionFormulaInput | undefined,
 ): boolean {
     if (left === undefined || right === undefined) return left === right;
-    if (left.value !== right.value) return false;
+    if (left.value !== right.value || left.moved !== right.moved) return false;
     if (JSON.stringify(left.formulaAnchors ?? null) !== JSON.stringify(right.formulaAnchors ?? null)) {
         return false;
     }

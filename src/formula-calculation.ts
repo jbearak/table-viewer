@@ -71,6 +71,11 @@ export interface FormulaCalculationEdit extends FormulaCalculationAddress {
     /** Exact classification chosen by the eventual XLSX writer. */
     readonly writesFormula: boolean;
     readonly runs?: readonly RichTextRun[];
+    /**
+     * The value a cut carried here. It keeps the type it had, as the writer
+     * keeps it, rather than taking a Text-formatted destination's text rule.
+     */
+    readonly moved?: true;
     /** Stored Formula Anchors of a formula edit; rendered only when the request carries `layouts`. */
     readonly formulaAnchors?: FormulaAnchors;
 }
@@ -359,7 +364,7 @@ function scalar_from_edit(
         datemode: date_mode,
         was_boolean: cell?.rawType === 'boolean',
         was_iso_date: cell?.xlsxIsoDate === true,
-        is_text_format: is_text_number_format(cell?.numberFormat?.code),
+        is_text_format: edit.moved !== true && is_text_number_format(cell?.numberFormat?.code),
         is_date_style: (serial) => cell?.numberFormat !== undefined
             && number_format_is_date(cell.numberFormat, serial),
         display_date_serial: (text) => cell?.numberFormat === undefined
