@@ -1068,6 +1068,9 @@ function* formula_tags_by_walk(
     }
 }
 
+const LESS_THAN_BYTE = 0x3c;
+const LOWER_C_BYTE = 0x63;
+
 /**
  * Every live unprefixed `<f>` tag by native search. Cells do not nest, so a
  * formula's owner is the nearest live `<c` before it.
@@ -1078,8 +1081,13 @@ function* formula_tags_by_search(
     to: number,
     ranges: IgnorableRangeIndex,
 ): Generator<FormulaTag> {
-    const bytes = Buffer.isBuffer(xml) ? xml : Buffer.from(xml.buffer, xml.byteOffset, xml.byteLength);
     let position = from;
+    // The owner found for the previous formula, and where that search began.
+    // Each search walks back only to there, so the walks together cover the
+    // body once; an unbounded backward search per `<f` made a run of
+    // formulas in one cell quadratic.
+    let searched_to = from;
+    let cell_start = -1;
     while (position < to) {
         const at = indexOf_live(xml, '<f', position, ranges, to);
         if (at === -1) return;
@@ -1087,11 +1095,14 @@ function* formula_tags_by_search(
         if (!is_tag_boundary(xml[at + 2])) continue;
         const tag_end = find_tag_end(xml, at + 2, to);
         if (tag_end === -1) return;
-        let cell = bytes.lastIndexOf('<c', at - 1);
-        while (cell >= from && (!is_tag_boundary(xml[cell + 2]) || ignorable_end(ranges, cell) !== undefined)) {
-            cell = cell === 0 ? -1 : bytes.lastIndexOf('<c', cell - 1);
+        for (let cell = at - 2; cell >= searched_to; cell--) {
+            if (xml[cell] === LESS_THAN_BYTE && xml[cell + 1] === LOWER_C_BYTE
+                && is_tag_boundary(xml[cell + 2]) && ignorable_end(ranges, cell) === undefined) {
+                cell_start = cell;
+                break;
+            }
         }
-        const cell_start = cell >= from ? cell : -1;
+        searched_to = at;
         yield {
             start: at,
             nameEnd: at + 2,
@@ -1103,8 +1114,12 @@ function* formula_tags_by_search(
     }
 }
 
-/** Every `<f>` in sheetData with its owning cell. */
-function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] {
+/**
+ * Every `<f>` in sheetData with its owning cell, or null when one formula
+ * element sits inside another. Such a formula's text is not one formula, so
+ * which sheets it reads cannot be known; the caller refuses the workbook.
+ */
+function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] | null {
     const out: CellFormula[] = [];
     const from = sheet_data.inner_start;
     const to = sheet_data.inner_end;
@@ -1115,7 +1130,13 @@ function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] {
     const tags = prefixed
         ? formula_tags_by_walk(xml, from, to, ranges)
         : formula_tags_by_search(xml, from, to, ranges);
+    // The live `</f>` found last. A search starting before it finds it again,
+    // so nested or unclosed openers share one forward scan instead of one each.
+    let close_from = -1;
+    let close: [number, number] | null = null;
+    let open_until = -1;
     for (const tag of tags) {
+        if (tag.start < open_until) return null;
         const raw_kind = get_tag_attr(xml, tag.start, tag.tagEnd + 1, 't');
         const kind: FormulaKind = raw_kind === 'shared' || raw_kind === 'array' || raw_kind === 'dataTable'
             ? raw_kind
@@ -1127,8 +1148,14 @@ function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] {
         let text: string | undefined;
         if (!is_self_closing(xml, tag.start, tag.tagEnd)) {
             const name = utf8_text(xml, tag.start + 1, tag.nameEnd);
-            const close = end_tag_after(xml, name, tag.tagEnd + 1, ranges, to);
+            const from_here = tag.tagEnd + 1;
+            if (name !== 'f' || close_from === -1 || from_here < close_from
+                || (close !== null && from_here > close[0])) {
+                close = end_tag_after(xml, name, from_here, ranges, to);
+                close_from = name === 'f' ? from_here : -1;
+            }
             if (close !== null) {
+                open_until = close[0];
                 const value = xml_character_data(xml, tag.tagEnd + 1, close[0]);
                 if (value !== '') text = value;
             }
@@ -1411,6 +1438,9 @@ function scan_worksheet(
 
     const sheet_data = worksheet_sheet_data_element(xml);
     const cell_formulas = sheet_data === null ? [] : scan_cell_formulas(xml, sheet_data);
+    if (cell_formulas === null) {
+        return { ...empty, readable: false, ownRefusal: { code: 'unreadable-worksheet' } };
+    }
     return {
         name,
         path,

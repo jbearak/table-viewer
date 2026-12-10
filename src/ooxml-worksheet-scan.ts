@@ -525,17 +525,12 @@ export function end_tag_after(
     while (pos < to) {
         const at = indexOf_live(xml, `</${name}`, pos, ranges, to);
         if (at === -1) return null;
-        const after = at + name.length + 2;
-        if (after < to && xml[after] === GREATER_THAN) return [at, after + 1];
-        let gt = after;
-        while (gt < to && xml[gt] !== GREATER_THAN) gt++;
-        if (gt < to && after < gt) {
-            let whitespace_only = true;
-            for (let i = after; i < gt; i++) {
-                if (!is_xml_whitespace(xml[i])) { whitespace_only = false; break; }
-            }
-            if (whitespace_only) return [at, gt + 1];
-        }
+        // Only whitespace may sit between the name and `>`, so the look-ahead
+        // stops at the first other byte. Scanning on to the next `>` made each
+        // `</c junk` cost the rest of the part.
+        let gt = at + name.length + 2;
+        while (gt < to && is_xml_whitespace(xml[gt])) gt++;
+        if (gt < to && xml[gt] === GREATER_THAN) return [at, gt + 1];
         pos = at + 1;
     }
     return null;
@@ -647,8 +642,15 @@ export function find_first_element_by_local_name(
         const first = xml[start + 1];
         if (first === undefined || first === SLASH || first === 0x21 || first === 0x3f) continue;
         let name_end = start + 1;
-        while (name_end < to && !is_tag_boundary(xml[name_end])) name_end += 1;
-        if (name_end === start + 1 || name_end >= to) continue;
+        while (name_end < to && !is_tag_boundary(xml[name_end]) && xml[name_end] !== LESS_THAN) name_end += 1;
+        // No `<` lies inside the run just scanned, so no tag starts there
+        // either: resume at its end. Rescanning from start + 1 made a run of
+        // `<a<a<a…` quadratic.
+        if (name_end >= to) return null;
+        if (name_end === start + 1 || xml[name_end] === LESS_THAN) {
+            start = name_end - 1;
+            continue;
+        }
         const name = utf8_text(xml, start + 1, name_end);
         const colon = name.lastIndexOf(':');
         if (name.slice(colon + 1) !== local_name || (colon === 0)) continue;
@@ -742,8 +744,13 @@ function next_element_start_by_local_name(
         const first = xml[i + 1];
         if (first === undefined || first === SLASH || first === 0x21 || first === 0x3f) continue;
         let name_end = i + 1;
-        while (name_end < to && !is_tag_boundary(xml[name_end])) name_end += 1;
-        if (name_end >= to || name_end === i + 1) continue;
+        while (name_end < to && !is_tag_boundary(xml[name_end]) && xml[name_end] !== LESS_THAN) name_end += 1;
+        // As in find_first_element_by_local_name: resume after the scanned run.
+        if (name_end >= to) return null;
+        if (name_end === i + 1 || xml[name_end] === LESS_THAN) {
+            i = name_end - 1;
+            continue;
+        }
         const name = utf8_text(xml, i + 1, name_end);
         const colon = name.lastIndexOf(':');
         if (colon !== 0 && name.slice(colon + 1) === local_name) return { start: i, name };
