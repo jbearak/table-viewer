@@ -224,6 +224,28 @@ describe('write_file_atomic', () => {
         expect(fs.readFileSync(second, 'utf8')).toBe('second');
     });
 
+    posix_only('refuses the foreign-owner in-place write when the link is pointed at another file first', async () => {
+        const first = path.join(dir, 'first.xlsx');
+        const second = path.join(dir, 'second.xlsx');
+        const link = path.join(dir, 'link.xlsx');
+        fs.writeFileSync(first, 'first');
+        fs.writeFileSync(second, 'second');
+        fs.symlinkSync(first, link);
+        const owner = fs.statSync(first).uid;
+        vi.spyOn(process, 'getuid').mockReturnValue(owner + 1 === 0 ? owner + 2 : owner + 1);
+        const access = fs.promises.access;
+        vi.spyOn(fs.promises, 'access').mockImplementation(async (...args: Parameters<typeof access>) => {
+            await access(...args);
+            fs.unlinkSync(link);
+            fs.symlinkSync(second, link);
+        });
+
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(first, 'utf8')).toBe('first');
+        expect(fs.readFileSync(second, 'utf8')).toBe('second');
+    });
+
     posix_only('refuses the in-place write after a denied temporary file when the link was pointed elsewhere', async () => {
         const first = path.join(dir, 'first.xlsx');
         const second = path.join(dir, 'second.xlsx');

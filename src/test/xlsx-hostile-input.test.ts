@@ -541,6 +541,15 @@ describe('parts stored under another case', () => {
         expect(text).toContain('https://example.com/old');
         expect(text).toContain('https://example.com/new');
     });
+
+    it('reads and edits a workbook whose workbook .rels is stored under another case', async () => {
+        const raw = workbook(`<sheetData>${ROWS}</sheetData>`);
+        const rels = part_text(raw, '/xl/_rels/workbook.xml.rels')!;
+        const renamed = with_parts(raw, { '/xl/_rels/workbook.xml.rels': null, '/XL/_RELS/WORKBOOK.XML.RELS': rels });
+        expect((await parse_xlsx(renamed)).data.sheets[0].rows[1][1]).toMatchObject({ raw: 3 });
+        const out = save(renamed, [{ sheetIndex: 0, edits: [{ row: 1, col: 1, value: '7' }] }]);
+        expect(part_text(out, '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
+    });
 });
 
 describe('Excel table header cells', () => {
