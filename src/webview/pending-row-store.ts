@@ -990,6 +990,7 @@ export const APPENDED_BAND_MESSAGE = 'Appended rows stay at the end until you sa
 export const LAST_LIVE_COLUMN_MESSAGE = 'A sheet needs at least one column.';
 export const MERGE_SPLIT_MESSAGE = "Can't move part of a merged cell.";
 export const FILTERED_COLUMN_MOVE_MESSAGE = "Can't move a filtered column outside the sheet's filter range.";
+export const FILTERED_COLUMN_DELETE_MESSAGE = "Can't delete a filtered column. Clear its filter first.";
 export const TOO_MANY_PENDING_ROWS_MESSAGE =
     `A worksheet may keep at most ${MAX_PENDING_APPENDED_ROWS.toLocaleString('en-US')} pending rows.`;
 export const TOO_MANY_PENDING_COLUMNS_MESSAGE =
@@ -2174,6 +2175,11 @@ export function delete_columns(
         intervals_of_columns(result.layout.removedSourceColumns),
     );
     if (merge !== undefined) return merge;
+    // The writer refuses too: deleting a filtered column would leave the
+    // rows its filter hid hidden, with no filter left to show why.
+    if (context.autoFilter?.filteredColumns.some((column) => newly_removed.has(column))) {
+        return refuse_structure('filtered-column', FILTERED_COLUMN_DELETE_MESSAGE);
+    }
     const column_layout = result.layout;
     const rows = pending_rows(changes).map((row) => {
         const keys = Object.keys(row.cells).filter((column) => newly_removed.has(Number(column)));

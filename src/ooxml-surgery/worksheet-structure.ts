@@ -226,6 +226,7 @@ export type WorksheetStructureRefusalCode =
     | 'grouped-formula'
     | 'non-rectangular-merge'
     | 'filtered-column-outside-range'
+    | 'filtered-column-deleted'
     | 'content-past-sheet-end';
 
 /** A worksheet this stage cannot restructure without risking a wrong result. */
@@ -257,6 +258,8 @@ function refuse(code: WorksheetStructureRefusalCode, detail?: string): never {
             `Can't save these row and column changes: the merged cell ${detail} would no longer be a rectangle.`,
         'filtered-column-outside-range':
             "Can't move a filtered column outside the sheet's filter range.",
+        'filtered-column-deleted':
+            "Can't delete a filtered column. Clear its filter first.",
         'content-past-sheet-end':
             "Can't save these row and column changes: they would push cells past the end of the sheet.",
     };
@@ -1627,6 +1630,15 @@ function restructure_auto_filter(context: SectionContext, section: QualifiedElem
     const { xml, axes } = context;
     const open = opening_tag_text(xml, section.element);
     const { old, next } = interval_ref(axes, open, section.name);
+    // Deleting a filtered column would drop its criteria but leave the rows it
+    // hid hidden, with nothing left to show why. Which hidden rows the filter
+    // hid, rather than the user, isn't recorded, so refuse.
+    for (const child of children_named(xml, section, ['filterColumn', 'sortState'])) {
+        if (local_name(child.name) === 'sortState') continue;
+        const id = get_attr(opening_tag_text(xml, child.element), 'colId');
+        if (id === null || !/^[0-9]+$/.test(id)) refuse('invalid-structure-reference', `a <${child.name}> element`);
+        if (axes.columns.cell(old.firstColumn + Number(id)) === null) refuse('filtered-column-deleted');
+    }
     if (next === null) {
         remove_element(context, section.element);
         return;
@@ -1641,10 +1653,7 @@ function restructure_auto_filter(context: SectionContext, section: QualifiedElem
         const id = get_attr(child_open, 'colId');
         if (id === null || !/^[0-9]+$/.test(id)) refuse('invalid-structure-reference', `a <${child.name}> element`);
         const column = axes.columns.cell(old.firstColumn + Number(id));
-        if (column === null) {
-            remove_element(context, child.element);
-            continue;
-        }
+        if (column === null) refuse('filtered-column-deleted');
         if (column < next.firstColumn || column > next.lastColumn) refuse('filtered-column-outside-range');
         replace_open_tag(context, child.element, replace_attr_value(child_open, 'colId', String(column - next.firstColumn)));
     }

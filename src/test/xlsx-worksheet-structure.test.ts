@@ -540,17 +540,30 @@ describe('restructure_worksheet: the rest of the worksheet', () => {
         }
     });
 
-    it('shifts <autoFilter>, renumbering and dropping filter columns', () => {
+    it('shifts <autoFilter>, renumbering filter columns and dropping deleted sort keys', () => {
         const xml = grid('<autoFilter ref="B1:E6"><filterColumn colId="1"><filters><filter val="1"/></filters></filterColumn>'
             + '<filterColumn colId="3"><filters><filter val="2"/></filters></filterColumn>'
-            + '<sortState ref="B2:E6"><sortCondition ref="C2:C6"/><sortCondition descending="1" ref="E2:E6"/></sortState></autoFilter>');
+            + '<sortState ref="B2:E6"><sortCondition ref="D2:D6"/><sortCondition descending="1" ref="E2:E6"/></sortState></autoFilter>');
         const result = restructure(xml, {
             bodyRows: 5,
             columns: 6,
-            columnLayout: (layout) => ok(delete_columns(layout, [source_column(0), source_column(2)], () => 0)),
+            columnLayout: (layout) => ok(delete_columns(layout, [source_column(0), source_column(3)], () => 0)),
         });
-        expect(result.text).toContain('<autoFilter ref="A1:C6"><filterColumn colId="2"><filters><filter val="2"/></filters></filterColumn>'
+        expect(result.text).toContain('<autoFilter ref="A1:C6"><filterColumn colId="1"><filters><filter val="1"/></filters></filterColumn>'
+            + '<filterColumn colId="2"><filters><filter val="2"/></filters></filterColumn>'
             + '<sortState ref="A2:C6"><sortCondition descending="1" ref="C2:C6"/></sortState></autoFilter>');
+    });
+
+    it('refuses to delete a filtered column, which would leave its rows hidden with no filter', () => {
+        for (const ref of ['A1:C6', 'B1:B6']) {
+            const first = ref.startsWith('A') ? 1 : 0;
+            const xml = grid(`<autoFilter ref="${ref}"><filterColumn colId="${first}"><filters><filter val="1"/></filters></filterColumn></autoFilter>`);
+            expect(() => restructure(xml, {
+                bodyRows: 5,
+                columns: 4,
+                columnLayout: (layout) => ok(delete_columns(layout, [source_column(1)], () => 0)),
+            })).toThrow(expect.objectContaining({ code: 'filtered-column-deleted' }));
+        }
     });
 
     it('refuses a move that carries a filtered column outside the filter range', () => {
