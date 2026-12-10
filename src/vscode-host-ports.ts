@@ -114,7 +114,7 @@ export const vscode_config_port: ConfigPort = {
     },
 };
 
-/** Directories approved until the extension host restarts. */
+/** Directories approved until the window reloads. */
 const trusted_git_directories = new Set<string>();
 
 async function confirm_git_trust(directory: string): Promise<boolean> {

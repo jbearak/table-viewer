@@ -98,7 +98,9 @@ describe('VS Code Git LFS port', () => {
     it('asks before running Git, even inside a workspace folder, and remembers an approval', async () => {
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-lfs-trust-'));
         try {
-            // Workspace Trust covers the folder, not a repository around it.
+            // Workspace Trust covers the folder, but git may load a repository
+            // it cannot vouch for, so even a repository in the folder asks.
+            fs.mkdirSync(path.join(root, '.git'));
             vscode_mock.workspace.workspaceFolders = [{ uri: vscode_mock.Uri.file(root) }];
             const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
                 .mockResolvedValue(undefined as never);
