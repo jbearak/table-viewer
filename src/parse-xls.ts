@@ -124,8 +124,6 @@ class ScannedRecord implements BiffRecord {
         private readonly length: number,
         /** How many CONTINUE records follow this one in the stream. */
         private readonly continues: number,
-        /** Layouts already built for records of this stream, by offset. */
-        private readonly layouts?: Map<number, ChunkLayout>,
     ) {}
 
     /** The record's own bytes; for a non-string type, with its CONTINUEs appended. */
@@ -147,19 +145,8 @@ class ScannedRecord implements BiffRecord {
         return this.continues > 0;
     }
 
-    /**
-     * Copies the parts into one buffer without making a view per part, once
-     * per record: sheets can share records, and each reads `data` more than once.
-     */
+    /** Copies the parts into one buffer without making a view per part. */
     layout(): ChunkLayout {
-        const cached = this.layouts?.get(this.offset);
-        if (cached) return cached;
-        const built = this.build_layout();
-        this.layouts?.set(this.offset, built);
-        return built;
-    }
-
-    private build_layout(): ChunkLayout {
         const starts = new Float64Array(this.continues + 1);
         let pos = this.offset;
         let size = 0;
@@ -207,8 +194,6 @@ class RecordTable implements Iterable<BiffRecord> {
     private lengths = new Uint16Array(64);
     private continues = new Uint32Array(64);
     length = 0;
-    /** Bounded by the stream: each record's CONTINUE payload is copied once. */
-    private readonly layouts = new Map<number, ChunkLayout>();
 
     constructor(private readonly stream: Buffer) {}
 
@@ -246,7 +231,6 @@ class RecordTable implements Iterable<BiffRecord> {
     at(index: number): BiffRecord {
         return new ScannedRecord(
             this.types[index], this.offsets[index], this.stream, this.lengths[index], this.continues[index],
-            this.layouts,
         );
     }
 
@@ -1235,6 +1219,7 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
     const budget = create_workbook_budget();
 
     const sheets: SheetSlice[] = [];
+    const sheet_starts = new Set<number>();
     for (const entry of sheet_entries) {
         const sheet_start_pos = entry.offset;
         let start_idx = -1;
@@ -1244,16 +1229,24 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
                 break;
             }
         }
-        if (start_idx === -1) {
+        // A second sheet entry naming the same substream gets nothing: its
+        // records are already another sheet's.
+        if (start_idx === -1 || sheet_starts.has(start_idx)) {
             warnings.push('Some sheet data could not be found. The file may be damaged.');
             sheets.push({ name: entry.name, range: null });
             continue;
         }
+        sheet_starts.add(start_idx);
 
         start_idx += 1; // skip BOF
+        // A sheet ends at its EOF, or at the next BOF: the first EOF after an
+        // embedded chart's BOF is the chart's own, so cells never sit past a
+        // BOF, and stopping there keeps sheets from nesting. With duplicate
+        // starts refused below, every record belongs to at most one sheet.
         let end_idx = -1;
         for (let index = start_idx; index < records.length; index++) {
-            if (records.type_at(index) === RT_EOF) {
+            const type = records.type_at(index);
+            if (type === RT_EOF || type === RT_BOF) {
                 end_idx = index;
                 break;
             }

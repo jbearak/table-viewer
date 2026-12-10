@@ -362,3 +362,77 @@ describe('parse_xls bounds on crafted record streams', () => {
         ]);
     });
 });
+
+describe('parse_xls sheet ranges', () => {
+    function record(type: number, data: Buffer): Buffer {
+        const header = Buffer.alloc(4);
+        header.writeUInt16LE(type, 0);
+        header.writeUInt16LE(data.length, 2);
+        return Buffer.concat([header, data]);
+    }
+    const bof = (kind: number) => {
+        const data = Buffer.alloc(16);
+        data.writeUInt16LE(0x0600, 0);
+        data.writeUInt16LE(kind, 2);
+        return record(0x0809, data);
+    };
+    const eof = record(0x000a, Buffer.alloc(0));
+    const number = (row: number, value: number) => {
+        const data = Buffer.alloc(14);
+        data.writeUInt16LE(row, 0);
+        data.writeDoubleLE(value, 6);
+        return record(0x0203, data);
+    };
+    const dimension = (rows: number) => {
+        const data = Buffer.alloc(14);
+        data.writeUInt32LE(rows, 4);
+        data.writeUInt16LE(1, 10);
+        return record(0x0200, data);
+    };
+
+    /** Globals naming `names.length` sheets, each at the sheet substream `targets[i]`. */
+    function workbook(names: string[], targets: number[], substreams: Buffer[]): Buffer {
+        const boundsheet = (name: string) => {
+            const data = Buffer.alloc(8 + name.length);
+            data[6] = name.length;
+            data.write(name, 8, 'latin1');
+            return data;
+        };
+        const sheets = names.map(boundsheet);
+        const globals_length = bof(5).length + sheets.reduce((n, s) => n + 4 + s.length, 0) + eof.length;
+        const starts: number[] = [];
+        let at = globals_length;
+        for (const substream of substreams) {
+            starts.push(at);
+            at += substream.length;
+        }
+        sheets.forEach((data, i) => data.writeUInt32LE(starts[targets[i]], 0));
+        const stream = Buffer.concat([
+            bof(5), ...sheets.map((data) => record(0x0085, data)), eof, ...substreams,
+            record(0x0099, Buffer.alloc(4200)),
+        ]);
+        const file = CFB.utils.cfb_new();
+        CFB.utils.cfb_add(file, '/Workbook', stream);
+        return Buffer.from(CFB.write(file, { type: 'buffer' }) as Uint8Array);
+    }
+
+    it('gives a second sheet entry naming the same substream no rows', () => {
+        const substream = Buffer.concat([bof(0x10), dimension(1), number(0, 7), eof]);
+        const result = parse_xls(workbook(['A', 'B'], [0, 0], [substream]));
+        const data = get_data(result);
+        expect(data.sheets.map((sheet) => sheet.rowCount)).toEqual([1, 0]);
+        expect((result as { warnings: string[] }).warnings).toContain(
+            'Some sheet data could not be found. The file may be damaged.',
+        );
+    });
+
+    it('ends a sheet at the next BOF so sheets cannot nest', () => {
+        // Sheet A's EOF is missing, so before this it ran on through sheet B.
+        const a = Buffer.concat([bof(0x10), dimension(1), number(0, 1)]);
+        const b = Buffer.concat([bof(0x10), dimension(2), number(1, 2), eof]);
+        const data = get_data(parse_xls(workbook(['A', 'B'], [0, 1], [a, b])));
+        expect(data.sheets.map((sheet) => sheet.rowCount)).toEqual([1, 2]);
+        expect(data.sheets[0].rows[0][0]?.raw).toBe(1);
+        expect(data.sheets[1].rows[1][0]?.raw).toBe(2);
+    });
+});
