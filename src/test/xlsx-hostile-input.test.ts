@@ -188,4 +188,41 @@ describe('element counts past what a sheet can hold', () => {
     });
 });
 
+describe('lowercase cell references', () => {
+    it('refuses an edit to a follower of a lowercase merge', () => {
+        const raw = workbook(`<sheetData>${ROWS}</sheetData><mergeCells count="1"><mergeCell ref="a1:b1"/></mergeCells>`);
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]))
+            .toThrow(/covered by a merged cell/);
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 1, col: 1, value: 'x' }] }])).not.toThrow();
+    });
+
+    it('refuses an edit to a follower of a lowercase array formula', () => {
+        const raw = workbook(`<sheetData><row r="1">${cell('A1', 1)}<c r="B1"><f t="array" ref="b1:b2">A1:A2*2</f><v>2</v></c></row>`
+            + `<row r="2">${cell('A2', 2)}${cell('B2', 4)}</row></sheetData>`);
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 1, col: 1, value: '5' }] }])).toThrow(/array formula/);
+    });
+
+    it('reads, replaces, and clears a lowercase hyperlink ref without duplicating it', async () => {
+        const raw = build_fixture_xlsx({ sheets: [{
+            name: 'S',
+            body: `<sheetData>${ROWS}<row r="3">${cell('C3', 'link')}</row></sheetData><hyperlinks><hyperlink ref="c3" r:id="rId1"/></hyperlinks>`,
+            relationships: [{ id: 'rId1', type: 'hyperlink', target: 'https://old.example/', external: true }],
+        }] });
+        const parsed = await parse_xlsx(raw);
+        expect(JSON.stringify(parsed.data.sheets[0])).toContain('https://old.example/');
+        const replaced = save(raw, [{ sheetIndex: 0, edits: [], link_edits: [{ row: 2, col: 2, link: { kind: 'external', target: 'https://new.example/' } }] }]);
+        const sheet = part_text(replaced, '/xl/worksheets/sheet1.xml')!;
+        expect(sheet.match(/<hyperlink /g)).toHaveLength(1);
+        expect(part_text(replaced, '/xl/worksheets/_rels/sheet1.xml.rels')).not.toContain('old.example');
+        const cleared = save(raw, [{ sheetIndex: 0, edits: [], link_edits: [{ row: 2, col: 2, link: null }] }]);
+        expect(part_text(cleared, '/xl/worksheets/sheet1.xml')).not.toContain('<hyperlink ');
+    });
+
+    it('widens a lowercase dimension instead of leaving it stale', () => {
+        const raw = workbook(`<dimension ref="a1:b2"/><sheetData>${ROWS}</sheetData>`);
+        const saved = save(raw, [{ sheetIndex: 0, edits: [{ row: 4, col: 3, value: 'far' }] }]);
+        expect(part_text(saved, '/xl/worksheets/sheet1.xml')).toContain('<dimension ref="A1:D5"/>');
+    });
+});
+
 export { part_text, part_bytes };

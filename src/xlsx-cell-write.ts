@@ -474,7 +474,16 @@ export interface GroupedRange {
     readonly end_col: number;
 }
 
-const CELL_RANGE_RE = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/;
+/**
+ * Column letters in either case: Excel reads `a1:b2` as `A1:B2`, so a
+ * lowercase merge or array range still hides its followers. Callers pass
+ * the letters through `upper_letters` before `letter_to_index`.
+ */
+const CELL_RANGE_RE = /^([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?$/;
+
+function upper_letters(letters: string): string {
+    return letters.toUpperCase();
+}
 
 /**
  * The `ref` range of every shared formula, array formula, and data table.
@@ -541,13 +550,13 @@ export function formula_tag_summary(xml: Uint8Array): FormulaTagSummary {
         if (!is_grouped_formula_kind(kind)) continue;
         const ref = get_tag_attr(xml, at, tag_end + 1, 'ref')?.match(CELL_RANGE_RE);
         if (!ref) continue;
-        const start_col = letter_to_index(ref[1]);
+        const start_col = letter_to_index(upper_letters(ref[1]));
         const start_row = Number(ref[2]) - 1;
         ranges.push({
             kind,
             start_row,
             start_col,
-            end_col: ref[3] !== undefined ? letter_to_index(ref[3]) : start_col,
+            end_col: ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col,
             end_row: ref[4] !== undefined ? Number(ref[4]) - 1 : start_row,
         });
     }
@@ -816,8 +825,8 @@ function merged_follower_ranges(xml: Uint8Array): GroupedRange[] {
         if (!m || m[3] === undefined || m[4] === undefined) continue;
         const start_row = Number(m[2]) - 1;
         const end_row = Number(m[4]) - 1;
-        const start_col = letter_to_index(m[1]);
-        const end_col = letter_to_index(m[3]);
+        const start_col = letter_to_index(upper_letters(m[1]));
+        const end_col = letter_to_index(upper_letters(m[3]));
         // An inverted range hides nothing, because the reader drops it outright
         // rather than normalizing the corners. Refusing on one would refuse an edit
         // the grid was perfectly willing to accept.
@@ -2594,9 +2603,9 @@ export function widen_dimension(
     const open_tag = utf8_text(xml, start, end);
     const m = get_attr(open_tag, 'ref')?.match(CELL_RANGE_RE);
     if (!m) return source;
-    const cur_start_col = letter_to_index(m[1]);
+    const cur_start_col = letter_to_index(upper_letters(m[1]));
     const cur_start_row = Number(m[2]) - 1;
-    const cur_end_col = m[3] !== undefined ? letter_to_index(m[3]) : cur_start_col;
+    const cur_end_col = m[3] !== undefined ? letter_to_index(upper_letters(m[3])) : cur_start_col;
     const cur_end_row = m[4] !== undefined ? Number(m[4]) - 1 : cur_start_row;
     // Both corners, not just the bottom-right one: a sheet whose used range starts
     // at C3 and gets a value written into A1 still has to grow up and to the left,
@@ -2637,11 +2646,11 @@ export function set_dimension_row_extent(
     const open_tag = utf8_text(source, start, end);
     const match = get_attr(open_tag, 'ref')?.match(CELL_RANGE_RE);
     if (!match) return source;
-    const start_col = letter_to_index(match[1]);
+    const start_col = letter_to_index(upper_letters(match[1]));
     const start_row = Number(match[2]) - 1;
     const current_end_col = match[3] === undefined
         ? start_col
-        : letter_to_index(match[3]);
+        : letter_to_index(upper_letters(match[3]));
     const end_col = Math.max(current_end_col, last_col);
     const end_row = Math.max(start_row, last_row);
     const ref = `${col_index_to_letter(start_col)}${start_row + 1}:`

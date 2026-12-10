@@ -224,6 +224,7 @@ export interface ScannedWorksheetHyperlink {
     readonly element: string;
     /** The rel this element references, if external. */
     readonly r_id: string | null;
+    /** As written, with its column letters upper-cased. */
     readonly ref: string;
     /**
      * The element's `display` attribute, which is the cell's *text* when the
@@ -299,7 +300,10 @@ function scan_located_worksheet_hyperlinks(
                 markup.implicitNamespace,
             )) continue;
         const open = opening_tag_text(xml, child.element);
-        const ref = get_attr(open, 'ref');
+        // Excel reads `c1` as `C1`. Folded here, in the scan both the reader
+        // and the writer use, so a lowercase link shows on its cell and an
+        // edit replaces it instead of adding a second `<hyperlink>` beside it.
+        const ref = get_attr(open, 'ref')?.replace(/[a-z]+/g, (letters) => letters.toUpperCase());
         if (!ref) continue;
         const bindings = element_scope(xml, child, section_scope);
         found.push({
