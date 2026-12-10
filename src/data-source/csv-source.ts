@@ -8,6 +8,7 @@ import type {
     WorkbookMeta,
 } from './interface';
 import { build_line_index, build_line_map, split_csv_rows, type LineIndex } from './line-index';
+import { MAX_CSV_COLUMNS } from '../spreadsheet-safety';
 
 /**
  * DataSource backed by a UTF-8 CSV/TSV byte buffer.
@@ -96,7 +97,9 @@ export class CsvDataSource implements DataSource {
         // is read straight off the byte scan — no whole-buffer decode or full
         // parse. A trailing newline produces no extra empty row (build_line_index
         // skips the end-of-buffer boundary), matching the cell parser's rule.
-        this.index = build_line_index(this.buf, delimiter.charCodeAt(0));
+        // Only the rows that can be shown (plus a possible header row) are
+        // indexed; the rest are just counted for the truncation banner.
+        this.index = build_line_index(this.buf, delimiter.charCodeAt(0), max_rows + 1);
 
         // When the first row is the header, grid row 0 is the second physical row
         // (_dataStart = 1) and the header's cells become the column names. An empty
@@ -122,6 +125,13 @@ export class CsvDataSource implements DataSource {
             const len = this.index.fieldCountOf(i + this._dataStart);
             originalColumnCounts[i] = len;
             if (len > colCount) colCount = len;
+        }
+        if (colCount > MAX_CSV_COLUMNS) {
+            // Every row read materializes one slot per column, so a single
+            // line of commas would make each page of rows cost gigabytes.
+            throw new Error(
+                `File has too many columns to open safely (max ${MAX_CSV_COLUMNS.toLocaleString('en-US')})`,
+            );
         }
         this._colCount = colCount;
         this.originalColumnCounts = originalColumnCounts;

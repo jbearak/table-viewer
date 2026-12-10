@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { CsvDataSource } from '../data-source/csv-source';
+import { MAX_CSV_COLUMNS } from '../spreadsheet-safety';
 import { serialize_csv } from '../serialize-csv';
 import { transformed_window } from '../table-transform';
 import type { CellData } from '../types';
@@ -395,5 +396,27 @@ describe('CsvDataSource.shortestRecordWidth', () => {
     it('is the field count of the shortest record, the header line included', () => {
         expect(new CsvDataSource(enc('a,b,c\n1,2\n3,4,5\n'), ',', 100).shortestRecordWidth).toBe(2);
         expect(new CsvDataSource(enc('a,b,c\n1,2,3\n'), ',', 100).shortestRecordWidth).toBe(3);
+    });
+});
+
+describe('CsvDataSource bounds', () => {
+    it('refuses a row wider than the column cap instead of materializing it per page', () => {
+        const wide = `${','.repeat(MAX_CSV_COLUMNS)}\na\n`;
+        expect(() => new CsvDataSource(enc(wide), ',', 10000)).toThrow('too many columns');
+        const widest = `${','.repeat(MAX_CSV_COLUMNS - 1)}\na\n`;
+        expect(new CsvDataSource(enc(widest), ',', 10000).meta().sheets[0].columnCount).toBe(MAX_CSV_COLUMNS);
+    });
+
+    it('ignores columns in rows past the display limit', () => {
+        const text = `a\nb\n${','.repeat(MAX_CSV_COLUMNS)}\n`;
+        const ds = new CsvDataSource(enc(text), ',', 2);
+        expect(ds.meta().sheets[0].columnCount).toBe(1);
+        expect(ds.truncationMessage).toBe('Showing 2 of 3 rows');
+    });
+
+    it('reads the last displayed row and header when the rest of the file is only counted', () => {
+        const ds = new CsvDataSource(enc('h1,h2\n1,2\n3,4\n5,6\n'), ',', 2, { firstRowIsHeader: true });
+        expect(ds.meta().sheets[0].columnNames).toEqual(['h1', 'h2']);
+        expect(grid(ds)).toEqual([['1', '2'], ['3', '4']]);
     });
 });

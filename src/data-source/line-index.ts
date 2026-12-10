@@ -36,10 +36,24 @@ export interface LineIndex {
  * `delimiter` is the field-separator byte (',' for CSV, 0x09 tab for TSV); it
  * must match the delimiter passed to PapaParse for the boundary detection to be
  * correct on quoted fields that follow a delimiter.
+ *
+ * `retain_rows` bounds what is stored: offsets and field counts are kept for
+ * rows below it (plus the start of the next row, so `endOffsetOf` works for
+ * the last retained row), while `rowCount` still counts every row. A caller
+ * that shows only the first N rows then pays for N, not for a file of millions
+ * of empty lines. Reading a row past the retained range throws.
  */
-export function build_line_index(buf: Uint8Array, delimiter: number = COMMA): LineIndex {
+export function build_line_index(
+    buf: Uint8Array,
+    delimiter: number = COMMA,
+    retain_rows: number = Number.POSITIVE_INFINITY,
+): LineIndex {
     const offsets: number[] = [];
-    if (buf.length > 0) offsets.push(0);
+    let row_count = 0;
+    if (buf.length > 0) {
+        offsets.push(0);
+        row_count = 1;
+    }
     // Field count for each row (unquoted delimiters + 1), pushed when a row ends.
     // Stays length-aligned with `offsets`: each row contributes one offset (at its
     // start) and one field count (at its end), so both arrays equal rowCount.
@@ -77,10 +91,13 @@ export function build_line_index(buf: Uint8Array, delimiter: number = COMMA): Li
             if (b === CR && next < buf.length && buf[next] === LF) next++;
             // The row that just ended contributes its field count here; the next
             // row (if any) resets the running tally to a single field.
-            field_counts.push(fields);
+            if (field_counts.length < retain_rows) field_counts.push(fields);
             fields = 1;
             // A boundary at end-of-buffer does not start a new (empty) row.
-            if (next < buf.length) offsets.push(next);
+            if (next < buf.length) {
+                if (row_count <= retain_rows) offsets.push(next);
+                row_count++;
+            }
             i = next - 1;
             field_start = true;
             continue;
@@ -88,21 +105,26 @@ export function build_line_index(buf: Uint8Array, delimiter: number = COMMA): Li
         field_start = false;
     }
     // No trailing newline: the final row never hit a boundary, so flush its count.
-    if (field_counts.length < offsets.length) field_counts.push(fields);
+    if (field_counts.length < Math.min(row_count, retain_rows)) field_counts.push(fields);
 
     // Use a typed array for memory; Float64Array (8 bytes/row) -> ~8 MB per 1M rows.
     // Float64Array is required because byte offsets can exceed the signed 32-bit max (~2 GB).
     const arr = Float64Array.from(offsets);
     // Per-row field counts in an Int32Array (4 bytes/row, ~4 MB per 1M rows). A
-    // single CSV row can declare arbitrarily many fields (the CSV path has no
-    // column cap), but a 32-bit signed int holds far more than any real row, so
-    // this is safe while keeping the per-row overhead small.
+    // row's field count is bounded by the buffer length, which a 32-bit signed
+    // int holds for any file the host will open.
     const counts = Int32Array.from(field_counts);
+    const retained = (r: number, stored: number): number => {
+        if (r >= stored && r < row_count) {
+            throw new RangeError(`row ${r} is past the ${stored.toLocaleString('en-US')} rows the line index retained`);
+        }
+        return r;
+    };
     return {
-        rowCount: arr.length,
-        offsetOf: (r) => arr[r],
-        endOffsetOf: (r) => (r + 1 < arr.length ? arr[r + 1] : buf.length),
-        fieldCountOf: (r) => counts[r],
+        rowCount: row_count,
+        offsetOf: (r) => arr[retained(r, arr.length)],
+        endOffsetOf: (r) => (r + 1 < row_count ? arr[retained(r + 1, arr.length)] : buf.length),
+        fieldCountOf: (r) => counts[retained(r, counts.length)],
     };
 }
 
