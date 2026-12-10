@@ -349,9 +349,12 @@ export function find_element_section(
     tag: string,
 ): { start: number; end: number; inner: string } | null {
     const open = `<${tag}`;
+    // Ranges computed once: rebuilding them per candidate made a part full of
+    // near-misses (`<cellXfsX/>` …) quadratic in its size.
+    const ranges = ignorable_ranges(xml, 0, xml.length);
     let pos = 0;
     while (true) {
-        const start = index_of_markup(xml, open, pos);
+        const start = index_of_markup_in(xml, open, pos, ranges);
         if (start === -1) return null;
         if (!is_tag_boundary(xml[start + open.length])) {
             pos = start + 1;
@@ -363,7 +366,7 @@ export function find_element_section(
             return { start, end: tag_end + 1, inner: '' };
         }
         const close = `</${tag}>`;
-        const close_pos = index_of_markup(xml, close, tag_end);
+        const close_pos = index_of_markup_in(xml, close, tag_end, ranges);
         if (close_pos === -1) return null;
         return {
             start,

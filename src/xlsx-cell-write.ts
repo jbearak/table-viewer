@@ -57,6 +57,10 @@ import {
     create_workbook_budget,
     type WorkbookBudget,
 } from './spreadsheet-safety';
+import {
+    charge_shared_formula_expansion,
+    shared_formula_expansion,
+} from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
 
 export { iso_to_serial } from './xlsx-cell-value';
@@ -1824,6 +1828,9 @@ function worksheet_formula_state(
             });
         },
     });
+    // Followers translate their master's text here and again in each caller's
+    // loop over these formulas; charge the expansion before any of it.
+    charge_shared_formula_expansion(formula_budget, shared_formula_expansion(formulas));
 
     const shared_masters = new Map<
         string,

@@ -2734,11 +2734,11 @@ describe('write_xlsx_cell_edits', () => {
     });
 
     it('reads a number format the reader sees, not one hidden in a comment', async () => {
-        // A commented-out `<numFmt>` is text to a parser and a format to the reader,
-        // whose scan is comment-blind — so a commented entry repeating a live
-        // `numFmtId` *wins* there and is invisible to a comment-aware writer. Style 1
-        // was a date to the writer and plain `0` to the reader, so the typed date was
-        // stored as a serial the user then saw as `45306`.
+        // A commented-out `<numFmt>` is text to a parser. The reader's scan was once
+        // comment-blind, so a commented entry repeating a live `numFmtId` *won*
+        // there and was invisible to a comment-aware writer: style 1 was a date to
+        // the writer and plain `0` to the reader, and the typed date was stored as a
+        // serial the user then saw as `45306`. Both now read the live date format.
         const bytes = patched_parts([[
             '/xl/styles.xml',
             '<numFmt numFmtId="164" formatCode="$#,##0.00"/>',
@@ -2747,14 +2747,16 @@ describe('write_xlsx_cell_edits', () => {
         ]]);
         const out = write_xlsx_cell_edits(bytes, 0, [{ row: 0, col: 0, value: '2024-01-15' }]);
         const { data } = await parse_xlsx(out);
-        expect(data.sheets[0].rows[0][0]!.raw).toBe('2024-01-15');
+        expect(data.sheets[0].rows[0][0]!.rawType).toBe('date');
+        expect(String(data.sheets[0].rows[0][0]!.raw)).toContain('2024-01-15');
     });
 
     it('reads the date epoch the reader reads, comments included', async () => {
-        // Same blindness, on `workbookPr`. A commented `date1904="1"` is the epoch to
-        // the reader and invisible to a comment-aware writer, and the two epochs are
-        // 1462 days apart — so this is not a rounding error: `2024-01-15` was saved on
-        // the 1900 epoch and read straight back as `2028-01-16`.
+        // Same blindness, on `workbookPr`. A commented `date1904="1"` was the epoch to
+        // the once comment-blind reader and invisible to a comment-aware writer, and
+        // the two epochs are 1462 days apart — so this is not a rounding error:
+        // `2024-01-15` was saved on the 1900 epoch and read straight back as
+        // `2028-01-16`. Both sides now skip the comment.
         const bytes = patched_parts([
             ['/xl/styles.xml', 'formatCode="$#,##0.00"', 'formatCode="yyyy-mm-dd"'],
             [
