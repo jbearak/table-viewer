@@ -28,7 +28,10 @@ function errno(code: string): NodeJS.ErrnoException {
     return Object.assign(new Error(code), { code });
 }
 
-describe('write_file_atomic', () => {
+// On macOS every save spawns /bin/cp to carry extended attributes, which a
+// loaded runner can slow past the default 5 s; a test that times out leaves
+// its rejection to surface later as an unhandled error in a neighbour.
+describe('write_file_atomic', { timeout: 20_000 }, () => {
     it.runIf(process.platform === 'darwin')('keeps Finder tags and other extended attributes on macOS', async () => {
         const { execFileSync } = await import('child_process');
         const file = path.join(dir, 'tagged.xlsx');
