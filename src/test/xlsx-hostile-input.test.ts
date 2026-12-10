@@ -234,6 +234,14 @@ describe('lowercase cell references', () => {
         }
     });
 
+    it('opens a sheet to a lowercase dimension as to an uppercase one', async () => {
+        const sheet = (ref: string): Uint8Array => workbook(`<dimension ref="${ref}"/><sheetData>${ROWS}</sheetData>`);
+        const upper = (await parse_xlsx(sheet('A1:C100'))).data.sheets[0];
+        const lower = (await parse_xlsx(sheet('a1:c100'))).data.sheets[0];
+        expect(upper.rows.length).toBe(100);
+        expect([lower.rows.length, lower.rows[0].length]).toEqual([upper.rows.length, upper.rows[0].length]);
+    });
+
     it('widens a lowercase dimension instead of leaving it stale', () => {
         const raw = workbook(`<dimension ref="a1:b2"/><sheetData>${ROWS}</sheetData>`);
         const saved = save(raw, [{ sheetIndex: 0, edits: [{ row: 4, col: 3, value: 'far' }] }]);

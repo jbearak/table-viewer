@@ -542,11 +542,12 @@ function sheet_relationship_id(open_tag: string, inherited: ReadonlyMap<string, 
 
 // --- Worksheet Parsing ---
 
+/** An A1 cell ref, letters in either case, as Excel reads `a1:c100`. */
 function parse_cell_ref(ref: string): { row: number; col: number } | null {
-    const match = ref.match(/^([A-Z]+)(\d+)$/);
+    const match = ref.match(/^([A-Za-z]+)(\d+)$/);
     if (!match) return null;
     return {
-        col: col_letter_to_index(match[1]),
+        col: col_letter_to_index(match[1].toUpperCase()),
         row: parseInt(match[2], 10) - 1,
     };
 }
