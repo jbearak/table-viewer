@@ -422,12 +422,14 @@ const PARKED_DRAFT_SAVE_MESSAGE =
  * sheet until that worksheet returns. A draft tagged for a live worksheet is
  * not: restoring can't help a displaced duplicate, and the save's clear path
  * leaves it alone. Nor is a parked structural payload from an interrupted
- * save, or a legacy untagged slot, which seats by position.
+ * save, or a legacy untagged slot, which seats by position. With no sheets
+ * known nothing can be judged, so nothing counts as parked.
  */
 export function has_parked_pending_drafts(
     pending: PerFileState['pendingEdits'],
     sheets: readonly WorksheetIdentityInput[],
 ): boolean {
+    if (sheets.length === 0) return false;
     const lookup = worksheet_target_lookup(sheets);
     return !!pending?.some((slot) => slot !== undefined
         && !is_parked_structural_payload(slot)

@@ -853,4 +853,10 @@ describe('has_parked_pending_drafts', () => {
             .toBe(false);
         expect(has_parked_pending_drafts([{ cells: { '0:0': entry('x') } }], [{ name: 'Sheet1' }])).toBe(false);
     });
+
+    it('judges nothing parked when no sheets are known', () => {
+        expect(has_parked_pending_drafts([
+            { sheetName: 'Gone', worksheetId: id('9', 'Gone'), cells: { '1:0': entry('x') } },
+        ], [])).toBe(false);
+    });
 });
