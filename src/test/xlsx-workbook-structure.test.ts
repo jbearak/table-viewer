@@ -13,6 +13,10 @@ import {
 import { write_xlsx_cell_edits } from '../xlsx-package';
 import { ZipPackage } from '../zip-package';
 import { MAX_WORKBOOK_CELLS } from '../spreadsheet-safety';
+import {
+    MAX_SHARED_FORMULA_EXPANSION_CHARACTERS,
+    shared_formula_expansion,
+} from '../shared-formula-budget';
 
 const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -303,4 +307,49 @@ describe('element counts against what the file can hold', () => {
                 .toThrow(new RegExp(`more than [\\d,]+ ${what}`));
         });
     }
+});
+
+describe('shared formula follower expansion', () => {
+    function shared_book(master_text: string, followers: number): Uint8Array {
+        const rows = [`<row r="1"><c r="A1"><f t="shared" ref="A1:A${followers + 1}" si="0">${master_text}</f><v>1</v></c>`
+            + `<c r="B1"><v>1</v></c></row>`];
+        for (let r = 2; r <= followers + 1; r += 1) {
+            rows.push(`<row r="${r}"><c r="A${r}"><f t="shared" si="0"/><v>1</v></c></row>`);
+        }
+        return book({
+            sheets: `<sheet name="A" sheetId="1" r:id="rId1"/>`,
+            rels: `<Relationship Id="rId1" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet1.xml"/>`,
+            parts: {
+                'xl/worksheets/sheet1.xml': `<worksheet xmlns="${MAIN}"><sheetData>${rows.join('')}</sheetData></worksheet>`,
+            },
+        });
+    }
+
+    // A long string literal keeps the per-follower reference count at one, so the
+    // existing reference budget never trips: only the text length does.
+    const long_master = `"${'a'.repeat(8_000)}"&amp;B1`;
+
+    it('refuses before translating when master length × followers is too large', async () => {
+        const followers = Math.ceil(MAX_SHARED_FORMULA_EXPANSION_CHARACTERS / 8_000) + 1;
+        const bytes = shared_book(long_master, followers);
+        await expect(parse_xlsx(bytes)).rejects.toThrow(/expand to too much formula text/);
+        await expect(parse_xlsx_streaming(bytes)).rejects.toThrow(/expand to too much formula text/);
+        // The writer translates the same followers to plan recalculation.
+        expect(() => write_xlsx_cell_edits(bytes, 0, [{ row: 0, col: 1, value: '2' }]))
+            .toThrow(/expand to too much formula text/);
+    });
+
+    it('still reads ordinary shared formulas', async () => {
+        const { data } = await parse_xlsx(shared_book('B1*2', 50));
+        expect(data.sheets[0].rows[50][0]!.formula).toBe('=B51*2');
+    });
+
+    it('counts the expansion as master length times followers', () => {
+        expect(shared_formula_expansion([
+            { type: 'shared', reference: 'A1:A3', sharedIndex: '0', text: 'B1*2' },
+            { type: 'shared', reference: null, sharedIndex: '0', text: '' },
+            { type: 'shared', reference: null, sharedIndex: '0', text: '' },
+            { type: 'shared', reference: null, sharedIndex: '9', text: '' },
+        ])).toBe(8);
+    });
 });

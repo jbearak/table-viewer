@@ -83,6 +83,7 @@ import {
     scan_worksheet_hyperlinks,
 } from './xlsx-hyperlink-write';
 import { sheet_name_key } from './sheet-name-key';
+import { charge_shared_formula_expansion } from './shared-formula-budget';
 
 // --- ZIP / Entry Access ---
 
@@ -800,6 +801,7 @@ function parse_worksheet_core(
             { readonly row: number; readonly col: number; readonly text: string }
         >();
         let shared_master_count = 0;
+        const shared_follower_counts = new Map<string, number>();
         // Followers contain no formula text, so collect their masters before the
         // normal cell pass. Avoid doubling the cell scan for worksheets without a
         // live shared formula; large sheets commonly contain the word "shared" in
@@ -833,6 +835,13 @@ function parse_worksheet_core(
                     const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
                     const reference = get_tag_attr(xml, formula.start, formula.inner_start, 'ref');
                     const shared_index = get_tag_attr(xml, formula.start, formula.inner_start, 'si');
+                    if (type === 'shared' && reference === null && shared_index !== null) {
+                        shared_follower_counts.set(
+                            shared_index,
+                            (shared_follower_counts.get(shared_index) ?? 0) + 1,
+                        );
+                        return;
+                    }
                     if (type !== 'shared' || reference === null || shared_index === null) return;
                     if (formula.inner_end > formula.inner_start) shared_master_count += 1;
                     if (shared_master_count > MAX_WORKBOOK_FORMULAS) {
@@ -855,6 +864,14 @@ function parse_worksheet_core(
                     }
                 },
             });
+            // Every follower translates its master's text, so charge the
+            // product before the cell pass below does any of that work.
+            let expansion = 0;
+            for (const [shared_index, followers] of shared_follower_counts) {
+                const master = shared_formulas.get(shared_index);
+                if (master) expansion += master.text.length * followers;
+            }
+            charge_shared_formula_expansion(budget, expansion);
         }
         const live_cell_starts: number[] = [];
         const physical_rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
