@@ -740,7 +740,10 @@ export function* calculate_workbook_formula_steps(
             return rendered.kind === 'rendered'
                 ? rendered.text
                 : { kind: 'unknown', error: unrenderable_formula_reason(rendered.issue) };
-        } catch {
+        } catch (error) {
+            // An overflow here is the recursion's, not this formula's: it
+            // belongs to the target, which then goes uncalculated.
+            if (is_stack_overflow(error)) throw error;
             return PARSE_ERROR;
         }
     };
@@ -1180,9 +1183,14 @@ export function* calculate_workbook_formula_steps(
     return results;
 }
 
-/** Whether `error` is V8's native stack overflow. */
+/**
+ * Whether `error` is V8 running out of native stack. Usually a RangeError, but
+ * a regular expression compiled at that depth fails as a SyntaxError
+ * ("Invalid regular expression: /…/: Maximum call stack size exceeded").
+ */
 function is_stack_overflow(error: unknown): boolean {
-    return error instanceof RangeError && error.message === 'Maximum call stack size exceeded';
+    return (error instanceof RangeError || error instanceof SyntaxError)
+        && error.message.endsWith('Maximum call stack size exceeded');
 }
 
 /** Calculate synchronously for save planning and focused callers. */

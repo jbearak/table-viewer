@@ -94,6 +94,10 @@ describe('calculate_workbook_formulas', () => {
             isCancelled: () => false,
             yieldControl: async () => {},
         })).resolves.toEqual(expected);
+        // With layouts, formulas render first, and an overflow inside the
+        // renderer is still the target's, not a parse error in some cell.
+        expect(calculate_workbook_formulas(source, { ...request, layouts: [{ bodyStart: 0, band: [] }] }))
+            .toEqual(expected);
     });
 
     it('calculates Header Row column ranges and row intersections', () => {
