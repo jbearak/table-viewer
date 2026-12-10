@@ -1239,7 +1239,15 @@ function parse_worksheet_core(
     // Clamp merges to the validated bounds. They stay ranges: covered cells
     // are answered by a range lookup, never expanded one by one.
     const normalized_merges: MergeRange[] = [];
+    // Some generators write a `<mergeCell>` twice. An exact duplicate covers
+    // nothing new, so it is dropped here, before the overlap check, and the
+    // grid's index and the writer's follower check (which tolerates repeats)
+    // see the same coverage. Ranges that overlap only in part still refuse.
+    const seen_merges = new Set<string>();
     for (const m of merges) {
+        const key = `${m.startRow}:${m.startCol}:${m.endRow}:${m.endCol}`;
+        if (seen_merges.has(key)) continue;
+        seen_merges.add(key);
         if (m.startRow >= row_count || m.startCol >= col_count) continue;
         if (m.startRow > m.endRow || m.startCol > m.endCol) continue;
         if (m.endRow < 0 || m.endCol < 0) continue;

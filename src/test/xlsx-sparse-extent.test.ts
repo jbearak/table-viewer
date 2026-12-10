@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ColumnarStore } from '../data-source/columnar-store';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { MAX_WORKBOOK_MERGED_CELLS } from '../spreadsheet-safety';
+import { parse_xlsx } from '../parse-xlsx';
+import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
 
 /** A workbook with one worksheet part per entry of `sheet_bodies`. */
 function build_workbook(sheet_bodies: string[]): Uint8Array {
@@ -150,8 +152,23 @@ describe('merged ranges', () => {
             `<sheetData>${row(1, num('A1', 1))}${row(4, num('D4', 1))}</sheetData>${merges('A1:B2', 'B2:C3')}`,
         ]))).rejects.toThrow('overlapping merged ranges');
         await expect(XlsxDataSource.create(build_workbook([
-            `<sheetData>${row(1, num('A1', 1))}</sheetData>${merges('A1:A1', 'A1:A1')}`,
+            `<sheetData>${row(1, num('A1', 1))}</sheetData>${merges('A1:B1', 'A1:B1', 'A1:C1')}`,
         ]))).rejects.toThrow('overlapping merged ranges');
+    });
+
+    it('reads an exact duplicate merge once, and saves past it', async () => {
+        const raw = build_workbook([
+            `<sheetData>${row(1, num('A1', 1))}${row(4, num('D4', 1))}</sheetData>${merges('A1:B2', 'A1:B2')}`,
+        ]);
+        const { data } = await parse_xlsx(raw);
+        expect(data.sheets[0].merges).toEqual([{ startRow: 0, startCol: 0, endRow: 1, endCol: 1 }]);
+        const source = await XlsxDataSource.create(raw);
+        expect(source.read_rows(0, 0, 2).rows.map((r) => r.slice(0, 3).map((cell) => cell === null ? 'x' : cell.raw)))
+            .toEqual([['1', 'x', ''], ['x', 'x', '']]);
+        expect(() => write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]))
+            .toThrow(/covered by a merged cell/);
+        const saved = write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 2, value: 'x' }] }]);
+        expect((await parse_xlsx(saved)).data.sheets[0].merges).toHaveLength(1);
     });
 
     it('accepts merges that only touch', async () => {
