@@ -802,6 +802,12 @@ interface ExcelHeaderQueue {
     readonly unhide_all: boolean;
     /** The host display row to promote; display-keyed, so bound to `generation`. */
     readonly header_row?: number;
+    /**
+     * "Use row N as header on all sheets": the file's physical revision its
+     * targets name rows of. Row N of a file that has changed since may be
+     * another row, so the queue stops if it moves.
+     */
+    readonly physical_revision?: number;
     readonly sheets: readonly ExcelHeaderQueueSheet[];
     readonly grid_focus_sheet?: ExcelHeaderQueueSheet;
     readonly generation: number;
@@ -10397,8 +10403,13 @@ export function App(): React.JSX.Element {
             replace_excel_header_queue({ ...queue, sheets: queue.sheets.slice(1) });
             return;
         }
-        if (queue.header_row !== undefined && generation_ref.current !== queue.generation) {
-            // The display row it names belongs to a view that has since changed.
+        if (
+            (queue.header_row !== undefined && generation_ref.current !== queue.generation)
+            || (queue.physical_revision !== undefined
+                && snapshot_identity_ref.current?.sourceBasis.physicalRevision !== queue.physical_revision)
+        ) {
+            // The display row it names belongs to a view that has since
+            // changed, or the file row it names to a file that has.
             set_excel_header_status('Header row was not updated.');
             finish_header_queue();
             return;
@@ -10669,6 +10680,10 @@ export function App(): React.JSX.Element {
             enabled: request.enabled,
             unhide_all: request.unhide_all === true,
             ...(request.header_row === undefined ? {} : { header_row: request.header_row }),
+            ...(request.targets !== undefined && replay === undefined
+                && snapshot_identity_ref.current !== null
+                ? { physical_revision: snapshot_identity_ref.current.sourceBasis.physicalRevision }
+                : {}),
             sheets: request.sheets.flatMap((sheet_index) => {
                 const sheet = sheets[sheet_index];
                 return sheet === undefined
@@ -14797,7 +14812,15 @@ export function App(): React.JSX.Element {
                 disabled: header_queue_busy
                     || any_transform_pending
                     || transform_ui_blocked
-                    || header_promotion_targets(header_choice.source_row).size === 0,
+                    // A cheap stand-in for `header_promotion_targets`, which
+                    // builds hidden-row arrays and runs on click: some sheet
+                    // has the row and does not use it already.
+                    || !meta.sheets.some((sheet) => {
+                        const header = sheet.excelFirstRowHeader;
+                        return header !== undefined
+                            && header_choice.source_row < sheet.sourceRowCount
+                            && !(header.active && (header.sourceRow ?? 0) === header_choice.source_row);
+                    }),
                 on_click: () => promote_row_all_sheets(header_choice.source_row),
             },
         ];

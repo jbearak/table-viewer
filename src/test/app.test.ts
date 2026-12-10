@@ -2614,6 +2614,7 @@ describe('Excel first-row header toggle', () => {
             const meta = sheets();
             await dispatch_host_message(initial_snapshot_message(meta, {
                 state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
+                identity: { sourceBasis: { physicalRevision: 7, projectionRevision: 0 } },
             }));
             await choose_row({ display_row: 1, source_row: 2 });
             await open_scope_menu('Header row scope');
@@ -2630,6 +2631,7 @@ describe('Excel first-row header toggle', () => {
 
             await dispatch_host_message(refresh_snapshot_message(meta, {
                 reason: 'excelHeader',
+                identity: { sourceBasis: { physicalRevision: 7, projectionRevision: 1 } },
                 state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
                 commandResult: {
                     type: 'excelFirstRowHeader',
@@ -2644,6 +2646,42 @@ describe('Excel first-row header toggle', () => {
                 enabled: true,
                 target: { mode: 'on', headerSourceRow: 2, hideRows: [], showRows: [3] },
             });
+        });
+
+        it('stops when the file changes before the next sheet\'s request', async () => {
+            const { post_message } = await render_app();
+            const meta = sheets();
+            await dispatch_host_message(initial_snapshot_message(meta, {
+                state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
+                identity: { sourceBasis: { physicalRevision: 7, projectionRevision: 0 } },
+            }));
+            await choose_row({ display_row: 1, source_row: 2 });
+            await open_scope_menu('Header row scope');
+            await click_menu_item('Use row 3 as header on all 3 sheets');
+
+            const [first] = header_requests(post_message);
+            expect(header_requests(post_message)).toHaveLength(1);
+            expect(first).toMatchObject({
+                sheetIndex: 0,
+                enabled: true,
+                target: { mode: 'on', headerSourceRow: 2, hideRows: [], showRows: [] },
+            });
+            expect(first!.headerRow).toBeUndefined();
+
+            await dispatch_host_message(refresh_snapshot_message(meta, {
+                reason: 'excelHeader',
+                identity: { sourceBasis: { physicalRevision: 8, projectionRevision: 1 } },
+                state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
+                commandResult: {
+                    type: 'excelFirstRowHeader',
+                    requestId: first!.requestId,
+                    outcome: 'applied',
+                },
+            }));
+            // Row 3 of the changed file may be another row: S2 is not asked.
+            expect(header_requests(post_message)).toHaveLength(1);
+            expect(document.querySelector('[role="status"]')?.textContent)
+                .toBe('Header row was not updated.');
         });
 
         it('leaves the all-sheets item dead when no sheet would change', async () => {
