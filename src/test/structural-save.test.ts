@@ -343,7 +343,8 @@ describe('plan_csv_save with a row layout', () => {
             appendBasis: append_basis(1, ['h'], 1),
             appendedRows: [{ id: 'ins', origin: 'insert', cells: {}, formatTemplateId: 'plain', createdOrder: 1 }],
         }));
-        expect(output).toBe('h\n\n');
+        // One empty field, quoted: as an empty line, csv readers skip it.
+        expect(output).toBe('h\n""\n');
     });
 
     it('refuses inserted rows without an append basis, as it refuses appends', async () => {
@@ -731,5 +732,26 @@ describe('structural_receipt_shape_matches', () => {
         expect(structural_receipt_shape_matches(receipt, sheet(3, 2), () => undefined)).toBe(true);
         expect(structural_receipt_shape_matches(receipt, sheet(4, 2), () => undefined)).toBe(false);
         expect(structural_receipt_shape_matches(receipt, sheet(3, 3), () => undefined)).toBe(false);
+    });
+});
+
+describe('plan_csv_save with a row layout and records of one empty field', () => {
+    it('keeps each untouched record spelled as it was and quotes new empty ones', async () => {
+        const text = 'h\n""\n\na\nb\n';
+        const { output } = await plan(text, '/tmp/s.csv', (bytes) => changes({
+            runs: [
+                { kind: 'source', start: 3, count: 1 },
+                { kind: 'source', start: 0, count: 3 },
+            ],
+            removedSourceRows: [],
+            discardedPendingRows: [],
+        }, basis_of(bytes, 4, 1), {
+            formatTemplates: [APPEND_TEMPLATE],
+            appendBasis: append_basis(1, ['h'], 4),
+            appendedRows: [
+                { id: 'p1', cells: {}, formatTemplateId: 'plain', createdOrder: 1 },
+            ],
+        }), { '2:0': '' });
+        expect(output).toBe('h\nb\n""\n\n""\n""\n');
     });
 });

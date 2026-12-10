@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { prepare_csv_serializer, serialize_csv } from '../serialize-csv';
+import { prepare_csv_serializer, serialize_csv, serialize_delimited_values } from '../serialize-csv';
 import type { CellData } from '../types';
 
 function cell(raw: string): CellData {
@@ -247,5 +247,13 @@ describe('serialize_csv', () => {
             expect(serialize_csv(rows, ',', undefined, undefined, '\n', ''))
                 .toBe('\na\n');
         });
+    });
+});
+
+describe('serialize_delimited_values one empty field', () => {
+    it('quotes a record of one empty field unless it was an empty line', () => {
+        expect(serialize_delimited_values([''], ',', '\n')).toBe('""\n');
+        expect(serialize_delimited_values([''], ',', '\n', true)).toBe('\n');
+        expect(serialize_delimited_values(['', ''], ',', '\n')).toBe(',\n');
     });
 });

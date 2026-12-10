@@ -1580,7 +1580,17 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 });
                 continue;
             }
-            link_edits.push({ ...prospective_cell(row, col), link: entry.link ?? null });
+            // A tooltip-only change keeps the location the file holds, which a
+            // row or column change in this save may already have adjusted.
+            const observed_link = observed_links.get(key);
+            const keep_location = entry.link?.kind === 'internal'
+                && observed_link?.kind === 'internal'
+                && observed_link.location === entry.link.location;
+            link_edits.push({
+                ...prospective_cell(row, col),
+                link: entry.link ?? null,
+                ...(keep_location ? { keepLocation: true } : {}),
+            });
         }
         // A worksheet hyperlink is owned outside its row element. Clear links
         // captured in removed-row snapshots or they can recreate deleted cells.
@@ -2667,6 +2677,9 @@ export function plan_csv_save(
         originalColumnCounts: src.originalColumnCounts,
         lineEnding: src.lineEnding,
         headerLine: src.headerLine,
+        ...(src.record_is_blank_line === undefined
+            ? {}
+            : { recordIsBlankLine: (row: number) => src.record_is_blank_line!(row) }),
     });
     const chunks: Uint8Array[] = [];
     let pending_prefix = serializer.headerPrefix;
@@ -2760,12 +2773,15 @@ export function plan_csv_save(
         let source_row = first_row;
         for (const row of rows) {
             const absolute_row = source_row;
+            let edited = false;
             text += serialize_delimited_values(column_writer!.record(`s:${absolute_row}`, (column) => {
                 const key = `${absolute_row}:${column}`;
-                return Object.prototype.hasOwnProperty.call(edits, key)
-                    ? edits[key]!
-                    : get_raw_cell_text(row[column]?.raw ?? null);
-            }), delimiter, line_ending);
+                if (!Object.prototype.hasOwnProperty.call(edits, key)) {
+                    return get_raw_cell_text(row[column]?.raw ?? null);
+                }
+                edited = true;
+                return edits[key]!;
+            }), delimiter, line_ending, !edited && src.record_is_blank_line?.(absolute_row) === true);
             source_row += 1;
         }
         return text;

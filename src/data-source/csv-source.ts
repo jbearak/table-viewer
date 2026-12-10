@@ -186,6 +186,11 @@ export class CsvDataSource implements DataSource {
         return this.fileBytes;
     }
 
+    record_is_blank_line(row: number): boolean {
+        const at = this.index.offsetOf(row + this._dataStart);
+        return at >= this.buf.length || this.buf[at] === 0x0a || this.buf[at] === 0x0d;
+    }
+
     read_rows(_sheet: number, start_row: number, count: number): RowWindow {
         const start = Math.max(0, Math.min(start_row, this._rowCount));
         const end = Math.min(start + count, this._rowCount);

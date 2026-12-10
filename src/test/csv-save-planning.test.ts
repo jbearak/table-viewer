@@ -7,7 +7,7 @@ import type {
     WorkbookMeta,
 } from '../data-source/interface';
 import { serialize_csv } from '../serialize-csv';
-import { plan_csv_save, type SavePlanInput } from '../viewer-controller';
+import { build_csv_source, plan_csv_save, type SavePlanInput } from '../viewer-controller';
 
 function cell(raw: string): RenderedCell {
     return { raw, formatted: raw, bold: false, italic: false, rawType: 'string' };
@@ -287,5 +287,39 @@ describe('plan_csv_save window encoding', () => {
         expect(events).toEqual(['encode:0']);
         expect(encoder.texts).toEqual(['\r']);
         expect(new TextDecoder().decode(plan.produce(new Uint8Array()) as Uint8Array)).toBe('\r');
+    });
+});
+
+describe('plan_csv_save records of one empty field', () => {
+    async function save(text: string, edits: Record<string, string>, file = 'names.csv'): Promise<string> {
+        const bytes = Buffer.from(text, 'utf8');
+        const source = await build_csv_source(bytes, file);
+        try {
+            const output = await plan_csv_save({
+                source,
+                file_path: file,
+                worksheets: [{ sheet_index: 0, edits, wanted_bases: new Set(Object.keys(edits)) }],
+            } as unknown as SavePlanInput).produce(bytes);
+            return Buffer.from(output).toString('utf8');
+        } finally {
+            source.close();
+        }
+    }
+
+    it('keeps an untouched quoted empty record quoted', async () => {
+        expect(await save('name\n""\nAlice\n', { '1:0': 'Bob' })).toBe('name\n""\nBob\n');
+    });
+
+    it('keeps an untouched empty line empty', async () => {
+        expect(await save('name\nA\n\nB\n', { '0:0': 'C' })).toBe('name\nC\n\nB\n');
+    });
+
+    it('quotes a value the user emptied', async () => {
+        expect(await save('name\nA\nB\n', { '0:0': '' })).toBe('name\n""\nB\n');
+    });
+
+    it('reads the spelling past CRLF terminators and an unterminated last record', async () => {
+        expect(await save('name\r\nA\r\n\r\n""', { '0:0': 'Z' })).toBe('name\r\nZ\r\n\r\n""\r\n');
+        expect(await save('name\tx\n""\t\n""\n', { '0:1': 'y' }, 'names.tsv')).toBe('name\tx\n\ty\n""\n');
     });
 });

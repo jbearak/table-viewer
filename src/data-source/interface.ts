@@ -333,6 +333,10 @@ export interface DataSource {
     headerLine?: string;
     /** CSV save path: detected line terminator, so re-serialization round-trips. */
     lineEnding?: '\r\n' | '\r' | '\n';
+    /** CSV save path: data row `row` (header excluded) is an empty line in
+     *  the file, rather than a record spelled `""`. Both read as one empty
+     *  field; the save writes each back the way the file had it. */
+    record_is_blank_line?(row: number): boolean;
 }
 
 /** Return a comparable row-projection identity. Omitting all row-mapping
