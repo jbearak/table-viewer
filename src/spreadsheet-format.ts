@@ -284,7 +284,14 @@ export function is_date_format(xf_index: number, xfs: XfEntry[], format_map: Map
     return format !== undefined && number_format_is_date(format);
 }
 
+/** Excel refuses custom number format codes longer than this. */
+const MAX_NUMBER_FORMAT_CODE_LENGTH = 255;
+
 export function format_number_value(raw: number, format: XlsxNumberFormat): string {
+    // A longer code can only come from another writer. Its literal text is
+    // copied into every cell it formats, so a large one made each cell that
+    // long and a small file could exhaust memory on open.
+    if (format.code.length > MAX_NUMBER_FORMAT_CODE_LENGTH) return String(raw);
     try {
         return SSF.format(format.code, raw, { date1904: format.date1904 === true });
     } catch {

@@ -78,7 +78,12 @@ export function xlsx_edit_writes_formula(
  */
 export function fits_excel_number_precision(text: string): boolean {
     const digits = text.replace(/[eE][+-]?\d+$/, '').replace(/[^0-9]/g, '');
-    return digits.replace(/^0+/, '').replace(/0+$/, '').length <= MAX_EXACT_DIGITS;
+    // Index scans, not /0+$/, which is quadratic on a long inner run of zeros.
+    let start = 0;
+    let end = digits.length;
+    while (start < end && digits.charCodeAt(start) === 0x30) start += 1;
+    while (end > start && digits.charCodeAt(end - 1) === 0x30) end -= 1;
+    return end - start <= MAX_EXACT_DIGITS;
 }
 
 function boolean_literal(value: string): '1' | '0' | null {

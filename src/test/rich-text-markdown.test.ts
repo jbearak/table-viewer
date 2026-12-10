@@ -31,6 +31,19 @@ describe('rich_text_to_markdown', () => {
         ))).toBe('**a*b*c**');
     });
 
+    it('closes styles after a long whitespace run in linear time', () => {
+        // Trailing whitespace was found with /[ \t\n\r]+$/, which retries
+        // from every space of the run once per closed style: this input took about
+        // a minute, far past the test timeout.
+        const runs: RichText['runs'][number][] = [{ text: ' '.repeat(20_000) }];
+        for (let i = 0; i < 300; i += 1) {
+            runs.push({ text: 'x', style: { bold: true } }, { text: 'y' });
+        }
+        const markdown = rich_text_to_markdown({ runs });
+        expect(markdown.startsWith(`${' '.repeat(20_000)}**x**y**x**y`)).toBe(true);
+        expect(markdown_to_rich_text(markdown)).toEqual(normalize_rich_text({ runs }));
+    });
+
     it('escapes literal markup characters', () => {
         expect(rich_text_to_markdown(rt({ text: '2*3 ~ <u> \\ >' }))).toBe('2\\*3 \\~ \\<u\\> \\\\ \\>');
     });

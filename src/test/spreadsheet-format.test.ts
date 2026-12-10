@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
     display_date_to_serial,
+    format_number_value,
     format_xlsx_edit_preview,
     is_valid_excel_date_serial,
     number_format_is_date,
@@ -383,5 +384,16 @@ describe('spreadsheet-format date serial guards', () => {
     it('throws a clear range error for finite but out-of-range serials', () => {
         const { max } = get_test_bounds(0);
         expect(() => serial_to_iso(max + 1, 0)).toThrow('out of range');
+    });
+});
+
+describe('format_number_value', () => {
+    it('shows the plain number for a format code longer than Excel allows', () => {
+        // Each formatted cell copied the literal, so a 1 MB code made every
+        // numeric cell 1 MB long when the workbook opened.
+        const at_limit = `"${'a'.repeat(252)}"0`;
+        expect(at_limit).toHaveLength(255);
+        expect(format_number_value(5, { code: at_limit })).toBe(`${'a'.repeat(252)}5`);
+        expect(format_number_value(5, { code: `"${'a'.repeat(1_000_000)}"0` })).toBe('5');
     });
 });
