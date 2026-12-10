@@ -418,6 +418,16 @@ describe('Excel table header cells', () => {
         expect(() => edit(raw, 0, 1, 'deaths')).toThrow(/it is a header/);
     });
 
+    it('finds a table whose tablePart sits inside mc:AlternateContent', () => {
+        const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+        const raw = with_table({
+            part: `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="x14"><tableParts count="1"><tablePart r:id="rId1"/></tableParts></mc:Choice>`
+                + '<mc:Fallback><tableParts count="1"><tablePart r:id="rId1"/></tableParts></mc:Fallback></mc:AlternateContent>',
+        });
+        expect(() => edit(raw, 0, 1, 'deaths')).toThrow(/B1: it is a header of the Excel table "Births"/);
+        expect(part_text(edit(raw, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
+    });
+
     it('refuses edits when a table part cannot be followed', () => {
         expect(() => edit(with_table({ rels: false }), 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
         const unbound = with_table({ part: '<tableParts count="1"><tablePart id="rId1"/></tableParts>' });

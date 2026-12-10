@@ -1558,16 +1558,28 @@ function tag_attributes(open: string): Array<{ readonly name: string; readonly v
     return out;
 }
 
+const TABLE_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/table',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships/table',
+]);
+
 /**
  * Refuse a cell edit that lands in an Excel table's header row.
  *
  * A header cell's text is also the table column's name in the table part, so
  * writing the cell alone left `tableColumn name="births"` over a cell reading
  * `deaths`, which Excel repairs on open. Edits elsewhere, appended rows
- * included, are untouched. Each `<tablePart>` is followed through the sheet's
- * relationships, its `r:id` matched by namespace rather than by spelling;
- * one that cannot be followed refuses the edit, since its header row is then
- * unknown.
+ * included, are untouched.
+ *
+ * Once the sheet mentions `tablePart` anywhere, every table relationship of
+ * the sheet is checked, whether or not a direct `<tableParts>` names it: one
+ * inside `mc:AlternateContent` still makes a table. Each direct `<tablePart>` is also followed, its `r:id`
+ * matched by namespace rather than by spelling. A table that cannot be read,
+ * or a `<tablePart>` that cannot be followed, refuses the edit, since its
+ * header row is then unknown.
+ *
+ * Edits are in original coordinates, as the table parts are. That is safe
+ * because the structural scan refuses to restructure a sheet with tables.
  */
 function assert_no_table_header_edits(
     zip: ZipPackage,
@@ -1575,41 +1587,51 @@ function assert_no_table_header_edits(
     xml: Uint8Array,
     edits: readonly XlsxCellEdit[],
 ): void {
-    if (index_of_bytes(xml, 'tableParts') === -1) return;
-    const root = find_first_element_by_local_name(xml, 'worksheet');
-    const section = root === null ? null : direct_child_elements(xml, root.element)
-        .find((child) => local_name(child.name) === 'tableParts');
-    if (root === null || section === undefined || section === null) return;
     const unreadable = (): never => {
         throw new Error(
             'Cannot edit this worksheet: it contains an Excel table Table Viewer cannot read, '
             + 'so it cannot tell which cells are table headers.',
         );
     };
-    const scope = new Map<string, string>();
-    for (const element of [root, section]) {
-        for (const { name, value } of tag_attributes(opening_tag_text(xml, element.element))) {
-            if (name.startsWith('xmlns:')) scope.set(name.slice(6), value);
+    // A table shows only where some `<tablePart>` names it, at any depth.
+    if (index_of_bytes(xml, 'tablePart') === -1) return;
+    const relationships = parse_relationships(read_part_text(zip, `/${rels_path_for_part(sheet_path)}`) ?? '');
+    const table_ids = new Set<string>();
+    for (const [id, relationship] of relationships) {
+        if (TABLE_RELATIONSHIP_TYPES.has(relationship.type)) table_ids.add(id);
+    }
+    if (table_ids.size === 0) unreadable();
+
+    const root = find_first_element_by_local_name(xml, 'worksheet');
+    const section = root === null ? undefined : direct_child_elements(xml, root.element)
+        .find((child) => local_name(child.name) === 'tableParts');
+    if (root !== null && section !== undefined) {
+        const scope = new Map<string, string>();
+        for (const element of [root, section]) {
+            for (const { name, value } of tag_attributes(opening_tag_text(xml, element.element))) {
+                if (name.startsWith('xmlns:')) scope.set(name.slice(6), value);
+            }
+        }
+        for (const table_part of direct_child_elements(xml, section.element)) {
+            if (local_name(table_part.name) !== 'tablePart') continue;
+            const attributes = tag_attributes(opening_tag_text(xml, table_part.element));
+            const local_scope = new Map(scope);
+            for (const { name, value } of attributes) {
+                if (name.startsWith('xmlns:')) local_scope.set(name.slice(6), value);
+            }
+            const id = attributes.find(({ name }) => {
+                const colon = name.indexOf(':');
+                return colon > 0 && name.slice(colon + 1) === 'id'
+                    && RELATIONSHIP_NAMESPACES.has(local_scope.get(name.slice(0, colon)) ?? '');
+            })?.value;
+            if (id === undefined || !table_ids.has(id)) unreadable();
         }
     }
-    let relationships: ReturnType<typeof parse_relationships> | undefined;
-    for (const table_part of direct_child_elements(xml, section.element)) {
-        if (local_name(table_part.name) !== 'tablePart') continue;
-        const attributes = tag_attributes(opening_tag_text(xml, table_part.element));
-        const local_scope = new Map(scope);
-        for (const { name, value } of attributes) {
-            if (name.startsWith('xmlns:')) local_scope.set(name.slice(6), value);
-        }
-        const id = attributes.find(({ name }) => {
-            const colon = name.indexOf(':');
-            return colon > 0 && name.slice(colon + 1) === 'id'
-                && RELATIONSHIP_NAMESPACES.has(local_scope.get(name.slice(0, colon)) ?? '');
-        })?.value;
-        if (id === undefined) unreadable();
-        relationships ??= parse_relationships(read_part_text(zip, `/${rels_path_for_part(sheet_path)}`) ?? '');
-        const relationship = relationships.get(id!);
-        if (relationship === undefined || relationship.external) unreadable();
-        const table = read_part_bytes(zip, `/${resolve_target(sheet_path, relationship!.target)}`);
+
+    for (const id of table_ids) {
+        const relationship = relationships.get(id)!;
+        if (relationship.external) unreadable();
+        const table = read_part_bytes(zip, `/${resolve_target(sheet_path, relationship.target)}`);
         const table_root = table === null ? null : find_first_element_by_local_name(table, 'table');
         if (table === null || table_root === null) unreadable();
         const open = opening_tag_text(table!, table_root!.element);
