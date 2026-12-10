@@ -369,6 +369,21 @@ describe('apply_cell_edits', () => {
         expect(out).toContain('<c r="B1" s="1" t="inlineStr"><is><t xml:space="preserve">2024-01-15</t></is></c>');
         expect(out).toContain('<c r="C1" s="1" t="inlineStr"><is><t xml:space="preserve">TRUE</t></is></c>');
         expect(out).toContain('<c r="D1"><v>1E10</v></c>');
+        // A cut keeps the destination's formatting, so its Text format governs
+        // what a cut carries there too: `1E10` stays text, as does `7`.
+        const moved = apply_cell_edits(
+            doc('<row r="1"><c r="A1" t="inlineStr"><is><t>1E10</t></is></c><c r="B1" s="1"/>'
+                + '<c r="C1"><v>7</v></c><c r="D1" s="1"/></row>'),
+            [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '1E10', movedFrom: { row: 0, col: 0 } },
+                { row: 0, col: 2, value: '' },
+                { row: 0, col: 3, value: '7', movedFrom: { row: 0, col: 2 } },
+            ],
+            { ...OPTS, number_format_code: (xf) => xf === 1 ? '@' : 'General' },
+        );
+        expect(moved).toContain('<c r="B1" s="1" t="inlineStr"><is><t xml:space="preserve">1E10</t></is></c>');
+        expect(moved).toContain('<c r="D1" s="1" t="inlineStr"><is><t xml:space="preserve">7</t></is></c>');
     });
 
     it('refuses a shared-formula cell rather than breaking the group', () => {
