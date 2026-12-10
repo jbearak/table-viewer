@@ -12,7 +12,11 @@ import {
     worksheet_identity_key,
 } from '../types';
 import type { PerFileState } from '../types';
-import { MAX_PENDING_CHANGES_ENCODED_BYTES, own_pending_formula_reference_bases } from '../pending-changes';
+import {
+    MAX_PENDING_CHANGES_ENCODED_BYTES,
+    own_pending_formula_reference_bases,
+    own_pending_structural_changes,
+} from '../pending-changes';
 
 const entry = (value: string, base = '') => ({ value, base });
 
@@ -736,7 +740,40 @@ describe('drafts stored before worksheet identity carried the name', () => {
         const stored = slot('x'.repeat(MAX_PENDING_CHANGES_ENCODED_BYTES - fixed - 50));
         expect(JSON.stringify(stored).length).toBeLessThan(MAX_PENDING_CHANGES_ENCODED_BYTES);
         const decoded = decoded_edits({ pendingEdits: { version: 2, sheets: [stored] } });
+        expect(decoded![0]!.cells['1:0']).toEqual(stored.cells['1:0']);
+        // The decoded draft is one the rest of the state machinery accepts:
+        // it validates, serializes, and reads back the same.
+        expect(() => own_pending_structural_changes(decoded![0]!)).not.toThrow();
+        const json = stringify_stored_per_file_state({ pendingEdits: decoded } as never);
+        expect(decoded_edits(JSON.parse(json))).toEqual(decoded);
+    });
+
+    it('still seats a near-bound draft whose formula identities would not fit', () => {
+        const name = 'N'.repeat(200);
+        const target = 'T'.repeat(400);
+        const slot = (value: string) => ({
+            sheetName: name,
+            worksheetId: '1',
+            cells: {
+                '1:0': entry(value, 'b'),
+                '2:0': {
+                    ...entry(`='${target}'!A1`, 'b'),
+                    formulaReferenceBases: [{
+                        targetSheetIndex: 1,
+                        targetSheetName: target,
+                        targetWorksheetId: '2',
+                        provisionalStartRow: 3,
+                        provisionalRowCount: 1,
+                    }],
+                },
+            },
+            rowLayout: { runs: [{ kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        });
+        const fixed = JSON.stringify(slot('')).length;
+        const stored = slot('x'.repeat(MAX_PENDING_CHANGES_ENCODED_BYTES - fixed - 300));
+        const decoded = decoded_edits({ pendingEdits: { version: 2, sheets: [stored] } });
         expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', name));
+        expect(() => own_pending_structural_changes(decoded![0]!)).not.toThrow();
     });
 
     it('accepts the identity of a sheet whose name is as long as a name may be', () => {

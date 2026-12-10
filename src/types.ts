@@ -1111,7 +1111,23 @@ function validate_edit_cells(value: unknown): Record<string, string | CsvDirtyEn
  * A decoded slot with every worksheet identity in the current form: its own,
  * and those its cells', Pending Rows' and Pending Columns' formulas name.
  */
-function with_current_slot_worksheet_ids(slot: WorksheetPendingEdits): WorksheetPendingEdits {
+function within_pending_changes_bound(slot: WorksheetPendingEdits): WorksheetPendingEdits | undefined {
+    try {
+        assert_pending_changes_encoded_bound(slot);
+        return slot;
+    } catch {
+        return undefined;
+    }
+}
+
+function with_current_slot_worksheet_ids(
+    slot: WorksheetPendingEdits,
+    formulas = true,
+): WorksheetPendingEdits {
+    if (!formulas) {
+        const worksheet_id = current_worksheet_id(slot.worksheetId, slot.sheetName);
+        return worksheet_id === slot.worksheetId ? slot : { ...slot, worksheetId: worksheet_id };
+    }
     let cells: Record<string, string | CsvDirtyEntry> | undefined;
     for (const [key, entry] of Object.entries(slot.cells)) {
         if (typeof entry === 'string') continue;
@@ -1391,10 +1407,16 @@ function decode_pending_edit_slots(
             || slot.pendingColumns !== undefined
             || slot.structuralBasis !== undefined
         ) assert_pending_changes_encoded_bound(decoded);
-        // After the bound: bringing identities stored before they carried the
-        // sheet name up to date lengthens them, and a draft that fit when it
-        // was written must stay readable.
-        return with_current_slot_worksheet_ids(decoded);
+        // Bringing identities stored before they carried the sheet name up to
+        // date lengthens them. A draft that fit when it was written must stay
+        // readable and writable, so a migration that would cross the bound
+        // falls back to the slot's own identity alone, and then to the draft as
+        // stored, which parks: kept, shown nowhere, and blocking Save.
+        const migrated = with_current_slot_worksheet_ids(decoded);
+        if (migrated === decoded || within_pending_changes_bound(decoded) === undefined) return migrated;
+        return within_pending_changes_bound(migrated)
+            ?? within_pending_changes_bound(with_current_slot_worksheet_ids(decoded, false))
+            ?? decoded;
     });
 
     // Trailing empties carry no information; trimming keeps the persisted array
