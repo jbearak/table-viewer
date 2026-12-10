@@ -10,6 +10,8 @@ import CFB from 'cfb';
 import {
     decode_stored_per_file_state,
     own_wire_pending_changes,
+    pending_changes_for_sheet,
+    worksheet_identity_key,
     type PerFileState,
     type SheetPendingEditCells,
     type WorksheetTarget,
@@ -262,6 +264,18 @@ async function open_ready_xlsx(
 }
 
 /** Worksheet names in the most recent delivered snapshot. */
+/** The draft the snapshot attaches to the worksheet at `sheet_index`, by identity. */
+function shown_cells(panel: { __messages: unknown[] }, sheet_index: number) {
+    const snapshot = latest_snapshot(panel);
+    const sheet = snapshot.meta.sheets[sheet_index];
+    return pending_changes_for_sheet(
+        snapshot.state?.pendingEdits,
+        sheet_index,
+        sheet.name,
+        sheet.worksheetId,
+    )?.cells;
+}
+
 function sheet_names(panel: { __messages: unknown[] }): string[] {
     return latest_snapshot(panel).meta.sheets.map((sheet) => sheet.name);
 }
@@ -416,7 +430,7 @@ describe('xlsx edit sessions', () => {
         return {
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             edits: { '1:0': 'Alicia' },
             dirtyEdits: { '1:0': { value: 'Alicia', base: 'Alice' } },
             ...overrides,
@@ -477,7 +491,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: `${prefix}-append`,
             editSessionId: append_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: initial.sourceGeneration,
             count: 1,
         });
@@ -577,7 +591,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestRestoreSavedRows',
             requestId: restore_request_id,
             editSessionId: restore_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: source_generation,
             appendHistoryIds: [assignment.pendingRowId],
         });
@@ -674,7 +688,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -797,7 +811,7 @@ describe('xlsx edit sessions', () => {
             operation: workbook_request(session, 'rename-header', {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 edits: { '0:1': 'Years' },
                 dirtyEdits: { '0:1': { value: 'Years', base: 'Age' } },
             }),
@@ -834,7 +848,7 @@ describe('xlsx edit sessions', () => {
             operation: workbook_request(session, 'canonical-header', {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 edits: { '0:1': '  Net\t Revenue  ' },
                 dirtyEdits: { '0:1': { value: '  Net\t Revenue  ', base: 'Age' } },
             }),
@@ -858,7 +872,7 @@ describe('xlsx edit sessions', () => {
             operation: workbook_request(session, 'blank-header', {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 edits: { '0:1': '   ' },
                 dirtyEdits: { '0:1': { value: '   ', base: 'Age' } },
             }),
@@ -880,7 +894,7 @@ describe('xlsx edit sessions', () => {
             operation: workbook_request(session, 'duplicate-header', {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 edits: { '0:1': ' name ' },
                 dirtyEdits: { '0:1': { value: ' name ', base: 'Age' } },
             }),
@@ -922,7 +936,7 @@ describe('xlsx edit sessions', () => {
             operation: workbook_request(session, 'header-projection-change', {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 edits,
                 dirtyEdits,
             }),
@@ -968,7 +982,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-restore',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: initial.sourceGeneration,
             count: 1,
         });
@@ -1035,7 +1049,7 @@ describe('xlsx edit sessions', () => {
                 type: 'requestAppendRows',
                 requestId: request_id,
                 editSessionId: session,
-                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                 sourceGeneration: initial.sourceGeneration,
                 count: 1,
             });
@@ -1216,7 +1230,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: { '1:0': 'plain bold' },
                     dirtyEdits: {
                         '1:0': {
@@ -1261,7 +1275,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: { '1:0': value },
                     dirtyEdits: {
                         '1:0': {
@@ -1297,7 +1311,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     // A link-only edit contributes no text edit at all: the
                     // cell's own `<c>` element must survive untouched.
                     edits: {},
@@ -1339,7 +1353,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: {},
                     dirtyEdits: {
                         '1:0': {
@@ -1386,7 +1400,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: {},
                     dirtyEdits: {
                         '1:0': {
@@ -1423,7 +1437,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: { '1:0': base_text },
                     dirtyEdits: {
                         '1:0': {
@@ -1497,7 +1511,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: {},
                     dirtyEdits: {
                         '1:0': {
@@ -1535,7 +1549,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: {},
                     dirtyEdits: {
                         '1:0': {
@@ -1580,7 +1594,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: {},
                     dirtyEdits: {
                         '1:0': {
@@ -1619,7 +1633,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: { '1:0': 'Alicia' },
                     dirtyEdits: {
                         '1:0': {
@@ -1660,14 +1674,14 @@ describe('xlsx edit sessions', () => {
                     {
                         sheetIndex: 0,
                         sheetName: 'People',
-                        worksheetId: '1',
+                        worksheetId: worksheet_identity_key('1', 'People'),
                         edits: { '1:0': 'Alicia' },
                         dirtyEdits: { '1:0': { value: 'Alicia', base: 'Alice' } },
                     },
                     {
                         sheetIndex: 1,
                         sheetName: 'Inventory',
-                        worksheetId: '2',
+                        worksheetId: worksheet_identity_key('2', 'Inventory'),
                         edits: { '1:0': 'Gadget' },
                         dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                     },
@@ -1699,14 +1713,14 @@ describe('xlsx edit sessions', () => {
                     {
                         sheetIndex: 0,
                         sheetName: 'People',
-                        worksheetId: '1',
+                        worksheetId: worksheet_identity_key('1', 'People'),
                         edits: { '1:0': 'Alicia' },
                         dirtyEdits: { '1:0': { value: 'Alicia', base: 'Alice' } },
                     },
                     {
                         sheetIndex: 1,
                         sheetName: 'Inventory',
-                        worksheetId: '2',
+                        worksheetId: worksheet_identity_key('2', 'Inventory'),
                         edits: { '1:0': 'Gadget' },
                         dirtyEdits: { '1:0': { value: 'Gadget', base: 'wrong' } },
                     },
@@ -1741,7 +1755,7 @@ describe('xlsx edit sessions', () => {
                 saveRequestId: 'legacy-with-malformed-worksheets',
                 sheetIndex: 1,
                 sheetName: 'Inventory',
-                worksheetId: '2',
+                worksheetId: worksheet_identity_key('2', 'Inventory'),
                 edits: { '1:0': 'Gadget' },
                 dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 worksheets,
@@ -1870,7 +1884,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [
                     {
                         sheetIndex: 1,
-                        worksheetId: '2',
+                        worksheetId: worksheet_identity_key('2', 'Inventory'),
                         edits: { '1:0': 'Gadget' },
                         dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                     },
@@ -1910,13 +1924,13 @@ describe('xlsx edit sessions', () => {
                 worksheets: [
                     {
                         sheetIndex: 0,
-                        worksheetId: '2',
+                        worksheetId: worksheet_identity_key('2', 'Inventory'),
                         edits: { '1:0': 'Gadget' },
                         dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                     },
                     {
                         sheetIndex: 1,
-                        worksheetId: '2',
+                        worksheetId: worksheet_identity_key('2', 'Inventory'),
                         edits: { '1:1': '25' },
                         dirtyEdits: { '1:1': { value: '25', base: '10' } },
                     },
@@ -1972,7 +1986,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'stale-index',
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
         });
 
         expect(latest_edit_session(panel)).toMatchObject({
@@ -1999,7 +2013,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -2050,7 +2064,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base } },
                 }],
@@ -2084,7 +2098,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '2:0': 'Gadget' },
                     dirtyEdits: { '2:0': { value: 'Gadget', base } },
                 }],
@@ -2114,7 +2128,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '2:0': '=B3*3' },
                     dirtyEdits: { '2:0': { value: '=B3*3', base } },
                 }],
@@ -2160,7 +2174,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 4,
                     sheetName: 'Berry Corner',
-                    worksheetId: '5',
+                    worksheetId: worksheet_identity_key('5', 'Berry Corner'),
                     edits: { '2:5': '5.24' },
                     dirtyEdits: { '2:5': { value: '5.24', base: '5.25' } },
                 }],
@@ -2193,7 +2207,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Something else' } },
                 }],
@@ -2236,7 +2250,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -2262,7 +2276,7 @@ describe('xlsx edit sessions', () => {
         const state = versioned_state_store({
             pendingEdits: [{
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: { '1:0': { value: 'Draft', base: 'Alice' } },
             }],
         });
@@ -2272,7 +2286,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'edit-inventory',
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
         });
         const session = latest_edit_session(panel)!.editSessionId!;
 
@@ -2310,7 +2324,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -2324,7 +2338,7 @@ describe('xlsx edit sessions', () => {
             sequence: 1,
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             edits: null,
         });
         await wait_for_observable(() => publication_write_pending);
@@ -2379,7 +2393,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -2486,7 +2500,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -2531,7 +2545,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -2539,9 +2553,13 @@ describe('xlsx edit sessions', () => {
         });
         await wait_for_observable(() => save_results(panel).length > 0);
 
+        // The displaced duplicate names a live worksheet, so restoring can't
+        // help it and it doesn't block Save. It stays durable.
+        expect(save_results(panel).at(-1)).toMatchObject({ success: true });
         const after = await parse_xlsx(bytes);
         expect(after.data.sheets[1].rows[1][0]?.raw).toBe('Gadget');
         expect(after.data.sheets[0].rows[1][0]?.raw).toBe('Alice');
+        expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null)).toContain('Mallory');
     });
 
     it('keeps a restored draft visible when the workbook is reordered', async () => {
@@ -2645,7 +2663,7 @@ describe('xlsx edit sessions', () => {
 
         expect(state.get_state(file_path).pendingEdits?.[0]).toEqual({
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
             cells: { '1:0': { value: 'Draft', base: 'Widget' } },
         });
         expect(panel.__messages).toContainEqual({
@@ -2665,7 +2683,7 @@ describe('xlsx edit sessions', () => {
                 undefined,
                 {
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     cells: { '1:0': { value: 'Draft', base: 'Widget' } },
                 },
             ],
@@ -2682,7 +2700,7 @@ describe('xlsx edit sessions', () => {
             sequence: 1,
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
             edits: { '1:0': { value: 'Half typed', base: 'Widget' } },
         });
         await panel.__receive({
@@ -2704,7 +2722,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'People',
-                    worksheetId: '1',
+                    worksheetId: worksheet_identity_key('1', 'People'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Alice' } },
                 }],
@@ -2727,7 +2745,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'edit-inventory',
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
         });
         const session = latest_edit_session(panel)!.editSessionId!;
 
@@ -2754,7 +2772,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'edit-people',
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
         });
         const session = latest_edit_session(panel)!.editSessionId!;
         await panel.__receive({
@@ -2762,7 +2780,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'edit-inventory',
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
         });
 
         bytes = drop_second_sheet(bytes);
@@ -2788,7 +2806,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'edit-inventory',
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
         });
         const session = latest_edit_session(panel)!.editSessionId!;
 
@@ -2800,7 +2818,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'retarget-people',
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
         });
         expect(latest_edit_session(panel)).toMatchObject({
             granted: true,
@@ -2824,7 +2842,7 @@ describe('xlsx edit sessions', () => {
                 undefined,
                 {
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     cells: { '1:0': { value: 'Draft', base: 'Widget' } },
                 },
             ],
@@ -2836,7 +2854,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'observe-people',
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
         });
 
         bytes = drop_first_sheet(bytes);
@@ -2864,7 +2882,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'edit-inventory',
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
         });
         const session = latest_edit_session(panel)!.editSessionId!;
         await panel.__receive({
@@ -2873,7 +2891,7 @@ describe('xlsx edit sessions', () => {
             sequence: 1,
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             edits: { '1:0': { value: 'Bob', base: 'Alice' } },
         });
         await controller_of(panel).drain();
@@ -2889,7 +2907,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -2909,7 +2927,7 @@ describe('xlsx edit sessions', () => {
             sequence: 2,
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             edits: { '1:0': { value: 'Bobby', base: 'Alice' } },
         });
         await controller_of(panel).drain();
@@ -2961,7 +2979,7 @@ describe('xlsx edit sessions', () => {
         expect(failed.lifecycle.operation.worksheets[0].worksheetId).toBeUndefined();
         expect(state.get_state(file_path).pendingEdits?.[1]).toEqual({
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
             cells: { '1:0': { value: 'Gadget', base: 'Widget' } },
         });
 
@@ -3041,7 +3059,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -3060,7 +3078,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 0,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -3144,7 +3162,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: failed,
                 }],
@@ -3207,7 +3225,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: failed,
                 }],
@@ -3275,7 +3293,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: saved,
                 }],
@@ -3343,7 +3361,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: failed,
                 }],
@@ -3434,7 +3452,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget', '2:0': 'Shared' },
                     dirtyEdits: failed,
                 }],
@@ -3505,7 +3523,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: failed,
                 }],
@@ -3663,23 +3681,24 @@ describe('xlsx edit sessions', () => {
         expect(state.get_state(file_path).pendingEdits).toBeUndefined();
     });
 
-    it('keeps a durable draft when its worksheet is renamed externally', async () => {
-        // Renaming a sheet in Excel with the file open made the draft's tag stop
-        // resolving, and reconciliation dropped the slot — durably, so renaming it
-        // back recovered nothing. A rename is not a deletion, and from the tag alone
-        // the two are indistinguishable, so the draft has to survive.
+    it('parks a durable draft when its worksheet is renamed externally, and restores it with the name', async () => {
+        // Worksheet identity is the sheetId and the name together, because
+        // openpyxl and pandas hand a sheetId to another sheet when they reorder.
+        // A rename therefore parks the draft: kept durably, shown on no sheet,
+        // and back on its worksheet when the name returns.
         const state = versioned_state_store({
             pendingEdits: [
                 undefined,
                 {
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     cells: { '1:0': { value: 'Draft', base: 'Widget' } },
                 },
             ],
         });
         const panel = await open_ready_xlsx(file_path, state);
         expect(sheet_names(panel)).toContain('Inventory');
+        const original = bytes;
 
         // Rename Inventory -> Stock in the workbook part, on disk, behind our back.
         bytes = rewrite_workbook_xml(bytes, (xml) =>
@@ -3691,18 +3710,51 @@ describe('xlsx edit sessions', () => {
 
         const durable = JSON.stringify(state.get_state(file_path).pendingEdits ?? null);
         expect(durable, 'durable draft').toContain('Draft');
-        const stock_index = sheet_names(panel).indexOf('Stock');
+        expect(shown_cells(panel, 0)).toBeUndefined();
+        expect(shown_cells(panel, 1)).toBeUndefined();
+
+        bytes = original;
+        await vscode_mock.__getWatchers()[0].__fireChange();
+        await wait_for_observable(() => sheet_names(panel).includes('Inventory'));
+        await controller_of(panel).drain();
+        const inventory_index = sheet_names(panel).indexOf('Inventory');
         expect(sheet_cells(
             latest_snapshot(panel).state?.pendingEdits,
-            stock_index,
+            inventory_index,
         )).toEqual({ '1:0': { value: 'Draft', base: 'Widget' } });
+    });
+
+    it('does not give a durable draft to the sheet that took its ID in a renumbering reorder', async () => {
+        // openpyxl and pandas write sheetId by position. Moving Inventory to the
+        // front hands it People's ID 1, so following the ID put People's draft
+        // on Inventory, and a later save wrote it there.
+        const state = versioned_state_store({
+            pendingEdits: [{
+                sheetName: 'People',
+                worksheetId: worksheet_identity_key('1', 'People'),
+                cells: { '1:0': { value: 'Draft', base: 'Alice' } },
+            }],
+        });
+        bytes = rewrite_workbook_xml(bytes, (xml) => {
+            const sheets = [...xml.matchAll(/<sheet\b[^>]*\/>/g)].map((m) => m[0]);
+            expect(sheets).toHaveLength(2);
+            const renumber = (tag: string, id: string) => tag.replace(/\bsheetId="\d+"/, `sheetId="${id}"`);
+            return xml.replace(sheets[0] + sheets[1], renumber(sheets[1], '1') + renumber(sheets[0], '2'));
+        });
+
+        const panel = await open_ready_xlsx(file_path, state);
+        expect(sheet_names(panel)).toEqual(['Inventory', 'People']);
+        expect(shown_cells(panel, 0)).toBeUndefined();
+        expect(shown_cells(panel, 1)).toBeUndefined();
+        expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null))
+            .toContain('Draft');
     });
 
     it('does not give a recreated same-name worksheet an old ID draft', async () => {
         const state = versioned_state_store({
             pendingEdits: [{
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: { '1:0': { value: 'Draft', base: 'Alice' } },
             }],
         });
@@ -3739,7 +3791,7 @@ describe('xlsx edit sessions', () => {
         await vscode_mock.__getWatchers()[0].__fireChange();
         await wait_for_observable(() => (
             latest_snapshot(panel).capabilities.csvEditSessionId === session
-            && latest_snapshot(panel).meta.sheets[0]?.worksheetId === '99'
+            && latest_snapshot(panel).meta.sheets[0]?.worksheetId === worksheet_identity_key('99', 'People')
         ));
 
         await panel.__receive({
@@ -3748,7 +3800,7 @@ describe('xlsx edit sessions', () => {
             sequence: 1,
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '99',
+            worksheetId: worksheet_identity_key('99', 'People'),
             edits: { '0:0': { value: 'current draft', base: 'Alice' } },
         });
         await panel.__receive({
@@ -3757,20 +3809,20 @@ describe('xlsx edit sessions', () => {
             sequence: 2,
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             edits: { '1:0': { value: 'half-typed old draft', base: 'Alice' } },
         });
         await controller_of(panel).drain();
 
         const pending = state.get_state(file_path).pendingEdits ?? [];
-        expect(pending.find((slot) => slot?.worksheetId === '99')).toEqual({
+        expect(pending.find((slot) => slot?.worksheetId === worksheet_identity_key('99', 'People'))).toEqual({
             sheetName: 'People',
-            worksheetId: '99',
+            worksheetId: worksheet_identity_key('99', 'People'),
             cells: { '0:0': { value: 'current draft', base: 'Alice' } },
         });
-        expect(pending.find((slot) => slot?.worksheetId === '1')).toEqual({
+        expect(pending.find((slot) => slot?.worksheetId === worksheet_identity_key('1', 'People'))).toEqual({
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: { '1:0': { value: 'half-typed old draft', base: 'Alice' } },
         });
         expect(panel.__messages).toContainEqual({
@@ -3877,7 +3929,7 @@ describe('xlsx edit sessions', () => {
                 worksheets: [{
                     sheetIndex: 1,
                     sheetName: 'Inventory',
-                    worksheetId: '2',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
                     edits: { '1:0': 'Gadget' },
                     dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
                 }],
@@ -3964,6 +4016,180 @@ describe('xlsx edit sessions', () => {
         ).styleFingerprint).not.toBe(baseline.styleFingerprint);
     });
 
+    it('does not read a parked append draft as the provisional rows of the sheet at its index', async () => {
+        // The Gone draft is parked at index 0, which is People. Its band
+        // starts at row 6, so Inventory's =People!A6 looked like a reference
+        // to a moved pending row and was marked ambiguous.
+        const state = versioned_state_store({
+            pendingEdits: [
+                {
+                    sheetName: 'Gone',
+                    worksheetId: worksheet_identity_key('9', 'Gone'),
+                    cells: {},
+                    formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                    appendedRows: [{ id: 'gone-row', cells: {}, formatTemplateId: 'plain', createdOrder: 1 }],
+                    tailRemovals: [],
+                    appendBasis: {
+                        sourceRowCount: 5,
+                        provisionalStartRow: 5,
+                        provisionalRowCount: 1,
+                        columnCount: 4,
+                        schemaFingerprint: 'sha256:gone',
+                    },
+                },
+                {
+                    sheetName: 'Inventory',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
+                    cells: { '1:1': { value: '=People!A6', base: '' } },
+                },
+            ],
+        });
+        const panel = await open_ready_xlsx(file_path, state);
+        const inventory = latest_snapshot(panel).state?.pendingEdits?.[1];
+        expect(inventory?.cells).toEqual({ '1:1': { value: '=People!A6', base: '' } });
+        expect(inventory?.conflicts ?? []).toEqual([]);
+    });
+
+    it('refuses a save of another worksheet while a parked draft waits, leaving the file alone', async () => {
+        // The draft names a worksheet this workbook lacks (renamed, renumbered
+        // or deleted elsewhere), so it is parked and shown on no sheet. After a
+        // reopen the renderer has no store for it, so the host must refuse as
+        // the renderer does for a store it parked.
+        const state = versioned_state_store({
+            pendingEdits: [{
+                sheetName: 'Gone',
+                worksheetId: worksheet_identity_key('9', 'Gone'),
+                cells: { '1:0': { value: 'parked draft', base: 'Alice' } },
+            }],
+        });
+        const panel = await open_ready_xlsx(file_path, state);
+        await panel.__receive({ type: 'requestEditSession', requestId: 'x', sheetIndex: 1 });
+        const session = latest_edit_session(panel)!.editSessionId!;
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage');
+        const before = bytes;
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: {
+                editSessionId: session,
+                saveRequestId: 'save-other',
+                worksheets: [{
+                    sheetIndex: 1,
+                    sheetName: 'Inventory',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
+                    edits: { '1:0': 'Gadget' },
+                    dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
+                }],
+            },
+        });
+        await wait_for_observable(() => save_results(panel).length > 0);
+        await controller_of(panel).drain();
+        expect(save_results(panel).at(-1)).toMatchObject({ success: false });
+        expect(warning).toHaveBeenCalledWith(
+            "A worksheet containing unsaved edits was removed, renamed, or renumbered by another program, or its edits could not be carried over from an earlier version. Discard the workbook edit session to continue, or, if another program changed the workbook, restore the version that still has that worksheet.",
+        );
+        expect(bytes).toBe(before);
+        expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null)).toContain('parked draft');
+
+        // Discarding the workbook edit session drops the parked draft, and the
+        // same save then goes through.
+        await panel.__receive({ type: 'discardEditSession', editSessionId: session });
+        await controller_of(panel).drain();
+        expect(state.get_state(file_path).pendingEdits).toBeUndefined();
+        await panel.__receive({ type: 'requestEditSession', requestId: 'y', sheetIndex: 1 });
+        const next_session = latest_edit_session(panel)!.editSessionId!;
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: {
+                editSessionId: next_session,
+                saveRequestId: 'save-after-discard',
+                worksheets: [{
+                    sheetIndex: 1,
+                    sheetName: 'Inventory',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
+                    edits: { '1:0': 'Gadget' },
+                    dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
+                }],
+            },
+        });
+        await wait_for_observable(() => save_results(panel).length > 1);
+        expect(save_results(panel).at(-1)).toMatchObject({ success: true });
+        expect((await parse_xlsx(bytes)).data.sheets[1].rows[1][0]?.raw).toBe('Gadget');
+    });
+
+    it('leaves a parked append draft alone when another worksheet takes its index', async () => {
+        // A renumbering reorder parks People's draft at index 0, where
+        // Inventory now sits. Reconciling the draft against Inventory's schema
+        // rewrote the parked draft from a worksheet it doesn't belong to.
+        const state = versioned_state_store({});
+        const panel = await open_ready_xlsx(file_path, state);
+        await panel.__receive({ type: 'requestEditSession', requestId: 'edit', sheetIndex: 0 });
+        const session = latest_edit_session(panel)!.editSessionId!;
+        const snapshot = latest_snapshot(panel);
+        await panel.__receive({
+            type: 'requestAppendRows',
+            requestId: 'append-before-renumber',
+            editSessionId: session,
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
+            sourceGeneration: snapshot.sourceGeneration,
+            count: 1,
+        });
+        const admission = panel.__messages.find((message) => (
+            typeof message === 'object'
+            && message !== null
+            && (message as { type?: unknown }).type === 'appendRowsResult'
+            && (message as { requestId?: unknown }).requestId === 'append-before-renumber'
+        )) as Extract<import('../types').HostMessage, { type: 'appendRowsResult' }>;
+        expect(admission.granted, admission.reason).toBe(true);
+        await panel.__receive({
+            type: 'settleRowAdmission',
+            requestId: 'append-before-renumber',
+            editSessionId: session,
+            accepted: true,
+        });
+        await panel.__receive({
+            type: 'pendingChangesChanged',
+            sourceGeneration: latest_snapshot(panel).sourceGeneration,
+            editSessionId: session,
+            sequence: 1,
+            changes: {
+                sheetIndex: 0,
+                sheetName: 'People',
+                worksheetId: worksheet_identity_key('1', 'People'),
+                cells: {},
+                formatTemplates: [admission.formatTemplate!],
+                appendedRows: [{
+                    id: admission.rowIds![0],
+                    cells: { 3: { value: 'kept', valueEditOrder: 2 } },
+                    formatTemplateId: admission.formatTemplate!.id,
+                    createdOrder: 1,
+                }],
+                tailRemovals: [],
+                appendBasis: admission.appendBasis!,
+                conflicts: [],
+            },
+        });
+        await controller_of(panel).drain();
+        const people_slot = () => (state.get_state(file_path).pendingEdits ?? [])
+            .find((slot) => slot?.sheetName === 'People');
+        const before = JSON.stringify(people_slot());
+        expect(before).toContain('kept');
+
+        bytes = rewrite_workbook_xml(bytes, (xml) => {
+            const sheets = [...xml.matchAll(/<sheet\b[^>]*\/>/g)].map((m) => m[0]);
+            expect(sheets).toHaveLength(2);
+            const renumber = (tag: string, id: string) => tag.replace(/\bsheetId="\d+"/, `sheetId="${id}"`);
+            return xml.replace(sheets[0] + sheets[1], renumber(sheets[1], '1') + renumber(sheets[0], '2'));
+        });
+        await vscode_mock.__getActiveWatchers()[0].__fireChange();
+        await wait_for_observable(() => sheet_names(panel)[0] === 'Inventory');
+        await controller_of(panel).drain();
+
+        const projected = (latest_snapshot(panel).state?.pendingEdits ?? [])
+            .find((slot) => slot?.sheetName === 'People');
+        expect(projected?.conflicts ?? []).toEqual([]);
+        expect(JSON.stringify(people_slot())).toBe(before);
+    });
+
     it('does not bless a width shrink when a retained style dependency also changed', async () => {
         const state = versioned_state_store({});
         const panel = await open_ready_xlsx(file_path, state);
@@ -3974,7 +4200,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-width-and-style-change',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -4001,7 +4227,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -4062,7 +4288,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-delayed-publication',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: before_refresh.sourceGeneration,
             count: 1,
         });
@@ -4083,7 +4309,7 @@ describe('xlsx edit sessions', () => {
         const delayed_changes = {
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             formatTemplates: [admission.formatTemplate!],
             appendedRows: [{
@@ -4155,7 +4381,7 @@ describe('xlsx edit sessions', () => {
             sequence: 1,
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             edits: { '0:0': { value: 'queued first', base: 'Alice' } },
         });
         await wait_for_observable(() => blocked_read_entered);
@@ -4165,7 +4391,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-behind-blocked-write',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: before_refresh.sourceGeneration,
             count: 1,
         });
@@ -4191,7 +4417,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: { '0:0': { value: 'queued first', base: 'Alice' } },
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -4259,7 +4485,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'settled-once',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -4290,7 +4516,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [row],
@@ -4343,7 +4569,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'publish-while-releasing',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -4374,7 +4600,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [row],
@@ -4431,7 +4657,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'consumed-before-save',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -4462,7 +4688,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: { '0:0': { value: 'queued first', base: 'Alice' } },
                 formatTemplates: [],
                 appendedRows: [],
@@ -4510,7 +4736,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-undo-and-shrink',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -4533,7 +4759,7 @@ describe('xlsx edit sessions', () => {
             authorities: [{
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 appendHistoryIds: [],
                 pendingRowIds: admission.rowIds!,
             }],
@@ -4564,7 +4790,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 ...appended,
             },
@@ -4580,12 +4806,12 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: appended,
                     desired: empty,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 2,
                     sourceRowEnd: 2,
                     sourceColumnStart: 0,
@@ -4643,7 +4869,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 ...appended,
             },
@@ -4690,12 +4916,12 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: empty,
                     desired: appended,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 2,
                     sourceRowEnd: 2,
                     sourceColumnStart: 0,
@@ -4731,7 +4957,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-formula-band',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 2,
         });
@@ -4752,7 +4978,7 @@ describe('xlsx edit sessions', () => {
             authorities: [{
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 appendHistoryIds: [],
                 pendingRowIds: admission.rowIds!,
             }],
@@ -4773,7 +4999,7 @@ describe('xlsx edit sessions', () => {
                         formulaReferenceBases: [{
                             targetSheetIndex: 0,
                             targetSheetName: 'People',
-                            targetWorksheetId: '1',
+                            targetWorksheetId: worksheet_identity_key('1', 'People'),
                             provisionalStartRow: 3,
                             provisionalRowCount: 2,
                         }],
@@ -4800,7 +5026,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 ...appended,
             },
@@ -4815,12 +5041,12 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: appended,
                     desired: empty,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 3,
                     sourceRowEnd: 4,
                     sourceColumnStart: 0,
@@ -4888,12 +5114,12 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: empty,
                     desired: appended,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 3,
                     sourceRowEnd: 4,
                     sourceColumnStart: 0,
@@ -4928,7 +5154,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-style-only-change',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -4953,7 +5179,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -5014,7 +5240,7 @@ describe('xlsx edit sessions', () => {
         };
         const base_slot = {
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             formatTemplates: [template],
             appendedRows: rows,
@@ -5092,7 +5318,7 @@ describe('xlsx edit sessions', () => {
         };
         const base_slot = {
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             formatTemplates: [template],
             appendedRows: [row],
@@ -5241,7 +5467,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-shrink',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -5268,7 +5494,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -5350,7 +5576,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-row-style-growth',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -5380,7 +5606,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -5482,7 +5708,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-extreme-growth',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -5511,7 +5737,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -5575,7 +5801,7 @@ describe('xlsx edit sessions', () => {
                 type: 'requestAppendRows',
                 requestId,
                 editSessionId: session,
-                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                 sourceGeneration: snapshot.sourceGeneration,
                 count,
             });
@@ -5615,7 +5841,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'stale-admission',
             editSessionId: first_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -5645,7 +5871,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'fresh-admission',
             editSessionId: second_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: reloaded.sourceGeneration,
             count: 1,
         });
@@ -5668,7 +5894,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-canonical',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 2,
         });
@@ -5690,7 +5916,7 @@ describe('xlsx edit sessions', () => {
         const formula_reference_bases = [{
             targetSheetIndex: 0,
             targetSheetName: 'People',
-            targetWorksheetId: '1',
+            targetWorksheetId: worksheet_identity_key('1', 'People'),
             provisionalStartRow: 3,
             provisionalRowCount: 2,
         }];
@@ -5787,7 +6013,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-blank',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -5844,7 +6070,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-conflicted',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -5913,7 +6139,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -5938,7 +6164,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -5967,7 +6193,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -6001,7 +6227,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -6052,7 +6278,7 @@ describe('xlsx edit sessions', () => {
                 type: 'requestAppendRows',
                 requestId,
                 editSessionId: session,
-                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                 sourceGeneration: snapshot.sourceGeneration,
                 count: 1,
             });
@@ -6109,7 +6335,7 @@ describe('xlsx edit sessions', () => {
         const changes = {
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             formatTemplates: [first.formatTemplate!, second.formatTemplate!],
             appendedRows: rows,
@@ -6218,7 +6444,7 @@ describe('xlsx edit sessions', () => {
             sequence: 1,
             changes: {
                 sheetIndex: 0,
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
@@ -6250,7 +6476,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'same-request',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: source_generation,
             count: 1,
         });
@@ -6258,7 +6484,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'same-request',
             editSessionId: session,
-            worksheet: { sheetIndex: 1, sheetName: 'Inventory', worksheetId: '2' },
+            worksheet: { sheetIndex: 1, sheetName: 'Inventory', worksheetId: worksheet_identity_key('2', 'Inventory') },
             sourceGeneration: source_generation,
             count: 1,
         });
@@ -6282,7 +6508,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'fresh-inventory-request',
             editSessionId: session,
-            worksheet: { sheetIndex: 1, sheetName: 'Inventory', worksheetId: '2' },
+            worksheet: { sheetIndex: 1, sheetName: 'Inventory', worksheetId: worksheet_identity_key('2', 'Inventory') },
             sourceGeneration: source_generation,
             count: 1,
         });
@@ -6303,7 +6529,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'two-row-batch',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 2,
         });
@@ -6328,7 +6554,7 @@ describe('xlsx edit sessions', () => {
         const changes = {
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             formatTemplates: [admission.formatTemplate!],
             appendedRows: rows,
@@ -6378,7 +6604,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'two-row-direct-consumer',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 2,
         });
@@ -6429,7 +6655,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -6439,7 +6665,7 @@ describe('xlsx edit sessions', () => {
                     desired: partial,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: snapshot.meta.sheets[0].sourceRowCount - 1,
                     sourceRowEnd: snapshot.meta.sheets[0].sourceRowCount - 1,
                     sourceColumnStart: 0,
@@ -6483,7 +6709,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: empty,
                     desired: {
                         ...empty,
@@ -6495,7 +6721,7 @@ describe('xlsx edit sessions', () => {
                     },
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 0,
                     sourceRowEnd: 0,
                     sourceColumnStart: 0,
@@ -6556,7 +6782,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'near-cap-replay-admission',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -6590,7 +6816,7 @@ describe('xlsx edit sessions', () => {
         const wire_target = {
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             ...desired,
         };
@@ -6612,7 +6838,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -6622,7 +6848,7 @@ describe('xlsx edit sessions', () => {
                     desired,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: snapshot.meta.sheets[0].sourceRowCount,
                     sourceRowEnd: snapshot.meta.sheets[0].sourceRowCount,
                     sourceColumnStart: 0,
@@ -6685,7 +6911,7 @@ describe('xlsx edit sessions', () => {
     it('rejects duplicate resolved replay coordinates before materializing source content', async () => {
         const panel = await open_ready_xlsx(file_path);
         await panel.__receive({ type: 'requestEditSession', requestId: 'edit', sheetIndex: 0 });
-        const target = { sheetIndex: 0, sheetName: 'People', worksheetId: '1' };
+        const target = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
         await panel.__receive({
             type: 'prepareHistoryReplay',
             request: {
@@ -6967,7 +7193,7 @@ describe('xlsx edit sessions', () => {
         const formula_reference_bases = [{
             targetSheetIndex: 0,
             targetSheetName: 'People',
-            targetWorksheetId: '1',
+            targetWorksheetId: worksheet_identity_key('1', 'People'),
             provisionalStartRow: 2,
             provisionalRowCount: 1,
         }];
@@ -6998,7 +7224,7 @@ describe('xlsx edit sessions', () => {
         };
         const state = versioned_state_store({ pendingEdits: [{
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: { '1:0': resolved_entry },
             ...clean_structural,
         }] });
@@ -7024,7 +7250,7 @@ describe('xlsx edit sessions', () => {
                 replayId: 'restore-formula-conflict',
                 cells: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRow: 1,
                     sourceColumn: 0,
                     overlay: resolved_overlay,
@@ -7032,12 +7258,12 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: clean_structural,
                     desired: conflicted_structural,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 1,
                     sourceRowEnd: 1,
                     sourceColumnStart: 0,
@@ -7111,7 +7337,7 @@ describe('xlsx edit sessions', () => {
                 replayId: 'resolve-formula-conflict',
                 cells: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRow: 1,
                     sourceColumn: 0,
                     overlay: formula_overlay,
@@ -7119,12 +7345,12 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: conflicted_structural,
                     desired: clean_structural,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 1,
                     sourceRowEnd: 1,
                     sourceColumnStart: 0,
@@ -7211,7 +7437,7 @@ describe('xlsx edit sessions', () => {
             formulaReferenceBases: [{
                 targetSheetIndex: 1,
                 targetSheetName: 'Inventory',
-                targetWorksheetId: '2',
+                targetWorksheetId: worksheet_identity_key('2', 'Inventory'),
                 provisionalStartRow: 2,
                 provisionalRowCount: 1,
             }],
@@ -7227,12 +7453,12 @@ describe('xlsx edit sessions', () => {
         };
         const state = versioned_state_store({ pendingEdits: [{
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: { '1:0': formula_entry },
             ...empty,
         }, {
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
             cells: {},
             ...appended,
         }] });
@@ -7257,7 +7483,7 @@ describe('xlsx edit sessions', () => {
                         worksheet: {
                             sheetIndex: 1,
                             sheetName: 'Inventory',
-                            worksheetId: '2',
+                            worksheetId: worksheet_identity_key('2', 'Inventory'),
                         },
                         expected,
                         desired,
@@ -7266,7 +7492,7 @@ describe('xlsx edit sessions', () => {
                         worksheet: {
                             sheetIndex: 1,
                             sheetName: 'Inventory',
-                            worksheetId: '2',
+                            worksheetId: worksheet_identity_key('2', 'Inventory'),
                         },
                         sourceRowStart: 2,
                         sourceRowEnd: 2,
@@ -7355,7 +7581,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'accepted-then-omitted',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -7379,7 +7605,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: { '0:0': { value: 'edited', base: 'Alice' } },
                 formatTemplates: [],
                 appendedRows: [],
@@ -7413,7 +7639,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'unsettled-append',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -7432,7 +7658,7 @@ describe('xlsx edit sessions', () => {
         const changes = {
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             formatTemplates: [admission.formatTemplate!],
             appendedRows: [row],
@@ -7499,7 +7725,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -7509,7 +7735,7 @@ describe('xlsx edit sessions', () => {
                     desired: restoration.desired,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 2,
                     sourceRowEnd: 2,
                     sourceColumnStart: 0,
@@ -7564,7 +7790,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestRestoreSavedRows',
             requestId: 'expired-lease-restore-retry',
             editSessionId: restoration.restoreSession,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
         });
@@ -7588,7 +7814,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -7598,7 +7824,7 @@ describe('xlsx edit sessions', () => {
                     desired: restoration.desired,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 2,
                     sourceRowEnd: 2,
                     sourceColumnStart: 0,
@@ -7622,7 +7848,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestRestoreSavedRows',
             requestId: 'invalidated-lease-restore-retry',
             editSessionId: restoration.restoreSession,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
         });
@@ -7650,7 +7876,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -7660,7 +7886,7 @@ describe('xlsx edit sessions', () => {
                     desired: restoration.desired,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 2,
                     sourceRowEnd: 2,
                     sourceColumnStart: 0,
@@ -7761,7 +7987,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -7771,7 +7997,7 @@ describe('xlsx edit sessions', () => {
                     desired: restoration.desired,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 2,
                     sourceRowEnd: 2,
                     sourceColumnStart: 0,
@@ -7796,7 +8022,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestRestoreSavedRows',
             requestId: 'undelivered-lease-restore-retry',
             editSessionId: restoration.restoreSession,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
         });
@@ -7814,7 +8040,7 @@ describe('xlsx edit sessions', () => {
         // The host validates against the file it has observed, so wait for the
         // post-save reload that observes the saved row.
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened);
-        const people = { sheetIndex: 0, sheetName: 'People', worksheetId: '1' };
+        const people = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
         const validate = async (request_id: string) => {
             const session = await request_edit_session_when_available(panel, `${request_id}-edit`);
             await panel.__receive({
@@ -7875,7 +8101,7 @@ describe('xlsx edit sessions', () => {
             requestId: 'missing-sheet-visit-inventory',
             sheetIndex: 1,
             sheetName: 'Inventory',
-            worksheetId: '2',
+            worksheetId: worksheet_identity_key('2', 'Inventory'),
         });
         expect(latest_edit_session(panel)?.editSessionId).toBe(restoration.restoreSession);
         await panel.__receive({
@@ -7883,7 +8109,7 @@ describe('xlsx edit sessions', () => {
             authorities: [{
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 appendHistoryIds: [restoration.assignment.pendingRowId],
                 pendingRowIds: [],
             }],
@@ -7907,7 +8133,7 @@ describe('xlsx edit sessions', () => {
             editSessionId: restoration.restoreSession,
             // The history target still carries People's old index. Its stable
             // worksheet ID is authoritative after the sheet returns at index 1.
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
         });
@@ -7928,7 +8154,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-two-for-restore',
             editSessionId: append_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: initial.sourceGeneration,
             count: 2,
         });
@@ -8006,7 +8232,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestRestoreSavedRows',
             requestId: 'restore-two-row-batch',
             editSessionId: restore_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: restored_source.sourceGeneration,
             appendHistoryIds: admission.rowIds!,
         });
@@ -8032,7 +8258,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 ...basis_only,
             },
@@ -8070,7 +8296,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -8080,7 +8306,7 @@ describe('xlsx edit sessions', () => {
                     desired: basis_only,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 2,
                     sourceRowEnd: 2,
                     sourceColumnStart: 0,
@@ -8128,7 +8354,7 @@ describe('xlsx edit sessions', () => {
         const changes = {
             sheetIndex: 0,
             sheetName: 'People',
-            worksheetId: '1',
+            worksheetId: worksheet_identity_key('1', 'People'),
             cells: {},
             formatTemplates: restored_templates,
             appendedRows: restored_rows,
@@ -8161,7 +8387,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestRestoreSavedRows',
             requestId: 'restore-two-row-batch-retry',
             editSessionId: restore_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: restored_source.sourceGeneration,
             appendHistoryIds: admission.rowIds!,
         });
@@ -8181,7 +8407,7 @@ describe('xlsx edit sessions', () => {
                 rowAdmissionRequestIds: ['restore-two-row-batch-retry'],
                 cells: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRow: 0,
                     sourceColumn: 0,
                     overlay: { kind: 'absent' },
@@ -8189,7 +8415,7 @@ describe('xlsx edit sessions', () => {
                 highlights: [],
                 structures: [{
                     ordinal: 0,
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     expected: {
                         formatTemplates: [],
                         appendedRows: [],
@@ -8199,7 +8425,7 @@ describe('xlsx edit sessions', () => {
                     desired: accepted_changes,
                 }],
                 focus: {
-                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+                    worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
                     sourceRowStart: 0,
                     sourceRowEnd: 0,
                     sourceColumnStart: 0,
@@ -8282,7 +8508,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [],
                 appendedRows: [],
@@ -8302,7 +8528,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestRestoreSavedRows',
             requestId: 'restore-two-row-batch-again',
             editSessionId: restore_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: admission.rowIds!,
         });
@@ -8366,7 +8592,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-for-history',
             editSessionId: first_session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: snapshot.sourceGeneration,
             count: 1,
         });
@@ -8393,7 +8619,7 @@ describe('xlsx edit sessions', () => {
             authorities: [{
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 appendHistoryIds: [],
                 pendingRowIds: [row.id],
             }],
@@ -8406,7 +8632,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [],
                 appendedRows: [],
@@ -8433,7 +8659,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [row],
@@ -8461,7 +8687,7 @@ describe('xlsx edit sessions', () => {
      */
     async function header_change_through_reshaping_reload(
         reshape: (zip: Uint8Array) => Uint8Array,
-        moved: { sheetIndex: number; sheetName: string; sheetNames: string[] },
+        moved: { sheetIndex: number; sheetName: string; sheetNames: string[]; parked?: boolean },
         initial_state: PerFileState = {},
     ) {
         const state = versioned_state_store(initial_state);
@@ -8484,7 +8710,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-header',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             count: 1,
         });
@@ -8515,7 +8741,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: {},
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [appended_row],
@@ -8561,14 +8787,30 @@ describe('xlsx edit sessions', () => {
         expect(recovered.commandResult?.outcome).toBe('recovered');
         expect(sheet_names(panel)).toEqual(moved.sheetNames);
         const committed = state.get_state(file_path).pendingEdits!
-            .find((slot) => slot?.worksheetId === '1')!;
+            .find((slot) => slot?.worksheetId === worksheet_identity_key('1', 'People'))!;
         expect(committed.appendBasis).toBeDefined();
         expect(committed.appendBasis!.schemaFingerprint)
             .not.toBe(admission.appendBasis!.schemaFingerprint);
         // The renderer publishes the basis the adopted snapshot gave it.
         const adopted = recovered.state!.pendingEdits!
-            .find((slot) => slot?.worksheetId === '1')!;
+            .find((slot) => slot?.worksheetId === worksheet_identity_key('1', 'People'))!;
         expect(adopted.appendBasis).toBeDefined();
+        if (moved.parked) {
+            // A renamed worksheet is a different worksheet now: the ledger stays
+            // parked under People, durable, and no other sheet takes it.
+            expect(JSON.stringify(committed)).toContain(appended_row.id);
+            const durable = state.get_state(file_path).pendingEdits ?? [];
+            expect(durable.some((slot) => slot?.sheetName === moved.sheetName)).toBe(false);
+            const renamed_index = sheet_names(panel).indexOf(moved.sheetName);
+            const renamed = recovered.meta.sheets[renamed_index];
+            expect(pending_changes_for_sheet(
+                recovered.state!.pendingEdits,
+                renamed_index,
+                renamed.name,
+                renamed.worksheetId,
+            )).toBeUndefined();
+            return;
+        }
         await panel.__receive({
             type: 'snapshotApplied',
             identity: recovered.identity,
@@ -8583,7 +8825,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: moved.sheetIndex,
                 sheetName: moved.sheetName,
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: { '1:0': { value: 'Alicia', base: 'Alice' } },
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [appended_row],
@@ -8608,22 +8850,21 @@ describe('xlsx edit sessions', () => {
         });
     });
 
-    it('moves the append ledger of the worksheet whose header changed when a fallback reload renames it', async () => {
-        // Found by its worksheet ID, not by the name the request carried. The
-        // remembered override keeps the renamed sheet's header off.
+    it('parks the append ledger of the worksheet whose header changed when a fallback reload renames it', async () => {
+        // Worksheet identity is the sheetId and the name together, because
+        // another writer can hand the sheetId to a different sheet. A rename is
+        // therefore a different worksheet, and the ledger waits under People.
         await header_change_through_reshaping_reload(
             (zip) => rewrite_workbook_xml(zip, (xml) => xml.replace('name="People"', 'name="Renamed"')),
-            { sheetIndex: 0, sheetName: 'Renamed', sheetNames: ['Renamed', 'Inventory'] },
+            { sheetIndex: 0, sheetName: 'Renamed', sheetNames: ['Renamed', 'Inventory'], parked: true },
             { excelFirstRowHeaders: { Renamed: 'off' } },
         );
     });
 
-    it('moves the append ledger to the adopted basis when a fallback reload renames the sheet and its header comes back', async () => {
-        // No override follows the new name, so the reloaded sheet detects its
-        // header again and the adoption reconciles the append basis to it.
+    it('parks the append ledger when a fallback reload renames the sheet and its header comes back', async () => {
         await header_change_through_reshaping_reload(
             (zip) => rewrite_workbook_xml(zip, (xml) => xml.replace('name="People"', 'name="Renamed"')),
-            { sheetIndex: 0, sheetName: 'Renamed', sheetNames: ['Renamed', 'Inventory'] },
+            { sheetIndex: 0, sheetName: 'Renamed', sheetNames: ['Renamed', 'Inventory'], parked: true },
         );
     });
 
@@ -8690,7 +8931,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells: { '1:0': { value: 'Alicia', base: 'Alice' } },
                 formatTemplates: [],
                 appendedRows: [],
@@ -8750,7 +8991,7 @@ describe('xlsx edit sessions', () => {
             type: 'requestAppendRows',
             requestId: 'append-before-failed-save',
             editSessionId: session,
-            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: '1' },
+            worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             count: 1,
         });
@@ -8790,7 +9031,7 @@ describe('xlsx edit sessions', () => {
             changes: {
                 sheetIndex: 0,
                 sheetName: 'People',
-                worksheetId: '1',
+                worksheetId: worksheet_identity_key('1', 'People'),
                 cells,
                 ...structural,
             },
@@ -8861,8 +9102,8 @@ describe('xlsx edit sessions', () => {
         type Admission = Extract<import('../types').HostMessage, { type: 'appendRowsResult' }>;
         type Prepared = Extract<import('../types').HostMessage, { type: 'historyReplayPrepared' }>;
         type Committed = Extract<import('../types').HostMessage, { type: 'historyReplayCommitted' }>;
-        const PEOPLE = { sheetIndex: 0, sheetName: 'People', worksheetId: '1' };
-        const INVENTORY = { sheetIndex: 1, sheetName: 'Inventory', worksheetId: '2' };
+        const PEOPLE = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+        const INVENTORY = { sheetIndex: 1, sheetName: 'Inventory', worksheetId: worksheet_identity_key('2', 'Inventory') };
         const EMPTY: Slot = { formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [] };
 
         function reply<T extends { type: string }>(

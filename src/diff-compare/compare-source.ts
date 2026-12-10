@@ -55,8 +55,8 @@ function pair_first_sheets(
 }
 
 /**
- * Pair worksheets positionally-independently: by stable `worksheetId` when both
- * sides expose one, otherwise by exact name. Each original sheet is consumed at
+ * Pair worksheets positionally-independently: by exact `worksheetId` first,
+ * then by exact name. Each original sheet is consumed at
  * most once. Modified-only sheets are `added`; original-only sheets `deleted`.
  *
  * One exception, for comparing a delimited file against a workbook: a CSV or
@@ -99,19 +99,18 @@ export function pair_sheets(
         return index;
     };
 
+    // Exact identity first, across every sheet, so a name pairing below can't
+    // take a sheet that another one names by identity. XLSX identity is the
+    // sheetId and the name together, which another writer's renumbering can
+    // change without the sheet changing; then the unique name still pairs it.
+    const matched = new Map<number, number>();
+    modified.sheets.forEach((sheet, modified_index) => {
+        if (sheet.worksheetId === undefined) return;
+        const original_index = claim(by_worksheet_id.get(sheet.worksheetId));
+        if (original_index !== undefined) matched.set(modified_index, original_index);
+    });
     const pairings: SheetPairing[] = modified.sheets.map((sheet, modified_index) => {
-        // Name fallback only when identity is genuinely unknown: two sheets that
-        // both expose stable worksheetIds that differ are different sheets, and a
-        // shared name must not glue them into a bogus cell diff.
-        const name_candidate = by_name.get(sheet.name);
-        const name_conflicts = sheet.worksheetId !== undefined
-            && name_candidate !== undefined
-            && original.sheets[name_candidate].worksheetId !== undefined;
-        const original_index = claim(
-            sheet.worksheetId !== undefined
-                ? by_worksheet_id.get(sheet.worksheetId)
-                : undefined,
-        ) ?? (name_conflicts ? undefined : claim(name_candidate));
+        const original_index = matched.get(modified_index) ?? claim(by_name.get(sheet.name));
         return original_index === undefined
             ? { status: 'added', name: sheet.name, modifiedIndex: modified_index }
             : {

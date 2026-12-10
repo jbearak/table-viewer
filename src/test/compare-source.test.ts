@@ -6,6 +6,8 @@ import {
 } from '../diff-compare/compare-source';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { FixtureSource } from './helpers/fixture-source';
+import { worksheet_identity_key } from '../types';
+import type { WorkbookMeta } from '../data-source/interface';
 
 const single = (rows: string[][]): FixtureSource =>
     new FixtureSource([{ name: 'Sheet1', rows }]);
@@ -49,17 +51,52 @@ describe('pair_sheets', () => {
         ]);
     });
 
-    it('does not glue two different worksheetIds together by shared name', () => {
+    it('pairs two different worksheetIds by their shared name', () => {
         const original = new FixtureSource([
             { name: 'Kept', worksheetId: 'w2', rows: [] },
         ]).meta();
         const modified = new FixtureSource([
             { name: 'Kept', worksheetId: 'w3', rows: [] },
         ]).meta();
+        // Names are unique within a workbook, so the name is unambiguous once no
+        // sheet claims either side by identity.
         expect(pair_sheets(original, modified)).toEqual([
-            { status: 'added', name: 'Kept', modifiedIndex: 0 },
-            { status: 'deleted', name: 'Kept', originalIndex: 0 },
+            { status: 'matched', name: 'Kept', modifiedIndex: 0, originalIndex: 0 },
         ]);
+    });
+
+    describe('after a writer that renumbers sheetId', () => {
+        // openpyxl writes sheetId as position + 1, and the reader's identity is
+        // the sheetId and the name together, so these sheets keep only their
+        // names. Pairing by the bare ID reported Sales's values as Costs's.
+        const id = worksheet_identity_key;
+        const meta = (sheets: Array<[string, string]>) => new FixtureSource(
+            sheets.map(([sheet_id, name]) => ({ name, worksheetId: id(sheet_id, name), rows: [] })),
+        ).meta();
+        const pairs = (original: WorkbookMeta, modified: WorkbookMeta) =>
+            pair_sheets(original, modified).map((pairing) => pairing.status === 'matched'
+                ? `${original.sheets[pairing.originalIndex].name}=${modified.sheets[pairing.modifiedIndex].name}`
+                : `${pairing.status}:${pairing.name}`).sort();
+        const two = meta([['1', 'Sales'], ['2', 'Costs']]);
+
+        it('pairs a reorder by name, both ways', () => {
+            const reordered = meta([['1', 'Costs'], ['2', 'Sales']]);
+            expect(pairs(two, reordered)).toEqual(['Costs=Costs', 'Sales=Sales']);
+            expect(pairs(reordered, two)).toEqual(['Costs=Costs', 'Sales=Sales']);
+        });
+
+        it('pairs around a sheet inserted in front, both ways', () => {
+            const inserted = meta([['1', 'New'], ['2', 'Sales'], ['3', 'Costs']]);
+            expect(pairs(two, inserted)).toEqual(['Costs=Costs', 'Sales=Sales', 'added:New']);
+            expect(pairs(inserted, two)).toEqual(['Costs=Costs', 'Sales=Sales', 'deleted:New']);
+        });
+
+        it('pairs around a deleted first sheet, both ways', () => {
+            const three = meta([['1', 'Sales'], ['2', 'Costs'], ['3', 'Notes']]);
+            const deleted = meta([['1', 'Costs'], ['2', 'Notes']]);
+            expect(pairs(three, deleted)).toEqual(['Costs=Costs', 'Notes=Notes', 'deleted:Sales']);
+            expect(pairs(deleted, three)).toEqual(['Costs=Costs', 'Notes=Notes', 'added:Sales']);
+        });
     });
 
     it('pairs a lone unnamed sheet with the workbook\u2019s first', () => {

@@ -289,6 +289,7 @@ import {
     delimited_records_of,
     type DelimitedColumnWriter,
     is_delimited_prefix_growth,
+    is_parked_structural_payload,
     rebase_row_layout_on_growth,
     structural_bases_equal,
     prospective_transform_schema,
@@ -409,6 +410,34 @@ function conflicts_after_publication(
 
 /** Admission's refusal for an edit-session phase that ends on its own. */
 const EDIT_SESSION_WORK_FINISHING_MESSAGE = 'Finishing edit-session work; try again in a moment.';
+
+/** The renderer's own refusal for a Save while a worksheet's draft is parked. */
+const PARKED_DRAFT_SAVE_MESSAGE =
+    'A worksheet containing unsaved edits was removed, renamed, or renumbered by another program, '
+    + 'or its edits could not be carried over from an earlier version. '
+    + "Discard the workbook edit session to continue, or, if another program changed the workbook, restore the version that still has that worksheet.";
+
+/**
+ * Whether a durable draft is parked: tagged for a worksheet this workbook
+ * doesn't have (renamed, renumbered or removed elsewhere), so it shows on no
+ * sheet until that worksheet returns. A draft tagged for a live worksheet is
+ * not: restoring can't help a displaced duplicate, and the save's clear path
+ * leaves it alone. Nor is a parked structural payload from an interrupted
+ * save, or a legacy untagged slot, which seats by position. With no sheets
+ * known nothing can be judged, so nothing counts as parked.
+ */
+export function has_parked_pending_drafts(
+    pending: PerFileState['pendingEdits'],
+    sheets: readonly WorksheetIdentityInput[],
+): boolean {
+    if (sheets.length === 0) return false;
+    const lookup = worksheet_target_lookup(sheets);
+    return !!pending?.some((slot) => slot !== undefined
+        && !is_parked_structural_payload(slot)
+        && (slot.sheetName !== undefined || slot.worksheetId !== undefined)
+        && has_any_pending_edits([slot])
+        && lookup({ sheetIndex: 0, sheetName: slot.sheetName, worksheetId: slot.worksheetId }) === undefined);
+}
 
 const UNRESOLVED_STRUCTURAL_SAVE_EDIT_MESSAGE =
     "Choose whether your last save finished before editing this file.";
@@ -2516,6 +2545,18 @@ export function plan_csv_save(
         throw new Error(
             'Cannot save this file: it is not UTF-8 text, and saving would replace '
             + 'every character Table Viewer could not read. The file was left unchanged.',
+        );
+    }
+    // A field whose opening quote never closes runs to the end of the file.
+    // The header line and untouched rows are written back from their parsed
+    // text, so a save would either copy the open quote through, swallowing
+    // every row written after it into that field, or drop or close the quote
+    // and silently rewrite a record nobody edited. Refuse rather than guess.
+    if (src instanceof CsvDataSource && src.endsInsideQuotedField) {
+        throw new Error(
+            'Cannot save this file: it ends inside a quoted field that is never closed, '
+            + 'so saving would either swallow new rows into that field or rewrite it. '
+            + 'Add the missing closing quote in a text editor first. The file was left unchanged.',
         );
     }
     const { edits, wanted_bases, structural_changes } = input.worksheets[0];
@@ -5541,6 +5582,13 @@ export function attach_viewer(
                 const slot = projected[sheet_index];
                 const sheet = next.meta().sheets[sheet_index];
                 if (!slot || !sheet) continue;
+                // A parked slot sits at whatever index was free, under another
+                // worksheet. Its basis describes its own worksheet, so judging
+                // it against this one would write conflicts into a draft that
+                // isn't this sheet's.
+                if (!pending_changes_for_sheet(projected, sheet_index, sheet.name, sheet.worksheetId)) {
+                    continue;
+                }
                 const structural = own_pending_structural_changes(slot);
                 const basis = structural.appendBasis;
                 // Inserted rows share the append basis their admission issued,
@@ -5809,12 +5857,25 @@ export function attach_viewer(
         }
         if (projected && file_format.id === 'xlsx') {
             let next_slots: typeof projected | undefined;
+            // Only a slot seated on the worksheet at its index speaks for that
+            // worksheet. A parked one sits on another sheet's index, and its
+            // formulas or band would be read against the wrong worksheet.
+            const seated_slots = projected;
+            const seated = (index: number): boolean => {
+                const sheet = next.meta().sheets[index];
+                return sheet !== undefined && pending_changes_for_sheet(
+                    seated_slots,
+                    index,
+                    sheet.name,
+                    sheet.worksheetId,
+                ) !== undefined;
+            };
             for (let formula_index = 0; formula_index < projected.length; formula_index += 1) {
                 const slot = projected[formula_index];
-                if (!slot) continue;
+                if (!slot || !seated(formula_index)) continue;
                 const formula_structural = own_pending_structural_changes(slot);
                 const formula_cells = projected.flatMap((target_slot, target_index) =>
-                    target_slot
+                    target_slot && seated(target_index)
                         ? pending_formula_cells_referencing_provisional_rows(
                             formula_structural,
                             slot.cells,
@@ -13187,6 +13248,15 @@ export function attach_viewer(
             await pending_edit_writes.catch(() => {});
             await save_append_authority.ready;
             if (!save_may_continue(operation)) return;
+            // The renderer refuses Save while it holds a parked store. A draft
+            // parked durably before this window opened has no store there, so
+            // the same refusal is made here.
+            const durable_state = (await read_file_state(false)).state as PerFileState;
+            if (!save_may_continue(operation)) return;
+            if (has_parked_pending_drafts(durable_state.pendingEdits, src.meta().sheets)) {
+                finish_save_failure(operation, PARKED_DRAFT_SAVE_MESSAGE);
+                return;
+            }
             if (identity.worksheets.some((worksheet, index) => (
                 worksheet.structuralChanges !== undefined
                 && !save_structural_claim_is_authorized(

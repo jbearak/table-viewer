@@ -9,8 +9,15 @@ import {
     stringify_stored_per_file_state,
     with_pending_changes_for_sheet,
     with_pending_edits_for_sheet,
+    worksheet_identity_key,
 } from '../types';
 import type { PerFileState } from '../types';
+import { has_parked_pending_drafts } from '../viewer-controller';
+import {
+    MAX_PENDING_CHANGES_ENCODED_BYTES,
+    own_pending_formula_reference_bases,
+    own_pending_structural_changes,
+} from '../pending-changes';
 
 const entry = (value: string, base = '') => ({ value, base });
 
@@ -191,7 +198,7 @@ describe('decode_stored_per_file_state — pendingEdits migration', () => {
             activeSheetIndex: 2,
             pendingEdits: [{
                 sheetName: 'S',
-                worksheetId: '7',
+                worksheetId: worksheet_identity_key('7', 'S'),
                 cells: { '1:2': entry('v', 'b') },
             }],
         };
@@ -611,5 +618,245 @@ describe('reconcile_pending_edit_sheets', () => {
 
     it('passes an absent leaf through', () => {
         expect(reconcile_pending_edit_sheets(undefined, ['A'])).toBeUndefined();
+    });
+});
+
+// openpyxl and pandas write `sheetId` as the sheet's position + 1, so after
+// they reorder or insert a sheet, each ID names a different worksheet. The
+// reader's identity is the sheetId and the name together (see parse-xlsx).
+describe('sheetId renumbered by another writer', () => {
+    const id = worksheet_identity_key;
+    const reordered = [
+        { name: 'Costs', worksheetId: id('1', 'Costs') },
+        { name: 'Sales', worksheetId: id('2', 'Sales') },
+    ];
+
+    it('does not attach a durable draft to the sheet that took its ID after a reorder', () => {
+        const pending: PerFileState['pendingEdits'] = [{
+            sheetName: 'Sales',
+            worksheetId: id('1', 'Sales'),
+            cells: { '1:0': entry('Feb', 'Jan') },
+        }];
+        const reconciled = reconcile_pending_edit_sheets(pending, reordered);
+        reordered.forEach((sheet, index) => {
+            expect(pending_changes_for_sheet(reconciled, index, sheet.name, sheet.worksheetId))
+                .toBeUndefined();
+        });
+        expect(JSON.stringify(reconciled)).toContain('Feb');
+    });
+
+    it('does not shift durable drafts onto other sheets when a sheet is inserted in front', () => {
+        const pending: PerFileState['pendingEdits'] = [
+            { sheetName: 'Sales', worksheetId: id('1', 'Sales'), cells: { '1:0': entry('sales draft', 'Jan') } },
+            { sheetName: 'Costs', worksheetId: id('2', 'Costs'), cells: { '1:0': entry('costs draft', 'Jan') } },
+        ];
+        const regenerated = [
+            { name: 'New', worksheetId: id('1', 'New') },
+            { name: 'Sales', worksheetId: id('2', 'Sales') },
+            { name: 'Costs', worksheetId: id('3', 'Costs') },
+        ];
+        const reconciled = reconcile_pending_edit_sheets(pending, regenerated);
+        regenerated.forEach((sheet, index) => {
+            expect(pending_changes_for_sheet(reconciled, index, sheet.name, sheet.worksheetId))
+                .toBeUndefined();
+        });
+        expect(sheet_index_with_pending_edits(reconciled, regenerated)).toBeUndefined();
+        expect(JSON.stringify(reconciled)).toContain('sales draft');
+        expect(JSON.stringify(reconciled)).toContain('costs draft');
+    });
+});
+
+describe('drafts stored before worksheet identity carried the name', () => {
+    it('migrates a bare sheetId to the sheetId-and-name identity on decode', () => {
+        const basis = {
+            targetSheetIndex: 1,
+            targetSheetName: 'Costs',
+            targetWorksheetId: '2',
+            provisionalStartRow: 3,
+            provisionalRowCount: 1,
+        };
+        const decoded = decoded_edits({
+            pendingEdits: [{
+                sheetName: 'Sales',
+                worksheetId: '1',
+                cells: { '1:0': { ...entry('=Costs!A4', 'Jan'), formulaReferenceBases: [basis] } },
+            }],
+        });
+        expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', 'Sales'));
+        const cell = decoded![0]!.cells['1:0'] as { formulaReferenceBases?: unknown };
+        expect(cell.formulaReferenceBases).toEqual([{
+            ...basis,
+            targetWorksheetId: worksheet_identity_key('2', 'Costs'),
+        }]);
+    });
+
+    it('migrates formulas in Pending Column cells', () => {
+        const decoded = decoded_edits({
+            pendingEdits: {
+                version: 2,
+                sheets: [{
+                    sheetName: 'Sales',
+                    worksheetId: '1',
+                    cells: {},
+                    columnLayout: {
+                        columns: [{ kind: 'source', sourceColumn: 0 }, { kind: 'pending', pendingColumnId: 'col' }],
+                        removedSourceColumns: [],
+                        discardedPendingColumns: [],
+                    },
+                    pendingColumns: [{
+                        id: 'col',
+                        header: 'New',
+                        cells: {
+                            's:1': {
+                                value: '=Costs!A1',
+                                formulaReferenceBases: [{
+                                    targetSheetIndex: 1,
+                                    targetSheetName: 'Costs',
+                                    targetWorksheetId: '2',
+                                    provisionalStartRow: 3,
+                                    provisionalRowCount: 1,
+                                }],
+                            },
+                        },
+                        format: { kind: 'none' },
+                        createdOrder: 1,
+                    }],
+                }],
+            },
+        });
+        const cell = decoded![0]!.pendingColumns![0].cells['s:1'];
+        expect(cell.formulaReferenceBases?.[0].targetWorksheetId)
+            .toBe(worksheet_identity_key('2', 'Costs'));
+    });
+
+    it('keeps a draft readable that fit the size bound before its identity grew', () => {
+        const name = 'N'.repeat(200);
+        const slot = (value: string) => ({
+            sheetName: name,
+            worksheetId: '1',
+            cells: { '1:0': entry(value, 'b') },
+            rowLayout: { runs: [{ kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        });
+        const fixed = JSON.stringify(slot('')).length;
+        const stored = slot('x'.repeat(MAX_PENDING_CHANGES_ENCODED_BYTES - fixed - 50));
+        expect(JSON.stringify(stored).length).toBeLessThan(MAX_PENDING_CHANGES_ENCODED_BYTES);
+        const decoded = decoded_edits({ pendingEdits: { version: 2, sheets: [stored] } });
+        expect(decoded![0]!.cells['1:0']).toEqual(stored.cells['1:0']);
+        // The decoded draft is one the rest of the state machinery accepts:
+        // it validates, serializes, and reads back the same.
+        expect(() => own_pending_structural_changes(decoded![0]!)).not.toThrow();
+        const json = stringify_stored_per_file_state({ pendingEdits: decoded } as never);
+        expect(decoded_edits(JSON.parse(json))).toEqual(decoded);
+    });
+
+    it('parks a near-bound draft whose formula identities would not fit, as stored', () => {
+        const name = 'N'.repeat(200);
+        const target = 'T'.repeat(400);
+        const slot = (value: string) => ({
+            sheetName: name,
+            worksheetId: '1',
+            cells: {
+                '1:0': entry(value, 'b'),
+                '2:0': {
+                    ...entry(`='${target}'!A1`, 'b'),
+                    formulaReferenceBases: [{
+                        targetSheetIndex: 1,
+                        targetSheetName: target,
+                        targetWorksheetId: '2',
+                        provisionalStartRow: 3,
+                        provisionalRowCount: 1,
+                    }],
+                },
+            },
+            rowLayout: { runs: [{ kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        });
+        const fixed = JSON.stringify(slot('')).length;
+        const stored = slot('x'.repeat(MAX_PENDING_CHANGES_ENCODED_BYTES - fixed - 300));
+        const decoded = decoded_edits({ pendingEdits: { version: 2, sheets: [stored] } });
+        // Migrating only the slot's own identity would leave its formulas naming
+        // bare sheetIds; the whole draft stays as stored instead, and parks.
+        expect(decoded![0]!.worksheetId).toBe('1');
+        expect(decoded![0]!.cells).toEqual(stored.cells);
+        expect(() => own_pending_structural_changes(decoded![0]!)).not.toThrow();
+    });
+
+    it('accepts the identity of a sheet whose name is as long as a name may be', () => {
+        const name = 'N'.repeat(32_767);
+        expect(own_pending_formula_reference_bases([{
+            targetSheetIndex: 0,
+            targetSheetName: name,
+            targetWorksheetId: worksheet_identity_key('1', name),
+            provisionalStartRow: 1,
+            provisionalRowCount: 1,
+        }])).toBeDefined();
+    });
+
+    it('leaves a current identity alone', () => {
+        const decoded = decoded_edits({
+            pendingEdits: [{
+                sheetName: 'Sales',
+                worksheetId: worksheet_identity_key('1', 'Sales'),
+                cells: { '1:0': entry('Feb', 'Jan') },
+            }],
+        });
+        expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', 'Sales'));
+    });
+
+    it('migrates the worksheet a stored Formula Anchor names', () => {
+        const decoded = decoded_edits({
+            pendingEdits: [{
+                sheetName: 'Sales',
+                worksheetId: '1',
+                cells: {
+                    '1:0': {
+                        ...entry('=Costs!A1', 'Jan'),
+                        formulaAnchors: {
+                            references: [{
+                                start: 1,
+                                end: 9,
+                                worksheet: { sheetIndex: 1, sheetName: 'Costs', worksheetId: '2' },
+                                corners: [{ row: { kind: 'fixed', row: 1 } }],
+                            }],
+                        },
+                    },
+                },
+            }],
+        });
+        const cell = decoded![0]!.cells['1:0'] as { formulaAnchors?: { references: Array<{ worksheet?: unknown }> } };
+        expect(cell.formulaAnchors?.references[0].worksheet).toEqual({
+            sheetIndex: 1,
+            sheetName: 'Costs',
+            worksheetId: worksheet_identity_key('2', 'Costs'),
+        });
+    });
+});
+
+describe('has_parked_pending_drafts', () => {
+    const id = worksheet_identity_key;
+    const sheets = [{ name: 'People', worksheetId: id('1', 'People') }, { name: 'Inventory', worksheetId: id('2', 'Inventory') }];
+
+    it('counts a draft tagged for a worksheet the workbook lacks', () => {
+        expect(has_parked_pending_drafts([
+            { sheetName: 'Gone', worksheetId: id('9', 'Gone'), cells: { '1:0': entry('x') } },
+        ], sheets)).toBe(true);
+    });
+
+    it('does not count a displaced duplicate tagged for a live worksheet', () => {
+        expect(has_parked_pending_drafts([
+            { sheetName: 'Inventory', cells: { '1:0': entry('loser') } },
+            { sheetName: 'Inventory', cells: { '1:0': entry('winner') } },
+        ], sheets)).toBe(false);
+    });
+
+    it('does not count seated or untagged single-sheet drafts', () => {
+        expect(has_parked_pending_drafts([{ sheetName: 'Sheet1', cells: { '0:0': entry('x') } }], [{ name: 'Sheet1' }]))
+            .toBe(false);
+        expect(has_parked_pending_drafts([{ cells: { '0:0': entry('x') } }], [{ name: 'Sheet1' }])).toBe(false);
+    });
+
+    it('judges nothing parked when no sheets are known', () => {
+        expect(has_parked_pending_drafts([
+            { sheetName: 'Gone', worksheetId: id('9', 'Gone'), cells: { '1:0': entry('x') } },
+        ], [])).toBe(false);
     });
 });

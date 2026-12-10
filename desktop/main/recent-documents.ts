@@ -60,6 +60,29 @@ function is_record(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Whether a value can stand in the list as a path: a non-empty absolute one.
+ *
+ * A relative path names a different file from every working directory, so a
+ * row holding one would open whatever file of that name sits in the cwd of
+ * the launch that clicks it, not the file that was opened. Entries like that
+ * (older builds stored Compare dialog input as typed) are dropped rather than
+ * resolved: the directory they were relative to was never recorded, and
+ * guessing the current one is exactly the wrong-file outcome.
+ */
+export function is_recent_path(
+    value: unknown,
+    path_api: Pick<typeof path, 'isAbsolute' | 'sep'> = path,
+): value is string {
+    if (typeof value !== 'string' || value === '' || !path_api.isAbsolute(value)) return false;
+    // Windows calls `\Reports\a.csv` absolute, but it is relative to the
+    // current drive, so it names a different file on another drive. Only a
+    // drive-qualified path or a UNC path with a server and a share names one
+    // file; `\\.\` and `\\?\` device paths are left out.
+    return path_api.sep !== '\\'
+        || /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?][\\/])[^\\/]+[\\/]+[^\\/]+)/.test(value);
+}
+
 /** Parse one stored entry, or reject it. Anything unrecognized is dropped
  *  rather than repaired: a Recent list is a convenience, and a malformed entry
  *  that survived into the UI would be a row that cannot be opened. */
@@ -68,13 +91,12 @@ function parse_entry(value: unknown): RecentEntry | undefined {
     const opened_at = value.openedAt;
     if (typeof opened_at !== 'number' || !Number.isFinite(opened_at)) return undefined;
     if (value.kind === 'file') {
-        return typeof value.path === 'string' && value.path !== ''
+        return is_recent_path(value.path)
             ? { kind: 'file', path: value.path, openedAt: opened_at }
             : undefined;
     }
     if (value.kind === 'comparison') {
-        return typeof value.originalPath === 'string' && value.originalPath !== ''
-            && typeof value.modifiedPath === 'string' && value.modifiedPath !== ''
+        return is_recent_path(value.originalPath) && is_recent_path(value.modifiedPath)
             ? {
                 kind: 'comparison',
                 originalPath: value.originalPath,
@@ -147,6 +169,10 @@ export function record_recent_entry(
     user_data_dir: string,
     entry: RecentEntry,
 ): RecentEntry[] {
+    // Refused rather than stored, for the reason `is_recent_path` gives. The
+    // read-back would drop it anyway; refusing here keeps it from pushing a
+    // usable entry off the end of the list on its way in.
+    if (!parse_entry(entry)) return read_recent_entries(user_data_dir);
     const key = identity(entry);
     const entries = [
         entry,

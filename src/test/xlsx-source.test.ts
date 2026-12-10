@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { worksheet_identity_key } from '../types';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { XlsxDataSource } from '../data-source/xlsx-source';
@@ -18,7 +19,7 @@ describe('XlsxDataSource', () => {
         expect(m.sheets.length).toBeGreaterThan(0);
         expect(m.sheets[0].rowCount).toBeGreaterThan(0);
         expect(m.sheets[0].columnCount).toBeGreaterThan(0);
-        expect(m.sheets[0].worksheetId).toBe('1');
+        expect(m.sheets[0].worksheetId).toBe(worksheet_identity_key('1', 'People'));
 
         const decorated = new ExcelHeaderDataSource(ds);
         expect(decorated.meta().sheets.map((sheet) => sheet.worksheetId))

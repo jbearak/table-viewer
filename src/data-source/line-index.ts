@@ -18,6 +18,14 @@ export interface LineIndex {
      * just to learn the sheet's shape.
      */
     fieldCountOf(r: number): number;
+    /**
+     * True when the text ends inside a quoted field that never closes (the
+     * whole file is `id,"note`, say). The parsers read such a field to the end
+     * of the text, but its bytes cannot be written back as they were read: a
+     * save would either copy the open quote through, swallowing whatever it
+     * writes after it, or close the field, changing bytes nobody edited.
+     */
+    endsInsideQuotedField: boolean;
 }
 
 /**
@@ -125,6 +133,7 @@ export function build_line_index(
         offsetOf: (r) => arr[retained(r, arr.length)],
         endOffsetOf: (r) => (r + 1 < row_count ? arr[retained(r + 1, arr.length)] : buf.length),
         fieldCountOf: (r) => counts[retained(r, counts.length)],
+        endsInsideQuotedField: in_quotes,
     };
 }
 

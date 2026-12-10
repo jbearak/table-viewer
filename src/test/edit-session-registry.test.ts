@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { create_edit_session_registry } from '../webview/edit-session-registry';
+import { worksheet_identity_key } from '../types';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES, type PendingStructuralChanges } from '../pending-changes';
 import { with_pending_column_widths } from '../webview/column-structure-model';
 
@@ -1215,5 +1216,32 @@ describe('edit session registry', () => {
         expect(clean.size()).toBe(1);
         // And the dirty store's edits survive the re-stamp.
         expect(dirty.get('0:0')).toEqual({ value: 'x', base: 'a' });
+    });
+});
+
+describe('sheetId renumbered by another writer', () => {
+    it('parks a store whose worksheet ID moved to a differently named sheet', () => {
+        // openpyxl moved Costs in front and renumbered: Costs is ID 1 now.
+        const { registry } = make_session_ref('s');
+        const sales = registry.for_sheet(0);
+        sales.commit('s', '1:0', { value: 'Feb', base: 'Jan' });
+
+        const id = worksheet_identity_key;
+        registry.reconcile_sheets(
+            [{ name: 'Sales', worksheetId: id('1', 'Sales') }, { name: 'Costs', worksheetId: id('2', 'Costs') }],
+            [{ name: 'Costs', worksheetId: id('1', 'Costs') }, { name: 'Sales', worksheetId: id('2', 'Sales') }],
+            (_target, store) => store.size() > 0,
+        );
+
+        const sheets = [{ name: 'Costs', worksheetId: id('1', 'Costs') }, { name: 'Sales', worksheetId: id('2', 'Sales') }];
+        const entries = [...registry.publication_entries(sheets)]
+            .filter(({ store }) => store.size() > 0);
+        expect(entries).toEqual([{
+            target: { sheetIndex: 0, sheetName: 'Sales', worksheetId: id('1', 'Sales') },
+            store: sales,
+            parked: true,
+        }]);
+        expect(registry.for_sheet(0)).not.toBe(sales);
+        expect(registry.for_sheet(1)).not.toBe(sales);
     });
 });

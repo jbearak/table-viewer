@@ -8,6 +8,7 @@ import {
     RECENT_DISPLAY_LIMIT,
     RECENT_HISTORY_LIMIT,
     clear_recent_entries,
+    is_recent_path,
     read_recent_entries,
     recent_documents_file_path,
     record_recent_entry,
@@ -103,6 +104,34 @@ describe('record_recent_entry', () => {
         const nested = path.join(user_data, 'missing', 'deeper');
         expect(record_recent_entry(nested, file('/a.csv', 1))).toHaveLength(1);
         expect(read_recent_entries(nested)).toHaveLength(1);
+    });
+});
+
+describe('relative paths', () => {
+    // A relative path names a different file from every other working
+    // directory. Stored, it would reopen whatever file of that name sits in the
+    // cwd of the launch that clicks the row, not the one that was opened.
+    it('refuses to record a comparison of relative paths', () => {
+        const entries = record_recent_entry(user_data, comparison('a.csv', 'b.csv', 1));
+        expect(entries).toEqual([]);
+        expect(read_recent_entries(user_data)).toEqual([]);
+    });
+
+    it('refuses to record a relative file, keeping what was there', () => {
+        record_recent_entry(user_data, file('/data/kept.csv', 1));
+        const entries = record_recent_entry(user_data, file('data/a.csv', 2));
+        expect(entries).toEqual([file('/data/kept.csv', 1)]);
+        expect(read_recent_entries(user_data)).toEqual([file('/data/kept.csv', 1)]);
+    });
+
+    it('drops relative entries already stored rather than resolving them', () => {
+        write_raw([
+            comparison('a.csv', 'b.csv', 4),
+            comparison('/a.csv', 'b.csv', 3),
+            file('./c.csv', 2),
+            comparison('/a.csv', '/b.csv', 1),
+        ]);
+        expect(read_recent_entries(user_data)).toEqual([comparison('/a.csv', '/b.csv', 1)]);
     });
 });
 
@@ -218,5 +247,31 @@ describe('clear_recent_entries', () => {
 
     it('is silent when there is nothing to clear', () => {
         expect(() => clear_recent_entries(user_data)).not.toThrow();
+    });
+});
+
+describe('is_recent_path on Windows', () => {
+    it('accepts only a drive-qualified or UNC path', () => {
+        expect(is_recent_path('C:\\Reports\\before.csv', path.win32)).toBe(true);
+        expect(is_recent_path('c:/Reports/before.csv', path.win32)).toBe(true);
+        expect(is_recent_path('\\\\server\\share\\before.csv', path.win32)).toBe(true);
+        // Absolute to path.win32, but relative to whichever drive is current.
+        expect(is_recent_path('\\Reports\\before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('/Reports/before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('C:Reports\\before.csv', path.win32)).toBe(false);
+        // A UNC path needs both a server and a share.
+        expect(is_recent_path('//before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('\\\\server\\\\share\\before.csv', path.win32)).toBe(true);
+        expect(is_recent_path('\\\\server//share/before.csv', path.win32)).toBe(true);
+        expect(is_recent_path('\\\\server\\\\', path.win32)).toBe(false);
+        expect(is_recent_path('\\\\server', path.win32)).toBe(false);
+        expect(is_recent_path('\\\\server\\', path.win32)).toBe(false);
+        // Device paths are not files a Recent row should reopen.
+        expect(is_recent_path('\\\\.\\C:\\before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('\\\\?\\C:\\before.csv', path.win32)).toBe(false);
+    });
+
+    it('still accepts a POSIX absolute path', () => {
+        expect(is_recent_path('/Users/a/before.csv', path.posix)).toBe(true);
     });
 });

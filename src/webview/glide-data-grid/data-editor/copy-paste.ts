@@ -7,6 +7,7 @@ import {
     BooleanIndeterminate,
 } from "../internal/data-grid/data-grid-types.js";
 import { translate_a1_formula } from "../../../xlsx-formula.js";
+import { MAX_HISTORY_ACTION_CELLS } from "../../../history-limits.js";
 
 export type ClipboardAction = "copy" | "cut";
 
@@ -250,14 +251,21 @@ function formatHtmlTextContent(text: string): string {
         .replace(/ {2,}/g, match => "<span> </span>".repeat(match.length));
 }
 
+// The HTML parser rewrites a literal CR (alone or before LF) to LF in both
+// text and attribute values, so a CR must travel as a character reference.
 function escapeHtmlText(text: string): string {
-    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\r/g, "&#13;");
 }
 
 function formatHtmlAttributeContent(attrText: string): string {
     // Escape all quotes, lt, gt, and other special characters
     return (
-        '"' + attrText.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + '"'
+        '"' + attrText
+            .replace(/&/g, "&amp;")
+            .replace(/"/g, "&quot;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/\r/g, "&#13;") + '"'
     );
 }
 
@@ -427,6 +435,16 @@ export interface CutSourceCell {
         | { readonly kind: "pending"; readonly pendingRowId: string };
 }
 
+// The copy encodes CR as &#13;, but a clipboard that sanitizes HTML (the
+// async Clipboard API parses and re-serializes it) writes the CR literally and
+// the next parse turns it into LF. Compare line endings loosely so such a cut
+// still matches its own source cells; the move then writes the cut's own
+// cells, not the clipboard's copy of them.
+function cutComparableValue(value: CellBuffer["rawValue"] | CellBuffer["formatted"] | undefined): string | undefined {
+    return JSON.stringify(value, (_key, item: unknown) =>
+        typeof item === "string" ? item.replace(/\r\n?/g, "\n") : item);
+}
+
 export function cutSourceCells(
     buffer: CopyBuffer,
     destinationSource: string | undefined,
@@ -457,10 +475,10 @@ export function cutSourceCells(
             const expected_metadata = expected?.clipboardData;
             if (expected === undefined || expected_metadata === undefined
                 || expected.format !== cell.format
-                || JSON.stringify(expected.rawValue) !== JSON.stringify(cell.rawValue)
-                || JSON.stringify(expected.formatted) !== JSON.stringify(cell.formatted)
+                || cutComparableValue(expected.rawValue) !== cutComparableValue(cell.rawValue)
+                || cutComparableValue(expected.formatted) !== cutComparableValue(cell.formatted)
                 || expected_metadata.source !== metadata.source
-                || expected_metadata.formula !== metadata.formula
+                || cutComparableValue(expected_metadata.formula) !== cutComparableValue(metadata.formula)
                 || expected_metadata.location[0] !== metadata.location[0]
                 || expected_metadata.location[1] !== metadata.location[1]
                 || expected_metadata.gridLocation[0] !== metadata.gridLocation[0]
@@ -503,6 +521,132 @@ export function copyBufferContainsCut(buffer: CopyBuffer): boolean {
     return buffer.some(row => row.some(cell => cell.clipboardData?.action === "cut"));
 }
 
+// HTML's own ceilings for spans (WHATWG table model).
+const MAX_HTML_COLSPAN = 1_000;
+const MAX_HTML_ROWSPAN = 65_534;
+// Spans let a few bytes of HTML ask for millions of blank cells. Past this
+// many synthesized blanks the HTML flavor is refused and the paste falls back
+// to text/plain, which every caller also reads.
+const MAX_SPAN_FILL_CELLS = MAX_HISTORY_ACTION_CELLS;
+
+function spanAttribute(cell: Element, name: string, max: number): number {
+    const parsed = Number.parseInt(cell.getAttribute(name) ?? "", 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, max) : 1;
+}
+
+function elementChildren(parent: Element): Element[] {
+    // A sibling walk instead of spreading `children` into a call: a section
+    // with hundreds of thousands of rows exceeds the engine's argument limit.
+    const children: Element[] = [];
+    for (let child = parent.firstElementChild; child !== null; child = child.nextElementSibling) {
+        children.push(child);
+    }
+    return children;
+}
+
+function childRows(group: Element): Element[] {
+    return elementChildren(group).filter(row => row.nodeName === "TR");
+}
+
+/**
+ * Row groups in the order a browser renders them: the first `thead` on top,
+ * the first `tfoot` at the bottom, and every other group (extra `thead` and
+ * `tfoot` elements render as bodies) in source order between.
+ */
+function renderedRowGroups(table: Element): Element[][] {
+    let head: Element[] | undefined;
+    let foot: Element[] | undefined;
+    const middle: Element[][] = [];
+    let looseRows: Element[] | undefined;
+    for (const child of elementChildren(table)) {
+        if (child.nodeName === "TR") {
+            // The HTML parser wraps loose rows in a tbody, but keep adjacent
+            // loose rows together as one group in case it did not.
+            if (looseRows === undefined) {
+                looseRows = [];
+                middle.push(looseRows);
+            }
+            looseRows.push(child);
+            continue;
+        }
+        looseRows = undefined;
+        if (child.nodeName === "THEAD" && head === undefined) head = childRows(child);
+        else if (child.nodeName === "TFOOT" && foot === undefined) foot = childRows(child);
+        else if (child.nodeName === "THEAD" || child.nodeName === "TBODY" || child.nodeName === "TFOOT") {
+            middle.push(childRows(child));
+        }
+    }
+    const groups: Element[][] = [];
+    if (head !== undefined) groups.push(head);
+    for (const group of middle) groups.push(group);
+    if (foot !== undefined) groups.push(foot);
+    return groups;
+}
+
+function decodeCell(el: HTMLTableCellElement): CellBuffer {
+    // be careful not to use innerText here as its behavior is not well defined for non DOM attached nodes
+    const clone: HTMLTableCellElement = el.cloneNode(true) as HTMLTableCellElement;
+
+    // Apple numbers seems to always wrap the cell in a p tag and a font tag. It also puts both <br> and \n
+    // linebreak markers in the code. This is both unneeded and causes issues with the paste code.
+    const firstTagIsPara = clone.children.length === 1 && clone.children[0].nodeName === "P";
+    const para = firstTagIsPara ? clone.children[0] : null;
+    const isAppleNumbers = para?.children.length === 1 && para.children[0].nodeName === "FONT";
+
+    const brs = clone.querySelectorAll("br");
+    for (const br of brs) {
+        br.replaceWith("\n");
+    }
+
+    const attributeValue = clone.getAttribute("gdg-raw-value");
+    const formatValue = (clone.getAttribute("gdg-format") ?? "string") as any; // fix me at some point
+    const clipboardData = decodedClipboardData(clone);
+    const withClipboardData = clipboardData === undefined ? {} : { clipboardData };
+    if (clone.querySelector("a") !== null) {
+        return {
+            // raw value is the href
+            rawValue: clone.querySelector("a")?.getAttribute("href") ?? "",
+            formatted: clone.textContent ?? "",
+            format: formatValue,
+            ...withClipboardData,
+        };
+    }
+    if (clone.querySelector("ol") !== null) {
+        const rawValues = [...clone.querySelectorAll("li")];
+        return {
+            rawValue: rawValues.map(x => x.getAttribute("gdg-raw-value") ?? ""),
+            formatted: rawValues.map(x => x.textContent ?? ""),
+            format: "string-array",
+            ...withClipboardData,
+        };
+    }
+    if (attributeValue !== null) {
+        return {
+            // getAttribute has already decoded the entities once; decoding
+            // again would turn a literal "&amp;" into "&".
+            rawValue: attributeValue,
+            formatted: clone.textContent ?? "",
+            format: formatValue,
+            ...withClipboardData,
+        };
+    }
+    let textContent = clone.textContent ?? "";
+    if (isAppleNumbers) {
+        // replace any newline not preceded by a newline
+        textContent = textContent.replace(/\n(?!\n)/g, "");
+    }
+    return {
+        rawValue: textContent,
+        formatted: textContent,
+        format: formatValue,
+        ...withClipboardData,
+    };
+}
+
+function coveredCell(): CellBuffer {
+    return { rawValue: "", formatted: "", format: "string" };
+}
+
 export function decodeHTML(html: string): CopyBuffer | undefined {
     // Fork change: parse into an inert document via DOMParser instead of
     // assigning clipboard HTML to a live element's innerHTML. The parsed
@@ -512,85 +656,58 @@ export function decodeHTML(html: string): CopyBuffer | undefined {
     const doc = new DOMParser().parseFromString(html.replace(/&nbsp;/g, " "), "text/html");
     const tableEl = doc.querySelector("table");
     if (tableEl === null) return undefined;
-    const walkEl: Element[] = [tableEl];
     const result: CellBuffer[][] = [];
-    let current: CellBuffer[] | undefined;
+    let fillBudget = MAX_SPAN_FILL_CELLS;
 
-    while (walkEl.length > 0) {
-        const el = walkEl.pop();
-
-        if (el === undefined) break;
-
-        if (el instanceof HTMLTableElement || el.nodeName === "TBODY") {
-            walkEl.push(...[...el.children].reverse());
-        } else if (el instanceof HTMLTableRowElement) {
-            if (current !== undefined) {
-                result.push(current);
-            }
-            current = [];
-            walkEl.push(...[...el.children].reverse());
-        } else if (el instanceof HTMLTableCellElement) {
-            // be careful not to use innerText here as its behavior is not well defined for non DOM attached nodes
-            const clone: HTMLTableCellElement = el.cloneNode(true) as HTMLTableCellElement;
-
-            // Apple numbers seems to always wrap the cell in a p tag and a font tag. It also puts both <br> and \n
-            // linebreak markers in the code. This is both unneeded and causes issues with the paste code.
-            const firstTagIsPara = clone.children.length === 1 && clone.children[0].nodeName === "P";
-            const para = firstTagIsPara ? clone.children[0] : null;
-            const isAppleNumbers = para?.children.length === 1 && para.children[0].nodeName === "FONT";
-
-            const brs = clone.querySelectorAll("br");
-            for (const br of brs) {
-                br.replaceWith("\n");
-            }
-
-            const attributeValue = clone.getAttribute("gdg-raw-value");
-            const formatValue = (clone.getAttribute("gdg-format") ?? "string") as any; // fix me at some point
-            const clipboardData = decodedClipboardData(clone);
-            if (clone.querySelector("a") !== null) {
-                current?.push({
-                    // raw value is the href
-                    rawValue: clone.querySelector("a")?.getAttribute("href") ?? "",
-                    formatted: clone.textContent ?? "",
-                    format: formatValue,
-                    ...(clipboardData === undefined ? {} : { clipboardData }),
-                });
-            } else if (clone.querySelector("ol") !== null) {
-                const rawValues = clone.querySelectorAll("li");
-                current?.push({
-                    rawValue: [...rawValues].map(x => x.getAttribute("gdg-raw-value") ?? ""),
-                    formatted: [...rawValues].map(x => x.textContent ?? ""),
-                    format: "string-array",
-                    ...(clipboardData === undefined ? {} : { clipboardData }),
-                });
-            } else if (attributeValue !== null) {
-                current?.push({
-                    // getAttribute has already decoded the entities once; decoding
-                    // again would turn a literal "&amp;" into "&".
-                    rawValue: attributeValue,
-                    formatted: clone.textContent ?? "",
-                    format: formatValue,
-                    ...(clipboardData === undefined ? {} : { clipboardData }),
-                });
-            } else {
-                let textContent = clone.textContent ?? "";
-                if (isAppleNumbers) {
-                    // replace any newline not preceded by a newline
-                    textContent = textContent.replace(/\n(?!\n)/g, "");
+    // Cells are placed on the table's slot grid, as a browser lays them out:
+    // a spanned cell's value sits at its top-left slot and every slot it
+    // covers becomes a blank, so Excel's merged cells (colspan + rowspan)
+    // keep later values in their own columns.
+    for (const rows of renderedRowGroups(tableEl)) {
+        // Spans never cross a row group: rowspan is clamped to the group's
+        // remaining rows (rowspan=0 runs to its end), so the row count stays
+        // bounded by real <tr> elements.
+        const groupEnd = result.length + rows.length;
+        // coveredUntil[x] is the first row index no longer covered at column x.
+        const coveredUntil: number[] = [];
+        for (const tr of rows) {
+            const y = result.length;
+            const row: CellBuffer[] = [];
+            const fill = (): boolean => {
+                if (fillBudget <= 0) return false;
+                fillBudget--;
+                row.push(coveredCell());
+                return true;
+            };
+            for (const el of elementChildren(tr)) {
+                if (!(el instanceof HTMLTableCellElement)) continue;
+                while ((coveredUntil[row.length] ?? 0) > y) {
+                    if (!fill()) return undefined;
                 }
-
-                current?.push({
-                    rawValue: textContent ?? "",
-                    formatted: textContent ?? "",
-                    format: formatValue,
-                    ...(clipboardData === undefined ? {} : { clipboardData }),
-                });
+                const x = row.length;
+                row.push(decodeCell(el));
+                const colspan = Math.max(1, spanAttribute(el, "colspan", MAX_HTML_COLSPAN));
+                const rowspanAttr = spanAttribute(el, "rowspan", MAX_HTML_ROWSPAN);
+                const rowspan = rowspanAttr === 0 ? groupEnd - y : Math.min(rowspanAttr, groupEnd - y);
+                for (let dx = 0; dx < colspan; dx++) {
+                    if (dx > 0 && !fill()) return undefined;
+                    if (rowspan > 1) {
+                        coveredUntil[x + dx] = Math.max(coveredUntil[x + dx] ?? 0, y + rowspan);
+                    }
+                }
             }
+            // A rowspan from an earlier row can cover slots past this row's
+            // own cells, such as a merged cell in the last column.
+            // Expired spans are dropped from the end first, so this scan
+            // stays proportional to the cells actually placed.
+            while (coveredUntil.length > row.length && (coveredUntil[coveredUntil.length - 1] ?? 0) <= y) {
+                coveredUntil.pop();
+            }
+            while (row.length < coveredUntil.length) {
+                if (!fill()) return undefined;
+            }
+            result.push(row);
         }
-    }
-
-    if (current !== undefined) {
-        result.push(current);
     }
 
     return result;

@@ -704,3 +704,190 @@ test("decode html attributes", () => {
         ],
     ]);
 });
+
+describe("decodeHTML table structure", () => {
+    const blank = makeCellBuffer("");
+    const texts = (decoded: ReturnType<typeof decodeHTML>) =>
+        decoded?.map(row => row.map(cell => cell.rawValue));
+
+    test("keeps header and footer rows in rendered order", () => {
+        const html = `<table>
+            <tfoot><tr><td>Total</td><td>3</td></tr></tfoot>
+            <thead><tr><th>Item</th><th>Qty</th></tr></thead>
+            <tbody><tr><td>Pens</td><td>3</td></tr></tbody>
+        </table>`;
+        expect(texts(decodeHTML(html))).toEqual([
+            ["Item", "Qty"],
+            ["Pens", "3"],
+            ["Total", "3"],
+        ]);
+    });
+
+    test("extra header and footer groups stay where they appear", () => {
+        const html = `<table>
+            <thead><tr><td>h1</td></tr></thead>
+            <tfoot><tr><td>f1</td></tr></tfoot>
+            <tbody><tr><td>b1</td></tr></tbody>
+            <thead><tr><td>h2</td></tr></thead>
+            <tfoot><tr><td>f2</td></tr></tfoot>
+            <tr><td>b2</td></tr>
+        </table>`;
+        expect(texts(decodeHTML(html))).toEqual([["h1"], ["b1"], ["h2"], ["f2"], ["b2"], ["f1"]]);
+    });
+
+    test("a rowspan cell keeps later cells in their columns", () => {
+        const html = `<table>
+            <tr><td rowspan="2">Sales</td><td>Mon</td><td>10</td></tr>
+            <tr><td>Tue</td><td>20</td></tr>
+        </table>`;
+        expect(decodeHTML(html)).toEqual([
+            [makeCellBuffer("Sales"), makeCellBuffer("Mon"), makeCellBuffer("10")],
+            [blank, makeCellBuffer("Tue"), makeCellBuffer("20")],
+        ]);
+    });
+
+    test("a colspan cell leaves blanks under its covered columns", () => {
+        const html = `<table>
+            <tr><td colspan="2">Q1</td><td>Q2</td></tr>
+            <tr><td>Jan</td><td>Feb</td><td>Apr</td></tr>
+        </table>`;
+        expect(decodeHTML(html)).toEqual([
+            [makeCellBuffer("Q1"), blank, makeCellBuffer("Q2")],
+            [makeCellBuffer("Jan"), makeCellBuffer("Feb"), makeCellBuffer("Apr")],
+        ]);
+    });
+
+    test("an Excel-style merged block covers both directions", () => {
+        const html = `<table>
+            <tr><td>a</td><td colspan="2" rowspan="2">M</td><td>b</td></tr>
+            <tr><td>c</td><td>d</td></tr>
+            <tr><td>e</td><td>f</td><td>g</td><td>h</td></tr>
+        </table>`;
+        expect(texts(decodeHTML(html))).toEqual([
+            ["a", "M", "", "b"],
+            ["c", "", "", "d"],
+            ["e", "f", "g", "h"],
+        ]);
+    });
+
+    test("a rowspan in the last column fills the covered slot after the row's own cells", () => {
+        const html = `<table>
+            <tr><td>a</td><td rowspan="3">R</td></tr>
+            <tr><td>b</td></tr>
+            <tr><td>c</td></tr>
+        </table>`;
+        expect(texts(decodeHTML(html))).toEqual([
+            ["a", "R"],
+            ["b", ""],
+            ["c", ""],
+        ]);
+    });
+
+    test("spans stop at their row group and rowspan=0 runs to its end", () => {
+        const html = `<table>
+            <thead><tr><td rowspan="5">H</td><td>x</td></tr></thead>
+            <tbody>
+                <tr><td rowspan="0">Z</td><td>1</td></tr>
+                <tr><td>2</td></tr>
+                <tr><td>3</td></tr>
+            </tbody>
+            <tfoot><tr><td>F</td><td>y</td></tr></tfoot>
+        </table>`;
+        expect(texts(decodeHTML(html))).toEqual([
+            ["H", "x"],
+            ["Z", "1"],
+            ["", "2"],
+            ["", "3"],
+            ["F", "y"],
+        ]);
+    });
+
+    test("colspan=0 counts as one column", () => {
+        const html = `<table><tr><td colspan="0">a</td><td>b</td></tr></table>`;
+        expect(texts(decodeHTML(html))).toEqual([["a", "b"]]);
+    });
+
+    test("spans that would synthesize too many blank cells fall back to plain text", () => {
+        const rows = "<tr><td colspan=\"1000\" rowspan=\"65534\">x</td></tr>".repeat(1_100);
+        expect(decodeHTML(`<table>${rows}</table>`)).toBeUndefined();
+    });
+
+    test("a huge colspan is clamped to the HTML maximum", () => {
+        const html = `<table><tr><td colspan="99999">a</td><td>b</td></tr></table>`;
+        const decoded = decodeHTML(html);
+        expect(decoded?.[0].length).toBe(1_001);
+        expect(decoded?.[0][1_000].rawValue).toBe("b");
+    });
+
+    test("decodes a tbody with 200,000 rows", () => {
+        const html = `<table><tbody>${"<tr><td>v</td></tr>".repeat(200_000)}</tbody></table>`;
+        const decoded = decodeHTML(html);
+        expect(decoded?.length).toBe(200_000);
+        expect(decoded?.[199_999][0].rawValue).toBe("v");
+    }, 120_000);
+
+    test("decodes a row with 200,000 cells", () => {
+        const html = `<table><tr>${"<td>v</td>".repeat(200_000)}</tr></table>`;
+        const decoded = decodeHTML(html);
+        expect(decoded?.[0].length).toBe(200_000);
+    }, 120_000);
+});
+
+describe("HTML copy keeps carriage returns", () => {
+    test.each(["first\r\nsecond", "first\rsecond", "\r", "a\r\rb"])("text %j", (text) => {
+        const cells = [[{
+            kind: GridCellKind.Text,
+            data: text,
+            displayData: text,
+            allowOverlay: true,
+        }]] as unknown as GridCell[][];
+        const cell = decodeHTML(getCopyBufferContents(cells, [0]).textHtml)?.[0][0];
+        expect(cell?.rawValue).toBe(text);
+        expect(cell?.formatted).toBe(text);
+    });
+
+    test("string-array and url cells", () => {
+        const cells = [[
+            {
+                kind: GridCellKind.Bubble,
+                data: ["x\r\ny", "z\r"],
+                allowOverlay: true,
+            },
+            {
+                kind: GridCellKind.Uri,
+                data: "https://example.com/a\rb",
+                displayData: "link\r\ntext",
+                allowOverlay: true,
+            },
+        ]] as unknown as GridCell[][];
+        const decoded = decodeHTML(getCopyBufferContents(cells, [0, 1]).textHtml);
+        expect(decoded?.[0][0].rawValue).toEqual(["x\r\ny", "z\r"]);
+        expect(decoded?.[0][0].formatted).toEqual(["x\r\ny", "z\r"]);
+        expect(decoded?.[0][1].formatted).toBe("link\r\ntext");
+        expect(decoded?.[0][1].rawValue).toBe("https://example.com/a\rb");
+    });
+});
+
+test("a cut still matches when the clipboard re-serialized its HTML and lost the CR", () => {
+    const operationId = "01234567-89ab-cdef";
+    const cells = [[{
+        kind: GridCellKind.Text,
+        data: "first\r\nsecond",
+        displayData: "first\r\nsecond",
+        allowOverlay: true,
+        clipboardData: {
+            source: "workbook-1/sheet-1",
+            location: [0, 0],
+            gridLocation: [0, 0],
+        },
+    }]] as unknown as GridCell[][];
+    const { textHtml } = getCopyBufferContents(cells, [0], "cut", operationId);
+    const expected = decodeHTML(textHtml);
+    // The async Clipboard API sanitizes HTML by parsing and serializing it,
+    // which writes the CR literally; parsing that again yields LF.
+    const reserialized = new DOMParser().parseFromString(textHtml, "text/html").body.innerHTML;
+    const pasted = decodeHTML(reserialized);
+    expect(pasted?.[0][0].rawValue).toBe("first\nsecond");
+    expect(cutSourceGridLocations(pasted!, "workbook-1/sheet-1", operationId, expected))
+        .toEqual([[0, 0]]);
+});

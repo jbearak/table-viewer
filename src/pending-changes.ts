@@ -170,7 +170,7 @@ export function own_pending_formula_reference_bases(
             || entry.targetSheetName.length > 32_767
             || (entry.targetWorksheetId !== undefined
                 && (typeof entry.targetWorksheetId !== 'string'
-                    || entry.targetWorksheetId.length > 32_767))
+                    || entry.targetWorksheetId.length > MAX_WORKSHEET_ID_LENGTH))
             || !Number.isSafeInteger(entry.provisionalStartRow)
             || (entry.provisionalStartRow as number) < 0
             || (entry.provisionalStartRow as number) >= MAX_PENDING_ROW_INDEX
@@ -192,6 +192,13 @@ export function own_pending_formula_reference_bases(
     return Object.freeze(owned as PendingFormulaReferenceBasis[]);
 }
 
+/**
+ * A worksheet identity holds the sheet's name and its sheetId (see
+ * `worksheet_identity_key`), so it can be longer than the 32,767-character
+ * name it carries.
+ */
+const MAX_WORKSHEET_ID_LENGTH = 2 * 32_767 + 64;
+
 /** Last 1-based row and column a formula reference can name (`.xlsx`). */
 const MAX_ANCHOR_ROW = 1_048_576;
 const MAX_ANCHOR_COLUMN = 16_384;
@@ -210,7 +217,7 @@ function own_anchor_worksheet(value: unknown): FormulaReferenceAnchor['worksheet
         || (value.sheetName !== undefined
             && (typeof value.sheetName !== 'string' || value.sheetName.length > 32_767))
         || (value.worksheetId !== undefined
-            && (typeof value.worksheetId !== 'string' || value.worksheetId.length > 32_767))
+            && (typeof value.worksheetId !== 'string' || value.worksheetId.length > MAX_WORKSHEET_ID_LENGTH))
     ) return undefined;
     return Object.freeze({
         sheetIndex: value.sheetIndex,
