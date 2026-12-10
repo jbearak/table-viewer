@@ -255,8 +255,19 @@ function setup_preview(
         clear_lockout(preview_lockout);
         for (const d of disposables) d.dispose();
         controller.dispose();
-        preview_drains.set(controller, start_preview_drain(controller));
+        const drain = start_preview_drain(controller);
+        preview_drains.set(controller, drain);
+        // Drop the controller once its work is done, so a closed preview's
+        // rows aren't held until deactivation. A failed drain stays for retry.
+        void drain.then(() => {
+            if (preview_drains.get(controller) === drain) preview_drains.delete(controller);
+        }, () => {});
     };
+}
+
+/** Closed previews whose controllers are still retained (for tests). */
+export function retained_csv_preview_count(): number {
+    return preview_drains.size;
 }
 
 /** Dispose the active preview (for extension deactivation). */

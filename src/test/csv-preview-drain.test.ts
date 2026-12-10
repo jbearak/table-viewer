@@ -18,6 +18,7 @@ vi.mock('../viewer-controller', () => ({
 import {
     dispose_csv_preview,
     drain_csv_previews,
+    retained_csv_preview_count,
     show_csv_preview,
 } from '../csv-preview';
 
@@ -50,5 +51,22 @@ describe('CSV preview teardown', () => {
 
         await expect(drain_csv_previews()).resolves.toBeUndefined();
         expect(drain).toHaveBeenCalledTimes(2);
+    });
+
+    it('releases a closed preview once its drain succeeds', async () => {
+        const drain = vi.fn().mockResolvedValue(undefined);
+        seams.controller = { dispose: vi.fn(), drain };
+
+        show_csv_preview(
+            vscode_mock.Uri.file('/tmp/data.csv') as unknown as vscode.Uri,
+            vscode_mock.Uri.file('/extension') as unknown as vscode.Uri,
+            {} as AuthorityFileStateStore,
+            vscode_mock.ViewColumn.Active as vscode.ViewColumn,
+        );
+        dispose_csv_preview();
+        expect(retained_csv_preview_count()).toBe(1);
+
+        await vi.waitFor(() => expect(retained_csv_preview_count()).toBe(0));
+        expect(drain).toHaveBeenCalledOnce();
     });
 });
