@@ -38,6 +38,20 @@ function is_xml_whitespace(code: number): boolean {
 
 /** The start of an exact attribute's quoted value, or -1 when it is absent. */
 function attr_value_start(tag: string, attr: string): number {
+    return scan_attributes(tag, (name_start, name_end) =>
+        name_end - name_start === attr.length && tag.startsWith(attr, name_start));
+}
+
+/**
+ * Lex an opening tag's attributes in order, calling `visit` with each name's
+ * span and the start of its quoted value. Returns that value start for the
+ * first attribute `visit` accepts, or -1 when none is accepted before the
+ * tag ends or a value never closes.
+ */
+function scan_attributes(
+    tag: string,
+    visit: (name_start: number, name_end: number, value_start: number) => boolean,
+): number {
     if (tag.charCodeAt(0) !== 0x3c) return -1; // `<`
 
     let i = tag.charCodeAt(1) === 0x2f ? 2 : 1; // `/`
@@ -84,15 +98,33 @@ function attr_value_start(tag: string, attr: string): number {
             continue;
         }
         const value_start = i + 1;
-        if (
-            name_end - name_start === attr.length
-            && tag.startsWith(attr, name_start)
-        ) return value_start;
+        if (visit(name_start, name_end, value_start)) return value_start;
         const value_end = tag.indexOf(quote, value_start);
         if (value_end === -1) return -1;
         i = value_end + 1;
     }
     return -1;
+}
+
+/**
+ * Every namespace declaration on one opening tag, by prefix (`''` for the
+ * default namespace), read in one pass. Each value is what `get_attr` returns
+ * for that declaration: the first occurrence, decoded, or null when its
+ * value never closes.
+ */
+export function namespace_declarations(tag: string): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    scan_attributes(tag, (name_start, name_end, value_start) => {
+        const name = tag.slice(name_start, name_end);
+        const prefix = name === 'xmlns' ? ''
+            : name.startsWith('xmlns:') && name.length > 6 ? name.slice(6) : null;
+        if (prefix !== null && !out.has(prefix)) {
+            const end = tag.indexOf(tag[value_start - 1], value_start);
+            out.set(prefix, end === -1 ? null : decode_xml(tag.slice(value_start, end)));
+        }
+        return false;
+    });
+    return out;
 }
 
 /** Read one exact attribute name from an opening tag.

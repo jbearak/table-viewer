@@ -11,6 +11,7 @@ import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
 import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
 import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
 import { ZipPackage } from '../zip-package';
+import { parse_relationships } from '../ooxml-relationships';
 
 const ROWS = `<row r="1">${cell('A1', 'name')}${cell('B1', 1)}</row>`
     + `<row r="2">${cell('A2', 2)}${cell('B2', 3)}</row>`;
@@ -126,6 +127,12 @@ describe('quadratic scans over malformed worksheets', () => {
         }, 2000);
     });
 
+    it('an empty xmlns: attribute does not stand in for the default namespace', () => {
+        const rels = '<Relationships xmlns:="urn:x" xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + '<Relationship Id="r1" Type="t" Target="x.xml"/></Relationships>';
+        expect([...parse_relationships(rels).keys()]).toEqual(['r1']);
+    });
+
     it('formulas in one cell read the owning cell tag once, prefixed or not', () => {
         for (const prefix of ['', 'x:']) {
             const xmlns = prefix === '' ? '' : ` xmlns:x="${MAIN}"`;
@@ -134,6 +141,21 @@ describe('quadratic scans over malformed worksheets', () => {
                 const raw = workbook(`<sheetData${xmlns}><row r="1"><${prefix}c r="A1"${padding}>${`<${prefix}f/>`.repeat(n)}<${prefix}v>1</${prefix}v></${prefix}c></row></sheetData>`);
                 return () => scan_xlsx_structural_support(raw);
             }, 600);
+        }
+    });
+
+    it('relationships inheriting the root namespace read the root tag once, under one prefix or many', () => {
+        const ns = 'http://schemas.openxmlformats.org/package/2006/relationships';
+        for (const many of [false, true]) {
+            expect_linear((n) => {
+                const prefix = (i: number): string => many ? `p${i}:` : '';
+                const declarations = many
+                    ? Array.from({ length: n }, (_, i) => ` xmlns:p${i}="${ns}"`).join('')
+                    : Array.from({ length: n }, (_, i) => ` a${i}="1"`).join('');
+                const rels = `<Relationships${declarations} xmlns="${ns}">${Array.from({ length: n }, (_, i) =>
+                    `<${prefix(i)}Relationship Id="r${i}" Type="t" Target="x${i}.xml"/>`).join('')}</Relationships>`;
+                return () => expect(parse_relationships(rels).size).toBe(n);
+            }, 1000);
         }
     });
 

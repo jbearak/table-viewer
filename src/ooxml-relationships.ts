@@ -6,7 +6,7 @@
  * their own scan because they also resolve targets against the package root.
  */
 
-import { get_attr } from './ooxml-xml';
+import { get_attr, namespace_declarations } from './ooxml-xml';
 import {
     direct_child_elements,
     find_first_element_by_local_name,
@@ -68,12 +68,15 @@ export function scan_relationships_document(
     const root_namespace = declared_root_namespace
         ?? (qname_prefix(root.name) === '' ? TRANSITIONAL_PACKAGE_RELATIONSHIPS_NS : null);
     if (!supported_relationships_namespace(root_namespace)) return undefined;
+    // The root's declarations, read once: re-lexing a long root tag for every
+    // child that inherits from it made the scan quadratic.
+    const root_bindings = namespace_declarations(root_open);
     const relationships = direct_child_elements(bytes, root.element).flatMap((child) => {
         if (child.name.slice(child.name.lastIndexOf(':') + 1) !== 'Relationship') return [];
         const open = opening_tag_text(bytes, child.element);
-        const attribute = namespace_attribute(qname_prefix(child.name));
-        const namespace = get_attr(open, attribute)
-            ?? get_attr(root_open, attribute)
+        const prefix = qname_prefix(child.name);
+        const namespace = get_attr(open, namespace_attribute(prefix))
+            ?? root_bindings.get(prefix)
             ?? (qname_prefix(child.name) === '' && qname_prefix(root.name) === ''
                 ? root_namespace
                 : null);
