@@ -52,6 +52,7 @@ import { parse_relationships, rels_path_for_part } from './ooxml-relationships';
 import { parse_workbook_xml, worksheet_part_entries_from_package } from './parse-xlsx';
 import { writable_worksheet_sheet_data, worksheet_sheet_data_element } from './xlsx-cell-write';
 import { a1_formula_reference_at } from './xlsx-formula';
+import { sheet_name_key } from './sheet-name-key';
 import { ZipPackage, ZipPackageError } from './zip-package';
 
 // ---------------------------------------------------------------------------
@@ -753,7 +754,7 @@ export function formula_targets(formula: string): FormulaTargets {
         const qualifier = qualifier_at(formula, index);
         if (qualifier !== undefined) {
             if (qualifier.names.length > 1) every_sheet = true;
-            for (const name of qualifier.names) sheets.add(name.toLowerCase());
+            for (const name of qualifier.names) sheets.add(sheet_name_key(name));
             index += qualifier.length;
             qualified_next = true;
             continue;
@@ -773,7 +774,7 @@ export function formula_targets(formula: string): FormulaTargets {
         }
         const end = identifier_end(formula, index);
         if (end > index) {
-            identifiers.add(formula.slice(index, end).toLowerCase());
+            identifiers.add(sheet_name_key(formula.slice(index, end)));
             index = end;
             qualified_next = false;
             continue;
@@ -1296,10 +1297,10 @@ function scan_worksheet(
                         if (get_attr(open, 'r:id') !== null) continue; // another workbook
                         foreign_references.push({
                             targets: {
-                                sheets: new Set(sheet === null ? [] : [sheet.toLowerCase()]),
+                                sheets: new Set(sheet === null ? [] : [sheet_name_key(sheet)]),
                                 everySheet: false,
                                 unqualified: false,
-                                identifiers: new Set(named === null ? [] : [named.toLowerCase()]),
+                                identifiers: new Set(named === null ? [] : [sheet_name_key(named)]),
                             },
                             reason,
                         });
@@ -1453,7 +1454,7 @@ function defined_names(zip: ZipPackage): DefinedName[] {
         const name = get_attr(opening_tag_text(raw, child.element), 'name');
         if (name === null) return [];
         const text = element_text(raw, child.element);
-        return [{ name, key: name.toLowerCase(), text, targets: formula_targets(text), start: child.element.start }];
+        return [{ name, key: sheet_name_key(name), text, targets: formula_targets(text), start: child.element.start }];
     });
 }
 
@@ -1484,7 +1485,7 @@ function scan_workbook_parts(
 ): WorkbookRefusals {
     const refusals: WorkbookRefusals = { byWorksheet: new Map(), byNameReference: [] };
     let every: StructuralRefusalReason | undefined;
-    const all_sheets = worksheets.map((sheet) => sheet.name.toLowerCase());
+    const all_sheets = worksheets.map((sheet) => sheet_name_key(sheet.name));
     const chartsheet_paths: string[] = [];
 
     for (const relationship of relationships_of(zip, 'xl/workbook.xml')) {
@@ -1524,13 +1525,13 @@ function scan_workbook_parts(
             : get_attr(opening_tag_text(raw, worksheet_source.element), 'name');
         if (source_type === 'worksheet' && sheet !== null) {
             add_worksheet_refusal(refusals, {
-                sheets: new Set([sheet.toLowerCase()]), everySheet: false, unqualified: false, identifiers: new Set(),
+                sheets: new Set([sheet_name_key(sheet)]), everySheet: false, unqualified: false, identifiers: new Set(),
             }, reason, all_sheets);
         } else if (source_type === 'worksheet' && named !== null) {
             // A named source is a defined name or an Excel table; tables refuse
             // their own sheet, and names resolve through the defined-name graph.
             add_worksheet_refusal(refusals, {
-                sheets: new Set(), everySheet: false, unqualified: false, identifiers: new Set([named.toLowerCase()]),
+                sheets: new Set(), everySheet: false, unqualified: false, identifiers: new Set([sheet_name_key(named)]),
             }, reason, all_sheets);
         } else {
             // Consolidation, scenario, or an unreadable source: assume any sheet.
@@ -1599,7 +1600,7 @@ function scan_workbook_parts(
         scanned_parts.add(relationship.part);
         const raw = read_bytes(zip, relationship.part);
         if (raw === null) return;
-        const host_key = host?.toLowerCase();
+        const host_key = host === undefined ? undefined : sheet_name_key(host);
         const reason = part_reason('drawing', relationship, host);
         const ranges = ignorable_ranges(raw, 0, raw.length);
         for (const tag of start_tags(raw, 0, raw.length, ranges)) {
@@ -1621,7 +1622,7 @@ function scan_workbook_parts(
     };
 
     for (const sheet of worksheets) {
-        const host_key = sheet.name.toLowerCase();
+        const host_key = sheet_name_key(sheet.name);
         for (const relationship of relationships_of(zip, sheet.path)) {
             const key = relationship_key(relationship.type);
             if (key === 'hyperlink' && relationship.target.startsWith('#')) {
@@ -1991,12 +1992,12 @@ function unclassified_references(
     defined_name_offsets: ReadonlySet<number>,
 ): Map<number, StructuralRefusalReason> {
     const found = new Map<number, StructuralRefusalReason>();
-    const index_by_name = new Map(worksheets.map((sheet, index) => [sheet.name.toLowerCase(), index]));
+    const index_by_name = new Map(worksheets.map((sheet, index) => [sheet_name_key(sheet.name), index]));
     // Every sheet name, chartsheets included: a 3D span ending on a chartsheet
     // still covers the worksheets between its endpoints.
     const workbook_text = read_text(zip, 'xl/workbook.xml');
     const sheet_names = new Set((workbook_text === null ? [] : parse_workbook_xml(workbook_text).sheets)
-        .map((sheet) => sheet.name.toLowerCase()));
+        .map((sheet) => sheet_name_key(sheet.name)));
     const worksheet_paths = new Set(worksheets.map((sheet) => sheet.path));
     const parts = zip.part_names();
 
@@ -2035,12 +2036,12 @@ function unclassified_references(
         const parsed = walk_backstop_part(xml, kind, kind === 'workbook' && xml === raw ? defined_name_offsets : new Set(), (text) => {
             for (const names of qualifier_names_in(text)) {
                 const indexes = names
-                    .map((name) => index_by_name.get(name.toLowerCase()))
+                    .map((name) => index_by_name.get(sheet_name_key(name)))
                     .filter((index): index is number => index !== undefined);
                 if (names.length === 2 && indexes.length === 2) {
                     // A 3D span between two worksheets covers the worksheets between them.
                     record(Array.from({ length: Math.abs(indexes[1] - indexes[0]) + 1 }, (_, k) => Math.min(...indexes) + k), part);
-                } else if (names.length === 2 && names.some((name) => sheet_names.has(name.toLowerCase()))) {
+                } else if (names.length === 2 && names.some((name) => sheet_names.has(sheet_name_key(name)))) {
                     // An endpoint that is a chartsheet or no sheet at all: the
                     // span is unknown, so it may cover any worksheet.
                     record(every_index, part);
@@ -2100,7 +2101,7 @@ export function scan_xlsx_structural_support(
     };
 
     return worksheets.map((sheet, sheet_index) => {
-        const sheet_key = sheet.name.toLowerCase();
+        const sheet_key = sheet_name_key(sheet.name);
         const referencing_names = names_referencing(names, users, sheet_key);
         const specific = ((): StructuralRefusalReason | undefined => {
             if (sheet.ownRefusal !== undefined) return sheet.ownRefusal;
@@ -2120,7 +2121,7 @@ export function scan_xlsx_structural_support(
             }
             for (const other of worksheets) {
                 if (other === sheet) continue;
-                const other_key = other.name.toLowerCase();
+                const other_key = sheet_name_key(other.name);
                 for (const formula of other.cellFormulas) {
                     if (formula.kind !== 'array' || formula.text === undefined) continue;
                     if (!may_reference(targets_of(formula.text), other_key, sheet_key, referencing_names)) continue;
@@ -2130,7 +2131,7 @@ export function scan_xlsx_structural_support(
 
             for (const other of worksheets) {
                 if (other === sheet) continue;
-                const other_key = other.name.toLowerCase();
+                const other_key = sheet_name_key(other.name);
                 for (const { targets, reason: foreign } of other.foreignReferences) {
                     if (!may_reference(targets, other_key, sheet_key, referencing_names)) continue;
                     return { ...foreign, worksheet: other.name };
@@ -2142,7 +2143,7 @@ export function scan_xlsx_structural_support(
             // then other sheets' formulas that may reference this sheet.
             function* candidates(): Generator<CheckedFormula> {
                 for (const owner of [sheet, ...worksheets.filter((other) => other !== sheet)]) {
-                    const owner_key = owner.name.toLowerCase();
+                    const owner_key = sheet_name_key(owner.name);
                     const worksheet = owner === sheet ? undefined : owner.name;
                     const relevant = (text: string): boolean => owner === sheet
                         || may_reference(targets_of(text), owner_key, sheet_key, referencing_names);

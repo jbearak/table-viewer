@@ -44,6 +44,7 @@ import {
 } from './xlsx-rich-text';
 import { parse_relationships, rels_path_for_part, type OoxmlRelationship } from './ooxml-relationships';
 import {
+    find_sheet_index,
     workbook_a1_formula_references,
     structured_formula_references,
     translate_a1_formula,
@@ -830,9 +831,7 @@ function parse_worksheet_core(
                         for (const reference of structured_formula_references(formula_text)) {
                             const source_sheet_index = reference.sheetName === undefined
                                 ? sheet_index
-                                : sheet_names.findIndex((name) => name.localeCompare(
-                                    reference.sheetName!, undefined, { sensitivity: 'accent' },
-                                ) === 0);
+                                : find_sheet_index(sheet_names, reference.sheetName);
                             if (source_sheet_index < 0) continue;
                             let name_index = structured_formula_name_indices.get(
                                 reference.columnName,

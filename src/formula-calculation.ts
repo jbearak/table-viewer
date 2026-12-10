@@ -3,6 +3,7 @@ import {
     type DataSource,
     type RenderedCell,
 } from './data-source/interface';
+import { sheet_name_key } from './sheet-name-key';
 import {
     UNKNOWN_XLSX_FORMULA_RESULT,
     a1_formula_reference_at,
@@ -491,7 +492,13 @@ export function* calculate_workbook_formula_steps(
         ({ sheetIndex, row }) => `${sheetIndex}:${row}`,
     ));
     const sheet_names = sheets.map((sheet) => sheet.name);
-    const sheet_lookup = new Map(sheet_names.map((name, index) => [name.toUpperCase(), index]));
+    // Excel matches sheet names case-insensitively; the first of two
+    // colliding names wins, as the reader resolves them.
+    const sheet_lookup = new Map<string, number>();
+    sheet_names.forEach((name, index) => {
+        const key = sheet_name_key(name);
+        if (!sheet_lookup.has(key)) sheet_lookup.set(key, index);
+    });
     const edits = new Map<string, FormulaCalculationEdit>();
     // A request can carry a hundred thousand edits: index them in slices.
     for (let index = 0; index < request.edits.length; index += 1) {
@@ -789,10 +796,8 @@ export function* calculate_workbook_formula_steps(
                 const ref = structured.reference;
                 const source_sheet = ref.sheetName === undefined
                     ? this.formula_sheet_index
-                    : sheets.findIndex((sheet) => sheet.name.localeCompare(
-                        ref.sheetName!, undefined, { sensitivity: 'accent' },
-                    ) === 0);
-                if (source_sheet < 0) return PARSE_ERROR;
+                    : sheet_lookup.get(sheet_name_key(ref.sheetName));
+                if (source_sheet === undefined) return PARSE_ERROR;
                 const sheet = sheets[source_sheet];
                 const names = column_names[source_sheet];
                 if (!sheet.excelFirstRowHeader?.active || !names) {
@@ -846,7 +851,7 @@ export function* calculate_workbook_formula_steps(
                 const ref = reference.reference;
                 const source_sheet = ref.sheetName === undefined
                     ? this.formula_sheet_index
-                    : sheet_lookup.get(ref.sheetName.toUpperCase());
+                    : sheet_lookup.get(sheet_name_key(ref.sheetName));
                 if (source_sheet === undefined) return PARSE_ERROR;
                 const sheet = sheets[source_sheet];
                 if (!sheet) return PARSE_ERROR;

@@ -63,7 +63,13 @@ import { parse_workbook_xml } from '../parse-xlsx';
 import { appended_rows } from '../pending-changes';
 import { source_column_layout, source_row_layout } from '../worksheet-layout';
 import { apply_utf8_splices, encode_xml } from '../xlsx-cell-write';
-import { formula_reference_tokens, translate_a1_formula, type FormulaReferenceIssue } from '../xlsx-formula';
+import {
+    find_sheet_index_by,
+    formula_reference_tokens,
+    translate_a1_formula,
+    type FormulaReferenceIssue,
+} from '../xlsx-formula';
+import { sheet_name_key } from '../sheet-name-key';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
 import { formula_targets, type FormulaTargets, type StructuralFormulaLocation } from '../xlsx-structural-support';
 import { worksheet_cell_set_map, type WorksheetRestructureResult } from './worksheet-structure';
@@ -809,8 +815,7 @@ class Stage {
             const local_name_text = local === null || !/^\d+$/.test(local) ? undefined : sheets[Number(local)]?.name;
             const local_index = local_name_text === undefined
                 ? -1
-                : this.request.worksheets.findIndex((worksheet) => worksheet.name.localeCompare(
-                    local_name_text, undefined, { sensitivity: 'accent' }) === 0);
+                : find_sheet_index_by(this.request.worksheets, local_name_text, (worksheet) => worksheet.name);
             const location: WorkbookFormulaLocation = { kind: 'defined-name', name };
             if (local_index < 0) {
                 const lex = formula_reference_tokens(`=${text}`);
@@ -858,7 +863,7 @@ class Stage {
             if (worksheet.restructured !== undefined) affected.add(index);
         });
         if (affected.size === 0) return;
-        const name_targets = names.map((name) => ({ key: name.name.toLowerCase(), targets: formula_targets(name.text) }));
+        const name_targets = names.map((name) => ({ key: sheet_name_key(name.name), targets: formula_targets(name.text) }));
         const summaries = formulas.map((cells) => {
             const sheets = new Set<string>();
             const identifiers = new Set<string>();
@@ -873,7 +878,7 @@ class Stage {
             return { sheets, identifiers, every };
         });
         for (;;) {
-            const affected_names = new Set([...affected].map((index) => worksheets[index].name.toLowerCase()));
+            const affected_names = new Set([...affected].map((index) => sheet_name_key(worksheets[index].name)));
             // Names that may read an affected worksheet, closed over names that use them.
             const reading = new Set<string>();
             for (const { key, targets } of name_targets) {

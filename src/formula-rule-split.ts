@@ -50,6 +50,7 @@ import {
 } from './formula-anchor-layout';
 import type { RowIdentity } from './pending-changes';
 import { index_column_layout, index_row_layout, type ColumnIdentity } from './worksheet-layout';
+import { find_sheet_index_by } from './xlsx-formula';
 import {
     a1_column_letters,
     formula_reference_tokens,
@@ -385,9 +386,7 @@ type AnalysisResult =
 
 function resolve_worksheet(workbook: RuleSplitWorkbook, own: number, name: string | undefined): number | undefined {
     if (name === undefined) return own;
-    const index = workbook.anchors.worksheets.findIndex((worksheet) => worksheet.name.localeCompare(
-        name, undefined, { sensitivity: 'accent' },
-    ) === 0);
+    const index = find_sheet_index_by(workbook.anchors.worksheets, name, (worksheet) => worksheet.name);
     return index < 0 ? undefined : index;
 }
 
