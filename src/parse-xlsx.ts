@@ -493,13 +493,23 @@ function parse_cell_ref(ref: string): { row: number; col: number } | null {
     };
 }
 
-function iter_worksheet_elements(
+/** Optional probe used by tests to prove a missing close tag is searched for once. */
+export interface WorksheetElementScanDiagnostics {
+    close_searches: number;
+}
+
+export function iter_worksheet_elements(
     xml: Uint8Array,
     tag: string,
     callback: (tag_start: number, tag_end: number, inner_start: number, inner_end: number) => void,
+    diagnostics?: WorksheetElementScanDiagnostics,
 ): void {
     const open = `<${tag}`;
     let pos = 0;
+    // As in `iter_elements`: a close tag missing after one point is missing
+    // after every later one, so remembering that keeps a part full of unclosed
+    // elements from rescanning to its end for each — quadratic in its size.
+    let closes_exhausted = false;
     while (true) {
         const start = index_of_bytes(xml, open, pos);
         if (start === -1) return;
@@ -512,8 +522,10 @@ function iter_worksheet_elements(
             continue;
         }
         const close = `</${tag}>`;
+        if (closes_exhausted) { pos = tag_end + 1; continue; }
+        if (diagnostics) diagnostics.close_searches += 1;
         const close_pos = index_of_bytes(xml, close, tag_end);
-        if (close_pos === -1) { pos = tag_end + 1; continue; }
+        if (close_pos === -1) { closes_exhausted = true; pos = tag_end + 1; continue; }
         callback(start, tag_end + 1, tag_end + 1, close_pos);
         pos = close_pos + close.length;
     }

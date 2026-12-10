@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import CFB from 'cfb';
 import {
+    iter_worksheet_elements,
     parse_styles,
     parse_workbook_xml,
     parse_xlsx,
@@ -237,5 +238,22 @@ describe('workbook structure: styles markup that is not live', () => {
             + '</styleSheet>');
         expect(styles.format_map.get(164)).toBe('0.000');
         expect(styles.xfs).toEqual([{ font_index: 0, format_index: 164 }]);
+    });
+});
+
+describe('worksheet element scan cost', () => {
+    it('searches for a missing close tag once, not once per unclosed element', () => {
+        // An unclosed `<mergeCells>` repeated through a part rescanned to its end for
+        // each one: 696 KB took 9.4 s.
+        const searches = (count: number) => {
+            const xml = Buffer.from(`<worksheet>${'<mergeCells>'.repeat(count)}</worksheet>`);
+            const diagnostics = { close_searches: 0 };
+            let seen = 0;
+            iter_worksheet_elements(xml, 'mergeCells', () => { seen += 1; }, diagnostics);
+            expect(seen).toBe(0);
+            return diagnostics.close_searches;
+        };
+        expect(searches(1_000)).toBe(1);
+        expect(searches(4_000)).toBe(1);
     });
 });
