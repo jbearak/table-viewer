@@ -13,7 +13,11 @@
  */
 import { decode_xml, find_element_section, get_attr, iter_elements_markup } from './ooxml-xml';
 import { sheet_name_key } from './sheet-name-key';
-import { assert_safe_xlsx_formula_text, MAX_WORKBOOK_FORMULA_REFERENCES } from './spreadsheet-safety';
+import {
+    MAX_WORKBOOK_FORMULA_RANGES,
+    MAX_WORKBOOK_FORMULA_REFERENCES,
+    MAX_XLSX_FORMULA_CHARACTERS,
+} from './spreadsheet-safety';
 import {
     a1_formula_references,
     find_sheet_index,
@@ -68,12 +72,6 @@ function reference_key(reference: WorkbookA1FormulaReference): string {
         + `${reference.lastRow}:${reference.lastColumn}`;
 }
 
-function too_many_references(): Error {
-    return new Error(
-        'Workbook has too many formula references to open safely '
-        + `(max ${MAX_WORKBOOK_FORMULA_REFERENCES.toLocaleString()})`,
-    );
-}
 
 /** A reference in a definition before its unqualified sheet is known. */
 interface DefinitionReference {
@@ -189,10 +187,12 @@ export function compile_defined_name_resolver(
         const entry = entries[Math.floor(node / sheet_count)];
         const scope = node % sheet_count;
         let parsed: { references: WorkbookA1FormulaReference[]; children: number[] };
-        if (entry.text === '') {
+        // A definition longer than Excel allows is read as reaching nothing,
+        // like a constant, rather than refusing a workbook that opened before
+        // names were followed.
+        if (entry.text === '' || entry.text.length > MAX_XLSX_FORMULA_CHARACTERS) {
             parsed = { references: [], children: [] };
         } else {
-            assert_safe_xlsx_formula_text(entry.text);
             parsed = {
                 references: definition_references(entry.text).flatMap((reference) => {
                     const sheet = reference.sheetName === undefined
@@ -217,10 +217,17 @@ export function compile_defined_name_resolver(
         return parsed;
     };
 
-    // Every visit and every reference collected counts against one workbook
-    // allowance, so chains and cycles of names stay linear in the reference
-    // budget whatever their shape.
+    // Names have their own allowance, apart from the workbook's formula
+    // reference budget, so following them never refuses a workbook that
+    // opened before they were followed. Every visit and every reference
+    // collected or charged to a formula counts against it. Once it runs out,
+    // later formulas get no name references: their caches can go stale, as
+    // all such caches did before names were followed. Formulas are read in
+    // the same order on open and on save, so both stop at the same formula.
     let work = 0;
+    let references_charged = 0;
+    let ranges_charged = 0;
+    let exhausted = false;
     const closure = new Map<number, readonly WorkbookA1FormulaReference[]>();
     const closure_of = (start: number): readonly WorkbookA1FormulaReference[] => {
         const cached = closure.get(start);
@@ -233,7 +240,10 @@ export function compile_defined_name_resolver(
             const node = stack.pop()!;
             const { references: own, children } = direct_of(node);
             work += 1 + own.length;
-            if (work > MAX_WORKBOOK_FORMULA_REFERENCES) throw too_many_references();
+            if (work > MAX_WORKBOOK_FORMULA_REFERENCES) {
+                exhausted = true;
+                return [];
+            }
             for (const reference of own) {
                 const key = reference_key(reference);
                 if (seen.has(key)) continue;
@@ -253,6 +263,7 @@ export function compile_defined_name_resolver(
     return {
         references(formula, formula_sheet_index) {
             const out: WorkbookA1FormulaReference[] = [];
+            if (exhausted) return out;
             const nodes = new Set<number>();
             for (const token of formula_defined_name_tokens(formula)) {
                 const node = lookup(token, formula_sheet_index);
@@ -267,7 +278,21 @@ export function compile_defined_name_resolver(
                     seen.add(key);
                     out.push(reference);
                 }
+                if (exhausted) return [];
             }
+            let ranges = 0;
+            for (const reference of out) {
+                if (reference.firstRow !== reference.lastRow || reference.firstColumn !== reference.lastColumn) ranges += 1;
+            }
+            if (
+                references_charged + out.length > MAX_WORKBOOK_FORMULA_REFERENCES
+                || ranges_charged + ranges > MAX_WORKBOOK_FORMULA_RANGES
+            ) {
+                exhausted = true;
+                return [];
+            }
+            references_charged += out.length;
+            ranges_charged += ranges;
             return out;
         },
     };
@@ -276,20 +301,22 @@ export function compile_defined_name_resolver(
 /**
  * Every reference a formula's cached result depends on: its direct A1
  * references, then those it reaches through defined names that it does not
- * already name directly.
+ * already name directly. Only the first `direct` entries count against the
+ * workbook's formula budgets; the resolver charges the rest to its own.
  */
 export function workbook_formula_dependency_references(
     formula: string,
     formula_sheet_index: number,
     sheet_names: readonly string[],
     defined_names: DefinedNameResolver,
-): WorkbookA1FormulaReference[] {
-    const direct = workbook_a1_formula_references(formula, formula_sheet_index, sheet_names);
+): { readonly references: WorkbookA1FormulaReference[]; readonly direct: number } {
+    const references = workbook_a1_formula_references(formula, formula_sheet_index, sheet_names);
+    const direct = references.length;
     const named = defined_names.references(formula, formula_sheet_index);
-    if (named.length === 0) return direct;
-    const seen = new Set(direct.map(reference_key));
+    if (named.length === 0) return { references, direct };
+    const seen = new Set(references.map(reference_key));
     for (const reference of named) {
-        if (!seen.has(reference_key(reference))) direct.push(reference);
+        if (!seen.has(reference_key(reference))) references.push(reference);
     }
-    return direct;
+    return { references, direct };
 }

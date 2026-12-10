@@ -64,6 +64,23 @@ describe('defined-name formula dependencies', () => {
         expect(b2).not.toContain('<v>10</v>');
     });
 
+    it('still opens a workbook whose names would exceed the formula budgets, as it did before names were followed', async () => {
+        // One name of 500 two-cell areas, used by 250 formulas: 125,000
+        // name-derived ranges, past the 100,000 the workbook's own formulas may use.
+        const areas = Array.from({ length: 500 }, (_, index) => `Data!$A$${index + 1}:$B$${index + 1}`).join(',');
+        const formulas = Array.from({ length: 250 }, (_, index) => cell(`C${index + 1}`, { f: 'SUM(Many)', v: 0 }));
+        const bytes = build_fixture_xlsx({
+            sheets: [{ name: 'Data', body: `<sheetData>${row(1, formulas)}</sheetData>` }],
+            definedNames: `<definedName name="Many">${areas}</definedName>`,
+        });
+        await expect(parse_xlsx(bytes)).resolves.toBeDefined();
+        // And the save path, reading the package itself, agrees and saves.
+        expect(() => write_xlsx_workbook_cell_edits(bytes, [{
+            sheetIndex: 0,
+            edits: [{ row: 1, col: 0, value: '7' }],
+        }])).not.toThrow();
+    });
+
     it('drops the stale cache when the package writer reads dependencies itself', () => {
         // No write plan and no parsed topology: the writer scans the package.
         const written = write_xlsx_workbook_cell_edits(units_workbook(), [{

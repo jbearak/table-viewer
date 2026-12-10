@@ -1925,16 +1925,19 @@ function worksheet_formula_state(
             ...formula.dataTableInputs,
         ]) {
             assert_safe_xlsx_formula_text(formula_text);
-            for (const reference of workbook_formula_dependency_references(
+            const dependency = workbook_formula_dependency_references(
                 formula_text,
                 sheet_index,
                 sheet_names,
                 defined_names,
-            )) {
-                assert_safe_formula_references(formula_budget, 1);
+            );
+            for (const [at, reference] of dependency.references.entries()) {
+                const charged = at < dependency.direct;
+                if (charged) assert_safe_formula_references(formula_budget, 1);
                 if (
-                    reference.firstRow !== reference.lastRow
-                    || reference.firstColumn !== reference.lastColumn
+                    charged
+                    && (reference.firstRow !== reference.lastRow
+                        || reference.firstColumn !== reference.lastColumn)
                 ) assert_safe_formula_ranges(formula_budget, 1);
                 dependencies.push(
                     formula.row,
