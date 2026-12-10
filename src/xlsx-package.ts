@@ -1692,11 +1692,16 @@ function assert_no_table_header_edits(
     const root = find_first_element_by_local_name(xml, 'worksheet');
     if (root !== null) visit(root, scope_of(root, () => undefined).scope, 0);
 
+    // Several relationships may name one table part; each part is read once,
+    // where a read per relationship inflated it that many times.
+    const table_names = new Set<string>();
     for (const id of table_ids) {
         const relationship = relationships.get(id)!;
         if (relationship.external) unreadable();
-        const table_name = zip.find_part_name(resolve_target(sheet_path, relationship.target));
-        const table = table_name === null ? null : read_part_bytes(zip, `/${table_name}`);
+        table_names.add(zip.find_part_name(resolve_target(sheet_path, relationship.target)) ?? unreadable());
+    }
+    for (const table_name of table_names) {
+        const table = read_part_bytes(zip, `/${table_name}`);
         const table_root = table === null ? null : find_first_element_by_local_name(table, 'table');
         if (table === null || table_root === null) unreadable();
         const open = opening_tag_text(table!, table_root!.element);

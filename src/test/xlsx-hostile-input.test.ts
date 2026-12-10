@@ -1,6 +1,6 @@
 // Hostile or malformed workbook parts: scan cost, element caps, reference
 // casing, package references, part encodings, and table headers.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import CFB from 'cfb';
 import { build_fixture_xlsx, cell } from './helpers/xlsx-structure-fixture';
 import { scan_xlsx_structural_support } from '../xlsx-structural-support';
@@ -602,6 +602,24 @@ describe('Excel table header cells', () => {
         // An attribute name with no `=` was rescanned from each of its characters.
         const raw = with_table({ part: `<tableParts count="1"><tablePart r:id="rId1" ${'a'.repeat(16_000)}/></tableParts>` });
         expect(() => edit(raw, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+    });
+
+    it('reads a table part once however many relationships name it', () => {
+        const ids = Array.from({ length: 12 }, (_, i) => `rId${i + 1}`);
+        const raw = with_parts(with_table({
+            part: `<tableParts count="12">${ids.map((id) => `<tablePart r:id="${id}"/>`).join('')}</tableParts>`,
+        }), {
+            '/xl/worksheets/_rels/sheet1.xml.rels': '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + ids.map((id) => `<Relationship Id="${id}" Type="${R}/table" Target="../tables/table1.xml"/>`).join('')
+                + '</Relationships>',
+        });
+        const read = vi.spyOn(ZipPackage.prototype, 'read');
+        try {
+            edit(raw, 1, 1, '7');
+            expect(read.mock.calls.filter(([path]) => /table1\.xml$/.test(path))).toHaveLength(1);
+        } finally {
+            read.mockRestore();
+        }
     });
 
     it('refuses edits when a table part cannot be followed', () => {
