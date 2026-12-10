@@ -12,7 +12,9 @@ import {
     type StructuralBasis,
 } from '../pending-changes';
 import {
+    delete_columns,
     delete_rows,
+    FILTERED_COLUMN_DELETE_MESSAGE,
     FILTERED_COLUMN_MOVE_MESSAGE,
     merge_anchor_message,
     MERGE_SPLIT_MESSAGE,
@@ -29,6 +31,7 @@ import {
 import type { AnchorWorksheetInput } from '../formula-anchor-layout';
 import { is_wire_csv_save_rejection } from '../types';
 import {
+    delete_columns as delete_layout_columns,
     move_columns as move_layout_columns,
     source_column_layout,
     source_row_layout,
@@ -140,6 +143,40 @@ describe('the shipped AutoFilter', () => {
                 writer_ok = false;
             }
             expect([moved, before, writer_ok]).toEqual([moved, before, ok]);
+        }
+    });
+});
+
+describe('deleting a filtered column', () => {
+    it('is refused, as the writer refuses it, while other columns delete', () => {
+        const filtered = context(structure_auto_filter({ ref: 'A1:E7', filteredColumns: [1] }));
+        for (const { deleted, ok } of [
+            { deleted: [1], ok: false },
+            { deleted: [0, 1], ok: false },
+            { deleted: [2], ok: true },
+            { deleted: [5], ok: true },
+        ]) {
+            const result = delete_columns(EMPTY_PENDING_STRUCTURAL_CHANGES, filtered, deleted.map(column));
+            expect([deleted, result.ok]).toEqual([deleted, ok]);
+            if (!result.ok) {
+                expect(result.refusal).toEqual({ reason: 'filtered-column', message: FILTERED_COLUMN_DELETE_MESSAGE });
+            }
+            const layout = delete_layout_columns(source_column_layout(6), deleted.map(column), () => 0);
+            if (!layout.ok) throw new Error(layout.refusal.message);
+            let writer_ok = true;
+            try {
+                restructure_worksheet({
+                    worksheet_xml: Buffer.from(FILTERED_WORKSHEET, 'utf8'),
+                    layout: { bodyStart: 1, rowLayout: source_row_layout(1, 6), columnLayout: layout.layout },
+                    inserted_row_formats: new Map(),
+                    appended_row_formats: [],
+                    inserted_column_formats: new Map(),
+                });
+            } catch (error) {
+                expect((error as WorksheetStructureRefusalError).code).toBe('filtered-column-deleted');
+                writer_ok = false;
+            }
+            expect([deleted, writer_ok]).toEqual([deleted, ok]);
         }
     });
 });

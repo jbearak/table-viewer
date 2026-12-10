@@ -71,7 +71,7 @@ import {
 } from '../xlsx-formula';
 import { sheet_name_key } from '../sheet-name-key';
 import { charge_shared_formula_expansion } from '../shared-formula-budget';
-import { create_workbook_budget } from '../spreadsheet-safety';
+import { create_workbook_budget, MAX_XLSX_FORMULA_CHARACTERS } from '../spreadsheet-safety';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
 import { formula_targets, type FormulaTargets, type StructuralFormulaLocation } from '../xlsx-structural-support';
 import { worksheet_cell_set_map, type WorksheetRestructureResult } from './worksheet-structure';
@@ -139,6 +139,8 @@ export type WorkbookFormulaRefusalCode =
     | 'unshare-limit'
     /** A conditional-formatting or data-validation rule would split into too many rules. */
     | 'rule-split-limit'
+    /** A rendered formula would be longer than Excel allows. */
+    | 'formula-too-long'
     /** A color-scale, data-bar, or icon-set threshold formula the layouts would change. */
     | 'conditional-formatting-threshold'
     /** A split rule's priorities cannot be renumbered on this worksheet. */
@@ -218,6 +220,9 @@ function refusal_message(
         case 'unshare-limit':
             return `${lead}rewriting the shared formulas on ${location_text(location)} would write more than `
                 + `${MAX_UNSHARED_FOLLOWER_FORMULAS.toLocaleString('en-US')} formulas or 64 MiB of formula text.`;
+        case 'formula-too-long':
+            return `${lead}they would make ${location_text(location)} longer than Excel's `
+                + `${MAX_XLSX_FORMULA_CHARACTERS.toLocaleString('en-US')}-character limit.`;
         case 'rule-split-limit':
             return `${lead}they would split ${location_text(location)} into more than ${MAX_RULE_SPLIT} rules.`;
         case 'conditional-formatting-threshold':
@@ -230,6 +235,14 @@ function refusal_message(
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Whether rendered text (with `=`) is longer than Excel allows. A move can
+ * lengthen a formula, as when `A2` becomes `AA2` in each of many references.
+ */
+function rendered_formula_too_long(rendered: string): boolean {
+    return rendered.length - 1 > MAX_XLSX_FORMULA_CHARACTERS;
+}
 
 interface Splice {
     readonly start: number;
@@ -381,7 +394,13 @@ class Stage {
         anchors?: FormulaAnchors,
     ): string | undefined {
         const result = render_formula(text, anchors, formula_anchor_context(this.split.anchors, sheet_index));
-        if (result.kind === 'rendered') return result.text;
+        if (result.kind === 'rendered') {
+            if (result.text !== text && rendered_formula_too_long(result.text)) {
+                this.refuse('formula-too-long', sheet_index, location);
+                return undefined;
+            }
+            return result.text;
+        }
         this.refuse('unrenderable-formula', sheet_index, location, result.issue);
         return undefined;
     }
@@ -851,6 +870,10 @@ class Stage {
                 continue;
             }
             if (result.text === `=${text}`) continue;
+            if (rendered_formula_too_long(result.text)) {
+                this.refuse('formula-too-long', local_index < 0 ? undefined : local_index, location);
+                continue;
+            }
             splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(result.text.slice(1)) });
         }
         if (splices.length === 0) return { names };

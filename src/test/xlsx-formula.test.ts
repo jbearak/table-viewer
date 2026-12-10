@@ -224,6 +224,13 @@ describe('a1_formula_references', () => {
         ]);
     });
 
+    it('reads a reference followed by a letter outside the BMP as a name, not a cell', () => {
+        expect(a1_formula_references('=売上!A1𠀋+A1𠀋+A:B𠀋+1:2𠀋')).toEqual([]);
+        expect(a1_formula_references('=売上!A1+1')).toEqual([
+            { sheetName: '売上', firstRow: 0, firstColumn: 0, lastRow: 0, lastColumn: 0 },
+        ]);
+    });
+
     it('ignores external workbooks and unsupported 3D references', () => {
         expect(a1_formula_references('=[Book.xlsx]Sheet2!A1+Sheet1:Sheet3!B2'))
             .toEqual([]);

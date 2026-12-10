@@ -226,6 +226,7 @@ export type WorksheetStructureRefusalCode =
     | 'grouped-formula'
     | 'non-rectangular-merge'
     | 'filtered-column-outside-range'
+    | 'filtered-column-deleted'
     | 'content-past-sheet-end';
 
 /** A worksheet this stage cannot restructure without risking a wrong result. */
@@ -257,6 +258,8 @@ function refuse(code: WorksheetStructureRefusalCode, detail?: string): never {
             `Can't save these row and column changes: the merged cell ${detail} would no longer be a rectangle.`,
         'filtered-column-outside-range':
             "Can't move a filtered column outside the sheet's filter range.",
+        'filtered-column-deleted':
+            "Can't delete a column the workbook's AutoFilter filters. Clear that filter in Excel first.",
         'content-past-sheet-end':
             "Can't save these row and column changes: they would push cells past the end of the sheet.",
     };
@@ -806,6 +809,11 @@ function map_interval(axes: WorksheetAxes, range: CellRange): CellRange | null {
     const columns = axes.columns.interval(range.firstColumn, range.lastColumn);
     if (rows === null || columns === null) return null;
     return { firstRow: rows.first, firstColumn: columns.first, lastRow: rows.last, lastColumn: columns.last };
+}
+
+function range_contains(outer: CellRange, inner: CellRange): boolean {
+    return outer.firstRow <= inner.firstRow && inner.lastRow <= outer.lastRow
+        && outer.firstColumn <= inner.firstColumn && inner.lastColumn <= outer.lastColumn;
 }
 
 function ranges_equal(left: CellRange, right: CellRange): boolean {
@@ -1598,10 +1606,19 @@ function restructure_sort_state(context: SectionContext, section: QualifiedEleme
         remove_element(context, section.element);
         return;
     }
-    if (!ranges_equal(old, next)) replace_open_tag(context, section.element, replace_attr_value(open, 'ref', range_text(next)));
-    for (const condition of children_named(xml, section, ['sortCondition'])) {
+    const conditions = children_named(xml, section, ['sortCondition']).map((condition) => {
         const condition_open = opening_tag_text(xml, condition.element);
-        const mapped = interval_ref(axes, condition_open, condition.name);
+        return { condition, condition_open, mapped: interval_ref(axes, condition_open, condition.name) };
+    });
+    // A move can carry a sort key out of the range it sorted. The sortState
+    // only records the last sort (for Reapply and the filter button's arrow),
+    // so drop it rather than write a key Excel would find outside its range.
+    if (conditions.some(({ mapped }) => mapped.next !== null && !range_contains(next, mapped.next))) {
+        remove_element(context, section.element);
+        return;
+    }
+    if (!ranges_equal(old, next)) replace_open_tag(context, section.element, replace_attr_value(open, 'ref', range_text(next)));
+    for (const { condition, condition_open, mapped } of conditions) {
         if (mapped.next === null) remove_element(context, condition.element);
         else if (!ranges_equal(mapped.old, mapped.next)) {
             replace_open_tag(context, condition.element, replace_attr_value(condition_open, 'ref', range_text(mapped.next)));
@@ -1613,6 +1630,15 @@ function restructure_auto_filter(context: SectionContext, section: QualifiedElem
     const { xml, axes } = context;
     const open = opening_tag_text(xml, section.element);
     const { old, next } = interval_ref(axes, open, section.name);
+    // Deleting a filtered column would drop its criteria but leave the rows it
+    // hid hidden, with nothing left to show why. Which hidden rows the filter
+    // hid, rather than the user, isn't recorded, so refuse.
+    for (const child of children_named(xml, section, ['filterColumn', 'sortState'])) {
+        if (local_name(child.name) === 'sortState') continue;
+        const id = get_attr(opening_tag_text(xml, child.element), 'colId');
+        if (id === null || !/^[0-9]+$/.test(id)) refuse('invalid-structure-reference', `a <${child.name}> element`);
+        if (axes.columns.cell(old.firstColumn + Number(id)) === null) refuse('filtered-column-deleted');
+    }
     if (next === null) {
         remove_element(context, section.element);
         return;
@@ -1627,10 +1653,7 @@ function restructure_auto_filter(context: SectionContext, section: QualifiedElem
         const id = get_attr(child_open, 'colId');
         if (id === null || !/^[0-9]+$/.test(id)) refuse('invalid-structure-reference', `a <${child.name}> element`);
         const column = axes.columns.cell(old.firstColumn + Number(id));
-        if (column === null) {
-            remove_element(context, child.element);
-            continue;
-        }
+        if (column === null) refuse('filtered-column-deleted');
         if (column < next.firstColumn || column > next.lastColumn) refuse('filtered-column-outside-range');
         replace_open_tag(context, child.element, replace_attr_value(child_open, 'colId', String(column - next.firstColumn)));
     }

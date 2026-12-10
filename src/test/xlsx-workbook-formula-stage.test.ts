@@ -239,6 +239,76 @@ describe('workbook formula stage: cell formulas', () => {
         expect(formula_of(report, 'A4')).toBe('Other!A1');
     });
 
+    it('follows unquoted references to worksheets whose names start with a non-ASCII letter', () => {
+        // Excel writes `売上!A3` and `Übersicht!A3` without quotes.
+        for (const name of ['売上', 'Übersicht', '𠀋表']) {
+            const outcome = stage({
+                sheets: [
+                    {
+                        name,
+                        xml: grid(4, 1),
+                        rows: 4,
+                        columns: 1,
+                        rowLayout: (layout) => ok(delete_rows(layout, [source(1)], () => 0)),
+                    },
+                    {
+                        name: 'Report',
+                        xml: grid(0, 0, {
+                            A1: `<f>${name}!A3</f><v>0</v>`,
+                            A2: `<f>'${name}'!A3</f><v>0</v>`,
+                            A3: '<f>A3</f><v>0</v>',
+                        }),
+                        rows: 3,
+                        columns: 1,
+                    },
+                ],
+            });
+            expect(outcome.refusals).toEqual([]);
+            const report = outcome.text(SHEET2);
+            expect(formula_of(report, 'A1')).toBe(`${name}!A2`);
+            expect(formula_of(report, 'A2')).toBe(`'${name}'!A2`);
+            expect(formula_of(report, 'A3')).toBe('A3');
+            // Both qualified formulas read the restructured worksheet, so their caches go.
+            expect(outcome.invalidations).toEqual(expect.arrayContaining([
+                { sheetIndex: 1, row: 0, column: 0 },
+                { sheetIndex: 1, row: 1, column: 0 },
+            ]));
+        }
+    });
+
+    it('refuses a move that would lengthen a formula past Excel\'s 8,192 characters, and writes nothing', () => {
+        // 1,400 references to column A: moving A past Z makes each one a character longer.
+        const references = Array.from({ length: 1_400 }, (_, index) => `A${index + 2}`).join('+');
+        expect(references.length).toBeLessThanOrEqual(8_192);
+        const columns = 27;
+        for (const shared of [false, true]) {
+            const formula = shared
+                ? `<f t="shared" ref="B1:B2" si="0">${references}</f><v>0</v>`
+                : `<f>${references}</f><v>0</v>`;
+            const outcome = stage({
+                sheets: [
+                    {
+                        name: 'Data',
+                        xml: grid(2, columns, { B1: formula, ...(shared ? { B2: '<f t="shared" si="0"/><v>0</v>' } : {}) }),
+                        rows: 2,
+                        columns,
+                        columnLayout: (layout) => ok(move_columns(layout, [source_column(0)], 'end')),
+                    },
+                    {
+                        name: 'Report',
+                        xml: grid(0, 0, { A1: `<f>${references.replace(/A/g, 'Data!A').slice(0, 8_000).replace(/\+[^+]*$/, '')}</f><v>0</v>` }),
+                        rows: 1,
+                        columns: 1,
+                    },
+                ],
+            });
+            expect(outcome.parts).toEqual([]);
+            expect(outcome.refusals.length).toBeGreaterThan(0);
+            expect(outcome.refusals.every((refusal) => refusal.code === 'formula-too-long')).toBe(true);
+            expect(outcome.refusals[0].message).toContain('8,192-character limit');
+        }
+    });
+
     it('refuses a formula it cannot render, names its worksheet and cell, and writes nothing', () => {
         const outcome = stage({
             sheets: [

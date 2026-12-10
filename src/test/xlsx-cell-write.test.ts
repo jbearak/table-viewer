@@ -18,6 +18,7 @@ import {
     update_formula_cached_values,
     widen_dimension,
     worksheet_sheet_data_element,
+    type XlsxCellEdit,
 } from '../xlsx-cell-write';
 import { OoxmlRefusalError, type OoxmlRefusalCode } from '../ooxml-refusal';
 import { format_xlsx_edit_preview } from '../spreadsheet-format';
@@ -349,6 +350,42 @@ describe('apply_cell_edits', () => {
         expect(out).toContain('<c r="A1" s="1"><v>45122</v></c>');
     });
 
+    it('keeps what is typed into a Text-formatted cell as text, as Excel does', () => {
+        const out = apply_cell_edits(
+            doc('<row r="1"><c r="A1" s="1"/><c r="B1" s="1"/><c r="C1" s="1"/><c r="D1"/></row>'),
+            [
+                { row: 0, col: 0, value: '1E10' },
+                { row: 0, col: 1, value: '2024-01-15' },
+                { row: 0, col: 2, value: 'TRUE' },
+                { row: 0, col: 3, value: '1E10' },
+            ],
+            {
+                ...OPTS,
+                is_date_style: () => true,
+                number_format_code: (xf) => xf === 1 ? '@' : 'General',
+            },
+        );
+        expect(out).toContain('<c r="A1" s="1" t="inlineStr"><is><t xml:space="preserve">1E10</t></is></c>');
+        expect(out).toContain('<c r="B1" s="1" t="inlineStr"><is><t xml:space="preserve">2024-01-15</t></is></c>');
+        expect(out).toContain('<c r="C1" s="1" t="inlineStr"><is><t xml:space="preserve">TRUE</t></is></c>');
+        expect(out).toContain('<c r="D1"><v>1E10</v></c>');
+        // A cut keeps the destination's formatting, so its Text format governs
+        // what a cut carries there too: `1E10` stays text, as does `7`.
+        const moved = apply_cell_edits(
+            doc('<row r="1"><c r="A1" t="inlineStr"><is><t>1E10</t></is></c><c r="B1" s="1"/>'
+                + '<c r="C1"><v>7</v></c><c r="D1" s="1"/></row>'),
+            [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '1E10', movedFrom: { row: 0, col: 0 } },
+                { row: 0, col: 2, value: '' },
+                { row: 0, col: 3, value: '7', movedFrom: { row: 0, col: 2 } },
+            ],
+            { ...OPTS, number_format_code: (xf) => xf === 1 ? '@' : 'General' },
+        );
+        expect(moved).toContain('<c r="B1" s="1" t="inlineStr"><is><t xml:space="preserve">1E10</t></is></c>');
+        expect(moved).toContain('<c r="D1" s="1" t="inlineStr"><is><t xml:space="preserve">7</t></is></c>');
+    });
+
     it('refuses a shared-formula cell rather than breaking the group', () => {
         // The master defines the formula its followers reference by `si`. Dropping
         // it leaves them pointing at a definition that no longer exists.
@@ -626,6 +663,38 @@ describe('apply_cell_edits', () => {
             [{ row: 0, col: 0, value: `=${'1'.repeat(8_193)}` }],
             OPTS,
         )).toThrow('Formula exceeds Excel\'s maximum length');
+    });
+
+    it('writes cell text up to Excel\'s 32,767-character limit and refuses longer text', () => {
+        const at_limit = 'x'.repeat(32_767);
+        expect(apply_cell_edits(
+            doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+            [{ row: 0, col: 0, value: at_limit }],
+            OPTS,
+        )).toContain(at_limit);
+        const overlong: XlsxCellEdit[] = [
+            { row: 0, col: 0, value: 'x'.repeat(32_768) },
+            {
+                row: 0, col: 0, value: 'x'.repeat(32_768),
+                runs: [
+                    { text: 'x'.repeat(16_384), style: { bold: true } },
+                    { text: 'x'.repeat(16_384) },
+                ],
+            },
+        ];
+        for (const edit of overlong) {
+            expect(() => apply_cell_edits(
+                doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+                [edit],
+                OPTS,
+            )).toThrow('Cell text exceeds Excel\'s maximum length');
+        }
+        // Text the file already held is written back as it was.
+        expect(apply_cell_edits(
+            doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+            [{ row: 0, col: 0, value: 'x'.repeat(32_768), force_text: true }],
+            OPTS,
+        )).toContain('x'.repeat(32_768));
     });
 
     it('writes an edited shared follower as an explicit formula', () => {

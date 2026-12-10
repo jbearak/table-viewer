@@ -46,6 +46,7 @@ import {
 } from './xlsx-formula';
 import {
     classify_xlsx_cell_value,
+    is_text_number_format,
     iso_to_serial,
     xlsx_edit_writes_formula,
     xlsx_runs_require_inline_string,
@@ -54,6 +55,7 @@ import {
     assert_safe_formula_cells,
     assert_safe_formula_ranges,
     assert_safe_formula_references,
+    assert_safe_xlsx_cell_text_length,
     assert_safe_xlsx_formula_text,
     assert_safe_xlsx_formula_xml_bytes,
     create_workbook_budget,
@@ -261,6 +263,16 @@ function build_run_xml(
 }
 
 /**
+ * Refuse typed text longer than Excel's per-cell limit. Text the file already
+ * held (`force_text`) or that a cut carries from another cell is left alone:
+ * refusing it would block saving a file over text no one typed here.
+ */
+function assert_typed_cell_text_length(edit: XlsxCellEdit, length: number): void {
+    if (edit.force_text || edit.movedFrom !== undefined) return;
+    assert_safe_xlsx_cell_text_length(length);
+}
+
+/**
  * Build the replacement `<c>` element for one cell.
  *
  * Strings are written as `t="inlineStr"` rather than appended to
@@ -303,6 +315,10 @@ function build_cell_xml(
     if (edit.runs !== undefined && edit.runs.length > 0) {
         const cell_style = options.cell_font_style?.(xf_index ?? 0);
         if (xlsx_runs_require_inline_string(edit.runs, cell_style)) {
+            assert_typed_cell_text_length(
+                edit,
+                edit.runs.reduce((length, run) => length + run.text.length, 0),
+            );
             const font_base = options.run_font_base?.(xf_index ?? 0) ?? '';
             const runs = edit.runs
                 .map((run) => build_run_xml(run, cell_style, font_base, namespace_prefix))
@@ -319,6 +335,7 @@ function build_cell_xml(
     }
     const classified = classify_xlsx_cell_value(value, {
         datemode: options.datemode,
+        is_text_format: is_text_number_format(options.number_format_code?.(xf_index ?? 0)),
         is_date_style: (serial) => options.is_date_style(xf_index ?? 0, serial),
         display_date_serial: (text) => {
             const code = options.number_format_code?.(xf_index ?? 0);
@@ -341,6 +358,7 @@ function build_cell_xml(
         case 'iso-date':
             return `<${q('c')} r="${ref}"${style_attr} t="d"><${q('v')}>${encode_xml(classified.text)}</${q('v')}></${q('c')}>`;
         case 'string':
+            assert_typed_cell_text_length(edit, classified.text.length);
             return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(classified.text)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
 }

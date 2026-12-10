@@ -107,6 +107,16 @@ export interface XlsxValueClassificationContext {
     readonly display_date_serial?: (text: string) => number | null;
     readonly was_boolean?: boolean;
     readonly was_iso_date?: boolean;
+    /** The cell's number format is Text (`@`); see {@link is_text_number_format}. */
+    readonly is_text_format?: boolean;
+}
+
+/**
+ * Whether a number format code is Excel's Text format. Excel keeps whatever
+ * is typed into such a cell as text, so `00123`, `1E10` and `TRUE` stay as typed.
+ */
+export function is_text_number_format(code: string | undefined): boolean {
+    return code === '@';
 }
 
 export type XlsxValueClassification =
@@ -122,6 +132,7 @@ export function classify_xlsx_cell_value(
     context: XlsxValueClassificationContext,
 ): XlsxValueClassification {
     if (value === '') return { kind: 'empty' };
+    if (context.is_text_format) return { kind: 'string', text: value };
 
     const serial = iso_to_serial(value, context.datemode);
     if (context.was_iso_date && serial !== null) {

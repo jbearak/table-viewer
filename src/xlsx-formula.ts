@@ -162,8 +162,13 @@ function sheet_prefix_at(value: string, offset: number): SheetPrefixAttempt {
         return { scannedEnd: value.length };
     }
 
-    if (!/[A-Za-z_\\]/.test(value[offset] ?? '')) return { scannedEnd: offset };
-    let end = offset + 1;
+    // Excel leaves a worksheet name unquoted when it starts with any letter,
+    // not only an ASCII one: `売上!A3`, `Übersicht!B2`.
+    const first = value.codePointAt(offset);
+    if (first === undefined) return { scannedEnd: offset };
+    const first_char = String.fromCodePoint(first);
+    if (!/[\p{L}_\\]/u.test(first_char)) return { scannedEnd: offset };
+    let end = offset + first_char.length;
     while (end < value.length) {
         const code_point = value.codePointAt(end);
         if (code_point === undefined) break;
@@ -417,13 +422,19 @@ function parse_a1_row_at(value: string, offset: number): ParsedA1Axis | undefine
     return row <= MAX_ROW ? { value: row, end } : undefined;
 }
 
+/** Whether the whole character at `offset` continues an identifier, so `A1𠀋` is a name, not `A1`. */
+function identifier_continues_at(value: string, offset: number): boolean {
+    const code_point = value.codePointAt(offset);
+    return code_point !== undefined && identifier_character(String.fromCodePoint(code_point));
+}
+
 function parse_a1_cell_at(value: string, offset: number): ParsedA1Cell | undefined {
     const column = parse_a1_column_at(value, offset);
     if (!column) return undefined;
     const row = parse_a1_row_at(value, column.end);
     if (
         !row
-        || identifier_character(value[row.end])
+        || identifier_continues_at(value, row.end)
         || value[row.end] === '('
         || value[row.end] === '$'
     ) return undefined;
@@ -440,7 +451,7 @@ function parse_a1_axis_range_at(value: string, offset: number): ParsedA1Range | 
         const last_column = parse_a1_column_at(value, first_column.end + 1);
         if (
             last_column
-            && !identifier_character(value[last_column.end])
+            && !identifier_continues_at(value, last_column.end)
             && value[last_column.end] !== '$'
         ) {
             return {
@@ -457,7 +468,7 @@ function parse_a1_axis_range_at(value: string, offset: number): ParsedA1Range | 
         const last_row = parse_a1_row_at(value, first_row.end + 1);
         if (
             last_row
-            && !identifier_character(value[last_row.end])
+            && !identifier_continues_at(value, last_row.end)
             && value[last_row.end] !== '$'
         ) {
             return {

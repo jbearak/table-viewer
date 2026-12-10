@@ -15,6 +15,7 @@ import { cell_date_serial, display_date_to_serial, number_format_is_date } from 
 import {
     classify_xlsx_cell_value,
     fits_excel_number_precision,
+    is_text_number_format,
     iso_to_serial,
     xlsx_runs_require_inline_string,
 } from './xlsx-cell-value';
@@ -358,6 +359,7 @@ function scalar_from_edit(
         datemode: date_mode,
         was_boolean: cell?.rawType === 'boolean',
         was_iso_date: cell?.xlsxIsoDate === true,
+        is_text_format: is_text_number_format(cell?.numberFormat?.code),
         is_date_style: (serial) => cell?.numberFormat !== undefined
             && number_format_is_date(cell.numberFormat, serial),
         display_date_serial: (text) => cell?.numberFormat === undefined
@@ -840,8 +842,11 @@ export function* calculate_workbook_formula_steps(
                 const right = yield* this.unary();
                 const a = arithmetic_number(left);
                 const b = arithmetic_number(right);
+                // Excel gives #NUM! for 0^0; JavaScript's `**` gives 1.
                 left = arithmetic_error(a) ?? arithmetic_error(b)
-                    ?? finite_number((a as number) ** (b as number));
+                    ?? (a === 0 && b === 0
+                        ? NUMERIC_ERROR
+                        : finite_number((a as number) ** (b as number)));
             }
         }
 

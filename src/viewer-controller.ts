@@ -49,6 +49,7 @@ import { MAX_POINTER_BYTES, parse_git_lfs_pointer } from './git-lfs-pointer';
 import { UnresolvedLfsDataSource } from './data-source/unresolved-lfs-source';
 import {
     assert_safe_file_size,
+    assert_safe_xlsx_cell_text_length,
     FileSizeLimitExceededError,
     MAX_CSV_ROWS,
     MAX_SHEET_COLUMNS,
@@ -1530,7 +1531,12 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             const value_edit_order = dirty_edits?.[key]?.valueEditOrder;
             const header_edit = sheet_meta?.excelFirstRowHeader?.active === true
                 && row === header_row;
-            if (header_edit) header_edits.push({ col, value: committed_column_name(value) });
+            if (header_edit) {
+                // Typed, though written as text the file holds (`force_text`), so
+                // the writer leaves its length to this check.
+                assert_safe_xlsx_cell_text_length(committed_column_name(value).length);
+                header_edits.push({ col, value: committed_column_name(value) });
+            }
             cell_edits.push({
                 ...prospective_cell(row, col),
                 value: header_edit

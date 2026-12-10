@@ -521,6 +521,17 @@ describe('calculate_workbook_formulas', () => {
         })).toEqual([{ ...target(0, 0, 1), value: '45308' }]);
     });
 
+    it('reads a number typed into a Text-formatted cell as text, as the saved file will hold it', () => {
+        const source = workbook([{ name: 'Sheet1', rows: [[
+            cell('X', { rawType: 'string', numberFormat: { code: '@' } }),
+            cell('0', { formula: '=SUM(A1:A1)' }),
+        ]] }]);
+        expect(calculate_workbook_formulas(source, {
+            edits: [{ ...target(0, 0, 0), value: '5', writesFormula: false }],
+            targets: [target(0, 0, 1)],
+        })).toEqual([{ ...target(0, 0, 1), value: '0' }]);
+    });
+
     it('fills the day a date format leaves out from the edited cell\'s date', () => {
         const source = workbook([{ name: 'Sheet1', rows: [[
             cell('2023-06-15T00:00:00.000Z', {
@@ -638,6 +649,9 @@ describe('calculate_workbook_formulas', () => {
         ['=MEDIAN(A1:A2)', 'unsupported function'],
         ['=SUM(A1:A2', 'parse error'],
         ['=1/0', 'numeric error'],
+        // Excel gives #NUM! for 0^0 where JavaScript gives 1.
+        ['=0^0', 'numeric error'],
+        ['=(A1-1)^(A1-1)', 'numeric error'],
         // What a formula becomes when a row or column it named is deleted.
         ['=#REF!*A1', 'invalid reference'],
         ['=SUM(Sheet1!#REF!)', 'invalid reference'],
