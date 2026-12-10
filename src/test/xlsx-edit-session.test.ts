@@ -4084,7 +4084,9 @@ describe('xlsx edit sessions', () => {
         await wait_for_observable(() => save_results(panel).length > 0);
         await controller_of(panel).drain();
         expect(save_results(panel).at(-1)).toMatchObject({ success: false });
-        expect(warning).toHaveBeenCalledWith(expect.stringContaining('Restore it or discard'));
+        expect(warning).toHaveBeenCalledWith(
+            "A worksheet containing unsaved edits was removed, renamed, or renumbered by another program, or its edits could not be carried over from an earlier version. Restore the worksheet's name, or discard the workbook edit session, before saving.",
+        );
         expect(bytes).toBe(before);
         expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null)).toContain('parked draft');
 

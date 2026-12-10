@@ -9094,7 +9094,7 @@ describe('editing session save and release', () => {
             .toBe(false);
         expect(post_message).toHaveBeenCalledWith({
             type: 'showWarning',
-            message: expect.stringContaining('renamed'),
+            message: "A worksheet containing unsaved edits was removed, renamed, or renumbered by another program, or its edits could not be carried over from an earlier version. Restore the worksheet's name, or discard the workbook edit session, before saving.",
         });
     });
 

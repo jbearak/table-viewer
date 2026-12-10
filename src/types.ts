@@ -1401,11 +1401,11 @@ function decode_pending_edit_slots(
             || slot.structuralBasis !== undefined
         ) assert_pending_changes_encoded_bound(decoded);
         // Bringing identities stored before they carried the sheet name up to
-        // date lengthens them. A draft that fit when it was written must stay
-        // readable and writable, so a migration that would cross the bound
-        // keeps the draft as stored, which parks: kept, shown nowhere, and
-        // blocking Save. Migrating part of it would leave its formulas naming
-        // bare sheetIds on a seated draft.
+        // date lengthens them. A draft whose migration would cross the bound
+        // is kept as stored instead, with its bare sheetId, so it parks: kept
+        // durably, shown on no sheet, and blocking Save until it is discarded.
+        // Migrating part of it would leave its formulas naming bare sheetIds on
+        // a seated draft.
         const migrated = with_current_slot_worksheet_ids(decoded);
         if (migrated === decoded || within_pending_changes_bound(decoded) === undefined) return migrated;
         return within_pending_changes_bound(migrated) ?? decoded;
