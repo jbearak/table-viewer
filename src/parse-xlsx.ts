@@ -211,9 +211,11 @@ function resolve_worksheet_parts(
         const key = sheet_name_key(sheet.name);
         const other = names.get(key);
         if (other !== undefined) {
+            const named = other === sheet.name
+                ? `"${other}"`
+                : `"${other}" and "${sheet.name}" (sheet names ignore case)`;
             throw new Error(
-                `This workbook has two sheets named "${other}" and "${sheet.name}" `
-                + '(sheet names ignore case), so Table Viewer cannot open it safely.',
+                `This workbook has two sheets named ${named}, so Table Viewer cannot open it safely.`,
             );
         }
         names.set(key, sheet.name);
