@@ -203,6 +203,70 @@ describe('write_file_atomic', () => {
         expect(leftovers()).toEqual([]);
     });
 
+    posix_only('refuses the hard-link in-place write when the link is pointed at another file first', async () => {
+        const first = path.join(dir, 'first.xlsx');
+        const second = path.join(dir, 'second.xlsx');
+        const link = path.join(dir, 'link.xlsx');
+        fs.writeFileSync(first, 'first');
+        fs.linkSync(first, path.join(dir, 'first-alias.xlsx'));
+        fs.writeFileSync(second, 'second');
+        fs.symlinkSync(first, link);
+        const access = fs.promises.access;
+        vi.spyOn(fs.promises, 'access').mockImplementation(async (...args: Parameters<typeof access>) => {
+            await access(...args);
+            fs.unlinkSync(link);
+            fs.symlinkSync(second, link);
+        });
+
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(first, 'utf8')).toBe('first');
+        expect(fs.readFileSync(second, 'utf8')).toBe('second');
+    });
+
+    posix_only('refuses the in-place write after a denied temporary file when the link was pointed elsewhere', async () => {
+        const first = path.join(dir, 'first.xlsx');
+        const second = path.join(dir, 'second.xlsx');
+        const link = path.join(dir, 'link.xlsx');
+        fs.writeFileSync(first, 'first');
+        fs.writeFileSync(second, 'second');
+        fs.symlinkSync(first, link);
+        const open = fs.promises.open;
+        vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+            if (!String(args[0]).endsWith('.tmp')) return open(...args);
+            if (fs.readlinkSync(link) === first) {
+                fs.unlinkSync(link);
+                fs.symlinkSync(second, link);
+            }
+            throw errno('EACCES');
+        });
+
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(first, 'utf8')).toBe('first');
+        expect(fs.readFileSync(second, 'utf8')).toBe('second');
+    });
+
+    posix_only('refuses to write through a dangling link pointed at an existing file meanwhile', async () => {
+        const missing = path.join(dir, 'missing.xlsx');
+        const second = path.join(dir, 'second.xlsx');
+        const link = path.join(dir, 'link.xlsx');
+        fs.writeFileSync(second, 'second');
+        fs.symlinkSync(missing, link);
+        const lstat = fs.promises.lstat;
+        vi.spyOn(fs.promises, 'lstat').mockImplementationOnce(async (...args: Parameters<typeof lstat>) => {
+            const result = await lstat(...args);
+            fs.unlinkSync(link);
+            fs.symlinkSync(second, link);
+            return result;
+        });
+
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(second, 'utf8')).toBe('second');
+        expect(fs.existsSync(missing)).toBe(false);
+    });
+
     it('checks for an outside change again before each rename retry', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');

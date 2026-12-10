@@ -31,13 +31,43 @@ function delay(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function write_in_place(file_path: string, content: Uint8Array, reason: string): Promise<AtomicWriteOutcome> {
-    await fs.promises.writeFile(file_path, content);
-    return { mode: 'in-place', reason };
+type Destination = { target: string; stat: fs.Stats | null } | { dangling_link: true };
+
+/**
+ * Throw unless `file_path` still names what `resolve_destination` found, unchanged.
+ * The caller checked the file just before saving; the write, fsync and retry
+ * pauses widen that window, so this runs before every replacement, in-place
+ * fallbacks included, rather than overwrite a change another program made.
+ * That includes the path itself: a symlink pointed elsewhere meanwhile names
+ * a different file now, and the save must not land on the old one (or, through
+ * the link, on the new one).
+ */
+async function assert_destination_unchanged(file_path: string, destination: Destination): Promise<void> {
+    const missing = (error: unknown): null => {
+        if (error_code(error) === 'ENOENT') return null;
+        throw error;
+    };
+    let unchanged: boolean;
+    if ('dangling_link' in destination) {
+        // Still a link, and still to nothing.
+        const link = await fs.promises.lstat(file_path).catch(missing);
+        const resolved = await fs.promises.realpath(file_path).catch(missing);
+        unchanged = link?.isSymbolicLink() === true && resolved === null;
+    } else if (destination.stat === null) {
+        // A new file: nothing has taken its name since.
+        unchanged = await fs.promises.lstat(file_path).catch(missing) === null;
+    } else {
+        const { target, stat } = destination;
+        const resolved = await fs.promises.realpath(file_path).catch(() => null);
+        const now = await fs.promises.stat(target).catch(() => null);
+        unchanged = resolved === target && now !== null && now.dev === stat.dev && now.ino === stat.ino
+            && now.size === stat.size && now.mtimeMs === stat.mtimeMs;
+    }
+    if (!unchanged) throw new Error('The file changed on disk while it was being saved.');
 }
 
 /** The file a save should replace: a symlink's target, so the link survives. */
-async function resolve_destination(file_path: string): Promise<{ target: string; stat: fs.Stats | null } | { dangling_link: true }> {
+async function resolve_destination(file_path: string): Promise<Destination> {
     try {
         const target = await fs.promises.realpath(file_path);
         return { target, stat: await fs.promises.stat(target) };
@@ -113,8 +143,13 @@ export async function write_file_atomic(
     options: AtomicWriteOptions = {},
 ): Promise<AtomicWriteOutcome> {
     const destination = await resolve_destination(file_path);
+    const write_in_place = async (to: string, reason: string): Promise<AtomicWriteOutcome> => {
+        await assert_destination_unchanged(file_path, destination);
+        await fs.promises.writeFile(to, content);
+        return { mode: 'in-place', reason };
+    };
     if ('dangling_link' in destination) {
-        return write_in_place(file_path, content, 'the path is a symlink to a missing file');
+        return write_in_place(file_path, 'the path is a symlink to a missing file');
     }
     const { target, stat } = destination;
     if (stat !== null) {
@@ -122,11 +157,11 @@ export async function write_file_atomic(
         // A rename would replace a read-only file the in-place write refuses.
         await fs.promises.access(target, fs.constants.W_OK);
         if (stat.nlink > 1) {
-            return write_in_place(target, content, 'the file has other hard links');
+            return write_in_place(target, 'the file has other hard links');
         }
         const uid = process.getuid?.();
         if (uid !== undefined && uid !== 0 && stat.uid !== uid) {
-            return write_in_place(target, content, 'the file is owned by another user');
+            return write_in_place(target, 'the file is owned by another user');
         }
     }
     const mode = stat === null ? 0o600 : stat.mode & 0o7777;
@@ -140,7 +175,7 @@ export async function write_file_atomic(
             ?? await fs.promises.open(temp, 'wx', mode);
     } catch (error) {
         if (TEMP_CREATE_DENIED_CODES.has(error_code(error) ?? '')) {
-            return write_in_place(target, content, `a temporary file cannot be created beside it (${error_code(error)})`);
+            return write_in_place(target, `a temporary file cannot be created beside it (${error_code(error)})`);
         }
         throw error;
     }
@@ -158,24 +193,10 @@ export async function write_file_atomic(
         } finally {
             await handle.close();
         }
-        // The caller checked the file just before calling; the write, fsync
-        // and retry pauses widen that window, so check again before every
-        // replacement rather than overwrite a change another program made.
-        // That includes the path itself: a symlink pointed elsewhere meanwhile
-        // names a different file now, and the save must not land on the old one.
-        const assert_unchanged = async (): Promise<void> => {
-            if (stat === null) return;
-            const resolved = await fs.promises.realpath(file_path).catch(() => null);
-            const now = await fs.promises.stat(target).catch(() => null);
-            if (resolved !== target || now === null || now.dev !== stat.dev || now.ino !== stat.ino
-                || now.size !== stat.size || now.mtimeMs !== stat.mtimeMs) {
-                throw new Error('The file changed on disk while it was being saved.');
-            }
-        };
         const delays = options.rename_retry_delays_ms ?? DEFAULT_RENAME_RETRY_DELAYS_MS;
         for (let attempt = 0; ; attempt++) {
             try {
-                await assert_unchanged();
+                await assert_destination_unchanged(file_path, destination);
                 await fs.promises.rename(temp, target);
                 renamed = true;
                 break;
@@ -184,8 +205,7 @@ export async function write_file_atomic(
                 if (!RENAME_BUSY_CODES.has(code)) throw error;
                 if (attempt >= delays.length) {
                     await fs.promises.unlink(temp).catch(() => {});
-                    await assert_unchanged();
-                    return write_in_place(target, content, `the file could not be replaced while in use (${code})`);
+                    return write_in_place(target, `the file could not be replaced while in use (${code})`);
                 }
                 await delay(delays[attempt]);
             }
