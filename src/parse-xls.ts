@@ -1218,31 +1218,46 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
     assert_safe_sheet_count(sheet_entries.length);
     const budget = create_workbook_budget();
 
-    const sheets: SheetSlice[] = [];
-    const sheet_starts = new Set<number>();
-    for (const entry of sheet_entries) {
-        const sheet_start_pos = entry.offset;
-        let start_idx = -1;
+    // Each sheet's BOF: the one at its BOUNDSHEET offset, else (a damaged
+    // offset) the first unclaimed BOF after it. Exact matches are claimed
+    // first, so a damaged entry cannot take a sheet that is correctly named,
+    // and a BOF claimed by one entry gives a second entry no rows: every
+    // record then belongs to at most one sheet.
+    const bof_at = new Map<number, number>();
+    for (let index = 0; index < records.length; index++) {
+        if (records.type_at(index) === RT_BOF) bof_at.set(records.offset_at(index), index);
+    }
+    const claimed = new Set<number>();
+    const starts: number[] = sheet_entries.map((entry) => {
+        const exact = bof_at.get(entry.offset);
+        if (exact === undefined || claimed.has(exact)) return -1;
+        claimed.add(exact);
+        return exact;
+    });
+    sheet_entries.forEach((entry, i) => {
+        if (starts[i] !== -1 || bof_at.has(entry.offset)) return;
         for (let index = 0; index < records.length; index++) {
-            if (records.offset_at(index) >= sheet_start_pos && records.type_at(index) === RT_BOF) {
-                start_idx = index;
-                break;
+            if (records.offset_at(index) >= entry.offset && records.type_at(index) === RT_BOF
+                && !claimed.has(index)) {
+                claimed.add(index);
+                starts[i] = index;
+                return;
             }
         }
-        // A second sheet entry naming the same substream gets nothing: its
-        // records are already another sheet's.
-        if (start_idx === -1 || sheet_starts.has(start_idx)) {
+    });
+
+    const sheets: SheetSlice[] = [];
+    sheet_entries.forEach((entry, i) => {
+        if (starts[i] === -1) {
             warnings.push('Some sheet data could not be found. The file may be damaged.');
             sheets.push({ name: entry.name, range: null });
-            continue;
+            return;
         }
-        sheet_starts.add(start_idx);
-
-        start_idx += 1; // skip BOF
-        // A sheet ends at its EOF, or at the next BOF: the first EOF after an
-        // embedded chart's BOF is the chart's own, so cells never sit past a
-        // BOF, and stopping there keeps sheets from nesting. With duplicate
-        // starts refused below, every record belongs to at most one sheet.
+        const start_idx = starts[i] + 1; // skip BOF
+        // A sheet ends at its EOF, or at the next BOF, which keeps sheets from
+        // nesting. Cell records always come before an embedded chart's BOF;
+        // what follows a chart (merges among it) was already cut off at the
+        // chart's EOF before this.
         let end_idx = -1;
         for (let index = start_idx; index < records.length; index++) {
             const type = records.type_at(index);
@@ -1257,7 +1272,7 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
         }
 
         sheets.push({ name: entry.name, range: { start: start_idx, end: end_idx } });
-    }
+    });
 
     return { records, sst, fonts, xfs, format_map, datemode, budget, sheets, warnings };
 }

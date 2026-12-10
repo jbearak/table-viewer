@@ -390,7 +390,10 @@ describe('parse_xls sheet ranges', () => {
         return record(0x0200, data);
     };
 
-    /** Globals naming `names.length` sheets, each at the sheet substream `targets[i]`. */
+    /**
+     * Globals naming `names.length` sheets, each at the sheet substream
+     * `targets[i]`; a fractional target points one byte before that substream.
+     */
     function workbook(names: string[], targets: number[], substreams: Buffer[]): Buffer {
         const boundsheet = (name: string) => {
             const data = Buffer.alloc(8 + name.length);
@@ -406,7 +409,7 @@ describe('parse_xls sheet ranges', () => {
             starts.push(at);
             at += substream.length;
         }
-        sheets.forEach((data, i) => data.writeUInt32LE(starts[targets[i]], 0));
+        sheets.forEach((data, i) => data.writeUInt32LE(starts[Math.floor(targets[i])] - (targets[i] % 1 ? 1 : 0), 0));
         const stream = Buffer.concat([
             bof(5), ...sheets.map((data) => record(0x0085, data)), eof, ...substreams,
             record(0x0099, Buffer.alloc(4200)),
@@ -424,6 +427,15 @@ describe('parse_xls sheet ranges', () => {
         expect((result as { warnings: string[] }).warnings).toContain(
             'Some sheet data could not be found. The file may be damaged.',
         );
+    });
+
+    it('keeps a correctly placed sheet when a damaged entry before it would reach its BOF', () => {
+        const a = Buffer.concat([bof(0x10), dimension(1), number(0, 1), eof]);
+        const b = Buffer.concat([bof(0x10), dimension(2), number(1, 2), eof]);
+        // Sheet X's offset is one byte short of B's BOF; B's is exact.
+        const data = get_data(parse_xls(workbook(['A', 'X', 'B'], [0, 1.5, 1], [a, b])));
+        expect(data.sheets.map((sheet) => [sheet.name, sheet.rowCount])).toEqual([['A', 1], ['X', 0], ['B', 2]]);
+        expect(data.sheets[2].rows[1][0]?.raw).toBe(2);
     });
 
     it('ends a sheet at the next BOF so sheets cannot nest', () => {
