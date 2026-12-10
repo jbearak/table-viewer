@@ -76,6 +76,35 @@ const target = (sheetIndex: number, row: number, column: number): FormulaCalcula
 });
 
 describe('calculate_workbook_formulas', () => {
+    it('leaves a formula chain too deep for the stack uncalculated instead of throwing', async () => {
+        // Each cell refers to the next one down, so calculating the first
+        // recurses through all of them. Deep chains overflowed the stack and
+        // failed the save; they now stop like exhausted work, and the save
+        // leaves those caches for Excel to recalculate.
+        const chain = (length: number) => workbook([{ name: 'Data', rows: Array.from(
+            { length },
+            (_, row) => [cell('0', {
+                formula: row === length - 1 ? '=1' : `=A${row + 2}+1`,
+                formulaResultPending: true,
+            })],
+        ) }]);
+        const request = { edits: [], targets: [target(0, 0, 0)] };
+        expect(calculate_workbook_formulas_bounded(chain(5_000), request)).toEqual([]);
+        expect(calculate_workbook_formulas(chain(5_000), request)).toEqual([]);
+        await expect(calculate_workbook_formulas_cooperatively(chain(5_000), request, {
+            isCancelled: () => false,
+            yieldControl: async () => {},
+        })).resolves.toEqual([]);
+        // Parentheses and signs nest the same way within one formula.
+        const nested = (formula: string) => workbook([{ name: 'Data', rows: [[
+            cell('0', { formula, formulaResultPending: true }),
+        ]] }]);
+        expect(calculate_workbook_formulas(nested(`=${'('.repeat(3_000)}1${')'.repeat(3_000)}`), request)).toEqual([]);
+        expect(calculate_workbook_formulas(nested(`=${'-'.repeat(8_000)}1`), request)).toEqual([]);
+        // A chain well inside the limit still calculates.
+        expect(calculate_workbook_formulas_bounded(chain(100), request)).toEqual([{ ...target(0, 0, 0), value: '100' }]);
+    });
+
     it('calculates Header Row column ranges and row intersections', () => {
         const source = workbook([{ name: 'Data', columnNames: ['Revenue', 'Units'], rows: [
             [cell('Revenue', { rawType: 'string' }), cell('Units', { rawType: 'string' })],
