@@ -11,6 +11,7 @@ import type {
     ViewerSettingTarget,
 } from '../../src/host-ports';
 import type { ResourceUriLike } from '../../src/resource-identity';
+import { write_file_atomic } from '../../src/atomic-file-write';
 
 function file_path_of(resource: ResourceUriLike): string {
     if (resource.scheme.toLowerCase() !== 'file') {
@@ -50,7 +51,10 @@ export const node_file_system_port: FileSystemPort = {
         }
     },
     async write_file(resource, content) {
-        await fs.promises.writeFile(file_path_of(resource), content);
+        const outcome = await write_file_atomic(file_path_of(resource), content);
+        if (outcome.mode === 'in-place') {
+            console.warn(`Saved in place, not atomically, because ${outcome.reason}.`);
+        }
     },
 };
 

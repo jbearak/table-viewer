@@ -500,13 +500,13 @@ export function encode_xml_attr(s: string): string {
 
 /** A character XML cannot hold that ST_Xstring writes as `_xHHHH_`. */
 // eslint-disable-next-line no-control-regex
-const XSTRING_UNSAFE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/;
+const XSTRING_UNSAFE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/;
 // eslint-disable-next-line no-control-regex
-const XSTRING_UNSAFE_G = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g;
+const XSTRING_UNSAFE_G = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
 // A literal `_xHHHH` followed by `_`, or by a character about to be written
 // as an escape (whose own `_` would close the run).
 // eslint-disable-next-line no-control-regex
-const XSTRING_LITERAL_RUN_G = /_(?=x[0-9A-Fa-f]{4}(?:_|[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]))/g;
+const XSTRING_LITERAL_RUN_G = /_(?=x[0-9A-Fa-f]{4}(?:_|[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]))/g;
 const XSTRING_ESCAPE_G = /_x([0-9A-Fa-f]{4})_/g;
 
 /**

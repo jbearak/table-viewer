@@ -1,0 +1,199 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { write_file_atomic } from '../atomic-file-write';
+import { NodeFileRefreshWatcherFactory } from '../node-file-refresh-watcher';
+import type { FileRefreshWatcherEventKind } from '../file-refresh-watcher';
+import { create_resource_identity } from '../resource-identity';
+
+const posix_only = it.skipIf(process.platform === 'win32');
+
+let dir: string;
+
+beforeEach(() => {
+    dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tv-atomic-')));
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function leftovers(): string[] {
+    return fs.readdirSync(dir).filter((name) => name.endsWith('.tmp'));
+}
+
+function errno(code: string): NodeJS.ErrnoException {
+    return Object.assign(new Error(code), { code });
+}
+
+describe('write_file_atomic', () => {
+    posix_only('replaces the content through a new inode and keeps the mode', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'old contents');
+        fs.chmodSync(file, 0o640);
+        const before = fs.statSync(file);
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'));
+
+        expect(outcome).toEqual({ mode: 'atomic' });
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        const after = fs.statSync(file);
+        expect(after.mode & 0o7777).toBe(0o640);
+        expect(after.ino).not.toBe(before.ino);
+        expect(leftovers()).toEqual([]);
+    });
+
+    posix_only('creates a missing file with mode 0600', async () => {
+        const file = path.join(dir, 'new.csv');
+        await write_file_atomic(file, Buffer.from('a,b\n'));
+        expect(fs.readFileSync(file, 'utf8')).toBe('a,b\n');
+        expect(fs.statSync(file).mode & 0o7777).toBe(0o600);
+    });
+
+    posix_only('replaces a symlink target and keeps the link', async () => {
+        const real = path.join(dir, 'real.csv');
+        const link = path.join(dir, 'link.csv');
+        fs.writeFileSync(real, 'old');
+        fs.symlinkSync(real, link);
+
+        await write_file_atomic(link, Buffer.from('new'));
+
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+        expect(fs.readlinkSync(link)).toBe(real);
+        expect(fs.readFileSync(real, 'utf8')).toBe('new');
+        expect(leftovers()).toEqual([]);
+    });
+
+    posix_only('writes a hard-linked file in place so both names keep the new bytes', async () => {
+        const file = path.join(dir, 'a.csv');
+        const other = path.join(dir, 'b.csv');
+        fs.writeFileSync(file, 'old');
+        fs.linkSync(file, other);
+        const inode = fs.statSync(file).ino;
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'));
+
+        expect(outcome).toEqual({ mode: 'in-place', reason: 'the file has other hard links' });
+        expect(fs.statSync(file).ino).toBe(inode);
+        expect(fs.readFileSync(other, 'utf8')).toBe('new');
+    });
+
+    posix_only('refuses a read-only file instead of replacing it', async () => {
+        const file = path.join(dir, 'locked.csv');
+        fs.writeFileSync(file, 'old');
+        fs.chmodSync(file, 0o444);
+        await expect(write_file_atomic(file, Buffer.from('new'))).rejects.toMatchObject({ code: 'EACCES' });
+        expect(fs.readFileSync(file, 'utf8')).toBe('old');
+    });
+
+    it('leaves the original intact and removes the temporary file when the write fails', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const open = fs.promises.open;
+        vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+            const handle = await open(...args);
+            if (args[1] === 'wx') {
+                vi.spyOn(handle, 'writeFile').mockRejectedValue(errno('ENOSPC'));
+            }
+            return handle;
+        });
+
+        await expect(write_file_atomic(file, Buffer.from('new'))).rejects.toMatchObject({ code: 'ENOSPC' });
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('original');
+        expect(leftovers()).toEqual([]);
+    });
+
+    it('removes the temporary file when the rename fails', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        vi.spyOn(fs.promises, 'rename').mockRejectedValue(errno('EXDEV'));
+
+        await expect(write_file_atomic(file, Buffer.from('new'))).rejects.toMatchObject({ code: 'EXDEV' });
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('original');
+        expect(leftovers()).toEqual([]);
+    });
+
+    it('retries a rename refused while another process holds the file', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const rename = fs.promises.rename;
+        const spy = vi.spyOn(fs.promises, 'rename')
+            .mockRejectedValueOnce(errno('EBUSY'))
+            .mockRejectedValueOnce(errno('EPERM'))
+            .mockImplementation(rename);
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'), { rename_retry_delays_ms: [0, 0, 0] });
+
+        expect(outcome).toEqual({ mode: 'atomic' });
+        expect(spy).toHaveBeenCalledTimes(3);
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(leftovers()).toEqual([]);
+    });
+
+    it('falls back to an in-place write, with the reason, when the rename keeps failing', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        vi.spyOn(fs.promises, 'rename').mockRejectedValue(errno('EPERM'));
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'), { rename_retry_delays_ms: [0, 0] });
+
+        expect(outcome).toEqual({ mode: 'in-place', reason: 'the file could not be replaced while in use (EPERM)' });
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(leftovers()).toEqual([]);
+    });
+
+    it('refuses to replace a file another program changed during the write', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const open = fs.promises.open;
+        vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+            const handle = await open(...args);
+            if (args[1] === 'wx') fs.writeFileSync(file, 'someone else, longer');
+            return handle;
+        });
+
+        await expect(write_file_atomic(file, Buffer.from('new'))).rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('someone else, longer');
+        expect(leftovers()).toEqual([]);
+    });
+});
+
+describe('file refresh watching across an atomic save', () => {
+    async function watch_then_save_then_change(force_polling: boolean): Promise<void> {
+        const file = path.join(dir, 'watched.csv');
+        fs.writeFileSync(file, 'a\n');
+        const watcher = new NodeFileRefreshWatcherFactory({ force_polling, poll_interval_ms: 10 })
+            .create(create_resource_identity(file));
+        const events: FileRefreshWatcherEventKind[] = [];
+        let wake: (() => void) | undefined;
+        watcher.on_event((kind) => {
+            events.push(kind);
+            wake?.();
+        });
+        const until = async (done: () => boolean): Promise<void> => {
+            while (!done()) await new Promise<void>((resolve) => { wake = resolve; });
+        };
+        try {
+            await write_file_atomic(file, Buffer.from('b\n'));
+            await until(() => events.length > 0);
+
+            // After the inode changed under it, an external write is still seen.
+            const seen = events.length;
+            fs.writeFileSync(file, 'external change\n');
+            await until(() => events.length > seen);
+
+            expect(events.slice(seen)).not.toContain('delete');
+            expect(fs.readFileSync(file, 'utf8')).toBe('external change\n');
+        } finally {
+            watcher.dispose();
+        }
+    }
+
+    it('keeps reporting changes with the native watcher', () => watch_then_save_then_change(false));
+    it('keeps reporting changes with polling alone', () => watch_then_save_then_change(true));
+});
