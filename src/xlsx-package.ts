@@ -1617,11 +1617,20 @@ function assert_no_table_header_edits(
     };
     // A table shows only where some `<tablePart>` names it, at any depth.
     if (index_of_bytes(xml, 'tablePart') === -1) return;
-    const relationships = parse_relationships(read_part_text(zip, `/${rels_path_for_part(sheet_path)}`) ?? '');
+    // OPC part names compare without case, so `SHEET1.XML.RELS` is this
+    // sheet's relationships part; an exact lookup missed it and checked nothing.
+    const part_text_any_case = (path: string): string | null => {
+        const stored = zip.find_part_name(path);
+        return stored === null ? null : read_part_text(zip, `/${stored}`);
+    };
+    const relationships = parse_relationships(part_text_any_case(`/${rels_path_for_part(sheet_path)}`) ?? '');
     const table_ids = new Set<string>();
     for (const [id, relationship] of relationships) {
         if (TABLE_RELATIONSHIP_TYPES.has(relationship.type)) table_ids.add(id);
     }
+    // A live `<tablePart>` anywhere, inside `mc:AlternateContent` say, with no
+    // table relationship to follow leaves its header row unknown.
+    if (table_ids.size === 0 && find_first_element_by_local_name(xml, 'tablePart') !== null) unreadable();
 
     const root = find_first_element_by_local_name(xml, 'worksheet');
     const section = root === null ? undefined : direct_child_elements(xml, root.element)
@@ -1652,7 +1661,8 @@ function assert_no_table_header_edits(
     for (const id of table_ids) {
         const relationship = relationships.get(id)!;
         if (relationship.external) unreadable();
-        const table = read_part_bytes(zip, `/${resolve_target(sheet_path, relationship.target)}`);
+        const table_name = zip.find_part_name(resolve_target(sheet_path, relationship.target));
+        const table = table_name === null ? null : read_part_bytes(zip, `/${table_name}`);
         const table_root = table === null ? null : find_first_element_by_local_name(table, 'table');
         if (table === null || table_root === null) unreadable();
         const open = opening_tag_text(table!, table_root!.element);

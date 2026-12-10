@@ -290,6 +290,16 @@ export class ZipPackage {
         return entry !== undefined && entry.removed !== true;
     }
 
+    /**
+     * The stored name of the present part whose name matches `path` ignoring
+     * ASCII case, as OPC compares part names, or null. Names that fold to the
+     * same key are refused on open and on add, so at most one matches.
+     */
+    find_part_name(path: string): string | null {
+        const entry = this.by_folded_name.get(folded_path(normalized_path(path)));
+        return entry === undefined || entry.removed === true ? null : entry.name;
+    }
+
     read(path: string): Uint8Array | null {
         const entry = this.by_name.get(normalized_path(path));
         if (!entry || entry.removed) return null;

@@ -489,6 +489,16 @@ describe('Excel table header cells', () => {
         expect(part_text(edit(raw, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
     });
 
+    it('follows a worksheet .rels stored under another case, and refuses a nested tablePart it cannot follow', () => {
+        const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+        const part = `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="x14"><tableParts count="1"><tablePart r:id="rId1"/></tableParts></mc:Choice></mc:AlternateContent>`;
+        const raw = with_table({ part });
+        const rels = part_text(raw, '/xl/worksheets/_rels/sheet1.xml.rels')!;
+        const renamed = with_parts(raw, { '/xl/worksheets/_rels/sheet1.xml.rels': null, '/xl/worksheets/_rels/SHEET1.XML.RELS': rels });
+        expect(() => edit(renamed, 0, 1, 'deaths')).toThrow(/B1: it is a header of the Excel table "Births"/);
+        expect(() => edit(with_table({ part, rels: false }), 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+    });
+
     it('still edits a sheet that only mentions tablePart without a table', () => {
         const empty = workbook(`${body}<tableParts count="0"/>`);
         expect(part_text(edit(empty, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
