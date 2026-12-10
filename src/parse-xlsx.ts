@@ -50,16 +50,11 @@ import {
 import { parse_relationships, rels_path_for_part, type OoxmlRelationship } from './ooxml-relationships';
 import {
     find_sheet_index,
+    workbook_a1_formula_references,
     structured_formula_references,
     translate_a1_formula,
     UNKNOWN_XLSX_FORMULA_RESULT,
 } from './xlsx-formula';
-import {
-    compile_defined_name_resolver,
-    parse_workbook_defined_names,
-    workbook_formula_dependency_references,
-    type DefinedNameResolver,
-} from './xlsx-defined-names';
 
 // The XML scanning primitives live in ./ooxml-xml so the rich-text and
 // hyperlink parsers (and the writer) share the exact same scans.
@@ -764,7 +759,6 @@ function parse_worksheet_core(
     sheet_rels: Map<string, OoxmlRelationship>,
     sheet_index: number,
     sheet_names: readonly string[],
-    defined_names: DefinedNameResolver,
 ): WorksheetWorking {
     // Rich-run resolution cache: one shared string may be referenced by many
     // cells, but binding (run inheritance) depends only on the cell font, so
@@ -1076,11 +1070,10 @@ function parse_worksheet_core(
                         ...data_table_inputs,
                     ]) {
                         assert_safe_xlsx_formula_text(formula_text);
-                        for (const reference of workbook_formula_dependency_references(
+                        for (const reference of workbook_a1_formula_references(
                             formula_text,
                             sheet_index,
                             sheet_names,
-                            defined_names,
                         )) {
                             assert_safe_formula_references(budget, 1);
                             if (
@@ -1351,25 +1344,6 @@ interface OpenedXlsxWorkbook {
     format_map: Map<number, string>;
     datemode: DateMode;
     budget: WorkbookBudget;
-    workbook_xml: string;
-}
-
-/**
- * The defined names in `workbook.xml`, compiled for resolving the formulas of
- * `sheet_names` (the worksheet list from {@link worksheet_part_entries_from_package}).
- * The XLSX reader and the save path both build it here, so a formula's
- * dependencies through names are the same when read and when saved.
- */
-export function defined_name_resolver_from_workbook_xml(
-    workbook_xml: string,
-    sheet_names: readonly string[],
-): DefinedNameResolver {
-    const names = parse_workbook_defined_names(workbook_xml);
-    return compile_defined_name_resolver(
-        names,
-        names.length === 0 ? [] : parse_workbook_xml(workbook_xml).sheets.map(({ name }) => name),
-        sheet_names,
-    );
 }
 
 function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
@@ -1403,7 +1377,7 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
 
     const budget = create_workbook_budget();
 
-    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, workbook_xml };
+    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget };
 }
 
 /** Read and parse one worksheet's own `.rels` part (hyperlink targets live
@@ -1417,7 +1391,7 @@ function worksheet_rels(
 }
 
 export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookData; warnings: string[] }> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, workbook_xml } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget } =
         open_xlsx_workbook(buffer);
 
     // Parse each worksheet
@@ -1425,7 +1399,6 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
     const workings: WorksheetWorking[] = [];
 
     const sheet_names = present_entries.map(({ entry }) => entry.name);
-    const defined_names = defined_name_resolver_from_workbook_xml(workbook_xml, sheet_names);
 
     for (let sheet_index = 0; sheet_index < present_entries.length; sheet_index += 1) {
         const { entry, path: sheet_path } = present_entries[sheet_index];
@@ -1446,7 +1419,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, defined_names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
         );
         workings.push(working);
 
@@ -1486,7 +1459,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
  * directly, eliminating the transient 2x representation peak (Task A7).
  */
 export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<StreamingWorkbook> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, workbook_xml } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget } =
         open_xlsx_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
@@ -1495,7 +1468,6 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     let has_formatting = false;
 
     const sheet_names = present_entries.map(({ entry }) => entry.name);
-    const defined_names = defined_name_resolver_from_workbook_xml(workbook_xml, sheet_names);
 
     for (let sheet_index = 0; sheet_index < present_entries.length; sheet_index += 1) {
         const { entry, path: sheet_path } = present_entries[sheet_index];
@@ -1515,7 +1487,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, defined_names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
         );
         has_formatting ||= working_has_formatting([working]);
         sheets.push(make_streaming_sheet(

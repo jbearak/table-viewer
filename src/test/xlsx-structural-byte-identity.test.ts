@@ -38,7 +38,7 @@ const fixture = (name: string) => new Uint8Array(readFileSync(join(__dirname, 'f
 const GOLDEN: Record<string, string> = {
     'formatted.xlsx cell edit': 'cfebbe6efac35e2d1b93939e58d8f8545981f328a98cad78a46425cb14c80f3c',
     'formatted.xlsx append': '3051c8b761685cd0279e545d9bd22f6a1864faf509d6a9267f1990a3e3a4a021',
-    'representative cell and formula edit': 'de23d28efa56826c5f46d41549aac42b93411f97d6ba29eabd3b8ab0dab34e1e',
+    'representative cell and formula edit': 'c3f6827c5076f472f068be69f62555fff7045e410092c954ae28af7c20c9cd1a',
     'representative append': 'c4f0f08634046d2dd4c02bf4b74c010ba0048798f2cc753a0c1ebb0efb1edb37',
 };
 
