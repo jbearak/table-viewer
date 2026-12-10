@@ -228,6 +228,22 @@ describe('lazy XLSX ZIP packages', () => {
         expect(() => zip.add('/XL/Workbook.xml', Buffer.from('x'))).toThrow('differ only in case');
     });
 
+    it('refuses to revive a removed part while a case variant of it is present', () => {
+        const zip = ZipPackage.open(readFileSync('src/test/fixtures/basic.xlsx'));
+        zip.remove('/xl/workbook.xml');
+        zip.add('/XL/Workbook.xml', Buffer.from('variant'));
+        expect(() => zip.add('/xl/workbook.xml', Buffer.from('revived'))).toThrow('differ only in case');
+        // What it writes, its own reader still opens.
+        const reopened = ZipPackage.open(zip.write());
+        expect(Buffer.from(reopened.read('/xl/workbook.xml')!).toString()).toBe('variant');
+        // Once the variant is gone, the original name can come back, and the
+        // folded lookup finds it.
+        zip.remove('/XL/Workbook.xml');
+        zip.add('/xl/workbook.xml', Buffer.from('revived'));
+        expect(zip.find_part_name('/XL/WORKBOOK.XML')).toBe('xl/workbook.xml');
+        expect(Buffer.from(ZipPackage.open(zip.write()).read('/xl/workbook.xml')!).toString()).toBe('revived');
+    });
+
     it('folds only ASCII case when comparing part names, as OPC does', () => {
         // ECMA-376 Part 2 compares part names case-insensitively over ASCII
         // A-Z only, so `É.png` and `é.png` are two parts, while `A.xml` and

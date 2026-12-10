@@ -385,14 +385,20 @@ export class ZipPackage {
      */
     add(path: string, bytes: Uint8Array): void {
         const name = normalized_path(path);
+        const folded = folded_path(name);
+        // Before reviving a removed entry of this exact name: a case variant
+        // added since would leave two live names the reader refuses.
+        const variant = this.by_folded_name.get(folded);
         const existing = this.by_name.get(name);
+        if (variant !== undefined && variant !== existing && !variant.removed) {
+            throw new ZipPackageError(CASE_COLLISION);
+        }
         if (existing) {
             existing.removed = false;
             existing.replacement = bytes;
+            this.by_folded_name.set(folded, existing);
             return;
         }
-        const variant = this.by_folded_name.get(folded_path(name));
-        if (variant !== undefined && !variant.removed) throw new ZipPackageError(CASE_COLLISION);
         const name_bytes = Buffer.from(name, 'utf8');
         if (name_bytes.length > 0xffff) {
             throw new ZipPackageError('ZIP entry name exceeds classic ZIP limits');
@@ -424,7 +430,7 @@ export class ZipPackage {
         };
         this.entries.push(entry);
         this.by_name.set(name, entry);
-        this.by_folded_name.set(folded_path(name), entry);
+        this.by_folded_name.set(folded, entry);
     }
 
     /** Every present part, without a leading slash; directory entries are omitted. */
