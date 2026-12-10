@@ -1992,12 +1992,6 @@ function remove_namespaced_children(
 }
 
 /**
- * Workbook relationships text without those targeting a removed part.
- * Targets are matched after resolution, since the same part is spelled both
- * `calcChain.xml` (relative to `xl/`) and `/xl/calcChain.xml` in the wild.
- * Located quote-aware and removed by span; see `remove_namespaced_children`.
- */
-/**
  * Whether any relationship but the workbook's calcChain ones names a part in
  * `removed`, in any `.rels` part of the package. Only the workbook's are
  * stripped, so deleting the chain under any other would leave it dangling;
@@ -2034,7 +2028,13 @@ function has_other_relationship_to(
     return false;
 }
 
-/** The workbook relationships part without its calcChain relationships to `removed`. */
+/**
+ * The workbook relationships part without its calcChain relationships to
+ * `removed`. Targets are matched after resolution, since the same part is
+ * spelled both `calcChain.xml` (relative to `xl/`) and `/xl/calcChain.xml` in
+ * the wild. Located quote-aware and removed by span; see
+ * `remove_namespaced_children`.
+ */
 function relationships_removed(xml: string, removed: ReadonlySet<string>): string {
     const document = scan_relationships_document(xml);
     if (document === undefined) throw new Error('Malformed workbook relationships part');
