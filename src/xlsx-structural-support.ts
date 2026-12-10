@@ -27,7 +27,7 @@
  */
 
 import { OoxmlRefusalError, type OoxmlRefusalCode } from './ooxml-refusal';
-import { get_attr, decode_xml } from './ooxml-xml';
+import { get_attr, decode_xml, namespace_declarations } from './ooxml-xml';
 import {
     direct_child_elements,
     too_many_children_message,
@@ -861,11 +861,18 @@ function is_spreadsheetml(namespace: string): boolean {
     return namespace === SPREADSHEETML_NS || namespace === STRICT_SPREADSHEETML_NS;
 }
 
-/** A direct worksheet child's namespace, from its own or the root's declarations. */
-function child_namespace(child_qname: string, child_open: string, root_qname: string, root_open: string): string {
+/** A direct worksheet child's namespace, from its own or the root's declarations.
+ *  The root's are lexed once by the caller: re-reading the root tag for every
+ *  child was quadratic in a crafted root's length times its child count. */
+function child_namespace(
+    child_qname: string,
+    child_open: string,
+    root_qname: string,
+    root_declarations: ReadonlyMap<string, string | null>,
+): string {
     const prefix = qname_prefix(child_qname);
     const attribute = prefix === '' ? 'xmlns' : `xmlns:${prefix}`;
-    const declared = get_attr(child_open, attribute) ?? get_attr(root_open, attribute);
+    const declared = get_attr(child_open, attribute) ?? root_declarations.get(prefix) ?? null;
     if (declared !== null) return declared;
     // Matches the cell writer: an undeclared, unprefixed worksheet is SpreadsheetML.
     return prefix === '' && qname_prefix(root_qname) === '' ? SPREADSHEETML_NS : '';
@@ -1298,10 +1305,10 @@ function scan_worksheet(
     const other_formulas: { location: StructuralFormulaLocation; text: string }[] = [];
     const foreign_references: ForeignReference[] = [];
     if (root !== null) {
-        const root_open = opening_tag_text(xml, root.element);
+        const root_declarations = namespace_declarations(opening_tag_text(xml, root.element));
         for (const child of direct_child_elements(xml, root.element)) {
             const child_open = opening_tag_text(xml, child.element);
-            const namespace = child_namespace(child.name, child_open, root.name, root_open);
+            const namespace = child_namespace(child.name, child_open, root.name, root_declarations);
             const local = local_name(child.name);
             if (namespace === MARKUP_COMPATIBILITY_NS && local === 'AlternateContent') {
                 consider({ code: 'alternate-content', element: child.name });

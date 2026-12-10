@@ -159,6 +159,18 @@ describe('quadratic scans over malformed worksheets', () => {
         }
     });
 
+    it('worksheet children inheriting root namespaces read the root tag once', () => {
+        expect_linear((n) => {
+            const decls = Array.from({ length: n }, (_, i) => ` xmlns:p${i}="urn:x${i}"`).join('');
+            const children = Array.from({ length: n }, (_, i) => `<p${i}:ext/>`).join('');
+            const raw = with_parts(workbook(''), {
+                '/xl/worksheets/sheet1.xml': `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"${decls}><sheetData>${ROWS}</sheetData>${children}</worksheet>`,
+            });
+            return () => expect(scan_xlsx_structural_support(raw)[0].rows.supported).toBe(false);
+        }, 1000);
+    });
+
     it('a formula nested in another refuses structural edits on every sheet', () => {
         const raw = build_fixture_xlsx({ sheets: [
             { name: 'S', body: `<sheetData><row r="1"><c r="A1"><f>T!<f>A1</f></f><v>1</v></c></row></sheetData>` },
