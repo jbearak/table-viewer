@@ -21,7 +21,7 @@ import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture'
  * Data: Item / Qty / Price / Total, Total `=B*C` on rows 2..(rows + 1), and an
  * "All" row with `=SUM(D2:D…)`. Summary: formulas that use the All total.
  */
-async function prices(summary: readonly string[], rows = 4): Promise<DataSource> {
+async function prices(summary: readonly string[], rows = 4, summary_b: readonly string[] = []): Promise<DataSource> {
     const last = rows + 1;
     const data = [row(1, ['Item', 'Qty', 'Price', 'Total'].map((text, column) => cell(`${'ABCD'[column]}1`, text)))];
     for (let n = 2; n <= last; n += 1) {
@@ -38,8 +38,11 @@ async function prices(summary: readonly string[], rows = 4): Promise<DataSource>
             { name: 'Data', body: `<sheetData>${data.join('')}</sheetData>` },
             {
                 name: 'Summary',
-                body: `<sheetData>${summary.map((text, index) =>
-                    row(index + 1, [cell(`A${index + 1}`, { f: text.replace(/^=/, ""), v: 1 })])).join('')}</sheetData>`,
+                body: `<sheetData>${Array.from({ length: Math.max(summary.length, summary_b.length) }, (_, index) =>
+                    row(index + 1, [
+                        ...(index < summary.length ? [cell(`A${index + 1}`, { f: summary[index]!.replace(/^=/, ""), v: 1 })] : []),
+                        ...(index < summary_b.length ? [cell(`B${index + 1}`, { f: summary_b[index]!.replace(/^=/, "") })] : []),
+                    ])).join('')}</sheetData>`,
             },
         ],
     });
@@ -125,18 +128,22 @@ describe('formulas that use a #REF! formula', () => {
         ]);
     });
 
-    it('counts a formula the calculator stopped before as one that might break', async () => {
-        const source = await prices(['=Data!D6', '=1', '=2']);
+    it('counts a pending formula nested too deeply to calculate as one that might break', async () => {
+        // Summary!B1..B5000, saved with no cached values: each names the next,
+        // so evaluating B1 overflows the native stack.
+        const chain = Array.from({ length: 5_000 }, (_, index) => index === 4_999 ? '=1' : `=B${index + 2}+1`);
+        const source = await prices(['=Data!D6', '=1', '=2'], 4, chain);
         const review = review_formula_divergence(source, [
-            // Summary!A2: nested too deeply to calculate, so calculation stops here.
-            { sheetIndex: 1, row: 1, column: 0, value: `=${'-'.repeat(300)}1`, writesFormula: true },
-            // Summary!A3, after it: uses the All total.
+            // Summary!A2: uses the deep chain and the All total.
+            { sheetIndex: 1, row: 1, column: 0, value: '=B1+Data!D6', writesFormula: true },
+            // Summary!A3, after it, still calculates.
             { sheetIndex: 1, row: 2, column: 0, value: '=Data!D6+1', writesFormula: true },
         ], price_deleted(source));
         expect(listed(review)).toEqual([
             '0!5:2 =SUM(C2:C5) ref',
             '1!0:0 =Data!C6 ref',
-            '1!2:0 =Data!C6+1 unchecked',
+            '1!2:0 =Data!C6+1 ref',
+            '1!1:0 =B1+Data!C6 unchecked',
         ]);
     });
 

@@ -58,11 +58,6 @@ const MAX_CALCULATED_FORMULA_LENGTH = 8_193;
 // removed and Excel recalculates them when the saved workbook opens.
 const MAX_SYNCHRONOUS_CALCULATION_WORK = 262_144;
 const CALCULATION_WORK_EXHAUSTED = Symbol('calculation-work-exhausted');
-// Every nested operand (a parenthesis, a function argument, a sign, or a
-// referenced formula cell's own operands) adds generator frames to the native
-// stack. On a Node main thread the stack runs out at roughly 480 nested
-// operands, so stop well short of that and treat the rest like exhausted work.
-const MAX_OPERAND_NESTING = 256;
 
 export interface FormulaCalculationAddress {
     readonly sheetIndex: number;
@@ -620,7 +615,6 @@ export function* calculate_workbook_formula_steps(
     const memo = new Map<string, Scalar>();
     const visiting = new Set<string>();
     let parser_work = 0;
-    let operand_nesting = 0;
     let work_remaining = max_work;
 
     const consume_work = (units: number): void => {
@@ -849,15 +843,6 @@ export function* calculate_workbook_formula_steps(
         }
 
         private *unary(): CalculationSteps<FormulaValue> {
-            // Not restored on a throw: any throw abandons the whole calculation.
-            operand_nesting += 1;
-            if (operand_nesting > MAX_OPERAND_NESTING) throw CALCULATION_WORK_EXHAUSTED;
-            const value = yield* this.nested_unary();
-            operand_nesting -= 1;
-            return value;
-        }
-
-        private *nested_unary(): CalculationSteps<FormulaValue> {
             yield* this.whitespace();
             const operator = this.formula[this.offset];
             if (operator === '+' || operator === '-') {
@@ -1175,7 +1160,15 @@ export function* calculate_workbook_formula_steps(
             calculated = yield* evaluate_cell(target);
         } catch (error) {
             if (error === CALCULATION_WORK_EXHAUSTED) return results;
-            throw error;
+            if (!is_stack_overflow(error)) throw error;
+            // Nested too deeply for the native stack (a long chain of cells
+            // each naming the next, or deep parentheses): this target gets no
+            // result, so Save leaves its cache for Excel to recalculate, and the
+            // rest still calculate. Only finished cells were memoized; the ones
+            // the overflow abandoned are still marked as being visited.
+            visiting.clear();
+            yield;
+            continue;
         }
         results.push(calculated.kind === 'number'
             ? { ...target, value: result_text(calculated.value) }
@@ -1185,6 +1178,11 @@ export function* calculate_workbook_formula_steps(
         yield;
     }
     return results;
+}
+
+/** Whether `error` is V8's native stack overflow. */
+function is_stack_overflow(error: unknown): boolean {
+    return error instanceof RangeError && error.message === 'Maximum call stack size exceeded';
 }
 
 /** Calculate synchronously for save planning and focused callers. */

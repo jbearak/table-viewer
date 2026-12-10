@@ -329,11 +329,11 @@ function* dependent_steps(
         const key = address_key(edit);
         return edit.writesFormula && !direct.has(key) && !untargeted.has(key);
     }).map(({ sheetIndex, row, column }) => ({ sheetIndex, row, column }));
-    // The calculator answers each target in order, so `calculated[i]` is what
-    // `targets[i]` shows; the first `from_graph` targets are source formulas
-    // the graph says use a broken one.
+    // The calculator answers targets in order but skips one nested too deeply
+    // to calculate, so results are matched by cell; the first `from_graph`
+    // targets are source formulas the graph says use a broken one.
     let targets: FormulaCalculationAddress[] = [];
-    let calculated: readonly FormulaCalculationResult[] = [];
+    let calculated = new Map<string, FormulaCalculationResult>();
     let from_graph = 0;
     while (true) {
         const used = new Map<string, FormulaCalculationAddress>();
@@ -361,11 +361,12 @@ function* dependent_steps(
         yield;
         targets = [...used.values(), ...pending];
         from_graph = used.size;
-        calculated = yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts });
+        calculated = new Map((yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts }))
+            .map((result) => [address_key(result), result]));
         // A pending formula that breaks passes it on to the source formulas that use its cell.
         let grew = false;
         for (let index = from_graph; index < targets.length; index += 1) {
-            if (calculated[index]?.error === 'invalid reference' && add_root(targets[index]!)) grew = true;
+            if (calculated.get(address_key(targets[index]!))?.error === 'invalid reference' && add_root(targets[index]!)) grew = true;
         }
         if (!grew) break;
     }
@@ -377,9 +378,8 @@ function* dependent_steps(
             since_yield = 0;
             yield;
         }
-        // The calculator stops early on work it cannot finish (a formula nested
-        // too deeply); a target it never reached counts as unchecked.
-        const result = calculated[index];
+        // A target nested too deeply to calculate has no result: unchecked.
+        const result = calculated.get(address_key(targets[index]!));
         const error = result?.error;
         if (error === 'invalid reference') ref.push(targets[index]!);
         else if (result === undefined || (error !== undefined && UNCHECKED_ERRORS.has(error))) {
