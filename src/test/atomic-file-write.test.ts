@@ -179,6 +179,30 @@ describe('write_file_atomic', () => {
         expect(fs.readFileSync(file, 'utf8')).toBe('someone else, longer');
         expect(leftovers()).toEqual([]);
     });
+    posix_only('refuses to save when the link is pointed at another file during the write', async () => {
+        const first = path.join(dir, 'first.xlsx');
+        const second = path.join(dir, 'second.xlsx');
+        const link = path.join(dir, 'link.xlsx');
+        fs.writeFileSync(first, 'first');
+        fs.writeFileSync(second, 'second');
+        fs.symlinkSync(first, link);
+        const open = fs.promises.open;
+        vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+            const handle = await open(...args);
+            if (String(args[0]).endsWith('.tmp')) {
+                fs.unlinkSync(link);
+                fs.symlinkSync(second, link);
+            }
+            return handle;
+        });
+
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(first, 'utf8')).toBe('first');
+        expect(fs.readFileSync(second, 'utf8')).toBe('second');
+        expect(leftovers()).toEqual([]);
+    });
+
     it('checks for an outside change again before each rename retry', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');

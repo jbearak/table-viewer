@@ -161,10 +161,13 @@ export async function write_file_atomic(
         // The caller checked the file just before calling; the write, fsync
         // and retry pauses widen that window, so check again before every
         // replacement rather than overwrite a change another program made.
+        // That includes the path itself: a symlink pointed elsewhere meanwhile
+        // names a different file now, and the save must not land on the old one.
         const assert_unchanged = async (): Promise<void> => {
             if (stat === null) return;
+            const resolved = await fs.promises.realpath(file_path).catch(() => null);
             const now = await fs.promises.stat(target).catch(() => null);
-            if (now === null || now.dev !== stat.dev || now.ino !== stat.ino
+            if (resolved !== target || now === null || now.dev !== stat.dev || now.ino !== stat.ino
                 || now.size !== stat.size || now.mtimeMs !== stat.mtimeMs) {
                 throw new Error('The file changed on disk while it was being saved.');
             }
