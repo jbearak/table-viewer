@@ -11,7 +11,7 @@ import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
 import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
 import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
 import { ZipPackage } from '../zip-package';
-import { parse_relationships } from '../ooxml-relationships';
+import { MAX_PART_RELATIONSHIPS, parse_relationships } from '../ooxml-relationships';
 
 const ROWS = `<row r="1">${cell('A1', 'name')}${cell('B1', 1)}</row>`
     + `<row r="2">${cell('A2', 2)}${cell('B2', 3)}</row>`;
@@ -224,6 +224,32 @@ describe('element counts past what a sheet can hold', () => {
 
     it('refuses to open a workbook past the hyperlink limit', async () => {
         await expect(parse_xlsx(workbook(links(65_531)))).rejects.toThrow(/more than 65,530 <hyperlink>/);
+    });
+
+    it('reads a .rels part up to the relationship cap and refuses more', () => {
+        const rels = (n: number): string => '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + Array.from({ length: n }, (_, i) => `<Relationship Id="r${i}" Type="t" Target="x${i}.xml"/>`).join('')
+            + '</Relationships>';
+        expect(parse_relationships(rels(MAX_PART_RELATIONSHIPS)).size).toBe(MAX_PART_RELATIONSHIPS);
+        expect(() => parse_relationships(rels(MAX_PART_RELATIONSHIPS + 1))).toThrow(/more than 131,072 relationships/);
+        // Non-relationship children count too: each is a span the scan keeps.
+        expect(() => parse_relationships(rels(MAX_PART_RELATIONSHIPS).replace('</Relationships>', '<x/></Relationships>')))
+            .toThrow(/more than 131,072 relationships/);
+    });
+
+    it('opens a sheet at the hyperlink limit with a relationship per link', async () => {
+        const n = 65_530;
+        const sheet_links = `<sheetData>${ROWS}</sheetData><hyperlinks>${Array.from({ length: n }, (_, i) =>
+            `<hyperlink ref="A1" r:id="rL${i}"/>`).join('')}</hyperlinks>`;
+        const raw = with_parts(build_fixture_xlsx({ sheets: [{ name: 'S', body: sheet_links }] }), {
+            '/xl/worksheets/_rels/sheet1.xml.rels': '<?xml version="1.0" encoding="UTF-8"?>'
+                + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + Array.from({ length: n }, (_, i) => '<Relationship Id="rL' + i + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"'
+                    + ` Target="https://example.com/${i}" TargetMode="External"/>`).join('')
+                + '</Relationships>',
+        });
+        const cell = (await parse_xlsx(raw)).data.sheets[0].rows[0][0] as { hyperlink?: unknown };
+        expect(cell.hyperlink).toEqual({ kind: 'external', target: `https://example.com/${n - 1}` });
     });
 
     it('restructures up to 16,384 <col> elements and refuses more', () => {

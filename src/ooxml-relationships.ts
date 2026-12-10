@@ -19,6 +19,15 @@ export const TRANSITIONAL_PACKAGE_RELATIONSHIPS_NS
 export const STRICT_PACKAGE_RELATIONSHIPS_NS
     = 'http://purl.oclc.org/ooxml/package/relationships';
 
+/**
+ * The most children a `.rels` part may hold. A small compressed part can
+ * expand into millions of elements, each a span kept by the scan, so the scan
+ * stops past this and refuses. A sheet at Excel's 65,530-hyperlink limit,
+ * each link with its own relationship, still leaves room for as many others
+ * (drawings, tables, form controls).
+ */
+export const MAX_PART_RELATIONSHIPS = 131_072;
+
 export interface OoxmlRelationship {
     readonly type: string;
     readonly target: string;
@@ -71,7 +80,14 @@ export function scan_relationships_document(
     // The root's declarations, read once: re-lexing a long root tag for every
     // child that inherits from it made the scan quadratic.
     const root_bindings = namespace_declarations(root_open);
-    const relationships = direct_child_elements(bytes, root.element).flatMap((child) => {
+    const children = direct_child_elements(bytes, root.element, MAX_PART_RELATIONSHIPS);
+    if (children.length > MAX_PART_RELATIONSHIPS) {
+        throw new Error(
+            `This workbook has a relationships part with more than ${MAX_PART_RELATIONSHIPS.toLocaleString('en-US')} `
+            + 'relationships, more than Table Viewer can handle safely.',
+        );
+    }
+    const relationships = children.flatMap((child) => {
         if (child.name.slice(child.name.lastIndexOf(':') + 1) !== 'Relationship') return [];
         const open = opening_tag_text(bytes, child.element);
         const prefix = qname_prefix(child.name);
