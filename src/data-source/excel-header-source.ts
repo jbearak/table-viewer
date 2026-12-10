@@ -20,6 +20,7 @@ import {
 } from './interface';
 import type { MergeRange } from '../types';
 import { sanitize_excel_header_overrides } from '../types';
+import { normalized_column_name } from '../column-name';
 
 const DETECTION_DATA_ROWS = 32;
 const DETECTION_MAX_COLUMNS = 256;
@@ -819,10 +820,9 @@ export function detect_first_row_as_header(
         ) {
             return false;
         }
-        const normalized = text.normalize('NFKC')
-            .trim()
-            .replace(/\s+/g, ' ')
-            .toLocaleLowerCase();
+        // The rename check's key: names a structured reference matches as one
+        // are duplicates here too.
+        const normalized = normalized_column_name(text);
         if (normalized_names.has(normalized)) return false;
         normalized_names.add(normalized);
     }
