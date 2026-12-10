@@ -129,7 +129,15 @@ export async function open_file_source<S extends { close(): void }>(
     let source: S | undefined;
     try {
         if (is_cancelled()) throw abort_error(format);
-        file = new SourceFile(fs.openSync(file_path, 'r'), file_path, format);
+        // Non-blocking, so a FIFO with no writer cannot hang the host thread
+        // in open(2); anything but a regular file is then refused. The flag
+        // does nothing to reads of a regular file.
+        const fd = fs.openSync(file_path, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+        if (!fs.fstatSync(fd).isFile()) {
+            fs.closeSync(fd);
+            throw new Error('not a regular file');
+        }
+        file = new SourceFile(fd, file_path, format);
         source = build(file);
         if (is_cancelled()) throw abort_error(format);
         const observed = await file.observe(include_digest, is_cancelled);
