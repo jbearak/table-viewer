@@ -282,14 +282,15 @@ export function number_format_is_date(format: XlsxNumberFormat, value?: number):
 export const MAX_NUMBER_FORMAT_CODE_LENGTH = 255;
 
 /**
- * Whether a workbook's custom number format code is used at all. A longer
- * code can only come from another writer. It went to the grid with every cell
- * it styles, and its literal text was copied into each formatted value, so one
- * large code made a small file exhaust memory on open. Such cells show their
- * plain value instead.
+ * The number format code a workbook's format record is read as. A code longer
+ * than Excel allows can only come from another writer. It went to the grid with
+ * every cell it styles, and its literal text was copied into each formatted
+ * value, so one large code made a small file exhaust memory on open. Such a
+ * code reads as General. Dropping it instead would let its ID fall back to a
+ * built-in format, and ID 14 would show a plain number as a date.
  */
-export function usable_number_format_code(code: string): boolean {
-    return code.length <= MAX_NUMBER_FORMAT_CODE_LENGTH;
+export function bounded_number_format_code(code: string): string {
+    return code.length <= MAX_NUMBER_FORMAT_CODE_LENGTH ? code : 'General';
 }
 
 /** Check whether an XF format index refers to a date/time format. */

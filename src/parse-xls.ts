@@ -17,12 +17,12 @@ import {
     type StreamingWorkbook,
 } from './data-source/cell-fill';
 import {
+    bounded_number_format_code,
     format_value,
     get_style,
     is_date_format,
     is_valid_excel_date_serial,
     serial_to_iso,
-    usable_number_format_code,
 } from './spreadsheet-format';
 import type { FontEntry, XfEntry, DateMode } from './spreadsheet-format';
 import type { WorkbookData, SheetData, CellData, MergeRange } from './types';
@@ -700,7 +700,7 @@ function read_formats(records: Iterable<BiffRecord>): Map<number, string> {
         const index = buf.readUInt16LE(0);
         const char_count = buf.readUInt16LE(2);
         const result = read_biff8_string(buf, 4, char_count);
-        if (usable_number_format_code(result.value)) formats.set(index, result.value);
+        formats.set(index, bounded_number_format_code(result.value));
     }
 
     return formats;
