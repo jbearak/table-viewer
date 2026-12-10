@@ -59,6 +59,7 @@ import {
 // hyperlink parsers (and the writer) share the exact same scans.
 import {
     decode_xml,
+    decode_xstring,
     find_element_section,
     find_tag_end as find_text_tag_end,
     get_attr,
@@ -993,8 +994,9 @@ function parse_worksheet_core(
                     formatted = raw !== null ? String(raw) : '';
                     rawType = 'error';
                 } else if (t === 'str') {
-                    // Inline formula string result
-                    raw = v_bytes !== null ? decode_xml(utf8_text(v_bytes)) : null;
+                    // Inline formula string result: an ST_Xstring, escaped
+                    // as shared and inline string text is.
+                    raw = v_bytes !== null ? decode_xstring(decode_xml(utf8_text(v_bytes))) : null;
                     formatted = raw !== null ? String(raw) : '';
                 } else if (t === 'inlineStr') {
                     // Inline string — same rich-run parsing as shared strings.

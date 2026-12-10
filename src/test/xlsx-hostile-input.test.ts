@@ -548,6 +548,17 @@ describe('parts not encoded as UTF-8', () => {
     });
 });
 
+describe('formula string results', () => {
+    it('decode _xHHHH_ escapes as shared and inline strings do', async () => {
+        const raw = workbook('<sheetData><row r="1">'
+            + '<c r="A1" t="str"><f>"x"</f><v>a_x000D_b</v></c>'
+            + '<c r="B1" t="str"><f>"x"</f><v>_x005F_x000D_</v></c>'
+            + '</row></sheetData>');
+        const row = (await parse_xlsx(raw)).data.sheets[0].rows[0];
+        expect(row.slice(0, 2).map((value) => (value as { raw: unknown }).raw)).toEqual(['a\rb', '_x000D_']);
+    });
+});
+
 describe('parts stored under another case', () => {
     const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
     const LINK = `${R}/hyperlink`;
