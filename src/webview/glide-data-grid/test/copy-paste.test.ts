@@ -867,3 +867,27 @@ describe("HTML copy keeps carriage returns", () => {
         expect(decoded?.[0][1].rawValue).toBe("https://example.com/a\rb");
     });
 });
+
+test("a cut still matches when the clipboard re-serialized its HTML and lost the CR", () => {
+    const operationId = "01234567-89ab-cdef";
+    const cells = [[{
+        kind: GridCellKind.Text,
+        data: "first\r\nsecond",
+        displayData: "first\r\nsecond",
+        allowOverlay: true,
+        clipboardData: {
+            source: "workbook-1/sheet-1",
+            location: [0, 0],
+            gridLocation: [0, 0],
+        },
+    }]] as unknown as GridCell[][];
+    const { textHtml } = getCopyBufferContents(cells, [0], "cut", operationId);
+    const expected = decodeHTML(textHtml);
+    // The async Clipboard API sanitizes HTML by parsing and serializing it,
+    // which writes the CR literally; parsing that again yields LF.
+    const reserialized = new DOMParser().parseFromString(textHtml, "text/html").body.innerHTML;
+    const pasted = decodeHTML(reserialized);
+    expect(pasted?.[0][0].rawValue).toBe("first\nsecond");
+    expect(cutSourceGridLocations(pasted!, "workbook-1/sheet-1", operationId, expected))
+        .toEqual([[0, 0]]);
+});

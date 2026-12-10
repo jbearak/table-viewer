@@ -435,6 +435,15 @@ export interface CutSourceCell {
         | { readonly kind: "pending"; readonly pendingRowId: string };
 }
 
+// The copy encodes CR as &#13;, but a clipboard that sanitizes HTML (the
+// async Clipboard API parses and re-serializes it) writes the CR literally and
+// the next parse turns it into LF. Compare line endings loosely so such a cut
+// still matches its own source cells.
+function cutComparableValue(value: CellBuffer["rawValue"] | CellBuffer["formatted"]): string {
+    return JSON.stringify(value, (_key, item: unknown) =>
+        typeof item === "string" ? item.replace(/\r\n?/g, "\n") : item);
+}
+
 export function cutSourceCells(
     buffer: CopyBuffer,
     destinationSource: string | undefined,
@@ -465,8 +474,8 @@ export function cutSourceCells(
             const expected_metadata = expected?.clipboardData;
             if (expected === undefined || expected_metadata === undefined
                 || expected.format !== cell.format
-                || JSON.stringify(expected.rawValue) !== JSON.stringify(cell.rawValue)
-                || JSON.stringify(expected.formatted) !== JSON.stringify(cell.formatted)
+                || cutComparableValue(expected.rawValue) !== cutComparableValue(cell.rawValue)
+                || cutComparableValue(expected.formatted) !== cutComparableValue(cell.formatted)
                 || expected_metadata.source !== metadata.source
                 || expected_metadata.formula !== metadata.formula
                 || expected_metadata.location[0] !== metadata.location[0]
