@@ -278,20 +278,27 @@ export function number_format_is_date(format: XlsxNumberFormat, value?: number):
     return number_format_section_from(compiled, value).isDate;
 }
 
+/** Excel refuses custom number format codes longer than this. */
+export const MAX_NUMBER_FORMAT_CODE_LENGTH = 255;
+
+/**
+ * Whether a workbook's custom number format code is used at all. A longer
+ * code can only come from another writer. It went to the grid with every cell
+ * it styles, and its literal text was copied into each formatted value, so one
+ * large code made a small file exhaust memory on open. Such cells show their
+ * plain value instead.
+ */
+export function usable_number_format_code(code: string): boolean {
+    return code.length <= MAX_NUMBER_FORMAT_CODE_LENGTH;
+}
+
 /** Check whether an XF format index refers to a date/time format. */
 export function is_date_format(xf_index: number, xfs: XfEntry[], format_map: Map<number, string>): boolean {
     const format = resolve_number_format(xf_index, xfs, format_map, 0);
     return format !== undefined && number_format_is_date(format);
 }
 
-/** Excel refuses custom number format codes longer than this. */
-const MAX_NUMBER_FORMAT_CODE_LENGTH = 255;
-
 export function format_number_value(raw: number, format: XlsxNumberFormat): string {
-    // A longer code can only come from another writer. Its literal text is
-    // copied into every cell it formats, so a large one made each cell that
-    // long and a small file could exhaust memory on open.
-    if (format.code.length > MAX_NUMBER_FORMAT_CODE_LENGTH) return String(raw);
     try {
         return SSF.format(format.code, raw, { date1904: format.date1904 === true });
     } catch {

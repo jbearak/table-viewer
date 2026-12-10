@@ -30,6 +30,7 @@ import {
     is_valid_excel_date_serial,
     format_number_value,
     format_value,
+    usable_number_format_code,
     get_style,
     number_format_is_date,
 } from './spreadsheet-format';
@@ -372,7 +373,7 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
             count();
             const id = get_attr(open_tag, 'numFmtId');
             const code = get_attr(open_tag, 'formatCode');
-            if (id && code) {
+            if (id && code && usable_number_format_code(code)) {
                 format_map.set(parseInt(id, 10), code);
             }
         });
