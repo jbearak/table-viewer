@@ -54,6 +54,7 @@ import { font_to_style } from './xlsx-rich-text';
 import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
+    defined_name_resolver_from_workbook_xml,
     parse_workbook_xml,
     style_element_counter,
     resolve_part_path,
@@ -84,6 +85,7 @@ import {
 import { ZipPackage, ZipPackageError } from './zip-package';
 import { create_workbook_budget } from './spreadsheet-safety';
 import type { XlsxPendingRowFormat } from './pending-changes';
+import type { DefinedNameResolver } from './xlsx-defined-names';
 
 /**
  * Package-level (.xlsx container) side of `putexcel`-style saving.
@@ -1418,6 +1420,7 @@ export function write_xlsx_workbook_cell_edits(
     } else {
         const has_value_edits = active.some(({ edits }) => edits.length > 0);
         const formula_budget = create_workbook_budget();
+        let defined_names: DefinedNameResolver | undefined;
         const dependency_sheets = !has_value_edits
             ? parts.map(() => ({}))
             : options?.formulaDependencies?.length === parts.length
@@ -1432,6 +1435,10 @@ export function write_xlsx_workbook_cell_edits(
                         worksheet_scan_input(content),
                         sheet_index,
                         sheet_names,
+                        defined_names ??= defined_name_resolver_from_workbook_xml(
+                            read_part_text(zip, '/xl/workbook.xml') ?? '',
+                            sheet_names,
+                        ),
                         formula_budget,
                     ),
                 };

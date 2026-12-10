@@ -40,10 +40,14 @@ import {
     compile_a1_formula_move_retargeter,
     retarget_renamed_structured_formula,
     translate_a1_formula,
-    workbook_a1_formula_references,
     type XlsxFormulaCellMove,
     type StructuredFormulaColumnRename,
 } from './xlsx-formula';
+import {
+    NO_DEFINED_NAMES,
+    workbook_formula_dependency_references,
+    type DefinedNameResolver,
+} from './xlsx-defined-names';
 import {
     classify_xlsx_cell_value,
     is_text_number_format,
@@ -1838,6 +1842,7 @@ function worksheet_formula_state(
     sheet_index = 0,
     sheet_names: readonly string[] = [sheet_name ?? ''],
     formula_budget: WorkbookBudget = create_workbook_budget(),
+    defined_names: DefinedNameResolver = NO_DEFINED_NAMES,
 ): WorksheetFormulaState {
     const formulas: WorksheetFormulaCell[] = [];
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
@@ -1920,10 +1925,11 @@ function worksheet_formula_state(
             ...formula.dataTableInputs,
         ]) {
             assert_safe_xlsx_formula_text(formula_text);
-            for (const reference of workbook_a1_formula_references(
+            for (const reference of workbook_formula_dependency_references(
                 formula_text,
                 sheet_index,
                 sheet_names,
+                defined_names,
             )) {
                 assert_safe_formula_references(formula_budget, 1);
                 if (
@@ -1950,6 +1956,7 @@ export function worksheet_formula_dependencies(
     xml: Uint8Array,
     sheet_index: number,
     sheet_names: readonly string[],
+    defined_names: DefinedNameResolver,
     formula_budget: WorkbookBudget = create_workbook_budget(),
 ): readonly number[] {
     const sheet_data = scan_worksheet_structure(xml).sheet_data;
@@ -1961,6 +1968,7 @@ export function worksheet_formula_dependencies(
         sheet_index,
         sheet_names,
         formula_budget,
+        defined_names,
     ).dependencies;
 }
 
