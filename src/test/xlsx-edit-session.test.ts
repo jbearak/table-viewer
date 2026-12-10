@@ -4087,6 +4087,31 @@ describe('xlsx edit sessions', () => {
         expect(warning).toHaveBeenCalledWith(expect.stringContaining('Restore it or discard'));
         expect(bytes).toBe(before);
         expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null)).toContain('parked draft');
+
+        // Discarding the workbook edit session drops the parked draft, and the
+        // same save then goes through.
+        await panel.__receive({ type: 'discardEditSession', editSessionId: session });
+        await controller_of(panel).drain();
+        expect(state.get_state(file_path).pendingEdits).toBeUndefined();
+        await panel.__receive({ type: 'requestEditSession', requestId: 'y', sheetIndex: 1 });
+        const next_session = latest_edit_session(panel)!.editSessionId!;
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: {
+                editSessionId: next_session,
+                saveRequestId: 'save-after-discard',
+                worksheets: [{
+                    sheetIndex: 1,
+                    sheetName: 'Inventory',
+                    worksheetId: worksheet_identity_key('2', 'Inventory'),
+                    edits: { '1:0': 'Gadget' },
+                    dirtyEdits: { '1:0': { value: 'Gadget', base: 'Widget' } },
+                }],
+            },
+        });
+        await wait_for_observable(() => save_results(panel).length > 1);
+        expect(save_results(panel).at(-1)).toMatchObject({ success: true });
+        expect((await parse_xlsx(bytes)).data.sheets[1].rows[1][0]?.raw).toBe('Gadget');
     });
 
     it('leaves a parked append draft alone when another worksheet takes its index', async () => {
