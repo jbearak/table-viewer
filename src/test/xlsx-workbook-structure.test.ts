@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'fs';
 import CFB from 'cfb';
 import {
     iter_worksheet_elements,
@@ -351,5 +352,46 @@ describe('shared formula follower expansion', () => {
             { type: 'shared', reference: null, sharedIndex: '0', text: '' },
             { type: 'shared', reference: null, sharedIndex: '9', text: '' },
         ])).toBe(8);
+    });
+});
+
+describe('style and workbook section lookup cost', () => {
+    it('finds a live section after many near-miss openers in one pass', () => {
+        // `find_element_section` rebuilt its comment ranges for every `<cellXfsX`
+        // candidate: 8,000 of them took 0.9 s, so 40,000 would take ~25 s and fail
+        // this test by its timeout alone. One pass takes milliseconds.
+        const misses = '<cellXfsX/>'.repeat(40_000);
+        const styles = parse_styles(`<styleSheet xmlns="${MAIN}">${misses}`
+            + '<cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>');
+        expect(styles.xfs).toEqual([{ font_index: 0, format_index: 14 }]);
+        const sheets = parse_workbook_xml(`<workbook xmlns="${MAIN}" xmlns:r="${REL}">`
+            + `${'<sheetsX/>'.repeat(40_000)}<sheets><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>`).sheets;
+        expect(sheets.map((sheet) => sheet.rId)).toEqual(['rId1']);
+    });
+});
+
+describe('writer style tables index live markup only', () => {
+    it('takes a rich run base font from the live font, not a commented one before it', () => {
+        // The writer's font list for run bases was comment-blind while
+        // `parse_styles` is not, so font 0 was the commented `Ghost` to one side
+        // and the live `Calibri` to the other.
+        const file = CFB.read(readFileSync('src/test/fixtures/formatted.xlsx'), { type: 'buffer' });
+        const entry = CFB.find(file, '/xl/styles.xml')!;
+        const styles = Buffer.from(entry.content as Uint8Array).toString('utf8');
+        const patched = styles.replace(
+            '<fonts count="1" x14ac:knownFonts="1">',
+            '<fonts count="1" x14ac:knownFonts="1"><!-- <font><name val="Ghost"/></font> -->',
+        );
+        expect(patched).not.toBe(styles);
+        entry.content = Buffer.from(patched, 'utf8');
+        entry.size = entry.content.length;
+        const raw = new Uint8Array(CFB.write(file, { type: 'buffer', fileType: 'zip' }) as ArrayBuffer);
+        const out = write_xlsx_cell_edits(raw, 0, [{
+            row: 0, col: 0, value: 'plain bold',
+            runs: [{ text: 'plain ' }, { text: 'bold', style: { bold: true } }],
+        }]);
+        const sheet = part_text(out, 'xl/worksheets/sheet1.xml');
+        expect(sheet).toContain('<rFont val="Calibri"/>');
+        expect(sheet).not.toContain('Ghost');
     });
 });
