@@ -575,6 +575,26 @@ describe('parts stored under another case', () => {
         expect(text).toContain('https://example.com/new');
     });
 
+    it('reads sheets whose part names differ only in non-ASCII case as two parts', async () => {
+        const zip = ZipPackage.open(build_fixture_xlsx({ sheets: [
+            { name: 'Upper', body: `<sheetData><row r="1">${cell('A1', 1)}</row></sheetData>` },
+            { name: 'Lower', body: `<sheetData><row r="1">${cell('A1', 2)}</row></sheetData>` },
+        ] }));
+        const rename = (from: string, to: string): void => {
+            zip.add(to, zip.read(from)!);
+            zip.remove(from);
+        };
+        rename('xl/worksheets/sheet1.xml', 'xl/worksheets/\u00c9.xml');
+        rename('xl/worksheets/sheet2.xml', 'xl/worksheets/\u00e9.xml');
+        for (const part of ['xl/_rels/workbook.xml.rels', '[Content_Types].xml']) {
+            zip.replace(part, Buffer.from(zip.read_text(part)!
+                .replace('sheet1.xml', '\u00c9.xml').replace('sheet2.xml', '\u00e9.xml'), 'utf8'));
+        }
+        // ZIP lookup folds ASCII case only, as OPC does, so these are two parts.
+        const sheets = (await parse_xlsx(zip.write())).data.sheets;
+        expect(sheets.map((sheet) => sheet.rows[0][0])).toMatchObject([{ raw: 1 }, { raw: 2 }]);
+    });
+
     it('reads and edits a workbook whose workbook .rels is stored under another case', async () => {
         const raw = workbook(`<sheetData>${ROWS}</sheetData>`);
         const rels = part_text(raw, '/xl/_rels/workbook.xml.rels')!;

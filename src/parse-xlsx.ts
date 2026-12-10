@@ -203,7 +203,7 @@ interface ResolvedWorksheet {
  * numbered. Two shapes are refused outright, before any worksheet is inflated:
  *
  * - Two sheets resolving to one part (the same relationship id, or two ids whose
- *   targets name one part — part names compare case-insensitively). Each sheet
+ *   targets name one part — part names compare ignoring ASCII case). Each sheet
  *   inflated the part again, so 64 sheets over one 250 MiB part cost 16 GB, and
  *   on save an edit to one alias was silently overwritten by the other's.
  * - Two sheet names that collide under {@link sheet_name_key}. A formula's
@@ -233,7 +233,9 @@ function resolve_worksheet_parts(
     for (const entry of sheets) {
         const path = rels.get(entry.rId);
         if (path === undefined) continue;
-        const key = path.toLowerCase();
+        // The stored part this names, as ZIP lookup finds it: OPC folds ASCII
+        // case only, so `É.xml` and `é.xml` are two parts, not aliases.
+        const key = zip.find_part_name(path) ?? path.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
         const other = owners.get(key);
         if (other !== undefined) {
             throw new Error(
