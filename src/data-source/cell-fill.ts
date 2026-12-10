@@ -317,6 +317,18 @@ export function densify(working: WorkingSet): (CellData | null)[][] {
     return rows;
 }
 
+function cell_has_formatting(cell: CellData): boolean {
+    // A retained recipe can affect the next edit even when the current
+    // scalar happens to render identically (for example, `1` under `0`).
+    if (cell.numberFormat) return true;
+    if (cell.raw === null) return false;
+    if (cell.formatted !== get_raw_cell_text(cell.raw)) return true;
+    if (cell.bold || cell.italic || cell.underline || cell.strikethrough) return true;
+    // A hyperlink alone deliberately does NOT flip the flag: link
+    // styling is semantic and stays visible with formatting off.
+    return !!cell.richText && rich_text_has_styles(cell.richText);
+}
+
 /**
  * Compute the workbook-level hasFormatting flag directly from sheet working sets,
  * without densifying. Number-format recipes count even on currently blank or
@@ -325,17 +337,19 @@ export function densify(working: WorkingSet): (CellData | null)[][] {
  */
 export function working_has_formatting(workings: WorkingSet[]): boolean {
     for (const working of workings) {
+        // Formatting is checked before coverage, and coverage is looked up once
+        // per row: asking per cell walked every merge on the row each time.
+        const rows = new Map<number, (c: number) => boolean>();
         for (const [key, cell] of working.cells) {
-            if (is_merge_covered(working, key_row(key), key_col(key), key)) continue; // densified -> null, skipped
-            // A retained recipe can affect the next edit even when the current
-            // scalar happens to render identically (for example, `1` under `0`).
-            if (cell.numberFormat) return true;
-            if (cell.raw === null) continue;
-            if (cell.formatted !== get_raw_cell_text(cell.raw)) return true;
-            if (cell.bold || cell.italic || cell.underline || cell.strikethrough) return true;
-            // A hyperlink alone deliberately does NOT flip the flag: link
-            // styling is semantic and stays visible with formatting off.
-            if (cell.richText && rich_text_has_styles(cell.richText)) return true;
+            if (!cell_has_formatting(cell)) continue;
+            const r = key_row(key);
+            let covered = rows.get(r);
+            if (covered === undefined) {
+                covered = row_coverage(working, r);
+                rows.set(r, covered);
+            }
+            if (covered(key_col(key))) continue; // densified -> null, skipped
+            return true;
         }
     }
     return false;

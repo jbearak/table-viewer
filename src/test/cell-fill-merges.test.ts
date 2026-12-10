@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { make_streaming_sheet } from '../data-source/cell-fill';
+import { make_streaming_sheet, working_has_formatting } from '../data-source/cell-fill';
 import { MergeIndex } from '../webview/merge-index';
 import type { CellData, MergeRange } from '../types';
 
@@ -52,6 +52,34 @@ describe('sparse fill over many merges', () => {
         for (const full of [false, true]) {
             const small = sheet(1_000, 32, full);
             const large = sheet(1_000, 256, full);
+            small();
+            large();
+            expect(fastest_ms(large) / Math.max(fastest_ms(small), 2)).toBeLessThan(24);
+        }
+    });
+});
+
+describe('formatting scan over many merges', () => {
+    /** As `sheet`, full; `bold` styles every covered (non-anchor) cell, which must not count. */
+    function scan(rows: number, columns: number, bold: boolean) {
+        const merges: MergeRange[] = [];
+        for (let c = 1; c < columns; c++) merges.push({ startRow: 0, startCol: c, endRow: rows - 1, endCol: c });
+        const cells = new Map<string, CellData>();
+        for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < columns; c++) {
+                cells.set(`${r}:${c}`, { raw: r, formatted: String(r), bold: bold && r > 0 && c > 0, italic: false });
+            }
+        }
+        const working = { cells, merged_cells: new MergeIndex(merges), row_count: rows, col_count: columns };
+        return () => working_has_formatting([working]);
+    }
+
+    it('does not walk every merge on a row for each stored cell', () => {
+        expect(scan(4, 5, false)()).toBe(false);
+        expect(scan(4, 5, true)()).toBe(false);
+        for (const bold of [false, true]) {
+            const small = scan(1_000, 32, bold);
+            const large = scan(1_000, 256, bold);
             small();
             large();
             expect(fastest_ms(large) / Math.max(fastest_ms(small), 2)).toBeLessThan(24);
