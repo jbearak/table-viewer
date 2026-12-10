@@ -350,8 +350,12 @@ describe('parse_xls bounds on crafted record streams', () => {
         expect(() => parse_stream(whole_sheet)).toThrow('too many merged cells');
         // Overlaps open, as they always have for .xls; a range overlapping
         // an earlier one is dropped, so each cell has one owner.
+        // A 100 x 100 sheet: this helper densifies the declared area.
+        const small_dim = Buffer.alloc(14);
+        small_dim.writeUInt32LE(100, 4);
+        small_dim.writeUInt16LE(100, 10);
         const overlapping = Buffer.concat([
-            raw_record(0x0200, dim),
+            raw_record(0x0200, small_dim),
             merge([[0, 9, 0, 9], [5, 14, 5, 14], [20, 21, 0, 1], ...Array.from(
                 { length: 1000 }, () => [0, 99, 0, 99] as [number, number, number, number],
             )]),
