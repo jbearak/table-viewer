@@ -355,10 +355,11 @@ export function plan_excel_override_state(
         headerSourceRow?: number | null;
         targetInput?: ExcelHeaderPlanningInput;
         /**
-         * A header target's rows to hide and show (a header step's replay).
-         * With it the worksheet's hidden rows are computed from the durable
-         * ones by `hidden_rows_after_header_change` and always written, the
-         * leaf removed when the set is empty. A gesture never sets it.
+         * A header target's rows to hide and show (a header step's replay,
+         * or "Use row N as header on all sheets"). With it the worksheet's
+         * hidden rows are computed from the durable ones by
+         * `hidden_rows_after_header_change` and always written, the leaf
+         * removed when the set is empty. A display-row gesture never sets it.
          */
         hiddenRowChange?: HiddenRowChange;
         /**

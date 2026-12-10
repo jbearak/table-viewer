@@ -211,6 +211,7 @@ import {
     type StructuralInsertRequest,
     type GridActionsHandle,
     type GridFocusHandle,
+    type HeaderRowChoice,
     type HighlightSelectionHandle,
     type PendingPreviewScroll,
     type PendingHostGesture,
@@ -302,6 +303,7 @@ import {
     column_widths_view_step,
     columns_replay_target,
     columns_view_step,
+    header_promotion_target,
     header_replay_target,
     header_step_label,
     header_view_delta,
@@ -717,9 +719,9 @@ interface ExcelHeaderQueueSheet {
     readonly name: string;
     readonly worksheet_id?: string;
     /**
-     * A header step's replay: the header state to install on this sheet, by
-     * source row. A gesture's request is the queue's own, the same for every
-     * sheet; a replay's differs sheet by sheet.
+     * The header state to install on this sheet, by source row: a header
+     * step's replay's, or "Use row N as header on all sheets"'s. Otherwise
+     * the request is the queue's own, the same for every sheet.
      */
     readonly target?: ExcelHeaderTarget;
 }
@@ -784,8 +786,12 @@ interface HeaderQueueRequest {
     readonly header_row?: number;
     readonly sheets: readonly number[];
     readonly grid_focus_sheet_index?: number;
-    /** A replay: the target of each sheet in `sheets`, and the entry it moves. */
+    /**
+     * The target of each sheet in `sheets`, by source row: a replay's, or
+     * "Use row N as header on all sheets".
+     */
     readonly targets?: ReadonlyMap<number, ExcelHeaderTarget>;
+    /** A replay: the entry it moves. */
     readonly replay?: ViewReplay;
     readonly worksheet?: WorksheetTarget;
 }
@@ -2990,6 +2996,7 @@ export function App(): React.JSX.Element {
         useState<CellHighlightColor>('yellow');
     const [highlight_selection_available, set_highlight_selection_available] =
         useState(false);
+    const [header_row_choice, set_header_row_choice] = useState<HeaderRowChoice>();
     const [highlight_request_pending, set_highlight_request_pending] = useState(false);
     const [highlight_status, set_highlight_status] = useState('');
     // Last dismissed occurrence per worksheet. Keeping this per sheet prevents
@@ -10146,7 +10153,8 @@ export function App(): React.JSX.Element {
         // The sheet whose grid should regain focus after an authoritative remount.
         // Undefined for grid- and state-strip-originated header commands.
         grid_focus_sheet_index?: number,
-        // A header step's replay: the header state to install, by source row.
+        // A header target (a replay, or "Use row N as header on all sheets"):
+        // the header state to install, by source row.
         // Not display-keyed, so only the wait for a transform request in
         // flight applies to it.
         target?: ExcelHeaderTarget,
@@ -10719,6 +10727,47 @@ export function App(): React.JSX.Element {
             });
         }
     }, [active_sheet_index, enqueue_excel_header_change, header_waits_for_transform, meta]);
+
+    /**
+     * The target of each worksheet that "Use row N as header on all sheets"
+     * changes, by the file row it names (`header_promotion_target`). From the
+     * hidden rows the host holds, as a header step's replay reads them.
+     */
+    const header_promotion_targets = useCallback((source_row: number) => {
+        const targets = new Map<number, ExcelHeaderTarget>();
+        (meta?.sheets ?? []).forEach((sheet, index) => {
+            const target = header_promotion_target({
+                sourceRowCount: sheet.sourceRowCount,
+                hiddenRows: in_range_rows(
+                    state_ref.current.transforms?.[index]?.hiddenRows,
+                    sheet.sourceRowCount,
+                ),
+                ...(sheet.excelFirstRowHeader === undefined
+                    ? {}
+                    : { header: sheet.excelFirstRowHeader }),
+            }, source_row);
+            if (target !== undefined) targets.set(index, target);
+        });
+        return targets;
+    }, [meta]);
+
+    /** Queue every worksheet that `header_promotion_targets` changes, for the chevron menu. */
+    const promote_row_all_sheets = useCallback((source_row: number) => {
+        if (header_waits_for_transform(active_sheet_index, false)) return;
+        const targets = header_promotion_targets(source_row);
+        if (targets.size === 0) return;
+        enqueue_excel_header_change({
+            enabled: true,
+            sheets: [...targets.keys()],
+            targets,
+            grid_focus_sheet_index: active_sheet_index,
+        });
+    }, [
+        active_sheet_index,
+        enqueue_excel_header_change,
+        header_promotion_targets,
+        header_waits_for_transform,
+    ]);
 
     const handle_promote_row_to_header = useCallback((display_row: number) => {
         enqueue_excel_header_change({
@@ -14469,38 +14518,6 @@ export function App(): React.JSX.Element {
             ],
         }
         : undefined;
-    const header_capable_sheets = meta.sheets.filter(
-        (sheet) => sheet.excelFirstRowHeader !== undefined,
-    );
-    const excel_header_scope_menu = has_multiple_sheets && header_capable_sheets.length > 0
-        ? {
-            aria_label: 'Header row scope',
-            items: [
-                {
-                    label: `Use first row as header on ${all_sheets}`,
-                    disabled: pending_excel_header !== null
-                        || header_fence
-                        || excel_header_queue !== null
-                        || pending_transforms.some(Boolean)
-                        || header_capable_sheets.every((sheet) =>
-                            sheet.excelFirstRowHeader!.mode === 'on'
-                            || sheet.excelFirstRowHeader!.active),
-                    on_click: () => set_excel_header_all_sheets(true),
-                },
-                {
-                    label: `Show first row as data on ${all_sheets}`,
-                    disabled: pending_excel_header !== null
-                        || header_fence
-                        || excel_header_queue !== null
-                        || pending_transforms.some(Boolean)
-                        || header_capable_sheets.every((sheet) =>
-                            !(sheet.excelFirstRowHeader!.mode === 'on'
-                                || sheet.excelFirstRowHeader!.active)),
-                    on_click: () => set_excel_header_all_sheets(false),
-                },
-            ],
-        }
-        : undefined;
     // The orientation command is offered on a tab and on empty strip space alike —
     // as an accelerator for people who reach for right-click, never as the only
     // route in. The button on the strip remains the discoverable one (#154).
@@ -14743,6 +14760,68 @@ export function App(): React.JSX.Element {
         && !save_ui_fenced
         && !preview_mode
         && !excel_header_pending;
+    const header_capable_sheets = meta.sheets.filter(
+        (sheet) => sheet.excelFirstRowHeader !== undefined,
+    );
+    const header_queue_busy = pending_excel_header !== null
+        || header_fence
+        || excel_header_queue !== null
+        || pending_transforms.some(Boolean);
+    // "Use row N as header", for the row the selection is on. Offered where the
+    // row menu offers "Use row as header": not in preview, and not while a sort
+    // or an enabled filter orders this worksheet's rows.
+    const header_choice = excel_header !== undefined
+        && !preview_mode
+        && current_transform.sort.length === 0
+        && !current_transform.filters.some((filter) => filter.enabled)
+        && !header_waits_for_transform(active_sheet_index, true, false)
+        ? header_row_choice
+        : undefined;
+    const header_choice_items: ToolbarScopeMenu['items'] = header_choice === undefined
+        ? []
+        : [
+            { kind: 'separator' },
+            {
+                label: `Use row ${header_choice.source_row + 1} as header`,
+                disabled: promote_row_blocked
+                    || header_queue_busy
+                    || any_transform_pending
+                    || transform_ui_blocked,
+                on_click: () => handle_promote_row_to_header(header_choice.display_row),
+            },
+            {
+                label: `Use row ${header_choice.source_row + 1} as header on ${all_sheets}`,
+                disabled: header_queue_busy
+                    || any_transform_pending
+                    || transform_ui_blocked
+                    || header_promotion_targets(header_choice.source_row).size === 0,
+                on_click: () => promote_row_all_sheets(header_choice.source_row),
+            },
+        ];
+    const excel_header_scope_menu = has_multiple_sheets && header_capable_sheets.length > 0
+        ? {
+            aria_label: 'Header row scope',
+            items: [
+                {
+                    label: `Use first row as header on ${all_sheets}`,
+                    disabled: header_queue_busy
+                        || header_capable_sheets.every((sheet) =>
+                            sheet.excelFirstRowHeader!.mode === 'on'
+                            || sheet.excelFirstRowHeader!.active),
+                    on_click: () => set_excel_header_all_sheets(true),
+                },
+                {
+                    label: `Show first row as data on ${all_sheets}`,
+                    disabled: header_queue_busy
+                        || header_capable_sheets.every((sheet) =>
+                            !(sheet.excelFirstRowHeader!.mode === 'on'
+                                || sheet.excelFirstRowHeader!.active)),
+                    on_click: () => set_excel_header_all_sheets(false),
+                },
+                ...header_choice_items,
+            ],
+        }
+        : undefined;
 
     // Stale-view banner: derived from the rules actually *installed* in the grid, not
     // the requested ones, because the statement is about the order the user is
@@ -15201,6 +15280,7 @@ export function App(): React.JSX.Element {
             cell_highlights={cell_highlights?.sheets[active_sheet_index]}
             on_highlight_selection={handle_highlight_selection}
             on_highlight_selection_available_change={set_highlight_selection_available}
+            on_header_row_choice_change={set_header_row_choice}
             highlight_ref={highlight_ref}
         />
     );

@@ -17,6 +17,7 @@ import {
     row_fit_view_step,
     row_heights_replay_target,
     row_heights_view_step,
+    header_promotion_target,
     header_replay_target,
     header_step_label,
     header_view_delta,
@@ -651,9 +652,38 @@ describe('the Header Row as a view step', () => {
         expect(header_step_label([delta({ after: { mode: 'on', row: 0 } })])).toBe('Use row 1 as header');
         expect(header_step_label([off])).toBe('Turn off header row');
         expect(header_step_label([unhide])).toBe('Unhide rows');
-        expect(header_step_label([use, use])).toBe('Use first row as header on all sheets');
+        expect(header_step_label([use, use])).toBe('Use row 3 as header on all sheets');
+        const first = delta({ after: { mode: 'on', row: 0 } });
+        expect(header_step_label([first, first])).toBe('Use first row as header on all sheets');
+        expect(header_step_label([use, first])).toBe('Use first row as header on all sheets');
         expect(header_step_label([off, off])).toBe('Show first row as data on all sheets');
         expect(header_step_label([use, off])).toBe('Change header row');
+    });
+
+    it('promotes the same file row on any worksheet that has it', () => {
+        const target = (
+            header: { active: boolean; sourceRow?: number } | undefined,
+            hiddenRows: number[],
+            row: number,
+        ) => header_promotion_target({
+            sourceRowCount: 6,
+            hiddenRows,
+            ...(header === undefined ? {} : { header }),
+        }, row);
+        // Detected on row 1: rows above row 3 are hidden by the host's rule.
+        expect(target({ active: true, sourceRow: 0 }, [], 2))
+            .toEqual({ mode: 'on', headerSourceRow: 2, hideRows: [], showRows: [] });
+        // Chosen on row 5: row 4 was hidden only to sit above it, so it shows
+        // again under row 3; a hide below row 5 stays.
+        expect(target({ active: true, sourceRow: 4 }, [0, 1, 2, 3, 5], 2))
+            .toEqual({ mode: 'on', headerSourceRow: 2, hideRows: [], showRows: [3] });
+        // Off, with a row hidden by hand above the new header and one below.
+        expect(target({ active: false }, [1, 4], 2))
+            .toEqual({ mode: 'on', headerSourceRow: 2, hideRows: [], showRows: [] });
+        // Already there, no such row, or no Header Row to offer.
+        expect(target({ active: true, sourceRow: 2 }, [0, 1], 2)).toBeUndefined();
+        expect(target({ active: true, sourceRow: 0 }, [], 6)).toBeUndefined();
+        expect(target(undefined, [], 2)).toBeUndefined();
     });
 
     it('undoing "use row as header" asks for the side before and shows the rows it hid', () => {

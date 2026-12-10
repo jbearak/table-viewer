@@ -719,7 +719,10 @@ export function header_step_label(deltas: readonly HeaderViewDelta[]): string {
         return (delta!.hiddenRows?.shown.length ?? 0) > 0 ? 'Unhide rows' : 'Turn off header row';
     }
     if (deltas.length > 1 && deltas.every((delta) => delta.after.row !== undefined)) {
-        return 'Use first row as header on all sheets';
+        const row = deltas[0]!.after.row!;
+        return row > 0 && deltas.every((delta) => delta.after.row === row)
+            ? `Use row ${row + 1} as header on all sheets`
+            : 'Use first row as header on all sheets';
     }
     if (deltas.length > 1 && deltas.every((delta) => delta.after.row === undefined)) {
         return 'Show first row as data on all sheets';
@@ -739,6 +742,46 @@ export interface HeaderReplayTarget {
     /** What to ask the host for; absent when the whole worksheet is skipped. */
     readonly target?: ExcelHeaderTarget;
     readonly skipped: readonly ViewSkipReason[];
+}
+
+/**
+ * The header target that makes file row `row` (0-based) a worksheet's Header
+ * Row, for "Use row N as header on all sheets", which names the same row on
+ * every worksheet by its number in the file rather than by where it shows.
+ *
+ * Rows above it are hidden and hidden rows below the current Header Row stay
+ * hidden, as "Use row as header" leaves them. A worksheet whose Header Row is
+ * further down shows the rows between the two again: they were hidden only to
+ * sit above the old Header Row, and left hidden they would sit between the
+ * new Header Row and the data.
+ *
+ * Undefined when the worksheet offers no Header Row, does not have that row,
+ * already uses it, or would hide more rows than can be stored.
+ */
+export function header_promotion_target(
+    sheet: HeaderReplaySheet & {
+        readonly header?: { readonly active: boolean; readonly sourceRow?: number };
+    },
+    row: number,
+): ExcelHeaderTarget | undefined {
+    const { header } = sheet;
+    if (header === undefined || !Number.isInteger(row) || row < 0 || row >= sheet.sourceRowCount) {
+        return undefined;
+    }
+    const current = header.active ? header.sourceRow ?? 0 : undefined;
+    if (current === row) return undefined;
+    const show = current === undefined
+        ? []
+        : sheet.hiddenRows.filter((hidden) => hidden > row && hidden < current);
+    const left = hidden_rows_after_header_change(sheet.hiddenRows, {
+        hide: [],
+        show,
+        sourceRowCount: sheet.sourceRowCount,
+        headerSourceRow: row,
+        limit: MAX_PERSISTED_HIDDEN_ROWS,
+    });
+    if (left === undefined) return undefined;
+    return { mode: 'on', headerSourceRow: row, hideRows: [], showRows: show };
 }
 
 /**

@@ -2531,6 +2531,156 @@ describe('Excel first-row header toggle', () => {
         ]);
     });
 
+    describe('Use row N as header', () => {
+        const header_requests = (post_message: ReturnType<typeof vi.fn>) => post_message.mock.calls
+            .map((call) => call[0] as WebviewMessage)
+            .filter((message): message is Extract<
+                WebviewMessage,
+                { type: 'setExcelFirstRowHeader' }
+            > => message.type === 'setExcelFirstRowHeader');
+        const menu_items = () => Array.from(
+            document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+        ).map((item) => [item.textContent, item.getAttribute('aria-disabled') === 'true']);
+        async function choose_row(choice: { display_row: number; source_row: number } | undefined) {
+            const report = grid_shell_mock.latest_props?.on_header_row_choice_change as
+                (value: typeof choice) => void;
+            expect(report).toBeDefined();
+            await act(async () => report(choice));
+        }
+        /**
+         * S1: header detected on row 1. S2: header chosen on row 5, rows 1-4
+         * hidden. S3: two rows, too short for row 3.
+         */
+        function sheets() {
+            const meta = excel_meta_multi([true, true, false]);
+            meta.sheets[0].sourceRowCount = 6;
+            meta.sheets[1].sourceRowCount = 6;
+            meta.sheets[1].excelFirstRowHeader = {
+                ...meta.sheets[1].excelFirstRowHeader!,
+                mode: 'on',
+                sourceRow: 4,
+            };
+            meta.sheets[2].sourceRowCount = 2;
+            return meta;
+        }
+        const hidden_above_row_5 = (meta: WorkbookMeta): SheetTransformState => ({
+            sort: [],
+            filters: [],
+            hiddenRows: [0, 1, 2, 3],
+            schema: transform_schema_for_sheet(meta.sheets[1]),
+        });
+
+        it('offers both items only while the selection is on a file row', async () => {
+            await render_app();
+            const meta = sheets();
+            await dispatch_host_message(initial_snapshot_message(meta, {
+                state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
+            }));
+            await open_scope_menu('Header row scope');
+            expect(menu_items()).toEqual([
+                ['Use first row as header on all 3 sheets', false],
+                ['Show first row as data on all 3 sheets', false],
+            ]);
+            await choose_row({ display_row: 1, source_row: 2 });
+            expect(menu_items()).toEqual([
+                ['Use first row as header on all 3 sheets', false],
+                ['Show first row as data on all 3 sheets', false],
+                ['Use row 3 as header', false],
+                ['Use row 3 as header on all 3 sheets', false],
+            ]);
+            await choose_row(undefined);
+            expect(menu_items()).toHaveLength(2);
+        });
+
+        it('promotes the selected row on this sheet through the row menu\'s request', async () => {
+            const { post_message } = await render_app();
+            const meta = sheets();
+            await dispatch_host_message(initial_snapshot_message(meta, {
+                state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
+            }));
+            await choose_row({ display_row: 1, source_row: 2 });
+            await open_scope_menu('Header row scope');
+            await click_menu_item('Use row 3 as header');
+            expect(header_requests(post_message).map((request) => ({
+                sheetIndex: request.sheetIndex,
+                enabled: request.enabled,
+                headerRow: request.headerRow,
+                target: request.target,
+            }))).toEqual([{ sheetIndex: 0, enabled: true, headerRow: 1, target: undefined }]);
+        });
+
+        it('names the same file row on every sheet that has it, one sheet per result', async () => {
+            const { post_message } = await render_app();
+            const meta = sheets();
+            await dispatch_host_message(initial_snapshot_message(meta, {
+                state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
+            }));
+            await choose_row({ display_row: 1, source_row: 2 });
+            await open_scope_menu('Header row scope');
+            await click_menu_item('Use row 3 as header on all 3 sheets');
+
+            const [first] = header_requests(post_message);
+            expect(header_requests(post_message)).toHaveLength(1);
+            expect(first).toMatchObject({
+                sheetIndex: 0,
+                enabled: true,
+                target: { mode: 'on', headerSourceRow: 2, hideRows: [], showRows: [] },
+            });
+            expect(first!.headerRow).toBeUndefined();
+
+            await dispatch_host_message(refresh_snapshot_message(meta, {
+                reason: 'excelHeader',
+                state: { transforms: [undefined, hidden_above_row_5(meta), undefined] },
+                commandResult: {
+                    type: 'excelFirstRowHeader',
+                    requestId: first!.requestId,
+                    outcome: 'applied',
+                },
+            }));
+            // S2 shows row 4 again, hidden only to sit above row 5; S3 has no row 3.
+            expect(header_requests(post_message)).toHaveLength(2);
+            expect(header_requests(post_message)[1]).toMatchObject({
+                sheetIndex: 1,
+                enabled: true,
+                target: { mode: 'on', headerSourceRow: 2, hideRows: [], showRows: [3] },
+            });
+        });
+
+        it('leaves the all-sheets item dead when no sheet would change', async () => {
+            await render_app();
+            const meta = excel_meta_multi([true, true]);
+            for (const sheet of meta.sheets) sheet.sourceRowCount = 3;
+            await dispatch_host_message(initial_snapshot_message(meta));
+            await choose_row({ display_row: 0, source_row: 0 });
+            await open_scope_menu('Header row scope');
+            expect(menu_items().slice(2)).toEqual([
+                ['Use row 1 as header', false],
+                ['Use row 1 as header on all 2 sheets', true],
+            ]);
+        });
+
+        it('is not offered while a sort orders this sheet\'s rows', async () => {
+            await render_app();
+            const meta = excel_meta_multi([true, true]);
+            for (const sheet of meta.sheets) sheet.sourceRowCount = 3;
+            await dispatch_host_message(initial_snapshot_message(meta, {
+                state: {
+                    transforms: [{
+                        sort: [{ colIndex: 0, direction: 'asc' }],
+                        filters: [],
+                        schema: transform_schema_for_sheet(meta.sheets[0]),
+                    }, undefined],
+                },
+            }));
+            await choose_row({ display_row: 1, source_row: 2 });
+            await open_scope_menu('Header row scope');
+            expect(menu_items().map(([label]) => label)).toEqual([
+                'Use first row as header on all 2 sheets',
+                'Show first row as data on all 2 sheets',
+            ]);
+        });
+    });
+
     it('is shown only for Excel-capable sheet metadata', async () => {
         await render_app();
         await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false)));
