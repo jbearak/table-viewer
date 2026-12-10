@@ -91,7 +91,7 @@ import { get_raw_cell_text } from './cell-display';
 import { cell_key, parse_cell_key } from './cell-key';
 import type { CellHyperlink, RichText, RichTextRun } from './cell-content';
 import { xlsx_edit_writes_formula } from './xlsx-cell-value';
-import { committed_column_name, normalized_column_name } from './column-name';
+import { committed_column_name, normalized_column_name, renames_structured_references } from './column-name';
 import type { XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type {
     AuthorityFileStateStore,
@@ -340,7 +340,6 @@ import {
 import { resolve_replay_display_focus } from './history-replay-focus-model';
 import { create_history_replay_lease_registry } from './history-replay-lease-model';
 import { FileSettleTracker, type FileSettleSample } from './file-settle';
-import { header_name_key } from './sheet-name-key';
 import {
     pending_edits_with_replay_writes,
     prepared_content_unchanged,
@@ -1876,12 +1875,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 if (old_name !== '') throw new Error('A column name cannot be blank.');
                 return [];
             }
-            if (
-                // Same name key as the formula engine's structured-reference match.
-                header_name_key(new_name) === header_name_key(old_name)
-                || column_names.filter((name) => header_name_key(name) === header_name_key(old_name))
-                    .length !== 1
-            ) return [];
+            if (!renames_structured_references(column_names, old_name, new_name)) return [];
             return [{
                 sheetIndex: worksheet.sheetIndex,
                 oldName: old_name,

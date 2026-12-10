@@ -120,7 +120,7 @@ import {
     plan_workbook_formula_recalculation,
     STRUCTURED_REFERENCE_STRIDE,
 } from '../formula-dependencies';
-import { committed_column_name } from '../column-name';
+import { committed_column_name, renames_structured_references } from '../column-name';
 import {
     displayed_formula_result,
     type FormulaCalculationAddress,
@@ -1591,14 +1591,9 @@ export function App(): React.JSX.Element {
             || edit.row !== header_row
             || edit.writesFormula
             || old_name === undefined
-            || sheet.columnNames?.filter((name) => name.localeCompare(
-                old_name, undefined, { sensitivity: 'accent' },
-            ) === 0).length !== 1
         ) return [];
         const new_name = committed_column_name(edit.value);
-        if (new_name === '' || new_name.localeCompare(
-            old_name, undefined, { sensitivity: 'accent' },
-        ) === 0) return [];
+        if (!renames_structured_references(sheet.columnNames ?? [], old_name, new_name)) return [];
         return [{ sheetIndex: edit.sheetIndex, oldName: old_name, newName: new_name }];
     });
     const structured_column_rename_signature = JSON.stringify(structured_column_renames);
