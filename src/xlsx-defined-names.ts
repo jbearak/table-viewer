@@ -72,6 +72,7 @@ function reference_key(reference: WorkbookA1FormulaReference): string {
         + `${reference.lastRow}:${reference.lastColumn}`;
 }
 
+
 /** A reference in a definition before its unqualified sheet is known. */
 interface DefinitionReference {
     readonly sheetName?: string;
