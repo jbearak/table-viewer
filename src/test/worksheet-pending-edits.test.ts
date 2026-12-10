@@ -12,6 +12,7 @@ import {
     worksheet_identity_key,
 } from '../types';
 import type { PerFileState } from '../types';
+import { MAX_PENDING_CHANGES_ENCODED_BYTES } from '../pending-changes';
 
 const entry = (value: string, base = '') => ({ value, base });
 
@@ -682,6 +683,60 @@ describe('drafts stored before worksheet identity carried the name', () => {
             ...basis,
             targetWorksheetId: worksheet_identity_key('2', 'Costs'),
         }]);
+    });
+
+    it('migrates formulas in Pending Column cells', () => {
+        const decoded = decoded_edits({
+            pendingEdits: {
+                version: 2,
+                sheets: [{
+                    sheetName: 'Sales',
+                    worksheetId: '1',
+                    cells: {},
+                    columnLayout: {
+                        columns: [{ kind: 'source', sourceColumn: 0 }, { kind: 'pending', pendingColumnId: 'col' }],
+                        removedSourceColumns: [],
+                        discardedPendingColumns: [],
+                    },
+                    pendingColumns: [{
+                        id: 'col',
+                        header: 'New',
+                        cells: {
+                            's:1': {
+                                value: '=Costs!A1',
+                                formulaReferenceBases: [{
+                                    targetSheetIndex: 1,
+                                    targetSheetName: 'Costs',
+                                    targetWorksheetId: '2',
+                                    provisionalStartRow: 3,
+                                    provisionalRowCount: 1,
+                                }],
+                            },
+                        },
+                        format: { kind: 'none' },
+                        createdOrder: 1,
+                    }],
+                }],
+            },
+        });
+        const cell = decoded![0]!.pendingColumns![0].cells['s:1'];
+        expect(cell.formulaReferenceBases?.[0].targetWorksheetId)
+            .toBe(worksheet_identity_key('2', 'Costs'));
+    });
+
+    it('keeps a draft readable that fit the size bound before its identity grew', () => {
+        const name = 'N'.repeat(200);
+        const slot = (value: string) => ({
+            sheetName: name,
+            worksheetId: '1',
+            cells: { '1:0': entry(value, 'b') },
+            rowLayout: { runs: [{ kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        });
+        const fixed = JSON.stringify(slot('')).length;
+        const stored = slot('x'.repeat(MAX_PENDING_CHANGES_ENCODED_BYTES - fixed - 50));
+        expect(JSON.stringify(stored).length).toBeLessThan(MAX_PENDING_CHANGES_ENCODED_BYTES);
+        const decoded = decoded_edits({ pendingEdits: { version: 2, sheets: [stored] } });
+        expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', name));
     });
 
     it('leaves a current identity alone', () => {

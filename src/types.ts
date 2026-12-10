@@ -1098,20 +1098,43 @@ function with_current_row_formula_worksheet_ids<T extends {
 
 function validate_edit_cells(value: unknown): Record<string, string | CsvDirtyEntry> {
     if (!is_plain_record(value)) invalid_leaf('pendingEdits');
-    let migrated: Record<string, string | CsvDirtyEntry> | undefined;
     for (const [key, entry] of Object.entries(value)) {
         if (!is_canonical_cell_key(key)) invalid_leaf('pendingEdits');
         if (typeof entry !== 'string' && !is_strict_wire_dirty_entry(entry)) {
             invalid_leaf('pendingEdits');
         }
+    }
+    return value as Record<string, string | CsvDirtyEntry>;
+}
+
+/**
+ * A decoded slot with every worksheet identity in the current form: its own,
+ * and those its cells', Pending Rows' and Pending Columns' formulas name.
+ */
+function with_current_slot_worksheet_ids(slot: WorksheetPendingEdits): WorksheetPendingEdits {
+    let cells: Record<string, string | CsvDirtyEntry> | undefined;
+    for (const [key, entry] of Object.entries(slot.cells)) {
         if (typeof entry === 'string') continue;
         const current = with_current_formula_worksheet_ids(entry);
-        if (current !== entry) {
-            migrated ??= { ...(value as Record<string, string | CsvDirtyEntry>) };
-            migrated[key] = current;
-        }
+        if (current === entry) continue;
+        cells ??= { ...slot.cells };
+        cells[key] = current;
     }
-    return migrated ?? value as Record<string, string | CsvDirtyEntry>;
+    const worksheet_id = current_worksheet_id(slot.worksheetId, slot.sheetName);
+    const rows = slot.appendedRows?.map(with_current_row_formula_worksheet_ids);
+    const columns = slot.pendingColumns?.map(with_current_row_formula_worksheet_ids);
+    const changed = (before: readonly unknown[] | undefined, after: readonly unknown[] | undefined) =>
+        before !== undefined && after!.some((item, index) => item !== before[index]);
+    if (cells === undefined && worksheet_id === slot.worksheetId
+        && !changed(slot.appendedRows, rows) && !changed(slot.pendingColumns, columns)) return slot;
+    const { worksheetId: _stored, ...rest } = slot;
+    return {
+        ...rest,
+        ...(worksheet_id === undefined ? {} : { worksheetId: worksheet_id }),
+        cells: cells ?? slot.cells,
+        ...(rows === undefined ? {} : { appendedRows: rows }),
+        ...(columns === undefined ? {} : { pendingColumns: columns }),
+    };
 }
 
 // Leave enough safe-integer space for later ordered gestures. Orders compare
@@ -1324,16 +1347,15 @@ function decode_pending_edit_slots(
         if (Object.keys(cells).length === 0 && !has_pending_structural_changes(structural)) {
             return undefined;
         }
-        const worksheet_id = current_worksheet_id(slot.worksheetId, slot.sheetName);
         const decoded = {
             ...(slot.sheetName !== undefined ? { sheetName: slot.sheetName } : {}),
-            ...(worksheet_id !== undefined ? { worksheetId: worksheet_id } : {}),
+            ...(slot.worksheetId !== undefined ? { worksheetId: slot.worksheetId } : {}),
             cells,
             ...(structural.formatTemplates.length > 0
                 ? { formatTemplates: structural.formatTemplates }
                 : {}),
             ...(structural.appendedRows.length > 0
-                ? { appendedRows: structural.appendedRows.map(with_current_row_formula_worksheet_ids) }
+                ? { appendedRows: structural.appendedRows }
                 : {}),
             ...(structural.tailRemovals.length > 0
                 ? { tailRemovals: structural.tailRemovals }
@@ -1369,7 +1391,10 @@ function decode_pending_edit_slots(
             || slot.pendingColumns !== undefined
             || slot.structuralBasis !== undefined
         ) assert_pending_changes_encoded_bound(decoded);
-        return decoded;
+        // After the bound: bringing identities stored before they carried the
+        // sheet name up to date lengthens them, and a draft that fit when it
+        // was written must stay readable.
+        return with_current_slot_worksheet_ids(decoded);
     });
 
     // Trailing empties carry no information; trimming keeps the persisted array
@@ -3171,7 +3196,13 @@ function own_rekey_intent_target(
     }
     const target = sanitized_wire_worksheet_target(value);
     if (target === undefined || value.sheetIndex === undefined) rekey_intent_error();
-    return { ...value, ...target };
+    return { ...value, ...with_current_target_worksheet_id(target) };
+}
+
+/** A stored target with its identity in the current form (see `current_worksheet_id`). */
+function with_current_target_worksheet_id(target: WorksheetTarget): WorksheetTarget {
+    const worksheet_id = current_worksheet_id(target.worksheetId, target.sheetName);
+    return worksheet_id === target.worksheetId ? target : Object.freeze({ ...target, worksheetId: worksheet_id });
 }
 
 function is_rekey_intent_digest(value: unknown): value is string {
@@ -3237,8 +3268,12 @@ export function own_structural_rekey_intent(value: unknown): StructuralRekeyInte
         let savedCells: SavedAppendedRowSnapshot['cells'] | undefined;
         let savedRow: SavedAppendedRowSnapshot | undefined;
         try {
-            savedCells = target.savedCells === undefined ? undefined : own_pending_row_cells(target.savedCells);
-            savedRow = target.savedRow === undefined ? undefined : own_saved_appended_row_snapshot(target.savedRow);
+            savedCells = target.savedCells === undefined
+                ? undefined
+                : with_current_row_formula_worksheet_ids({ cells: own_pending_row_cells(target.savedCells) }).cells;
+            savedRow = target.savedRow === undefined
+                ? undefined
+                : with_current_row_formula_worksheet_ids(own_saved_appended_row_snapshot(target.savedRow));
         } catch {
             rekey_intent_error();
         }
@@ -3316,8 +3351,10 @@ export function own_worksheet_structure_receipts(
         ]);
         if (!is_plain_record(entry) || Object.keys(entry).some((key) => !allowed.has(key))) fail();
         const record = entry as Record<string, unknown>;
-        const target = sanitized_wire_worksheet_target(record);
-        if (target === undefined || record.sheetIndex === undefined) fail();
+        const sanitized = sanitized_wire_worksheet_target(record);
+        if (sanitized === undefined || record.sheetIndex === undefined) fail();
+        // Stored receipts only: bring a pre-name identity up to date.
+        const target = with_current_target_worksheet_id(sanitized);
         const key = worksheet_target_key(target);
         if (keys.has(key)) fail();
         keys.add(key);

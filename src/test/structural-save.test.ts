@@ -24,8 +24,11 @@ import {
     PARKED_STRUCTURAL_PAYLOAD_PREFIX,
 } from '../structural-save';
 import {
+    decode_stored_per_file_state,
     own_structural_rekey_intent,
+    stringify_stored_per_file_state,
     transform_schema_for_sheet,
+    worksheet_identity_key,
     type PendingChangesSaveReceipt,
     type PerFileState,
     type StructuralRekeyIntent,
@@ -662,6 +665,34 @@ describe('structural_rekey_transition', () => {
         const next = structural_rekey_transition(state, intent, SHEETS, { ...options, retire: () => false })!.state;
         expect(next.structuralRekeyIntent).toBeUndefined();
         expect(next.pendingEdits?.[0]?.rowLayout).toBeDefined();
+    });
+
+    it('applies a stored intent written before worksheet identity carried the name', () => {
+        // An interrupted save from an older build stored bare sheetIds. Left
+        // bare, they resolve against no worksheet and the intent never retires.
+        const legacy_intent = {
+            ...intent,
+            worksheets: [{ ...intent.worksheets[0], worksheetId: '1' }],
+            receipt: { ...intent.receipt, structure: [{ ...intent.receipt.structure![0], worksheetId: '1' }] },
+        };
+        const legacy_state = {
+            ...state,
+            pendingEdits: [{ ...state.pendingEdits![0]!, worksheetId: '1' }],
+            structuralRekeyIntent: legacy_intent,
+        };
+        const decoded = decode_stored_per_file_state(
+            JSON.parse(stringify_stored_per_file_state(legacy_state as PerFileState)),
+        ) as PerFileState;
+        const sheets = [{ name: 'Sheet1', worksheetId: worksheet_identity_key('1', 'Sheet1') }, { name: 'Other' }];
+        const next = structural_rekey_transition(
+            decoded,
+            decoded.structuralRekeyIntent!,
+            sheets,
+            { ...options, retire: () => true },
+        );
+        expect(next).toBeDefined();
+        expect(next!.state.structuralRekeyIntent).toBeUndefined();
+        expect(next!.state.pendingEdits).toBeUndefined();
     });
 
     it('never retires an intent whose worksheets the workbook cannot resolve', () => {
