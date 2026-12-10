@@ -1617,13 +1617,9 @@ function assert_no_table_header_edits(
     };
     // A table shows only where some `<tablePart>` names it, at any depth.
     if (index_of_bytes(xml, 'tablePart') === -1) return;
-    // OPC part names compare without case, so `SHEET1.XML.RELS` is this
-    // sheet's relationships part; an exact lookup missed it and checked nothing.
-    const part_text_any_case = (path: string): string | null => {
-        const stored = zip.find_part_name(path);
-        return stored === null ? null : read_part_text(zip, `/${stored}`);
-    };
-    const relationships = parse_relationships(part_text_any_case(`/${rels_path_for_part(sheet_path)}`) ?? '');
+    // The package finds `SHEET1.XML.RELS` as this sheet's relationships part:
+    // OPC part names compare without ASCII case.
+    const relationships = parse_relationships(read_part_text(zip, `/${rels_path_for_part(sheet_path)}`) ?? '');
     const table_ids = new Set<string>();
     for (const [id, relationship] of relationships) {
         if (TABLE_RELATIONSHIP_TYPES.has(relationship.type)) table_ids.add(id);

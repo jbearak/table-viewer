@@ -10,6 +10,7 @@ import { MAX_SHEET_MERGES, MAX_WORKBOOK_SHEETS } from '../spreadsheet-safety';
 import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
 import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
 import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
+import { ZipPackage } from '../zip-package';
 
 const ROWS = `<row r="1">${cell('A1', 'name')}${cell('B1', 1)}</row>`
     + `<row r="2">${cell('A2', 2)}${cell('B2', 3)}</row>`;
@@ -480,6 +481,34 @@ describe('parts not encoded as UTF-8', () => {
         const out = save(latin_styles, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]);
         expect(part_bytes(out, '/xl/styles.xml')).toEqual(latin1(styles));
         expect(() => save(raw, [{ sheetIndex: 0, edits: [], link_edits: [link_edit] }])).not.toThrow();
+    });
+});
+
+describe('parts stored under another case', () => {
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const LINK = `${R}/hyperlink`;
+
+    it('reads and saves hyperlinks through a worksheet .rels stored under another case', async () => {
+        const raw = with_parts(
+            workbook(`<sheetData>${ROWS}</sheetData><hyperlinks><hyperlink ref="B2" r:id="rId9" xmlns:r="${R}"/></hyperlinks>`),
+            {
+                '/xl/worksheets/_rels/SHEET1.XML.RELS': '<?xml version="1.0" encoding="UTF-8"?>'
+                    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    + `<Relationship Id="rId9" Type="${LINK}" Target="https://example.com/old" TargetMode="External"/></Relationships>`,
+            },
+        );
+        const read = (await parse_xlsx(raw)).data.sheets[0].rows[1][1] as { hyperlink?: unknown };
+        expect(read.hyperlink).toEqual({ kind: 'external', target: 'https://example.com/old' });
+        const out = save(raw, [{
+            sheetIndex: 0,
+            edits: [],
+            link_edits: [{ row: 0, col: 0, link: { kind: 'external', target: 'https://example.com/new' } }],
+        }]);
+        const rels = ZipPackage.open(out).part_names().filter((name) => /\.rels$/i.test(name) && /worksheets/i.test(name));
+        expect(rels).toEqual(['xl/worksheets/_rels/SHEET1.XML.RELS']);
+        const text = part_text(out, '/xl/worksheets/_rels/SHEET1.XML.RELS')!;
+        expect(text).toContain('https://example.com/old');
+        expect(text).toContain('https://example.com/new');
     });
 });
 
