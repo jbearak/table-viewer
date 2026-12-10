@@ -3,9 +3,9 @@ import CFB from 'cfb';
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { parse_xls, parse_sheet_records, type BiffRecord } from '../parse-xls';
+import { parse_xls, parse_sheet_records, scan_records, type BiffRecord } from '../parse-xls';
 import { create_workbook_budget } from '../spreadsheet-safety';
-import type { WorkbookData } from '../types';
+import type { SheetData, WorkbookData } from '../types';
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 
@@ -265,5 +265,71 @@ describe('parse_sheet_records date guards', () => {
     it('keeps out-of-range FORMULA date serials as numbers', () => {
         const sheet = parse_single_cell_sheet(build_formula_record(OUT_OF_RANGE_DATE_SERIAL));
         expect(sheet.rows[0][0]?.raw).toBe(OUT_OF_RANGE_DATE_SERIAL);
+    });
+});
+
+describe('parse_xls bounds on crafted record streams', () => {
+    function raw_record(type: number, data: Buffer): Buffer {
+        const header = Buffer.alloc(4);
+        header.writeUInt16LE(type, 0);
+        header.writeUInt16LE(data.length, 2);
+        return Buffer.concat([header, data]);
+    }
+
+    function parse_stream(stream: Buffer): SheetData {
+        return parse_sheet_records(
+            scan_records(stream).records, [], [], DEFAULT_FONTS, new Map(), 0, create_workbook_budget(),
+        );
+    }
+
+    it('refuses a stream with more records than the cap before holding them all', () => {
+        expect(() => scan_records(Buffer.alloc(4 * 11), 10)).toThrow('too many records');
+        expect(scan_records(Buffer.alloc(4 * 10), 10).records).toHaveLength(10);
+    });
+
+    it('decodes a LABEL split over many CONTINUE records in linear time', () => {
+        // A LABEL whose 30,000 characters after the first each sit in their
+        // own CONTINUE record, followed by 600,000 more empty CONTINUEs.
+        // Finding the current chunk by searching back from the last one made
+        // each character cost the whole chunk count.
+        const chars = 30_000;
+        const label = Buffer.alloc(10);
+        label.writeUInt16LE(chars, 6);
+        label[9] = 0x5a;
+        const dim = Buffer.alloc(14);
+        dim.writeUInt32LE(1, 4);
+        dim.writeUInt16LE(1, 10);
+        const parts = [raw_record(0x0200, dim), raw_record(0x0204, label)];
+        for (let i = 1; i < chars; i++) parts.push(raw_record(0x003c, Buffer.from([0, 0x41 + ((i - 1) % 26)])));
+        for (let i = 0; i < 600_000; i++) parts.push(raw_record(0x003c, Buffer.alloc(0)));
+        const started = performance.now();
+        const sheet = parse_stream(Buffer.concat(parts));
+        const value = sheet.rows[0][0]!.raw as string;
+        expect(value).toHaveLength(chars);
+        expect(value.slice(0, 4)).toBe('ZABC');
+        expect(performance.now() - started).toBeLessThan(1500);
+    });
+
+    it('keeps merges as ranges and charges them to the workbook merge budget', () => {
+        const dim = Buffer.alloc(14);
+        dim.writeUInt32LE(65_536, 4);
+        dim.writeUInt16LE(256, 10);
+        const merge = (ranges: [number, number, number, number][]) => {
+            const data = Buffer.alloc(2 + 8 * ranges.length);
+            data.writeUInt16LE(ranges.length, 0);
+            ranges.forEach(([r0, r1, c0, c1], i) => {
+                data.writeUInt16LE(r0, 2 + i * 8);
+                data.writeUInt16LE(r1, 4 + i * 8);
+                data.writeUInt16LE(c0, 6 + i * 8);
+                data.writeUInt16LE(c1, 8 + i * 8);
+            });
+            return raw_record(0x00e5, data);
+        };
+        // One merge over a whole BIFF8 sheet is 16.7M cells, past the
+        // workbook's merged-area budget; it used to become 16.7M Set keys.
+        const whole_sheet = Buffer.concat([raw_record(0x0200, dim), merge([[0, 65_535, 0, 255]])]);
+        expect(() => parse_stream(whole_sheet)).toThrow('too many merged cells');
+        const overlapping = Buffer.concat([raw_record(0x0200, dim), merge([[0, 9, 0, 9], [5, 14, 5, 14]])]);
+        expect(() => parse_stream(overlapping)).toThrow('overlapping merged ranges');
     });
 });

@@ -1,5 +1,8 @@
-import CFB from 'cfb';
+import { read_compound_file_stream } from './ole-compound-file';
+import { MergeIndex } from './webview/merge-index';
 import {
+    MAX_SHEET_MERGES,
+    assert_safe_merge_ranges,
     assert_safe_sheet_count,
     assert_safe_sheet_shape,
     create_workbook_budget,
@@ -80,10 +83,19 @@ export interface ScanResult {
     truncated: boolean;
 }
 
-export function scan_records(buf: Buffer): ScanResult {
+/**
+ * Most records a workbook stream may hold: the cell count of one full BIFF8
+ * sheet (65,536 x 256). A record costs about 150 bytes of heap however short
+ * it is, so a stream of 4-byte records would otherwise grow ~40x in memory; a
+ * real workbook this large already needs several GB for its cells.
+ */
+export const MAX_XLS_RECORDS = 65_536 * 256;
+
+export function scan_records(buf: Buffer, max_records = MAX_XLS_RECORDS): ScanResult {
     const records: BiffRecord[] = [];
     let pos = 0;
     let truncated = false;
+    let scanned = 0;
 
     while (pos + 4 <= buf.length) {
         const type = buf.readUInt16LE(pos);
@@ -93,8 +105,15 @@ export function scan_records(buf: Buffer): ScanResult {
             truncated = true;
             break;
         }
+        if (++scanned > max_records) {
+            throw new Error(
+                `Workbook has too many records to open safely (max ${max_records.toLocaleString('en-US')})`,
+            );
+        }
 
-        const data = Buffer.from(buf.subarray(pos + 4, pos + 4 + len));
+        // A view, not a copy: the stream buffer is private to this parse and
+        // no reader writes to record data.
+        const data = buf.subarray(pos + 4, pos + 4 + len);
         const offset = pos;
         pos += 4 + len;
 
@@ -261,13 +280,14 @@ function read_biff8_string_chunked(
     let value = '';
     let chars_remaining = char_count;
 
+    // abs_pos only moves forward, so the chunk holding it is found by a
+    // cursor that moves forward too: the last chunk starting at or before
+    // abs_pos. Searching from the end on every step was quadratic in the
+    // number of CONTINUE records.
+    let current_chunk = 0;
     while (chars_remaining > 0 && abs_pos < total_buf.length) {
-        let current_chunk = 0;
-        for (let ci = chunk_offsets.length - 1; ci >= 0; ci--) {
-            if (abs_pos >= chunk_offsets[ci]) {
-                current_chunk = ci;
-                break;
-            }
+        while (current_chunk + 1 < chunk_offsets.length && chunk_offsets[current_chunk + 1] <= abs_pos) {
+            current_chunk++;
         }
 
         const chunk_end = current_chunk + 1 < chunk_offsets.length
@@ -850,6 +870,11 @@ function parse_sheet_working(
                     merges.push({ startRow, startCol, endRow, endCol });
                     pos += 8;
                 }
+                // Refuse as soon as the count is past the cap, not after
+                // every MERGECELLS record in the sheet has been collected.
+                if (merges.length > MAX_SHEET_MERGES) {
+                    assert_safe_sheet_shape(budget, 0, 0, merges.length);
+                }
                 break;
             }
         }
@@ -857,9 +882,7 @@ function parse_sheet_working(
 
     assert_safe_sheet_shape(budget, row_count, col_count, merges.length);
 
-    // Build merged cells set
     const normalized_merges: MergeRange[] = [];
-    const merged_cells = new Set<string>();
     for (const m of merges) {
         if (row_count <= 0 || col_count <= 0) continue;
         if (m.startRow > m.endRow || m.startCol > m.endCol) continue;
@@ -879,14 +902,13 @@ function parse_sheet_working(
             endRow: clampedEndRow,
             endCol: clampedEndCol,
         });
-
-        for (let r = clampedStartRow; r <= clampedEndRow; r++) {
-            for (let c = clampedStartCol; c <= clampedEndCol; c++) {
-                if (r === clampedStartRow && c === clampedStartCol) continue;
-                merged_cells.add(`${r}:${c}`);
-            }
-        }
     }
+
+    // Merges stay ranges, as in the .xlsx reader: charged against the
+    // workbook's merged-area budget and looked up through an index, never
+    // expanded cell by cell.
+    assert_safe_merge_ranges(budget, normalized_merges);
+    const merged_cells = new MergeIndex(normalized_merges);
 
     return {
         cells,
@@ -925,14 +947,17 @@ export function parse_sheet_records(
 
 /**
  * Per-sheet slice produced by `open_workbook`: the sheet name plus the record
- * slice for that sheet (or null when the sheet's BOF could not be located).
+ * range for that sheet (or null when the sheet's BOF could not be located).
+ * Kept as indices and copied out one sheet at a time, since a crafted
+ * BOUNDSHEET table can point all 64 sheets at the same records.
  */
 interface SheetSlice {
     name: string;
-    records: BiffRecord[] | null;
+    range: { start: number; end: number } | null;
 }
 
 interface OpenedWorkbook {
+    records: BiffRecord[];
     sst: string[];
     fonts: FontEntry[];
     xfs: XfEntry[];
@@ -943,8 +968,6 @@ interface OpenedWorkbook {
     warnings: string[];
 }
 
-const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
-
 /**
  * Open an .xls workbook: validate the container, read the global tables, and
  * slice the records for each sheet. Shared by the densifying `parse_xls` and the
@@ -954,28 +977,21 @@ const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe
 function open_workbook(buffer: Buffer): OpenedWorkbook {
     const warnings: string[] = [];
 
-    // An .xls is an OLE Compound File. cfb also accepts ZIP and MAD input, and
-    // takes its ZIP path for an OLE header claiming version 0, inflating every
-    // ZIP entry up front, outside this module's limits. So only a full OLE
-    // header with major version 3 or 4 reaches cfb.
-    if (buffer.length < 512
-        || !buffer.subarray(0, OLE_SIGNATURE.length).equals(OLE_SIGNATURE)
-        || ![3, 4].includes(buffer.readUInt16LE(26))) {
-        throw new Error('Not a valid .xls file');
-    }
-    let cfb_file: ReturnType<typeof CFB.read>;
+    // An .xls is an OLE Compound File. Only its Workbook (BIFF8) or Book
+    // (BIFF5) stream is read, by a reader whose work is linear in the file
+    // size; the general-purpose cfb package can loop forever or copy a chain
+    // once per directory entry on a crafted container (see ole-compound-file).
+    let workbook_stream: Buffer | undefined;
     try {
-        cfb_file = CFB.read(buffer, { type: 'buffer' });
+        workbook_stream = read_compound_file_stream(buffer, ['Workbook', 'Book']);
     } catch {
         throw new Error('Not a valid .xls file');
     }
-
-    const workbook_entry = CFB.find(cfb_file, '/Workbook') ?? CFB.find(cfb_file, '/Book');
-    if (!workbook_entry?.content) {
+    if (!workbook_stream) {
         throw new Error('No workbook data found in .xls file');
     }
 
-    const wb_buf = Buffer.from(workbook_entry.content);
+    const wb_buf = workbook_stream;
     const { records, truncated } = scan_records(wb_buf);
 
     if (truncated) {
@@ -1024,7 +1040,7 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
         let start_idx = records.findIndex(r => r.offset >= sheet_start_pos && r.type === RT_BOF);
         if (start_idx === -1) {
             warnings.push('Some sheet data could not be found. The file may be damaged.');
-            sheets.push({ name: entry.name, records: null });
+            sheets.push({ name: entry.name, range: null });
             continue;
         }
 
@@ -1035,10 +1051,10 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
             warnings.push('Some data in this file could not be read. The file may be damaged.');
         }
 
-        sheets.push({ name: entry.name, records: records.slice(start_idx, end_idx) });
+        sheets.push({ name: entry.name, range: { start: start_idx, end: end_idx } });
     }
 
-    return { sst, fonts, xfs, format_map, datemode, budget, sheets, warnings };
+    return { records, sst, fonts, xfs, format_map, datemode, budget, sheets, warnings };
 }
 
 export function parse_xls(buffer: Buffer): ParseResult {
@@ -1047,12 +1063,13 @@ export function parse_xls(buffer: Buffer): ParseResult {
     const sheets: SheetData[] = [];
     const workings: SheetWorking[] = [];
     for (const slice of wb.sheets) {
-        if (slice.records === null) {
+        if (slice.range === null) {
             sheets.push({ name: slice.name, rows: [], merges: [], columnCount: 0, rowCount: 0 });
             continue;
         }
         const working = parse_sheet_working(
-            slice.records, wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget
+            wb.records.slice(slice.range.start, slice.range.end),
+            wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget,
         );
         workings.push(working);
         sheets.push({
@@ -1082,12 +1099,13 @@ export function parse_xls_streaming(buffer: Buffer): StreamingWorkbook {
     const workings: SheetWorking[] = [];
 
     for (const slice of wb.sheets) {
-        if (slice.records === null) {
+        if (slice.range === null) {
             sheets.push({ name: slice.name, rowCount: 0, columnCount: 0, merges: [], fill: () => {} });
             continue;
         }
         const working = parse_sheet_working(
-            slice.records, wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget
+            wb.records.slice(slice.range.start, slice.range.end),
+            wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget,
         );
         workings.push(working);
         sheets.push(make_streaming_sheet(slice.name, working, working.merges));
