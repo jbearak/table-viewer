@@ -454,6 +454,21 @@ describe('calculation chain removal', () => {
         expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
     });
 
+    it('content-type overrides inheriting root namespaces read the root tag once', () => {
+        expect_linear((n) => {
+            const types = part_text(base(), '/[Content_Types].xml')!;
+            const decls = Array.from({ length: n }, (_, i) => ` xmlns:p${i}="urn:x${i}"`).join('');
+            const overrides = Array.from({ length: n }, (_, i) =>
+                `<p${i}:Override PartName="/xl/x${i}.xml" ContentType="application/xml"/>`).join('');
+            const raw = with_parts(base(), {
+                '/[Content_Types].xml': types
+                    .replace(/<Types\b/, `<Types${decls}`)
+                    .replace('</Types>', `${overrides}</Types>`),
+            });
+            return () => expect_gone(stale_save(raw), '/xl/calcChain.xml');
+        }, 500);
+    });
+
     it('refuses when a reference to the removed chain would remain', () => {
         const raw = patched([['/[Content_Types].xml', '</Types>',
             '<x:Override xmlns:x="urn:other" PartName="/xl/calcChain.xml" ContentType="application/xml"/></Types>']]);

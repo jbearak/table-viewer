@@ -46,6 +46,7 @@ import {
     decode_xml,
     find_tag_end,
     get_attr as get_xml_attr,
+    namespace_declarations,
     find_element_section,
     iter_elements_markup,
 } from './ooxml-xml';
@@ -2016,12 +2017,15 @@ function remove_namespaced_children(
     if (root_namespace === null || !supported_namespaces.has(root_namespace)) {
         throw new Error(`Unsupported ${root_local_name} namespace`);
     }
+    // The root's declarations, read once: re-lexing a long root tag for every
+    // child that inherits from it was quadratic.
+    const root_declarations = namespace_declarations(root_open);
     const splices = direct_child_elements(bytes, root.element).flatMap((child) => {
         if (local_name(child.name) !== child_local_name) return [];
         const open = opening_tag_text(bytes, child.element);
-        const declaration = namespace_attribute(qname_prefix(child.name));
-        const child_namespace = get_xml_attr(open, declaration)
-            ?? get_xml_attr(root_open, declaration);
+        const prefix = qname_prefix(child.name);
+        const child_namespace = get_xml_attr(open, namespace_attribute(prefix))
+            ?? root_declarations.get(prefix) ?? null;
         if (child_namespace !== root_namespace || !wanted(open)) return [];
         return [{ start: child.element.start, end: child.element.end, text: '' }];
     });
