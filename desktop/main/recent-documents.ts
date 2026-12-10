@@ -80,7 +80,7 @@ export function is_recent_path(
     // drive-qualified path or a UNC path with a server and a share names one
     // file; `\\.\` and `\\?\` device paths are left out.
     return path_api.sep !== '\\'
-        || /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?][\\/])[^\\/]+[\\/][^\\/]+)/.test(value);
+        || /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?][\\/])[^\\/]+[\\/]+[^\\/]+)/.test(value);
 }
 
 /** Parse one stored entry, or reject it. Anything unrecognized is dropped
