@@ -280,4 +280,50 @@ describe('calculation chain removal', () => {
     });
 });
 
+describe('parts not encoded as UTF-8', () => {
+    const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+    const LINK_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink';
+    const latin1 = (text: string): Buffer => Buffer.from(text, 'latin1');
+    const link_edit = { row: 0, col: 0, link: { kind: 'external' as const, target: 'https://example.com/new' } };
+
+    it('refuses to edit a worksheet declared as ISO-8859-1', () => {
+        const raw = with_parts(workbook(''), {
+            '/xl/worksheets/sheet1.xml': latin1(`<?xml version="1.0" encoding="ISO-8859-1"?><worksheet xmlns="${MAIN}"><sheetData>`
+                + '<row r="1"><c r="A1"><v>1</v></c><c r="B1" t="inlineStr"><is><t>café</t></is></c></row></sheetData></worksheet>'),
+        });
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: 'héllo' }] }]))
+            .toThrow(/xl\/worksheets\/sheet1\.xml is encoded as ISO-8859-1/);
+    });
+
+    it('refuses to rewrite a Latin-1 or UTF-16 worksheet .rels', () => {
+        const rels = `<Relationships xmlns="${RELS_NS}"><Relationship Id="rId9" Type="${LINK_TYPE}" Target="https://example.com/café" TargetMode="External"/></Relationships>`;
+        const sheet = { '/xl/worksheets/sheet1.xml': sheet_xml(`<sheetData>${ROWS}</sheetData><hyperlinks><hyperlink ref="B2" r:id="rId9" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></hyperlinks>`) };
+        const as_latin1 = with_parts(workbook(''), { ...sheet,
+            '/xl/worksheets/_rels/sheet1.xml.rels': latin1(`<?xml version="1.0" encoding="iso-8859-1"?>${rels}`) });
+        expect(() => save(as_latin1, [{ sheetIndex: 0, edits: [], link_edits: [link_edit] }])).toThrow(/encoded as iso-8859-1/);
+        const as_utf16 = with_parts(workbook(''), { ...sheet,
+            '/xl/worksheets/_rels/sheet1.xml.rels': Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`<?xml version="1.0" encoding="UTF-16"?>${rels}`, 'utf16le')]) });
+        expect(() => save(as_utf16, [{ sheetIndex: 0, edits: [], link_edits: [link_edit] }])).toThrow();
+    });
+
+    it('refuses to rewrite Latin-1 content types when removing the calc chain', () => {
+        const raw = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
+            calcChain: [{ sheet: 0, ref: 'B1' }],
+        });
+        const types = part_text(raw, '/[Content_Types].xml')!.replace('encoding="UTF-8"', 'encoding="ISO-8859-1"');
+        const latin_types = with_parts(raw, { '/[Content_Types].xml': latin1(types) });
+        expect(() => save(latin_types, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: '5' }] }])).toThrow(/\[Content_Types\]\.xml is encoded/);
+    });
+
+    it('still saves when only parts it does not rewrite are Latin-1', () => {
+        const raw = workbook(`<sheetData>${ROWS}</sheetData>`);
+        const styles = part_text(raw, '/xl/styles.xml')!.replace('encoding="UTF-8"', 'encoding="ISO-8859-1"');
+        const latin_styles = with_parts(raw, { '/xl/styles.xml': latin1(styles) });
+        const out = save(latin_styles, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]);
+        expect(part_bytes(out, '/xl/styles.xml')).toEqual(latin1(styles));
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [], link_edits: [link_edit] }])).not.toThrow();
+    });
+});
+
 export { part_text, part_bytes };

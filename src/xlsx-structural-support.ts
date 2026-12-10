@@ -1826,15 +1826,29 @@ interface BackstopFrame {
     readonly spreadsheetml: boolean;
 }
 
+/**
+ * The encoding an XML part's first bytes give away: a UTF-16 byte-order mark,
+ * or UTF-16 without one (`<` beside a zero byte). Anything else reads as
+ * UTF-8, which the part's own declaration may still contradict.
+ */
+export function xml_byte_encoding(raw: Uint8Array): {
+    readonly encoding: 'utf-8' | 'utf-16le' | 'utf-16be';
+    readonly bom: number;
+} {
+    if (raw[0] === 0xff && raw[1] === 0xfe) return { encoding: 'utf-16le', bom: 2 };
+    if (raw[0] === 0xfe && raw[1] === 0xff) return { encoding: 'utf-16be', bom: 2 };
+    if (raw[0] === 0x3c && raw[1] === 0x00) return { encoding: 'utf-16le', bom: 0 };
+    if (raw[0] === 0x00 && raw[1] === 0x3c) return { encoding: 'utf-16be', bom: 0 };
+    return { encoding: 'utf-8', bom: raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf ? 3 : 0 };
+}
+
 /** UTF-8 bytes of an XML part, or undefined when it is not markup. */
 function backstop_xml_bytes(raw: Uint8Array): Uint8Array | undefined {
-    const utf16 = (encoding: 'utf-16le' | 'utf-16be', from: number): Uint8Array =>
-        Buffer.from(new TextDecoder(encoding).decode(raw.subarray(from)), 'utf8');
-    if (raw[0] === 0xff && raw[1] === 0xfe) return utf16('utf-16le', 2);
-    if (raw[0] === 0xfe && raw[1] === 0xff) return utf16('utf-16be', 2);
-    if (raw[0] === 0x3c && raw[1] === 0x00) return utf16('utf-16le', 0);
-    if (raw[0] === 0x00 && raw[1] === 0x3c) return utf16('utf-16be', 0);
-    let first = raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf ? 3 : 0;
+    const { encoding, bom } = xml_byte_encoding(raw);
+    if (encoding !== 'utf-8') {
+        return Buffer.from(new TextDecoder(encoding).decode(raw.subarray(bom)), 'utf8');
+    }
+    let first = bom;
     while (first < raw.length && (raw[first] === 0x20 || raw[first] === 0x09 || raw[first] === 0x0a || raw[first] === 0x0d)) first += 1;
     return raw[first] === 0x3c ? raw : undefined;
 }

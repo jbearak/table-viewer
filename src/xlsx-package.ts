@@ -53,6 +53,7 @@ import {
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
 import { rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
+import { xml_byte_encoding } from './xlsx-structural-support';
 import { remove_hyperlink_relationships, type XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { PendingRowId } from './pending-changes';
@@ -104,15 +105,44 @@ function read_part_text(zip: ZipPackage, path: string): string | null {
     }
 }
 
+/**
+ * Refuse to rewrite a part that is not UTF-8. Every edit here splices UTF-8
+ * text, so under `encoding="ISO-8859-1"` it came out as mojibake, and a part
+ * read as UTF-8 to be re-serialized turned an untouched `café` into `caf�`.
+ * A byte-order mark or a declaration naming any other encoding refuses.
+ */
+function assert_utf8_part(bytes: Uint8Array, path: string): void {
+    const { encoding, bom } = xml_byte_encoding(bytes);
+    const declared = encoding !== 'utf-8'
+        ? encoding
+        : /^<\?xml\s[^?]*?\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(
+            utf8_text(bytes, bom, Math.min(bytes.length, bom + 256)),
+        )?.slice(1).find((value) => value !== undefined);
+    if (declared === undefined || declared.toLowerCase() === 'utf-8') return;
+    throw new Error(
+        `Cannot save this workbook: its part ${path.replace(/^\//, '')} is encoded as `
+        + `${declared}, and Table Viewer can only rewrite UTF-8 parts. `
+        + 'Re-saving the file in Excel will normally fix it.',
+    );
+}
+
+/** Replace a part. The bytes keep the original's prolog, so they are checked. */
 function write_part_bytes(
     zip: ZipPackage,
     path: string,
     bytes: Uint8Array,
 ): boolean {
+    assert_utf8_part(bytes, path);
     return zip.replace(path, bytes);
 }
 
+/**
+ * Replace a part read as text. Decoding dropped any byte-order mark, so the
+ * part as stored is checked too.
+ */
 function write_part_text(zip: ZipPackage, path: string, text: string): boolean {
+    const stored = read_part_bytes(zip, path);
+    if (stored !== null) assert_utf8_part(stored, path);
     return write_part_bytes(zip, path, Buffer.from(text, 'utf8'));
 }
 
