@@ -12,7 +12,7 @@ import {
     worksheet_identity_key,
 } from '../types';
 import type { PerFileState } from '../types';
-import { MAX_PENDING_CHANGES_ENCODED_BYTES } from '../pending-changes';
+import { MAX_PENDING_CHANGES_ENCODED_BYTES, own_pending_formula_reference_bases } from '../pending-changes';
 
 const entry = (value: string, base = '') => ({ value, base });
 
@@ -737,6 +737,17 @@ describe('drafts stored before worksheet identity carried the name', () => {
         expect(JSON.stringify(stored).length).toBeLessThan(MAX_PENDING_CHANGES_ENCODED_BYTES);
         const decoded = decoded_edits({ pendingEdits: { version: 2, sheets: [stored] } });
         expect(decoded![0]!.worksheetId).toBe(worksheet_identity_key('1', name));
+    });
+
+    it('accepts the identity of a sheet whose name is as long as a name may be', () => {
+        const name = 'N'.repeat(32_767);
+        expect(own_pending_formula_reference_bases([{
+            targetSheetIndex: 0,
+            targetSheetName: name,
+            targetWorksheetId: worksheet_identity_key('1', name),
+            provisionalStartRow: 1,
+            provisionalRowCount: 1,
+        }])).toBeDefined();
     });
 
     it('leaves a current identity alone', () => {
