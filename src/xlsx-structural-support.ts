@@ -2058,19 +2058,25 @@ function unclassified_references(
     const workbook_text = read_text(zip, 'xl/workbook.xml');
     const sheet_names = new Set((workbook_text === null ? [] : parse_workbook_xml(workbook_text).sheets)
         .map((sheet) => sheet_name_key(sheet.name)));
-    const worksheet_paths = new Set(worksheets.map((sheet) => sheet.path));
+    // Parts are classified by their stored names: a relationship may name a
+    // part under other ASCII case than the ZIP stores it (OPC folds it), and
+    // an exact match left such a worksheet an unknown part.
+    const stored = (part: string): string => zip.find_part_name(part) ?? part;
+    const worksheet_paths = new Set(worksheets.map((sheet) => stored(sheet.path)));
+    const workbook_path = stored('xl/workbook.xml');
     const parts = zip.part_names();
 
     // Every relationship type that targets each part, from every `.rels`.
     const targeted_by = new Map<string, Set<string>>();
     for (const rels of parts) {
-        const match = /^(.*?)_rels\/([^/]*)\.rels$/.exec(rels);
+        const match = /^(.*?)_rels\/([^/]*)\.rels$/i.exec(rels);
         if (match === null) continue;
         for (const relationship of relationships_of(zip, `${match[1]}${match[2]}`)) {
             if (relationship.external) continue;
-            const types = targeted_by.get(relationship.part) ?? new Set<string>();
+            const part = stored(relationship.part);
+            const types = targeted_by.get(part) ?? new Set<string>();
             types.add(relationship_key(relationship.type));
-            targeted_by.set(relationship.part, types);
+            targeted_by.set(part, types);
         }
     }
     const only = (part: string, allowed: ReadonlySet<string>): boolean => {
@@ -2092,7 +2098,7 @@ function unclassified_references(
         if (xml === undefined) continue;
         const kind: BackstopPartKind = worksheet_paths.has(part)
             ? 'worksheet'
-            : part === 'xl/workbook.xml' ? 'workbook' : part.endsWith('.rels') ? 'relationships' : 'other';
+            : part === workbook_path ? 'workbook' : /\.rels$/i.test(part) ? 'relationships' : 'other';
         const parsed = walk_backstop_part(xml, kind, kind === 'workbook' && xml === raw ? defined_name_offsets : new Set(), (text) => {
             for (const names of qualifier_names_in(text)) {
                 const indexes = names

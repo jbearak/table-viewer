@@ -595,6 +595,18 @@ describe('parts stored under another case', () => {
         expect(sheets.map((sheet) => sheet.rows[0][0])).toMatchObject([{ raw: 1 }, { raw: 2 }]);
     });
 
+    it('classifies a worksheet stored under another case as the worksheet the rels name', () => {
+        const raw = workbook(`<sheetData><row r="1">${cell('A1', 1)}<c r="B1"><f>S!A1</f><v>1</v></c></row></sheetData>`);
+        const zip = ZipPackage.open(raw);
+        const sheet = zip.read('xl/worksheets/sheet1.xml')!;
+        zip.remove('xl/worksheets/sheet1.xml');
+        zip.add('xl/worksheets/SHEET1.XML', sheet);
+        const renamed = zip.write();
+        const supported = (bytes: Uint8Array): boolean[] => scan_xlsx_structural_support(bytes).map((sheet) => sheet.rows.supported);
+        expect(supported(raw)).toEqual([true]);
+        expect(supported(renamed)).toEqual([true]);
+    });
+
     it('reads and edits a workbook whose workbook .rels is stored under another case', async () => {
         const raw = workbook(`<sheetData>${ROWS}</sheetData>`);
         const rels = part_text(raw, '/xl/_rels/workbook.xml.rels')!;
