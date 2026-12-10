@@ -46,6 +46,7 @@ import {
 } from './xlsx-formula';
 import {
     classify_xlsx_cell_value,
+    is_text_number_format,
     iso_to_serial,
     xlsx_edit_writes_formula,
     xlsx_runs_require_inline_string,
@@ -324,6 +325,7 @@ function build_cell_xml(
     }
     const classified = classify_xlsx_cell_value(value, {
         datemode: options.datemode,
+        is_text_format: is_text_number_format(options.number_format_code?.(xf_index ?? 0)),
         is_date_style: (serial) => options.is_date_style(xf_index ?? 0, serial),
         display_date_serial: (text) => {
             const code = options.number_format_code?.(xf_index ?? 0);

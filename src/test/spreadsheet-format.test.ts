@@ -37,6 +37,11 @@ describe('dirty XLSX number-format preview', () => {
         expect(format_xlsx_edit_preview('0.75', { code: '0%' })).toBe('75%');
     });
 
+    it('shows what is typed into a Text-formatted cell unchanged', () => {
+        expect(format_xlsx_edit_preview('1E10', { code: '@' })).toBe('1E10');
+        expect(format_xlsx_edit_preview('1E10', { code: 'General' })).not.toBe('1E10');
+    });
+
     it.each([
         '007',
         '007.5',

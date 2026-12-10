@@ -521,6 +521,17 @@ describe('calculate_workbook_formulas', () => {
         })).toEqual([{ ...target(0, 0, 1), value: '45308' }]);
     });
 
+    it('reads a number typed into a Text-formatted cell as text, as the saved file will hold it', () => {
+        const source = workbook([{ name: 'Sheet1', rows: [[
+            cell('X', { rawType: 'string', numberFormat: { code: '@' } }),
+            cell('0', { formula: '=SUM(A1:A1)' }),
+        ]] }]);
+        expect(calculate_workbook_formulas(source, {
+            edits: [{ ...target(0, 0, 0), value: '5', writesFormula: false }],
+            targets: [target(0, 0, 1)],
+        })).toEqual([{ ...target(0, 0, 1), value: '0' }]);
+    });
+
     it('fills the day a date format leaves out from the edited cell\'s date', () => {
         const source = workbook([{ name: 'Sheet1', rows: [[
             cell('2023-06-15T00:00:00.000Z', {

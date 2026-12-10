@@ -1,5 +1,5 @@
 import SSF from 'ssf';
-import { classify_xlsx_cell_value, iso_to_serial } from './xlsx-cell-value';
+import { classify_xlsx_cell_value, is_text_number_format, iso_to_serial } from './xlsx-cell-value';
 
 export interface FontEntry {
     bold: boolean;
@@ -567,6 +567,7 @@ export function format_xlsx_edit_preview(
         ),
         was_boolean: options.was_boolean,
         was_iso_date: options.was_iso_date,
+        is_text_format: is_text_number_format(format.code),
     });
     switch (classified.kind) {
         case 'empty': return '';

@@ -349,6 +349,27 @@ describe('apply_cell_edits', () => {
         expect(out).toContain('<c r="A1" s="1"><v>45122</v></c>');
     });
 
+    it('keeps what is typed into a Text-formatted cell as text, as Excel does', () => {
+        const out = apply_cell_edits(
+            doc('<row r="1"><c r="A1" s="1"/><c r="B1" s="1"/><c r="C1" s="1"/><c r="D1"/></row>'),
+            [
+                { row: 0, col: 0, value: '1E10' },
+                { row: 0, col: 1, value: '2024-01-15' },
+                { row: 0, col: 2, value: 'TRUE' },
+                { row: 0, col: 3, value: '1E10' },
+            ],
+            {
+                ...OPTS,
+                is_date_style: () => true,
+                number_format_code: (xf) => xf === 1 ? '@' : 'General',
+            },
+        );
+        expect(out).toContain('<c r="A1" s="1" t="inlineStr"><is><t xml:space="preserve">1E10</t></is></c>');
+        expect(out).toContain('<c r="B1" s="1" t="inlineStr"><is><t xml:space="preserve">2024-01-15</t></is></c>');
+        expect(out).toContain('<c r="C1" s="1" t="inlineStr"><is><t xml:space="preserve">TRUE</t></is></c>');
+        expect(out).toContain('<c r="D1"><v>1E10</v></c>');
+    });
+
     it('refuses a shared-formula cell rather than breaking the group', () => {
         // The master defines the formula its followers reference by `si`. Dropping
         // it leaves them pointing at a definition that no longer exists.
