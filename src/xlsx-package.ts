@@ -1660,11 +1660,65 @@ function part_name_key(name: string): string {
     return decoded.replace(/^\/+/, '').replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
-/** The local name of a part's root element, or null when it has none. */
-function root_local_name(bytes: Uint8Array): string | null {
-    const text = utf8_text(bytes, 0, Math.min(bytes.length, 4096));
-    const match = /^(?:\uFEFF)?(?:\s+|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*<([^\s/>]+)/.exec(text);
-    return match === null ? null : local_name(match[1]);
+const SPREADSHEETML_MAIN_NAMESPACES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
+    'http://purl.oclc.org/ooxml/spreadsheetml/main',
+]);
+
+/**
+ * Whether a part's root element is a SpreadsheetML `<calcChain>`. One pass
+ * over the prolog: whitespace, the declaration and other processing
+ * instructions, comments and a DOCTYPE are each skipped with a single search
+ * for their end, so a long comment or a whitespace run never rescans. A root in
+ * no namespace is accepted, since some writers omit it; another namespace is not.
+ */
+function is_calc_chain_root(bytes: Uint8Array): boolean {
+    let i = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+    const starts = (text: string): boolean => {
+        for (let j = 0; j < text.length; j++) if (bytes[i + j] !== text.charCodeAt(j)) return false;
+        return true;
+    };
+    while (i < bytes.length) {
+        const byte = bytes[i];
+        if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) {
+            i++;
+            continue;
+        }
+        if (byte !== 0x3c) return false;
+        let end: number;
+        if (starts('<?')) {
+            end = index_of_bytes(bytes, '?>', i + 2);
+            if (end === -1) return false;
+            i = end + 2;
+        } else if (starts('<!--')) {
+            end = index_of_bytes(bytes, '-->', i + 4);
+            if (end === -1) return false;
+            i = end + 3;
+        } else if (starts('<!DOCTYPE')) {
+            end = index_of_bytes(bytes, '>', i + 9);
+            if (end === -1) return false;
+            i = end + 1;
+        } else {
+            let quote = 0;
+            for (end = i + 1; end < bytes.length; end++) {
+                const b = bytes[end];
+                if (quote !== 0) {
+                    if (b === quote) quote = 0;
+                } else if (b === 0x22 || b === 0x27) {
+                    quote = b;
+                } else if (b === 0x3e) {
+                    break;
+                }
+            }
+            if (end >= bytes.length) return false;
+            const tag = utf8_text(bytes, i, end + 1);
+            const name = /^<([^\s/>]+)/.exec(tag)?.[1];
+            if (name === undefined || local_name(name) !== 'calcChain') return false;
+            const namespace = get_xml_attr(tag, namespace_attribute(qname_prefix(name)));
+            return namespace === null ? qname_prefix(name) === '' : SPREADSHEETML_MAIN_NAMESPACES.has(namespace);
+        }
+    }
+    return false;
 }
 
 /**
@@ -1710,7 +1764,7 @@ function remove_calculation_chain(zip: ZipPackage): void {
     for (const name of zip.part_names()) {
         if (!wanted.has(part_name_key(name))) continue;
         const bytes = read_part_bytes(zip, `/${name}`);
-        if (bytes !== null && root_local_name(bytes) === 'calcChain') {
+        if (bytes !== null && is_calc_chain_root(bytes)) {
             parts.push(name);
             continue;
         }

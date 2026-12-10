@@ -296,6 +296,25 @@ describe('calculation chain removal', () => {
         expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
     });
 
+    it('finds the chain root past a long comment and a whitespace run in the prolog', () => {
+        const raw = base();
+        const chain = part_text(raw, '/xl/calcChain.xml')!;
+        const root = chain.indexOf('<calcChain');
+        const padded = `${chain.slice(0, root)}<!--${'x'.repeat(8_000)}-->${' '.repeat(5_000)}${chain.slice(root)}`;
+        expect_gone(stale_save(with_parts(raw, { '/xl/calcChain.xml': padded })), '/xl/calcChain.xml');
+    });
+
+    it('refuses, without backtracking, a prolog whose whitespace runs into a non-tag byte', () => {
+        // The old root regex took time exponential in the run before the `x`.
+        const raw = with_parts(base(), { '/xl/calcChain.xml': `<?xml version="1.0"?>${' '.repeat(4_000)}x<calcChain xmlns="${MAIN}"/>` });
+        expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
+    });
+
+    it('refuses a calcChain root in a foreign namespace', () => {
+        const raw = with_parts(base(), { '/xl/calcChain.xml': '<?xml version="1.0"?><x:calcChain xmlns:x="urn:other"/>' });
+        expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
+    });
+
     it('refuses when a reference to the removed chain would remain', () => {
         const raw = patched([['/[Content_Types].xml', '</Types>',
             '<x:Override xmlns:x="urn:other" PartName="/xl/calcChain.xml" ContentType="application/xml"/></Types>']]);
