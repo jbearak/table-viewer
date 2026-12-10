@@ -2553,8 +2553,12 @@ describe('xlsx edit sessions', () => {
         });
         await wait_for_observable(() => save_results(panel).length > 0);
 
+        // The displaced duplicate is a parked draft, shown on no sheet, so the
+        // save is refused until it is restored or discarded; nothing lands on
+        // People either way.
+        expect(save_results(panel).at(-1)).toMatchObject({ success: false });
         const after = await parse_xlsx(bytes);
-        expect(after.data.sheets[1].rows[1][0]?.raw).toBe('Gadget');
+        expect(after.data.sheets[1].rows[1][0]?.raw).toBe('Widget');
         expect(after.data.sheets[0].rows[1][0]?.raw).toBe('Alice');
     });
 
@@ -4046,9 +4050,11 @@ describe('xlsx edit sessions', () => {
         expect(inventory?.conflicts ?? []).toEqual([]);
     });
 
-    it('keeps a parked cell draft through a save of another worksheet', async () => {
+    it('refuses a save of another worksheet while a parked draft waits, leaving the file alone', async () => {
         // The draft names a worksheet this workbook lacks (renamed, renumbered
-        // or deleted elsewhere), so it is parked at index 0 under People.
+        // or deleted elsewhere), so it is parked and shown on no sheet. After a
+        // reopen the renderer has no store for it, so the host must refuse as
+        // the renderer does for a store it parked.
         const state = versioned_state_store({
             pendingEdits: [{
                 sheetName: 'Gone',
@@ -4059,7 +4065,8 @@ describe('xlsx edit sessions', () => {
         const panel = await open_ready_xlsx(file_path, state);
         await panel.__receive({ type: 'requestEditSession', requestId: 'x', sheetIndex: 1 });
         const session = latest_edit_session(panel)!.editSessionId!;
-        const before = await parse_xlsx(bytes);
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage');
+        const before = bytes;
         await panel.__receive({
             type: 'saveCsv',
             operation: {
@@ -4076,9 +4083,9 @@ describe('xlsx edit sessions', () => {
         });
         await wait_for_observable(() => save_results(panel).length > 0);
         await controller_of(panel).drain();
-        const after = await parse_xlsx(bytes);
-        // People is untouched, and the parked draft is still durable.
-        expect(after.data.sheets[0].rows).toEqual(before.data.sheets[0].rows);
+        expect(save_results(panel).at(-1)).toMatchObject({ success: false });
+        expect(warning).toHaveBeenCalledWith(expect.stringContaining('Restore it or discard'));
+        expect(bytes).toBe(before);
         expect(JSON.stringify(state.get_state(file_path).pendingEdits ?? null)).toContain('parked draft');
     });
 

@@ -289,6 +289,7 @@ import {
     delimited_records_of,
     type DelimitedColumnWriter,
     is_delimited_prefix_growth,
+    is_parked_structural_payload,
     rebase_row_layout_on_growth,
     structural_bases_equal,
     prospective_transform_schema,
@@ -409,6 +410,32 @@ function conflicts_after_publication(
 
 /** Admission's refusal for an edit-session phase that ends on its own. */
 const EDIT_SESSION_WORK_FINISHING_MESSAGE = 'Finishing edit-session work; try again in a moment.';
+
+/** The renderer's own refusal for a Save while a worksheet's draft is parked. */
+const PARKED_DRAFT_SAVE_MESSAGE =
+    'A worksheet containing unsaved edits was removed, renamed, or renumbered by another program. '
+    + 'Restore it or discard the workbook edit session before saving.';
+
+/**
+ * Whether a durable draft is parked: tagged for a worksheet that this
+ * workbook doesn't seat it on, so it shows on no sheet. A parked structural
+ * payload from an interrupted save is a different thing, and so is a legacy
+ * untagged slot, which seats by position.
+ */
+function has_parked_pending_drafts(
+    pending: PerFileState['pendingEdits'],
+    sheets: readonly WorksheetIdentity[],
+): boolean {
+    const reconciled = reconcile_pending_edit_sheets(pending, sheets);
+    return !!reconciled?.some((slot, index) => {
+        if (!slot || is_parked_structural_payload(slot)) return false;
+        if (slot.sheetName === undefined && slot.worksheetId === undefined) return false;
+        if (!has_any_pending_edits([slot])) return false;
+        const sheet = sheets[index];
+        return sheet === undefined
+            || pending_changes_for_sheet(reconciled, index, sheet.name, sheet.worksheetId) !== slot;
+    });
+}
 
 const UNRESOLVED_STRUCTURAL_SAVE_EDIT_MESSAGE =
     "Choose whether your last save finished before editing this file.";
@@ -13219,6 +13246,15 @@ export function attach_viewer(
             await pending_edit_writes.catch(() => {});
             await save_append_authority.ready;
             if (!save_may_continue(operation)) return;
+            // The renderer refuses Save while it holds a parked store. A draft
+            // parked durably before this window opened has no store there, so
+            // the same refusal is made here.
+            const durable_state = (await read_file_state(false)).state as PerFileState;
+            if (!save_may_continue(operation)) return;
+            if (has_parked_pending_drafts(durable_state.pendingEdits, src.meta().sheets)) {
+                finish_save_failure(operation, PARKED_DRAFT_SAVE_MESSAGE);
+                return;
+            }
             if (identity.worksheets.some((worksheet, index) => (
                 worksheet.structuralChanges !== undefined
                 && !save_structural_claim_is_authorized(
