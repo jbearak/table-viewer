@@ -9,7 +9,7 @@ import {
     assert_safe_xlsx_formula_text,
 } from './spreadsheet-safety';
 import { parse_cell_key } from './cell-key';
-import { sheet_name_key } from './sheet-name-key';
+import { header_name_key } from './sheet-name-key';
 import {
     is_xlsx_formula_text,
     structured_formula_references,
@@ -615,7 +615,7 @@ function header_columns(
     if (by_key === undefined) {
         const built = new Map<string, number[]>();
         column_names.forEach((name, column) => {
-            const key = sheet_name_key(name);
+            const key = header_name_key(name);
             const columns = built.get(key);
             if (columns === undefined) built.set(key, [column]);
             else columns.push(column);
@@ -657,7 +657,7 @@ function resolved_structured_dependencies(
         ) throw new Error('Malformed packed structured formula reference');
         const source = sheets[source_sheet];
         if (!source.excelFirstRowHeader?.active || !source.columnNames) continue;
-        const name_key = name_keys[name_index] ??= sheet_name_key(packed.names[name_index]);
+        const name_key = name_keys[name_index] ??= header_name_key(packed.names[name_index]);
         const matches = header_columns(header_index, source_sheet, source.columnNames)
             .get(name_key) ?? [];
         if (matches.length !== 1) continue;

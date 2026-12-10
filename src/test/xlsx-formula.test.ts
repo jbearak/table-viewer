@@ -41,6 +41,15 @@ describe('structured formula references', () => {
         );
     });
 
+    it('retargets a renamed column named across Unicode normalization and case', () => {
+        expect(retarget_renamed_structured_formula(
+            '=[@Cafe\u0301]+SUM([CAF\u00c9])',
+            0,
+            ['Data'],
+            [{ sheetIndex: 0, oldName: 'Caf\u00e9', newName: 'Tea' }],
+        )).toBe('=[@Tea]+SUM([Tea])');
+    });
+
     it('retargets escaped brackets without mistaking them for the opening bracket', () => {
         expect(retarget_renamed_structured_formula(
             "=SUM([a'[b])+'Sales [Q1'![@a'[b]",

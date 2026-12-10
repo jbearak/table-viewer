@@ -3,7 +3,7 @@ import {
     type DataSource,
     type RenderedCell,
 } from './data-source/interface';
-import { sheet_name_key } from './sheet-name-key';
+import { header_name_key, sheet_name_key } from './sheet-name-key';
 import {
     UNKNOWN_XLSX_FORMULA_RESULT,
     a1_formula_reference_at,
@@ -524,7 +524,7 @@ export function* calculate_workbook_formula_steps(
     const header_name_counts = sheets.map((_sheet, sheet_index) => {
         const counts = new Map<string, number>();
         for (const name of column_names[sheet_index] ?? []) {
-            const key = sheet_name_key(name);
+            const key = header_name_key(name);
             counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         return counts;
@@ -560,9 +560,9 @@ export function* calculate_workbook_formula_steps(
             // A Pending Column has no source header to match.
             if (source_columns[sheet_index] !== undefined
                 && source_columns[sheet_index]![column] === undefined) continue;
-            const original_key = sheet_name_key(names[column]);
+            const original_key = header_name_key(names[column]);
             const pending = pending_header_names.get(`${sheet_index}:${column}`);
-            add(pending === undefined ? original_key : sheet_name_key(pending), column);
+            add(pending === undefined ? original_key : header_name_key(pending), column);
             if (pending !== undefined && header_name_counts[sheet_index].get(original_key) === 1) {
                 add(original_key, column);
             }
@@ -889,7 +889,7 @@ export function* calculate_workbook_formula_steps(
                     return HEADER_ROW_OFF;
                 }
                 const matches = header_columns(source_sheet, names)
-                    .get(sheet_name_key(ref.columnName)) ?? [];
+                    .get(header_name_key(ref.columnName)) ?? [];
                 if (matches.length === 0) return UNKNOWN_COLUMN;
                 if (matches.length > 1) return AMBIGUOUS_COLUMN;
                 const header_row = sheet.excelFirstRowHeader.sourceRow ?? 0;

@@ -123,6 +123,18 @@ describe('calculate_workbook_formulas', () => {
         expect(values[3]).not.toBe('5');
     });
 
+    it('matches Header Row names across Unicode normalization and case', () => {
+        // `[@Café]` typed with a combining accent names the composed header.
+        const source = workbook([{ name: 'Data', columnNames: ['Caf\u00e9'], rows: [
+            [cell('Caf\u00e9', { rawType: 'string' })],
+            [cell('4'), cell('0', { formula: '=[@Cafe\u0301]' }), cell('0', { formula: '=[@CAF\u00c9]' })],
+        ] }]);
+        expect(calculate_workbook_formulas(source, {
+            edits: [],
+            targets: [target(0, 1, 1), target(0, 1, 2)],
+        }).map((result) => result.value)).toEqual(['4', '4']);
+    });
+
     it('resolves both old and pending names during an unsaved column rename', () => {
         const source = workbook([{ name: 'Data', columnNames: ['Revenue', 'Formula'], rows: [
             [cell('Revenue', { rawType: 'string' }), cell('Formula', { rawType: 'string' })],

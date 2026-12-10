@@ -35,6 +35,28 @@ describe('compile_workbook_formula_graph', () => {
         expect(graph.invalidatedBy([{ sheetIndex: 1, row: 1, column: 0 }]).size).toBe(0);
     });
 
+    it('matches Header Row names across Unicode normalization and case', () => {
+        const graph = compile_workbook_formula_graph([
+            {
+                formulaCells: [0, 0, 1, 0],
+                structuredFormulaReferences: {
+                    names: ['Cafe\u0301', 'CAF\u00c9'],
+                    references: [0, 0, 1, 0, 0, 1, 0, 1, 1, 1],
+                },
+                sourceRowCount: 5,
+            },
+            {
+                formulaCells: [],
+                sourceRowCount: 5,
+                columnNames: ['Caf\u00e9'],
+                excelFirstRowHeader: { active: true, sourceRow: 0 },
+            },
+        ]);
+        const invalidated = graph.invalidatedBy([{ sheetIndex: 1, row: 1, column: 0 }]).forSheet(0);
+        expect(invalidated.has(0, 0)).toBe(true);
+        expect(invalidated.has(1, 0)).toBe(true);
+    });
+
     it('indexes Header Row names once instead of scanning them per reference', () => {
         let reads = 0;
         const headers = Array.from({ length: 256 }, (_, index) => `${'H'.repeat(200)}${index}`);

@@ -1,4 +1,4 @@
-import { sheet_name_key } from './sheet-name-key';
+import { header_name_key, sheet_name_key } from './sheet-name-key';
 
 /** Excel worksheet bounds used when translating relative A1 references. */
 const MAX_COLUMN = 16_384;
@@ -307,7 +307,7 @@ export function retarget_renamed_structured_formula(
     renames: readonly StructuredFormulaColumnRename[],
 ): string {
     if (renames.length === 0) return formula;
-    const rename_keys = renames.map((rename) => sheet_name_key(rename.oldName));
+    const rename_keys = renames.map((rename) => header_name_key(rename.oldName));
     let out = '';
     let index = 0;
     let bracket_depth = 0;
@@ -366,7 +366,7 @@ export function retarget_renamed_structured_formula(
         const source_sheet = ref.sheetName === undefined
             ? formula_sheet_index
             : find_sheet_index(sheet_names, ref.sheetName);
-        const column_key = sheet_name_key(ref.columnName);
+        const column_key = header_name_key(ref.columnName);
         const rename = renames.find((candidate, position) => candidate.sheetIndex === source_sheet
             && rename_keys[position] === column_key);
         if (!rename) {

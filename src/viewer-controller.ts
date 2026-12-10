@@ -340,7 +340,7 @@ import {
 import { resolve_replay_display_focus } from './history-replay-focus-model';
 import { create_history_replay_lease_registry } from './history-replay-lease-model';
 import { FileSettleTracker, type FileSettleSample } from './file-settle';
-import { sheet_name_key } from './sheet-name-key';
+import { header_name_key } from './sheet-name-key';
 import {
     pending_edits_with_replay_writes,
     prepared_content_unchanged,
@@ -1878,8 +1878,8 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             }
             if (
                 // Same name key as the formula engine's structured-reference match.
-                sheet_name_key(new_name) === sheet_name_key(old_name)
-                || column_names.filter((name) => sheet_name_key(name) === sheet_name_key(old_name))
+                header_name_key(new_name) === header_name_key(old_name)
+                || column_names.filter((name) => header_name_key(name) === header_name_key(old_name))
                     .length !== 1
             ) return [];
             return [{
