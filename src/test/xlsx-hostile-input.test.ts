@@ -813,6 +813,60 @@ describe('Excel table header cells', () => {
         }, 400);
     });
 
+    it('checks edits against table headers without visiting every edit once per table', () => {
+        // Tables at H:I, edits in column B below them: no edit is a header.
+        const reads_with = (tables: number): number => {
+            const ids = Array.from({ length: tables }, (_, i) => i + 1);
+            const parts: Record<string, string> = {
+                '/xl/worksheets/_rels/sheet1.xml.rels': `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+                    + ids.map((i) => `<Relationship Id="rId${i}" Type="${R}/table" Target="../tables/table${i}.xml"/>`).join('')
+                    + '</Relationships>',
+            };
+            for (const i of ids) {
+                parts[`/xl/tables/table${i}.xml`] = `<?xml version="1.0" encoding="UTF-8"?><table xmlns="${MAIN}" id="${i}" name="T${i}" displayName="T${i}" ref="H${3 * i}:I${3 * i + 1}">`
+                    + '<tableColumns count="2"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/></tableColumns></table>';
+            }
+            const raw = with_parts(workbook(`${body}<tableParts count="${tables}">${ids.map((i) => `<tablePart r:id="rId${i}"/>`).join('')}</tableParts>`), parts);
+            let reads = 0;
+            const edits = Array.from({ length: 200 }, (_, i) => ({
+                get row() { reads += 1; return i + 1; },
+                col: 1,
+                value: String(i),
+            }));
+            save(raw, [{ sheetIndex: 0, edits }]);
+            return reads;
+        };
+        // One pass over the edits for the guard, whatever the table count;
+        // the rest of the save reads each edit's row a fixed number of times.
+        expect(reads_with(40) - reads_with(1)).toBeLessThan(200);
+    });
+
+    it('finds a header edit in a later table, at the edges of a two-row header', () => {
+        const table = (i: number, ref: string, extra = ''): string => `<?xml version="1.0" encoding="UTF-8"?><table xmlns="${MAIN}" id="${i}" name="T${i}" displayName="T${i}" ref="${ref}"${extra}>`
+            + '<tableColumns count="2"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/></tableColumns></table>';
+        const raw = with_parts(workbook(`${body}<tableParts count="2"><tablePart r:id="rId1"/><tablePart r:id="rId2"/></tableParts>`), {
+            '/xl/worksheets/_rels/sheet1.xml.rels': `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+                + `<Relationship Id="rId1" Type="${R}/table" Target="../tables/table1.xml"/><Relationship Id="rId2" Type="${R}/table" Target="../tables/table2.xml"/></Relationships>`,
+            '/xl/tables/table1.xml': table(1, 'D1:E3'),
+            '/xl/tables/table2.xml': table(2, 'H5:I9', ' headerRowCount="2"'),
+        });
+        const at = (row: number, col: number) => () => save(raw, [{ sheetIndex: 0, edits: [{ row, col, value: 'x' }] }]);
+        expect(at(5, 8)).toThrow(/I6: it is a header of the Excel table "T2"/);
+        expect(at(4, 7)).toThrow(/H5: it is a header of the Excel table "T2"/);
+        expect(at(6, 7)).not.toThrow();
+        expect(at(4, 9)).not.toThrow();
+        expect(at(3, 7)).not.toThrow();
+        expect(at(0, 4)).toThrow(/E1: it is a header of the Excel table "T1"/);
+        expect(at(0, 5)).not.toThrow();
+    });
+
+    it('names the first edited header cell of the first table it sits in', () => {
+        const raw = with_table();
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [
+            { row: 1, col: 1, value: '7' }, { row: 0, col: 1, value: 'x' }, { row: 0, col: 0, value: 'y' },
+        ] }])).toThrow(/B1: it is a header of the Excel table "Births"/);
+    });
+
     it('still edits a sheet that only mentions tablePart without a table', () => {
         const empty = workbook(`${body}<tableParts count="0"/>`);
         expect(part_text(edit(empty, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');

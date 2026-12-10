@@ -1755,6 +1755,8 @@ function assert_no_table_header_edits(
         if (relationship.external) unreadable();
         table_names.add(zip.find_part_name(resolve_target(sheet_path, relationship.target)) ?? unreadable());
     }
+    interface Header { readonly open: string; readonly first_row: number; readonly last_row: number; readonly first_col: number; readonly last_col: number }
+    const headers: Header[] = [];
     for (const table_name of table_names) {
         const table = read_part_bytes(zip, `/${table_name}`);
         const table_root = table === null ? null : find_first_element_by_local_name(table, 'table');
@@ -1766,19 +1768,80 @@ function assert_no_table_header_edits(
         const header_rows = Number(header_rows_text);
         if (header_rows === 0) continue;
         const first_row = Number(ref![2]) - 1;
-        const first_col = column_number(ref![1]);
-        const last_col = column_number(ref![3]);
-        for (const edit of edits) {
-            if (edit.row < first_row || edit.row >= first_row + header_rows) continue;
-            if (edit.col < first_col || edit.col > last_col) continue;
-            const name = get_xml_attr(open, 'displayName') ?? get_xml_attr(open, 'name') ?? '';
-            throw new Error(
-                `Cannot edit ${col_index_to_letter(edit.col)}${edit.row + 1}: it is a header of the `
-                + `Excel table ${name === '' ? '' : `"${name}" `}and also names a table column. `
-                + 'Rename the column in Excel instead.',
-            );
-        }
+        headers.push({
+            open,
+            first_row,
+            last_row: first_row + header_rows - 1,
+            first_col: column_number(ref![1]),
+            last_col: column_number(ref![3]),
+        });
     }
+    const hit = first_header_hit(headers, edits);
+    if (hit === undefined) return;
+    const header = headers[hit];
+    // Only now, for the one table refused, find the first edit in its header.
+    const edit = edits.find(({ row, col }) => row >= header.first_row && row <= header.last_row
+        && col >= header.first_col && col <= header.last_col)!;
+    const name = get_xml_attr(header.open, 'displayName') ?? get_xml_attr(header.open, 'name') ?? '';
+    throw new Error(
+        `Cannot edit ${col_index_to_letter(edit.col)}${edit.row + 1}: it is a header of the `
+        + `Excel table ${name === '' ? '' : `"${name}" `}and also names a table column. `
+        + 'Rename the column in Excel instead.',
+    );
+}
+
+/**
+ * The first header rectangle (in list order) holding any edit, or undefined.
+ * Every rectangle's edit count comes from one sweep down the rows, with a
+ * Fenwick tree over columns: O((edits + headers) log columns), where checking
+ * each edit against each table was edits x tables.
+ */
+function first_header_hit(
+    headers: readonly { readonly first_row: number; readonly last_row: number; readonly first_col: number; readonly last_col: number }[],
+    edits: readonly XlsxCellEdit[],
+): number | undefined {
+    if (headers.length === 0 || edits.length === 0) return undefined;
+    const inside = (header: typeof headers[number], row: number, col: number): boolean =>
+        row >= header.first_row && row <= header.last_row && col >= header.first_col && col <= header.last_col;
+    // Columns past the widest header (at most ZZZ) hold no header cell.
+    let width = 0;
+    for (const { last_col } of headers) width = Math.max(width, last_col + 1);
+    const cells: { readonly row: number; readonly col: number }[] = [];
+    const hits = new Set<number>();
+    for (const { row, col } of edits) {
+        if (Number.isSafeInteger(row) && Number.isSafeInteger(col) && col >= 0) {
+            if (col < width) cells.push({ row, col });
+            continue;
+        }
+        // Not a cell the tree can index (the writer refuses it later): check it directly.
+        headers.forEach((header, index) => { if (inside(header, row, col)) hits.add(index); });
+    }
+    cells.sort((a, b) => a.row - b.row);
+    const tree = new Int32Array(width + 1);
+    const prefix = (col: number): number => {
+        let total = 0;
+        for (let i = Math.min(col, width - 1) + 1; i > 0; i -= i & -i) total += tree[i];
+        return total;
+    };
+    // Each header asks for (edits in its columns at rows <= last_row)
+    // minus (the same at rows < first_row).
+    const queries: { readonly row: number; readonly header: number; readonly sign: number }[] = [];
+    headers.forEach(({ first_row, last_row, first_col }, header) => {
+        if (first_col >= width) return;
+        queries.push({ row: first_row - 1, header, sign: -1 }, { row: last_row, header, sign: 1 });
+    });
+    queries.sort((a, b) => a.row - b.row);
+    const counts = new Float64Array(headers.length);
+    let next = 0;
+    for (const query of queries) {
+        for (; next < cells.length && cells[next].row <= query.row; next++) {
+            for (let i = cells[next].col + 1; i <= width; i += i & -i) tree[i] += 1;
+        }
+        const { first_col, last_col } = headers[query.header];
+        counts[query.header] += query.sign * (prefix(last_col) - prefix(first_col - 1));
+    }
+    const hit = counts.findIndex((count, index) => count > 0 || hits.has(index));
+    return hit === -1 ? undefined : hit;
 }
 
 /** Backward-compatible one-worksheet entry point. */
