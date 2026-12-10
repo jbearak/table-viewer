@@ -1013,20 +1013,24 @@ export function* calculate_workbook_formula_steps(
             accept: (number: number) => void,
         ): CalculationSteps<Scalar | undefined> {
             // A range past one read, with fewer populated rows in it than it
-            // spans, visits only rows that can hold a value. A range the sheet
-            // fills never builds the index. Under a layout source rows move, so
-            // only the sheet's total count can be compared.
+            // spans, visits only rows that can hold a value. Without a layout a
+            // range the sheet fills never builds the index. Under one, source
+            // rows move, so the rows in range are counted among the prospective
+            // rows to visit; the sheet's total said nothing about the range.
             const span = range.lastRow - range.firstRow + 1;
             const populated = span * (range.lastColumn - range.firstColumn + 1) > MAX_RANGE_CELLS_PER_READ
                 ? source.populated_canonical_rows?.(range.sheetIndex)
                 : undefined;
-            const populated_in_range = populated === undefined || populated.length < span
-                || workbook?.worksheets[range.sheetIndex] !== undefined
-                ? populated?.length
-                : first_at_or_after(populated, range.lastRow + 1) - first_at_or_after(populated, range.firstRow);
-            const sparse = populated !== undefined && populated_in_range! < span
-                ? yield* rows_to_visit(range.sheetIndex, populated)
-                : null;
+            const in_range = (rows: ArrayLike<number>): number =>
+                first_at_or_after(rows, range.lastRow + 1) - first_at_or_after(rows, range.firstRow);
+            let sparse: Int32Array | null = null;
+            if (populated !== undefined) {
+                const moved = workbook?.worksheets[range.sheetIndex] !== undefined;
+                if (moved || populated.length < span || in_range(populated) < span) {
+                    const visit = yield* rows_to_visit(range.sheetIndex, populated);
+                    if (!moved || in_range(visit) < span) sparse = visit;
+                }
+            }
             for (
                 let column_start = range.firstColumn;
                 column_start <= range.lastColumn;

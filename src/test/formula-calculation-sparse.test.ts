@@ -111,6 +111,24 @@ describe('range aggregation over a stretched, sparse sheet', () => {
             .toEqual([{ sheetIndex: 0, row: 0, column: 27, value: '2' }]);
         expect(cells_read()).toBeLessThan(26 * 8);
     });
+
+    it('chooses that walk by the rows in range under a layout too', () => {
+        // An identity layout: source rows stay put, so the same SUM reads the
+        // same few cells. Comparing the whole sheet's count read the area.
+        const cells: Record<string, RenderedCell> = { '0:27': pending_formula('=SUM(A2:Z20001)'), '5000:0': number_cell('2') };
+        for (let row = 20_001; row < 60_000; row += 1) cells[`${row}:1`] = number_cell('1');
+        const source = grid(60_000, 28, cells, { sparse: true });
+        const layouts = own_formula_calculation_layouts([{
+            bodyStart: 1,
+            rowLayout: { runs: [{ kind: 'source', start: 1, count: 59_999 }], removedSourceRows: [], discardedPendingRows: [] },
+            band: ['b1'],
+        }], [{ sourceRowCount: 60_000, columnCount: 28 }]);
+        expect(layouts).toBeDefined();
+        const cells_read = count_cells(source);
+        expect(calculate_workbook_formulas_bounded(source, { edits: [], targets: [{ sheetIndex: 0, row: 0, column: 27 }], layouts }))
+            .toEqual([{ sheetIndex: 0, row: 0, column: 27, value: '2' }]);
+        expect(cells_read()).toBeLessThan(26 * 8);
+    });
 });
 
 // --- Differential: the populated-rows walk against the area walk ---------------
