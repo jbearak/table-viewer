@@ -54,3 +54,48 @@ describe('MergeIndex', () => {
         expect(idx.is_covered(0, 0)).toBe(false);
     });
 });
+
+describe('MergeIndex over large ranges', () => {
+    it('answers lookups in a sheet-sized merge without expanding it', () => {
+        const idx = new MergeIndex([{ startRow: 0, startCol: 0, endRow: 999_999, endCol: 255 }]);
+        expect(idx.is_anchor(0, 0)?.endRow).toBe(999_999);
+        expect(idx.is_covered(999_999, 255)).toBe(true);
+        expect(idx.is_covered(0, 0)).toBe(false);
+        expect(idx.entry_at(500_000, 17)?.startRow).toBe(0);
+        expect(idx.entry_at(1_000_000, 0)).toBeNull();
+        expect(idx.entry_at(0, 256)).toBeNull();
+    });
+
+    it('finds each of many merges stacked down the rows and across the columns', () => {
+        const merges: MergeRange[] = [];
+        for (let r = 0; r < 1000; r += 1) {
+            for (let c = 0; c < 10; c += 1) {
+                merges.push({ startRow: r * 3, startCol: c * 2, endRow: r * 3 + 1, endCol: c * 2 + 1 });
+            }
+        }
+        // A tall merge listed first must not hide the later, shorter ones.
+        merges.unshift({ startRow: 0, startCol: 30, endRow: 2999, endCol: 30 });
+        const idx = new MergeIndex(merges);
+        for (let r = 0; r < 3000; r += 1) {
+            for (let c = 0; c < 32; c += 1) {
+                const expected = c === 30
+                    ? merges[0]
+                    : c < 20 && r % 3 !== 2
+                        ? merges[1 + Math.floor(r / 3) * 10 + Math.floor(c / 2)]
+                        : null;
+                expect(idx.entry_at(r, c)).toEqual(expected);
+            }
+        }
+    });
+
+    it('lets the last listed of overlapping merges win, as before', () => {
+        const idx = new MergeIndex([
+            { startRow: 0, startCol: 0, endRow: 3, endCol: 3 },
+            { startRow: 2, startCol: 2, endRow: 5, endCol: 5 },
+        ]);
+        expect(idx.entry_at(3, 3)?.endRow).toBe(5);
+        expect(idx.entry_at(1, 1)?.endRow).toBe(3);
+        expect(idx.is_anchor(2, 2)?.endRow).toBe(5);
+        expect(idx.is_covered(2, 2)).toBe(false);
+    });
+});

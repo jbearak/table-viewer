@@ -1,3 +1,5 @@
+import type { MergeRange } from './types';
+
 const MEBIBYTE = 1024 * 1024;
 
 export const MAX_WORKBOOK_FILE_BYTES = 256 * MEBIBYTE;
@@ -6,6 +8,13 @@ export const MAX_SHEET_ROWS = 1_000_000;
 export const MAX_SHEET_COLUMNS = 256;
 export const MAX_SHEET_MERGES = 10_000;
 export const MAX_WORKBOOK_CELLS = 50_000_000;
+/**
+ * Total merged area (anchor plus covered cells) across a workbook. Merges are
+ * kept as ranges, but the grid's renderer still materializes each merge's
+ * cells, and drops any sheet's merges past the same 5M; one budget for the
+ * whole workbook stops 64 sheets from multiplying that cost.
+ */
+export const MAX_WORKBOOK_MERGED_CELLS = 5_000_000;
 export const MAX_WORKBOOK_FORMULAS = 100_000;
 export const MAX_WORKBOOK_FORMULA_REFERENCES = 1_000_000;
 export const MAX_WORKBOOK_FORMULA_RANGES = 100_000;
@@ -44,6 +53,7 @@ export interface WorkbookBudget {
     total_formulas: number;
     total_formula_references: number;
     total_formula_ranges: number;
+    total_merged_cells: number;
 }
 
 export class FileSizeLimitExceededError extends Error {
@@ -64,6 +74,7 @@ export function create_workbook_budget(): WorkbookBudget {
         total_formulas: 0,
         total_formula_references: 0,
         total_formula_ranges: 0,
+        total_merged_cells: 0,
     };
 }
 
@@ -116,6 +127,42 @@ export function assert_safe_formula_ranges(
         );
     }
     budget.total_formula_ranges += added;
+}
+
+/**
+ * Charge one worksheet's merges against the workbook budget, refusing
+ * overlapping ranges (Excel reports those as corruption). `merges` must be
+ * normalized: start <= end on both axes, clamped to the sheet.
+ */
+export function assert_safe_merge_ranges(
+    budget: WorkbookBudget,
+    merges: readonly MergeRange[],
+): void {
+    // Sweep down the rows. Disjoint merges sharing a row are at most one per
+    // column wide, so the active list stays at most a sheet's width until the
+    // first overlap, which ends the scan.
+    const by_start = [...merges].sort((a, b) => a.startRow - b.startRow);
+    let active: MergeRange[] = [];
+    for (const m of by_start) {
+        active = active.filter((other) => other.endRow >= m.startRow);
+        for (const other of active) {
+            if (other.startCol <= m.endCol && m.startCol <= other.endCol) {
+                throw new Error(
+                    'Worksheet has overlapping merged ranges, which Excel treats as a corrupt file',
+                );
+            }
+        }
+        active.push(m);
+    }
+    let area = 0;
+    for (const m of merges) area += (m.endRow - m.startRow + 1) * (m.endCol - m.startCol + 1);
+    if (budget.total_merged_cells + area > MAX_WORKBOOK_MERGED_CELLS) {
+        throw new Error(
+            'Workbook has too many merged cells to open safely '
+            + `(max ${MAX_WORKBOOK_MERGED_CELLS.toLocaleString()})`,
+        );
+    }
+    budget.total_merged_cells += area;
 }
 
 /** Reject formula text that Excel cannot represent before dependency parsing. */
