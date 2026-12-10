@@ -10,6 +10,7 @@ import {
     create_workbook_budget,
     MAX_WORKBOOK_CELLS,
     MAX_SHEET_COLUMNS,
+    MAX_SHEET_MERGES,
     MAX_SHEET_ROWS,
     assert_safe_merge_ranges,
     MAX_WORKBOOK_FORMULAS,
@@ -77,6 +78,7 @@ import {
     is_tag_boundary,
     live_tags,
     scan_rows,
+    too_many_children_message,
     utf8_text,
     worksheet_scan_input,
 } from './ooxml-worksheet-scan';
@@ -778,7 +780,13 @@ function parse_worksheet_core(
     const merge_cells_bytes = get_worksheet_text(xml, 'mergeCells');
     if (merge_cells_bytes && merge_cells_bytes.length > 0) {
         const merge_cells_section = utf8_text(merge_cells_bytes);
+        // Counted as enumerated, readable or not, as the writer counts them:
+        // duplicates of one ref each allocated a range before any cap check.
+        let merge_tags = 0;
         iter_elements(merge_cells_section, 'mergeCell', (open_tag) => {
+            if (++merge_tags > MAX_SHEET_MERGES) {
+                throw new Error(too_many_children_message('mergeCell', MAX_SHEET_MERGES));
+            }
             const ref = get_attr(open_tag, 'ref');
             if (!ref) return;
             const range = parse_merge_range(ref);

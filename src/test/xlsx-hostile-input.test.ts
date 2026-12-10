@@ -6,7 +6,7 @@ import { build_fixture_xlsx, cell } from './helpers/xlsx-structure-fixture';
 import { scan_xlsx_structural_support } from '../xlsx-structural-support';
 import { create_xlsx_append_style_dependency_fingerprinter, write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
 import { MAX_STYLE_ELEMENTS, parse_workbook_xml, parse_xlsx } from '../parse-xlsx';
-import { MAX_WORKBOOK_SHEETS } from '../spreadsheet-safety';
+import { MAX_SHEET_MERGES, MAX_WORKBOOK_SHEETS } from '../spreadsheet-safety';
 import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
 import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
 import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
@@ -185,6 +185,18 @@ describe('element counts past what a sheet can hold', () => {
         expect(() => restructure(sheet_xml(cols(16_384)))).not.toThrow();
         expect(() => restructure(sheet_xml(cols(16_385)))).toThrow(WorksheetStructureRefusalError);
         expect(() => restructure(sheet_xml(cols(16_385)))).toThrow(/more than 16,384 <col>/);
+    });
+
+    it('the reader stops at the merge cap while enumerating, as the writer does, before allocating ranges', async () => {
+        // Unreadable refs allocate nothing but still count, so only a count
+        // taken during enumeration refuses this; duplicates of one readable
+        // ref used to allocate a range each before the cap was checked.
+        const merges = (n: number, ref: string): Uint8Array =>
+            workbook(`<sheetData>${ROWS}</sheetData><mergeCells count="${n}">${`<mergeCell ref="${ref}"/>`.repeat(n)}</mergeCells>`);
+        await expect(parse_xlsx(merges(MAX_SHEET_MERGES + 1, 'bad'))).rejects.toThrow(/more than 10,000 <mergeCell>/);
+        expect(() => save(merges(MAX_SHEET_MERGES + 1, 'bad'), [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }]))
+            .toThrow(/more than 10,000 <mergeCell>/);
+        await expect(parse_xlsx(merges(MAX_SHEET_MERGES, 'C5:D6'))).resolves.toBeDefined();
     });
 
     it('enforces the merge cap in the structural scan, restructure, and save', () => {
