@@ -265,6 +265,34 @@ describe('workbook_a1_formula_references', () => {
     });
 });
 
+describe('sheet-name matching', () => {
+    const names = ['Data', 'Ｄata', 'Da\u200bta', '\ufb00', 'Straße', 'F'];
+
+    it('resolves a qualifier only to the sheet with the same name key', () => {
+        const resolved = (formula: string) => workbook_a1_formula_references(formula, 5, names)
+            .map((reference) => reference.sourceSheetIndex);
+        expect(resolved("='Ｄata'!A1")).toEqual([1]);
+        expect(resolved("='Da\u200bta'!A1")).toEqual([2]);
+        expect(resolved("='ff'!A1")).toEqual([]);
+        expect(resolved("='\ufb00'!A1")).toEqual([3]);
+        expect(resolved("='STRASSE'!A1")).toEqual([]);
+        expect(resolved("='STRAßE'!A1+data!A1")).toEqual([4, 0]);
+        expect(local_a1_formula_references("='Ｄata'!A1", 'Data')).toEqual([]);
+    });
+
+    it('moves cells only on the sheet the qualifier names', () => {
+        const moves = [{ sheetIndex: 0, sourceRow: 0, sourceColumn: 0, destinationRow: 4, destinationColumn: 0 }];
+        expect(retarget_moved_a1_formula("='Ｄata'!A1+DATA!A1", 5, names, moves))
+            .toBe("='Ｄata'!A1+DATA!A5");
+    });
+
+    it('renames structured columns only on the named sheet', () => {
+        const renames = [{ sheetIndex: 0, oldName: 'Revenue', newName: 'Sales' }];
+        expect(retarget_renamed_structured_formula("='Ｄata'![Revenue]+data![revenue]", 5, names, renames))
+            .toBe("='Ｄata'![Revenue]+data![Sales]");
+    });
+});
+
 describe('formula reference tokenizer', () => {
     const shapes = (formula: string) => formula_reference_tokens(formula).references.map(
         (token) => ({

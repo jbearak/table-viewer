@@ -928,6 +928,20 @@ describe('scan_xlsx_structural_support', () => {
             expect_supported(other);
         });
 
+        it('matches sheet names per code point, as the formula engine does', () => {
+            // Whole-string lowercasing turns a final Σ into ς, so `οσ` missed `ΟΣ`.
+            const [sigma, , wide] = scan({
+                sheets: [
+                    sheet('ΟΣ'),
+                    sheet('Report', '<sheetData><row r="2"><c r="D2"><f t="array" ref="D2">\'οσ\'!A1*2+\'Ｄata\'!A1</f><v>2</v></c></row></sheetData>'),
+                    sheet('Data'),
+                ],
+            });
+            expect(refused(sigma)).toMatchObject({ code: 'array-formula', cell: 'D2', worksheet: 'Report' });
+            // `Ｄata` is another sheet name, not `Data`.
+            expect_supported(wide);
+        });
+
         it('follows quoted names and defined names to the referenced sheet', () => {
             const [data, report, quoted] = scan({
                 sheets: [

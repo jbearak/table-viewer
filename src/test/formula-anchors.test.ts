@@ -136,6 +136,19 @@ describe('rendering implicit anchors', () => {
         expect(text_of(render_formula('=Missing!A1+A1', undefined, context))).toBe('=Missing!A1+A1');
     });
 
+    it('rebases a reference only on the sheet with the same name key', () => {
+        // Deleting row 1 of `Data` must leave `Ｄata`, `Da\u200bta`, and `ﬀ` alone.
+        const context = anchor_context([
+            sheet('Data', delete_member(four, 1)),
+            sheet('Ｄata', four),
+            sheet('Da\u200bta', four),
+            sheet('ff', delete_member(four, 1)),
+            sheet('\ufb00', four),
+        ]);
+        expect(text_of(render_formula("='Ｄata'!A1+'Da\u200bta'!A2+'\ufb00'!A3+DATA!A2+FF!A2", undefined, context)))
+            .toBe("='Ｄata'!A1+'Da\u200bta'!A2+'\ufb00'!A3+DATA!A1+FF!A1");
+    });
+
     it('never renders a formula half shifted around a construct it cannot adjust', () => {
         const text = '=SUM(INDEX(A:A,MATCH("x",A:A,0)):B5)+C3';
         const issue = { kind: 'rangeOperand', text: 'INDEX(A:A,MATCH("x",A:A,0)):B5' };
