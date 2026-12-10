@@ -61,9 +61,9 @@ describe('dta value-label section bound', () => {
     });
 
     it('refuses a file whose unused label sets are too large to decode, on both paths', async () => {
-        // 4M one-character labels: a 40 MB section that decoded to about 1 GB
-        // although no variable used the set.
-        const bytes = dataset(labels(4_000_000));
+        // A 40 MB section in a set no variable uses. The parser decodes every
+        // set at once: 4M one-character labels of the same size took about 1 GB.
+        const bytes = dataset(labels(40_000, 'x'.repeat(1000)));
         expect(section_bytes(bytes)).toBeGreaterThan(MAX_DTA_VALUE_LABEL_SECTION_BYTES);
         await expect(DtaDataSource.create(bytes)).rejects.toThrow('value-label data exceeds the memory safety limit');
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dta-labels-'));

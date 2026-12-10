@@ -43,6 +43,12 @@ const RT_LABEL = 0x0204;
 const RT_FILEPASS = 0x002F;
 const RT_FORMULA = 0x0006;
 const RT_STRING = 0x0207;
+/** Every record type the parser reads; the scan skips the rest. */
+const PARSED_RECORD_TYPES: ReadonlySet<number> = new Set([
+    RT_BOF, RT_EOF, RT_BOUNDSHEET8, RT_DATEMODE, RT_SST, RT_FONT, RT_XF, RT_FORMAT,
+    RT_DIMENSION, RT_LABELSST, RT_NUMBER, RT_RK, RT_MULRK, RT_BOOLERR, RT_BLANK,
+    RT_MERGECELLS, RT_LABEL, RT_FILEPASS, RT_FORMULA, RT_STRING,
+]);
 
 const BIFF8_VERSION = 0x0600;
 
@@ -84,18 +90,52 @@ export interface ScanResult {
 }
 
 /**
- * Most records a workbook stream may hold: the cell count of one full BIFF8
- * sheet (65,536 x 256). A record costs about 150 bytes of heap however short
- * it is, so a stream of 4-byte records would otherwise grow ~40x in memory; a
- * real workbook this large already needs several GB for its cells.
+ * Most records a workbook stream may hold, counting only the records the
+ * parser reads: the cell count of one full BIFF8 sheet (65,536 x 256). Each
+ * costs a small object however short it is, so the cap keeps a stream of
+ * 4-byte records near what the same number of real cells already costs.
  */
 export const MAX_XLS_RECORDS = 65_536 * 256;
 
-export function scan_records(buf: Buffer, max_records = MAX_XLS_RECORDS): ScanResult {
+/**
+ * A record whose data is sliced from the stream when read, so holding one
+ * costs a few fields rather than a Buffer view.
+ */
+class ScannedRecord implements BiffRecord {
+    _chunks?: Buffer[];
+    private replaced?: Buffer;
+
+    constructor(
+        readonly type: number,
+        readonly offset: number,
+        private readonly stream: Buffer,
+        private readonly length: number,
+    ) {}
+
+    get data(): Buffer {
+        return this.replaced
+            ?? this.stream.subarray(this.offset + 4, this.offset + 4 + this.length);
+    }
+
+    set data(value: Buffer) {
+        this.replaced = value;
+    }
+}
+
+/**
+ * Split a workbook stream into records. With `keep`, records of any other
+ * type are skipped, along with the CONTINUE records that follow them, so a
+ * stream padded with records the parser never reads costs nothing to hold.
+ */
+export function scan_records(
+    buf: Buffer,
+    max_records = MAX_XLS_RECORDS,
+    keep?: ReadonlySet<number>,
+): ScanResult {
     const records: BiffRecord[] = [];
     let pos = 0;
     let truncated = false;
-    let scanned = 0;
+    let skipping = false;
 
     while (pos + 4 <= buf.length) {
         const type = buf.readUInt16LE(pos);
@@ -105,27 +145,26 @@ export function scan_records(buf: Buffer, max_records = MAX_XLS_RECORDS): ScanRe
             truncated = true;
             break;
         }
-        if (++scanned > max_records) {
-            throw new Error(
-                `Workbook has too many records to open safely (max ${max_records.toLocaleString('en-US')})`,
-            );
-        }
-
-        // A view, not a copy: the stream buffer is private to this parse and
-        // no reader writes to record data.
-        const data = buf.subarray(pos + 4, pos + 4 + len);
         const offset = pos;
         pos += 4 + len;
 
         if (type === RECORD_CONTINUE && records.length > 0) {
+            if (skipping) continue;
             const prev = records[records.length - 1];
             if (!prev._chunks) {
                 prev._chunks = [prev.data];
             }
-            prev._chunks.push(data);
-        } else {
-            records.push({ type, data, offset });
+            prev._chunks.push(buf.subarray(offset + 4, offset + 4 + len));
+            continue;
         }
+        skipping = keep !== undefined && !keep.has(type);
+        if (skipping) continue;
+        if (records.length >= max_records) {
+            throw new Error(
+                `Workbook has too many records to open safely (max ${max_records.toLocaleString('en-US')})`,
+            );
+        }
+        records.push(new ScannedRecord(type, offset, buf, len));
     }
 
     // Finalize Continue chunks: for records that contain strings (SST, LABEL, STRING),
@@ -906,8 +945,9 @@ function parse_sheet_working(
 
     // Merges stay ranges, as in the .xlsx reader: charged against the
     // workbook's merged-area budget and looked up through an index, never
-    // expanded cell by cell.
-    assert_safe_merge_ranges(budget, normalized_merges);
+    // expanded cell by cell. Overlaps still open, as they always have for
+    // .xls (legacy writers emit them); each one's area is charged.
+    assert_safe_merge_ranges(budget, normalized_merges, { allow_overlap: true });
     const merged_cells = new MergeIndex(normalized_merges);
 
     return {
@@ -992,7 +1032,7 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
     }
 
     const wb_buf = workbook_stream;
-    const { records, truncated } = scan_records(wb_buf);
+    const { records, truncated } = scan_records(wb_buf, MAX_XLS_RECORDS, PARSED_RECORD_TYPES);
 
     if (truncated) {
         warnings.push('Some data in this file could not be read. The file may be damaged.');

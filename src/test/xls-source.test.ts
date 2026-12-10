@@ -133,7 +133,7 @@ describe('XlsDataSource on a sparse sheet', () => {
     }
 
     /** A one-sheet BIFF8 workbook declaring `rows` x `cols` with one number in its last cell. */
-    function sparse_workbook(rows: number, cols: number): Buffer {
+    function sparse_workbook(rows: number, cols: number, cell_col = cols - 1): Buffer {
         const bof = (kind: number) => {
             const data = Buffer.alloc(16);
             data.writeUInt16LE(0x0600, 0);
@@ -151,7 +151,7 @@ describe('XlsDataSource on a sparse sheet', () => {
         dimension.writeUInt16LE(cols, 10);
         const number = Buffer.alloc(14);
         number.writeUInt16LE(rows - 1, 0);
-        number.writeUInt16LE(cols - 1, 2);
+        number.writeUInt16LE(cell_col, 2);
         number.writeDoubleLE(42, 6);
         const stream = Buffer.concat([
             bof(5), record(0x0085, boundsheet), eof,
@@ -177,5 +177,12 @@ describe('XlsDataSource on a sparse sheet', () => {
         expect(blank.every((cell) => cell !== null && cell.formatted === '')).toBe(true);
         const sheets = (ds as unknown as { sheets: { store: { populatedRows?: Int32Array } }[] }).sheets;
         expect(Array.from(sheets[0].store.populatedRows ?? [])).toEqual([65_534]);
+    });
+
+    it('drops a cell outside the declared DIMENSION instead of failing the open', () => {
+        // The dense store this replaced only visited the declared extent.
+        const ds = new XlsDataSource(sparse_workbook(10, 2, 5));
+        expect(ds.meta().sheets[0].columnCount).toBe(2);
+        expect(ds.read_rows(0, 9, 1).rows[0].every((cell) => cell?.formatted === '')).toBe(true);
     });
 });

@@ -89,7 +89,10 @@ class CompoundFile {
 
     /** The header's 109 DIFAT slots, then the DIFAT sector chain. */
     private read_fat_locations(): void {
-        for (let i = 0; i < HEADER_DIFAT_ENTRIES; i++) {
+        // Only the FAT sectors that cover the file's sectors are ever looked
+        // up, so no more are kept, however many the DIFAT lists.
+        const needed = Math.ceil(this.sector_count / (this.sector_bytes / 4));
+        for (let i = 0; i < HEADER_DIFAT_ENTRIES && this.fat_sectors.length < needed; i++) {
             const location = this.header_int(76 + i * 4);
             if (location < 0) break;
             this.fat_sectors.push(location);
@@ -98,7 +101,7 @@ class CompoundFile {
         let remaining = this.header_int(72);
         const entries_per_sector = this.sector_bytes / 4 - 1;
         const visited = new Set<number>();
-        while (next !== FREESECT) {
+        while (next !== FREESECT && this.fat_sectors.length < needed) {
             if (next === ENDOFCHAIN) {
                 if (remaining !== 0) throw new InvalidCompoundFileError('DIFAT chain shorter than declared');
                 return;
@@ -106,7 +109,7 @@ class CompoundFile {
             if (!this.sector_exists(next)) return;
             if (visited.has(next)) throw new InvalidCompoundFileError('DIFAT cycle');
             visited.add(next);
-            for (let i = 0; i < entries_per_sector; i++) {
+            for (let i = 0; i < entries_per_sector && this.fat_sectors.length < needed; i++) {
                 const location = this.sector_int(next, i * 4);
                 if (location === ENDOFCHAIN) break;
                 this.fat_sectors.push(location);

@@ -282,17 +282,30 @@ describe('parse_xls bounds on crafted record streams', () => {
         );
     }
 
+    it('skips records the parser never reads, with their CONTINUE records', () => {
+        const stream = Buffer.concat([
+            raw_record(0x0099, Buffer.from([1])),
+            raw_record(0x003c, Buffer.from([2])),
+            raw_record(0x0203, Buffer.from([3])),
+            raw_record(0x003c, Buffer.from([4])),
+            ...Array.from({ length: 50 }, () => raw_record(0x0099, Buffer.alloc(0))),
+        ]);
+        const { records } = scan_records(stream, 1, new Set([0x0203]));
+        expect(records.map((record) => [record.type, [...record.data]])).toEqual([[0x0203, [3, 4]]]);
+    });
+
     it('refuses a stream with more records than the cap before holding them all', () => {
         expect(() => scan_records(Buffer.alloc(4 * 11), 10)).toThrow('too many records');
         expect(scan_records(Buffer.alloc(4 * 10), 10).records).toHaveLength(10);
     });
 
     it('decodes a LABEL split over many CONTINUE records in linear time', () => {
-        // A LABEL whose 30,000 characters after the first each sit in their
+        // A LABEL whose 60,000 characters after the first each sit in their
         // own CONTINUE record, followed by 600,000 more empty CONTINUEs.
         // Finding the current chunk by searching back from the last one made
-        // each character cost the whole chunk count.
-        const chars = 30_000;
+        // each character cost the whole chunk count: about 10 s here, against
+        // a few hundred ms, so the bound below has a wide margin either way.
+        const chars = 60_000;
         const label = Buffer.alloc(10);
         label.writeUInt16LE(chars, 6);
         label[9] = 0x5a;
@@ -307,7 +320,7 @@ describe('parse_xls bounds on crafted record streams', () => {
         const value = sheet.rows[0][0]!.raw as string;
         expect(value).toHaveLength(chars);
         expect(value.slice(0, 4)).toBe('ZABC');
-        expect(performance.now() - started).toBeLessThan(1500);
+        expect(performance.now() - started).toBeLessThan(3000);
     });
 
     it('keeps merges as ranges and charges them to the workbook merge budget', () => {
@@ -329,7 +342,14 @@ describe('parse_xls bounds on crafted record streams', () => {
         // workbook's merged-area budget; it used to become 16.7M Set keys.
         const whole_sheet = Buffer.concat([raw_record(0x0200, dim), merge([[0, 65_535, 0, 255]])]);
         expect(() => parse_stream(whole_sheet)).toThrow('too many merged cells');
+        // Overlaps open, as they always have for .xls, but each is charged:
+        // a thousand copies of one 10,000-cell merge pass the budget's 5M.
         const overlapping = Buffer.concat([raw_record(0x0200, dim), merge([[0, 9, 0, 9], [5, 14, 5, 14]])]);
-        expect(() => parse_stream(overlapping)).toThrow('overlapping merged ranges');
+        expect(parse_stream(overlapping).merges).toHaveLength(2);
+        const repeated = Buffer.concat([
+            raw_record(0x0200, dim),
+            merge(Array.from({ length: 1000 }, () => [0, 99, 0, 99] as [number, number, number, number])),
+        ]);
+        expect(() => parse_stream(repeated)).toThrow('too many merged cells');
     });
 });

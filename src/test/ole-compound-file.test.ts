@@ -152,13 +152,29 @@ describe('read_compound_file_stream', () => {
         expect(performance.now() - started).toBeLessThan(1000);
     });
 
-    it('refuses a DIFAT chain that loops', () => {
+    it('ignores a looping DIFAT the file does not need', () => {
         const buf = hand_built(2, { 0: ENDOFCHAIN }, [{ name: 'Workbook', start: 0, size: 100 }]);
         buf.writeInt32LE(3, 68);
         buf.writeInt32LE(5, 72);
         const difat_sector = 512 * 4;
         buf.fill(0xff, difat_sector, difat_sector + 512);
         buf.writeInt32LE(3, difat_sector + 508);
+        // The header's one FAT sector already covers every sector.
+        expect(read_compound_file_stream(buf, ['Workbook'])).toEqual(Buffer.alloc(0));
+    });
+
+    it('refuses a DIFAT chain that loops while FAT sectors are still missing', () => {
+        // 300 data sectors need a second FAT sector; the header lists only the
+        // first, and the DIFAT sector meant to list the second points at itself.
+        const buf = hand_built(300, { 0: ENDOFCHAIN }, [{ name: 'Workbook', start: 0, size: 100 }]);
+        buf.writeInt32LE(FREESECT, 76 + 4);
+        const difat = 10; // a data sector, used as the DIFAT
+        const at = 512 * (1 + difat);
+        buf.fill(0xff, at, at + 512);
+        buf.writeInt32LE(ENDOFCHAIN, at);
+        buf.writeInt32LE(difat, at + 508);
+        buf.writeInt32LE(difat, 68);
+        buf.writeInt32LE(5, 72);
         expect(() => read_compound_file_stream(buf, ['Workbook'])).toThrow('Not a valid .xls file');
     });
 

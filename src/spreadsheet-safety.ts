@@ -143,7 +143,21 @@ export function assert_safe_formula_ranges(
 export function assert_safe_merge_ranges(
     budget: WorkbookBudget,
     merges: readonly MergeRange[],
+    { allow_overlap = false }: { allow_overlap?: boolean } = {},
 ): void {
+    if (!allow_overlap) assert_disjoint_merges(merges);
+    let area = 0;
+    for (const m of merges) area += (m.endRow - m.startRow + 1) * (m.endCol - m.startCol + 1);
+    if (budget.total_merged_cells + area > MAX_WORKBOOK_MERGED_CELLS) {
+        throw new Error(
+            'Workbook has too many merged cells to open safely '
+            + `(max ${MAX_WORKBOOK_MERGED_CELLS.toLocaleString()})`,
+        );
+    }
+    budget.total_merged_cells += area;
+}
+
+function assert_disjoint_merges(merges: readonly MergeRange[]): void {
     // Sweep down the rows. Disjoint merges sharing a row are at most one per
     // column wide, so the active list stays at most a sheet's width until the
     // first overlap, which ends the scan.
@@ -160,15 +174,6 @@ export function assert_safe_merge_ranges(
         }
         active.push(m);
     }
-    let area = 0;
-    for (const m of merges) area += (m.endRow - m.startRow + 1) * (m.endCol - m.startCol + 1);
-    if (budget.total_merged_cells + area > MAX_WORKBOOK_MERGED_CELLS) {
-        throw new Error(
-            'Workbook has too many merged cells to open safely '
-            + `(max ${MAX_WORKBOOK_MERGED_CELLS.toLocaleString()})`,
-        );
-    }
-    budget.total_merged_cells += area;
 }
 
 /** Reject formula text that Excel cannot represent before dependency parsing. */
