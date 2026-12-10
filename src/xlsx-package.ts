@@ -1704,16 +1704,17 @@ function remove_calculation_chain(zip: ZipPackage): void {
         wanted.add(key);
         by_relationship.add(key);
     }
-    const parts = zip.part_names().filter((name) => wanted.has(part_name_key(name)));
-    for (const name of parts) {
+    const parts: string[] = [];
+    for (const name of zip.part_names()) {
+        if (!wanted.has(part_name_key(name))) continue;
         const bytes = read_part_bytes(zip, `/${name}`);
-        if (bytes !== null && root_local_name(bytes) === 'calcChain') continue;
-        if (!by_relationship.has(part_name_key(name))) {
-            // `xl/calcChain.xml` by name alone, holding something else: not
-            // ours to delete, and nothing says it is a chain.
-            parts.splice(parts.indexOf(name), 1);
+        if (bytes !== null && root_local_name(bytes) === 'calcChain') {
+            parts.push(name);
             continue;
         }
+        // `xl/calcChain.xml` by name alone, holding something else: not ours
+        // to delete, and nothing says it is a chain.
+        if (!by_relationship.has(part_name_key(name))) continue;
         throw new Error(
             'Cannot save this workbook: its calculation chain relationship points at a part '
             + 'that is not a calculation chain. Re-saving the file in Excel will normally fix it.',

@@ -218,6 +218,15 @@ describe('lowercase cell references', () => {
         expect(part_text(cleared, '/xl/worksheets/sheet1.xml')).not.toContain('<hyperlink ');
     });
 
+    it('refuses to restructure a sheet with lowercase merge or hyperlink refs', () => {
+        for (const tail of ['<mergeCells count="1"><mergeCell ref="a1:b1"/></mergeCells>',
+            '<hyperlinks><hyperlink ref="c1" location="S!A1"/></hyperlinks>']) {
+            const body = `<sheetData>${ROWS}</sheetData>${tail}`;
+            expect(scan_xlsx_structural_support(workbook(body))[0].rows.supported).toBe(false);
+            expect(() => restructure(sheet_xml(body))).toThrow(WorksheetStructureRefusalError);
+        }
+    });
+
     it('widens a lowercase dimension instead of leaving it stale', () => {
         const raw = workbook(`<dimension ref="a1:b2"/><sheetData>${ROWS}</sheetData>`);
         const saved = save(raw, [{ sheetIndex: 0, edits: [{ row: 4, col: 3, value: 'far' }] }]);
@@ -270,6 +279,14 @@ describe('calculation chain removal', () => {
 
     it('refuses a calcChain relationship that points at a part that is not a chain', () => {
         const raw = patched([['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="worksheets/sheet1.xml"']]);
+        expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
+    });
+
+    it('checks every candidate even when xl/calcChain.xml is not a chain', () => {
+        const raw = patched(
+            [['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="worksheets/sheet1.xml"']],
+            { '/xl/calcChain.xml': `<?xml version="1.0"?><other xmlns="${MAIN}"/>` },
+        );
         expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
     });
 
@@ -373,5 +390,3 @@ describe('Excel table header cells', () => {
         expect(() => edit(unbound, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
     });
 });
-
-export { part_text, part_bytes };
