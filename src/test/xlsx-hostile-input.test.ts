@@ -589,6 +589,12 @@ describe('Excel table header cells', () => {
         expect(() => edit(text, 0, 0, 'x')).not.toThrow();
     });
 
+    it('refuses a tablePart whose attributes cannot be read, without rescanning them', () => {
+        // An attribute name with no `=` was rescanned from each of its characters.
+        const raw = with_table({ part: `<tableParts count="1"><tablePart r:id="rId1" ${'a'.repeat(16_000)}/></tableParts>` });
+        expect(() => edit(raw, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+    });
+
     it('refuses edits when a table part cannot be followed', () => {
         expect(() => edit(with_table({ rels: false }), 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
         const unbound = with_table({ part: '<tableParts count="1"><tablePart id="rId1"/></tableParts>' });

@@ -1570,14 +1570,39 @@ function column_number(letters: string): number {
     return column - 1;
 }
 
-/** Every attribute of one opening tag, values XML-decoded. */
-function tag_attributes(open: string): Array<{ readonly name: string; readonly value: string }> {
+const XML_SPACE = /[ \t\r\n]/;
+const ATTRIBUTE_NAME_END = /[ \t\r\n=/>"'<]/;
+
+/**
+ * Every attribute of one opening tag, values XML-decoded, or null when the tag
+ * is malformed. One pass over the tag: a pattern search restarted at each
+ * character of an attribute name with no `=`, so 16k such characters cost
+ * 124 ms.
+ */
+function tag_attributes(open: string): Array<{ readonly name: string; readonly value: string }> | null {
     const out: Array<{ name: string; value: string }> = [];
-    const pattern = /([^\s=/<>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-    for (let match = pattern.exec(open); match !== null; match = pattern.exec(open)) {
-        out.push({ name: match[1], value: decode_xml(match[2] ?? match[3] ?? '') });
+    let cursor = 1;
+    while (cursor < open.length && !/[ \t\r\n/>]/.test(open[cursor])) cursor += 1;
+    for (;;) {
+        while (cursor < open.length && XML_SPACE.test(open[cursor])) cursor += 1;
+        if (cursor >= open.length) return null;
+        if (open[cursor] === '>' || (open[cursor] === '/' && open[cursor + 1] === '>')) return out;
+        const start = cursor;
+        while (cursor < open.length && !ATTRIBUTE_NAME_END.test(open[cursor])) cursor += 1;
+        if (cursor === start) return null;
+        const name = open.slice(start, cursor);
+        while (cursor < open.length && XML_SPACE.test(open[cursor])) cursor += 1;
+        if (open[cursor] !== '=') return null;
+        cursor += 1;
+        while (cursor < open.length && XML_SPACE.test(open[cursor])) cursor += 1;
+        const quote = open[cursor];
+        if (quote !== '"' && quote !== "'") return null;
+        const end = open.indexOf(quote, cursor + 1);
+        if (end === -1) return null;
+        out.push({ name, value: decode_xml(open.slice(cursor + 1, end)) });
+        cursor = end + 1;
+        if (cursor < open.length && !/[ \t\r\n/>]/.test(open[cursor])) return null;
     }
-    return out;
 }
 
 const TABLE_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
@@ -1634,13 +1659,13 @@ function assert_no_table_header_edits(
     if (root !== null && section !== undefined) {
         const scope = new Map<string, string>();
         for (const element of [root, section]) {
-            for (const { name, value } of tag_attributes(opening_tag_text(xml, element.element))) {
+            for (const { name, value } of tag_attributes(opening_tag_text(xml, element.element)) ?? unreadable()) {
                 if (name.startsWith('xmlns:')) scope.set(name.slice(6), value);
             }
         }
         for (const table_part of direct_child_elements(xml, section.element)) {
             if (local_name(table_part.name) !== 'tablePart') continue;
-            const attributes = tag_attributes(opening_tag_text(xml, table_part.element));
+            const attributes = tag_attributes(opening_tag_text(xml, table_part.element)) ?? unreadable();
             // The part's own declarations shadow the inherited scope, which is
             // looked up rather than copied: a copy per part multiplied its size.
             const own = new Map<string, string>();
