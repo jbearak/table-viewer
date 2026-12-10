@@ -155,7 +155,7 @@ function timestamp_text(
     const offset = zone_offset_seconds(format, Number(seconds));
     // NaN when the local time falls past a Date's range at the very ends of it.
     if (!Number.isFinite(offset)) return String(value);
-    const local = utc_seconds_text(seconds + BigInt(offset));
+    const local = utc_seconds_text(seconds + BigInt(offset), rest);
     return local === undefined
         ? String(value)
         : `${local}${fraction}${offset_text(offset)}[${zone}]`;

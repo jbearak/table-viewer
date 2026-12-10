@@ -20,12 +20,7 @@ import {
     get_max_file_size_mib,
 } from './viewer-config';
 import { node_git_lfs_port } from './node-git-lfs';
-import {
-    create_trusted_git_lfs_port,
-    directory_within,
-    real_directory,
-    repository_root,
-} from './trusted-git-lfs-port';
+import { create_trusted_git_lfs_port } from './trusted-git-lfs-port';
 import { write_file_atomic } from './atomic-file-write';
 import { vscode_file_refresh_watcher_factory } from './vscode-file-refresh-watcher';
 import { build_webview_html } from './webview-html';
@@ -119,25 +114,7 @@ export const vscode_config_port: ConfigPort = {
     },
 };
 
-/**
- * Whether Workspace Trust already covers the repository git would use from
- * the real directory `directory`: its working tree lies inside one of this
- * window's workspace folders. A trusted folder can itself sit inside an
- * untrusted repository, whose configuration git would load, so the folder
- * holding `directory` is not enough. A folder on a remote host carries the
- * `vscode-remote` scheme, and this extension runs on that host.
- */
-function covered_by_workspace_trust(directory: string): boolean {
-    const repository = repository_root(directory);
-    if (repository === undefined) return false;
-    return (vscode.workspace.workspaceFolders ?? []).some((folder) => {
-        if (folder.uri.scheme !== 'file' && folder.uri.scheme !== 'vscode-remote') return false;
-        const root = real_directory(folder.uri.fsPath);
-        return root !== undefined && directory_within(root, repository);
-    });
-}
-
-/** Directories approved this session, for files outside every workspace folder. */
+/** Directories approved until the extension host restarts. */
 const trusted_git_directories = new Set<string>();
 
 async function confirm_git_trust(directory: string): Promise<boolean> {
@@ -145,7 +122,7 @@ async function confirm_git_trust(directory: string): Promise<boolean> {
         'Run Git in this folder?',
         {
             modal: true,
-            detail: `This file's repository is outside the workspace. Downloading its contents runs Git in ${directory}, `
+            detail: `Downloading the contents runs Git in ${directory}, `
                 + 'using the settings of the repository that contains it. '
                 + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from. '
                 + 'Table Viewer will not ask again about this folder until the window reloads.',
@@ -161,15 +138,9 @@ export const vscode_viewer_host: ViewerHost = {
     config: vscode_config_port,
     refreshWatcherFactory: vscode_file_refresh_watcher_factory,
     // The extension host is Node, so the shared implementation applies; there
-    // is no vscode API for LFS to prefer over it. Workspace Trust vouches for
-    // the workspace folders only, so a repository outside them asks first.
-    gitLfs: create_trusted_git_lfs_port(
-        node_git_lfs_port,
-        confirm_git_trust,
-        trusted_git_directories,
-        undefined,
-        covered_by_workspace_trust,
-    ),
+    // is no vscode API for LFS to prefer over it. Workspace Trust does not
+    // cover every repository git may load, so it asks first, as the desktop does.
+    gitLfs: create_trusted_git_lfs_port(node_git_lfs_port, confirm_git_trust, trusted_git_directories),
 };
 
 /** Build the viewer HTML from a vscode webview + extension uri (asWebviewUri
