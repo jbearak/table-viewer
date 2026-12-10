@@ -45,6 +45,17 @@ export interface WorkingSet {
 /** Answers whether a merge covers (row, col) other than as its anchor. */
 export interface MergeCoverage {
     is_covered(row: number, col: number): boolean;
+    /** `is_covered` for one row, cheaper per column than asking each time. */
+    row_lookup?(row: number): (col: number) => boolean;
+}
+
+/** Whether a merge covers each column of row `r`, looked up for the row once. */
+function row_coverage(working: WorkingSet, r: number): (c: number) => boolean {
+    const merged = working.merged_cells;
+    if ('is_covered' in merged) {
+        return merged.row_lookup?.(r) ?? ((c) => merged.is_covered(r, c));
+    }
+    return (c) => merged.has(`${r}:${c}`);
 }
 
 function is_merge_covered(working: WorkingSet, r: number, c: number, key?: string): boolean {
@@ -194,38 +205,53 @@ function render_cell(cell: CellData): RenderedCell {
  * present, uncovered cell, then the blank or covered remainder of its row. The
  * same cell_at rule as {@link fill_store}, restricted to those rows; the work
  * is the populated rows times the columns, never the whole extent.
+ *
+ * Cells are grouped by row first, so each row's merges are looked up once:
+ * asking the merge index per cell or per column walked every merge on the row
+ * each time, and 255 one-column merges over 19,600 rows cost ~1.3e9 steps.
  */
 function fill_present(working: WorkingSet, sink: SparseCellSink): void {
     const { row_count, col_count, cells } = working;
-    // Row -> slot among the populated rows; -1 for an unpopulated row.
-    const row_slot = new Int32Array(row_count).fill(-1);
-    for (const key of cells.keys()) {
-        const r = key_row(key);
-        if (row_slot[r] !== -1 || is_merge_covered(working, r, key_col(key), key)) continue;
-        row_slot[r] = 0;
-    }
-    let populated_count = 0;
-    for (let r = 0; r < row_count; r++) if (row_slot[r] === 0) populated_count++;
-    const populated = new Int32Array(populated_count);
-    for (let r = 0, slot = 0; r < row_count; r++) {
-        if (row_slot[r] === -1) continue;
-        row_slot[r] = slot;
-        populated[slot++] = r;
-    }
-    sink.rows(populated);
-    const written = new Uint8Array(populated_count * col_count);
+    // Counting sort of the cells by row: row r's cells sit at [row_start[r], row_start[r + 1]).
+    const row_start = new Int32Array(row_count + 1);
+    for (const key of cells.keys()) row_start[key_row(key) + 1]++;
+    for (let r = 0; r < row_count; r++) row_start[r + 1] += row_start[r];
+    const next = row_start.slice(0, row_count);
+    const cell_col = new Int32Array(cells.size);
+    const cell_data: CellData[] = new Array(cells.size);
     for (const [key, cell] of cells) {
-        const r = key_row(key);
-        const c = key_col(key);
-        if (row_slot[r] === -1 || is_merge_covered(working, r, c, key)) continue;
-        sink.set(r, c, render_cell(cell));
-        written[row_slot[r] * col_count + c] = 1;
+        const at = next[key_row(key)]++;
+        cell_col[at] = key_col(key);
+        cell_data[at] = cell;
     }
-    for (let slot = 0; slot < populated_count; slot++) {
-        const r = populated[slot];
+    // A row is populated when it holds a cell no merge covers.
+    const uncovered = new Uint8Array(cells.size);
+    const populated_rows: number[] = [];
+    for (let r = 0; r < row_count; r++) {
+        if (row_start[r] === row_start[r + 1]) continue;
+        const covered = row_coverage(working, r);
+        let any = false;
+        for (let at = row_start[r]; at < row_start[r + 1]; at++) {
+            if (covered(cell_col[at])) continue;
+            uncovered[at] = 1;
+            any = true;
+        }
+        if (any) populated_rows.push(r);
+    }
+    const populated = Int32Array.from(populated_rows);
+    sink.rows(populated);
+    const written = new Uint8Array(col_count);
+    for (const r of populated) {
+        written.fill(0);
+        for (let at = row_start[r]; at < row_start[r + 1]; at++) {
+            if (uncovered[at] === 0) continue;
+            sink.set(r, cell_col[at], render_cell(cell_data[at]));
+            written[cell_col[at]] = 1;
+        }
+        const covered = row_coverage(working, r);
         for (let c = 0; c < col_count; c++) {
-            if (written[slot * col_count + c] === 1) continue;
-            sink.set(r, c, is_merge_covered(working, r, c) ? null : render_cell(BLANK_CELL));
+            if (written[c] === 1) continue;
+            sink.set(r, c, covered(c) ? null : render_cell(BLANK_CELL));
         }
     }
 }

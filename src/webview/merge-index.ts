@@ -84,6 +84,56 @@ export class MergeIndex {
         return !(e.startRow === row && e.startCol === col);
     }
 
+    /**
+     * `is_covered` for one row, for callers that ask about many of its
+     * columns. The merges on the row are found once and sorted by first
+     * column, so each column costs a binary search instead of a walk over
+     * every merge on the row. Overlapping merges on the row fall back to
+     * `is_covered`, which resolves them to the last listed.
+     */
+    row_lookup(row: number): (col: number) => boolean {
+        if (this.size === 0) return () => false;
+        let lo = 0;
+        let hi = this.size;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (this.starts[mid] <= row) lo = mid + 1;
+            else hi = mid;
+        }
+        const found: MergeEntry[] = [];
+        if (lo > 0) this.collect(1, 0, this.leaves, lo, row, found);
+        if (found.length === 0) return () => false;
+        found.sort((a, b) => a.startCol - b.startCol);
+        const first = Int32Array.from(found, (e) => e.startCol);
+        for (let i = 1; i < found.length; i++) {
+            if (found[i].startCol <= found[i - 1].endCol) return (col) => this.is_covered(row, col);
+        }
+        return (col) => {
+            let left = 0;
+            let right = first.length;
+            while (left < right) {
+                const mid = (left + right) >>> 1;
+                if (first[mid] <= col) left = mid + 1;
+                else right = mid;
+            }
+            if (left === 0) return false;
+            const e = found[left - 1];
+            return col <= e.endCol && !(e.startRow === row && e.startCol === col);
+        };
+    }
+
+    /** Every entry in sorted positions [0, limit) whose rows contain `row`. */
+    private collect(node: number, node_lo: number, node_hi: number, limit: number, row: number, out: MergeEntry[]): void {
+        if (node_lo >= limit || this.max_end[node] < row) return;
+        if (node >= this.leaves) {
+            out.push(this.entries[node_lo]);
+            return;
+        }
+        const mid = (node_lo + node_hi) >>> 1;
+        this.collect(node * 2, node_lo, mid, limit, row, out);
+        this.collect(node * 2 + 1, mid, node_hi, limit, row, out);
+    }
+
     /** Sorted index of the last-listed entry containing (row, col), or -1. */
     private find(row: number, col: number, anchor_only: boolean): number {
         // Entries [0, limit) start at or above `row`.

@@ -98,4 +98,14 @@ describe('MergeIndex over large ranges', () => {
         expect(idx.is_anchor(2, 2)?.endRow).toBe(5);
         expect(idx.is_covered(2, 2)).toBe(false);
     });
+    it('row_lookup agrees with is_covered, overlapping merges included', () => {
+        const overlapping: MergeRange[] = [...merges, { startRow: 5, startCol: 0, endRow: 6, endCol: 1 }];
+        for (const list of [merges, overlapping]) {
+            const idx = new MergeIndex(list);
+            for (let row = 0; row < 8; row++) {
+                const covered = idx.row_lookup(row);
+                for (let col = 0; col < 4; col++) expect(covered(col)).toBe(idx.is_covered(row, col));
+            }
+        }
+    });
 });
