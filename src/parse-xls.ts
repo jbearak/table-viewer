@@ -1223,19 +1223,28 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
     // first, so a damaged entry cannot take a sheet that is correctly named,
     // and a BOF claimed by one entry gives a second entry no rows: every
     // record then belongs to at most one sheet.
-    const bof_at = new Map<number, number>();
-    for (let index = 0; index < records.length; index++) {
-        if (records.type_at(index) === RT_BOF) bof_at.set(records.offset_at(index), index);
-    }
+    // Records are in stream order, so the BOF at an offset is a binary search.
+    const bof_index_at = (offset: number): number | undefined => {
+        let low = 0;
+        let high = records.length - 1;
+        while (low <= high) {
+            const mid = (low + high) >>> 1;
+            const at = records.offset_at(mid);
+            if (at === offset) return records.type_at(mid) === RT_BOF ? mid : undefined;
+            if (at < offset) low = mid + 1;
+            else high = mid - 1;
+        }
+        return undefined;
+    };
     const claimed = new Set<number>();
     const starts: number[] = sheet_entries.map((entry) => {
-        const exact = bof_at.get(entry.offset);
+        const exact = bof_index_at(entry.offset);
         if (exact === undefined || claimed.has(exact)) return -1;
         claimed.add(exact);
         return exact;
     });
     sheet_entries.forEach((entry, i) => {
-        if (starts[i] !== -1 || bof_at.has(entry.offset)) return;
+        if (starts[i] !== -1 || bof_index_at(entry.offset) !== undefined) return;
         for (let index = 0; index < records.length; index++) {
             if (records.offset_at(index) >= entry.offset && records.type_at(index) === RT_BOF
                 && !claimed.has(index)) {
