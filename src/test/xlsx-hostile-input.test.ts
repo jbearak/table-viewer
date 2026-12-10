@@ -331,6 +331,26 @@ describe('calculation chain removal', () => {
         expect_gone(stale_save(moved), '/xl/calc/chain.xml');
     });
 
+    it('keeps a chain that another relationship still names, and every relationship to it', () => {
+        const raw = base();
+        const chain = part_text(raw, '/xl/calcChain.xml')!;
+        const moved = patched([
+            ['/[Content_Types].xml', 'PartName="/xl/calcChain.xml"', 'PartName="/xl/calc/chain.xml"'],
+            ['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="calc/chain.xml"'],
+        ], { '/xl/calcChain.xml': null, '/xl/calc/chain.xml': chain });
+        const sheet_rels = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + '<Relationship Id="rId7" Type="urn:custom" Target="../CALC/Chain.xml"/></Relationships>';
+        const from_sheet = stale_save(with_parts(moved, { '/xl/worksheets/_rels/sheet1.xml.rels': sheet_rels }));
+        expect(part_text(from_sheet, '/xl/calc/chain.xml')).toBe(chain);
+        expect(part_text(from_sheet, '/xl/worksheets/_rels/sheet1.xml.rels')).toBe(sheet_rels);
+
+        const rels = part_text(moved, '/xl/_rels/workbook.xml.rels')!
+            .replace('</Relationships>', '<Relationship Id="rId99" Type="urn:custom" Target="calc/chain.xml"/></Relationships>');
+        const from_workbook = stale_save(with_parts(moved, { '/xl/_rels/workbook.xml.rels': rels }));
+        expect(part_text(from_workbook, '/xl/calc/chain.xml')).toBe(chain);
+        expect(part_text(from_workbook, '/xl/_rels/workbook.xml.rels')).toContain('Id="rId99"');
+    });
+
     it('refuses a calcChain relationship that points at a part that is not a chain', () => {
         const raw = patched([['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="worksheets/sheet1.xml"']]);
         expect(() => stale_save(raw)).toThrow(/not a calculation chain/);

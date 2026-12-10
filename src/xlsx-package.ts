@@ -1798,7 +1798,8 @@ function is_calc_chain_root(bytes: Uint8Array): boolean {
  * All three or none: every partial removal is its own broken package, so the
  * reference edits are computed before any is applied. When they cannot be
  * computed the removal is abandoned whole: a stale chain is a cache Excel
- * rebuilds, and failing the save would cost the user the edit. When they can,
+ * rebuilds, and failing the save would cost the user the edit. So is a chain
+ * that some other relationship still names. When the edits can be computed,
  * but a reference to a removed part would still remain, the save is refused.
  */
 function remove_calculation_chain(zip: ZipPackage): void {
@@ -1842,6 +1843,7 @@ function remove_calculation_chain(zip: ZipPackage): void {
     }
     if (parts.length === 0) return;
     const removed = new Set(parts.map(part_name_key));
+    if (has_other_relationship_to(zip, rels_xml, removed)) return;
 
     let stripped_types: string | null;
     let stripped_rels: string | null;
@@ -1942,11 +1944,51 @@ function remove_namespaced_children(
  * `calcChain.xml` (relative to `xl/`) and `/xl/calcChain.xml` in the wild.
  * Located quote-aware and removed by span; see `remove_namespaced_children`.
  */
+/**
+ * Whether any relationship but the workbook's calcChain ones names a part in
+ * `removed`, in any `.rels` part of the package. Only the workbook's are
+ * stripped, so deleting the chain under any other would leave it dangling;
+ * the chain is kept instead, as when the removal cannot be computed. A `.rels`
+ * part that cannot be read or scanned counts as a reference.
+ */
+function has_other_relationship_to(
+    zip: ZipPackage,
+    workbook_rels: string | null,
+    removed: ReadonlySet<string>,
+): boolean {
+    const workbook_key = part_name_key(WORKBOOK_RELS_PATH);
+    for (const name of zip.part_names()) {
+        const source = /^(.*?)_rels\/([^/]*)\.rels$/i.exec(name);
+        if (source === null || (source[1] !== '' && !source[1].endsWith('/'))) continue;
+        const is_workbook = part_name_key(name) === workbook_key;
+        let xml: string | null;
+        try {
+            xml = is_workbook ? workbook_rels : read_part_text(zip, `/${name}`);
+        } catch {
+            return true;
+        }
+        const document = xml === null ? undefined : scan_relationships_document(xml);
+        if (document === undefined) return true;
+        for (const relationship of document.relationships) {
+            const target = get_xml_attr(relationship.openTag, 'Target');
+            if (target === null || get_xml_attr(relationship.openTag, 'TargetMode') === 'External') continue;
+            if (!removed.has(part_name_key(resolve_target(`${source[1]}${source[2]}`, target)))) continue;
+            const type = get_xml_attr(relationship.openTag, 'Type');
+            if (is_workbook && type !== null && CALC_CHAIN_RELATIONSHIP_TYPES.has(type)) continue;
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The workbook relationships part without its calcChain relationships to `removed`. */
 function relationships_removed(xml: string, removed: ReadonlySet<string>): string {
     const document = scan_relationships_document(xml);
     if (document === undefined) throw new Error('Malformed workbook relationships part');
     const bytes = Buffer.from(xml, 'utf8');
     return utf8_text(apply_utf8_splices(bytes, document.relationships.flatMap((relationship) => {
+        const type = get_xml_attr(relationship.openTag, 'Type');
+        if (type === null || !CALC_CHAIN_RELATIONSHIP_TYPES.has(type)) return [];
         const target = get_xml_attr(relationship.openTag, 'Target');
         if (target === null || get_xml_attr(relationship.openTag, 'TargetMode') === 'External') return [];
         if (!removed.has(part_name_key(resolve_part_path(target)))) return [];
