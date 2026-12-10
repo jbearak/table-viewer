@@ -30,6 +30,8 @@ import { OoxmlRefusalError, type OoxmlRefusalCode } from './ooxml-refusal';
 import { get_attr, decode_xml } from './ooxml-xml';
 import {
     direct_child_elements,
+    too_many_children_message,
+    WORKSHEET_CHILD_LIMITS,
     end_tag_after,
     find_first_element_by_local_name,
     find_tag_end,
@@ -969,7 +971,10 @@ function descendants_named(xml: Uint8Array, parent: Span, wanted: string): Quali
 }
 
 function children_named(xml: Uint8Array, parent: Span, wanted: string): QualifiedElementSpan[] {
-    return direct_child_elements(xml, parent).filter((child) => local_name(child.name) === wanted);
+    const limit = WORKSHEET_CHILD_LIMITS.get(wanted) ?? Infinity;
+    const children = direct_child_elements(xml, parent, limit);
+    if (children.length > limit) throw new Error(too_many_children_message(wanted, limit));
+    return children.filter((child) => local_name(child.name) === wanted);
 }
 
 // ---------------------------------------------------------------------------

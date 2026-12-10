@@ -23,6 +23,7 @@ import {
     scan_cells,
     scan_rows,
     starts_with_bytes,
+    too_many_children_message,
     utf8_text,
     type ScanRowsOptions,
     type QualifiedElementSpan,
@@ -55,6 +56,7 @@ import {
     assert_safe_xlsx_formula_text,
     assert_safe_xlsx_formula_xml_bytes,
     create_workbook_budget,
+    MAX_SHEET_MERGES,
     type WorkbookBudget,
 } from './spreadsheet-safety';
 import { display_date_to_serial } from './spreadsheet-format';
@@ -799,12 +801,16 @@ function merged_follower_ranges(xml: Uint8Array): GroupedRange[] {
     // skipped here — `iter_elements` does not skip them either, so a commented-out
     // `<mergeCell>` hides cells for the reader and must for the writer too.
     let pos = tag_end + 1;
+    let count = 0;
     while (pos < close) {
         const at = index_of_bytes(xml, '<mergeCell', pos);
         if (at === -1 || at >= close) break;
         if (!is_tag_boundary(xml[at + '<mergeCell'.length])) { pos = at + 1; continue; }
         const cell_end = find_tag_end(xml, at);
         if (cell_end === -1 || cell_end >= close) break;
+        // The reader refuses a sheet past this many merges; a save must not
+        // be the one path that walks them all.
+        if (++count > MAX_SHEET_MERGES) throw new Error(too_many_children_message('mergeCell', MAX_SHEET_MERGES));
         const m = get_tag_attr(xml, at, cell_end + 1, 'ref')?.match(CELL_RANGE_RE);
         pos = cell_end + 1;
         if (!m || m[3] === undefined || m[4] === undefined) continue;

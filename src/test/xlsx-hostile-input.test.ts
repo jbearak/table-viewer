@@ -6,6 +6,9 @@ import { build_fixture_xlsx, cell } from './helpers/xlsx-structure-fixture';
 import { scan_xlsx_structural_support } from '../xlsx-structural-support';
 import { write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
 import { parse_xlsx } from '../parse-xlsx';
+import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
+import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
+import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
 
 const ROWS = `<row r="1">${cell('A1', 'name')}${cell('B1', 1)}</row>`
     + `<row r="2">${cell('A2', 2)}${cell('B2', 3)}</row>`;
@@ -108,6 +111,15 @@ describe('quadratic scans over malformed worksheets', () => {
         }, 2000);
     });
 
+    it('a formula nested in another refuses structural edits on every sheet', () => {
+        const raw = build_fixture_xlsx({ sheets: [
+            { name: 'S', body: `<sheetData><row r="1"><c r="A1"><f>T!<f>A1</f></f><v>1</v></c></row></sheetData>` },
+            { name: 'T', body: `<sheetData>${ROWS}</sheetData>` },
+        ] });
+        const support = scan_xlsx_structural_support(raw);
+        expect(support.map((sheet) => sheet.rows.supported)).toEqual([false, false]);
+    });
+
     it('hyperlink namespace bindings are read once per scan', () => {
         expect_linear((n) => {
             const decls = Array.from({ length: n }, (_, i) => ` xmlns:p${i}="u"`).join('');
@@ -123,4 +135,57 @@ describe('quadratic scans over malformed worksheets', () => {
     });
 });
 
-export { part_text, part_bytes, parse_xlsx };
+const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+
+function sheet_xml(body: string): Buffer {
+    return Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="${MAIN}">${body}</worksheet>`, 'utf8');
+}
+
+function restructure(xml: Uint8Array): unknown {
+    const row_layout = insert_rows(source_row_layout(1, 2), { kind: 'source', sourceRow: 1 } as never, 'after', ['p1' as never]);
+    if (!row_layout.ok) throw new Error('layout');
+    return restructure_worksheet({
+        worksheet_xml: xml,
+        layout: { bodyStart: 1, rowLayout: row_layout.layout, columnLayout: source_column_layout(2) },
+        inserted_row_formats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
+        appended_row_formats: [],
+        inserted_column_formats: new Map(),
+    } as never);
+}
+
+describe('element counts past what a sheet can hold', () => {
+    const links = (n: number): string => `<sheetData>${ROWS}</sheetData><hyperlinks>${
+        '<hyperlink ref="A1" location="S!A1"/>'.repeat(n)}</hyperlinks>`;
+
+    it('reads up to 65,530 hyperlinks and refuses more', () => {
+        expect(scan_worksheet_hyperlinks(sheet_xml(links(65_530)))).toHaveLength(65_530);
+        expect(() => scan_worksheet_hyperlinks(sheet_xml(links(65_531)))).toThrow(/more than 65,530 <hyperlink>/);
+    });
+
+    it('refuses to open a workbook past the hyperlink limit', async () => {
+        await expect(parse_xlsx(workbook(links(65_531)))).rejects.toThrow(/more than 65,530 <hyperlink>/);
+    });
+
+    it('restructures up to 16,384 <col> elements and refuses more', () => {
+        const cols = (n: number): string => `<cols>${'<col min="1" max="1" width="9"/>'.repeat(n)}</cols><sheetData>${ROWS}</sheetData>`;
+        expect(() => restructure(sheet_xml(cols(16_384)))).not.toThrow();
+        expect(() => restructure(sheet_xml(cols(16_385)))).toThrow(WorksheetStructureRefusalError);
+        expect(() => restructure(sheet_xml(cols(16_385)))).toThrow(/more than 16,384 <col>/);
+    });
+
+    it('enforces the merge cap in the structural scan, restructure, and save', () => {
+        const merges = (n: number): string => `<sheetData>${ROWS}</sheetData><mergeCells>${
+            Array.from({ length: n }, (_, i) => `<mergeCell ref="D${i + 1}:E${i + 1}"/>`).join('')}</mergeCells>`;
+        const at_cap = workbook(merges(10_000));
+        const over = workbook(merges(10_001));
+        expect(scan_xlsx_structural_support(at_cap)).toHaveLength(1);
+        expect(() => scan_xlsx_structural_support(over)).toThrow(/more than 10,000 <mergeCell>/);
+        expect(() => restructure(sheet_xml(merges(10_000)))).not.toThrow();
+        expect(() => restructure(sheet_xml(merges(10_001)))).toThrow(/more than 10,000 <mergeCell>/);
+        const edit = [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: 'x' }] }];
+        expect(() => save(at_cap, edit)).not.toThrow();
+        expect(() => save(over, edit)).toThrow(/more than 10,000 <mergeCell>/);
+    });
+});
+
+export { part_text, part_bytes };

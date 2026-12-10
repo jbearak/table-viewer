@@ -30,7 +30,9 @@ import {
     find_first_element_by_local_name,
     find_tag_end as find_worksheet_tag_end,
     opening_tag_text,
+    too_many_children_message,
     utf8_text,
+    WORKSHEET_CHILD_LIMITS,
     type QualifiedElementSpan,
 } from './ooxml-worksheet-scan';
 import {
@@ -285,7 +287,10 @@ function scan_located_worksheet_hyperlinks(
 ): readonly ScannedWorksheetHyperlink[] {
     const found: ScannedWorksheetHyperlink[] = [];
     const section_scope = element_scope(xml, section, markup.rootScope);
-    for (const child of direct_child_elements(xml, section.element)) {
+    const limit = WORKSHEET_CHILD_LIMITS.get('hyperlink')!;
+    const children = direct_child_elements(xml, section.element, limit);
+    if (children.length > limit) throw new Error(too_many_children_message('hyperlink', limit));
+    for (const child of children) {
         if (local_name(child.name) !== 'hyperlink'
             || !is_spreadsheet_element(
                 xml,

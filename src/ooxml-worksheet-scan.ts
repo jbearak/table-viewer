@@ -1,4 +1,5 @@
 import { decode_xml } from './ooxml-xml';
+import { MAX_SHEET_MERGES } from './spreadsheet-safety';
 
 const LESS_THAN = 0x3c;
 const GREATER_THAN = 0x3e;
@@ -579,6 +580,8 @@ export interface QualifiedElementSpan {
 export function direct_child_elements(
     xml: Uint8Array,
     parent: Span,
+    /** Stop once more than this many children are found. */
+    limit = Infinity,
 ): QualifiedElementSpan[] {
     const out: QualifiedElementSpan[] = [];
     const ranges = ignorable_ranges(xml, parent.inner_start, parent.inner_end);
@@ -600,6 +603,7 @@ export function direct_child_elements(
         if (is_self_closing(xml, start, tag_end)) {
             const end = tag_end + 1;
             out.push({ name, element: { start, end, inner_start: end, inner_end: end } });
+            if (out.length > limit) break;
             position = end;
             continue;
         }
@@ -614,9 +618,29 @@ export function direct_child_elements(
                 inner_end: close[0],
             },
         });
+        if (out.length > limit) break;
         position = close[1];
     }
     return out;
+}
+
+/**
+ * The most children of each kind a worksheet section may hold. Past these a
+ * small compressed part can expand into millions of elements, each costing
+ * an allocation in every scan, so the scans stop and refuse instead.
+ * `<col>`: a sheet has 16,384 columns. `<hyperlink>`: Excel's per-sheet
+ * limit is 65,530. `<mergeCell>`: the reader's own cap.
+ */
+export const WORKSHEET_CHILD_LIMITS: ReadonlyMap<string, number> = new Map([
+    ['col', 16_384],
+    ['hyperlink', 65_530],
+    ['mergeCell', MAX_SHEET_MERGES],
+]);
+
+/** The message for a section holding more than its limit of `name` children. */
+export function too_many_children_message(name: string, limit: number): string {
+    return `This worksheet has more than ${limit.toLocaleString('en-US')} <${name}> elements, `
+        + 'more than Table Viewer can handle safely.';
 }
 
 /**
