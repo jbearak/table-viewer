@@ -740,16 +740,16 @@ describe('apply_cell_edits', () => {
         expect(iso_to_serial('2024-01-15T23:59:59', 0)).not.toBeNull();
     });
 
-    it('drops control characters XML 1.0 cannot represent', () => {
+    it('writes control characters in string text as ST_Xstring escapes', () => {
         // Pasted from a terminal or a PDF, invisible in the grid, and fatal in the
-        // part: there is no escape for these, so a numeric reference would be just
-        // as invalid as the byte.
+        // part as raw bytes or numeric references. String text has its own
+        // escape (`_xHHHH_`), so they are kept that way rather than dropped.
         const out = apply_cell_edits(
             doc('<row r="1"><c r="A1" t="s"><v>0</v></c></row>'),
             [{ row: 0, col: 0, value: 'a\u000bb\u0000c' }],
             OPTS,
         );
-        expect(out).toContain('abc');
+        expect(out).toContain('a_x000B_b_x0000_c');
         expect(out).not.toContain('\u000b');
         expect(out).not.toContain('\u0000');
 
@@ -760,7 +760,7 @@ describe('apply_cell_edits', () => {
             [{ row: 0, col: 0, value: 'x\uFFFEy\uFFFFz' }],
             OPTS,
         );
-        expect(noncharacters).toContain('xyz');
+        expect(noncharacters).toContain('x_xFFFE_y_xFFFF_z');
         expect(noncharacters).not.toContain('\uFFFE');
         expect(noncharacters).not.toContain('\uFFFF');
 
@@ -2734,11 +2734,11 @@ describe('write_xlsx_cell_edits', () => {
     });
 
     it('reads a number format the reader sees, not one hidden in a comment', async () => {
-        // A commented-out `<numFmt>` is text to a parser and a format to the reader,
-        // whose scan is comment-blind — so a commented entry repeating a live
-        // `numFmtId` *wins* there and is invisible to a comment-aware writer. Style 1
-        // was a date to the writer and plain `0` to the reader, so the typed date was
-        // stored as a serial the user then saw as `45306`.
+        // A commented-out `<numFmt>` is text to a parser. The reader's scan was once
+        // comment-blind, so a commented entry repeating a live `numFmtId` *won*
+        // there and was invisible to a comment-aware writer: style 1 was a date to
+        // the writer and plain `0` to the reader, and the typed date was stored as a
+        // serial the user then saw as `45306`. Both now read the live date format.
         const bytes = patched_parts([[
             '/xl/styles.xml',
             '<numFmt numFmtId="164" formatCode="$#,##0.00"/>',
@@ -2747,14 +2747,16 @@ describe('write_xlsx_cell_edits', () => {
         ]]);
         const out = write_xlsx_cell_edits(bytes, 0, [{ row: 0, col: 0, value: '2024-01-15' }]);
         const { data } = await parse_xlsx(out);
-        expect(data.sheets[0].rows[0][0]!.raw).toBe('2024-01-15');
+        expect(data.sheets[0].rows[0][0]!.rawType).toBe('date');
+        expect(String(data.sheets[0].rows[0][0]!.raw)).toContain('2024-01-15');
     });
 
     it('reads the date epoch the reader reads, comments included', async () => {
-        // Same blindness, on `workbookPr`. A commented `date1904="1"` is the epoch to
-        // the reader and invisible to a comment-aware writer, and the two epochs are
-        // 1462 days apart — so this is not a rounding error: `2024-01-15` was saved on
-        // the 1900 epoch and read straight back as `2028-01-16`.
+        // Same blindness, on `workbookPr`. A commented `date1904="1"` was the epoch to
+        // the once comment-blind reader and invisible to a comment-aware writer, and
+        // the two epochs are 1462 days apart — so this is not a rounding error:
+        // `2024-01-15` was saved on the 1900 epoch and read straight back as
+        // `2028-01-16`. Both sides now skip the comment.
         const bytes = patched_parts([
             ['/xl/styles.xml', 'formatCode="$#,##0.00"', 'formatCode="yyyy-mm-dd"'],
             [
@@ -3030,15 +3032,18 @@ describe('write_xlsx_cell_edits', () => {
         // The one way this can be wrong without anything failing: the writer
         // resolves `sheet_index` through a different enumeration than
         // `parse_xlsx`, and the edit lands in a valid file, on the wrong sheet.
-        // The 8-sheet sample is the check, one sheet at a time.
+        // The 8-sheet sample is the check, one sheet at a time. The marker goes
+        // in the first row past the data: several sheets hold an Excel table
+        // whose header row starts at A1, and header cells refuse edits.
         const raw = readFileSync(SAMPLE);
         const before = (await parse_xlsx(raw)).data.sheets;
         for (let index = 0; index < before.length; index += 1) {
+            const row = before[index].rows.length;
             const out = write_xlsx_cell_edits(raw, index, [
-                { row: 0, col: 0, value: `marker-${index}` },
+                { row, col: 0, value: `marker-${index}` },
             ]);
             const after = (await parse_xlsx(out)).data.sheets;
-            expect(after[index].rows[0][0]!.raw, before[index].name).toBe(`marker-${index}`);
+            expect(after[index].rows[row][0]!.raw, before[index].name).toBe(`marker-${index}`);
         }
     });
 

@@ -46,6 +46,10 @@ vi.mock('../ooxml-xml', async (import_original) => {
             if (style_sections.has(args[1])) scan_counts.styleSections += 1;
             return original.get_text(...args);
         },
+        find_element_section: (...args: Parameters<typeof original.find_element_section>) => {
+            if (style_sections.has(args[1])) scan_counts.styleSections += 1;
+            return original.find_element_section(...args);
+        },
     };
 });
 

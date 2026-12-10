@@ -41,6 +41,15 @@ describe('structured formula references', () => {
         );
     });
 
+    it('retargets a renamed column named across Unicode normalization and case', () => {
+        expect(retarget_renamed_structured_formula(
+            '=[@Cafe\u0301]+SUM([CAF\u00c9])',
+            0,
+            ['Data'],
+            [{ sheetIndex: 0, oldName: 'Caf\u00e9', newName: 'Tea' }],
+        )).toBe('=[@Tea]+SUM([Tea])');
+    });
+
     it('retargets escaped brackets without mistaking them for the opening bracket', () => {
         expect(retarget_renamed_structured_formula(
             "=SUM([a'[b])+'Sales [Q1'![@a'[b]",
@@ -262,6 +271,51 @@ describe('workbook_a1_formula_references', () => {
                 lastColumn: 2,
             },
         ]);
+    });
+});
+
+describe('sheet-name matching', () => {
+    const names = ['Data', 'Ｄata', 'Da\u200bta', '\ufb00', 'Straße', 'F'];
+
+    it('resolves a qualifier only to the sheet with the same name key', () => {
+        const resolved = (formula: string) => workbook_a1_formula_references(formula, 5, names)
+            .map((reference) => reference.sourceSheetIndex);
+        expect(resolved("='Ｄata'!A1")).toEqual([1]);
+        expect(resolved("='Da\u200bta'!A1")).toEqual([2]);
+        expect(resolved("='ff'!A1")).toEqual([]);
+        expect(resolved("='\ufb00'!A1")).toEqual([3]);
+        expect(resolved("='STRASSE'!A1")).toEqual([]);
+        expect(resolved("='STRAßE'!A1+data!A1")).toEqual([4, 0]);
+        expect(local_a1_formula_references("='Ｄata'!A1", 'Data')).toEqual([]);
+    });
+
+    it('reads the sheet list once per workbook, not once per reference', () => {
+        let reads = 0;
+        const sheet_names = Array.from({ length: 64 }, (_, index) => `${'Q'.repeat(29)}${index}`);
+        const counted = new Proxy(sheet_names, {
+            get(target, property, receiver) {
+                if (typeof property === 'string' && /^\d+$/.test(property)) reads += 1;
+                return Reflect.get(target, property, receiver);
+            },
+        });
+        const formula = `='${sheet_names[63]}'!A1+'${sheet_names[63]}'!B2`;
+        for (let row = 0; row < 500; row += 1) {
+            expect(workbook_a1_formula_references(formula, 0, counted)[0].sourceSheetIndex).toBe(63);
+        }
+        // A linear scan per reference read 64 names a thousand times.
+        expect(reads).toBeLessThanOrEqual(2 * sheet_names.length);
+    });
+
+    it('moves cells only on the sheet the qualifier names', () => {
+        const moves = [{ sheetIndex: 0, sourceRow: 0, sourceColumn: 0, destinationRow: 4, destinationColumn: 0 }];
+        expect(retarget_moved_a1_formula("='Ｄata'!A1+DATA!A1", 5, names, moves))
+            .toBe("='Ｄata'!A1+DATA!A5");
+    });
+
+    it('renames structured columns only on the named sheet', () => {
+        const renames = [{ sheetIndex: 0, oldName: 'Revenue', newName: 'Sales' }];
+        expect(retarget_renamed_structured_formula("='Ｄata'![Revenue]+data![revenue]", 5, names, renames))
+            .toBe("='Ｄata'![Revenue]+data![Sales]");
     });
 });
 

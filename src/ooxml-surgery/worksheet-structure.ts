@@ -69,7 +69,9 @@ import {
     letter_to_index,
     opening_tag_text,
     scan_rows,
+    too_many_children_message,
     utf8_text,
+    WORKSHEET_CHILD_LIMITS,
     type QualifiedElementSpan,
     type Span,
 } from '../ooxml-worksheet-scan';
@@ -883,7 +885,15 @@ function children_named(
     parent: QualifiedElementSpan,
     allowed: readonly string[],
 ): QualifiedElementSpan[] {
-    const children = direct_child_elements(xml, parent.element);
+    const limit = Math.max(...allowed.map((name) => WORKSHEET_CHILD_LIMITS.get(name) ?? Infinity));
+    const children = direct_child_elements(xml, parent.element, limit);
+    if (children.length > limit) {
+        const name = allowed.find((candidate) => WORKSHEET_CHILD_LIMITS.get(candidate) === limit)!;
+        throw new WorksheetStructureRefusalError(
+            'unsupported-worksheet-content',
+            `Can't restructure this sheet: ${too_many_children_message(name, limit)}`,
+        );
+    }
     for (const child of children) {
         if (!allowed.includes(local_name(child.name))) {
             refuse('unsupported-worksheet-content', `a <${child.name}> element inside <${parent.name}>`);

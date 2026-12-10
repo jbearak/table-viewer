@@ -9,6 +9,7 @@ import {
     assert_safe_xlsx_formula_text,
 } from './spreadsheet-safety';
 import { parse_cell_key } from './cell-key';
+import { header_name_key } from './sheet-name-key';
 import {
     is_xlsx_formula_text,
     structured_formula_references,
@@ -598,9 +599,37 @@ interface FormulaDependencySheet {
     readonly excelFirstRowHeader?: { readonly active: boolean; readonly sourceRow?: number };
 }
 
+/**
+ * Columns of each Header Row sheet by name key, built on first use. Excel
+ * matches a structured reference's column name case-insensitively, the same
+ * way it matches sheet names.
+ */
+type HeaderColumnIndex = (ReadonlyMap<string, readonly number[]> | undefined)[];
+
+function header_columns(
+    index: HeaderColumnIndex,
+    sheet_index: number,
+    column_names: readonly string[],
+): ReadonlyMap<string, readonly number[]> {
+    let by_key = index[sheet_index];
+    if (by_key === undefined) {
+        const built = new Map<string, number[]>();
+        column_names.forEach((name, column) => {
+            const key = header_name_key(name);
+            const columns = built.get(key);
+            if (columns === undefined) built.set(key, [column]);
+            else columns.push(column);
+        });
+        by_key = built;
+        index[sheet_index] = by_key;
+    }
+    return by_key;
+}
+
 function resolved_structured_dependencies(
     sheets: readonly FormulaDependencySheet[],
     formula_sheet: number,
+    header_index: HeaderColumnIndex,
 ): number[] {
     const packed = sheets[formula_sheet].structuredFormulaReferences;
     if (!packed) return [];
@@ -608,6 +637,7 @@ function resolved_structured_dependencies(
         throw new Error('Malformed packed structured formula references');
     }
     const dependencies: number[] = [];
+    const name_keys: (string | undefined)[] = [];
     for (let offset = 0; offset < packed.references.length;
         offset += STRUCTURED_REFERENCE_STRIDE) {
         const formula_row = packed.references[offset];
@@ -627,12 +657,9 @@ function resolved_structured_dependencies(
         ) throw new Error('Malformed packed structured formula reference');
         const source = sheets[source_sheet];
         if (!source.excelFirstRowHeader?.active || !source.columnNames) continue;
-        const matches: number[] = [];
-        for (let column = 0; column < source.columnNames.length; column += 1) {
-            if (source.columnNames[column].localeCompare(
-                packed.names[name_index], undefined, { sensitivity: 'accent' },
-            ) === 0) matches.push(column);
-        }
+        const name_key = name_keys[name_index] ??= header_name_key(packed.names[name_index]);
+        const matches = header_columns(header_index, source_sheet, source.columnNames)
+            .get(name_key) ?? [];
         if (matches.length !== 1) continue;
         const header_row = source.excelFirstRowHeader.sourceRow ?? 0;
         const source_row_count = source.sourceRowCount ?? 0;
@@ -669,6 +696,7 @@ export function compile_workbook_formula_graph(
     const ranges_by_sheet = sheets.map(() => [] as number[]);
     let range_count = 0;
     let formula_cell_count = 0;
+    const header_index: HeaderColumnIndex = [];
 
     const formula_ordinal = (sheet: number, row: number, column: number): number => {
         let by_cell = formula_ordinals.get(sheet);
@@ -697,7 +725,7 @@ export function compile_workbook_formula_graph(
         }
         const dependencies = [
             ...(sheet.formulaDependencies ?? []),
-            ...resolved_structured_dependencies(sheets, formula_sheet),
+            ...resolved_structured_dependencies(sheets, formula_sheet, header_index),
         ];
         if (dependencies.length % DEPENDENCY_STRIDE !== 0) {
             throw new Error('Malformed packed formula dependencies');

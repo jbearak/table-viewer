@@ -30,7 +30,9 @@ import {
     find_first_element_by_local_name,
     find_tag_end as find_worksheet_tag_end,
     opening_tag_text,
+    too_many_children_message,
     utf8_text,
+    WORKSHEET_CHILD_LIMITS,
     type QualifiedElementSpan,
 } from './ooxml-worksheet-scan';
 import {
@@ -82,12 +84,12 @@ function qname_prefix(name: string): string {
     return colon === -1 ? '' : name.slice(0, colon);
 }
 
-interface ParsedAttribute {
+export interface ParsedAttribute {
     readonly name: string;
     readonly value: string;
 }
 
-function opening_attributes(open: string): ParsedAttribute[] {
+export function opening_attributes(open: string): ParsedAttribute[] {
     const out: ParsedAttribute[] = [];
     let cursor = 1;
     while (cursor < open.length && !/[\s/>]/.test(open[cursor])) cursor += 1;
@@ -130,13 +132,34 @@ function namespace_bindings(
     return bindings;
 }
 
+/** Prefix lookups in scope at one element. */
+interface NamespaceScope {
+    get(prefix: string): string | undefined;
+}
+
+const EMPTY_SCOPE: NamespaceScope = { get: () => undefined };
+
+/**
+ * `parent` with one element's own declarations layered on top. Lexes only
+ * that element's opening tag: a child scope must not re-read its ancestors,
+ * or a root with thousands of declarations costs that much per hyperlink.
+ */
+function element_scope(
+    xml: Uint8Array,
+    element: QualifiedElementSpan,
+    parent: NamespaceScope,
+): NamespaceScope {
+    const own = namespace_bindings(xml, [element]);
+    if (own.size === 0) return parent;
+    return { get: (prefix) => (own.has(prefix) ? own.get(prefix) : parent.get(prefix)) };
+}
+
 function element_namespace(
     xml: Uint8Array,
     element: QualifiedElementSpan,
-    ancestors: readonly QualifiedElementSpan[],
+    parent: NamespaceScope,
 ): string | undefined {
-    const prefix = qname_prefix(element.name);
-    return namespace_bindings(xml, [...ancestors, element]).get(prefix);
+    return element_scope(xml, element, parent).get(qname_prefix(element.name));
 }
 
 function is_spreadsheet_namespace(namespace: string | undefined): boolean {
@@ -146,10 +169,10 @@ function is_spreadsheet_namespace(namespace: string | undefined): boolean {
 function is_spreadsheet_element(
     xml: Uint8Array,
     element: QualifiedElementSpan,
-    ancestors: readonly QualifiedElementSpan[],
+    parent: NamespaceScope,
     implicit_namespace?: string,
 ): boolean {
-    const namespace = element_namespace(xml, element, ancestors);
+    const namespace = element_namespace(xml, element, parent);
     return is_spreadsheet_namespace(namespace)
         || (namespace === undefined
             && qname_prefix(element.name) === ''
@@ -158,6 +181,8 @@ function is_spreadsheet_element(
 
 interface WorksheetMarkup {
     readonly root: QualifiedElementSpan;
+    /** Bindings in scope inside the root element. */
+    readonly rootScope: NamespaceScope;
     readonly prefix: string;
     readonly namespace: string;
     readonly implicitNamespace?: string;
@@ -167,7 +192,7 @@ function worksheet_markup_names(xml: Uint8Array, require_writable = true): Works
     if (require_writable) writable_worksheet_sheet_data(xml);
     const root = find_first_element_by_local_name(xml, 'worksheet');
     if (!root) throw new Error('Worksheet has no worksheet element');
-    const namespace = element_namespace(xml, root, []);
+    const namespace = element_namespace(xml, root, EMPTY_SCOPE);
     // Minimal test fixtures historically omit the namespace entirely. Treat an
     // unqualified namespace-free root as SpreadsheetML, but never do that for a
     // qualified or explicitly foreign root.
@@ -176,6 +201,7 @@ function worksheet_markup_names(xml: Uint8Array, require_writable = true): Works
     const raw_prefix = qname_prefix(root.name);
     return {
         root,
+        rootScope: element_scope(xml, root, EMPTY_SCOPE),
         prefix: raw_prefix === '' ? '' : `${raw_prefix}:`,
         namespace: effective!,
         ...(namespace === undefined && raw_prefix === ''
@@ -198,6 +224,7 @@ export interface ScannedWorksheetHyperlink {
     readonly element: string;
     /** The rel this element references, if external. */
     readonly r_id: string | null;
+    /** As written, with its column letters upper-cased. */
     readonly ref: string;
     /**
      * The element's `display` attribute, which is the cell's *text* when the
@@ -223,15 +250,15 @@ function worksheet_hyperlink_section(
         && is_spreadsheet_element(
             xml,
             candidate,
-            [markup.root],
+            markup.rootScope,
             markup.implicitNamespace,
         ));
     return section === undefined ? undefined : { section };
 }
 
-function namespaced_relationship_id(
+export function namespaced_relationship_id(
     open: string,
-    bindings: ReadonlyMap<string, string>,
+    bindings: NamespaceScope,
 ): string | null {
     for (const attr of opening_attributes(open)) {
         if (local_name(attr.name) !== 'id') continue;
@@ -260,18 +287,25 @@ function scan_located_worksheet_hyperlinks(
     section: QualifiedElementSpan,
 ): readonly ScannedWorksheetHyperlink[] {
     const found: ScannedWorksheetHyperlink[] = [];
-    for (const child of direct_child_elements(xml, section.element)) {
+    const section_scope = element_scope(xml, section, markup.rootScope);
+    const limit = WORKSHEET_CHILD_LIMITS.get('hyperlink')!;
+    const children = direct_child_elements(xml, section.element, limit);
+    if (children.length > limit) throw new Error(too_many_children_message('hyperlink', limit));
+    for (const child of children) {
         if (local_name(child.name) !== 'hyperlink'
             || !is_spreadsheet_element(
                 xml,
                 child,
-                [markup.root, section],
+                section_scope,
                 markup.implicitNamespace,
             )) continue;
         const open = opening_tag_text(xml, child.element);
-        const ref = get_attr(open, 'ref');
+        // Excel reads `c1` as `C1`. Folded here, in the scan both the reader
+        // and the writer use, so a lowercase link shows on its cell and an
+        // edit replaces it instead of adding a second `<hyperlink>` beside it.
+        const ref = get_attr(open, 'ref')?.replace(/[a-z]+/g, (letters) => letters.toUpperCase());
         if (!ref) continue;
-        const bindings = namespace_bindings(xml, [markup.root, section, child]);
+        const bindings = element_scope(xml, child, section_scope);
         found.push({
             element: utf8_text(xml, child.element.start, child.element.end),
             r_id: namespaced_relationship_id(open, bindings),
@@ -310,7 +344,7 @@ function hyperlink_section_insert_pos(
         if (!is_spreadsheet_element(
             xml,
             child,
-            [markup.root],
+            markup.rootScope,
             markup.implicitNamespace,
         )) continue;
         const index = WORKSHEET_CHILD_ORDER.indexOf(

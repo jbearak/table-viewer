@@ -91,7 +91,7 @@ import { get_raw_cell_text } from './cell-display';
 import { cell_key, parse_cell_key } from './cell-key';
 import type { CellHyperlink, RichText, RichTextRun } from './cell-content';
 import { xlsx_edit_writes_formula } from './xlsx-cell-value';
-import { committed_column_name, normalized_column_name } from './column-name';
+import { committed_column_name, normalized_column_name, renames_structured_references } from './column-name';
 import type { XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type {
     AuthorityFileStateStore,
@@ -1875,12 +1875,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 if (old_name !== '') throw new Error('A column name cannot be blank.');
                 return [];
             }
-            if (
-                new_name.localeCompare(old_name, undefined, { sensitivity: 'accent' }) === 0
-                || column_names.filter((name) => name.localeCompare(
-                    old_name, undefined, { sensitivity: 'accent' },
-                ) === 0).length !== 1
-            ) return [];
+            if (!renames_structured_references(column_names, old_name, new_name)) return [];
             return [{
                 sheetIndex: worksheet.sheetIndex,
                 oldName: old_name,

@@ -33,9 +33,45 @@ import type {
  */
 export interface WorkingSet {
     cells: Map<string, CellData>;
-    merged_cells: Set<string>;
+    /**
+     * The cells a merge covers without anchoring: either their "r:c" keys, or
+     * a range lookup that never expands the merges (see `MergeIndex`).
+     */
+    merged_cells: ReadonlySet<string> | MergeCoverage;
     row_count: number;
     col_count: number;
+}
+
+/** Answers whether a merge covers (row, col) other than as its anchor. */
+export interface MergeCoverage {
+    is_covered(row: number, col: number): boolean;
+    /** `is_covered` for one row, cheaper per column than asking each time. */
+    row_lookup?(row: number): (col: number) => boolean;
+}
+
+/** Whether a merge covers each column of row `r`, looked up for the row once. */
+function row_coverage(working: WorkingSet, r: number): (c: number) => boolean {
+    const merged = working.merged_cells;
+    if ('is_covered' in merged) {
+        return merged.row_lookup?.(r) ?? ((c) => merged.is_covered(r, c));
+    }
+    return (c) => merged.has(`${r}:${c}`);
+}
+
+function is_merge_covered(working: WorkingSet, r: number, c: number, key?: string): boolean {
+    const merged = working.merged_cells;
+    return 'is_covered' in merged
+        ? merged.is_covered(r, c)
+        : merged.has(key ?? `${r}:${c}`);
+}
+
+/** The (row, col) of a working-set "r:c" key. */
+function key_row(key: string): number {
+    return Number(key.slice(0, key.indexOf(':')));
+}
+
+function key_col(key: string): number {
+    return Number(key.slice(key.indexOf(':') + 1));
 }
 
 /**
@@ -44,6 +80,17 @@ export interface WorkingSet {
  */
 export interface CellSink {
     set(r: number, c: number, cell: RenderedCell | null): void;
+}
+
+/**
+ * A sink that starts blank: only rows named in `rows` hold stored cells, and
+ * any row it was not given reads as blank apart from merge-covered cells, which
+ * the sink resolves from the sheet's merge ranges. Lets a sparse sheet open at
+ * the cost of its populated rows instead of rows x columns.
+ */
+export interface SparseCellSink extends CellSink {
+    /** Called once, before any `set`, with the populated rows in ascending order. */
+    rows(populated: Int32Array): void;
 }
 
 /**
@@ -65,6 +112,12 @@ export interface StreamingSheet {
     formulaCells?: PackedFormulaCells;
     pendingFormulaCells?: PackedPendingFormulaCells;
     fill(sink: CellSink): void;
+    /**
+     * Like `fill`, but writes only the rows that hold a cell, each in full;
+     * every other row is left to the sink's blank default. Either fill may be
+     * called, once.
+     */
+    fill_present?(sink: SparseCellSink): void;
 }
 
 /**
@@ -88,9 +141,11 @@ export interface StreamingWorkbook {
  */
 function cell_at(working: WorkingSet, r: number, c: number): CellData | null {
     const key = `${r}:${c}`;
-    if (working.merged_cells.has(key)) return null;
+    if (is_merge_covered(working, r, c, key)) return null;
     return working.cells.get(key) ?? { raw: null, formatted: '', bold: false, italic: false };
 }
+
+const BLANK_CELL: CellData = Object.freeze({ raw: null, formatted: '', bold: false, italic: false });
 
 /**
  * Fill `sink` (sized row_count x col_count) directly from the working set,
@@ -107,35 +162,96 @@ function fill_store(working: WorkingSet, sink: CellSink): void {
                 sink.set(r, c, null);
                 continue;
             }
-            const rendered: RenderedCell = {
-                raw: cell.raw === null ? '' : String(cell.raw),
-                formatted: cell.formatted,
-                ...(cell.formula !== undefined ? { formula: cell.formula } : {}),
-                ...(cell.formulaResultPending ? { formulaResultPending: true as const } : {}),
-                ...(cell.numericRaw !== undefined
-                    ? { numericRaw: cell.numericRaw }
-                    : {}),
-                bold: cell.bold,
-                italic: cell.italic,
-                rawType: cell.raw === null
-                    ? 'empty'
-                    : cell.rawType === 'date'
-                        ? 'date'
-                    : cell.rawType === 'error'
-                        ? 'error'
-                    : typeof cell.raw === 'number'
-                        ? 'number'
-                        : typeof cell.raw === 'boolean'
-                            ? 'boolean'
-                            : 'string',
-            };
-            if (cell.underline) rendered.underline = true;
-            if (cell.strikethrough) rendered.strikethrough = true;
-            if (cell.numberFormat) rendered.numberFormat = cell.numberFormat;
-            if (cell.xlsxIsoDate) rendered.xlsxIsoDate = true;
-            if (cell.richText) rendered.richText = cell.richText;
-            if (cell.hyperlink) rendered.hyperlink = cell.hyperlink;
-            sink.set(r, c, rendered);
+            sink.set(r, c, render_cell(cell));
+        }
+    }
+}
+
+/** The store form of a parsed cell (`raw === null -> ''`, else `String(raw)`). */
+function render_cell(cell: CellData): RenderedCell {
+    const rendered: RenderedCell = {
+        raw: cell.raw === null ? '' : String(cell.raw),
+        formatted: cell.formatted,
+        ...(cell.formula !== undefined ? { formula: cell.formula } : {}),
+        ...(cell.formulaResultPending ? { formulaResultPending: true as const } : {}),
+        ...(cell.numericRaw !== undefined
+            ? { numericRaw: cell.numericRaw }
+            : {}),
+        bold: cell.bold,
+        italic: cell.italic,
+        rawType: cell.raw === null
+            ? 'empty'
+            : cell.rawType === 'date'
+                ? 'date'
+            : cell.rawType === 'error'
+                ? 'error'
+            : typeof cell.raw === 'number'
+                ? 'number'
+                : typeof cell.raw === 'boolean'
+                    ? 'boolean'
+                    : 'string',
+    };
+    if (cell.underline) rendered.underline = true;
+    if (cell.strikethrough) rendered.strikethrough = true;
+    if (cell.numberFormat) rendered.numberFormat = cell.numberFormat;
+    if (cell.xlsxIsoDate) rendered.xlsxIsoDate = true;
+    if (cell.richText) rendered.richText = cell.richText;
+    if (cell.hyperlink) rendered.hyperlink = cell.hyperlink;
+    return rendered;
+}
+
+/**
+ * Write only the populated rows of `working` into a {@link SparseCellSink}: each
+ * present, uncovered cell, then the blank or covered remainder of its row. The
+ * same cell_at rule as {@link fill_store}, restricted to those rows; the work
+ * is the populated rows times the columns, never the whole extent.
+ *
+ * Cells are grouped by row first, so each row's merges are looked up once:
+ * asking the merge index per cell or per column walked every merge on the row
+ * each time, and 255 one-column merges over 19,600 rows cost ~1.3e9 steps.
+ */
+function fill_present(working: WorkingSet, sink: SparseCellSink): void {
+    const { row_count, col_count, cells } = working;
+    // Counting sort of the cells by row: row r's cells sit at [row_start[r], row_start[r + 1]).
+    const row_start = new Int32Array(row_count + 1);
+    for (const key of cells.keys()) row_start[key_row(key) + 1]++;
+    for (let r = 0; r < row_count; r++) row_start[r + 1] += row_start[r];
+    const next = row_start.slice(0, row_count);
+    const cell_col = new Int32Array(cells.size);
+    const cell_data: CellData[] = new Array(cells.size);
+    for (const [key, cell] of cells) {
+        const at = next[key_row(key)]++;
+        cell_col[at] = key_col(key);
+        cell_data[at] = cell;
+    }
+    // A row is populated when it holds a cell no merge covers.
+    const uncovered = new Uint8Array(cells.size);
+    const populated_rows: number[] = [];
+    for (let r = 0; r < row_count; r++) {
+        if (row_start[r] === row_start[r + 1]) continue;
+        const covered = row_coverage(working, r);
+        let any = false;
+        for (let at = row_start[r]; at < row_start[r + 1]; at++) {
+            if (covered(cell_col[at])) continue;
+            uncovered[at] = 1;
+            any = true;
+        }
+        if (any) populated_rows.push(r);
+    }
+    const populated = Int32Array.from(populated_rows);
+    sink.rows(populated);
+    const written = new Uint8Array(col_count);
+    for (const r of populated) {
+        written.fill(0);
+        for (let at = row_start[r]; at < row_start[r + 1]; at++) {
+            if (uncovered[at] === 0) continue;
+            sink.set(r, cell_col[at], render_cell(cell_data[at]));
+            written[cell_col[at]] = 1;
+        }
+        const covered = row_coverage(working, r);
+        for (let c = 0; c < col_count; c++) {
+            if (written[c] === 1) continue;
+            sink.set(r, c, covered(c) ? null : render_cell(BLANK_CELL));
         }
     }
 }
@@ -175,6 +291,11 @@ export function make_streaming_sheet(
             fill_store(pending, sink);
             pending = null;
         },
+        fill_present(sink: SparseCellSink): void {
+            if (!pending) throw new Error('StreamingSheet.fill called after its working-set was released');
+            fill_present(pending, sink);
+            pending = null;
+        },
     };
 }
 
@@ -196,6 +317,18 @@ export function densify(working: WorkingSet): (CellData | null)[][] {
     return rows;
 }
 
+function cell_has_formatting(cell: CellData): boolean {
+    // A retained recipe can affect the next edit even when the current
+    // scalar happens to render identically (for example, `1` under `0`).
+    if (cell.numberFormat) return true;
+    if (cell.raw === null) return false;
+    if (cell.formatted !== get_raw_cell_text(cell.raw)) return true;
+    if (cell.bold || cell.italic || cell.underline || cell.strikethrough) return true;
+    // A hyperlink alone deliberately does NOT flip the flag: link
+    // styling is semantic and stays visible with formatting off.
+    return !!cell.richText && rich_text_has_styles(cell.richText);
+}
+
 /**
  * Compute the workbook-level hasFormatting flag directly from sheet working sets,
  * without densifying. Number-format recipes count even on currently blank or
@@ -204,17 +337,21 @@ export function densify(working: WorkingSet): (CellData | null)[][] {
  */
 export function working_has_formatting(workings: WorkingSet[]): boolean {
     for (const working of workings) {
+        // Formatting is checked before coverage, and coverage is looked up once
+        // per row, one row at a time: asking per cell walked every merge on the
+        // row each time.
+        const candidates = new Map<number, number[]>();
         for (const [key, cell] of working.cells) {
-            if (working.merged_cells.has(key)) continue; // densified -> null, skipped
-            // A retained recipe can affect the next edit even when the current
-            // scalar happens to render identically (for example, `1` under `0`).
-            if (cell.numberFormat) return true;
-            if (cell.raw === null) continue;
-            if (cell.formatted !== get_raw_cell_text(cell.raw)) return true;
-            if (cell.bold || cell.italic || cell.underline || cell.strikethrough) return true;
-            // A hyperlink alone deliberately does NOT flip the flag: link
-            // styling is semantic and stays visible with formatting off.
-            if (cell.richText && rich_text_has_styles(cell.richText)) return true;
+            if (!cell_has_formatting(cell)) continue;
+            const r = key_row(key);
+            const columns = candidates.get(r);
+            if (columns === undefined) candidates.set(r, [key_col(key)]);
+            else columns.push(key_col(key));
+        }
+        for (const [r, columns] of candidates) {
+            const covered = row_coverage(working, r);
+            // Covered cells are densified to null, so their formatting is gone.
+            if (columns.some((c) => !covered(c))) return true;
         }
     }
     return false;

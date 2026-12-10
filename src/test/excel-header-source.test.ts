@@ -288,6 +288,14 @@ describe('ExcelHeaderDataSource', () => {
         ]));
         expect(duplicate.meta().sheets[0].excelFirstRowHeader?.detected).toBe(false);
 
+        // One name to a structured reference, though whole-string lowercasing
+        // gives the first a final sigma.
+        const sigma = new ExcelHeaderDataSource(new StubSource([
+            [cell('\u039f\u03a3'), cell('\u03bf\u03c3')],
+            [cell('Alice'), cell(30)],
+        ]));
+        expect(sigma.meta().sheets[0].excelFirstRowHeader?.detected).toBe(false);
+
         const one_row = new ExcelHeaderDataSource(new StubSource([
             [cell('Name'), cell('Age')],
         ]));

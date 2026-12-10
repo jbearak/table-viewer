@@ -21,6 +21,8 @@ import type { ColumnIdentity } from './worksheet-layout';
 import { worksheet_target_matches, type WorksheetTarget } from './types';
 import {
     a1_column_letters,
+    find_sheet_index,
+    find_sheet_index_by,
     formula_reference_tokens,
     type FormulaReferenceAxis,
     type FormulaReferenceIssue,
@@ -180,9 +182,7 @@ function resolve_name(
     name: string | undefined,
 ): number | undefined {
     if (name === undefined) return formula_worksheet;
-    const index = names.findIndex((candidate) => candidate.localeCompare(
-        name, undefined, { sensitivity: 'accent' },
-    ) === 0);
+    const index = find_sheet_index(names, name);
     return index < 0 ? undefined : index;
 }
 
@@ -190,11 +190,9 @@ function resolve_worksheet_name(
     context: FormulaAnchorContext,
     name: string | undefined,
 ): number | undefined {
-    return resolve_name(
-        context.worksheets.map((worksheet) => worksheet.name),
-        context.formulaWorksheet,
-        name,
-    );
+    if (name === undefined) return context.formulaWorksheet;
+    const index = find_sheet_index_by(context.worksheets, name, (worksheet) => worksheet.name);
+    return index < 0 ? undefined : index;
 }
 
 function has_live_change(worksheet: AnchorWorksheet): boolean {

@@ -5,6 +5,7 @@ import CFB from 'cfb';
 import {
     REVIEWED_COORDINATE_FREE_EXTENSION_URIS,
     WORKSHEET_CHILD_INVENTORY,
+    reference_texts_checked_for_tests,
     scan_xlsx_structural_support,
     structural_refusal_message,
     unanchorable_formula_refusal,
@@ -600,6 +601,36 @@ describe('scan_xlsx_structural_support', () => {
             expect_supported(other);
         });
 
+        it('scans a drawing a chartsheet shares with a worksheet again for the chartsheet', () => {
+            // Unqualified, the link names the worksheet host; on a chartsheet
+            // it could be any worksheet, so every worksheet refuses.
+            for (const spelling of ['drawing1.xml', 'DRAWING1.XML']) {
+                const [, other] = scan({
+                    sheets: [report([DRAWING_REL(`../drawings/${spelling}`)], `${PLAIN_DATA}<drawing r:id="rId1"/>`), sheet('Other')],
+                    chartsheets: [{ name: 'Chart1', relationships: [DRAWING_REL()] }],
+                    parts: {
+                        'xl/drawings/drawing1.xml': `<xdr:wsDr ${WS_DR}><xdr:twoCellAnchor><xdr:sp macro="" textlink="A1"/></xdr:twoCellAnchor></xdr:wsDr>`,
+                    },
+                });
+                expect(refused(other)).toMatchObject({ code: 'unsupported-part', partKind: 'drawing' });
+            }
+        });
+
+        it('scans a chart\'s user shapes again when a chartsheet shares the chart\'s drawing', () => {
+            const [, other] = scan({
+                sheets: [report([DRAWING_REL('../drawings/DRAWING1.XML')], `${PLAIN_DATA}<drawing r:id="rId1"/>`), sheet('Other')],
+                chartsheets: [{ name: 'Chart1', relationships: [DRAWING_REL()] }],
+                parts: {
+                    'xl/drawings/drawing1.xml': `<xdr:wsDr ${WS_DR}/>`,
+                    'xl/drawings/_rels/drawing1.xml.rels': rels_xml([{ type: `${OD}/chart`, target: '../charts/chart1.xml' }]),
+                    'xl/charts/chart1.xml': '<c:chartSpace xmlns:c="urn:c"/>',
+                    'xl/charts/_rels/chart1.xml.rels': rels_xml([{ type: `${OD}/chartUserShapes`, target: '../drawings/drawing2.xml' }]),
+                    'xl/drawings/drawing2.xml': '<c:userShapes xmlns:c="urn:c" xmlns:cdr="urn:cdr"><cdr:relSizeAnchor><cdr:sp textlink="A1"/></cdr:relSizeAnchor></c:userShapes>',
+                },
+            });
+            expect(refused(other)).toMatchObject({ code: 'unsupported-part', partKind: 'drawing', part: 'xl/drawings/drawing2.xml' });
+        });
+
         it('refuses a sheet that a drawing hyperlink points into', () => {
             const [data, , other] = scan({
                 sheets: [sheet('Data'), report([DRAWING_REL()]), sheet('Other')],
@@ -662,6 +693,23 @@ describe('scan_xlsx_structural_support', () => {
             expect(refusal(vml_data.rows).message).toBe("Can't insert, delete, or move rows on this sheet: a form control on Report uses data from this sheet.");
             expect(refused(ctrl_data)).toMatchObject({ code: 'unsupported-part', partKind: 'control', host: 'Report' });
             expect_supported(other);
+        });
+
+        it('checks a table\'s formulas once per host, however many relationships name the table', () => {
+            const checked_with = (ids: number): number => {
+                const formulas = Array.from({ length: 20 }, (_, i) =>
+                    `<tableColumn id="${i + 1}" name="C${i}"><calculatedColumnFormula>SomeName+${i}</calculatedColumnFormula></tableColumn>`).join('');
+                const raw = build_xlsx({
+                    sheets: [sheet('Data'), report(Array.from({ length: ids }, () => ({ type: `${OD}/table`, target: '../tables/table1.xml' })))],
+                    parts: {
+                        'xl/tables/table1.xml': `<table xmlns="${MAIN_NS}" id="1" name="T" ref="A1:T3"><tableColumns count="20">${formulas}</tableColumns></table>`,
+                    },
+                });
+                const before = reference_texts_checked_for_tests();
+                expect(scan_xlsx_structural_support(raw)[1].rows.supported).toBe(false);
+                return reference_texts_checked_for_tests() - before;
+            };
+            expect(checked_with(50)).toBe(checked_with(1));
         });
 
         it('refuses a sheet that an Excel table\'s column formula reads', () => {
@@ -926,6 +974,20 @@ describe('scan_xlsx_structural_support', () => {
             expect(refused(report)).toMatchObject({ code: 'array-formula', cell: 'D2' });
             expect(refused(report)).not.toHaveProperty('worksheet');
             expect_supported(other);
+        });
+
+        it('matches sheet names per code point, as the formula engine does', () => {
+            // Whole-string lowercasing turns a final Σ into ς, so `οσ` missed `ΟΣ`.
+            const [sigma, , wide] = scan({
+                sheets: [
+                    sheet('ΟΣ'),
+                    sheet('Report', '<sheetData><row r="2"><c r="D2"><f t="array" ref="D2">\'οσ\'!A1*2+\'Ｄata\'!A1</f><v>2</v></c></row></sheetData>'),
+                    sheet('Data'),
+                ],
+            });
+            expect(refused(sigma)).toMatchObject({ code: 'array-formula', cell: 'D2', worksheet: 'Report' });
+            // `Ｄata` is another sheet name, not `Data`.
+            expect_supported(wide);
         });
 
         it('follows quoted names and defined names to the referenced sheet', () => {

@@ -3,6 +3,7 @@ import {
     type DataSource,
     type RenderedCell,
 } from './data-source/interface';
+import { header_name_key, sheet_name_key } from './sheet-name-key';
 import {
     UNKNOWN_XLSX_FORMULA_RESULT,
     a1_formula_reference_at,
@@ -24,6 +25,7 @@ import {
     formula_anchor_workbook,
     prospective_column_count,
     prospective_row_count,
+    prospective_row_of,
     unrenderable_formula_reason,
     type FormulaAnchorWorkbook,
     type UnrenderableFormulaReason,
@@ -274,6 +276,18 @@ const RANGE_NOT_DISPLAYABLE: Scalar = Object.freeze({
 });
 const BLANK: Scalar = Object.freeze({ kind: 'blank' });
 
+/** Index of the first entry of ascending `rows` at or after `row`. */
+function first_at_or_after(rows: ArrayLike<number>, row: number): number {
+    let low = 0;
+    let high = rows.length;
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (rows[middle] < row) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
 function address_key(address: FormulaCalculationAddress): string {
     return `${address.sheetIndex}:${address.row}:${address.column}`;
 }
@@ -440,7 +454,8 @@ export function formula_calculation_workbook(
  * The interface names only edits and targets. Formula parsing, recursion,
  * cross-sheet lookup, range streaming, memoization, and error containment stay
  * behind this seam. Memory is O(targets + edits + one 8K-cell range chunk),
- * not O(the workbook or the request's point-reference count).
+ * plus, for a sparse sheet a large range reads, an index of its populated
+ * rows; not O(the workbook or the request's point-reference count).
  *
  * Yields between bounded pieces of work, so a caller that is itself a
  * generator (the Save warnings' review) can run it in the same slices.
@@ -491,7 +506,13 @@ export function* calculate_workbook_formula_steps(
         ({ sheetIndex, row }) => `${sheetIndex}:${row}`,
     ));
     const sheet_names = sheets.map((sheet) => sheet.name);
-    const sheet_lookup = new Map(sheet_names.map((name, index) => [name.toUpperCase(), index]));
+    // Excel matches sheet names case-insensitively; the first of two
+    // colliding names wins, as the reader resolves them.
+    const sheet_lookup = new Map<string, number>();
+    sheet_names.forEach((name, index) => {
+        const key = sheet_name_key(name);
+        if (!sheet_lookup.has(key)) sheet_lookup.set(key, index);
+    });
     const edits = new Map<string, FormulaCalculationEdit>();
     // A request can carry a hundred thousand edits: index them in slices.
     for (let index = 0; index < request.edits.length; index += 1) {
@@ -503,7 +524,7 @@ export function* calculate_workbook_formula_steps(
     const header_name_counts = sheets.map((_sheet, sheet_index) => {
         const counts = new Map<string, number>();
         for (const name of column_names[sheet_index] ?? []) {
-            const key = name.toLocaleLowerCase();
+            const key = header_name_key(name);
             counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         return counts;
@@ -519,7 +540,78 @@ export function* calculate_workbook_formula_steps(
             && !edit.writesFormula
         ) pending_header_names.set(`${edit.sheetIndex}:${edit.column}`, edit.value.trim());
     }
+    // Columns a structured reference can name, by name key, built once per
+    // sheet. A renamed column answers to its pending name, and to its
+    // original name while that name is unique.
+    const header_column_index: (ReadonlyMap<string, readonly number[]> | undefined)[] = [];
+    const header_columns = (
+        sheet_index: number,
+        names: readonly string[],
+    ): ReadonlyMap<string, readonly number[]> => {
+        const cached = header_column_index[sheet_index];
+        if (cached !== undefined) return cached;
+        const by_key = new Map<string, number[]>();
+        const add = (key: string, column: number): void => {
+            const columns = by_key.get(key);
+            if (columns === undefined) by_key.set(key, [column]);
+            else if (columns[columns.length - 1] !== column) columns.push(column);
+        };
+        for (let column = 0; column < names.length; column += 1) {
+            // A Pending Column has no source header to match.
+            if (source_columns[sheet_index] !== undefined
+                && source_columns[sheet_index]![column] === undefined) continue;
+            const original_key = header_name_key(names[column]);
+            const pending = pending_header_names.get(`${sheet_index}:${column}`);
+            add(pending === undefined ? original_key : header_name_key(pending), column);
+            if (pending !== undefined && header_name_counts[sheet_index].get(original_key) === 1) {
+                add(original_key, column);
+            }
+        }
+        header_column_index[sheet_index] = by_key;
+        return by_key;
+    };
     const targets = new Set(request.targets.map(address_key));
+    /**
+     * Per sheet, the prospective rows a range aggregate must visit, ascending.
+     * A row left out has no stored cell, no edit, and no target, so every
+     * cell in it is blank; SUM and AVERAGE skip blanks, so walking these rows
+     * gives the area's result at the cost of the populated rows. A function
+     * that counts blanks would have to add the skipped cells back.
+     */
+    const visit_rows: Int32Array[] = [];
+    const rows_to_visit = function* (
+        sheet_index: number,
+        populated: ArrayLike<number>,
+    ): CalculationSteps<Int32Array> {
+        const cached = visit_rows[sheet_index];
+        if (cached !== undefined) return cached;
+        const worksheet = workbook?.worksheets[sheet_index];
+        const rows: number[] = [];
+        const add = (row: number | undefined): void => {
+            if (row !== undefined && Number.isSafeInteger(row) && row >= 0 && row < row_counts[sheet_index]) {
+                rows.push(row);
+            }
+        };
+        // Under layouts a source row moves, or has no prospective row once removed.
+        for (let index = 0; index < populated.length; index += 1) {
+            add(worksheet === undefined
+                ? populated[index]
+                : prospective_row_of(worksheet, { kind: 'source', sourceRow: populated[index] }));
+            if ((index + 1) % MAX_RANGE_CELLS_PER_READ === 0) yield;
+        }
+        for (const address of request.edits) if (address.sheetIndex === sheet_index) add(address.row);
+        for (const address of request.targets) if (address.sheetIndex === sheet_index) add(address.row);
+        yield;
+        const sorted = Int32Array.from(rows).sort();
+        yield;
+        let unique = 0;
+        for (let index = 0; index < sorted.length; index += 1) {
+            if (unique === 0 || sorted[index] !== sorted[unique - 1]) sorted[unique++] = sorted[index];
+        }
+        const visited = sorted.subarray(0, unique);
+        visit_rows[sheet_index] = visited;
+        return visited;
+    };
     const memo = new Map<string, Scalar>();
     const visiting = new Set<string>();
     let parser_work = 0;
@@ -789,33 +881,15 @@ export function* calculate_workbook_formula_steps(
                 const ref = structured.reference;
                 const source_sheet = ref.sheetName === undefined
                     ? this.formula_sheet_index
-                    : sheets.findIndex((sheet) => sheet.name.localeCompare(
-                        ref.sheetName!, undefined, { sensitivity: 'accent' },
-                    ) === 0);
-                if (source_sheet < 0) return PARSE_ERROR;
+                    : sheet_lookup.get(sheet_name_key(ref.sheetName));
+                if (source_sheet === undefined) return PARSE_ERROR;
                 const sheet = sheets[source_sheet];
                 const names = column_names[source_sheet];
                 if (!sheet.excelFirstRowHeader?.active || !names) {
                     return HEADER_ROW_OFF;
                 }
-                const matches: number[] = [];
-                for (let column = 0; column < names.length; column += 1) {
-                    const original = names[column];
-                    // A Pending Column has no source header to match.
-                    if (source_columns[source_sheet] !== undefined
-                        && source_columns[source_sheet]![column] === undefined) continue;
-                    const pending = pending_header_names.get(`${source_sheet}:${column}`);
-                    const original_is_unique = header_name_counts[source_sheet]
-                        .get(original.toLocaleLowerCase()) === 1;
-                    if (
-                        (pending ?? original).localeCompare(
-                            ref.columnName, undefined, { sensitivity: 'accent' },
-                        ) === 0
-                        || (pending !== undefined && original_is_unique && original.localeCompare(
-                            ref.columnName, undefined, { sensitivity: 'accent' },
-                        ) === 0)
-                    ) matches.push(column);
-                }
+                const matches = header_columns(source_sheet, names)
+                    .get(header_name_key(ref.columnName)) ?? [];
                 if (matches.length === 0) return UNKNOWN_COLUMN;
                 if (matches.length > 1) return AMBIGUOUS_COLUMN;
                 const header_row = sheet.excelFirstRowHeader.sourceRow ?? 0;
@@ -846,7 +920,7 @@ export function* calculate_workbook_formula_steps(
                 const ref = reference.reference;
                 const source_sheet = ref.sheetName === undefined
                     ? this.formula_sheet_index
-                    : sheet_lookup.get(ref.sheetName.toUpperCase());
+                    : sheet_lookup.get(sheet_name_key(ref.sheetName));
                 if (source_sheet === undefined) return PARSE_ERROR;
                 const sheet = sheets[source_sheet];
                 if (!sheet) return PARSE_ERROR;
@@ -938,6 +1012,25 @@ export function* calculate_workbook_formula_steps(
             range: RangeValue,
             accept: (number: number) => void,
         ): CalculationSteps<Scalar | undefined> {
+            // A range past one read, with fewer populated rows in it than it
+            // spans, visits only rows that can hold a value. Without a layout a
+            // range the sheet fills never builds the index. Under one, source
+            // rows move, so the rows in range are counted among the prospective
+            // rows to visit; the sheet's total said nothing about the range.
+            const span = range.lastRow - range.firstRow + 1;
+            const populated = span * (range.lastColumn - range.firstColumn + 1) > MAX_RANGE_CELLS_PER_READ
+                ? source.populated_canonical_rows?.(range.sheetIndex)
+                : undefined;
+            const in_range = (rows: ArrayLike<number>): number =>
+                first_at_or_after(rows, range.lastRow + 1) - first_at_or_after(rows, range.firstRow);
+            let sparse: Int32Array | null = null;
+            if (populated !== undefined) {
+                const moved = workbook?.worksheets[range.sheetIndex] !== undefined;
+                if (moved || populated.length < span || in_range(populated) < span) {
+                    const visit = yield* rows_to_visit(range.sheetIndex, populated);
+                    if (!moved || in_range(visit) < span) sparse = visit;
+                }
+            }
             for (
                 let column_start = range.firstColumn;
                 column_start <= range.lastColumn;
@@ -949,29 +1042,64 @@ export function* calculate_workbook_formula_steps(
                 );
                 const columns = Array.from({ length: column_count }, (_, i) => column_start + i);
                 const rows_per_read = Math.max(1, Math.floor(MAX_RANGE_CELLS_PER_READ / column_count));
+                if (sparse !== null) {
+                    let index = first_at_or_after(sparse, range.firstRow);
+                    while (index < sparse.length && sparse[index] <= range.lastRow) {
+                        // One read covers a run of consecutive visited rows
+                        // up to a read's height; a blank row is never read, so
+                        // never charged against the work budget.
+                        const row_start = sparse[index];
+                        let row_end = row_start;
+                        index += 1;
+                        while (
+                            index < sparse.length
+                            && sparse[index] === row_end + 1
+                            && sparse[index] < row_start + rows_per_read
+                            && sparse[index] <= range.lastRow
+                        ) row_end = sparse[index++];
+                        const row_count = row_end - row_start + 1;
+                        const error = yield* this.aggregate_rows(range.sheetIndex, row_start, row_count, columns, accept);
+                        if (error) return error;
+                        yield;
+                    }
+                    continue;
+                }
                 for (
                     let row_start = range.firstRow;
                     row_start <= range.lastRow;
                     row_start += rows_per_read
                 ) {
                     const row_count = Math.min(rows_per_read, range.lastRow - row_start + 1);
-                    const rows = read_cells(range.sheetIndex, row_start, row_count, columns);
-                    for (let row_offset = 0; row_offset < row_count; row_offset += 1) {
-                        for (let column_offset = 0; column_offset < columns.length; column_offset += 1) {
-                            const address = {
-                                sheetIndex: range.sheetIndex,
-                                row: row_start + row_offset,
-                                column: columns[column_offset],
-                            };
-                            const scalar = yield* evaluate_cell(
-                                address,
-                                rows[row_offset]?.[column_offset] ?? null,
-                            );
-                            if (scalar.kind === 'unknown') return scalar;
-                            if (scalar.kind === 'number') accept(scalar.value);
-                        }
-                    }
+                    const error = yield* this.aggregate_rows(range.sheetIndex, row_start, row_count, columns, accept);
+                    if (error) return error;
                     yield;
+                }
+            }
+            return undefined;
+        }
+
+        /** Accept the numbers in one read of consecutive rows; the first Unknown stops it. */
+        private *aggregate_rows(
+            sheet_index: number,
+            row_start: number,
+            row_count: number,
+            columns: readonly number[],
+            accept: (number: number) => void,
+        ): CalculationSteps<Scalar | undefined> {
+            const rows = read_cells(sheet_index, row_start, row_count, columns);
+            for (let row_offset = 0; row_offset < row_count; row_offset += 1) {
+                for (let column_offset = 0; column_offset < columns.length; column_offset += 1) {
+                    const address = {
+                        sheetIndex: sheet_index,
+                        row: row_start + row_offset,
+                        column: columns[column_offset],
+                    };
+                    const scalar = yield* evaluate_cell(
+                        address,
+                        rows[row_offset]?.[column_offset] ?? null,
+                    );
+                    if (scalar.kind === 'unknown') return scalar;
+                    if (scalar.kind === 'number') accept(scalar.value);
                 }
             }
             return undefined;

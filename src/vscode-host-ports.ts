@@ -20,6 +20,7 @@ import {
     get_max_file_size_mib,
 } from './viewer-config';
 import { node_git_lfs_port } from './node-git-lfs';
+import { write_file_atomic } from './atomic-file-write';
 import { vscode_file_refresh_watcher_factory } from './vscode-file-refresh-watcher';
 import { build_webview_html } from './webview-html';
 
@@ -47,11 +48,19 @@ export const vscode_file_system_port: FileSystemPort = {
     read_file(resource) {
         return Promise.resolve(vscode.workspace.fs.readFile(to_vscode_uri(resource)));
     },
-    write_file(resource, content) {
-        return Promise.resolve(vscode.workspace.fs.writeFile(
-            to_vscode_uri(resource),
-            content,
-        ));
+    async write_file(resource, content) {
+        const uri = to_vscode_uri(resource);
+        // The extension runs on the workspace host (`extensionKind`), so a
+        // `file:` URI is a local path and can be replaced atomically. Other
+        // schemes belong to their filesystem providers.
+        if (uri.scheme === 'file') {
+            const outcome = await write_file_atomic(uri.fsPath, content);
+            if (outcome.mode === 'in-place') {
+                console.warn(`Saved in place, not atomically, because ${outcome.reason}.`);
+            }
+            return;
+        }
+        await vscode.workspace.fs.writeFile(uri, content);
     },
 };
 

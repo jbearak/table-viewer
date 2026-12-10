@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
     apply_utf8_splices,
+    col_index_to_letter,
     update_formula_cached_values,
     worksheet_formula_dependencies,
     worksheet_formula_move_edits,
@@ -25,7 +26,12 @@ import type { PackedFormulaDependencies } from './data-source/interface';
 import {
     direct_child_elements,
     find_first_element_by_local_name,
+    type QualifiedElementSpan,
     get_tag_attr,
+    ignorable_ranges,
+    index_of_bytes,
+    indexOf_live,
+    is_tag_boundary,
     opening_tag_text,
     scan_rows,
     utf8_text,
@@ -40,19 +46,22 @@ import {
     decode_xml,
     find_tag_end,
     get_attr as get_xml_attr,
-    get_text,
-    iter_elements,
+    namespace_declarations,
+    find_element_section,
+    iter_elements_markup,
 } from './ooxml-xml';
 import { font_to_style } from './xlsx-rich-text';
 import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
     parse_workbook_xml,
+    style_element_counter,
     resolve_part_path,
     worksheet_part_entries_from_package,
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
-import { rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
+import { parse_relationships, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
+import { resolve_target, xml_byte_encoding } from './xlsx-structural-support';
 import { remove_hyperlink_relationships, type XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { PendingRowId } from './pending-changes';
@@ -104,15 +113,74 @@ function read_part_text(zip: ZipPackage, path: string): string | null {
     }
 }
 
+/**
+ * Refuse to rewrite a part that is not UTF-8. Every edit here splices UTF-8
+ * text, so under `encoding="ISO-8859-1"` it came out as mojibake, and a part
+ * read as UTF-8 to be re-serialized turned an untouched `café` into `caf�`.
+ * A byte-order mark or a declaration naming any other encoding refuses.
+ */
+function assert_utf8_part(bytes: Uint8Array, path: string): void {
+    const { encoding, bom } = xml_byte_encoding(bytes);
+    let declared: string | undefined = encoding === 'utf-8' ? undefined : encoding;
+    if (declared === undefined && /^<\?xml[ \t\r\n]/.test(utf8_text(bytes, bom, Math.min(bytes.length, bom + 6)))) {
+        // The declaration runs to the first `?>`, however much whitespace pads it.
+        const end = index_of_bytes(bytes, '?>', bom);
+        if (end === -1) {
+            throw new Error(
+                `Cannot save this workbook: its part ${path.replace(/^\//, '')} has an unterminated XML declaration. `
+                + 'Re-saving the file in Excel will normally fix it.',
+            );
+        }
+        declared = /\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(utf8_text(bytes, bom, end))
+            ?.slice(1).find((value) => value !== undefined);
+    }
+    if (declared === undefined || declared.toLowerCase() === 'utf-8') return;
+    throw new Error(
+        `Cannot save this workbook: its part ${path.replace(/^\//, '')} is encoded as `
+        + `${declared}, and Table Viewer can only rewrite UTF-8 parts. `
+        + 'Re-saving the file in Excel will normally fix it.',
+    );
+}
+
+/** Replace a part. The bytes keep the original's prolog, so they are checked. */
 function write_part_bytes(
     zip: ZipPackage,
     path: string,
     bytes: Uint8Array,
 ): boolean {
+    assert_utf8_part(bytes, path);
     return zip.replace(path, bytes);
 }
 
+const strict_utf8 = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Refuse to rewrite a part as text unless its stored bytes are UTF-8. Every
+ * text rewrite decodes the part, which turns any byte that is not UTF-8 into
+ * U+FFFD, so a stray Latin-1 `é` anywhere in the part, even in a comment the
+ * edit never touches, would be written back as `�`. Every path that rewrites a
+ * part through text calls this on the bytes it decoded.
+ */
+function assert_rewritable_utf8(stored: Uint8Array, path: string): void {
+    assert_utf8_part(stored, path);
+    try {
+        strict_utf8.decode(stored);
+    } catch {
+        throw new Error(
+            `Cannot save this workbook: its part ${path.replace(/^\//, '')} is not valid UTF-8, `
+            + 'and Table Viewer can only rewrite UTF-8 parts. '
+            + 'Re-saving the file in Excel will normally fix it.',
+        );
+    }
+}
+
+/**
+ * Replace a part read as text. Decoding dropped any byte-order mark, so the
+ * part as stored is checked too.
+ */
 function write_part_text(zip: ZipPackage, path: string, text: string): boolean {
+    const stored = read_part_bytes(zip, path);
+    if (stored !== null) assert_rewritable_utf8(stored, path);
     return write_part_bytes(zip, path, Buffer.from(text, 'utf8'));
 }
 
@@ -140,10 +208,17 @@ interface AppendStyleTables {
 }
 
 function style_elements(styles: string, section_name: string, element_name: string): StyleElement[] {
-    const section = get_text(styles, section_name);
-    if (section === null) return [];
+    // Live markup only, as `parse_styles` reads it, so index i here is style i there.
+    const section = find_element_section(styles, section_name)?.inner;
+    if (section === undefined) return [];
     const elements: StyleElement[] = [];
-    iter_elements(section, element_name, (open, inner) => elements.push({ open, inner }));
+    // Capped as `parse_styles` caps its tables: `<fill/>` repeated millions of
+    // times deflates to nothing, and each entry here is an allocation.
+    const count = style_element_counter(section_name);
+    iter_elements_markup(section, element_name, (open, inner) => {
+        count();
+        elements.push({ open, inner });
+    });
     return elements;
 }
 
@@ -711,9 +786,10 @@ function read_style_write_context(zip: ZipPackage): StyleWriteContext {
     const font_bases = (): string[] => {
         if (bases === undefined) {
             bases = [];
-            const fonts_section = get_text(xml, 'fonts');
+            // Live markup only, as `parse_styles` numbers the fonts.
+            const fonts_section = find_element_section(xml, 'fonts')?.inner;
             if (fonts_section) {
-                iter_elements(fonts_section, 'font', (_open, inner) => {
+                iter_elements_markup(fonts_section, 'font', (_open, inner) => {
                     bases!.push(
                         strip_style_elements(inner).replace(/<name\b/g, '<rFont'),
                     );
@@ -994,6 +1070,16 @@ export function write_xlsx_workbook_cell_edits(
         return content;
     };
     const sheet_names = parts.map((part) => part.name);
+    for (const { sheetIndex, edits } of active) {
+        const part = parts[sheetIndex];
+        if (edits.length === 0 || part === undefined) continue;
+        assert_no_table_header_edits(
+            zip,
+            part.path,
+            read_worksheet_bytes(sheetIndex, 'Could not read a worksheet to save'),
+            edits,
+        );
+    }
     // The structural stage: every later step reads the restructured and
     // rendered parts through `read_worksheet_bytes`, in prospective
     // coordinates, exactly as it reads an unchanged part.
@@ -1044,6 +1130,11 @@ export function write_xlsx_workbook_cell_edits(
         for (const part of stage.parts) {
             const index = index_by_part.get(part.part);
             if (index !== undefined) {
+                // The stage rendered this part from its decoded text.
+                assert_rewritable_utf8(
+                    read_worksheet_bytes(index, 'Could not read a worksheet to restructure'),
+                    `/${part.part}`,
+                );
                 worksheet_bytes.set(index, Buffer.from(part.newText, 'utf8'));
                 structural_parts.add(index);
             } else if (part.part === 'xl/workbook.xml') {
@@ -1055,6 +1146,11 @@ export function write_xlsx_workbook_cell_edits(
         for (const [index, result] of restructured) {
             structure.onRestructured?.(index, result.coordinates);
             if (!structural_parts.has(index)) {
+                // The restructure rebuilt the part from decoded spans of it.
+                assert_rewritable_utf8(
+                    read_worksheet_bytes(index, 'Could not read a worksheet to restructure'),
+                    `/${parts[index].path}`,
+                );
                 worksheet_bytes.set(index, result.worksheet_xml);
                 structural_parts.add(index);
             }
@@ -1477,11 +1573,275 @@ export function write_xlsx_workbook_cell_edits(
             : write_part_text(zip, replacement.path, replacement.text);
         if (!written) throw new Error('Could not update a worksheet to save');
     }
-    if (calculation_chain_stale) remove_part(zip, '/xl/calcChain.xml');
+    if (calculation_chain_stale) remove_calculation_chain(zip);
 
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
     return zip.write();
+}
+
+const RELATIONSHIP_NAMESPACES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships',
+]);
+const TABLE_REF_RE = /^([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)$/;
+
+function column_number(letters: string): number {
+    let column = 0;
+    for (const letter of letters.toUpperCase()) column = column * 26 + letter.charCodeAt(0) - 64;
+    return column - 1;
+}
+
+const XML_SPACE = /[ \t\r\n]/;
+const ATTRIBUTE_NAME_END = /[ \t\r\n=/>"'<]/;
+
+/**
+ * Every attribute of one opening tag, values XML-decoded, or null when the tag
+ * is malformed. One pass over the tag: a pattern search restarted at each
+ * character of an attribute name with no `=`, so 16k such characters cost
+ * 124 ms.
+ */
+function tag_attributes(open: string): Array<{ readonly name: string; readonly value: string }> | null {
+    const out: Array<{ name: string; value: string }> = [];
+    let cursor = 1;
+    while (cursor < open.length && !/[ \t\r\n/>]/.test(open[cursor])) cursor += 1;
+    for (;;) {
+        while (cursor < open.length && XML_SPACE.test(open[cursor])) cursor += 1;
+        if (cursor >= open.length) return null;
+        if (open[cursor] === '>' || (open[cursor] === '/' && open[cursor + 1] === '>')) return out;
+        const start = cursor;
+        while (cursor < open.length && !ATTRIBUTE_NAME_END.test(open[cursor])) cursor += 1;
+        if (cursor === start) return null;
+        const name = open.slice(start, cursor);
+        while (cursor < open.length && XML_SPACE.test(open[cursor])) cursor += 1;
+        if (open[cursor] !== '=') return null;
+        cursor += 1;
+        while (cursor < open.length && XML_SPACE.test(open[cursor])) cursor += 1;
+        const quote = open[cursor];
+        if (quote !== '"' && quote !== "'") return null;
+        const end = open.indexOf(quote, cursor + 1);
+        if (end === -1) return null;
+        out.push({ name, value: decode_xml(open.slice(cursor + 1, end)) });
+        cursor = end + 1;
+        if (cursor < open.length && !/[ \t\r\n/>]/.test(open[cursor])) return null;
+    }
+}
+
+/** Bytes that end a qualified name's prefix when walking back from its colon. */
+function is_prefix_byte(code: number): boolean {
+    return code !== 0x3c && code !== 0x3e && code !== 0x2f && code !== 0x22 && code !== 0x27
+        && code !== 0x3d && code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d;
+}
+
+/**
+ * How many live opening tags have the local name `local`, under any prefix,
+ * in one pass. A prefix longer than 256 bytes is counted without looking for
+ * its `<`: counting too many only refuses, and the bound keeps a run like
+ * `a:b:c:…` from being walked back over once per match.
+ */
+function count_live_openers(xml: Uint8Array, local: string): number {
+    const ranges = ignorable_ranges(xml, 0, xml.length);
+    let count = 0;
+    for (let at = indexOf_live(xml, local, 0, ranges); at !== -1; at = indexOf_live(xml, local, at + local.length, ranges)) {
+        if (!is_tag_boundary(xml[at + local.length])) continue;
+        let before = at - 1;
+        if (xml[before] === 0x3a) {
+            const floor = Math.max(0, at - 257);
+            before -= 1;
+            while (before >= floor && is_prefix_byte(xml[before])) before -= 1;
+            if (before < floor) {
+                count += 1;
+                continue;
+            }
+        }
+        if (xml[before] === 0x3c) count += 1;
+    }
+    return count;
+}
+
+const TABLE_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/table',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships/table',
+]);
+
+/**
+ * Refuse a cell edit that lands in an Excel table's header row.
+ *
+ * A header cell's text is also the table column's name in the table part, so
+ * writing the cell alone left `tableColumn name="births"` over a cell reading
+ * `deaths`, which Excel repairs on open. Edits elsewhere, appended rows
+ * included, are untouched.
+ *
+ * Once the sheet mentions `tablePart` anywhere, every table relationship of
+ * the sheet is checked, whether or not a direct `<tableParts>` names it: one
+ * inside `mc:AlternateContent` still makes a table. Each `<tablePart>`, direct
+ * or nested, is also followed, its `r:id` matched by namespace rather than by
+ * spelling. A table that cannot be read, or a `<tablePart>` that cannot be
+ * followed, refuses the edit, since its header row is then unknown.
+ *
+ * Edits are in original coordinates, as the table parts are. That is safe
+ * because the structural scan refuses to restructure a sheet with tables.
+ */
+function assert_no_table_header_edits(
+    zip: ZipPackage,
+    sheet_path: string,
+    xml: Uint8Array,
+    edits: readonly XlsxCellEdit[],
+): void {
+    const unreadable = (): never => {
+        throw new Error(
+            'Cannot edit this worksheet: it contains an Excel table Table Viewer cannot read, '
+            + 'so it cannot tell which cells are table headers.',
+        );
+    };
+    // A table shows only where some `<tablePart>` names it, at any depth.
+    if (index_of_bytes(xml, 'tablePart') === -1) return;
+    // The package finds `SHEET1.XML.RELS` as this sheet's relationships part:
+    // OPC part names compare without ASCII case.
+    const relationships = parse_relationships(read_part_text(zip, `/${rels_path_for_part(sheet_path)}`) ?? '');
+    const table_ids = new Set<string>();
+    for (const [id, relationship] of relationships) {
+        if (TABLE_RELATIONSHIP_TYPES.has(relationship.type)) table_ids.add(id);
+    }
+    // Every live `<tablePart>`, direct or inside `mc:AlternateContent`, must
+    // name a table relationship: one that does not leaves a table whose header
+    // row is unknown, even beside a direct table that resolves. Its `r:id` is
+    // matched by namespace rather than by spelling, each element's own
+    // declarations layered over the inherited scope rather than copied into it.
+    type Scope = (prefix: string) => string | undefined;
+    const scope_of = (element: QualifiedElementSpan, parent: Scope) => {
+        const attributes = tag_attributes(opening_tag_text(xml, element.element)) ?? unreadable();
+        const own = new Map<string, string>();
+        for (const { name, value } of attributes) {
+            if (name.startsWith('xmlns:')) own.set(name.slice(6), value);
+        }
+        const scope: Scope = own.size === 0 ? parent : (prefix) => (own.has(prefix) ? own.get(prefix) : parent(prefix));
+        return { attributes, scope };
+    };
+    const TABLE_CONTAINERS: ReadonlySet<string> = new Set(['tableParts', 'AlternateContent', 'Choice', 'Fallback']);
+    const visit = (parent: QualifiedElementSpan, scope: Scope, depth: number): void => {
+        for (const child of direct_child_elements(xml, parent.element)) {
+            const name = local_name(child.name);
+            if (name !== 'tablePart' && !TABLE_CONTAINERS.has(name)) continue;
+            const own = scope_of(child, scope);
+            if (name !== 'tablePart') {
+                // Markup compatibility nests a handful deep; more is not a table.
+                if (depth >= 8) unreadable();
+                visit(child, own.scope, depth + 1);
+                continue;
+            }
+            const id = own.attributes.find(({ name: attribute }) => {
+                const colon = attribute.indexOf(':');
+                return colon > 0 && attribute.slice(colon + 1) === 'id'
+                    && RELATIONSHIP_NAMESPACES.has(own.scope(attribute.slice(0, colon)) ?? '');
+            })?.value;
+            if (id === undefined || !table_ids.has(id)) unreadable();
+            followed += 1;
+        }
+    };
+    let followed = 0;
+    const root = find_first_element_by_local_name(xml, 'worksheet');
+    if (root !== null) visit(root, scope_of(root, () => undefined).scope, 0);
+    // A `<tablePart>` the walk did not reach, under some other wrapper or past
+    // markup it could not pair (nested same-name `mc:AlternateContent` ends
+    // the outer one early), was never checked: refuse rather than miss it.
+    if (followed !== count_live_openers(xml, 'tablePart')) unreadable();
+
+    // Several relationships may name one table part; each part is read once,
+    // where a read per relationship inflated it that many times.
+    const table_names = new Set<string>();
+    for (const id of table_ids) {
+        const relationship = relationships.get(id)!;
+        if (relationship.external) unreadable();
+        table_names.add(zip.find_part_name(resolve_target(sheet_path, relationship.target)) ?? unreadable());
+    }
+    interface Header { readonly open: string; readonly first_row: number; readonly last_row: number; readonly first_col: number; readonly last_col: number }
+    const headers: Header[] = [];
+    for (const table_name of table_names) {
+        const table = read_part_bytes(zip, `/${table_name}`);
+        const table_root = table === null ? null : find_first_element_by_local_name(table, 'table');
+        if (table === null || table_root === null) unreadable();
+        const open = opening_tag_text(table!, table_root!.element);
+        const ref = get_xml_attr(open, 'ref')?.trim().match(TABLE_REF_RE);
+        const header_rows_text = get_xml_attr(open, 'headerRowCount') ?? '1';
+        if (!ref || !/^\d+$/.test(header_rows_text)) unreadable();
+        const header_rows = Number(header_rows_text);
+        if (header_rows === 0) continue;
+        const first_row = Number(ref![2]) - 1;
+        headers.push({
+            open,
+            first_row,
+            last_row: first_row + header_rows - 1,
+            first_col: column_number(ref![1]),
+            last_col: column_number(ref![3]),
+        });
+    }
+    const hit = first_header_hit(headers, edits);
+    if (hit === undefined) return;
+    const header = headers[hit];
+    // Only now, for the one table refused, find the first edit in its header.
+    const edit = edits.find(({ row, col }) => row >= header.first_row && row <= header.last_row
+        && col >= header.first_col && col <= header.last_col)!;
+    const name = get_xml_attr(header.open, 'displayName') ?? get_xml_attr(header.open, 'name') ?? '';
+    throw new Error(
+        `Cannot edit ${col_index_to_letter(edit.col)}${edit.row + 1}: it is a header of the `
+        + `Excel table ${name === '' ? '' : `"${name}" `}and also names a table column. `
+        + 'Rename the column in Excel instead.',
+    );
+}
+
+/**
+ * The first header rectangle (in list order) holding any edit, or undefined.
+ * Every rectangle's edit count comes from one sweep down the rows, with a
+ * Fenwick tree over columns: O((edits + headers) log columns), where checking
+ * each edit against each table was edits x tables.
+ */
+function first_header_hit(
+    headers: readonly { readonly first_row: number; readonly last_row: number; readonly first_col: number; readonly last_col: number }[],
+    edits: readonly XlsxCellEdit[],
+): number | undefined {
+    if (headers.length === 0 || edits.length === 0) return undefined;
+    const inside = (header: typeof headers[number], row: number, col: number): boolean =>
+        row >= header.first_row && row <= header.last_row && col >= header.first_col && col <= header.last_col;
+    // Columns past the widest header (at most ZZZ) hold no header cell.
+    let width = 0;
+    for (const { last_col } of headers) width = Math.max(width, last_col + 1);
+    const cells: { readonly row: number; readonly col: number }[] = [];
+    const hits = new Set<number>();
+    for (const { row, col } of edits) {
+        if (Number.isSafeInteger(row) && Number.isSafeInteger(col) && col >= 0) {
+            if (col < width) cells.push({ row, col });
+            continue;
+        }
+        // Not a cell the tree can index (the writer refuses it later): check it directly.
+        headers.forEach((header, index) => { if (inside(header, row, col)) hits.add(index); });
+    }
+    cells.sort((a, b) => a.row - b.row);
+    const tree = new Int32Array(width + 1);
+    const prefix = (col: number): number => {
+        let total = 0;
+        for (let i = Math.min(col, width - 1) + 1; i > 0; i -= i & -i) total += tree[i];
+        return total;
+    };
+    // Each header asks for (edits in its columns at rows <= last_row)
+    // minus (the same at rows < first_row).
+    const queries: { readonly row: number; readonly header: number; readonly sign: number }[] = [];
+    headers.forEach(({ first_row, last_row, first_col }, header) => {
+        if (first_col >= width) return;
+        queries.push({ row: first_row - 1, header, sign: -1 }, { row: last_row, header, sign: 1 });
+    });
+    queries.sort((a, b) => a.row - b.row);
+    const counts = new Float64Array(headers.length);
+    let next = 0;
+    for (const query of queries) {
+        for (; next < cells.length && cells[next].row <= query.row; next++) {
+            for (let i = cells[next].col + 1; i <= width; i += i & -i) tree[i] += 1;
+        }
+        const { first_col, last_col } = headers[query.header];
+        counts[query.header] += query.sign * (prefix(last_col) - prefix(first_col - 1));
+    }
+    const hit = counts.findIndex((count, index) => count > 0 || hits.has(index));
+    return hit === -1 ? undefined : hit;
 }
 
 /** Backward-compatible one-worksheet entry point. */
@@ -1493,67 +1853,200 @@ export function write_xlsx_cell_edits(
     return write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: sheet_index, edits }]);
 }
 
+const CALC_CHAIN_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships/calcChain',
+]);
+const CONTENT_TYPES_NAMESPACES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/package/2006/content-types',
+    'http://purl.oclc.org/ooxml/package/content-types',
+]);
+const WORKBOOK_RELS_PATH = '/xl/_rels/workbook.xml.rels';
+
 /**
- * Remove a part and every reference to it: the container entry, the content-type
- * override, and the workbook relationship.
- *
- * All three, because a package that still points at a part it no longer contains
- * is exactly the corruption the removal was meant to avoid — `cfb_del` is a
- * container operation and knows nothing about OOXML's reference graph.
- *
- * All three or none, for the same reason: every partial removal is its own broken
- * package, so the reference edits are computed before any is applied and a failure
- * to compute them abandons the removal entirely.
+ * A part name as OPC compares them: no leading slash, percent-escapes decoded,
+ * ASCII case folded. `/xl/CALCCHAIN.xml` and `calc%43hain.xml` (resolved) both
+ * name `xl/calcChain.xml`, and missing either left a reference to a deleted part.
  */
-function remove_part(zip: ZipPackage, part_path: string): void {
-    if (!zip.has(part_path)) return;
-    // Planned in full before anything is mutated, then committed in one go.
-    //
-    // Ordering alone cannot make this safe, because every order leaves *some*
-    // half-done package: delete first and the part is gone but still referenced;
-    // strip the override first and the part is still there, typed by the
-    // `<Default Extension="xml">` fallback rather than as a calc chain; strip the
-    // relationship first and it is an unreferenced orphan. Each of those is a
-    // package that says one thing and contains another, and the `catch` below would
-    // hide whichever one happened.
-    //
-    // Planning is what removes the middle: computing the two replacement texts
-    // touches nothing, so a throw there leaves the package exactly as it was, and
-    // the three writes that follow are assignments and a container delete with no
-    // parsing left to fail between them.
-    let planned: Array<() => void>;
+function part_name_key(name: string): string {
+    let decoded = name;
     try {
-        planned = plan_reference_removals(zip, part_path);
+        decoded = decodeURIComponent(name);
     } catch {
-        // calcChain is a pure recalculation cache. Leaving it in place costs a
-        // stale chain Excel rebuilds on the next calculation; failing the save
-        // would cost the user the edit they asked to keep. So the plan is
-        // abandoned whole, and the package goes out untouched and consistent.
-        return;
+        // A malformed escape is compared as written.
     }
-    for (const commit of planned) commit();
-    zip.remove(part_path);
+    return decoded.replace(/^\/+/, '').replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+const SPREADSHEETML_MAIN_NAMESPACES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/spreadsheetml/2006/main',
+    'http://purl.oclc.org/ooxml/spreadsheetml/main',
+]);
+
+/**
+ * Whether a part's root element is a SpreadsheetML `<calcChain>`. One pass
+ * over the prolog: whitespace, the declaration and other processing
+ * instructions, comments and a DOCTYPE are each skipped with a single search
+ * for their end, so a long comment or a whitespace run never rescans. A root in
+ * no namespace is accepted, since some writers omit it; another namespace is not.
+ */
+function is_calc_chain_root(bytes: Uint8Array): boolean {
+    let i = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+    const starts = (text: string): boolean => {
+        for (let j = 0; j < text.length; j++) if (bytes[i + j] !== text.charCodeAt(j)) return false;
+        return true;
+    };
+    while (i < bytes.length) {
+        const byte = bytes[i];
+        if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) {
+            i++;
+            continue;
+        }
+        if (byte !== 0x3c) return false;
+        let end: number;
+        if (starts('<?')) {
+            end = index_of_bytes(bytes, '?>', i + 2);
+            if (end === -1) return false;
+            i = end + 2;
+        } else if (starts('<!--')) {
+            end = index_of_bytes(bytes, '-->', i + 4);
+            if (end === -1) return false;
+            i = end + 3;
+        } else if (starts('<!DOCTYPE')) {
+            end = index_of_bytes(bytes, '>', i + 9);
+            if (end === -1) return false;
+            i = end + 1;
+        } else {
+            let quote = 0;
+            for (end = i + 1; end < bytes.length; end++) {
+                const b = bytes[end];
+                if (quote !== 0) {
+                    if (b === quote) quote = 0;
+                } else if (b === 0x22 || b === 0x27) {
+                    quote = b;
+                } else if (b === 0x3e) {
+                    break;
+                }
+            }
+            if (end >= bytes.length) return false;
+            const tag = utf8_text(bytes, i, end + 1);
+            const name = /^<([^\s/>]+)/.exec(tag)?.[1];
+            if (name === undefined || local_name(name) !== 'calcChain') return false;
+            const namespace = get_xml_attr(tag, namespace_attribute(qname_prefix(name)));
+            return namespace === null ? qname_prefix(name) === '' : SPREADSHEETML_MAIN_NAMESPACES.has(namespace);
+        }
+    }
+    return false;
 }
 
 /**
- * Work out how to drop every reference to `part_path`, without changing anything.
+ * Remove the calculation chain and every reference to it: the container entry,
+ * the content-type override, and the workbook relationship.
  *
- * Returns one thunk per part that needs rewriting; each captures its already-built
- * replacement text, so applying them cannot fail partway on a parse. A part with no
- * reference to remove contributes no thunk.
+ * The chain is found through the workbook's calcChain relationship, so one
+ * stored somewhere other than `xl/calcChain.xml` goes too; `xl/calcChain.xml`
+ * itself is still removed when no relationship names it. A relationship can
+ * point anywhere, so each part must have a `<calcChain>` root before it is
+ * deleted; anything else refuses the save rather than delete a real part.
+ *
+ * All three or none: every partial removal is its own broken package, so the
+ * reference edits are computed before any is applied. When they cannot be
+ * computed the removal is abandoned whole: a stale chain is a cache Excel
+ * rebuilds, and failing the save would cost the user the edit. So is a chain
+ * that some other relationship still names. When the edits can be computed,
+ * but a reference to a removed part would still remain, the save is refused.
  */
-function plan_reference_removals(
-    zip: ZipPackage,
-    part_path: string,
-): Array<() => void> {
-    const commits: Array<() => void> = [];
-    const plan = (path: string, stripped: string | null): void => {
-        if (stripped === null) return;
-        commits.push(() => { write_part_text(zip, path, stripped); });
+function remove_calculation_chain(zip: ZipPackage): void {
+    let rels_xml: string | null;
+    let types_xml: string | null;
+    let relationships;
+    try {
+        types_xml = read_part_text(zip, '/[Content_Types].xml');
+        rels_xml = read_part_text(zip, WORKBOOK_RELS_PATH);
+        relationships = rels_xml === null ? undefined : scan_relationships_document(rels_xml);
+    } catch {
+        return;
+    }
+    if (rels_xml !== null && relationships === undefined) return;
+
+    const wanted = new Set<string>([part_name_key('xl/calcChain.xml')]);
+    const by_relationship = new Set<string>();
+    for (const relationship of relationships?.relationships ?? []) {
+        const type = get_xml_attr(relationship.openTag, 'Type');
+        const target = get_xml_attr(relationship.openTag, 'Target');
+        if (type === null || !CALC_CHAIN_RELATIONSHIP_TYPES.has(type) || target === null) continue;
+        if (get_xml_attr(relationship.openTag, 'TargetMode') === 'External') continue;
+        const key = part_name_key(resolve_part_path(target));
+        wanted.add(key);
+        by_relationship.add(key);
+    }
+    const parts: string[] = [];
+    for (const name of zip.part_names()) {
+        if (!wanted.has(part_name_key(name))) continue;
+        const bytes = read_part_bytes(zip, `/${name}`);
+        if (bytes !== null && is_calc_chain_root(bytes)) {
+            parts.push(name);
+            continue;
+        }
+        // `xl/calcChain.xml` by name alone, holding something else: not ours
+        // to delete, and nothing says it is a chain.
+        if (!by_relationship.has(part_name_key(name))) continue;
+        throw new Error(
+            'Cannot save this workbook: its calculation chain relationship points at a part '
+            + 'that is not a calculation chain. Re-saving the file in Excel will normally fix it.',
+        );
+    }
+    if (parts.length === 0) return;
+    const removed = new Set(parts.map(part_name_key));
+    if (has_other_relationship_to(zip, rels_xml, removed)) return;
+
+    let stripped_types: string | null;
+    let stripped_rels: string | null;
+    try {
+        stripped_types = types_xml === null ? null : remove_namespaced_children(
+            types_xml,
+            'Types',
+            'Override',
+            CONTENT_TYPES_NAMESPACES,
+            (tag) => removed.has(part_name_key(get_xml_attr(tag, 'PartName') ?? '')),
+        );
+        stripped_rels = rels_xml === null ? null : relationships_removed(rels_xml, removed);
+    } catch {
+        return;
+    }
+    // A reference the removal could not strip (another namespace, say) would
+    // name a part the package no longer has.
+    const remaining = (xml: string | null, root: string, child: string, attribute: string,
+        key: (value: string) => string): boolean => {
+        if (xml === null) return false;
+        const bytes = Buffer.from(xml, 'utf8');
+        const found = find_first_element_by_local_name(bytes, root);
+        if (found === null) return false;
+        return direct_child_elements(bytes, found.element).some((element) => {
+            if (local_name(element.name) !== child) return false;
+            const open = opening_tag_text(bytes, element.element);
+            const value = get_xml_attr(open, attribute);
+            return value !== null && get_xml_attr(open, 'TargetMode') !== 'External'
+                && removed.has(key(value));
+        });
     };
-    plan('/[Content_Types].xml', content_type_override_removed(zip, part_path));
-    plan('/xl/_rels/workbook.xml.rels', workbook_relationship_removed(zip, part_path));
-    return commits;
+    if (
+        remaining(stripped_types, 'Types', 'Override', 'PartName', part_name_key)
+        || remaining(stripped_rels, 'Relationships', 'Relationship', 'Target',
+            (target) => part_name_key(resolve_part_path(target)))
+    ) {
+        throw new Error(
+            'Cannot save this workbook: a reference to its calculation chain could not be '
+            + 'removed safely. Re-saving the file in Excel will normally fix it.',
+        );
+    }
+    if (stripped_types !== null && stripped_types !== types_xml) {
+        write_part_text(zip, '/[Content_Types].xml', stripped_types);
+    }
+    if (stripped_rels !== null && stripped_rels !== rels_xml) {
+        write_part_text(zip, WORKBOOK_RELS_PATH, stripped_rels);
+    }
+    for (const name of parts) zip.remove(`/${name}`);
 }
 
 function local_name(name: string): string {
@@ -1588,12 +2081,15 @@ function remove_namespaced_children(
     if (root_namespace === null || !supported_namespaces.has(root_namespace)) {
         throw new Error(`Unsupported ${root_local_name} namespace`);
     }
+    // The root's declarations, read once: re-lexing a long root tag for every
+    // child that inherits from it was quadratic.
+    const root_declarations = namespace_declarations(root_open);
     const splices = direct_child_elements(bytes, root.element).flatMap((child) => {
         if (local_name(child.name) !== child_local_name) return [];
         const open = opening_tag_text(bytes, child.element);
-        const declaration = namespace_attribute(qname_prefix(child.name));
-        const child_namespace = get_xml_attr(open, declaration)
-            ?? get_xml_attr(root_open, declaration);
+        const prefix = qname_prefix(child.name);
+        const child_namespace = get_xml_attr(open, namespace_attribute(prefix))
+            ?? root_declarations.get(prefix) ?? null;
         if (child_namespace !== root_namespace || !wanted(open)) return [];
         return [{ start: child.element.start, end: child.element.end, text: '' }];
     });
@@ -1601,70 +2097,59 @@ function remove_namespaced_children(
 }
 
 /**
- * The text of `[Content_Types].xml` with a part's `<Override>` gone, or null when
- * there is nothing to change (no such part file, or no override naming it).
- *
- * Computes only -- see `remove_part`, which needs every reference edit to be known
- * good before any of them is applied.
- *
- * Located quote-aware, then removed by span. A `[^>]*` match cut the tag at a
- * legal `>` inside an earlier attribute value, so an `<Override>` carrying one
- * never matched at all and the package kept a content type naming a part it no
- * longer contains — exactly the inconsistency Excel offers to repair, and the one
- * this removal exists to prevent.
+ * Whether any relationship but the workbook's calcChain ones names a part in
+ * `removed`, in any `.rels` part of the package. Only the workbook's are
+ * stripped, so deleting the chain under any other would leave it dangling;
+ * the chain is kept instead, as when the removal cannot be computed. A `.rels`
+ * part that cannot be read or scanned counts as a reference.
  */
-function content_type_override_removed(
+function has_other_relationship_to(
     zip: ZipPackage,
-    part_name: string,
-): string | null {
-    const xml = read_part_text(zip, '/[Content_Types].xml');
-    if (!xml) return null;
-    const stripped = remove_namespaced_children(
-        xml,
-        'Types',
-        'Override',
-        new Set([
-            'http://schemas.openxmlformats.org/package/2006/content-types',
-            'http://purl.oclc.org/ooxml/package/content-types',
-        ]),
-        // `get_xml_attr` decodes, as in `worksheet_part_path`: an encoded spelling of the
-        // same part name is the same part, and missing it leaves an override for a
-        // part that is no longer in the package.
-        (tag) => get_xml_attr(tag, 'PartName') === part_name,
-    );
-    return stripped === xml ? null : stripped;
+    workbook_rels: string | null,
+    removed: ReadonlySet<string>,
+): boolean {
+    const workbook_key = part_name_key(WORKBOOK_RELS_PATH);
+    for (const name of zip.part_names()) {
+        const source = /^(.*?)_rels\/([^/]*)\.rels$/i.exec(name);
+        if (source === null || (source[1] !== '' && !source[1].endsWith('/'))) continue;
+        const is_workbook = part_name_key(name) === workbook_key;
+        let document;
+        try {
+            const xml = is_workbook ? workbook_rels : read_part_text(zip, `/${name}`);
+            document = xml === null ? undefined : scan_relationships_document(xml);
+        } catch {
+            return true;
+        }
+        if (document === undefined) return true;
+        for (const relationship of document.relationships) {
+            const target = get_xml_attr(relationship.openTag, 'Target');
+            if (target === null || get_xml_attr(relationship.openTag, 'TargetMode') === 'External') continue;
+            if (!removed.has(part_name_key(resolve_target(`${source[1]}${source[2]}`, target)))) continue;
+            const type = get_xml_attr(relationship.openTag, 'Type');
+            if (is_workbook && type !== null && CALC_CHAIN_RELATIONSHIP_TYPES.has(type)) continue;
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
- * The text of `xl/_rels/workbook.xml.rels` with the relationship targeting a part
- * gone, or null when there is nothing to change. Computes only, as above.
- *
- * Targets are matched after resolution, since the same part is spelled both
- * `calcChain.xml` (relative to `xl/`) and `/xl/calcChain.xml` in the wild.
+ * The workbook relationships part without its calcChain relationships to
+ * `removed`. Targets are matched after resolution, since the same part is
+ * spelled both `calcChain.xml` (relative to `xl/`) and `/xl/calcChain.xml` in
+ * the wild. Located quote-aware and removed by span; see
+ * `remove_namespaced_children`.
  */
-function workbook_relationship_removed(
-    zip: ZipPackage,
-    part_path: string,
-): string | null {
-    const xml = read_part_text(zip, '/xl/_rels/workbook.xml.rels');
-    if (!xml) return null;
-    const wanted = part_path.replace(/^\//, '');
-    // See `content_type_override_removed`: same quote-aware location, and a
-    // relationship left pointing at a deleted part is the other half of the same
-    // broken package.
+function relationships_removed(xml: string, removed: ReadonlySet<string>): string {
     const document = scan_relationships_document(xml);
     if (document === undefined) throw new Error('Malformed workbook relationships part');
     const bytes = Buffer.from(xml, 'utf8');
-    const stripped = utf8_text(apply_utf8_splices(bytes, document.relationships.flatMap(
-        (relationship) => {
-            const path = get_xml_attr(relationship.openTag, 'Target');
-            if (path === null || resolve_part_path(path) !== wanted) return [];
-            return [{
-                start: relationship.element.start,
-                end: relationship.element.end,
-                text: '',
-            }];
-        },
-    )));
-    return stripped === xml ? null : stripped;
+    return utf8_text(apply_utf8_splices(bytes, document.relationships.flatMap((relationship) => {
+        const type = get_xml_attr(relationship.openTag, 'Type');
+        if (type === null || !CALC_CHAIN_RELATIONSHIP_TYPES.has(type)) return [];
+        const target = get_xml_attr(relationship.openTag, 'Target');
+        if (target === null || get_xml_attr(relationship.openTag, 'TargetMode') === 'External') return [];
+        if (!removed.has(part_name_key(resolve_part_path(target)))) return [];
+        return [{ start: relationship.element.start, end: relationship.element.end, text: '' }];
+    })));
 }

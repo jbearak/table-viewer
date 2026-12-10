@@ -147,14 +147,16 @@ export function format_selection_tsv(
         if (next_row?.done) break;
         const abs_row = next_row ? next_row.value : selection.y! + r;
         const row = get_row(abs_row);
+        // The row's merges are found once, not once per copied cell.
+        const covered = row === undefined ? undefined : merge_index.row_lookup(abs_row);
         const cells: string[] = [];
         for (const source_column of selection.source_columns) {
-            if (row === undefined) {
+            if (row === undefined || covered === undefined) {
                 non_resident = true;
                 cells.push('');
                 continue;
             }
-            if (merge_index.is_covered(abs_row, source_column)) {
+            if (covered(source_column)) {
                 cells.push('');
                 continue;
             }

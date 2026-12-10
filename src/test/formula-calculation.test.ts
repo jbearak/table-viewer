@@ -103,6 +103,38 @@ describe('calculate_workbook_formulas', () => {
         })).toEqual([{ ...target(0, 1, 0), value: '7' }]);
     });
 
+    it('resolves a qualifier only to the sheet with the same name key', () => {
+        const source = workbook([
+            { name: 'Output', rows: [[], [
+                cell('0', { formula: "='Ｄata'![@Revenue]" }),
+                cell('0', { formula: '=DATA![@Revenue]' }),
+                cell('0', { formula: "='STRAßE'!A1" }),
+                cell('0', { formula: "='STRASSE'!A1" }),
+            ]] },
+            { name: 'Data', columnNames: ['Revenue'], rows: [[cell('Revenue', { rawType: 'string' })], [cell('1')]] },
+            { name: 'Ｄata', columnNames: ['Revenue'], rows: [[cell('Revenue', { rawType: 'string' })], [cell('2')]] },
+            { name: 'Straße', rows: [[cell('5')]] },
+        ]);
+        const values = calculate_workbook_formulas(source, {
+            edits: [],
+            targets: [0, 1, 2, 3].map((column) => target(0, 1, column)),
+        }).map((result) => result.value);
+        expect(values.slice(0, 3)).toEqual(['2', '1', '5']);
+        expect(values[3]).not.toBe('5');
+    });
+
+    it('matches Header Row names across Unicode normalization and case', () => {
+        // `[@Café]` typed with a combining accent names the composed header.
+        const source = workbook([{ name: 'Data', columnNames: ['Caf\u00e9'], rows: [
+            [cell('Caf\u00e9', { rawType: 'string' })],
+            [cell('4'), cell('0', { formula: '=[@Cafe\u0301]' }), cell('0', { formula: '=[@CAF\u00c9]' })],
+        ] }]);
+        expect(calculate_workbook_formulas(source, {
+            edits: [],
+            targets: [target(0, 1, 1), target(0, 1, 2)],
+        }).map((result) => result.value)).toEqual(['4', '4']);
+    });
+
     it('resolves both old and pending names during an unsaved column rename', () => {
         const source = workbook([{ name: 'Data', columnNames: ['Revenue', 'Formula'], rows: [
             [cell('Revenue', { rawType: 'string' }), cell('Formula', { rawType: 'string' })],

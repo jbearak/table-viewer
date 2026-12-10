@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
     format_selection_tsv,
     copy_truncation_message,
@@ -193,6 +193,26 @@ describe('format_selection_tsv', () => {
             true,
         );
         expect(out.text).toBe('merged\ta\n\tb');
+    });
+
+    it('finds each copied row\'s merges once, not once per cell', () => {
+        // 64 disjoint vertical merges, one per column, down rows 0..9.
+        const merges: MergeRange[] = Array.from({ length: 64 }, (_, col) => ({
+            startRow: 0, startCol: col, endRow: 9, endCol: col,
+        }));
+        const index = new MergeIndex(merges);
+        const lookups = vi.spyOn(index, 'row_lookup');
+        const covered = vi.spyOn(index, 'is_covered');
+        const columns = Array.from({ length: 64 }, (_, col) => col);
+        const grid = Object.fromEntries(Array.from({ length: 10 }, (_, r) => [r, columns.map((col) => cell(`${r}:${col}`))]));
+
+        const out = format_selection_tsv({ y: 0, height: 10, source_columns: columns }, loader(grid), index, true);
+
+        const lines = out.text.split('\n');
+        expect(lines[0]).toBe(columns.map((col) => `0:${col}`).join('\t'));
+        expect(lines.slice(1).every((line) => line === '\t'.repeat(63))).toBe(true);
+        expect(lookups).toHaveBeenCalledTimes(10);
+        expect(covered).not.toHaveBeenCalled();
     });
 
     it('blanks a covered cell reached via the rect x/y offset', () => {

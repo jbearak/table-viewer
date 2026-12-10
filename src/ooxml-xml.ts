@@ -38,6 +38,20 @@ function is_xml_whitespace(code: number): boolean {
 
 /** The start of an exact attribute's quoted value, or -1 when it is absent. */
 function attr_value_start(tag: string, attr: string): number {
+    return scan_attributes(tag, (name_start, name_end) =>
+        name_end - name_start === attr.length && tag.startsWith(attr, name_start));
+}
+
+/**
+ * Lex an opening tag's attributes in order, calling `visit` with each name's
+ * span and the start of its quoted value. Returns that value start for the
+ * first attribute `visit` accepts, or -1 when none is accepted before the
+ * tag ends or a value never closes.
+ */
+function scan_attributes(
+    tag: string,
+    visit: (name_start: number, name_end: number, value_start: number) => boolean,
+): number {
     if (tag.charCodeAt(0) !== 0x3c) return -1; // `<`
 
     let i = tag.charCodeAt(1) === 0x2f ? 2 : 1; // `/`
@@ -84,15 +98,33 @@ function attr_value_start(tag: string, attr: string): number {
             continue;
         }
         const value_start = i + 1;
-        if (
-            name_end - name_start === attr.length
-            && tag.startsWith(attr, name_start)
-        ) return value_start;
+        if (visit(name_start, name_end, value_start)) return value_start;
         const value_end = tag.indexOf(quote, value_start);
         if (value_end === -1) return -1;
         i = value_end + 1;
     }
     return -1;
+}
+
+/**
+ * Every namespace declaration on one opening tag, by prefix (`''` for the
+ * default namespace), read in one pass. Each value is what `get_attr` returns
+ * for that declaration: the first occurrence, decoded, or null when its
+ * value never closes.
+ */
+export function namespace_declarations(tag: string): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    scan_attributes(tag, (name_start, name_end, value_start) => {
+        const name = tag.slice(name_start, name_end);
+        const prefix = name === 'xmlns' ? ''
+            : name.startsWith('xmlns:') && name.length > 6 ? name.slice(6) : null;
+        if (prefix !== null && !out.has(prefix)) {
+            const end = tag.indexOf(tag[value_start - 1], value_start);
+            out.set(prefix, end === -1 ? null : decode_xml(tag.slice(value_start, end)));
+        }
+        return false;
+    });
+    return out;
 }
 
 /** Read one exact attribute name from an opening tag.
@@ -349,9 +381,12 @@ export function find_element_section(
     tag: string,
 ): { start: number; end: number; inner: string } | null {
     const open = `<${tag}`;
+    // Ranges computed once: rebuilding them per candidate made a part full of
+    // near-misses (`<cellXfsX/>` …) quadratic in its size.
+    const ranges = ignorable_ranges(xml, 0, xml.length);
     let pos = 0;
     while (true) {
-        const start = index_of_markup(xml, open, pos);
+        const start = index_of_markup_in(xml, open, pos, ranges);
         if (start === -1) return null;
         if (!is_tag_boundary(xml[start + open.length])) {
             pos = start + 1;
@@ -363,7 +398,7 @@ export function find_element_section(
             return { start, end: tag_end + 1, inner: '' };
         }
         const close = `</${tag}>`;
-        const close_pos = index_of_markup(xml, close, tag_end);
+        const close_pos = index_of_markup_in(xml, close, tag_end, ranges);
         if (close_pos === -1) return null;
         return {
             start,
@@ -496,4 +531,39 @@ export function encode_xml_attr(s: string): string {
             .replace(/\r/g, '&#13;')
             .replace(/\n/g, '&#10;'),
     );
+}
+
+/** A character XML cannot hold that ST_Xstring writes as `_xHHHH_`. */
+// eslint-disable-next-line no-control-regex
+const XSTRING_UNSAFE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/;
+// eslint-disable-next-line no-control-regex
+const XSTRING_UNSAFE_G = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+// A literal `_xHHHH` followed by `_`, or by a character about to be written
+// as an escape (whose own `_` would close the run).
+// eslint-disable-next-line no-control-regex
+const XSTRING_LITERAL_RUN_G = /_(?=x[0-9A-Fa-f]{4}(?:_|[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]))/g;
+const XSTRING_ESCAPE_G = /_x([0-9A-Fa-f]{4})_/g;
+
+/**
+ * Escape plain text for an ST_Xstring element (ECMA-376 Part 1, 22.9.2.19):
+ * the `<t>` of a shared, inline or rich string. A reader turns every
+ * `_xHHHH_` run back into one character, so the `_` that starts a literal
+ * run is written `_x005F_`, and a character XML forbids takes that form
+ * instead of being dropped. Applies before XML encoding, to element text only:
+ * attributes are not ST_Xstring and keep `strip_illegal_xml_chars`.
+ */
+export function escape_xstring(s: string): string {
+    // Unpaired surrogates have no escape; drop them first so the check below
+    // sees the text that will actually be written.
+    const text = s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+    if (text.indexOf('_') === -1 && !XSTRING_UNSAFE.test(text)) return text;
+    return text
+        .replace(XSTRING_LITERAL_RUN_G, '_x005F_')
+        .replace(XSTRING_UNSAFE_G, (c) => `_x${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}_`);
+}
+
+/** Expand ST_Xstring `_xHHHH_` escapes in already XML-decoded string text. */
+export function decode_xstring(s: string): string {
+    if (s.indexOf('_x') === -1) return s;
+    return s.replace(XSTRING_ESCAPE_G, (_whole, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }

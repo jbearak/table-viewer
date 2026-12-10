@@ -9,6 +9,10 @@ import {
     assert_safe_xlsx_formula_xml_bytes,
     create_workbook_budget,
     MAX_WORKBOOK_CELLS,
+    MAX_SHEET_COLUMNS,
+    MAX_SHEET_MERGES,
+    MAX_SHEET_ROWS,
+    assert_safe_merge_ranges,
     MAX_WORKBOOK_FORMULAS,
     type WorkbookBudget,
 } from './spreadsheet-safety';
@@ -44,6 +48,7 @@ import {
 } from './xlsx-rich-text';
 import { parse_relationships, rels_path_for_part, type OoxmlRelationship } from './ooxml-relationships';
 import {
+    find_sheet_index,
     workbook_a1_formula_references,
     structured_formula_references,
     translate_a1_formula,
@@ -54,9 +59,14 @@ import {
 // hyperlink parsers (and the writer) share the exact same scans.
 import {
     decode_xml,
+    decode_xstring,
+    find_element_section,
+    find_tag_end as find_text_tag_end,
     get_attr,
-    get_text,
+    ignorable_end as text_ignorable_end,
+    ignorable_ranges as text_ignorable_ranges,
     iter_elements,
+    iter_elements_markup,
 } from './ooxml-xml';
 import {
     element_content,
@@ -69,11 +79,19 @@ import {
     is_tag_boundary,
     live_tags,
     scan_rows,
+    too_many_children_message,
     utf8_text,
     worksheet_scan_input,
 } from './ooxml-worksheet-scan';
 import { worksheet_sheet_data_element } from './xlsx-cell-write';
-import { scan_worksheet_hyperlinks } from './xlsx-hyperlink-write';
+import {
+    namespaced_relationship_id,
+    opening_attributes,
+    scan_worksheet_hyperlinks,
+} from './xlsx-hyperlink-write';
+import { MergeIndex } from './webview/merge-index';
+import { sheet_name_key } from './sheet-name-key';
+import { charge_shared_formula_expansion } from './shared-formula-budget';
 
 // --- ZIP / Entry Access ---
 
@@ -132,6 +150,10 @@ function parse_sheet_rels(zip: ZipPackage): Map<string, string> {
 
     for (const [id, rel] of parse_relationships(xml)) {
         if (!rel.type.endsWith('/worksheet')) continue;
+        // An external target is a URI outside this package, never a worksheet
+        // part of it — reading `Target` as a package path showed (and edited)
+        // whatever part happened to sit at that path.
+        if (rel.external) continue;
         map.set(id, resolve_part_path(rel.target));
     }
 
@@ -149,10 +171,11 @@ function parse_sheet_rels(zip: ZipPackage): Map<string, string> {
  * looking at. Two found that way: the writer read both quote styles where
  * `get_attr` reads only `"…"`, so a legally single-quoted `name` gave the two a
  * different sheet count; and the writer skipped `<sheet>` tags inside comments
- * where `iter_elements` counts them. Neither disagreement is a bug in the writer's
- * half — it is the more nearly correct one — but "correct" is not the requirement
- * here. Indexing identically is, and sharing one enumeration is the only way to
- * have it hold for the next difference nobody thought of.
+ * where the reader counted them (both skip them now). Neither disagreement was a
+ * bug in the writer's half — it was the more nearly correct one — but "correct"
+ * is not the requirement here. Indexing identically is, and sharing one
+ * enumeration is the only way to have it hold for the next difference nobody
+ * thought of.
  */
 export interface WorksheetPartEntry {
     readonly name: string;
@@ -162,15 +185,97 @@ export interface WorksheetPartEntry {
 export function worksheet_part_entries_from_package(
     zip: ZipPackage,
 ): WorksheetPartEntry[] {
-    const rels = parse_sheet_rels(zip);
     const workbook_xml = get_entry_text(zip, '/xl/workbook.xml');
     if (!workbook_xml) return [];
-    // `parse_xlsx` drops a sheet whose relationship does not resolve *before*
-    // numbering the rest, so the filter belongs here too — see its own loop.
-    return parse_workbook_xml(workbook_xml).sheets.flatMap((sheet) => {
-        const path = rels.get(sheet.rId);
-        return path === undefined ? [] : [{ name: sheet.name, path }];
-    });
+    return resolve_worksheet_parts(zip, parse_workbook_xml(workbook_xml).sheets)
+        .map(({ entry, path }) => ({ name: entry.name, path }));
+}
+
+interface ResolvedWorksheet {
+    readonly entry: WorkbookSheetEntry;
+    readonly path: string;
+}
+
+/**
+ * The sheets that resolve to a worksheet part, in reader order — the one
+ * enumeration the reader and every writer number sheets by.
+ *
+ * A sheet whose relationship does not resolve is dropped *before* the rest are
+ * numbered. Two shapes are refused outright, before any worksheet is inflated:
+ *
+ * - Two sheets resolving to one part (the same relationship id, or two ids whose
+ *   targets name one part — part names compare ignoring ASCII case). Each sheet
+ *   inflated the part again, so 64 sheets over one 250 MiB part cost 16 GB, and
+ *   on save an edit to one alias was silently overwritten by the other's.
+ * - Two sheet names that collide under {@link sheet_name_key}. A formula's
+ *   `Name!A1` cannot say which of them it means.
+ */
+function resolve_worksheet_parts(
+    zip: ZipPackage,
+    sheets: readonly WorkbookSheetEntry[],
+): ResolvedWorksheet[] {
+    const names = new Map<string, string>();
+    for (const sheet of sheets) {
+        const key = sheet_name_key(sheet.name);
+        const other = names.get(key);
+        if (other !== undefined) {
+            const named = other === sheet.name
+                ? `"${other}"`
+                : `"${other}" and "${sheet.name}" (sheet names ignore case)`;
+            throw new Error(
+                `This workbook has two sheets named ${named}, so Table Viewer cannot open it safely.`,
+            );
+        }
+        names.set(key, sheet.name);
+    }
+    const rels = parse_sheet_rels(zip);
+    const owners = new Map<string, string>();
+    const resolved: ResolvedWorksheet[] = [];
+    for (const entry of sheets) {
+        const path = rels.get(entry.rId);
+        if (path === undefined) continue;
+        // The stored part this names, as ZIP lookup finds it: OPC folds ASCII
+        // case only, so `É.xml` and `é.xml` are two parts, not aliases.
+        const key = zip.find_part_name(path) ?? path.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+        const other = owners.get(key);
+        if (other !== undefined) {
+            throw new Error(
+                `Sheets "${other}" and "${entry.name}" point at the same worksheet part, `
+                + 'so Table Viewer cannot open this workbook safely.',
+            );
+        }
+        owners.set(key, entry.name);
+        resolved.push({ entry, path });
+    }
+    return resolved;
+}
+
+/**
+ * Refuse a part whose root element is namespace-prefixed (`<x:sst>`). This
+ * reader matches unprefixed element names only, so such a part read as no
+ * sheets or as blank cells rather than failing.
+ */
+function assert_unprefixed_root(xml: string, part: string): void {
+    const ranges = text_ignorable_ranges(xml, 0, xml.length);
+    let pos = 0;
+    while (true) {
+        const at = xml.indexOf('<', pos);
+        if (at === -1) return;
+        const skip_to = text_ignorable_end(ranges, at);
+        if (skip_to !== undefined) { pos = skip_to; continue; }
+        const next = xml[at + 1];
+        if (next === '!' || next === '?' || next === '/') { pos = at + 1; continue; }
+        let end = at + 1;
+        while (end < xml.length && !/[\s/>]/.test(xml[end])) end += 1;
+        if (xml.slice(at + 1, end).includes(':')) {
+            throw new Error(
+                `This workbook writes its ${part} part with a namespace prefix on every `
+                + 'element, which Table Viewer cannot read. Re-saving the file in Excel '
+                + 'will normally fix it.',
+            );
+        }
+        return;
+    }
 }
 
 export function worksheet_part_paths_from_package(
@@ -189,20 +294,60 @@ export function worksheet_part_paths(buffer: Uint8Array): string[] {
     return worksheet_part_paths_from_package(zip);
 }
 
-function parse_shared_strings(xml: string): ParsedXlsxString[] {
+/**
+ * The most `<si>` items a shared-strings part of `compressed_bytes` may hold:
+ * about a million, or beyond that one per compressed byte (xlkit's rule), and
+ * never more than there are cells to reference them. `<si/>` repeated millions
+ * of times deflates to almost nothing — 16M of them in a 122 KB file took
+ * +649 MB — while real distinct strings each cost more than a compressed byte.
+ */
+export function shared_string_allowance(compressed_bytes: number): number {
+    return Math.min(MAX_WORKBOOK_CELLS, Math.max(1 << 20, compressed_bytes));
+}
+
+function parse_shared_strings(xml: string, compressed_bytes: number): ParsedXlsxString[] {
+    assert_unprefixed_root(xml, 'shared strings');
+    const most = shared_string_allowance(compressed_bytes);
     const sst: ParsedXlsxString[] = [];
     iter_elements(xml, 'si', (_open, inner) => {
+        if (sst.length >= most) {
+            throw new Error(
+                `This workbook's shared strings list more than ${most.toLocaleString()} `
+                + 'entries, more than a file its size can hold, so Table Viewer cannot open it safely.',
+            );
+        }
         sst.push(parse_xlsx_string_item(inner));
     });
     return sst;
 }
 
 /**
+ * Excel's own ceiling on cell formats (and so on the fonts and number formats
+ * they can refer to). A styles part past it was not written by Excel, and
+ * `<xf/>` repeated millions of times deflates to nothing — 6M in 49 KB took
+ * +710 MB.
+ */
+export const MAX_STYLE_ELEMENTS = 65_490;
+
+export function style_element_counter(what: string): () => void {
+    let count = 0;
+    return () => {
+        count += 1;
+        if (count > MAX_STYLE_ELEMENTS) {
+            throw new Error(
+                `This workbook's styles list more than ${MAX_STYLE_ELEMENTS.toLocaleString()} `
+                + `${what}, more than Excel allows, so Table Viewer cannot open it safely.`,
+            );
+        }
+    };
+}
+
+/**
  * `xl/styles.xml` as this reader understands it.
  *
  * Exported for the writer, which used to parse the same part itself — quote-aware
- * and comment-aware where this scan is neither — and every difference between the
- * two was a cell stored under a format only one side agreed about. A commented-out
+ * and comment-aware where this scan then was neither — and every difference
+ * between the two was a cell stored under a format only one side agreed about. A commented-out
  * `<numFmt numFmtId="164" …/>` shadowing the live entry, or a legally
  * single-quoted `numFmtId='164'`, made a style a date here and a number there, so
  * a typed `2024-01-15` went in as the serial `45306` and that is what the grid
@@ -215,10 +360,15 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
     const xfs: XfEntry[] = [];
     const format_map = new Map<number, string>();
 
+    // Every section and entry is located skipping comments, CDATA and
+    // processing instructions: a commented-out `<numFmt>` or `<cellXfs>` read as
+    // live made a typed date a plain number on save.
     // Parse custom number formats
-    const num_fmts_section = get_text(xml, 'numFmts');
+    const num_fmts_section = find_element_section(xml, 'numFmts')?.inner;
     if (num_fmts_section) {
-        iter_elements(num_fmts_section, 'numFmt', (open_tag) => {
+        const count = style_element_counter('number formats');
+        iter_elements_markup(num_fmts_section, 'numFmt', (open_tag) => {
+            count();
             const id = get_attr(open_tag, 'numFmtId');
             const code = get_attr(open_tag, 'formatCode');
             if (id && code) {
@@ -228,9 +378,11 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
     }
 
     // Parse fonts
-    const fonts_section = get_text(xml, 'fonts');
+    const fonts_section = find_element_section(xml, 'fonts')?.inner;
     if (fonts_section) {
-        iter_elements(fonts_section, 'font', (_open, inner) => {
+        const count = style_element_counter('fonts');
+        iter_elements_markup(fonts_section, 'font', (_open, inner) => {
+            count();
             // <font> and <rPr> share the same property tags, so both go
             // through the one decoder in xlsx-rich-text.ts.
             const style = parse_font_properties(inner);
@@ -244,9 +396,11 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
     }
 
     // Parse cell style XFs (cellXfs)
-    const cell_xfs_section = get_text(xml, 'cellXfs');
+    const cell_xfs_section = find_element_section(xml, 'cellXfs')?.inner;
     if (cell_xfs_section) {
-        iter_elements(cell_xfs_section, 'xf', (open_tag) => {
+        const count = style_element_counter('cell formats');
+        iter_elements_markup(cell_xfs_section, 'xf', (open_tag) => {
+            count();
             const font_id = get_attr(open_tag, 'fontId');
             const num_fmt_id = get_attr(open_tag, 'numFmtId');
             xfs.push({
@@ -278,9 +432,30 @@ export function parse_workbook_xml(xml: string): {
     sheets: WorkbookSheetEntry[];
     datemode: DateMode;
 } {
+    assert_unprefixed_root(xml, 'workbook');
     const sheets: WorkbookSheetEntry[] = [];
 
-    iter_elements(xml, 'sheet', (open_tag) => {
+    // Namespace prefixes in scope for a `<sheet>`: the root's, then `<sheets>`'s,
+    // then its own. Only the live `<sheets>` section is read, and a `<sheet>`
+    // inside a comment, CDATA section or processing instruction is text — read as
+    // markup it was a phantom sheet that shifted every later sheet's index.
+    const root_bindings = new Map<string, string>();
+    const root_start = first_element_start(xml);
+    if (root_start !== -1) {
+        add_namespace_bindings(
+            root_bindings,
+            xml.substring(root_start, find_text_tag_end(xml, root_start) + 1),
+        );
+    }
+    const sheets_section = find_element_section(xml, 'sheets');
+    const sheets_bindings = new Map(root_bindings);
+    if (sheets_section !== null) {
+        add_namespace_bindings(
+            sheets_bindings,
+            xml.substring(sheets_section.start, find_text_tag_end(xml, sheets_section.start) + 1),
+        );
+    }
+    iter_elements_markup(sheets_section?.inner ?? xml, 'sheet', (open_tag) => {
         const name = get_attr(open_tag, 'name');
         // OOXML sheetId is stable for a worksheet within this workbook, including
         // rename and reorder, but is workbook-local. The edit session therefore
@@ -288,10 +463,11 @@ export function parse_workbook_xml(xml: string): {
         // an unrelated workbook that reuses the same sheetId has no persistent OOXML
         // workbook namespace available to distinguish it safely.
         const worksheetId = get_attr(open_tag, 'sheetId') ?? undefined;
-        // The relationship ID can be r:id or r:Id — try both
-        const rId = get_attr(open_tag, 'r:id') ?? get_attr(open_tag, 'r:Id') ?? '';
+        const rId = sheet_relationship_id(open_tag, sheets_bindings);
         if (name) {
             sheets.push({ name, rId, worksheetId });
+            // Here rather than after the scan, so reader and writer both stop at the limit.
+            assert_safe_sheet_count(sheets.length);
         }
     });
 
@@ -315,7 +491,7 @@ export function parse_workbook_xml(xml: string): {
 
     // Detect 1904 date system
     let datemode: DateMode = 0;
-    iter_elements(xml, 'workbookPr', (open_tag) => {
+    iter_elements_markup(xml, 'workbookPr', (open_tag) => {
         const d1904 = get_attr(open_tag, 'date1904');
         if (d1904 === '1' || d1904 === 'true') datemode = 1;
     });
@@ -323,24 +499,81 @@ export function parse_workbook_xml(xml: string): {
     return { sheets, datemode };
 }
 
+const OFFICE_RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const STRICT_OFFICE_RELATIONSHIPS_NS = 'http://purl.oclc.org/ooxml/officeDocument/relationships';
+
+/** Start of the document element, skipping the prolog, comments and PIs. */
+function first_element_start(xml: string): number {
+    const ranges = text_ignorable_ranges(xml, 0, xml.length);
+    let pos = 0;
+    while (true) {
+        const at = xml.indexOf('<', pos);
+        if (at === -1) return -1;
+        const skip_to = text_ignorable_end(ranges, at);
+        if (skip_to !== undefined) { pos = skip_to; continue; }
+        if (xml[at + 1] === '!' || xml[at + 1] === '/') { pos = at + 1; continue; }
+        return at;
+    }
+}
+
+function add_namespace_bindings(bindings: Map<string, string>, open_tag: string): void {
+    for (const attr of opening_attributes(open_tag)) {
+        if (attr.name === 'xmlns') bindings.set('', attr.value);
+        else if (attr.name.startsWith('xmlns:')) bindings.set(attr.name.slice(6), attr.value);
+    }
+}
+
+/**
+ * A `<sheet>`'s relationship id, found by the namespace its prefix is bound
+ * to. Reading the literal `r:id` sent an edit to another sheet when `r` was
+ * rebound to some other namespace and the real id sat under a second prefix.
+ * A file that uses `r:` without declaring it at all is read the old way.
+ */
+function sheet_relationship_id(open_tag: string, inherited: ReadonlyMap<string, string>): string {
+    // The sheet's own declarations over the inherited scope, without copying it:
+    // a copy per sheet cost sheets x root declarations.
+    const own = new Map<string, string>();
+    add_namespace_bindings(own, open_tag);
+    const bindings = { get: (prefix: string) => own.has(prefix) ? own.get(prefix) : inherited.get(prefix) };
+    const id = namespaced_relationship_id(open_tag, bindings);
+    if (id !== null) return id;
+    const r = bindings.get('r');
+    if (r === undefined) return get_attr(open_tag, 'r:id') ?? get_attr(open_tag, 'r:Id') ?? '';
+    if (r === OFFICE_RELATIONSHIPS_NS || r === STRICT_OFFICE_RELATIONSHIPS_NS) {
+        return get_attr(open_tag, 'r:Id') ?? '';
+    }
+    return '';
+}
+
 // --- Worksheet Parsing ---
 
+/** An A1 cell ref, letters in either case, as Excel reads `a1:c100`. */
 function parse_cell_ref(ref: string): { row: number; col: number } | null {
-    const match = ref.match(/^([A-Z]+)(\d+)$/);
+    const match = ref.match(/^([A-Za-z]+)(\d+)$/);
     if (!match) return null;
     return {
-        col: col_letter_to_index(match[1]),
+        col: col_letter_to_index(match[1].toUpperCase()),
         row: parseInt(match[2], 10) - 1,
     };
 }
 
-function iter_worksheet_elements(
+/** Optional probe used by tests to prove a missing close tag is searched for once. */
+export interface WorksheetElementScanDiagnostics {
+    close_searches: number;
+}
+
+export function iter_worksheet_elements(
     xml: Uint8Array,
     tag: string,
     callback: (tag_start: number, tag_end: number, inner_start: number, inner_end: number) => void,
+    diagnostics?: WorksheetElementScanDiagnostics,
 ): void {
     const open = `<${tag}`;
     let pos = 0;
+    // As in `iter_elements`: a close tag missing after one point is missing
+    // after every later one, so remembering that keeps a part full of unclosed
+    // elements from rescanning to its end for each — quadratic in its size.
+    let closes_exhausted = false;
     while (true) {
         const start = index_of_bytes(xml, open, pos);
         if (start === -1) return;
@@ -353,8 +586,10 @@ function iter_worksheet_elements(
             continue;
         }
         const close = `</${tag}>`;
+        if (closes_exhausted) { pos = tag_end + 1; continue; }
+        if (diagnostics) diagnostics.close_searches += 1;
         const close_pos = index_of_bytes(xml, close, tag_end);
-        if (close_pos === -1) { pos = tag_end + 1; continue; }
+        if (close_pos === -1) { closes_exhausted = true; pos = tag_end + 1; continue; }
         callback(start, tag_end + 1, tag_end + 1, close_pos);
         pos = close_pos + close.length;
     }
@@ -530,38 +765,37 @@ function parse_worksheet_core(
         rich_cache.set(key, rich ?? null);
         return rich;
     };
-    // Parse dimension and validate row/col limits early before materializing cells
-    const dim = parse_dimension(xml);
-    if (dim && dim.row_count > 0 && dim.col_count > 0) {
-        // Check row/col limits without mutating budget — full budget check happens after parsing
-        assert_safe_sheet_shape(
-            {
-                total_cells: 0,
-                total_formulas: 0,
-                total_formula_references: 0,
-                total_formula_ranges: 0,
-            },
-            dim.row_count,
-            dim.col_count,
-            0,
-        );
-    }
+    // The dimension only widens the sheet (trailing blank rows and columns stay
+    // visible). One past the sheet caps is ignored rather than refused: Excel
+    // opens such files, and the cells present still decide the extent, so a
+    // cell past the caps is refused below.
+    const declared_dim = parse_dimension(xml);
+    const dim = declared_dim
+        && Number.isSafeInteger(declared_dim.row_count)
+        && Number.isSafeInteger(declared_dim.col_count)
+        && declared_dim.row_count <= MAX_SHEET_ROWS
+        && declared_dim.col_count <= MAX_SHEET_COLUMNS
+        ? declared_dim
+        : null;
 
     // Parse merge cells
     const merges: MergeRange[] = [];
     const merge_cells_bytes = get_worksheet_text(xml, 'mergeCells');
     if (merge_cells_bytes && merge_cells_bytes.length > 0) {
         const merge_cells_section = utf8_text(merge_cells_bytes);
+        // Counted as enumerated, readable or not, as the writer counts them:
+        // duplicates of one ref each allocated a range before any cap check.
+        let merge_tags = 0;
         iter_elements(merge_cells_section, 'mergeCell', (open_tag) => {
+            if (++merge_tags > MAX_SHEET_MERGES) {
+                throw new Error(too_many_children_message('mergeCell', MAX_SHEET_MERGES));
+            }
             const ref = get_attr(open_tag, 'ref');
             if (!ref) return;
             const range = parse_merge_range(ref);
             if (range) merges.push(range);
         });
     }
-
-    // Build merged cells set — deferred until after safety validation
-    const merged_cells = new Set<string>();
 
     // Parse cells
     const cells = new Map<string, CellData>();
@@ -584,6 +818,7 @@ function parse_worksheet_core(
             { readonly row: number; readonly col: number; readonly text: string }
         >();
         let shared_master_count = 0;
+        const shared_follower_counts = new Map<string, number>();
         // Followers contain no formula text, so collect their masters before the
         // normal cell pass. Avoid doubling the cell scan for worksheets without a
         // live shared formula; large sheets commonly contain the word "shared" in
@@ -617,6 +852,13 @@ function parse_worksheet_core(
                     const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
                     const reference = get_tag_attr(xml, formula.start, formula.inner_start, 'ref');
                     const shared_index = get_tag_attr(xml, formula.start, formula.inner_start, 'si');
+                    if (type === 'shared' && reference === null && shared_index !== null) {
+                        shared_follower_counts.set(
+                            shared_index,
+                            (shared_follower_counts.get(shared_index) ?? 0) + 1,
+                        );
+                        return;
+                    }
                     if (type !== 'shared' || reference === null || shared_index === null) return;
                     if (formula.inner_end > formula.inner_start) shared_master_count += 1;
                     if (shared_master_count > MAX_WORKBOOK_FORMULAS) {
@@ -639,6 +881,14 @@ function parse_worksheet_core(
                     }
                 },
             });
+            // Every follower translates its master's text, so charge the
+            // product before the cell pass below does any of that work.
+            let expansion = 0;
+            for (const [shared_index, followers] of shared_follower_counts) {
+                const master = shared_formulas.get(shared_index);
+                if (master) expansion += master.text.length * followers;
+            }
+            charge_shared_formula_expansion(budget, expansion);
         }
         const live_cell_starts: number[] = [];
         const physical_rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
@@ -744,8 +994,9 @@ function parse_worksheet_core(
                     formatted = raw !== null ? String(raw) : '';
                     rawType = 'error';
                 } else if (t === 'str') {
-                    // Inline formula string result
-                    raw = v_bytes !== null ? decode_xml(utf8_text(v_bytes)) : null;
+                    // Inline formula string result: an ST_Xstring, escaped
+                    // as shared and inline string text is.
+                    raw = v_bytes !== null ? decode_xstring(decode_xml(utf8_text(v_bytes))) : null;
                     formatted = raw !== null ? String(raw) : '';
                 } else if (t === 'inlineStr') {
                     // Inline string — same rich-run parsing as shared strings.
@@ -830,9 +1081,7 @@ function parse_worksheet_core(
                         for (const reference of structured_formula_references(formula_text)) {
                             const source_sheet_index = reference.sheetName === undefined
                                 ? sheet_index
-                                : sheet_names.findIndex((name) => name.localeCompare(
-                                    reference.sheetName!, undefined, { sensitivity: 'accent' },
-                                ) === 0);
+                                : find_sheet_index(sheet_names, reference.sheetName);
                             if (source_sheet_index < 0) continue;
                             let name_index = structured_formula_name_indices.get(
                                 reference.columnName,
@@ -980,19 +1229,37 @@ function parse_worksheet_core(
     // A dimension alone does not create rows, but numbered blank `<row>` elements
     // do. Columns still follow the dimension when a cell-free sheet declares one.
     const has_physical_rows = cells.size > 0 || max_row > 0;
-    const row_count = !has_physical_rows
+    let row_count = !has_physical_rows
         ? 0
         : dim && dim.row_count > 0 ? Math.max(dim.row_count, max_row) : max_row;
-    const col_count = !has_physical_rows
+    let col_count = !has_physical_rows
         ? 0
         : dim && dim.col_count > 0 ? Math.max(dim.col_count, max_col) : max_col;
+    // A dimension that would spend the rest of the workbook's cell budget is
+    // treated like one past the caps: the cells present decide the extent.
+    if (
+        (row_count > max_row || col_count > max_col)
+        && budget.total_cells + row_count * col_count > MAX_WORKBOOK_CELLS
+    ) {
+        row_count = max_row;
+        col_count = max_col;
+    }
 
-    // Validate final shape (catches cells beyond dimension and merge count)
+    // Validate final shape (catches cells beyond the caps and merge count)
     assert_safe_sheet_shape(budget, row_count, col_count, merges.length);
 
-    // Expand merges into merged_cells set, clamping to validated bounds
+    // Clamp merges to the validated bounds. They stay ranges: covered cells
+    // are answered by a range lookup, never expanded one by one.
     const normalized_merges: MergeRange[] = [];
+    // Some generators write a `<mergeCell>` twice. An exact duplicate covers
+    // nothing new, so it is dropped here, before the overlap check, and the
+    // grid's index and the writer's follower check (which tolerates repeats)
+    // see the same coverage. Ranges that overlap only in part still refuse.
+    const seen_merges = new Set<string>();
     for (const m of merges) {
+        const key = `${m.startRow}:${m.startCol}:${m.endRow}:${m.endCol}`;
+        if (seen_merges.has(key)) continue;
+        seen_merges.add(key);
         if (m.startRow >= row_count || m.startCol >= col_count) continue;
         if (m.startRow > m.endRow || m.startCol > m.endCol) continue;
         if (m.endRow < 0 || m.endCol < 0) continue;
@@ -1004,13 +1271,9 @@ function parse_worksheet_core(
         if (sr > er || sc > ec) continue;
 
         normalized_merges.push({ startRow: sr, startCol: sc, endRow: er, endCol: ec });
-        for (let r = sr; r <= er; r++) {
-            for (let c = sc; c <= ec; c++) {
-                if (r === sr && c === sc) continue;
-                merged_cells.add(`${r}:${c}`);
-            }
-        }
     }
+    assert_safe_merge_ranges(budget, normalized_merges);
+    const merged_cells = new MergeIndex(normalized_merges);
 
     return {
         cells,
@@ -1029,13 +1292,15 @@ function parse_worksheet_core(
 // --- Merge Range / Column Helpers ---
 
 function parse_merge_range(range_str: string): MergeRange | null {
-    const match = range_str.match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/);
+    // Cell references are case-insensitive; the writer reads `a1:b1` as a
+    // merge, so the grid must too or it shows a follower the save refuses.
+    const match = range_str.match(/^([A-Za-z]+)(\d+):([A-Za-z]+)(\d+)$/);
     if (!match) return null;
 
     return {
-        startCol: col_letter_to_index(match[1]),
+        startCol: col_letter_to_index(match[1].toUpperCase()),
         startRow: parseInt(match[2], 10) - 1,
-        endCol: col_letter_to_index(match[3]),
+        endCol: col_letter_to_index(match[3].toUpperCase()),
         endRow: parseInt(match[4], 10) - 1,
     };
 }
@@ -1060,8 +1325,7 @@ function col_letter_to_index(letters: string): number {
  */
 interface OpenedXlsxWorkbook {
     zip: ZipPackage;
-    sheet_entries: WorkbookSheetEntry[];
-    rels: Map<string, string>;
+    present_entries: ResolvedWorksheet[];
     sst: ParsedXlsxString[];
     fonts: FontEntry[];
     xfs: XfEntry[];
@@ -1085,11 +1349,13 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
     const { sheets: sheet_entries, datemode } = parse_workbook_xml(workbook_xml);
     assert_safe_sheet_count(sheet_entries.length);
 
-    const rels = parse_sheet_rels(zip);
+    const present_entries = resolve_worksheet_parts(zip, sheet_entries);
 
     // Parse shared strings (may be absent for workbooks with no string cells)
     const sst_xml = get_entry_text(zip, '/xl/sharedStrings.xml');
-    const sst = sst_xml ? parse_shared_strings(sst_xml) : [];
+    const sst = sst_xml
+        ? parse_shared_strings(sst_xml, zip.compressed_size('/xl/sharedStrings.xml') ?? 0)
+        : [];
 
     // Parse styles
     const styles_xml = get_entry_text(zip, '/xl/styles.xml');
@@ -1099,7 +1365,7 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
 
     const budget = create_workbook_budget();
 
-    return { zip, sheet_entries, rels, sst, fonts, xfs, format_map, datemode, budget };
+    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget };
 }
 
 /** Read and parse one worksheet's own `.rels` part (hyperlink targets live
@@ -1113,17 +1379,13 @@ function worksheet_rels(
 }
 
 export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookData; warnings: string[] }> {
-    const { zip, sheet_entries, rels, sst, fonts, xfs, format_map, datemode, budget } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget } =
         open_xlsx_workbook(buffer);
 
     // Parse each worksheet
     const sheets: SheetData[] = [];
     const workings: WorksheetWorking[] = [];
 
-    const present_entries = sheet_entries.flatMap((entry) => {
-        const path = rels.get(entry.rId);
-        return path === undefined ? [] : [{ entry, path }];
-    });
     const sheet_names = present_entries.map(({ entry }) => entry.name);
 
     for (let sheet_index = 0; sheet_index < present_entries.length; sheet_index += 1) {
@@ -1185,16 +1447,14 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
  * directly, eliminating the transient 2x representation peak (Task A7).
  */
 export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<StreamingWorkbook> {
-    const { zip, sheet_entries, rels, sst, fonts, xfs, format_map, datemode, budget } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget } =
         open_xlsx_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
-    const workings: WorksheetWorking[] = [];
+    // Computed per sheet rather than over a list of every sheet's working set,
+    // so each sheet's cells and merges are released once its store is filled.
+    let has_formatting = false;
 
-    const present_entries = sheet_entries.flatMap((entry) => {
-        const path = rels.get(entry.rId);
-        return path === undefined ? [] : [{ entry, path }];
-    });
     const sheet_names = present_entries.map(({ entry }) => entry.name);
 
     for (let sheet_index = 0; sheet_index < present_entries.length; sheet_index += 1) {
@@ -1217,7 +1477,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
             worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
         );
-        workings.push(working);
+        has_formatting ||= working_has_formatting([working]);
         sheets.push(make_streaming_sheet(
             entry.name,
             working,
@@ -1233,5 +1493,5 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         ));
     }
 
-    return { sheets, hasFormatting: working_has_formatting(workings), warnings: [] };
+    return { sheets, hasFormatting: has_formatting, warnings: [] };
 }

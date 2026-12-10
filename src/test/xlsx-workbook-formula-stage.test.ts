@@ -509,6 +509,39 @@ describe('workbook formula stage: shared formula groups', () => {
         expect(text).toContain('<c r="B3"><f>A3*2</f><v>1</v></c>');
     });
 
+    it('charges follower translation before translating, for groups that stay shared too', () => {
+        // 4,100 followers of an 8,200-character master: 33.6 Mi characters,
+        // past the 32 Mi expansion budget. Data keeps its places, so before
+        // the charge every follower was translated and the group kept, unchecked.
+        const rows = 4_100;
+        const cells: Record<string, string> = {
+            B1: `<f t="shared" ref="B1:B${rows}" si="0">A1&amp;"${'x'.repeat(8_200)}"</f><v>1</v>`,
+        };
+        for (let row = 2; row <= rows; row += 1) cells[`B${row}`] = '<f t="shared" si="0"/><v>1</v>';
+        expect(() => stage({
+            sheets: [
+                { name: 'Data', xml: grid(rows, 1, cells), rows, columns: 2 },
+                { name: 'Other', xml: grid(5, 1), rows: 5, columns: 1, rowLayout: (layout) => ok(delete_rows(layout, [source(2)], () => 0)) },
+            ],
+        })).toThrow(/expand to too much formula text/);
+    });
+
+    it('charges cells that carry a ref but are not the chosen master, as translation treats them', () => {
+        // Every cell claims to be a master of si 0; the last one, with 8,200
+        // characters, is the master the rest are translated from. Counting
+        // only cells without a ref charged none of the 4,099 others.
+        const rows = 4_100;
+        const cells: Record<string, string> = {};
+        for (let row = 1; row < rows; row += 1) cells[`B${row}`] = `<f t="shared" ref="B${row}" si="0">1</f><v>1</v>`;
+        cells[`B${rows}`] = `<f t="shared" ref="B${rows}" si="0">A${rows}&amp;"${'x'.repeat(8_200)}"</f><v>1</v>`;
+        expect(() => stage({
+            sheets: [
+                { name: 'Data', xml: grid(rows, 1, cells), rows, columns: 2 },
+                { name: 'Other', xml: grid(5, 1), rows: 5, columns: 1, rowLayout: (layout) => ok(delete_rows(layout, [source(2)], () => 0)) },
+            ],
+        })).toThrow(/expand to too much formula text/);
+    });
+
     it('refuses unsharing past the per-save cap', () => {
         const run: Run = {
             sheets: [{

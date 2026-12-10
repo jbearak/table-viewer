@@ -63,7 +63,15 @@ import { parse_workbook_xml } from '../parse-xlsx';
 import { appended_rows } from '../pending-changes';
 import { source_column_layout, source_row_layout } from '../worksheet-layout';
 import { apply_utf8_splices, encode_xml } from '../xlsx-cell-write';
-import { formula_reference_tokens, translate_a1_formula, type FormulaReferenceIssue } from '../xlsx-formula';
+import {
+    find_sheet_index_by,
+    formula_reference_tokens,
+    translate_a1_formula,
+    type FormulaReferenceIssue,
+} from '../xlsx-formula';
+import { sheet_name_key } from '../sheet-name-key';
+import { charge_shared_formula_expansion } from '../shared-formula-budget';
+import { create_workbook_budget } from '../spreadsheet-safety';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
 import { formula_targets, type FormulaTargets, type StructuralFormulaLocation } from '../xlsx-structural-support';
 import { worksheet_cell_set_map, type WorksheetRestructureResult } from './worksheet-structure';
@@ -322,6 +330,8 @@ class Stage {
     readonly split: RuleSplitWorkbook;
     readonly any_live_change: boolean;
     readonly budget: Budget = { followers: 0, bytes: 0, exceeded: false };
+    /** Follower translation across the save, charged as the reader charges it. */
+    readonly expansion_budget = create_workbook_budget();
 
     constructor(readonly request: WorkbookFormulaStageRequest) {
         this.split = rule_split_workbook(request.worksheets);
@@ -439,14 +449,25 @@ class Stage {
             const old_position = (cell: FormulaCell) => old_of.get(`${cell.row}:${cell.column}`) ?? { row: cell.row, column: cell.column };
             const where = (cell: FormulaCell): WorkbookFormulaLocation =>
                 ({ kind: 'cell', worksheet: name, cell: cell_label(cell.row, cell.column) });
+            const is_master = (cell: FormulaCell): boolean => {
+                const old = old_position(cell);
+                return cell.ref !== null && old.row === master.row && old.column === master.column;
+            };
+
+            // Every surviving cell but the master is translated below, whether
+            // the group then stays shared or is unshared, so master length x
+            // those cells is charged first. A cell that carries a `ref` but is
+            // not the chosen master is translated too, so it is charged too.
+            let translated = 0;
+            for (const cell of cells) if (!is_master(cell)) translated += 1;
+            charge_shared_formula_expansion(this.expansion_budget, master.text.length * translated);
 
             // What each surviving cell evaluated, and its rendering.
             const evaluated: { cell: FormulaCell; text: string; rendered: string }[] = [];
             let renderable = true;
             for (const cell of cells) {
                 const old = old_position(cell);
-                const is_master = cell.ref !== null && old.row === master.row && old.column === master.column;
-                const text = is_master
+                const text = is_master(cell)
                     ? master.text
                     : translate_a1_formula(master.text, old.row - master.row, old.column - master.column);
                 const rendered = this.render(`=${text}`, index, where(cell));
@@ -809,8 +830,7 @@ class Stage {
             const local_name_text = local === null || !/^\d+$/.test(local) ? undefined : sheets[Number(local)]?.name;
             const local_index = local_name_text === undefined
                 ? -1
-                : this.request.worksheets.findIndex((worksheet) => worksheet.name.localeCompare(
-                    local_name_text, undefined, { sensitivity: 'accent' }) === 0);
+                : find_sheet_index_by(this.request.worksheets, local_name_text, (worksheet) => worksheet.name);
             const location: WorkbookFormulaLocation = { kind: 'defined-name', name };
             if (local_index < 0) {
                 const lex = formula_reference_tokens(`=${text}`);
@@ -858,7 +878,7 @@ class Stage {
             if (worksheet.restructured !== undefined) affected.add(index);
         });
         if (affected.size === 0) return;
-        const name_targets = names.map((name) => ({ key: name.name.toLowerCase(), targets: formula_targets(name.text) }));
+        const name_targets = names.map((name) => ({ key: sheet_name_key(name.name), targets: formula_targets(name.text) }));
         const summaries = formulas.map((cells) => {
             const sheets = new Set<string>();
             const identifiers = new Set<string>();
@@ -873,7 +893,7 @@ class Stage {
             return { sheets, identifiers, every };
         });
         for (;;) {
-            const affected_names = new Set([...affected].map((index) => worksheets[index].name.toLowerCase()));
+            const affected_names = new Set([...affected].map((index) => sheet_name_key(worksheets[index].name)));
             // Names that may read an affected worksheet, closed over names that use them.
             const reading = new Set<string>();
             for (const { key, targets } of name_targets) {

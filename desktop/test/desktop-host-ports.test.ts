@@ -48,3 +48,25 @@ describe.skipIf(process.platform === 'win32')('node_file_system_port on special 
         expect(Buffer.from(await node_file_system_port.read_file(resource(link))).toString()).toBe('a,b\n1,2\n');
     });
 });
+
+describe.skipIf(process.platform === 'win32')('node_file_system_port saves', () => {
+    it('replaces the file atomically and keeps a symlink pointing at it', async () => {
+        const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tv-save-')));
+        try {
+            const file = path.join(dir, 'real.csv');
+            const link = path.join(dir, 'link.csv');
+            fs.writeFileSync(file, 'old');
+            fs.symlinkSync(file, link);
+            const inode = fs.statSync(file).ino;
+
+            await node_file_system_port.write_file(resource(link), Buffer.from('new'));
+
+            expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+            expect(fs.readFileSync(file, 'utf8')).toBe('new');
+            expect(fs.statSync(file).ino).not.toBe(inode);
+            expect(fs.readdirSync(dir).sort()).toEqual(['link.csv', 'real.csv']);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});

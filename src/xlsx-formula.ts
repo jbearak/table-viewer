@@ -1,9 +1,48 @@
+import { header_name_key, sheet_name_key } from './sheet-name-key';
+
 /** Excel worksheet bounds used when translating relative A1 references. */
 const MAX_COLUMN = 16_384;
 const MAX_ROW = 1_048_576;
 
 /** Display text when an XLSX formula has no trustworthy cached result. */
 export const UNKNOWN_XLSX_FORMULA_RESULT = '??';
+
+interface SheetNameIndex {
+    readonly length: number;
+    readonly byKey: ReadonlyMap<string, number>;
+}
+
+const sheet_name_indexes = new WeakMap<readonly unknown[], SheetNameIndex>();
+
+/**
+ * Index into `sheets` of the sheet whose {@link sheet_name_key} equals
+ * `name`'s, or -1. The first of two colliding names wins, as `findIndex` did.
+ * The key map is built once per array and cached on its identity, so a caller
+ * resolving many references passes the same array each time. A sheet list is
+ * never changed in place once built; a changed length rebuilds the map anyway.
+ */
+export function find_sheet_index_by<T>(
+    sheets: readonly T[],
+    name: string,
+    name_of: (sheet: T) => string,
+): number {
+    let index = sheet_name_indexes.get(sheets);
+    if (index === undefined || index.length !== sheets.length) {
+        const by_key = new Map<string, number>();
+        sheets.forEach((sheet, position) => {
+            const key = sheet_name_key(name_of(sheet));
+            if (!by_key.has(key)) by_key.set(key, position);
+        });
+        index = { length: sheets.length, byKey: by_key };
+        sheet_name_indexes.set(sheets, index);
+    }
+    return index.byKey.get(sheet_name_key(name)) ?? -1;
+}
+
+/** {@link find_sheet_index_by} over a list of sheet names. */
+export function find_sheet_index(sheet_names: readonly string[], name: string): number {
+    return find_sheet_index_by(sheet_names, name, (sheet_name) => sheet_name);
+}
 
 /** Whether text entered into an XLSX cell denotes a formula. */
 export function is_xlsx_formula_text(value: string): boolean {
@@ -268,6 +307,7 @@ export function retarget_renamed_structured_formula(
     renames: readonly StructuredFormulaColumnRename[],
 ): string {
     if (renames.length === 0) return formula;
+    const rename_keys = renames.map((rename) => header_name_key(rename.oldName));
     let out = '';
     let index = 0;
     let bracket_depth = 0;
@@ -325,13 +365,10 @@ export function retarget_renamed_structured_formula(
         const ref = parsed.reference;
         const source_sheet = ref.sheetName === undefined
             ? formula_sheet_index
-            : sheet_names.findIndex((name) => name.localeCompare(
-                ref.sheetName!, undefined, { sensitivity: 'accent' },
-            ) === 0);
-        const rename = renames.find((candidate) => candidate.sheetIndex === source_sheet
-            && candidate.oldName.localeCompare(
-                ref.columnName, undefined, { sensitivity: 'accent' },
-            ) === 0);
+            : find_sheet_index(sheet_names, ref.sheetName);
+        const column_key = header_name_key(ref.columnName);
+        const rename = renames.find((candidate, position) => candidate.sheetIndex === source_sheet
+            && rename_keys[position] === column_key);
         if (!rename) {
             out += formula.slice(index, index + parsed.length);
             index += parsed.length;
@@ -1070,7 +1107,7 @@ function lexed_reference_at(formula: string, offset: number): LexedReference | u
 }
 
 function same_sheet_name(left: string, right: string): boolean {
-    return left.localeCompare(right, undefined, { sensitivity: 'accent' }) === 0;
+    return sheet_name_key(left) === sheet_name_key(right);
 }
 
 /** Start of the range-operator operand that ends just before `colon`. */
@@ -1385,9 +1422,7 @@ export function local_a1_formula_references(
     return a1_formula_references(formula).flatMap((reference) => {
         if (
             reference.sheetName !== undefined
-            && reference.sheetName.localeCompare(sheet_name, undefined, {
-                sensitivity: 'accent',
-            }) !== 0
+            && !same_sheet_name(reference.sheetName, sheet_name)
         ) return [];
         return [{
             firstRow: reference.firstRow,
@@ -1571,11 +1606,7 @@ function retarget_moved_a1_formula_with_map(
         }
         const source_sheet_index = parsed.reference.sheetName === undefined
             ? formula_sheet_index
-            : sheet_names.findIndex((name) => name.localeCompare(
-                parsed.reference.sheetName!,
-                undefined,
-                { sensitivity: 'accent' },
-            ) === 0);
+            : find_sheet_index(sheet_names, parsed.reference.sheetName);
         const token = formula.slice(index, index + parsed.length);
         out += source_sheet_index < 0
             ? token
@@ -1643,11 +1674,7 @@ export function workbook_a1_formula_references(
     return a1_formula_references(formula).flatMap((reference) => {
         const source_sheet_index = reference.sheetName === undefined
             ? formula_sheet_index
-            : sheet_names.findIndex((name) => name.localeCompare(
-                reference.sheetName!,
-                undefined,
-                { sensitivity: 'accent' },
-            ) === 0);
+            : find_sheet_index(sheet_names, reference.sheetName);
         if (source_sheet_index < 0 || source_sheet_index >= sheet_names.length) return [];
         return [{
             sourceSheetIndex: source_sheet_index,

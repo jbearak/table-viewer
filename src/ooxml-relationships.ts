@@ -6,7 +6,7 @@
  * their own scan because they also resolve targets against the package root.
  */
 
-import { get_attr } from './ooxml-xml';
+import { get_attr, namespace_declarations } from './ooxml-xml';
 import {
     direct_child_elements,
     find_first_element_by_local_name,
@@ -18,6 +18,15 @@ export const TRANSITIONAL_PACKAGE_RELATIONSHIPS_NS
     = 'http://schemas.openxmlformats.org/package/2006/relationships';
 export const STRICT_PACKAGE_RELATIONSHIPS_NS
     = 'http://purl.oclc.org/ooxml/package/relationships';
+
+/**
+ * The most children a `.rels` part may hold. A small compressed part can
+ * expand into millions of elements, each a span kept by the scan, so the scan
+ * stops past this and refuses. A sheet at Excel's 65,530-hyperlink limit,
+ * each link with its own relationship, still leaves room for as many others
+ * (drawings, tables, form controls).
+ */
+export const MAX_PART_RELATIONSHIPS = 131_072;
 
 export interface OoxmlRelationship {
     readonly type: string;
@@ -68,12 +77,22 @@ export function scan_relationships_document(
     const root_namespace = declared_root_namespace
         ?? (qname_prefix(root.name) === '' ? TRANSITIONAL_PACKAGE_RELATIONSHIPS_NS : null);
     if (!supported_relationships_namespace(root_namespace)) return undefined;
-    const relationships = direct_child_elements(bytes, root.element).flatMap((child) => {
+    // The root's declarations, read once: re-lexing a long root tag for every
+    // child that inherits from it made the scan quadratic.
+    const root_bindings = namespace_declarations(root_open);
+    const children = direct_child_elements(bytes, root.element, MAX_PART_RELATIONSHIPS);
+    if (children.length > MAX_PART_RELATIONSHIPS) {
+        throw new Error(
+            `This workbook has a relationships part with more than ${MAX_PART_RELATIONSHIPS.toLocaleString('en-US')} `
+            + 'relationships, more than Table Viewer can handle safely.',
+        );
+    }
+    const relationships = children.flatMap((child) => {
         if (child.name.slice(child.name.lastIndexOf(':') + 1) !== 'Relationship') return [];
         const open = opening_tag_text(bytes, child.element);
-        const attribute = namespace_attribute(qname_prefix(child.name));
-        const namespace = get_attr(open, attribute)
-            ?? get_attr(root_open, attribute)
+        const prefix = qname_prefix(child.name);
+        const namespace = get_attr(open, namespace_attribute(prefix))
+            ?? root_bindings.get(prefix)
             ?? (qname_prefix(child.name) === '' && qname_prefix(root.name) === ''
                 ? root_namespace
                 : null);

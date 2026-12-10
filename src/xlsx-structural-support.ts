@@ -27,9 +27,11 @@
  */
 
 import { OoxmlRefusalError, type OoxmlRefusalCode } from './ooxml-refusal';
-import { get_attr, decode_xml } from './ooxml-xml';
+import { get_attr, decode_xml, namespace_declarations } from './ooxml-xml';
 import {
     direct_child_elements,
+    too_many_children_message,
+    WORKSHEET_CHILD_LIMITS,
     end_tag_after,
     find_first_element_by_local_name,
     find_tag_end,
@@ -52,6 +54,7 @@ import { parse_relationships, rels_path_for_part } from './ooxml-relationships';
 import { parse_workbook_xml, worksheet_part_entries_from_package } from './parse-xlsx';
 import { writable_worksheet_sheet_data, worksheet_sheet_data_element } from './xlsx-cell-write';
 import { a1_formula_reference_at } from './xlsx-formula';
+import { sheet_name_key } from './sheet-name-key';
 import { ZipPackage, ZipPackageError } from './zip-package';
 
 // ---------------------------------------------------------------------------
@@ -753,7 +756,7 @@ export function formula_targets(formula: string): FormulaTargets {
         const qualifier = qualifier_at(formula, index);
         if (qualifier !== undefined) {
             if (qualifier.names.length > 1) every_sheet = true;
-            for (const name of qualifier.names) sheets.add(name.toLowerCase());
+            for (const name of qualifier.names) sheets.add(sheet_name_key(name));
             index += qualifier.length;
             qualified_next = true;
             continue;
@@ -773,7 +776,7 @@ export function formula_targets(formula: string): FormulaTargets {
         }
         const end = identifier_end(formula, index);
         if (end > index) {
-            identifiers.add(formula.slice(index, end).toLowerCase());
+            identifiers.add(sheet_name_key(formula.slice(index, end)));
             index = end;
             qualified_next = false;
             continue;
@@ -813,7 +816,7 @@ function read_text(zip: ZipPackage, path: string): string | null {
 }
 
 /** Resolve a relationship target against the part that owns the `.rels`. */
-function resolve_target(source_part: string, target: string): string {
+export function resolve_target(source_part: string, target: string): string {
     const base = target.startsWith('/')
         ? []
         : source_part.split('/').slice(0, -1);
@@ -858,11 +861,18 @@ function is_spreadsheetml(namespace: string): boolean {
     return namespace === SPREADSHEETML_NS || namespace === STRICT_SPREADSHEETML_NS;
 }
 
-/** A direct worksheet child's namespace, from its own or the root's declarations. */
-function child_namespace(child_qname: string, child_open: string, root_qname: string, root_open: string): string {
+/** A direct worksheet child's namespace, from its own or the root's declarations.
+ *  The root's are lexed once by the caller: re-reading the root tag for every
+ *  child was quadratic in a crafted root's length times its child count. */
+function child_namespace(
+    child_qname: string,
+    child_open: string,
+    root_qname: string,
+    root_declarations: ReadonlyMap<string, string | null>,
+): string {
     const prefix = qname_prefix(child_qname);
     const attribute = prefix === '' ? 'xmlns' : `xmlns:${prefix}`;
-    const declared = get_attr(child_open, attribute) ?? get_attr(root_open, attribute);
+    const declared = get_attr(child_open, attribute) ?? root_declarations.get(prefix) ?? null;
     if (declared !== null) return declared;
     // Matches the cell writer: an undeclared, unprefixed worksheet is SpreadsheetML.
     return prefix === '' && qname_prefix(root_qname) === '' ? SPREADSHEETML_NS : '';
@@ -969,7 +979,10 @@ function descendants_named(xml: Uint8Array, parent: Span, wanted: string): Quali
 }
 
 function children_named(xml: Uint8Array, parent: Span, wanted: string): QualifiedElementSpan[] {
-    return direct_child_elements(xml, parent).filter((child) => local_name(child.name) === wanted);
+    const limit = WORKSHEET_CHILD_LIMITS.get(wanted) ?? Infinity;
+    const children = direct_child_elements(xml, parent, limit);
+    if (children.length > limit) throw new Error(too_many_children_message(wanted, limit));
+    return children.filter((child) => local_name(child.name) === wanted);
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +1081,9 @@ function* formula_tags_by_walk(
     }
 }
 
+const LESS_THAN_BYTE = 0x3c;
+const LOWER_C_BYTE = 0x63;
+
 /**
  * Every live unprefixed `<f>` tag by native search. Cells do not nest, so a
  * formula's owner is the nearest live `<c` before it.
@@ -1078,8 +1094,14 @@ function* formula_tags_by_search(
     to: number,
     ranges: IgnorableRangeIndex,
 ): Generator<FormulaTag> {
-    const bytes = Buffer.isBuffer(xml) ? xml : Buffer.from(xml.buffer, xml.byteOffset, xml.byteLength);
     let position = from;
+    // The owner found for the previous formula, and where that search began.
+    // Each search walks back only to there, so the walks together cover the
+    // body once; an unbounded backward search per `<f` made a run of
+    // formulas in one cell quadratic.
+    let searched_to = from;
+    let cell_start = -1;
+    let cell_tag_end = -1;
     while (position < to) {
         const at = indexOf_live(xml, '<f', position, ranges, to);
         if (at === -1) return;
@@ -1087,24 +1109,36 @@ function* formula_tags_by_search(
         if (!is_tag_boundary(xml[at + 2])) continue;
         const tag_end = find_tag_end(xml, at + 2, to);
         if (tag_end === -1) return;
-        let cell = bytes.lastIndexOf('<c', at - 1);
-        while (cell >= from && (!is_tag_boundary(xml[cell + 2]) || ignorable_end(ranges, cell) !== undefined)) {
-            cell = cell === 0 ? -1 : bytes.lastIndexOf('<c', cell - 1);
+        for (let cell = at - 2; cell >= searched_to; cell--) {
+            if (xml[cell] === LESS_THAN_BYTE && xml[cell + 1] === LOWER_C_BYTE
+                && is_tag_boundary(xml[cell + 2]) && ignorable_end(ranges, cell) === undefined) {
+                cell_start = cell;
+                // Once per cell: every formula in it shares this tag.
+                cell_tag_end = find_tag_end(xml, cell, to);
+                break;
+            }
         }
-        const cell_start = cell >= from ? cell : -1;
+        searched_to = at;
         yield {
             start: at,
             nameEnd: at + 2,
             tagEnd: tag_end,
             cellStart: cell_start,
-            cellTagEnd: cell_start === -1 ? -1 : find_tag_end(xml, cell_start, to),
+            cellTagEnd: cell_tag_end,
         };
         position = tag_end + 1;
     }
 }
 
-/** Every `<f>` in sheetData with its owning cell. */
-function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] {
+/**
+ * Every `<f>` in sheetData with its owning cell, or null when one formula
+ * element sits inside another or never closes. Such a formula's text is not
+ * one formula, so which sheets it reads cannot be known; the caller refuses
+ * the workbook. Refusing at the first unclosed opener also keeps the scan
+ * linear: each opener searched on for its own close tag, and with a prefix
+ * per opener (`<p1:f>`, `<p2:f>`, …) no search could be shared.
+ */
+function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] | null {
     const out: CellFormula[] = [];
     const from = sheet_data.inner_start;
     const to = sheet_data.inner_end;
@@ -1115,23 +1149,35 @@ function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] {
     const tags = prefixed
         ? formula_tags_by_walk(xml, from, to, ranges)
         : formula_tags_by_search(xml, from, to, ranges);
+    let open_until = -1;
+    // The owning cell's `r`, read once per cell: re-reading a long cell tag
+    // for each of many formulas in it made the scan quadratic.
+    let owner_start = -1;
+    let owner_ref: string | null = null;
     for (const tag of tags) {
+        if (tag.start < open_until) return null;
         const raw_kind = get_tag_attr(xml, tag.start, tag.tagEnd + 1, 't');
         const kind: FormulaKind = raw_kind === 'shared' || raw_kind === 'array' || raw_kind === 'dataTable'
             ? raw_kind
             : 'normal';
         const ref = get_tag_attr(xml, tag.start, tag.tagEnd + 1, 'ref');
-        const cell = (tag.cellStart === -1 ? null : get_tag_attr(xml, tag.cellStart, tag.cellTagEnd + 1, 'r'))
+        if (tag.cellStart !== owner_start) {
+            owner_start = tag.cellStart;
+            owner_ref = owner_start === -1 ? null : get_tag_attr(xml, owner_start, tag.cellTagEnd + 1, 'r');
+        }
+        const cell = owner_ref
             ?? ref?.split(':')[0]
             ?? '?';
         let text: string | undefined;
         if (!is_self_closing(xml, tag.start, tag.tagEnd)) {
             const name = utf8_text(xml, tag.start + 1, tag.nameEnd);
+            // Each search ends at its close, and the next opener must start
+            // past it, so the searches cover disjoint stretches.
             const close = end_tag_after(xml, name, tag.tagEnd + 1, ranges, to);
-            if (close !== null) {
-                const value = xml_character_data(xml, tag.tagEnd + 1, close[0]);
-                if (value !== '') text = value;
-            }
+            if (close === null) return null;
+            open_until = close[0];
+            const value = xml_character_data(xml, tag.tagEnd + 1, close[0]);
+            if (value !== '') text = value;
         }
         out.push({ cell, kind, ...(text === undefined ? {} : { text }) });
     }
@@ -1259,10 +1305,10 @@ function scan_worksheet(
     const other_formulas: { location: StructuralFormulaLocation; text: string }[] = [];
     const foreign_references: ForeignReference[] = [];
     if (root !== null) {
-        const root_open = opening_tag_text(xml, root.element);
+        const root_declarations = namespace_declarations(opening_tag_text(xml, root.element));
         for (const child of direct_child_elements(xml, root.element)) {
             const child_open = opening_tag_text(xml, child.element);
-            const namespace = child_namespace(child.name, child_open, root.name, root_open);
+            const namespace = child_namespace(child.name, child_open, root.name, root_declarations);
             const local = local_name(child.name);
             if (namespace === MARKUP_COMPATIBILITY_NS && local === 'AlternateContent') {
                 consider({ code: 'alternate-content', element: child.name });
@@ -1296,10 +1342,10 @@ function scan_worksheet(
                         if (get_attr(open, 'r:id') !== null) continue; // another workbook
                         foreign_references.push({
                             targets: {
-                                sheets: new Set(sheet === null ? [] : [sheet.toLowerCase()]),
+                                sheets: new Set(sheet === null ? [] : [sheet_name_key(sheet)]),
                                 everySheet: false,
                                 unqualified: false,
-                                identifiers: new Set(named === null ? [] : [named.toLowerCase()]),
+                                identifiers: new Set(named === null ? [] : [sheet_name_key(named)]),
                             },
                             reason,
                         });
@@ -1411,6 +1457,9 @@ function scan_worksheet(
 
     const sheet_data = worksheet_sheet_data_element(xml);
     const cell_formulas = sheet_data === null ? [] : scan_cell_formulas(xml, sheet_data);
+    if (cell_formulas === null) {
+        return { ...empty, readable: false, ownRefusal: { code: 'unreadable-worksheet' } };
+    }
     return {
         name,
         path,
@@ -1453,8 +1502,14 @@ function defined_names(zip: ZipPackage): DefinedName[] {
         const name = get_attr(opening_tag_text(raw, child.element), 'name');
         if (name === null) return [];
         const text = element_text(raw, child.element);
-        return [{ name, key: name.toLowerCase(), text, targets: formula_targets(text), start: child.element.start }];
+        return [{ name, key: sheet_name_key(name), text, targets: formula_targets(text), start: child.element.start }];
     });
+}
+
+let reference_texts_checked = 0;
+/** How many part reference texts the workbook scans have checked, for tests. */
+export function reference_texts_checked_for_tests(): number {
+    return reference_texts_checked;
 }
 
 interface WorkbookRefusals {
@@ -1484,8 +1539,20 @@ function scan_workbook_parts(
 ): WorkbookRefusals {
     const refusals: WorkbookRefusals = { byWorksheet: new Map(), byNameReference: [] };
     let every: StructuralRefusalReason | undefined;
-    const all_sheets = worksheets.map((sheet) => sheet.name.toLowerCase());
+    const all_sheets = worksheets.map((sheet) => sheet_name_key(sheet.name));
     const chartsheet_paths: string[] = [];
+    // Parts already scanned as each kind, keyed by stored ZIP name:
+    // relationships can spell one part in several ASCII cases, or name it more
+    // than once, and each would otherwise inflate and scan it again. A part
+    // named as two kinds is scanned as both.
+    const stored = (part: string): string => zip.find_part_name(part) ?? part;
+    const scanned_parts = new Set<string>();
+    const first_scan = (kind: string, part: string): boolean => {
+        const key = `${kind}\u0000${stored(part)}`;
+        if (scanned_parts.has(key)) return false;
+        scanned_parts.add(key);
+        return true;
+    };
 
     for (const relationship of relationships_of(zip, 'xl/workbook.xml')) {
         const key = relationship_key(relationship.type);
@@ -1501,8 +1568,8 @@ function scan_workbook_parts(
             };
             continue;
         }
-        if (key === 'chartsheet') chartsheet_paths.push(relationship.part);
-        if (key !== 'pivotCacheDefinition') continue;
+        if (key === 'chartsheet' && first_scan('chartsheet', relationship.part)) chartsheet_paths.push(relationship.part);
+        if (key !== 'pivotCacheDefinition' || !first_scan('pivot', relationship.part)) continue;
         const reason: StructuralRefusalReason = {
             code: 'unsupported-part',
             partKind: 'pivot-cache',
@@ -1524,13 +1591,13 @@ function scan_workbook_parts(
             : get_attr(opening_tag_text(raw, worksheet_source.element), 'name');
         if (source_type === 'worksheet' && sheet !== null) {
             add_worksheet_refusal(refusals, {
-                sheets: new Set([sheet.toLowerCase()]), everySheet: false, unqualified: false, identifiers: new Set(),
+                sheets: new Set([sheet_name_key(sheet)]), everySheet: false, unqualified: false, identifiers: new Set(),
             }, reason, all_sheets);
         } else if (source_type === 'worksheet' && named !== null) {
             // A named source is a defined name or an Excel table; tables refuse
             // their own sheet, and names resolve through the defined-name graph.
             add_worksheet_refusal(refusals, {
-                sheets: new Set(), everySheet: false, unqualified: false, identifiers: new Set([named.toLowerCase()]),
+                sheets: new Set(), everySheet: false, unqualified: false, identifiers: new Set([sheet_name_key(named)]),
             }, reason, all_sheets);
         } else {
             // Consolidation, scenario, or an unreadable source: assume any sheet.
@@ -1546,12 +1613,16 @@ function scan_workbook_parts(
     // refuses the sheets it names. Unqualified references name the host,
     // which already refuses, except in charts, where the older conservative
     // reading (every sheet) is kept.
-    const scanned_parts = new Set<string>();
+    // What each host-scoped part says, read once and refused per host.
+    const part_texts = new Map<string, readonly string[]>();
+    /** (kind, stored part, host) whose references are already applied. */
+    const applied = new Set<string>();
     const refuse = (
         text: string,
         reason: StructuralRefusalReason,
         host_key: string | undefined,
     ): void => {
+        reference_texts_checked += 1;
         if (text.trim() === '') return;
         const targets = formula_targets(text);
         const scoped = host_key !== undefined && targets.unqualified && !targets.everySheet
@@ -1583,6 +1654,29 @@ function scan_workbook_parts(
     ): void => {
         for (const text of element_texts(raw, 0, raw.length, ignorable_ranges(raw, 0, raw.length), wanted)) visit(text);
     };
+    /** The references a VML drawing, control properties, or table part makes. */
+    const referenced_texts = (key: string, raw: Uint8Array | null): readonly string[] => {
+        if (raw === null) return [];
+        const texts: string[] = [];
+        if (key === 'vmlDrawing') {
+            // Legacy form controls: `<x:FmlaLink>`, `<x:FmlaRange>`, and kin.
+            each_element_text(raw, (local) => local.startsWith('Fmla'), (text) => texts.push(text));
+        } else if (key === 'ctrlProp') {
+            const properties = find_first_element_by_local_name(raw, 'formControlPr');
+            if (properties === null) return texts;
+            const open = opening_tag_text(raw, properties.element);
+            for (const attribute of ['fmlaLink', 'fmlaRange', 'fmlaGroup', 'fmlaTxbx']) {
+                texts.push(get_attr(open, attribute) ?? '');
+            }
+        } else {
+            each_element_text(
+                raw,
+                (local) => local === 'calculatedColumnFormula' || local === 'totalsRowFormula',
+                (text) => texts.push(text),
+            );
+        }
+        return texts;
+    };
     const scan_chart = (relationship: PartRelationship, host: string | undefined): void => {
         const raw = read_bytes(zip, relationship.part);
         if (raw === null) return;
@@ -1594,12 +1688,15 @@ function scan_workbook_parts(
             else if (!CHART_RELATIONSHIPS_WITHOUT_REFERENCES.has(key)) refuse_unclassified(child);
         }
     };
+    // A drawing (and a chart under it) is scanned once per host kind: an
+    // unqualified reference names its worksheet host, but under a chartsheet
+    // it may name any worksheet, so a worksheet's scan cannot stand in.
+    const host_kind = (host: string | undefined): string => host === undefined ? 'chartsheet' : 'worksheet';
     const scan_drawing = (relationship: PartRelationship, host: string | undefined): void => {
-        if (scanned_parts.has(relationship.part)) return;
-        scanned_parts.add(relationship.part);
+        if (!first_scan(`drawing:${host_kind(host)}`, relationship.part)) return;
         const raw = read_bytes(zip, relationship.part);
         if (raw === null) return;
-        const host_key = host?.toLowerCase();
+        const host_key = host === undefined ? undefined : sheet_name_key(host);
         const reason = part_reason('drawing', relationship, host);
         const ranges = ignorable_ranges(raw, 0, raw.length);
         for (const tag of start_tags(raw, 0, raw.length, ranges)) {
@@ -1608,8 +1705,7 @@ function scan_workbook_parts(
         for (const child of relationships_of(zip, relationship.part)) {
             const key = relationship_key(child.type);
             if (key === 'chart' || key === CHART_EX_RELATIONSHIP) {
-                if (child.external || scanned_parts.has(child.part)) continue;
-                scanned_parts.add(child.part);
+                if (child.external || !first_scan(`chart:${host_kind(host)}`, child.part)) continue;
                 scan_chart(child, host);
             } else if (key === 'hyperlink') {
                 // `#Data!A1` is a location in this workbook; anything else is a URI.
@@ -1621,7 +1717,7 @@ function scan_workbook_parts(
     };
 
     for (const sheet of worksheets) {
-        const host_key = sheet.name.toLowerCase();
+        const host_key = sheet_name_key(sheet.name);
         for (const relationship of relationships_of(zip, sheet.path)) {
             const key = relationship_key(relationship.type);
             if (key === 'hyperlink' && relationship.target.startsWith('#')) {
@@ -1635,30 +1731,24 @@ function scan_workbook_parts(
                 scan_drawing(relationship, sheet.name);
                 continue;
             }
-            const raw = key === 'vmlDrawing' || key === 'ctrlProp' || key === 'table'
-                ? read_bytes(zip, relationship.part)
-                : null;
-            if (raw === null) continue;
-            if (key === 'vmlDrawing') {
-                // Legacy form controls: `<x:FmlaLink>`, `<x:FmlaRange>`, and kin.
-                const reason = part_reason('legacy-drawing', relationship, sheet.name);
-                each_element_text(raw, (local) => local.startsWith('Fmla'), (text) => refuse(text, reason, host_key));
-            } else if (key === 'ctrlProp') {
-                const reason = part_reason('control', relationship, sheet.name);
-                const properties = find_first_element_by_local_name(raw, 'formControlPr');
-                if (properties === null) continue;
-                const open = opening_tag_text(raw, properties.element);
-                for (const attribute of ['fmlaLink', 'fmlaRange', 'fmlaGroup', 'fmlaTxbx']) {
-                    refuse(get_attr(open, attribute) ?? '', reason, host_key);
-                }
-            } else {
-                const reason = part_reason('table', relationship, sheet.name);
-                each_element_text(
-                    raw,
-                    (local) => local === 'calculatedColumnFormula' || local === 'totalsRowFormula',
-                    (text) => refuse(text, reason, host_key),
-                );
+            if (key !== 'vmlDrawing' && key !== 'ctrlProp' && key !== 'table') continue;
+            const cache_key = `${key}\u0000${stored(relationship.part)}`;
+            // Several relationships of one host may name the part: its
+            // references refuse the same sheets each time, so check them once.
+            const applied_key = `${cache_key}\u0000${host_key}`;
+            if (applied.has(applied_key)) continue;
+            applied.add(applied_key);
+            let texts = part_texts.get(cache_key);
+            if (texts === undefined) {
+                texts = referenced_texts(key, read_bytes(zip, relationship.part));
+                part_texts.set(cache_key, texts);
             }
+            const reason = part_reason(
+                key === 'vmlDrawing' ? 'legacy-drawing' : key === 'ctrlProp' ? 'control' : 'table',
+                relationship,
+                sheet.name,
+            );
+            for (const text of texts) refuse(text, reason, host_key);
         }
     }
     for (const path of chartsheet_paths) {
@@ -1791,15 +1881,29 @@ interface BackstopFrame {
     readonly spreadsheetml: boolean;
 }
 
+/**
+ * The encoding an XML part's first bytes give away: a UTF-16 byte-order mark,
+ * or UTF-16 without one (`<` beside a zero byte). Anything else reads as
+ * UTF-8, which the part's own declaration may still contradict.
+ */
+export function xml_byte_encoding(raw: Uint8Array): {
+    readonly encoding: 'utf-8' | 'utf-16le' | 'utf-16be';
+    readonly bom: number;
+} {
+    if (raw[0] === 0xff && raw[1] === 0xfe) return { encoding: 'utf-16le', bom: 2 };
+    if (raw[0] === 0xfe && raw[1] === 0xff) return { encoding: 'utf-16be', bom: 2 };
+    if (raw[0] === 0x3c && raw[1] === 0x00) return { encoding: 'utf-16le', bom: 0 };
+    if (raw[0] === 0x00 && raw[1] === 0x3c) return { encoding: 'utf-16be', bom: 0 };
+    return { encoding: 'utf-8', bom: raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf ? 3 : 0 };
+}
+
 /** UTF-8 bytes of an XML part, or undefined when it is not markup. */
 function backstop_xml_bytes(raw: Uint8Array): Uint8Array | undefined {
-    const utf16 = (encoding: 'utf-16le' | 'utf-16be', from: number): Uint8Array =>
-        Buffer.from(new TextDecoder(encoding).decode(raw.subarray(from)), 'utf8');
-    if (raw[0] === 0xff && raw[1] === 0xfe) return utf16('utf-16le', 2);
-    if (raw[0] === 0xfe && raw[1] === 0xff) return utf16('utf-16be', 2);
-    if (raw[0] === 0x3c && raw[1] === 0x00) return utf16('utf-16le', 0);
-    if (raw[0] === 0x00 && raw[1] === 0x3c) return utf16('utf-16be', 0);
-    let first = raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf ? 3 : 0;
+    const { encoding, bom } = xml_byte_encoding(raw);
+    if (encoding !== 'utf-8') {
+        return Buffer.from(new TextDecoder(encoding).decode(raw.subarray(bom)), 'utf8');
+    }
+    let first = bom;
     while (first < raw.length && (raw[first] === 0x20 || raw[first] === 0x09 || raw[first] === 0x0a || raw[first] === 0x0d)) first += 1;
     return raw[first] === 0x3c ? raw : undefined;
 }
@@ -1991,25 +2095,36 @@ function unclassified_references(
     defined_name_offsets: ReadonlySet<number>,
 ): Map<number, StructuralRefusalReason> {
     const found = new Map<number, StructuralRefusalReason>();
-    const index_by_name = new Map(worksheets.map((sheet, index) => [sheet.name.toLowerCase(), index]));
+    // First of two colliding names wins, as the formula engine resolves them.
+    const index_by_name = new Map<string, number>();
+    worksheets.forEach((sheet, index) => {
+        const key = sheet_name_key(sheet.name);
+        if (!index_by_name.has(key)) index_by_name.set(key, index);
+    });
     // Every sheet name, chartsheets included: a 3D span ending on a chartsheet
     // still covers the worksheets between its endpoints.
     const workbook_text = read_text(zip, 'xl/workbook.xml');
     const sheet_names = new Set((workbook_text === null ? [] : parse_workbook_xml(workbook_text).sheets)
-        .map((sheet) => sheet.name.toLowerCase()));
-    const worksheet_paths = new Set(worksheets.map((sheet) => sheet.path));
+        .map((sheet) => sheet_name_key(sheet.name)));
+    // Parts are classified by their stored names: a relationship may name a
+    // part under other ASCII case than the ZIP stores it (OPC folds it), and
+    // an exact match left such a worksheet an unknown part.
+    const stored = (part: string): string => zip.find_part_name(part) ?? part;
+    const worksheet_paths = new Set(worksheets.map((sheet) => stored(sheet.path)));
+    const workbook_path = stored('xl/workbook.xml');
     const parts = zip.part_names();
 
     // Every relationship type that targets each part, from every `.rels`.
     const targeted_by = new Map<string, Set<string>>();
     for (const rels of parts) {
-        const match = /^(.*?)_rels\/([^/]*)\.rels$/.exec(rels);
+        const match = /^(.*?)_rels\/([^/]*)\.rels$/i.exec(rels);
         if (match === null) continue;
         for (const relationship of relationships_of(zip, `${match[1]}${match[2]}`)) {
             if (relationship.external) continue;
-            const types = targeted_by.get(relationship.part) ?? new Set<string>();
+            const part = stored(relationship.part);
+            const types = targeted_by.get(part) ?? new Set<string>();
             types.add(relationship_key(relationship.type));
-            targeted_by.set(relationship.part, types);
+            targeted_by.set(part, types);
         }
     }
     const only = (part: string, allowed: ReadonlySet<string>): boolean => {
@@ -2031,16 +2146,16 @@ function unclassified_references(
         if (xml === undefined) continue;
         const kind: BackstopPartKind = worksheet_paths.has(part)
             ? 'worksheet'
-            : part === 'xl/workbook.xml' ? 'workbook' : part.endsWith('.rels') ? 'relationships' : 'other';
+            : part === workbook_path ? 'workbook' : /\.rels$/i.test(part) ? 'relationships' : 'other';
         const parsed = walk_backstop_part(xml, kind, kind === 'workbook' && xml === raw ? defined_name_offsets : new Set(), (text) => {
             for (const names of qualifier_names_in(text)) {
                 const indexes = names
-                    .map((name) => index_by_name.get(name.toLowerCase()))
+                    .map((name) => index_by_name.get(sheet_name_key(name)))
                     .filter((index): index is number => index !== undefined);
                 if (names.length === 2 && indexes.length === 2) {
                     // A 3D span between two worksheets covers the worksheets between them.
                     record(Array.from({ length: Math.abs(indexes[1] - indexes[0]) + 1 }, (_, k) => Math.min(...indexes) + k), part);
-                } else if (names.length === 2 && names.some((name) => sheet_names.has(name.toLowerCase()))) {
+                } else if (names.length === 2 && names.some((name) => sheet_names.has(sheet_name_key(name)))) {
                     // An endpoint that is a chartsheet or no sheet at all: the
                     // span is unknown, so it may cover any worksheet.
                     record(every_index, part);
@@ -2100,7 +2215,7 @@ export function scan_xlsx_structural_support(
     };
 
     return worksheets.map((sheet, sheet_index) => {
-        const sheet_key = sheet.name.toLowerCase();
+        const sheet_key = sheet_name_key(sheet.name);
         const referencing_names = names_referencing(names, users, sheet_key);
         const specific = ((): StructuralRefusalReason | undefined => {
             if (sheet.ownRefusal !== undefined) return sheet.ownRefusal;
@@ -2120,7 +2235,7 @@ export function scan_xlsx_structural_support(
             }
             for (const other of worksheets) {
                 if (other === sheet) continue;
-                const other_key = other.name.toLowerCase();
+                const other_key = sheet_name_key(other.name);
                 for (const formula of other.cellFormulas) {
                     if (formula.kind !== 'array' || formula.text === undefined) continue;
                     if (!may_reference(targets_of(formula.text), other_key, sheet_key, referencing_names)) continue;
@@ -2130,7 +2245,7 @@ export function scan_xlsx_structural_support(
 
             for (const other of worksheets) {
                 if (other === sheet) continue;
-                const other_key = other.name.toLowerCase();
+                const other_key = sheet_name_key(other.name);
                 for (const { targets, reason: foreign } of other.foreignReferences) {
                     if (!may_reference(targets, other_key, sheet_key, referencing_names)) continue;
                     return { ...foreign, worksheet: other.name };
@@ -2142,7 +2257,7 @@ export function scan_xlsx_structural_support(
             // then other sheets' formulas that may reference this sheet.
             function* candidates(): Generator<CheckedFormula> {
                 for (const owner of [sheet, ...worksheets.filter((other) => other !== sheet)]) {
-                    const owner_key = owner.name.toLowerCase();
+                    const owner_key = sheet_name_key(owner.name);
                     const worksheet = owner === sheet ? undefined : owner.name;
                     const relevant = (text: string): boolean => owner === sheet
                         || may_reference(targets_of(text), owner_key, sheet_key, referencing_names);

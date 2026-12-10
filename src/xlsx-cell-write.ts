@@ -5,6 +5,7 @@ import {
     remove_attr,
     replace_attr_value,
     strip_illegal_xml_chars,
+    escape_xstring,
 } from './ooxml-xml';
 import {
     direct_child_elements,
@@ -23,6 +24,7 @@ import {
     scan_cells,
     scan_rows,
     starts_with_bytes,
+    too_many_children_message,
     utf8_text,
     type ScanRowsOptions,
     type QualifiedElementSpan,
@@ -55,8 +57,13 @@ import {
     assert_safe_xlsx_formula_text,
     assert_safe_xlsx_formula_xml_bytes,
     create_workbook_budget,
+    MAX_SHEET_MERGES,
     type WorkbookBudget,
 } from './spreadsheet-safety';
+import {
+    charge_shared_formula_expansion,
+    shared_formula_expansion,
+} from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
 
 export { iso_to_serial } from './xlsx-cell-value';
@@ -189,6 +196,11 @@ export function encode_xml(s: string): string {
     );
 }
 
+/** Encode string text for a `<t>` element: ST_Xstring escapes, then XML. */
+export function encode_xml_string_text(s: string): string {
+    return encode_xml(escape_xstring(s));
+}
+
 /** A user-entered XLSX formula. CSV/TSV never call this writer. */
 export function is_xlsx_formula_edit(edit: XlsxCellEdit): boolean {
     return xlsx_edit_writes_formula(edit.value, edit.runs, edit.force_text === true);
@@ -234,7 +246,7 @@ function build_run_xml(
     namespace_prefix: string,
 ): string {
     const q = (name: string): string => `${namespace_prefix}${name}`;
-    const text = `<${q('t')} xml:space="preserve">${encode_xml(run.text)}</${q('t')}>`;
+    const text = `<${q('t')} xml:space="preserve">${encode_xml_string_text(run.text)}</${q('t')}>`;
     if (text_styles_equal(run.style, cell_style)) return `<${q('r')}>${text}</${q('r')}>`;
     const base = namespace_prefix === '' ? font_base : font_base.replace(
         /<(\/?)([A-Za-z_][\w.-]*)(?=[\s/>])/g,
@@ -303,7 +315,7 @@ function build_cell_xml(
     // still clears the cell rather than writing an empty string, which is what
     // the classification would have done with it anyway.
     if (edit.force_text && value !== '') {
-        return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml(value)}</${q('t')}></${q('is')}></${q('c')}>`;
+        return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(value)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
     const classified = classify_xlsx_cell_value(value, {
         datemode: options.datemode,
@@ -329,7 +341,7 @@ function build_cell_xml(
         case 'iso-date':
             return `<${q('c')} r="${ref}"${style_attr} t="d"><${q('v')}>${encode_xml(classified.text)}</${q('v')}></${q('c')}>`;
         case 'string':
-            return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml(classified.text)}</${q('t')}></${q('is')}></${q('c')}>`;
+            return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(classified.text)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
 }
 
@@ -472,7 +484,16 @@ export interface GroupedRange {
     readonly end_col: number;
 }
 
-const CELL_RANGE_RE = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/;
+/**
+ * Column letters in either case: Excel reads `a1:b2` as `A1:B2`, so a
+ * lowercase merge or array range still hides its followers. Callers pass
+ * the letters through `upper_letters` before `letter_to_index`.
+ */
+const CELL_RANGE_RE = /^([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?$/;
+
+function upper_letters(letters: string): string {
+    return letters.toUpperCase();
+}
 
 /**
  * The `ref` range of every shared formula, array formula, and data table.
@@ -539,13 +560,13 @@ export function formula_tag_summary(xml: Uint8Array): FormulaTagSummary {
         if (!is_grouped_formula_kind(kind)) continue;
         const ref = get_tag_attr(xml, at, tag_end + 1, 'ref')?.match(CELL_RANGE_RE);
         if (!ref) continue;
-        const start_col = letter_to_index(ref[1]);
+        const start_col = letter_to_index(upper_letters(ref[1]));
         const start_row = Number(ref[2]) - 1;
         ranges.push({
             kind,
             start_row,
             start_col,
-            end_col: ref[3] !== undefined ? letter_to_index(ref[3]) : start_col,
+            end_col: ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col,
             end_row: ref[4] !== undefined ? Number(ref[4]) - 1 : start_row,
         });
     }
@@ -799,19 +820,23 @@ function merged_follower_ranges(xml: Uint8Array): GroupedRange[] {
     // skipped here — `iter_elements` does not skip them either, so a commented-out
     // `<mergeCell>` hides cells for the reader and must for the writer too.
     let pos = tag_end + 1;
+    let count = 0;
     while (pos < close) {
         const at = index_of_bytes(xml, '<mergeCell', pos);
         if (at === -1 || at >= close) break;
         if (!is_tag_boundary(xml[at + '<mergeCell'.length])) { pos = at + 1; continue; }
         const cell_end = find_tag_end(xml, at);
         if (cell_end === -1 || cell_end >= close) break;
+        // The reader refuses a sheet past this many merges; a save must not
+        // be the one path that walks them all.
+        if (++count > MAX_SHEET_MERGES) throw new Error(too_many_children_message('mergeCell', MAX_SHEET_MERGES));
         const m = get_tag_attr(xml, at, cell_end + 1, 'ref')?.match(CELL_RANGE_RE);
         pos = cell_end + 1;
         if (!m || m[3] === undefined || m[4] === undefined) continue;
         const start_row = Number(m[2]) - 1;
         const end_row = Number(m[4]) - 1;
-        const start_col = letter_to_index(m[1]);
-        const end_col = letter_to_index(m[3]);
+        const start_col = letter_to_index(upper_letters(m[1]));
+        const end_col = letter_to_index(upper_letters(m[3]));
         // An inverted range hides nothing, because the reader drops it outright
         // rather than normalizing the corners. Refusing on one would refuse an edit
         // the grid was perfectly willing to accept.
@@ -1824,6 +1849,9 @@ function worksheet_formula_state(
             });
         },
     });
+    // Followers translate their master's text here and again in each caller's
+    // loop over these formulas; charge the expansion before any of it.
+    charge_shared_formula_expansion(formula_budget, shared_formula_expansion(formulas));
 
     const shared_masters = new Map<
         string,
@@ -2588,9 +2616,9 @@ export function widen_dimension(
     const open_tag = utf8_text(xml, start, end);
     const m = get_attr(open_tag, 'ref')?.match(CELL_RANGE_RE);
     if (!m) return source;
-    const cur_start_col = letter_to_index(m[1]);
+    const cur_start_col = letter_to_index(upper_letters(m[1]));
     const cur_start_row = Number(m[2]) - 1;
-    const cur_end_col = m[3] !== undefined ? letter_to_index(m[3]) : cur_start_col;
+    const cur_end_col = m[3] !== undefined ? letter_to_index(upper_letters(m[3])) : cur_start_col;
     const cur_end_row = m[4] !== undefined ? Number(m[4]) - 1 : cur_start_row;
     // Both corners, not just the bottom-right one: a sheet whose used range starts
     // at C3 and gets a value written into A1 still has to grow up and to the left,
@@ -2631,11 +2659,11 @@ export function set_dimension_row_extent(
     const open_tag = utf8_text(source, start, end);
     const match = get_attr(open_tag, 'ref')?.match(CELL_RANGE_RE);
     if (!match) return source;
-    const start_col = letter_to_index(match[1]);
+    const start_col = letter_to_index(upper_letters(match[1]));
     const start_row = Number(match[2]) - 1;
     const current_end_col = match[3] === undefined
         ? start_col
-        : letter_to_index(match[3]);
+        : letter_to_index(upper_letters(match[3]));
     const end_col = Math.max(current_end_col, last_col);
     const end_row = Math.max(start_row, last_row);
     const ref = `${col_index_to_letter(start_col)}${start_row + 1}:`

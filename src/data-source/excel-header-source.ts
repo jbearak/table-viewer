@@ -20,6 +20,7 @@ import {
 } from './interface';
 import type { MergeRange } from '../types';
 import { sanitize_excel_header_overrides } from '../types';
+import { normalized_column_name } from '../column-name';
 
 const DETECTION_DATA_ROWS = 32;
 const DETECTION_MAX_COLUMNS = 256;
@@ -406,6 +407,10 @@ export class ExcelHeaderDataSource implements DataSource {
             ).rows.slice(0, after_count));
         }
         return { startRow: start, rows };
+    }
+
+    populated_canonical_rows(sheet_index: number): ArrayLike<number> | undefined {
+        return this.base.populated_canonical_rows?.(sheet_index);
     }
 
     read_canonical_columns(
@@ -815,10 +820,9 @@ export function detect_first_row_as_header(
         ) {
             return false;
         }
-        const normalized = text.normalize('NFKC')
-            .trim()
-            .replace(/\s+/g, ' ')
-            .toLocaleLowerCase();
+        // The rename check's key: names a structured reference matches as one
+        // are duplicates here too.
+        const normalized = normalized_column_name(text);
         if (normalized_names.has(normalized)) return false;
         normalized_names.add(normalized);
     }

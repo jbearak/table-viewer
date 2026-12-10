@@ -4,6 +4,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { parse_xlsx, parse_xlsx_streaming } from '../parse-xlsx';
 import { ColumnarStore } from '../data-source/columnar-store';
+import { XlsxDataSource } from '../data-source/xlsx-source';
 import { build_store_old_way } from './helpers/build-store-old-way';
 
 const load = (name: string) => new Uint8Array(readFileSync(join(__dirname, 'fixtures', name)));
@@ -48,6 +49,22 @@ async function expect_streaming_parity(buf: Uint8Array) {
         const oldWin = oldStore.read_window(0, ls.rowCount);
         const newWin = newStore.read_window(0, ss.rowCount);
         expect(newWin).toEqual(oldWin);
+    }
+
+    // The data source stores only populated rows; every read must still
+    // match the dense store.
+    const source = await XlsxDataSource.create(buf);
+    for (let si = 0; si < legacy.data.sheets.length; si++) {
+        const ls = legacy.data.sheets[si];
+        const oldStore = build_store_old_way(ls.rows, ls.rowCount, ls.columnCount);
+        const every_row = Array.from({ length: ls.rowCount }, (_, r) => r);
+        const every_column = Array.from({ length: ls.columnCount }, (_, c) => c);
+        expect(source.read_rows(si, 0, ls.rowCount + 1).rows).toEqual(oldStore.read_window(0, ls.rowCount));
+        expect(source.read_rows_indexed(si, [...every_row].reverse()).rows)
+            .toEqual(oldStore.read_rows_indexed([...every_row].reverse()));
+        const columns = [...every_column].reverse();
+        expect(source.read_columns(si, 1, ls.rowCount, columns).rows)
+            .toEqual(oldStore.read_columns(1, ls.rowCount, columns));
     }
 
     return legacy;
@@ -104,5 +121,22 @@ describe('xlsx streaming parity (Task A7)', () => {
             6,
             'live',
         ]);
+    });
+
+    it('agrees on a sparse sheet with merges across unpopulated rows', async () => {
+        const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="A1:F12"/>
+  <sheetData>
+    <row r="2"><c r="A2"><v>1</v></c><c r="C2" t="inlineStr"><is><t>hidden</t></is></c></row>
+    <row r="5"><c r="E5" t="b"><v>1</v></c></row>
+    <row r="7"/>
+    <row r="9"><c r="B9"><v>3</v></c></row>
+    <row r="11"><c r="F11" t="inlineStr"><is><t>tail</t></is></c></row>
+  </sheetData>
+  <mergeCells count="3"><mergeCell ref="B1:D3"/><mergeCell ref="A6:B8"/><mergeCell ref="E9:F10"/></mergeCells>
+</worksheet>`;
+        const parsed = await expect_streaming_parity(with_sheet_xml(xml));
+        expect(parsed.data.sheets[0].rowCount).toBe(12);
     });
 });
