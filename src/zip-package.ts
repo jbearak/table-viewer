@@ -47,6 +47,17 @@ function normalized_path(path: string): string {
     return path.replace(/^\/+/, '');
 }
 
+/**
+ * The key two names share when they name the same OPC part. Part names compare
+ * case-insensitively (ECMA-376 Part 2, §9.1.1.1), so `xl/a.xml` and `XL/A.xml`
+ * are one part spelled twice. Lookups stay exact; this only finds collisions.
+ */
+function folded_path(name: string): string {
+    return name.toLowerCase();
+}
+
+const CASE_COLLISION = 'ZIP entry names differ only in case';
+
 function u16(bytes: Uint8Array, offset: number): number {
     return bytes[offset] | (bytes[offset + 1] << 8);
 }
@@ -127,6 +138,7 @@ export class ZipPackage {
     private readonly raw: Uint8Array;
     private readonly entries: ZipEntry[];
     private readonly by_name = new Map<string, ZipEntry>();
+    private readonly by_folded_name = new Map<string, ZipEntry>();
     private readonly eocd_comment: Uint8Array;
     private readonly inflated_entries = new Set<ZipEntry>();
     private inflated_bytes = 0;
@@ -135,7 +147,10 @@ export class ZipPackage {
         this.raw = raw;
         this.entries = entries;
         this.eocd_comment = eocd_comment;
-        for (const entry of entries) this.by_name.set(entry.name, entry);
+        for (const entry of entries) {
+            this.by_name.set(entry.name, entry);
+            this.by_folded_name.set(folded_path(entry.name), entry);
+        }
     }
 
     static open(raw: Uint8Array): ZipPackage {
@@ -159,6 +174,7 @@ export class ZipPackage {
 
         const entries: ZipEntry[] = [];
         const names = new Set<string>();
+        const folded_names = new Set<string>();
         let offset = central_offset;
         for (let index = 0; index < entry_count; index += 1) {
             if (offset + 46 > raw.length || u32(raw, offset) !== CENTRAL_FILE_HEADER) {
@@ -213,6 +229,11 @@ export class ZipPackage {
             const name = normalized_path(Buffer.from(name_bytes).toString('utf8'));
             if (names.has(name)) throw new ZipPackageError('Duplicate ZIP entry name');
             names.add(name);
+            // A lookup that is exact would show one spelling and leave the other
+            // live in the package for anything that folds case — Excel included.
+            const folded = folded_path(name);
+            if (folded_names.has(folded)) throw new ZipPackageError(CASE_COLLISION);
+            folded_names.add(folded);
             entries.push({
                 name,
                 name_bytes: copy(name_bytes),
@@ -306,6 +327,17 @@ export class ZipPackage {
         return content;
     }
 
+    /**
+     * The stored (compressed) size of a part as the archive declares it, or null
+     * when absent. A part added or replaced in this session reports 0: it has not
+     * been deflated yet, so callers that scale a limit by it need a floor.
+     */
+    compressed_size(path: string): number | null {
+        const entry = this.by_name.get(normalized_path(path));
+        if (!entry || entry.removed) return null;
+        return entry.replacement === undefined ? entry.compressed_size : 0;
+    }
+
     read_text(path: string): string | null {
         const bytes = this.read(path);
         return bytes === null ? null : Buffer.from(bytes).toString('utf8');
@@ -334,6 +366,8 @@ export class ZipPackage {
             existing.replacement = bytes;
             return;
         }
+        const variant = this.by_folded_name.get(folded_path(name));
+        if (variant !== undefined && !variant.removed) throw new ZipPackageError(CASE_COLLISION);
         const name_bytes = Buffer.from(name, 'utf8');
         if (name_bytes.length > 0xffff) {
             throw new ZipPackageError('ZIP entry name exceeds classic ZIP limits');
@@ -365,6 +399,7 @@ export class ZipPackage {
         };
         this.entries.push(entry);
         this.by_name.set(name, entry);
+        this.by_folded_name.set(folded_path(name), entry);
     }
 
     /** Every present part, without a leading slash; directory entries are omitted. */

@@ -207,6 +207,27 @@ describe('lazy XLSX ZIP packages', () => {
         expect(() => ZipPackage.open(corrupt)).toThrow('Duplicate ZIP entry name');
     });
 
+    it('rejects package names that differ only in case', () => {
+        // OPC part names compare case-insensitively, so `a.bin` and `A.bin` are one
+        // part spelled twice. Which of the two a lookup lands on would decide what
+        // is shown and what is edited.
+        const file = CFB.read(readFileSync('src/test/fixtures/basic.xlsx'), { type: 'buffer' });
+        CFB.utils.cfb_add(file, '/xl/media/a.bin', Buffer.from('a'));
+        CFB.utils.cfb_add(file, '/xl/media/b.bin', Buffer.from('b'));
+        const corrupt = Buffer.from(CFB.write(file, { type: 'buffer', fileType: 'zip' }));
+        const { central, local, name_length } = zip_member(corrupt, 'xl/media/b.bin');
+        const central_name = corrupt.subarray(central + 46, central + 46 + name_length);
+        const local_name = corrupt.subarray(local + 30, local + 30 + name_length);
+        central_name[central_name.length - 5] = 'A'.charCodeAt(0);
+        local_name[local_name.length - 5] = 'A'.charCodeAt(0);
+        expect(() => ZipPackage.open(corrupt)).toThrow('differ only in case');
+    });
+
+    it('refuses to add a part whose name differs from an existing one only in case', () => {
+        const zip = ZipPackage.open(readFileSync('src/test/fixtures/basic.xlsx'));
+        expect(() => zip.add('/XL/Workbook.xml', Buffer.from('x'))).toThrow('differ only in case');
+    });
+
     it('rejects a new member name that cannot fit a classic ZIP header', () => {
         const zip = ZipPackage.open(readFileSync('src/test/fixtures/basic.xlsx'));
         expect(() => zip.add(`/${'a'.repeat(0x10000)}`, Buffer.from('x')))
