@@ -566,6 +566,7 @@ describe('raw appendedRows reads', () => {
         'src/types.ts': [
             'rebase_pending_edit_orders',
             'decode_pending_edit_slots',
+            'with_current_slot_worksheet_ids',
             'with_pending_edits_for_sheet',
             'own_wire_pending_changes',
         ],
