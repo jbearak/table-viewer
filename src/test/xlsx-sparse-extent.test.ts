@@ -1,7 +1,8 @@
 import CFB from 'cfb';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ColumnarStore } from '../data-source/columnar-store';
 import { XlsxDataSource } from '../data-source/xlsx-source';
+import { MergeIndex } from '../webview/merge-index';
 import { MAX_WORKBOOK_MERGED_CELLS } from '../spreadsheet-safety';
 import { parse_xlsx } from '../parse-xlsx';
 import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
@@ -145,6 +146,29 @@ describe('merged ranges', () => {
         const rows = source.read_rows(0, 0, 6).rows;
         const shape = rows.map((r) => r.map((cell) => cell === null ? 'x' : cell.raw === '' ? '.' : cell.raw).join(''));
         expect(shape).toEqual(['1...', '..x.', '.xx.', '.xx.', '.xx.', '...3']);
+    });
+
+    it('finds the merges on an unpopulated row once, not once per column', async () => {
+        // 255 disjoint vertical merges, one per column B..IV, down rows 2..300.
+        const refs = Array.from({ length: 255 }, (_, i) => {
+            const column = String.fromCharCode(...(i + 1 < 26 ? [65 + i + 1] : [64 + Math.floor((i + 1) / 26), 65 + (i + 1) % 26]));
+            return `${column}2:${column}300`;
+        });
+        const source = await XlsxDataSource.create(build_workbook([
+            `<dimension ref="A1:IV300"/><sheetData>${row(1, num('A1', 1))}</sheetData>${merges(...refs)}`,
+        ]));
+        const lookups = vi.spyOn(MergeIndex.prototype, 'row_lookup');
+        const covered = vi.spyOn(MergeIndex.prototype, 'is_covered');
+        try {
+            const rows = source.read_rows(0, 2, 16).rows;
+            expect(rows).toHaveLength(16);
+            expect(rows.every((r) => r[0]?.rawType === 'empty' && r.slice(1).every((cell) => cell === null))).toBe(true);
+            expect(lookups).toHaveBeenCalledTimes(16);
+            expect(covered).not.toHaveBeenCalled();
+        } finally {
+            lookups.mockRestore();
+            covered.mockRestore();
+        }
     });
 
     it('refuses overlapping merges', async () => {

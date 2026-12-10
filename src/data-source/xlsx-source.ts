@@ -121,9 +121,11 @@ class SparseRowStore implements SheetStore {
     ): (RenderedCell | null)[] {
         const width = column_indices === null ? this.cols : column_indices.length;
         const out: (RenderedCell | null)[] = [];
+        // The row's merges are found once, not once per column.
+        const covered = this.merges.row_lookup(row);
         for (let index = 0; index < width; index++) {
             const column = column_indices === null ? index : column_indices[index];
-            out.push(this.merges.is_covered(row, column) ? null : blank_cell());
+            out.push(covered(column) ? null : blank_cell());
         }
         return out;
     }
