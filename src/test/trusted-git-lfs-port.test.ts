@@ -1,8 +1,8 @@
 import * as path from 'node:path';
 import { describe, expect, test } from 'vitest';
-import type { GitLfsPort } from '../../src/host-ports';
-import type { ResourceUriLike } from '../../src/resource-identity';
-import { create_trusted_git_lfs_port } from '../main/trusted-git-lfs-port';
+import type { GitLfsPort } from '../host-ports';
+import type { ResourceUriLike } from '../resource-identity';
+import { create_trusted_git_lfs_port, directory_within } from '../trusted-git-lfs-port';
 
 const link_dir = path.resolve('/work/link');
 const real_dir = path.resolve('/work/real');
@@ -78,5 +78,34 @@ describe('create_trusted_git_lfs_port', () => {
         }, new Set(), resolve_link);
         expect(await throwing.pull(resource(file))).toMatchObject({ type: 'failed' });
         expect(calls).toEqual([]);
+    });
+
+    test('a directory the host vouches for runs git without asking', async () => {
+        const calls: string[] = [];
+        const asked: string[] = [];
+        const port = create_trusted_git_lfs_port(recording_inner(calls), async (directory) => {
+            asked.push(directory);
+            return false;
+        }, new Set(), resolve_link, (directory) => directory === real_dir);
+
+        expect(await port.pull(resource(file))).toEqual({ type: 'resolved' });
+        // Vouched for by its real directory, not the symlinked one it was opened by.
+        expect(calls).toEqual([`pull ${path.join(real_dir, 'table.csv')}`]);
+        expect(asked).toEqual([]);
+        const elsewhere = path.resolve('/work/elsewhere/table.csv');
+        expect(await port.pull(resource(elsewhere))).toMatchObject({ type: 'failed' });
+        expect(asked).toEqual([path.dirname(elsewhere)]);
+    });
+});
+
+describe('directory_within', () => {
+    test('counts the folder itself and folders under it, and `..` only as a segment', () => {
+        const root = path.resolve('/work/repo');
+        expect(directory_within(root, root)).toBe(true);
+        expect(directory_within(root, path.join(root, 'a', 'b'))).toBe(true);
+        expect(directory_within(root, path.join(root, '..counts'))).toBe(true);
+        expect(directory_within(root, path.resolve('/work'))).toBe(false);
+        expect(directory_within(root, path.resolve('/work/repo-other'))).toBe(false);
+        expect(directory_within(root, path.resolve('/elsewhere'))).toBe(false);
     });
 });

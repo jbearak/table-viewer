@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { vscode_file_system_port, vscode_host_ui_port } from '../vscode-host-ports';
+import { vscode_file_system_port, vscode_host_ui_port, vscode_viewer_host } from '../vscode-host-ports';
 import * as vscode_mock from './mocks/vscode';
 
 beforeEach(() => {
@@ -87,4 +87,35 @@ describe('VS Code file system port', () => {
 
         expect(provider_write).toHaveBeenCalledWith(expect.objectContaining({ scheme: 'vscode-remote' }), Buffer.from('new'));
     });
+});
+
+describe('VS Code Git LFS port', () => {
+    const resource = (fsPath: string) => ({
+        scheme: 'file', authority: '', path: fsPath, query: '', fragment: '', fsPath,
+    });
+
+    it('asks before running Git for a file outside every workspace folder', async () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-lfs-trust-'));
+        try {
+            const workspace = path.join(root, 'workspace');
+            const outside = path.join(root, 'outside');
+            fs.mkdirSync(workspace);
+            fs.mkdirSync(outside);
+            vscode_mock.workspace.workspaceFolders = [{ uri: vscode_mock.Uri.file(workspace) }];
+            const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+                .mockResolvedValue(undefined as never);
+
+            const declined = await vscode_viewer_host.gitLfs!.pull(resource(path.join(outside, 'data.csv')));
+            expect(declined).toMatchObject({ type: 'failed', detail: expect.stringContaining('not to trust') });
+            expect(warning).toHaveBeenCalledTimes(1);
+            expect(warning.mock.calls[0][0]).toBe('Run Git in this folder?');
+
+            // Inside the workspace git runs (and finds no repository) unasked.
+            const inside = await vscode_viewer_host.gitLfs!.pull(resource(path.join(workspace, 'data.csv')));
+            expect(inside).not.toMatchObject({ detail: expect.stringContaining('not to trust') });
+            expect(warning).toHaveBeenCalledTimes(1);
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    }, 30_000);
 });

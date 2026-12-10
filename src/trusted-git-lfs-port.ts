@@ -5,9 +5,12 @@
  * git honours that repository's own `.git/config`: `core.fsmonitor`,
  * `core.sshCommand`, a `credential.helper` starting with `!`, hooks, and more
  * can each run an arbitrary program. A folder that came from an archive or a
- * download can carry such a config. VS Code covers this with Workspace Trust
- * (the extension does not run in Restricted Mode); the desktop app has no
- * equivalent, so it asks here before every git operation.
+ * download can carry such a config. The desktop app has no Workspace Trust, so
+ * it asks here before every git operation. VS Code's Workspace Trust covers
+ * only the window's workspace folders (the extension does not run in
+ * Restricted Mode), so the extension asks here for a file outside all of them:
+ * a file opened from elsewhere into a trusted window is otherwise run on with
+ * no prompt that mentions Git.
  *
  * The settings cannot be neutralized with `-c` overrides instead: the port
  * relies on the user's real credential helper and ssh setup, and the set of
@@ -15,13 +18,13 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { GitLfsPort, GitLfsResolveOutcome } from '../../src/host-ports';
-import type { ResourceUriLike } from '../../src/resource-identity';
+import type { GitLfsPort, GitLfsResolveOutcome } from './host-ports';
+import type { ResourceUriLike } from './resource-identity';
 
 const DECLINED_DETAIL = 'Git was not run, because you chose not to trust this folder.';
 
 /** The real path of `directory`, or undefined when it cannot be resolved. */
-function real_directory(directory: string): string | undefined {
+export function real_directory(directory: string): string | undefined {
     try {
         return fs.realpathSync.native(directory);
     } catch {
@@ -31,6 +34,16 @@ function real_directory(directory: string): string | undefined {
 
 /** Asks the user whether git may run in `directory`. */
 export type ConfirmGitTrust = (directory: string) => Promise<boolean>;
+
+/**
+ * Whether the real directory `directory` is `parent` or lies under it. Both
+ * are real paths; `..` counts only as a whole segment.
+ */
+export function directory_within(parent: string, directory: string): boolean {
+    const relative = path.relative(parent, directory);
+    return relative === ''
+        || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
 
 /**
  * `inner` with every operation behind a prompt naming the directory git will
@@ -61,6 +74,9 @@ export function create_trusted_git_lfs_port(
     confirm: ConfirmGitTrust,
     trusted: Set<string>,
     resolve_directory: (directory: string) => string | undefined = real_directory,
+    /** Whether the host already trusts this real directory, so git runs
+     *  without asking (VS Code: inside a trusted workspace folder). */
+    vouched: (directory: string) => boolean = () => false,
 ): GitLfsPort {
     /** `resource` re-rooted at its approved real directory, or the outcome to
      *  report instead of running git. */
@@ -73,7 +89,7 @@ export function create_trusted_git_lfs_port(
         if (typeof file_path !== 'string' || !path.isAbsolute(file_path)) return { resource };
         const directory = resolve_directory(path.dirname(file_path));
         if (directory === undefined) return { refused: { type: 'failed', reason: 'notARepository' } };
-        if (!trusted.has(directory)) {
+        if (!trusted.has(directory) && !vouched(directory)) {
             const allowed = await confirm(directory).catch(() => false);
             if (!allowed) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
             trusted.add(directory);

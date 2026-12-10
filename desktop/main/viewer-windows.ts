@@ -30,7 +30,7 @@ import {
 import { canonical_file_key } from '../../src/resource-identity';
 import { node_file_refresh_watcher_factory } from '../../src/node-file-refresh-watcher';
 import { node_git_lfs_port } from '../../src/node-git-lfs';
-import { create_trusted_git_lfs_port } from './trusted-git-lfs-port';
+import { create_trusted_git_lfs_port } from '../../src/trusted-git-lfs-port';
 import type { HostMessage, WebviewMessage } from '../../src/types';
 import {
     sanitized_history_menu_state,
