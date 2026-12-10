@@ -281,13 +281,52 @@ export function worksheet_part_paths(buffer: Uint8Array): string[] {
     return worksheet_part_paths_from_package(zip);
 }
 
-function parse_shared_strings(xml: string): ParsedXlsxString[] {
+/**
+ * The most `<si>` items a shared-strings part of `compressed_bytes` may hold:
+ * about a million, or beyond that one per compressed byte (xlkit's rule), and
+ * never more than there are cells to reference them. `<si/>` repeated millions
+ * of times deflates to almost nothing — 16M of them in a 122 KB file took
+ * +649 MB — while real distinct strings each cost more than a compressed byte.
+ */
+export function shared_string_allowance(compressed_bytes: number): number {
+    return Math.min(MAX_WORKBOOK_CELLS, Math.max(1 << 20, compressed_bytes));
+}
+
+function parse_shared_strings(xml: string, compressed_bytes: number): ParsedXlsxString[] {
     assert_unprefixed_root(xml, 'shared strings');
+    const most = shared_string_allowance(compressed_bytes);
     const sst: ParsedXlsxString[] = [];
     iter_elements(xml, 'si', (_open, inner) => {
+        if (sst.length >= most) {
+            throw new Error(
+                `This workbook's shared strings list more than ${most.toLocaleString()} `
+                + 'entries, more than a file its size can hold, so Table Viewer cannot open it safely.',
+            );
+        }
         sst.push(parse_xlsx_string_item(inner));
     });
     return sst;
+}
+
+/**
+ * Excel's own ceiling on cell formats (and so on the fonts and number formats
+ * they can refer to). A styles part past it was not written by Excel, and
+ * `<xf/>` repeated millions of times deflates to nothing — 6M in 49 KB took
+ * +710 MB.
+ */
+export const MAX_STYLE_ELEMENTS = 65_490;
+
+function style_element_counter(what: string): () => void {
+    let count = 0;
+    return () => {
+        count += 1;
+        if (count > MAX_STYLE_ELEMENTS) {
+            throw new Error(
+                `This workbook's styles list more than ${MAX_STYLE_ELEMENTS.toLocaleString()} `
+                + `${what}, more than Excel allows, so Table Viewer cannot open it safely.`,
+            );
+        }
+    };
 }
 
 /**
@@ -314,7 +353,9 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
     // Parse custom number formats
     const num_fmts_section = find_element_section(xml, 'numFmts')?.inner;
     if (num_fmts_section) {
+        const count = style_element_counter('number formats');
         iter_elements_markup(num_fmts_section, 'numFmt', (open_tag) => {
+            count();
             const id = get_attr(open_tag, 'numFmtId');
             const code = get_attr(open_tag, 'formatCode');
             if (id && code) {
@@ -326,7 +367,9 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
     // Parse fonts
     const fonts_section = find_element_section(xml, 'fonts')?.inner;
     if (fonts_section) {
+        const count = style_element_counter('fonts');
         iter_elements_markup(fonts_section, 'font', (_open, inner) => {
+            count();
             // <font> and <rPr> share the same property tags, so both go
             // through the one decoder in xlsx-rich-text.ts.
             const style = parse_font_properties(inner);
@@ -342,7 +385,9 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
     // Parse cell style XFs (cellXfs)
     const cell_xfs_section = find_element_section(xml, 'cellXfs')?.inner;
     if (cell_xfs_section) {
+        const count = style_element_counter('cell formats');
         iter_elements_markup(cell_xfs_section, 'xf', (open_tag) => {
+            count();
             const font_id = get_attr(open_tag, 'fontId');
             const num_fmt_id = get_attr(open_tag, 'numFmtId');
             xfs.push({
@@ -1259,7 +1304,9 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
 
     // Parse shared strings (may be absent for workbooks with no string cells)
     const sst_xml = get_entry_text(zip, '/xl/sharedStrings.xml');
-    const sst = sst_xml ? parse_shared_strings(sst_xml) : [];
+    const sst = sst_xml
+        ? parse_shared_strings(sst_xml, zip.compressed_size('/xl/sharedStrings.xml') ?? 0)
+        : [];
 
     // Parse styles
     const styles_xml = get_entry_text(zip, '/xl/styles.xml');

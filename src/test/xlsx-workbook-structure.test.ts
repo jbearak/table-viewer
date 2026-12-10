@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import CFB from 'cfb';
 import {
     iter_worksheet_elements,
+    MAX_STYLE_ELEMENTS,
     parse_styles,
+    shared_string_allowance,
     parse_workbook_xml,
     parse_xlsx,
     parse_xlsx_streaming,
@@ -10,6 +12,7 @@ import {
 } from '../parse-xlsx';
 import { write_xlsx_cell_edits } from '../xlsx-package';
 import { ZipPackage } from '../zip-package';
+import { MAX_WORKBOOK_CELLS } from '../spreadsheet-safety';
 
 const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
@@ -53,7 +56,7 @@ function book(options: BookOptions): Uint8Array {
         'xl/worksheets/sheet2.xml': worksheet('two'),
     };
     for (const [path, text] of Object.entries(parts)) add(`/${path}`, text);
-    return new Uint8Array(CFB.write(file, { type: 'buffer', fileType: 'zip' }) as ArrayBuffer);
+    return new Uint8Array(CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true }) as ArrayBuffer);
 }
 
 const TWO_RELS = `<Relationship Id="rId1" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet1.xml"/>`
@@ -256,4 +259,48 @@ describe('worksheet element scan cost', () => {
         expect(searches(1_000)).toBe(1);
         expect(searches(4_000)).toBe(1);
     });
+});
+
+describe('element counts against what the file can hold', () => {
+    function sst_book(items: number): Uint8Array {
+        return book({
+            sheets: `<sheet name="A" sheetId="1" r:id="rId1"/>`,
+            rels: `<Relationship Id="rId1" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet1.xml"/>`,
+            parts: {
+                'xl/worksheets/sheet1.xml': worksheet('one'),
+                'xl/sharedStrings.xml': `<sst xmlns="${MAIN}">${'<si/>'.repeat(items)}</sst>`,
+            },
+        });
+    }
+
+    it('refuses more shared strings than a part its compressed size can hold', async () => {
+        // A few KB of deflated `<si/>` claiming over a million strings.
+        const bytes = sst_book(shared_string_allowance(0) + 1);
+        expect(ZipPackage.open(bytes).compressed_size('xl/sharedStrings.xml')!).toBeLessThan(1 << 20);
+        await expect(parse_xlsx(bytes)).rejects.toThrow(/shared strings list more than/);
+    });
+
+    it('still reads a part at the allowance', async () => {
+        const { data } = await parse_xlsx(sst_book(1_000));
+        expect(data.sheets[0].rows[0][0]!.raw).toBe('one');
+    });
+
+    it('scales the allowance with compressed size, capped by the cell limit', () => {
+        expect(shared_string_allowance(0)).toBe(1 << 20);
+        expect(shared_string_allowance(5_000_000)).toBe(5_000_000);
+        expect(shared_string_allowance(Number.MAX_SAFE_INTEGER)).toBe(MAX_WORKBOOK_CELLS);
+    });
+
+    for (const [what, section] of [
+        ['cell formats', (n: number) => `<cellXfs>${'<xf/>'.repeat(n)}</cellXfs>`],
+        ['fonts', (n: number) => `<fonts>${'<font/>'.repeat(n)}</fonts>`],
+        ['number formats', (n: number) => `<numFmts>${'<numFmt numFmtId="164" formatCode="0"/>'.repeat(n)}</numFmts>`],
+    ] as const) {
+        it(`refuses more ${what} than Excel allows`, () => {
+            const styles = (n: number) => `<styleSheet xmlns="${MAIN}">${section(n)}</styleSheet>`;
+            expect(() => parse_styles(styles(MAX_STYLE_ELEMENTS))).not.toThrow();
+            expect(() => parse_styles(styles(MAX_STYLE_ELEMENTS + 1)))
+                .toThrow(new RegExp(`more than [\\d,]+ ${what}`));
+        });
+    }
 });
