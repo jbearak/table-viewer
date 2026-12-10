@@ -4509,7 +4509,7 @@ export function App(): React.JSX.Element {
                 type: 'showWarning',
                 message: preflight.reason === 'unresolvedBases'
                     ? 'Load every edited row before saving so its current file value can be verified.'
-                    : "A worksheet containing unsaved edits was removed, renamed, or renumbered by another program, or its edits could not be carried over from an earlier version. Restore the worksheet's name, or discard the workbook edit session, before saving.",
+                    : "A worksheet containing unsaved edits was removed, renamed, or renumbered by another program, or its edits could not be carried over from an earlier version. Discard the workbook edit session to continue, or, if another program changed the workbook, restore the version that still has that worksheet.",
             });
             return undefined;
         }

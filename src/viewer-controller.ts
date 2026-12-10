@@ -415,7 +415,7 @@ const EDIT_SESSION_WORK_FINISHING_MESSAGE = 'Finishing edit-session work; try ag
 const PARKED_DRAFT_SAVE_MESSAGE =
     'A worksheet containing unsaved edits was removed, renamed, or renumbered by another program, '
     + 'or its edits could not be carried over from an earlier version. '
-    + "Restore the worksheet's name, or discard the workbook edit session, before saving.";
+    + "Discard the workbook edit session to continue, or, if another program changed the workbook, restore the version that still has that worksheet.";
 
 /**
  * Whether a durable draft is parked: tagged for a worksheet this workbook
