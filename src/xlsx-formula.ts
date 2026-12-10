@@ -1706,19 +1706,9 @@ function name_character(char: string | undefined): boolean {
     return char === '\\' || char === '?' || identifier_character(char);
 }
 
-/** The whole character at `offset`, so a letter outside the BMP reads as a letter. */
-function code_point_text_at(formula: string, offset: number): string | undefined {
-    const code_point = formula.codePointAt(offset);
-    return code_point === undefined ? undefined : String.fromCodePoint(code_point);
-}
-
 function name_end_at(formula: string, offset: number): number {
     let end = offset;
-    while (end < formula.length) {
-        const char = code_point_text_at(formula, end)!;
-        if (!name_character(char)) break;
-        end += char.length;
-    }
+    while (end < formula.length && name_character(formula[end])) end += 1;
     return end;
 }
 
@@ -1777,7 +1767,7 @@ export function formula_defined_name_tokens(formula: string): FormulaDefinedName
                 index += reference.length;
                 continue;
             }
-            if (name_start_character(code_point_text_at(formula, after))) {
+            if (name_start_character(formula[after])) {
                 const end = name_end_at(formula, after);
                 if (formula[end] !== '(' && formula[end] !== '[') {
                     tokens.push({ name: formula.slice(after, end), sheetName: prefix.name });
@@ -1797,7 +1787,7 @@ export function formula_defined_name_tokens(formula: string): FormulaDefinedName
             index += reference.length;
             continue;
         }
-        if (name_start_character(code_point_text_at(formula, index))) {
+        if (name_start_character(char)) {
             const end = name_end_at(formula, index);
             const word = formula.slice(index, end);
             const upper = word.toUpperCase();

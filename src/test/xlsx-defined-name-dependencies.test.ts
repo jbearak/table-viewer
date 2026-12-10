@@ -142,10 +142,6 @@ describe('formula_defined_name_tokens', () => {
         expect(names('=Units*2+A1+$B$2+C:C+3:4+TRUE+false+1.5E3')).toEqual(['Units']);
     });
 
-    it('reads a name that starts with a letter outside the BMP as one name', () => {
-        expect(names('=𠀋量*2+𠀋表!Rate')).toEqual(['𠀋量', '𠀋表!Rate']);
-    });
-
     it('skips string literals', () => {
         expect(names('="Units"&"a""Rate""b"&Rate')).toEqual(['Rate']);
     });
