@@ -196,6 +196,12 @@ describe('lowercase cell references', () => {
         expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 1, col: 1, value: 'x' }] }])).not.toThrow();
     });
 
+    it('shows a lowercase merge in the grid, as the writer enforces it', async () => {
+        const raw = workbook(`<sheetData>${ROWS}</sheetData><mergeCells count="1"><mergeCell ref="a1:b1"/></mergeCells>`);
+        const parsed = await parse_xlsx(raw);
+        expect(parsed.data.sheets[0].merges).toEqual([{ startRow: 0, startCol: 0, endRow: 0, endCol: 1 }]);
+    });
+
     it('refuses an edit to a follower of a lowercase array formula', () => {
         const raw = workbook(`<sheetData><row r="1">${cell('A1', 1)}<c r="B1"><f t="array" ref="b1:b2">A1:A2*2</f><v>2</v></c></row>`
             + `<row r="2">${cell('A2', 2)}${cell('B2', 4)}</row></sheetData>`);

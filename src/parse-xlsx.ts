@@ -1266,13 +1266,15 @@ function parse_worksheet_core(
 // --- Merge Range / Column Helpers ---
 
 function parse_merge_range(range_str: string): MergeRange | null {
-    const match = range_str.match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/);
+    // Cell references are case-insensitive; the writer reads `a1:b1` as a
+    // merge, so the grid must too or it shows a follower the save refuses.
+    const match = range_str.match(/^([A-Za-z]+)(\d+):([A-Za-z]+)(\d+)$/);
     if (!match) return null;
 
     return {
-        startCol: col_letter_to_index(match[1]),
+        startCol: col_letter_to_index(match[1].toUpperCase()),
         startRow: parseInt(match[2], 10) - 1,
-        endCol: col_letter_to_index(match[3]),
+        endCol: col_letter_to_index(match[3].toUpperCase()),
         endRow: parseInt(match[4], 10) - 1,
     };
 }
