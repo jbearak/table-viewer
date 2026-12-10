@@ -82,12 +82,12 @@ function qname_prefix(name: string): string {
     return colon === -1 ? '' : name.slice(0, colon);
 }
 
-interface ParsedAttribute {
+export interface ParsedAttribute {
     readonly name: string;
     readonly value: string;
 }
 
-function opening_attributes(open: string): ParsedAttribute[] {
+export function opening_attributes(open: string): ParsedAttribute[] {
     const out: ParsedAttribute[] = [];
     let cursor = 1;
     while (cursor < open.length && !/[\s/>]/.test(open[cursor])) cursor += 1;
@@ -229,7 +229,7 @@ function worksheet_hyperlink_section(
     return section === undefined ? undefined : { section };
 }
 
-function namespaced_relationship_id(
+export function namespaced_relationship_id(
     open: string,
     bindings: ReadonlyMap<string, string>,
 ): string | null {

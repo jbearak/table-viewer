@@ -1,0 +1,241 @@
+import { describe, it, expect } from 'vitest';
+import CFB from 'cfb';
+import {
+    parse_styles,
+    parse_workbook_xml,
+    parse_xlsx,
+    parse_xlsx_streaming,
+    worksheet_part_paths,
+} from '../parse-xlsx';
+import { write_xlsx_cell_edits } from '../xlsx-package';
+import { ZipPackage } from '../zip-package';
+
+const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const PKG = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const WORKSHEET_TYPE = `${REL}/worksheet`;
+
+function worksheet(marker: string): string {
+    return `<?xml version="1.0" encoding="UTF-8"?>`
+        + `<worksheet xmlns="${MAIN}"><sheetData>`
+        + `<row r="1"><c r="A1" t="inlineStr"><is><t>${marker}</t></is></c></row>`
+        + `</sheetData></worksheet>`;
+}
+
+interface BookOptions {
+    /** The `<sheet>` elements (and anything else) inside `<sheets>`. */
+    readonly sheets: string;
+    /** `<Relationship>` elements of xl/_rels/workbook.xml.rels. */
+    readonly rels: string;
+    readonly parts?: Readonly<Record<string, string>>;
+    /** Replaces the whole workbook.xml when given. */
+    readonly workbook?: string;
+}
+
+function book(options: BookOptions): Uint8Array {
+    const file = CFB.utils.cfb_new();
+    const add = (path: string, text: string) => CFB.utils.cfb_add(file, path, Buffer.from(text, 'utf8'));
+    add('/[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>'
+        + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        + '<Default Extension="xml" ContentType="application/xml"/>'
+        + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        + '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        + '</Types>');
+    add('/_rels/.rels', `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="${PKG}">`
+        + `<Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+    add('/xl/workbook.xml', options.workbook ?? `<?xml version="1.0" encoding="UTF-8"?>`
+        + `<workbook xmlns="${MAIN}" xmlns:r="${REL}"><sheets>${options.sheets}</sheets></workbook>`);
+    add('/xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8"?>`
+        + `<Relationships xmlns="${PKG}">${options.rels}</Relationships>`);
+    const parts = options.parts ?? {
+        'xl/worksheets/sheet1.xml': worksheet('one'),
+        'xl/worksheets/sheet2.xml': worksheet('two'),
+    };
+    for (const [path, text] of Object.entries(parts)) add(`/${path}`, text);
+    return new Uint8Array(CFB.write(file, { type: 'buffer', fileType: 'zip' }) as ArrayBuffer);
+}
+
+const TWO_RELS = `<Relationship Id="rId1" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet1.xml"/>`
+    + `<Relationship Id="rId2" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet2.xml"/>`;
+
+function part_text(bytes: Uint8Array, path: string): string {
+    return new TextDecoder().decode(ZipPackage.open(bytes).read(path)!);
+}
+
+/** Every entry point that numbers worksheets must refuse the same file. */
+async function expect_refused(bytes: Uint8Array, message: RegExp): Promise<void> {
+    await expect(parse_xlsx(bytes)).rejects.toThrow(message);
+    await expect(parse_xlsx_streaming(bytes)).rejects.toThrow(message);
+    expect(() => worksheet_part_paths(bytes)).toThrow(message);
+    expect(() => write_xlsx_cell_edits(bytes, 0, [{ row: 0, col: 0, value: 'MARK' }]))
+        .toThrow(message);
+}
+
+describe('workbook structure: aliased worksheet parts', () => {
+    it('refuses two sheets that share one relationship id', async () => {
+        // 64 such sheets over one 250 MiB part inflated it 64 times on load, and an
+        // edit to either sheet silently discarded the other's on save.
+        const bytes = book({
+            sheets: `<sheet name="A" sheetId="1" r:id="rId1"/><sheet name="B" sheetId="2" r:id="rId1"/>`,
+            rels: TWO_RELS,
+        });
+        await expect_refused(bytes, /same worksheet part/);
+    });
+
+    it('refuses two relationships whose targets name one part, case and dot segments aside', async () => {
+        const bytes = book({
+            sheets: `<sheet name="A" sheetId="1" r:id="rId1"/><sheet name="B" sheetId="2" r:id="rId2"/>`,
+            rels: `<Relationship Id="rId1" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet1.xml"/>`
+                + `<Relationship Id="rId2" Type="${WORKSHEET_TYPE}" Target="/XL/./Worksheets/Sheet1.xml"/>`,
+        });
+        await expect_refused(bytes, /same worksheet part/);
+    });
+});
+
+describe('workbook structure: duplicate sheet names', () => {
+    it('refuses sheet names that differ only in case', async () => {
+        const bytes = book({
+            sheets: `<sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="DATA" sheetId="2" r:id="rId2"/>`,
+            rels: TWO_RELS,
+        });
+        await expect_refused(bytes, /two sheets named/);
+    });
+
+    it('refuses names that collide only beyond ASCII', async () => {
+        const bytes = book({
+            sheets: `<sheet name="ΟΣ" sheetId="1" r:id="rId1"/><sheet name="οσ" sheetId="2" r:id="rId2"/>`,
+            rels: TWO_RELS,
+        });
+        await expect_refused(bytes, /two sheets named/);
+    });
+});
+
+describe('workbook structure: <sheet> markup that is not live', () => {
+    for (const [label, ghost] of [
+        ['comment', `<!-- <sheet name="Ghost" sheetId="9" r:id="rId2"/> -->`],
+        ['CDATA section', `<![CDATA[<sheet name="Ghost" sheetId="9" r:id="rId2"/>]]>`],
+        ['processing instruction', `<?vendor <sheet name="Ghost" sheetId="9" r:id="rId2"/> ?>`],
+    ] as const) {
+        it(`ignores a <sheet> inside a ${label}`, async () => {
+            const bytes = book({
+                sheets: `${ghost}<sheet name="A" sheetId="1" r:id="rId1"/><sheet name="B" sheetId="2" r:id="rId2"/>`,
+                rels: TWO_RELS,
+            });
+            const { data } = await parse_xlsx(bytes);
+            expect(data.sheets.map((sheet) => sheet.name)).toEqual(['A', 'B']);
+            expect(worksheet_part_paths(bytes)).toEqual([
+                'xl/worksheets/sheet1.xml',
+                'xl/worksheets/sheet2.xml',
+            ]);
+        });
+    }
+
+    it('ignores a commented-out workbookPr date1904', () => {
+        const xml = `<workbook xmlns="${MAIN}"><!-- <workbookPr date1904="1"/> --><sheets/></workbook>`;
+        expect(parse_workbook_xml(xml).datemode).toBe(0);
+    });
+});
+
+describe('workbook structure: relationship id by namespace', () => {
+    it('reads the id under the prefix bound to the relationships namespace, not a rebound r:', async () => {
+        // `r:` here names some other namespace; the real id is under `rel:`. Read
+        // literally, sheet A pointed at sheet2.xml and an edit to A landed in B.
+        const bytes = book({
+            sheets: `<sheet name="A" sheetId="1" r:id="rId2" xmlns:r="urn:other" rel:id="rId1" xmlns:rel="${REL}"/>`
+                + `<sheet name="B" sheetId="2" r:id="rId2"/>`,
+            rels: TWO_RELS,
+        });
+        expect(worksheet_part_paths(bytes)).toEqual([
+            'xl/worksheets/sheet1.xml',
+            'xl/worksheets/sheet2.xml',
+        ]);
+        const { data } = await parse_xlsx(bytes);
+        expect(data.sheets[0].rows[0][0]!.raw).toBe('one');
+        const out = write_xlsx_cell_edits(bytes, 0, [{ row: 0, col: 0, value: 'MARK' }]);
+        expect(part_text(out, 'xl/worksheets/sheet1.xml')).toContain('MARK');
+        expect(part_text(out, 'xl/worksheets/sheet2.xml')).not.toContain('MARK');
+    });
+
+    it('reads an id under any prefix bound to the relationships namespace', async () => {
+        const bytes = book({
+            sheets: `<sheet name="A" sheetId="1" rel:id="rId1" xmlns:rel="${REL}"/>`
+                + `<sheet name="B" sheetId="2" r:id="rId2"/>`,
+            rels: TWO_RELS,
+        });
+        const { data } = await parse_xlsx(bytes);
+        expect(data.sheets.map((sheet) => sheet.rows[0][0]!.raw)).toEqual(['one', 'two']);
+    });
+
+    it('refuses a workbook part written with prefixed SpreadsheetML elements', async () => {
+        const bytes = book({
+            sheets: '',
+            rels: TWO_RELS,
+            workbook: `<x:workbook xmlns:x="${MAIN}" xmlns:r="${REL}"><x:sheets>`
+                + `<x:sheet name="A" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>`,
+        });
+        await expect(parse_xlsx(bytes)).rejects.toThrow(/namespace prefix/);
+        expect(() => worksheet_part_paths(bytes)).toThrow(/namespace prefix/);
+    });
+
+    it('refuses a shared-strings part written with prefixed elements rather than show blanks', async () => {
+        const bytes = book({
+            sheets: `<sheet name="A" sheetId="1" r:id="rId1"/>`,
+            rels: `<Relationship Id="rId1" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet1.xml"/>`,
+            parts: {
+                'xl/worksheets/sheet1.xml': `<worksheet xmlns="${MAIN}"><sheetData>`
+                    + `<row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>`,
+                'xl/sharedStrings.xml': `<x:sst xmlns:x="${MAIN}" count="1" uniqueCount="1">`
+                    + `<x:si><x:t>hello</x:t></x:si></x:sst>`,
+            },
+        });
+        await expect(parse_xlsx(bytes)).rejects.toThrow(/namespace prefix/);
+    });
+});
+
+describe('workbook structure: external worksheet relationships', () => {
+    it('does not treat a TargetMode="External" worksheet relationship as a package part', async () => {
+        const bytes = book({
+            sheets: `<sheet name="A" sheetId="1" r:id="rId1"/><sheet name="B" sheetId="2" r:id="rId2"/>`,
+            rels: `<Relationship Id="rId1" Type="${WORKSHEET_TYPE}" Target="worksheets/sheet1.xml"/>`
+                + `<Relationship Id="rId2" Type="${WORKSHEET_TYPE}" Target="/xl/worksheets/sheet2.xml" TargetMode="External"/>`,
+        });
+        const { data } = await parse_xlsx(bytes);
+        expect(data.sheets.map((sheet) => sheet.name)).toEqual(['A']);
+        expect(worksheet_part_paths(bytes)).toEqual(['xl/worksheets/sheet1.xml']);
+    });
+});
+
+describe('workbook structure: styles markup that is not live', () => {
+    const live = '<numFmts count="1"><numFmt numFmtId="164" formatCode="0.000"/></numFmts>'
+        + '<fonts count="1"><font><b/></font></fonts>'
+        + '<cellXfs count="2"><xf numFmtId="0" fontId="0"/><xf numFmtId="164" fontId="0"/></cellXfs>';
+
+    for (const [label, wrap] of [
+        ['comment', (text: string) => `<!-- ${text} -->`],
+        ['CDATA section', (text: string) => `<![CDATA[${text}]]>`],
+        ['processing instruction', (text: string) => `<?vendor ${text} ?>`],
+    ] as const) {
+        it(`ignores numFmts, fonts and cellXfs inside a ${label}`, () => {
+            const ghost = wrap('<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>'
+                + '<fonts count="1"><font><i/></font></fonts>'
+                + '<cellXfs count="1"><xf numFmtId="14" fontId="0"/></cellXfs>');
+            const styles = parse_styles(`<styleSheet xmlns="${MAIN}">${ghost}${live}</styleSheet>`);
+            expect(styles.format_map.get(164)).toBe('0.000');
+            expect(styles.xfs).toEqual([
+                { font_index: 0, format_index: 0 },
+                { font_index: 0, format_index: 164 },
+            ]);
+            expect(styles.fonts).toEqual([{ bold: true, italic: false }]);
+        });
+    }
+
+    it('ignores a commented entry inside a live section', () => {
+        const styles = parse_styles(`<styleSheet xmlns="${MAIN}">`
+            + '<numFmts count="1"><numFmt numFmtId="164" formatCode="0.000"/>'
+            + '<!-- <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/> --></numFmts>'
+            + '<cellXfs count="1"><!-- <xf numFmtId="14"/> --><xf numFmtId="164"/></cellXfs>'
+            + '</styleSheet>');
+        expect(styles.format_map.get(164)).toBe('0.000');
+        expect(styles.xfs).toEqual([{ font_index: 0, format_index: 164 }]);
+    });
+});
