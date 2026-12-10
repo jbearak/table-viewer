@@ -466,6 +466,13 @@ describe('Excel table header cells', () => {
         expect(part_text(edit(raw, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
     });
 
+    it('still edits a sheet that only mentions tablePart without a table', () => {
+        const empty = workbook(`${body}<tableParts count="0"/>`);
+        expect(part_text(edit(empty, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
+        const text = workbook(`<sheetData><row r="1">${cell('A1', 'tablePart')}</row></sheetData>`);
+        expect(() => edit(text, 0, 0, 'x')).not.toThrow();
+    });
+
     it('refuses edits when a table part cannot be followed', () => {
         expect(() => edit(with_table({ rels: false }), 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
         const unbound = with_table({ part: '<tableParts count="1"><tablePart id="rId1"/></tableParts>' });

@@ -1607,7 +1607,6 @@ function assert_no_table_header_edits(
     for (const [id, relationship] of relationships) {
         if (TABLE_RELATIONSHIP_TYPES.has(relationship.type)) table_ids.add(id);
     }
-    if (table_ids.size === 0) unreadable();
 
     const root = find_first_element_by_local_name(xml, 'worksheet');
     const section = root === null ? undefined : direct_child_elements(xml, root.element)
