@@ -628,6 +628,32 @@ describe('apply_cell_edits', () => {
         )).toThrow('Formula exceeds Excel\'s maximum length');
     });
 
+    it('writes cell text up to Excel\'s 32,767-character limit and refuses longer text', () => {
+        const at_limit = 'x'.repeat(32_767);
+        expect(apply_cell_edits(
+            doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+            [{ row: 0, col: 0, value: at_limit }],
+            OPTS,
+        )).toContain(at_limit);
+        for (const edit of [
+            { row: 0, col: 0, value: 'x'.repeat(32_768) },
+            { row: 0, col: 0, value: 'x'.repeat(32_768), force_text: true },
+            {
+                row: 0, col: 0, value: 'x'.repeat(32_768),
+                runs: [
+                    { text: 'x'.repeat(16_384), style: { bold: true } },
+                    { text: 'x'.repeat(16_384) },
+                ],
+            },
+        ]) {
+            expect(() => apply_cell_edits(
+                doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+                [edit],
+                OPTS,
+            )).toThrow('Cell text exceeds Excel\'s maximum length');
+        }
+    });
+
     it('writes an edited shared follower as an explicit formula', () => {
         const out = apply_cell_edits(
             doc(

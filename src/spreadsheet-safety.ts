@@ -20,6 +20,8 @@ export const MAX_WORKBOOK_FORMULA_REFERENCES = 1_000_000;
 export const MAX_WORKBOOK_FORMULA_RANGES = 100_000;
 /** Excel formula body limit, excluding the normalized leading equals sign. */
 export const MAX_XLSX_FORMULA_CHARACTERS = 8_192;
+/** Excel's limit on the text a cell can hold, in UTF-16 code units. */
+export const MAX_XLSX_CELL_TEXT_CHARACTERS = 32_767;
 // Covers UTF-8 plus the standard/numeric XML entity spellings with margin,
 // while bounding allocation before worksheet formula text is decoded.
 export const MAX_XLSX_FORMULA_XML_BYTES = MAX_XLSX_FORMULA_CHARACTERS * 8;
@@ -178,6 +180,19 @@ export function assert_safe_xlsx_formula_text(value: string): void {
         throw new Error(
             'Formula exceeds Excel\'s maximum length '
             + `(${MAX_XLSX_FORMULA_CHARACTERS.toLocaleString()} characters)`,
+        );
+    }
+}
+
+/**
+ * Reject cell text longer than Excel allows: Excel reports such a file as
+ * damaged and cuts the text when it repairs it.
+ */
+export function assert_safe_xlsx_cell_text_length(length: number): void {
+    if (length > MAX_XLSX_CELL_TEXT_CHARACTERS) {
+        throw new Error(
+            'Cell text exceeds Excel\'s maximum length '
+            + `(${MAX_XLSX_CELL_TEXT_CHARACTERS.toLocaleString()} characters)`,
         );
     }
 }

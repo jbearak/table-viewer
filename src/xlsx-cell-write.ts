@@ -54,6 +54,7 @@ import {
     assert_safe_formula_cells,
     assert_safe_formula_ranges,
     assert_safe_formula_references,
+    assert_safe_xlsx_cell_text_length,
     assert_safe_xlsx_formula_text,
     assert_safe_xlsx_formula_xml_bytes,
     create_workbook_budget,
@@ -303,6 +304,9 @@ function build_cell_xml(
     if (edit.runs !== undefined && edit.runs.length > 0) {
         const cell_style = options.cell_font_style?.(xf_index ?? 0);
         if (xlsx_runs_require_inline_string(edit.runs, cell_style)) {
+            assert_safe_xlsx_cell_text_length(
+                edit.runs.reduce((length, run) => length + run.text.length, 0),
+            );
             const font_base = options.run_font_base?.(xf_index ?? 0) ?? '';
             const runs = edit.runs
                 .map((run) => build_run_xml(run, cell_style, font_base, namespace_prefix))
@@ -315,6 +319,7 @@ function build_cell_xml(
     // still clears the cell rather than writing an empty string, which is what
     // the classification would have done with it anyway.
     if (edit.force_text && value !== '') {
+        assert_safe_xlsx_cell_text_length(value.length);
         return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(value)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
     const classified = classify_xlsx_cell_value(value, {
@@ -341,6 +346,7 @@ function build_cell_xml(
         case 'iso-date':
             return `<${q('c')} r="${ref}"${style_attr} t="d"><${q('v')}>${encode_xml(classified.text)}</${q('v')}></${q('c')}>`;
         case 'string':
+            assert_safe_xlsx_cell_text_length(classified.text.length);
             return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(classified.text)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
 }
