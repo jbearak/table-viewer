@@ -6082,10 +6082,15 @@ export function App(): React.JSX.Element {
                                     ) return now;
                                     return host;
                                 };
-                                const merged_append_basis = published === undefined
+                                // A worksheet this refresh removed, renamed or
+                                // renumbered has no seat in the host's state, so
+                                // what the host lacks there is a write it never
+                                // made, not a change to adopt. Keep the store.
+                                const parked = worksheet_target_index(next_sheets, target) === undefined;
+                                const merged_append_basis = published === undefined || parked
                                     ? undefined
                                     : take((changes) => changes.appendBasis);
-                                const merged: WorksheetPendingChanges = published === undefined
+                                const merged: WorksheetPendingChanges = published === undefined || parked
                                     ? current
                                     : {
                                         ...target,

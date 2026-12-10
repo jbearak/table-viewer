@@ -23474,6 +23474,99 @@ describe('rapid structural gestures against refresh echoes', () => {
             .not.toContainEqual(first);
     });
 
+    it('keeps an unacknowledged row move when a refresh renames its worksheet', async () => {
+        // The rename parks the worksheet's store. The host never wrote the
+        // move, so its empty slot is not a change the host made.
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sales', 'Costs'], false);
+        Object.assign(meta.sheets[0], { rowCount: 4, sourceRowCount: 4, worksheetId: worksheet_identity_key('1', 'Sales') });
+        Object.assign(meta.sheets[1], { rowCount: 4, sourceRowCount: 4, worksheetId: worksheet_identity_key('2', 'Costs') });
+        const supported = { rows: { supported: true as const }, columns: { supported: true as const } };
+        const capabilities = {
+            csvEditable: true,
+            csvEditingSupported: true,
+            structuralEditing: { sheets: [supported, supported] },
+        };
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities }));
+        await acquire_editing_session(post_message, 'rename-session');
+        const store = (grid_shell_mock.latest_props as unknown as GridShellProps).pending_row_store!;
+        const { pending_changes_durability } = await import('../webview/host-bridge');
+        const moved = layout(1, 0, 2, 3);
+        await act(async () => {
+            const before = store.snapshot();
+            const staged = store.stage_replace('rename-session', before, {
+                ...before, rowLayout: moved, structuralBasis: basis,
+            });
+            staged!.commit();
+            staged!.notify();
+            pending_changes_durability.publish('rename-session', {
+                sheetIndex: 0,
+                sheetName: 'Sales',
+                worksheetId: worksheet_identity_key('1', 'Sales'),
+                cells: {},
+                ...store.snapshot(),
+            }, 1);
+        });
+
+        const renamed = make_meta(['Revenue', 'Costs'], false);
+        Object.assign(renamed.sheets[0], { rowCount: 4, sourceRowCount: 4, worksheetId: worksheet_identity_key('1', 'Revenue') });
+        Object.assign(renamed.sheets[1], { rowCount: 4, sourceRowCount: 4, worksheetId: worksheet_identity_key('2', 'Costs') });
+        await dispatch_host_message(refresh_snapshot_message(renamed, {
+            generation: 1,
+            sourceGeneration: 1,
+            reason: 'other',
+            capabilities: { ...capabilities, csvEditSessionId: 'rename-session' },
+            state: { pendingEdits: [] },
+        }));
+        expect(store.snapshot().rowLayout).toEqual(moved);
+    });
+
+    it('keeps an unacknowledged row move when a refresh deletes its worksheet', async () => {
+        // The rename parks the worksheet's store. The host never wrote the
+        // move, so its empty slot is not a change the host made.
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sales', 'Costs'], false);
+        Object.assign(meta.sheets[0], { rowCount: 4, sourceRowCount: 4, worksheetId: worksheet_identity_key('1', 'Sales') });
+        Object.assign(meta.sheets[1], { rowCount: 4, sourceRowCount: 4, worksheetId: worksheet_identity_key('2', 'Costs') });
+        const supported = { rows: { supported: true as const }, columns: { supported: true as const } };
+        const capabilities = {
+            csvEditable: true,
+            csvEditingSupported: true,
+            structuralEditing: { sheets: [supported, supported] },
+        };
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities }));
+        await acquire_editing_session(post_message, 'rename-session');
+        const store = (grid_shell_mock.latest_props as unknown as GridShellProps).pending_row_store!;
+        const { pending_changes_durability } = await import('../webview/host-bridge');
+        const moved = layout(1, 0, 2, 3);
+        await act(async () => {
+            const before = store.snapshot();
+            const staged = store.stage_replace('rename-session', before, {
+                ...before, rowLayout: moved, structuralBasis: basis,
+            });
+            staged!.commit();
+            staged!.notify();
+            pending_changes_durability.publish('rename-session', {
+                sheetIndex: 0,
+                sheetName: 'Sales',
+                worksheetId: worksheet_identity_key('1', 'Sales'),
+                cells: {},
+                ...store.snapshot(),
+            }, 1);
+        });
+
+        const renamed = make_meta(['Costs'], false);
+        Object.assign(renamed.sheets[0], { rowCount: 4, sourceRowCount: 4, worksheetId: worksheet_identity_key('2', 'Costs') });
+        await dispatch_host_message(refresh_snapshot_message(renamed, {
+            generation: 1,
+            sourceGeneration: 1,
+            reason: 'other',
+            capabilities: { ...capabilities, csvEditSessionId: 'rename-session' },
+            state: { pendingEdits: [] },
+        }));
+        expect(store.snapshot().rowLayout).toEqual(moved);
+    });
+
     it('recognizes an echo of its first publication after many unacknowledged gestures', async () => {
         const { post_message } = await render_app();
         const meta = make_meta(['Sheet1'], false);
