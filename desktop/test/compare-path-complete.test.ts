@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
     expand_tilde,
     is_existing_directory,
+    resolve_compare_path,
     unique_completion,
 } from '../main/compare-path-complete';
 
@@ -91,5 +92,47 @@ describe('expand_tilde', () => {
             .toBe(path.join(path.sep, 'home', 'j', 'x'));
         // Still only a leading `~` followed by a separator: `~other` is a name.
         expect(expand_tilde('~other/x', '/home/j')).toBe('~other/x');
+    });
+});
+
+describe('resolve_compare_path', () => {
+    // The reviewer's case: two projects with same-named files. A relative entry
+    // has to become the file in the directory the dialog checked it against,
+    // so the comparison opened (and kept in Recent) is A's even if the app is
+    // later launched from B.
+    let project_a: string;
+    let project_b: string;
+    beforeAll(() => {
+        project_a = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-project-a-'));
+        project_b = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-project-b-'));
+        for (const project of [project_a, project_b]) {
+            fs.writeFileSync(path.join(project, 'before.csv'), 'a\n1\n');
+        }
+    });
+    afterAll(() => {
+        fs.rmSync(project_a, { recursive: true, force: true });
+        fs.rmSync(project_b, { recursive: true, force: true });
+    });
+
+    it('resolves a relative name against the base it was checked in', () => {
+        const resolved = resolve_compare_path('before.csv', dir, project_a);
+        expect(resolved).toBe(path.join(project_a, 'before.csv'));
+        expect(path.isAbsolute(resolved)).toBe(true);
+        expect(resolved).not.toBe(path.join(project_b, 'before.csv'));
+    });
+
+    it('resolves parent segments', () => {
+        expect(resolve_compare_path(path.join('..', 'x.csv'), dir, project_a))
+            .toBe(path.resolve(project_a, '..', 'x.csv'));
+    });
+
+    it('expands a tilde before resolving, ignoring the base', () => {
+        expect(resolve_compare_path('~/merp.xlsx', dir, project_a))
+            .toBe(path.join(dir, 'merp.xlsx'));
+    });
+
+    it('leaves an absolute path as it is, apart from normalising it', () => {
+        const absolute = path.join(project_b, 'before.csv');
+        expect(resolve_compare_path(absolute, dir, project_a)).toBe(absolute);
     });
 });

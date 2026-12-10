@@ -106,6 +106,34 @@ describe('record_recent_entry', () => {
     });
 });
 
+describe('relative paths', () => {
+    // A relative path names a different file from every other working
+    // directory. Stored, it would reopen whatever file of that name sits in the
+    // cwd of the launch that clicks the row, not the one that was opened.
+    it('refuses to record a comparison of relative paths', () => {
+        const entries = record_recent_entry(user_data, comparison('a.csv', 'b.csv', 1));
+        expect(entries).toEqual([]);
+        expect(read_recent_entries(user_data)).toEqual([]);
+    });
+
+    it('refuses to record a relative file, keeping what was there', () => {
+        record_recent_entry(user_data, file('/data/kept.csv', 1));
+        const entries = record_recent_entry(user_data, file('data/a.csv', 2));
+        expect(entries).toEqual([file('/data/kept.csv', 1)]);
+        expect(read_recent_entries(user_data)).toEqual([file('/data/kept.csv', 1)]);
+    });
+
+    it('drops relative entries already stored rather than resolving them', () => {
+        write_raw([
+            comparison('a.csv', 'b.csv', 4),
+            comparison('/a.csv', 'b.csv', 3),
+            file('./c.csv', 2),
+            comparison('/a.csv', '/b.csv', 1),
+        ]);
+        expect(read_recent_entries(user_data)).toEqual([comparison('/a.csv', '/b.csv', 1)]);
+    });
+});
+
 describe('read_recent_entries', () => {
     it('is empty when nothing has been recorded', () => {
         expect(read_recent_entries(user_data)).toEqual([]);

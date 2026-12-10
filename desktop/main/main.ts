@@ -73,8 +73,8 @@ import {
 } from './theme';
 import { notices_file_path } from './notices-path';
 import {
-    expand_tilde,
     is_existing_directory,
+    resolve_compare_path,
     unique_completion,
 } from './compare-path-complete';
 import {
@@ -84,6 +84,7 @@ import {
 import { save_open_window_paths, take_open_window_paths } from './window-restoration';
 import {
     clear_recent_entries,
+    is_recent_path,
     read_recent_entries,
     record_recent_entry,
     usable_recent_entries,
@@ -768,14 +769,17 @@ function welcome_recent_request(
     | undefined {
     if (typeof value !== 'object' || value === null) return undefined;
     const entry = value as Record<string, unknown>;
+    // Absolute only, like the stored list: a relative path coming back from the
+    // renderer would resolve against this launch's cwd, not the one it was
+    // opened from.
     if (entry.kind === 'file') {
-        return typeof entry.path === 'string' && can_restore_file(entry.path)
+        return is_recent_path(entry.path) && can_restore_file(entry.path)
             ? { kind: 'file', path: entry.path }
             : undefined;
     }
     if (entry.kind === 'comparison') {
         const { originalPath, modifiedPath } = entry;
-        return typeof originalPath === 'string' && typeof modifiedPath === 'string'
+        return is_recent_path(originalPath) && is_recent_path(modifiedPath)
             && can_restore_file(originalPath) && can_restore_file(modifiedPath)
             ? { kind: 'comparison', originalPath, modifiedPath }
             : undefined;
@@ -1453,7 +1457,9 @@ function register_ipc(): void {
     const check_compare_path = (file_path: unknown): ComparePathCheck => {
         const candidate = typeof file_path === 'string' ? file_path : '';
         const home = app.getPath('home');
-        const resolved = expand_tilde(candidate, home);
+        // The same resolution the submit handler opens with, so the file
+        // checked here is the file that opens.
+        const resolved = resolve_compare_path(candidate, home, process.cwd());
         const extension = path.extname(resolved).toLowerCase().replace(/^\./, '');
         let exists = false;
         try {
@@ -1505,12 +1511,18 @@ function register_ipc(): void {
         // string on opened a window for a literal `~` directory under the
         // process working directory — a file the user was just told exists,
         // failing to load.
+        //
+        // And made absolute against the cwd the checks resolved against. The
+        // paths are also what Recent keeps, and a bare `before.csv` there would
+        // later reopen the `before.csv` of whatever directory that launch ran
+        // in, not this one.
         const home = app.getPath('home');
+        const base_dir = process.cwd();
         submit_window_request(
             {
                 kind: 'compare-files',
-                originalPath: expand_tilde(originalPath, home),
-                modifiedPath: expand_tilde(modifiedPath, home),
+                originalPath: resolve_compare_path(originalPath, home, base_dir),
+                modifiedPath: resolve_compare_path(modifiedPath, home, base_dir),
             },
             launcher && !launcher.isDestroyed() ? launcher : undefined,
         );

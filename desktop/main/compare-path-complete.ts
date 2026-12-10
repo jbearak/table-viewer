@@ -59,6 +59,24 @@ export function expand_tilde(candidate: string, tilde_home?: string): string {
     return candidate;
 }
 
+/**
+ * The absolute file a typed path names: `~` expanded, then anything still
+ * relative resolved against `base_dir`, the directory the dialog's checks were
+ * made in.
+ *
+ * Absolute because the path outlives the dialog. It is handed to the
+ * comparison window and kept in the launcher's Recent list, and a bare
+ * `before.csv` stored there would reopen whichever `before.csv` sits in the
+ * working directory of the launch that clicks the row.
+ */
+export function resolve_compare_path(
+    candidate: string,
+    tilde_home: string | undefined,
+    base_dir: string,
+): string {
+    return path.resolve(base_dir, expand_tilde(candidate, tilde_home));
+}
+
 /** Whether the path names an existing directory. */
 export function is_existing_directory(
     candidate: string,
