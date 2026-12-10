@@ -280,6 +280,23 @@ describe('sheet-name matching', () => {
         expect(local_a1_formula_references("='Ｄata'!A1", 'Data')).toEqual([]);
     });
 
+    it('reads the sheet list once per workbook, not once per reference', () => {
+        let reads = 0;
+        const sheet_names = Array.from({ length: 64 }, (_, index) => `${'Q'.repeat(29)}${index}`);
+        const counted = new Proxy(sheet_names, {
+            get(target, property, receiver) {
+                if (typeof property === 'string' && /^\d+$/.test(property)) reads += 1;
+                return Reflect.get(target, property, receiver);
+            },
+        });
+        const formula = `='${sheet_names[63]}'!A1+'${sheet_names[63]}'!B2`;
+        for (let row = 0; row < 500; row += 1) {
+            expect(workbook_a1_formula_references(formula, 0, counted)[0].sourceSheetIndex).toBe(63);
+        }
+        // A linear scan per reference read 64 names a thousand times.
+        expect(reads).toBeLessThanOrEqual(2 * sheet_names.length);
+    });
+
     it('moves cells only on the sheet the qualifier names', () => {
         const moves = [{ sheetIndex: 0, sourceRow: 0, sourceColumn: 0, destinationRow: 4, destinationColumn: 0 }];
         expect(retarget_moved_a1_formula("='Ｄata'!A1+DATA!A1", 5, names, moves))
