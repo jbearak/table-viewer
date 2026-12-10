@@ -9,6 +9,9 @@ import {
     assert_safe_xlsx_formula_xml_bytes,
     create_workbook_budget,
     MAX_WORKBOOK_CELLS,
+    MAX_SHEET_COLUMNS,
+    MAX_SHEET_ROWS,
+    assert_safe_merge_ranges,
     MAX_WORKBOOK_FORMULAS,
     type WorkbookBudget,
 } from './spreadsheet-safety';
@@ -74,6 +77,7 @@ import {
 } from './ooxml-worksheet-scan';
 import { worksheet_sheet_data_element } from './xlsx-cell-write';
 import { scan_worksheet_hyperlinks } from './xlsx-hyperlink-write';
+import { MergeIndex } from './webview/merge-index';
 
 // --- ZIP / Entry Access ---
 
@@ -530,22 +534,18 @@ function parse_worksheet_core(
         rich_cache.set(key, rich ?? null);
         return rich;
     };
-    // Parse dimension and validate row/col limits early before materializing cells
-    const dim = parse_dimension(xml);
-    if (dim && dim.row_count > 0 && dim.col_count > 0) {
-        // Check row/col limits without mutating budget — full budget check happens after parsing
-        assert_safe_sheet_shape(
-            {
-                total_cells: 0,
-                total_formulas: 0,
-                total_formula_references: 0,
-                total_formula_ranges: 0,
-            },
-            dim.row_count,
-            dim.col_count,
-            0,
-        );
-    }
+    // The dimension only widens the sheet (trailing blank rows and columns stay
+    // visible). One past the sheet caps is ignored rather than refused: Excel
+    // opens such files, and the cells present still decide the extent, so a
+    // cell past the caps is refused below.
+    const declared_dim = parse_dimension(xml);
+    const dim = declared_dim
+        && Number.isSafeInteger(declared_dim.row_count)
+        && Number.isSafeInteger(declared_dim.col_count)
+        && declared_dim.row_count <= MAX_SHEET_ROWS
+        && declared_dim.col_count <= MAX_SHEET_COLUMNS
+        ? declared_dim
+        : null;
 
     // Parse merge cells
     const merges: MergeRange[] = [];
@@ -559,9 +559,6 @@ function parse_worksheet_core(
             if (range) merges.push(range);
         });
     }
-
-    // Build merged cells set — deferred until after safety validation
-    const merged_cells = new Set<string>();
 
     // Parse cells
     const cells = new Map<string, CellData>();
@@ -980,17 +977,27 @@ function parse_worksheet_core(
     // A dimension alone does not create rows, but numbered blank `<row>` elements
     // do. Columns still follow the dimension when a cell-free sheet declares one.
     const has_physical_rows = cells.size > 0 || max_row > 0;
-    const row_count = !has_physical_rows
+    let row_count = !has_physical_rows
         ? 0
         : dim && dim.row_count > 0 ? Math.max(dim.row_count, max_row) : max_row;
-    const col_count = !has_physical_rows
+    let col_count = !has_physical_rows
         ? 0
         : dim && dim.col_count > 0 ? Math.max(dim.col_count, max_col) : max_col;
+    // A dimension that would spend the rest of the workbook's cell budget is
+    // treated like one past the caps: the cells present decide the extent.
+    if (
+        (row_count > max_row || col_count > max_col)
+        && budget.total_cells + row_count * col_count > MAX_WORKBOOK_CELLS
+    ) {
+        row_count = max_row;
+        col_count = max_col;
+    }
 
-    // Validate final shape (catches cells beyond dimension and merge count)
+    // Validate final shape (catches cells beyond the caps and merge count)
     assert_safe_sheet_shape(budget, row_count, col_count, merges.length);
 
-    // Expand merges into merged_cells set, clamping to validated bounds
+    // Clamp merges to the validated bounds. They stay ranges: covered cells
+    // are answered by a range lookup, never expanded one by one.
     const normalized_merges: MergeRange[] = [];
     for (const m of merges) {
         if (m.startRow >= row_count || m.startCol >= col_count) continue;
@@ -1004,13 +1011,9 @@ function parse_worksheet_core(
         if (sr > er || sc > ec) continue;
 
         normalized_merges.push({ startRow: sr, startCol: sc, endRow: er, endCol: ec });
-        for (let r = sr; r <= er; r++) {
-            for (let c = sc; c <= ec; c++) {
-                if (r === sr && c === sc) continue;
-                merged_cells.add(`${r}:${c}`);
-            }
-        }
     }
+    assert_safe_merge_ranges(budget, normalized_merges);
+    const merged_cells = new MergeIndex(normalized_merges);
 
     return {
         cells,
@@ -1189,7 +1192,9 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         open_xlsx_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
-    const workings: WorksheetWorking[] = [];
+    // Computed per sheet rather than over a list of every sheet's working set,
+    // so each sheet's cells and merges are released once its store is filled.
+    let has_formatting = false;
 
     const present_entries = sheet_entries.flatMap((entry) => {
         const path = rels.get(entry.rId);
@@ -1217,7 +1222,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
             worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
         );
-        workings.push(working);
+        has_formatting ||= working_has_formatting([working]);
         sheets.push(make_streaming_sheet(
             entry.name,
             working,
@@ -1233,5 +1238,5 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         ));
     }
 
-    return { sheets, hasFormatting: working_has_formatting(workings), warnings: [] };
+    return { sheets, hasFormatting: has_formatting, warnings: [] };
 }
