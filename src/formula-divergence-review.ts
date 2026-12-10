@@ -377,9 +377,12 @@ function* dependent_steps(
             since_yield = 0;
             yield;
         }
-        const error = calculated[index]?.error;
+        // The calculator stops early on work it cannot finish (a formula nested
+        // too deeply); a target it never reached counts as unchecked.
+        const result = calculated[index];
+        const error = result?.error;
         if (error === 'invalid reference') ref.push(targets[index]!);
-        else if (error !== undefined && UNCHECKED_ERRORS.has(error)) {
+        else if (result === undefined || (error !== undefined && UNCHECKED_ERRORS.has(error))) {
             (index < from_graph ? unchecked : unchecked_pending).push(targets[index]!);
         }
     }

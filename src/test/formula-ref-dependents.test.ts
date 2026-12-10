@@ -125,6 +125,21 @@ describe('formulas that use a #REF! formula', () => {
         ]);
     });
 
+    it('counts a formula the calculator stopped before as one that might break', async () => {
+        const source = await prices(['=Data!D6', '=1', '=2']);
+        const review = review_formula_divergence(source, [
+            // Summary!A2: nested too deeply to calculate, so calculation stops here.
+            { sheetIndex: 1, row: 1, column: 0, value: `=${'-'.repeat(300)}1`, writesFormula: true },
+            // Summary!A3, after it: uses the All total.
+            { sheetIndex: 1, row: 2, column: 0, value: '=Data!D6+1', writesFormula: true },
+        ], price_deleted(source));
+        expect(listed(review)).toEqual([
+            '0!5:2 =SUM(C2:C5) ref',
+            '1!0:0 =Data!C6 ref',
+            '1!2:0 =Data!C6+1 unchecked',
+        ]);
+    });
+
     it('passes nothing on through a pending formula that catches errors', async () => {
         const source = await prices(['=Data!D6', '=A1*2']);
         const review = review_formula_divergence(source, [

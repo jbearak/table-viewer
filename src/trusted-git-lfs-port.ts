@@ -65,6 +65,9 @@ export function create_trusted_git_lfs_port(
     trusted: Set<string>,
     resolve_directory: (directory: string) => string | undefined = real_directory,
 ): GitLfsPort {
+    /** Prompts still open, by directory, so concurrent requests (both sides
+     *  of a comparison) share one instead of stacking a second. */
+    const asking = new Map<string, Promise<boolean>>();
     /** `resource` re-rooted at its approved real directory, or the outcome to
      *  report instead of running git. */
     const approve = async (
@@ -77,7 +80,12 @@ export function create_trusted_git_lfs_port(
         const directory = resolve_directory(path.dirname(file_path));
         if (directory === undefined) return { refused: { type: 'failed', reason: 'notARepository' } };
         if (!trusted.has(directory)) {
-            const allowed = await confirm(directory).catch(() => false);
+            let answer = asking.get(directory);
+            if (answer === undefined) {
+                answer = confirm(directory).catch(() => false).finally(() => asking.delete(directory));
+                asking.set(directory, answer);
+            }
+            const allowed = await answer;
             if (!allowed) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
             trusted.add(directory);
         }
