@@ -15,6 +15,7 @@ vi.mock('../formula-anchors', async (original) => {
             if (args[0] === '=A2+2') {
                 throw new SyntaxError('Invalid regular expression: /^[0-9]+/: Maximum call stack size exceeded');
             }
+            if (args[0] === '=A2+3') throw new SyntaxError('Invalid regular expression: /^[0-9]+/: Stack overflow');
             return actual.render_formula(...args);
         },
     };
@@ -25,11 +26,11 @@ const cell = (formula: string): RenderedCell => ({
 });
 
 it('leaves a target uncalculated when the stack overflows inside the formula renderer', () => {
-    // A1 and B1 each overflow while rendering, as a RangeError and as the
-    // SyntaxError V8 raises for a regular expression compiled at that depth.
-    const rows = [[cell('=A2+1'), cell('=A2+2'), cell('=2')], [cell('=1')]];
+    // A1, B1 and C1 each overflow while rendering: as a RangeError, and as
+    // both SyntaxErrors V8 raises for a regular expression compiled at that depth.
+    const rows = [[cell('=A2+1'), cell('=A2+2'), cell('=A2+3'), cell('=2')], [cell('=1')]];
     const meta: WorkbookMeta = { hasFormatting: false, sheets: [{
-        name: 'Data', rowCount: 2, sourceRowCount: 2, columnCount: 3, merges: [], hasFormatting: false,
+        name: 'Data', rowCount: 2, sourceRowCount: 2, columnCount: 4, merges: [], hasFormatting: false,
     }] };
     const source: DataSource = {
         meta: () => meta,
@@ -42,7 +43,7 @@ it('leaves a target uncalculated when the stack overflows inside the formula ren
     };
     expect(calculate_workbook_formulas(source, {
         edits: [],
-        targets: [0, 1, 2].map((column) => ({ sheetIndex: 0, row: 0, column })),
+        targets: [0, 1, 2, 3].map((column) => ({ sheetIndex: 0, row: 0, column })),
         layouts: [{ bodyStart: 0, band: [] }],
-    })).toEqual([{ sheetIndex: 0, row: 0, column: 2, value: '2' }]);
+    })).toEqual([{ sheetIndex: 0, row: 0, column: 3, value: '2' }]);
 });

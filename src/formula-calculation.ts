@@ -1185,12 +1185,14 @@ export function* calculate_workbook_formula_steps(
 
 /**
  * Whether `error` is V8 running out of native stack. Usually a RangeError, but
- * a regular expression compiled at that depth fails as a SyntaxError
- * ("Invalid regular expression: /…/: Maximum call stack size exceeded").
+ * a regular expression compiled at that depth fails as a SyntaxError ending in
+ * either "Maximum call stack size exceeded" or "Stack overflow".
  */
 function is_stack_overflow(error: unknown): boolean {
-    return (error instanceof RangeError || error instanceof SyntaxError)
-        && error.message.endsWith('Maximum call stack size exceeded');
+    if (error instanceof RangeError) return error.message === 'Maximum call stack size exceeded';
+    return error instanceof SyntaxError
+        && error.message.startsWith('Invalid regular expression: ')
+        && (error.message.endsWith(': Maximum call stack size exceeded') || error.message.endsWith(': Stack overflow'));
 }
 
 /** Calculate synchronously for save planning and focused callers. */
