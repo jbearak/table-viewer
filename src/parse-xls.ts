@@ -1,5 +1,8 @@
-import CFB from 'cfb';
+import { read_compound_file_stream } from './ole-compound-file';
+import { MergeIndex } from './webview/merge-index';
 import {
+    MAX_SHEET_MERGES,
+    assert_safe_merge_ranges,
     assert_safe_sheet_count,
     assert_safe_sheet_shape,
     create_workbook_budget,
@@ -40,6 +43,12 @@ const RT_LABEL = 0x0204;
 const RT_FILEPASS = 0x002F;
 const RT_FORMULA = 0x0006;
 const RT_STRING = 0x0207;
+/** Every record type the parser reads; the scan skips the rest. */
+const PARSED_RECORD_TYPES: ReadonlySet<number> = new Set([
+    RT_BOF, RT_EOF, RT_BOUNDSHEET8, RT_DATEMODE, RT_SST, RT_FONT, RT_XF, RT_FORMAT,
+    RT_DIMENSION, RT_LABELSST, RT_NUMBER, RT_RK, RT_MULRK, RT_BOOLERR, RT_BLANK,
+    RT_MERGECELLS, RT_LABEL, RT_FILEPASS, RT_FORMULA, RT_STRING,
+]);
 
 const BIFF8_VERSION = 0x0600;
 
@@ -69,7 +78,13 @@ interface SheetEntry {
 }
 
 
+/** Entries a 16-bit index can name (fonts from an XF, XFs from a cell). */
+const MAX_INDEXED_ENTRIES = 65_536;
+
+let malformed_warnings = 0;
+/** Logged at most 100 times per workbook: a crafted file can hold millions. */
 function warn_malformed_record(message: string): void {
+    if (++malformed_warnings > 100) return;
     console.warn(`[parse-xls] ${message}`);
 }
 
@@ -80,10 +95,183 @@ export interface ScanResult {
     truncated: boolean;
 }
 
-export function scan_records(buf: Buffer): ScanResult {
-    const records: BiffRecord[] = [];
+/**
+ * Most records a workbook stream may hold, counting only the records the
+ * parser reads and their CONTINUE records: the cell count of one full BIFF8
+ * sheet (65,536 x 256). Records are held packed (16 bytes each), so the cap
+ * bounds the scan's work more than its memory.
+ */
+export const MAX_XLS_RECORDS = 65_536 * 256;
+
+/** Record types whose CONTINUE records restart a string, so stay chunked. */
+const CHUNKED_TYPES: ReadonlySet<number> = new Set([0x00FC /* SST */, RT_LABEL, RT_STRING]);
+
+/** A record's bytes with its CONTINUE records appended, and where each part starts. */
+interface ChunkLayout {
+    total: Buffer;
+    starts: ArrayLike<number>;
+}
+
+/**
+ * One record of a {@link RecordTable}, built when read and dropped after:
+ * its data is sliced from the stream on access.
+ */
+class ScannedRecord implements BiffRecord {
+    constructor(
+        readonly type: number,
+        readonly offset: number,
+        private readonly stream: Buffer,
+        private readonly length: number,
+        /** How many CONTINUE records follow this one in the stream. */
+        private readonly continues: number,
+    ) {}
+
+    /** The record's own bytes; for a non-string type, with its CONTINUEs appended. */
+    get data(): Buffer {
+        const own = this.stream.subarray(this.offset + 4, this.offset + 4 + this.length);
+        if (this.continues === 0 || CHUNKED_TYPES.has(this.type)) return own;
+        return this.layout().total;
+    }
+
+    /** The parts as separate views, for callers that want them (tests). */
+    get _chunks(): Buffer[] | undefined {
+        if (this.continues === 0 || !CHUNKED_TYPES.has(this.type)) return undefined;
+        const { total, starts } = this.layout();
+        return Array.from({ length: starts.length }, (_unused, i) =>
+            total.subarray(starts[i], i + 1 < starts.length ? starts[i + 1] : total.length));
+    }
+
+    has_continues(): boolean {
+        return this.continues > 0;
+    }
+
+    /** Copies the parts into one buffer without making a view per part. */
+    layout(): ChunkLayout {
+        const starts = new Float64Array(this.continues + 1);
+        let pos = this.offset;
+        let size = 0;
+        for (let part = 0; part <= this.continues; part++) {
+            starts[part] = size;
+            const len = this.stream.readUInt16LE(pos + 2);
+            size += len;
+            pos += 4 + len;
+        }
+        const total = Buffer.allocUnsafe(size);
+        pos = this.offset;
+        for (let part = 0; part <= this.continues; part++) {
+            const len = this.stream.readUInt16LE(pos + 2);
+            this.stream.copy(total, starts[part], pos + 4, pos + 4 + len);
+            pos += 4 + len;
+        }
+        return { total, starts };
+    }
+}
+
+/** A record's CONTINUE layout, or undefined when it has no CONTINUE records. */
+function chunk_layout(rec: BiffRecord): ChunkLayout | undefined {
+    if (rec instanceof ScannedRecord) {
+        return rec.has_continues() && CHUNKED_TYPES.has(rec.type) ? rec.layout() : undefined;
+    }
+    if (!rec._chunks) return undefined;
+    const starts: number[] = [];
+    let running = 0;
+    for (const chunk of rec._chunks) {
+        starts.push(running);
+        running += chunk.length;
+    }
+    return { total: Buffer.concat(rec._chunks), starts };
+}
+
+/**
+ * The records of a workbook stream, packed into typed arrays: a type, an
+ * offset, a length and a CONTINUE count per record. Readers get transient
+ * {@link ScannedRecord} objects, so millions of short records cost what their
+ * fields do, not an object and a Buffer view each.
+ */
+class RecordTable implements Iterable<BiffRecord> {
+    private types = new Uint16Array(64);
+    private offsets = new Float64Array(64);
+    private lengths = new Uint16Array(64);
+    private continues = new Uint32Array(64);
+    length = 0;
+
+    constructor(private readonly stream: Buffer) {}
+
+    push(type: number, offset: number, length: number): void {
+        if (this.length === this.types.length) {
+            const grow = <T extends Uint16Array | Float64Array | Uint32Array>(old: T): T => {
+                const next = new (old.constructor as new (n: number) => T)(old.length * 2);
+                next.set(old);
+                return next;
+            };
+            this.types = grow(this.types);
+            this.offsets = grow(this.offsets);
+            this.lengths = grow(this.lengths);
+            this.continues = grow(this.continues);
+        }
+        this.types[this.length] = type;
+        this.offsets[this.length] = offset;
+        this.lengths[this.length] = length;
+        this.continues[this.length] = 0;
+        this.length++;
+    }
+
+    add_continue(): void {
+        this.continues[this.length - 1]++;
+    }
+
+    type_at(index: number): number {
+        return this.types[index];
+    }
+
+    offset_at(index: number): number {
+        return this.offsets[index];
+    }
+
+    at(index: number): BiffRecord {
+        return new ScannedRecord(
+            this.types[index], this.offsets[index], this.stream, this.lengths[index], this.continues[index],
+        );
+    }
+
+    *range(start: number, end: number): Generator<BiffRecord> {
+        for (let index = start; index < end; index++) yield this.at(index);
+    }
+
+    [Symbol.iterator](): Iterator<BiffRecord> {
+        return this.range(0, this.length);
+    }
+
+    *of_type(type: number): Generator<BiffRecord> {
+        for (let index = 0; index < this.length; index++) {
+            if (this.types[index] === type) yield this.at(index);
+        }
+    }
+}
+
+/**
+ * Split a workbook stream into a packed record table. With `keep`, records of
+ * any other type are skipped, along with the CONTINUE records that follow
+ * them, so a stream padded with records the parser never reads costs nothing.
+ */
+function scan_record_table(
+    buf: Buffer,
+    max_records = MAX_XLS_RECORDS,
+    keep?: ReadonlySet<number>,
+): { table: RecordTable; truncated: boolean } {
+    const table = new RecordTable(buf);
     let pos = 0;
     let truncated = false;
+    let skipping = false;
+    // Records and the CONTINUE records attached to them both count.
+    let held = 0;
+    const hold = () => {
+        if (++held > max_records) {
+            throw new Error(
+                `Workbook has too many records to open safely (max ${max_records.toLocaleString('en-US')})`,
+            );
+        }
+    };
 
     while (pos + 4 <= buf.length) {
         const type = buf.readUInt16LE(pos);
@@ -93,38 +281,35 @@ export function scan_records(buf: Buffer): ScanResult {
             truncated = true;
             break;
         }
-
-        const data = Buffer.from(buf.subarray(pos + 4, pos + 4 + len));
         const offset = pos;
         pos += 4 + len;
 
-        if (type === RECORD_CONTINUE && records.length > 0) {
-            const prev = records[records.length - 1];
-            if (!prev._chunks) {
-                prev._chunks = [prev.data];
-            }
-            prev._chunks.push(data);
-        } else {
-            records.push({ type, data, offset });
+        if (type === RECORD_CONTINUE && table.length > 0) {
+            if (skipping) continue;
+            hold();
+            table.add_continue();
+            continue;
         }
+        skipping = keep !== undefined && !keep.has(type);
+        if (skipping) continue;
+        hold();
+        table.push(type, offset, len);
     }
+    return { table, truncated };
+}
 
-    // Finalize Continue chunks: for records that contain strings (SST, LABEL, STRING),
-    // preserve chunk boundaries since CONTINUE records insert a fresh option byte.
-    // For other records, flatten into a single buffer.
-    const chunked_types = new Set([0x00FC /* SST */, RT_LABEL, RT_STRING]);
-    for (const rec of records) {
-        if (rec._chunks) {
-            if (chunked_types.has(rec.type)) {
-                // Keep chunks for chunk-aware string decoding
-            } else {
-                rec.data = Buffer.concat(rec._chunks);
-                delete rec._chunks;
-            }
-        }
-    }
-
-    return { records, truncated };
+/**
+ * Split a workbook stream into records. A record of a string type (SST,
+ * LABEL, STRING) exposes its CONTINUE records as `_chunks`, since each starts
+ * a fresh option byte; any other type has them appended to its `data`.
+ */
+export function scan_records(
+    buf: Buffer,
+    max_records = MAX_XLS_RECORDS,
+    keep?: ReadonlySet<number>,
+): ScanResult {
+    const { table, truncated } = scan_record_table(buf, max_records, keep);
+    return { records: Array.from(table), truncated };
 }
 
 // --- Layer 2 Helpers: Decoders ---
@@ -220,19 +405,12 @@ export function read_biff8_string(buf: Buffer, offset: number, char_count: numbe
 function read_biff8_string_chunked(
     rec: BiffRecord, data_offset: number, char_count: number
 ): StringReadResult {
-    if (!rec._chunks) {
+    const layout = chunk_layout(rec);
+    if (!layout) {
         return read_biff8_string(rec.data, data_offset, char_count);
     }
-
-    const chunks = rec._chunks;
-    const total_buf = Buffer.concat(chunks);
-
-    const chunk_offsets: number[] = [];
-    let running = 0;
-    for (const c of chunks) {
-        chunk_offsets.push(running);
-        running += c.length;
-    }
+    const total_buf = layout.total;
+    const chunk_offsets = layout.starts;
 
     let abs_pos = data_offset;
 
@@ -261,13 +439,14 @@ function read_biff8_string_chunked(
     let value = '';
     let chars_remaining = char_count;
 
+    // abs_pos only moves forward, so the chunk holding it is found by a
+    // cursor that moves forward too: the last chunk starting at or before
+    // abs_pos. Searching from the end on every step was quadratic in the
+    // number of CONTINUE records.
+    let current_chunk = 0;
     while (chars_remaining > 0 && abs_pos < total_buf.length) {
-        let current_chunk = 0;
-        for (let ci = chunk_offsets.length - 1; ci >= 0; ci--) {
-            if (abs_pos >= chunk_offsets[ci]) {
-                current_chunk = ci;
-                break;
-            }
+        while (current_chunk + 1 < chunk_offsets.length && chunk_offsets[current_chunk + 1] <= abs_pos) {
+            current_chunk++;
         }
 
         const chunk_end = current_chunk + 1 < chunk_offsets.length
@@ -320,28 +499,18 @@ function read_biff8_string_chunked(
  * Each CONTINUE chunk starts with a fresh compression flag byte that may
  * differ from the original string's flag. We must decode strings chunk-aware.
  */
-function read_sst(records: BiffRecord[]): string[] {
+function read_sst(records: Iterable<BiffRecord>): string[] {
     const strings: string[] = [];
 
     for (const rec of records) {
         if (rec.type !== RT_SST) continue;
 
-        const chunks = rec._chunks ?? [rec.data];
-
-        // Build a reader that tracks position across chunks
-        const total_buf = Buffer.concat(chunks);
-
-        // Absolute position in the concatenated buffer
-        // But we also track chunk boundaries for flag-byte re-reads
-        const chunk_offsets: number[] = [];
-        let running = 0;
-        for (const c of chunks) {
-            chunk_offsets.push(running);
-            running += c.length;
-        }
+        // The record and its CONTINUE records in one buffer, with the chunk
+        // boundaries kept for flag-byte re-reads.
+        const { total: total_buf, starts: chunk_offsets } = chunk_layout(rec)
+            ?? { total: rec.data, starts: [0] };
         if (total_buf.length < 8) {
             warn_malformed_record('Skipping truncated SST record header');
-            delete rec._chunks;
             break;
         }
 
@@ -459,14 +628,13 @@ function read_sst(records: BiffRecord[]): string[] {
             strings.push(value);
         }
 
-        delete rec._chunks;
         break;
     }
 
     return strings;
 }
 
-function read_fonts(records: BiffRecord[]): FontEntry[] {
+function read_fonts(records: Iterable<BiffRecord>): FontEntry[] {
     const fonts: FontEntry[] = [];
 
     for (const rec of records) {
@@ -485,12 +653,14 @@ function read_fonts(records: BiffRecord[]): FontEntry[] {
             fonts.push({ bold: false, italic: false });
         }
         fonts.push({ bold, italic });
+        // An XF names its font by a 16-bit index; later fonts are unreachable.
+        if (fonts.length >= MAX_INDEXED_ENTRIES) break;
     }
 
     return fonts;
 }
 
-function read_xfs(records: BiffRecord[]): XfEntry[] {
+function read_xfs(records: Iterable<BiffRecord>): XfEntry[] {
     const xfs: XfEntry[] = [];
 
     for (const rec of records) {
@@ -503,12 +673,14 @@ function read_xfs(records: BiffRecord[]): XfEntry[] {
         const font_index = buf.readUInt16LE(0);
         const format_index = buf.readUInt16LE(2);
         xfs.push({ font_index, format_index });
+        // A cell names its XF by a 16-bit index; later XFs are unreachable.
+        if (xfs.length >= MAX_INDEXED_ENTRIES) break;
     }
 
     return xfs;
 }
 
-function read_formats(records: BiffRecord[]): Map<number, string> {
+function read_formats(records: Iterable<BiffRecord>): Map<number, string> {
     const formats = new Map<number, string>();
 
     for (const rec of records) {
@@ -527,7 +699,7 @@ function read_formats(records: BiffRecord[]): Map<number, string> {
     return formats;
 }
 
-function read_bound_sheets(records: BiffRecord[]): SheetEntry[] {
+function read_bound_sheets(records: Iterable<BiffRecord>): SheetEntry[] {
     const sheets: SheetEntry[] = [];
 
     for (const rec of records) {
@@ -541,13 +713,20 @@ function read_bound_sheets(records: BiffRecord[]): SheetEntry[] {
         const char_count = buf[6];
         const result = read_biff8_string(buf, 7, char_count);
         sheets.push({ name: result.value, offset });
+        assert_safe_sheet_count(sheets.length);
     }
 
     return sheets;
 }
 
-function read_datemode(records: BiffRecord[]): DateMode {
-    const rec = records.find((record) => record.type === RT_DATEMODE);
+function read_datemode(records: Iterable<BiffRecord>): DateMode {
+    let rec: BiffRecord | undefined;
+    for (const record of records) {
+        if (record.type === RT_DATEMODE) {
+            rec = record;
+            break;
+        }
+    }
     if (!rec || rec.data.length < 2) return 0;
     return rec.data.readUInt16LE(0) === 1 ? 1 : 0;
 }
@@ -584,7 +763,7 @@ interface SheetWorking extends WorkingSet {
  * direct-to-store streaming path consume it, so they cannot diverge.
  */
 function parse_sheet_working(
-    records: BiffRecord[],
+    records: Iterable<BiffRecord>,
     sst: string[],
     xfs: XfEntry[],
     fonts: FontEntry[],
@@ -745,7 +924,7 @@ function parse_sheet_working(
             }
 
             case RT_LABEL: {
-                const buf = rec._chunks ? Buffer.concat(rec._chunks) : rec.data;
+                const buf = chunk_layout(rec)?.total ?? rec.data;
                 if (buf.length < 9) {
                     warn_malformed_record('Skipping truncated LABEL record');
                     break;
@@ -850,6 +1029,11 @@ function parse_sheet_working(
                     merges.push({ startRow, startCol, endRow, endCol });
                     pos += 8;
                 }
+                // Refuse as soon as the count is past the cap, not after
+                // every MERGECELLS record in the sheet has been collected.
+                if (merges.length > MAX_SHEET_MERGES) {
+                    assert_safe_sheet_shape(budget, 0, 0, merges.length);
+                }
                 break;
             }
         }
@@ -857,9 +1041,7 @@ function parse_sheet_working(
 
     assert_safe_sheet_shape(budget, row_count, col_count, merges.length);
 
-    // Build merged cells set
     const normalized_merges: MergeRange[] = [];
-    const merged_cells = new Set<string>();
     for (const m of merges) {
         if (row_count <= 0 || col_count <= 0) continue;
         if (m.startRow > m.endRow || m.startCol > m.endCol) continue;
@@ -879,22 +1061,45 @@ function parse_sheet_working(
             endRow: clampedEndRow,
             endCol: clampedEndCol,
         });
-
-        for (let r = clampedStartRow; r <= clampedEndRow; r++) {
-            for (let c = clampedStartCol; c <= clampedEndCol; c++) {
-                if (r === clampedStartRow && c === clampedStartCol) continue;
-                merged_cells.add(`${r}:${c}`);
-            }
-        }
     }
+
+    // Merges stay ranges, as in the .xlsx reader: charged against the
+    // workbook's merged-area budget and looked up through an index, never
+    // expanded cell by cell. A merge overlapping an earlier one is dropped
+    // rather than refusing the file, which has always opened.
+    const disjoint_merges = without_overlapping_merges(normalized_merges);
+    assert_safe_merge_ranges(budget, disjoint_merges);
+    const merged_cells = new MergeIndex(disjoint_merges);
 
     return {
         cells,
         merged_cells,
-        merges: normalized_merges,
+        merges: disjoint_merges,
         row_count,
         col_count,
     };
+}
+
+/**
+ * `merges` without any range that overlaps one kept before it (taken in row
+ * order), in their original order. Excel never writes overlapping merges; a
+ * file that has them keeps the first, so every cell has one owner.
+ */
+function without_overlapping_merges(merges: readonly MergeRange[]): MergeRange[] {
+    const order = merges.map((_merge, index) => index)
+        .sort((a, b) => merges[a].startRow - merges[b].startRow || a - b);
+    const keep = new Uint8Array(merges.length);
+    // Kept ranges still open at the current row; disjoint, so at most one per
+    // column of the sheet.
+    let active: MergeRange[] = [];
+    for (const index of order) {
+        const m = merges[index];
+        active = active.filter((other) => other.endRow >= m.startRow);
+        if (active.some((other) => other.startCol <= m.endCol && m.startCol <= other.endCol)) continue;
+        keep[index] = 1;
+        active.push(m);
+    }
+    return merges.filter((_merge, index) => keep[index] === 1);
 }
 
 /**
@@ -903,7 +1108,7 @@ function parse_sheet_working(
  * so the dense output is byte-identical to the streaming store's reads.
  */
 export function parse_sheet_records(
-    records: BiffRecord[],
+    records: Iterable<BiffRecord>,
     sst: string[],
     xfs: XfEntry[],
     fonts: FontEntry[],
@@ -925,14 +1130,17 @@ export function parse_sheet_records(
 
 /**
  * Per-sheet slice produced by `open_workbook`: the sheet name plus the record
- * slice for that sheet (or null when the sheet's BOF could not be located).
+ * range for that sheet (or null when the sheet's BOF could not be located).
+ * Kept as indices and read straight from the record table, since a crafted
+ * BOUNDSHEET table can point all 64 sheets at the same records.
  */
 interface SheetSlice {
     name: string;
-    records: BiffRecord[] | null;
+    range: { start: number; end: number } | null;
 }
 
 interface OpenedWorkbook {
+    records: RecordTable;
     sst: string[];
     fonts: FontEntry[];
     xfs: XfEntry[];
@@ -943,8 +1151,6 @@ interface OpenedWorkbook {
     warnings: string[];
 }
 
-const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
-
 /**
  * Open an .xls workbook: validate the container, read the global tables, and
  * slice the records for each sheet. Shared by the densifying `parse_xls` and the
@@ -952,31 +1158,25 @@ const OLE_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe
  * boundary detection and warning ordering are byte-identical across both paths.
  */
 function open_workbook(buffer: Buffer): OpenedWorkbook {
+    malformed_warnings = 0;
     const warnings: string[] = [];
 
-    // An .xls is an OLE Compound File. cfb also accepts ZIP and MAD input, and
-    // takes its ZIP path for an OLE header claiming version 0, inflating every
-    // ZIP entry up front, outside this module's limits. So only a full OLE
-    // header with major version 3 or 4 reaches cfb.
-    if (buffer.length < 512
-        || !buffer.subarray(0, OLE_SIGNATURE.length).equals(OLE_SIGNATURE)
-        || ![3, 4].includes(buffer.readUInt16LE(26))) {
-        throw new Error('Not a valid .xls file');
-    }
-    let cfb_file: ReturnType<typeof CFB.read>;
+    // An .xls is an OLE Compound File. Only its Workbook (BIFF8) or Book
+    // (BIFF5) stream is read, by a reader whose work is linear in the file
+    // size; the general-purpose cfb package can loop forever or copy a chain
+    // once per directory entry on a crafted container (see ole-compound-file).
+    let workbook_stream: Buffer | undefined;
     try {
-        cfb_file = CFB.read(buffer, { type: 'buffer' });
+        workbook_stream = read_compound_file_stream(buffer, ['Workbook', 'Book']);
     } catch {
         throw new Error('Not a valid .xls file');
     }
-
-    const workbook_entry = CFB.find(cfb_file, '/Workbook') ?? CFB.find(cfb_file, '/Book');
-    if (!workbook_entry?.content) {
+    if (!workbook_stream) {
         throw new Error('No workbook data found in .xls file');
     }
 
-    const wb_buf = Buffer.from(workbook_entry.content);
-    const { records, truncated } = scan_records(wb_buf);
+    const wb_buf = workbook_stream;
+    const { table: records, truncated } = scan_record_table(wb_buf, MAX_XLS_RECORDS, PARSED_RECORD_TYPES);
 
     if (truncated) {
         warnings.push('Some data in this file could not be read. The file may be damaged.');
@@ -987,7 +1187,7 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
     }
 
     // Check BIFF version
-    const first_bof = records.find(r => r.type === RT_BOF);
+    const first_bof = records.of_type(RT_BOF).next().value;
     if (first_bof) {
         if (first_bof.data.length < 2) {
             warn_malformed_record('Skipping BIFF version check for truncated BOF record');
@@ -1004,41 +1204,86 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
     }
 
     // Check for password protection
-    if (records.some(r => r.type === RT_FILEPASS)) {
+    if (!records.of_type(RT_FILEPASS).next().done) {
         throw new Error('Password-protected .xls files are not supported');
     }
 
     // Read global tables
-    const sst = read_sst(records);
-    const fonts = read_fonts(records);
-    const xfs = read_xfs(records);
-    const format_map = read_formats(records);
-    const datemode = read_datemode(records);
-    const sheet_entries = read_bound_sheets(records);
+    const sst = read_sst(records.of_type(RT_SST));
+    const fonts = read_fonts(records.of_type(RT_FONT));
+    const xfs = read_xfs(records.of_type(RT_XF));
+    const format_map = read_formats(records.of_type(RT_FORMAT));
+    const datemode = read_datemode(records.of_type(RT_DATEMODE));
+    const sheet_entries = read_bound_sheets(records.of_type(RT_BOUNDSHEET8));
     assert_safe_sheet_count(sheet_entries.length);
     const budget = create_workbook_budget();
 
-    const sheets: SheetSlice[] = [];
-    for (const entry of sheet_entries) {
-        const sheet_start_pos = entry.offset;
-        let start_idx = records.findIndex(r => r.offset >= sheet_start_pos && r.type === RT_BOF);
-        if (start_idx === -1) {
-            warnings.push('Some sheet data could not be found. The file may be damaged.');
-            sheets.push({ name: entry.name, records: null });
-            continue;
+    // Each sheet's BOF: the one at its BOUNDSHEET offset, else (a damaged
+    // offset) the first unclaimed BOF after it. Exact matches are claimed
+    // first, so a damaged entry cannot take a sheet that is correctly named,
+    // and a BOF claimed by one entry gives a second entry no rows: every
+    // record then belongs to at most one sheet.
+    // Records are in stream order, so the BOF at an offset is a binary search.
+    const bof_index_at = (offset: number): number | undefined => {
+        let low = 0;
+        let high = records.length - 1;
+        while (low <= high) {
+            const mid = (low + high) >>> 1;
+            const at = records.offset_at(mid);
+            if (at === offset) return records.type_at(mid) === RT_BOF ? mid : undefined;
+            if (at < offset) low = mid + 1;
+            else high = mid - 1;
         }
+        return undefined;
+    };
+    const claimed = new Set<number>();
+    const starts: number[] = sheet_entries.map((entry) => {
+        const exact = bof_index_at(entry.offset);
+        if (exact === undefined || claimed.has(exact)) return -1;
+        claimed.add(exact);
+        return exact;
+    });
+    sheet_entries.forEach((entry, i) => {
+        if (starts[i] !== -1 || bof_index_at(entry.offset) !== undefined) return;
+        for (let index = 0; index < records.length; index++) {
+            if (records.offset_at(index) >= entry.offset && records.type_at(index) === RT_BOF
+                && !claimed.has(index)) {
+                claimed.add(index);
+                starts[i] = index;
+                return;
+            }
+        }
+    });
 
-        start_idx += 1; // skip BOF
-        let end_idx = records.findIndex((r, i) => i >= start_idx && r.type === RT_EOF);
+    const sheets: SheetSlice[] = [];
+    sheet_entries.forEach((entry, i) => {
+        if (starts[i] === -1) {
+            warnings.push('Some sheet data could not be found. The file may be damaged.');
+            sheets.push({ name: entry.name, range: null });
+            return;
+        }
+        const start_idx = starts[i] + 1; // skip BOF
+        // A sheet ends at its EOF, or at the next BOF, which keeps sheets from
+        // nesting. Cell records always come before an embedded chart's BOF;
+        // what follows a chart (merges among it) was already cut off at the
+        // chart's EOF before this.
+        let end_idx = -1;
+        for (let index = start_idx; index < records.length; index++) {
+            const type = records.type_at(index);
+            if (type === RT_EOF || type === RT_BOF) {
+                end_idx = index;
+                break;
+            }
+        }
         if (end_idx === -1) {
             end_idx = records.length;
             warnings.push('Some data in this file could not be read. The file may be damaged.');
         }
 
-        sheets.push({ name: entry.name, records: records.slice(start_idx, end_idx) });
-    }
+        sheets.push({ name: entry.name, range: { start: start_idx, end: end_idx } });
+    });
 
-    return { sst, fonts, xfs, format_map, datemode, budget, sheets, warnings };
+    return { records, sst, fonts, xfs, format_map, datemode, budget, sheets, warnings };
 }
 
 export function parse_xls(buffer: Buffer): ParseResult {
@@ -1047,12 +1292,13 @@ export function parse_xls(buffer: Buffer): ParseResult {
     const sheets: SheetData[] = [];
     const workings: SheetWorking[] = [];
     for (const slice of wb.sheets) {
-        if (slice.records === null) {
+        if (slice.range === null) {
             sheets.push({ name: slice.name, rows: [], merges: [], columnCount: 0, rowCount: 0 });
             continue;
         }
         const working = parse_sheet_working(
-            slice.records, wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget
+            wb.records.range(slice.range.start, slice.range.end),
+            wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget,
         );
         workings.push(working);
         sheets.push({
@@ -1082,12 +1328,13 @@ export function parse_xls_streaming(buffer: Buffer): StreamingWorkbook {
     const workings: SheetWorking[] = [];
 
     for (const slice of wb.sheets) {
-        if (slice.records === null) {
+        if (slice.range === null) {
             sheets.push({ name: slice.name, rowCount: 0, columnCount: 0, merges: [], fill: () => {} });
             continue;
         }
         const working = parse_sheet_working(
-            slice.records, wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget
+            wb.records.range(slice.range.start, slice.range.end),
+            wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget,
         );
         workings.push(working);
         sheets.push(make_streaming_sheet(slice.name, working, working.merges));

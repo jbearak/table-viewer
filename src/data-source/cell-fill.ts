@@ -213,19 +213,23 @@ function render_cell(cell: CellData): RenderedCell {
 function fill_present(working: WorkingSet, sink: SparseCellSink): void {
     const { row_count, col_count, cells } = working;
     // Counting sort of the cells by row: row r's cells sit at [row_start[r], row_start[r + 1]).
+    // A cell outside the declared extent is dropped, as the dense fill (which
+    // only visits the extent) drops it; an .xls DIMENSION can understate it.
+    const inside = (key: string) => key_row(key) < row_count && key_col(key) < col_count;
     const row_start = new Int32Array(row_count + 1);
-    for (const key of cells.keys()) row_start[key_row(key) + 1]++;
+    for (const key of cells.keys()) if (inside(key)) row_start[key_row(key) + 1]++;
     for (let r = 0; r < row_count; r++) row_start[r + 1] += row_start[r];
     const next = row_start.slice(0, row_count);
-    const cell_col = new Int32Array(cells.size);
-    const cell_data: CellData[] = new Array(cells.size);
+    const cell_col = new Int32Array(row_start[row_count]);
+    const cell_data: CellData[] = new Array(row_start[row_count]);
     for (const [key, cell] of cells) {
+        if (!inside(key)) continue;
         const at = next[key_row(key)]++;
         cell_col[at] = key_col(key);
         cell_data[at] = cell;
     }
     // A row is populated when it holds a cell no merge covers.
-    const uncovered = new Uint8Array(cells.size);
+    const uncovered = new Uint8Array(cell_col.length);
     const populated_rows: number[] = [];
     for (let r = 0; r < row_count; r++) {
         if (row_start[r] === row_start[r + 1]) continue;

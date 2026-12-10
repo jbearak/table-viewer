@@ -402,7 +402,11 @@ export const node_git_lfs_port: GitLfsPort = {
         }
         const result = await run_git({
             cwd: path.dirname(file_path),
-            args: ['lfs', 'pull', `--include=${escaped_include_pattern(relative)}`],
+            // The leading `/` anchors the pattern at the repository root. A
+            // pattern without a slash matches that name in every directory, so
+            // pulling a root `data.csv` would also check out `archive/data.csv`
+            // (verified against git-lfs 3.8.1).
+            args: ['lfs', 'pull', `--include=/${escaped_include_pattern(relative)}`],
             // `git lfs pull` writes progress, not content.
             maxStdout: 64 * 1024,
         });

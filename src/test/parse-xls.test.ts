@@ -3,9 +3,9 @@ import CFB from 'cfb';
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
-import { parse_xls, parse_sheet_records, type BiffRecord } from '../parse-xls';
+import { parse_xls, parse_sheet_records, scan_records, type BiffRecord } from '../parse-xls';
 import { create_workbook_budget } from '../spreadsheet-safety';
-import type { WorkbookData } from '../types';
+import type { SheetData, WorkbookData } from '../types';
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 
@@ -265,5 +265,190 @@ describe('parse_sheet_records date guards', () => {
     it('keeps out-of-range FORMULA date serials as numbers', () => {
         const sheet = parse_single_cell_sheet(build_formula_record(OUT_OF_RANGE_DATE_SERIAL));
         expect(sheet.rows[0][0]?.raw).toBe(OUT_OF_RANGE_DATE_SERIAL);
+    });
+});
+
+describe('parse_xls bounds on crafted record streams', () => {
+    function raw_record(type: number, data: Buffer): Buffer {
+        const header = Buffer.alloc(4);
+        header.writeUInt16LE(type, 0);
+        header.writeUInt16LE(data.length, 2);
+        return Buffer.concat([header, data]);
+    }
+
+    function parse_stream(stream: Buffer): SheetData {
+        return parse_sheet_records(
+            scan_records(stream).records, [], [], DEFAULT_FONTS, new Map(), 0, create_workbook_budget(),
+        );
+    }
+
+    it('skips records the parser never reads, with their CONTINUE records', () => {
+        const stream = Buffer.concat([
+            raw_record(0x0099, Buffer.from([1])),
+            raw_record(0x003c, Buffer.from([2])),
+            raw_record(0x0203, Buffer.from([3])),
+            raw_record(0x003c, Buffer.from([4])),
+            ...Array.from({ length: 50 }, () => raw_record(0x0099, Buffer.alloc(0))),
+        ]);
+        const { records } = scan_records(stream, 2, new Set([0x0203]));
+        expect(records.map((record) => [record.type, [...record.data]])).toEqual([[0x0203, [3, 4]]]);
+    });
+
+    it('refuses a stream with more records than the cap before holding them all', () => {
+        expect(() => scan_records(Buffer.alloc(4 * 11), 10)).toThrow('too many records');
+        expect(scan_records(Buffer.alloc(4 * 10), 10).records).toHaveLength(10);
+        // CONTINUE records held as chunks of a kept record count too.
+        const continued = Buffer.concat([
+            raw_record(0x00fc, Buffer.alloc(8)),
+            ...Array.from({ length: 10 }, () => raw_record(0x003c, Buffer.alloc(0))),
+        ]);
+        expect(() => scan_records(continued, 10, new Set([0x00fc]))).toThrow('too many records');
+    });
+
+    it('decodes a LABEL split over many CONTINUE records in linear time', () => {
+        // A LABEL whose 60,000 characters after the first each sit in their
+        // own CONTINUE record, followed by 600,000 more empty CONTINUEs.
+        // Finding the current chunk by searching back from the last one made
+        // each character cost the whole chunk count: about 10 s here, against
+        // a few hundred ms, so the bound below has a wide margin either way.
+        const chars = 60_000;
+        const label = Buffer.alloc(10);
+        label.writeUInt16LE(chars, 6);
+        label[9] = 0x5a;
+        const dim = Buffer.alloc(14);
+        dim.writeUInt32LE(1, 4);
+        dim.writeUInt16LE(1, 10);
+        const parts = [raw_record(0x0200, dim), raw_record(0x0204, label)];
+        for (let i = 1; i < chars; i++) parts.push(raw_record(0x003c, Buffer.from([0, 0x41 + ((i - 1) % 26)])));
+        for (let i = 0; i < 600_000; i++) parts.push(raw_record(0x003c, Buffer.alloc(0)));
+        const started = performance.now();
+        const sheet = parse_stream(Buffer.concat(parts));
+        const value = sheet.rows[0][0]!.raw as string;
+        expect(value).toHaveLength(chars);
+        expect(value.slice(0, 4)).toBe('ZABC');
+        expect(performance.now() - started).toBeLessThan(3000);
+    });
+
+    it('keeps merges as ranges and charges them to the workbook merge budget', () => {
+        const dim = Buffer.alloc(14);
+        dim.writeUInt32LE(65_536, 4);
+        dim.writeUInt16LE(256, 10);
+        const merge = (ranges: [number, number, number, number][]) => {
+            const data = Buffer.alloc(2 + 8 * ranges.length);
+            data.writeUInt16LE(ranges.length, 0);
+            ranges.forEach(([r0, r1, c0, c1], i) => {
+                data.writeUInt16LE(r0, 2 + i * 8);
+                data.writeUInt16LE(r1, 4 + i * 8);
+                data.writeUInt16LE(c0, 6 + i * 8);
+                data.writeUInt16LE(c1, 8 + i * 8);
+            });
+            return raw_record(0x00e5, data);
+        };
+        // One merge over a whole BIFF8 sheet is 16.7M cells, past the
+        // workbook's merged-area budget; it used to become 16.7M Set keys.
+        const whole_sheet = Buffer.concat([raw_record(0x0200, dim), merge([[0, 65_535, 0, 255]])]);
+        expect(() => parse_stream(whole_sheet)).toThrow('too many merged cells');
+        // Overlaps open, as they always have for .xls; a range overlapping
+        // an earlier one is dropped, so each cell has one owner.
+        // A 100 x 100 sheet: this helper densifies the declared area.
+        const small_dim = Buffer.alloc(14);
+        small_dim.writeUInt32LE(100, 4);
+        small_dim.writeUInt16LE(100, 10);
+        const overlapping = Buffer.concat([
+            raw_record(0x0200, small_dim),
+            merge([[0, 9, 0, 9], [5, 14, 5, 14], [20, 21, 0, 1], ...Array.from(
+                { length: 1000 }, () => [0, 99, 0, 99] as [number, number, number, number],
+            )]),
+        ]);
+        expect(parse_stream(overlapping).merges).toEqual([
+            { startRow: 0, startCol: 0, endRow: 9, endCol: 9 },
+            { startRow: 20, startCol: 0, endRow: 21, endCol: 1 },
+        ]);
+    });
+});
+
+describe('parse_xls sheet ranges', () => {
+    function record(type: number, data: Buffer): Buffer {
+        const header = Buffer.alloc(4);
+        header.writeUInt16LE(type, 0);
+        header.writeUInt16LE(data.length, 2);
+        return Buffer.concat([header, data]);
+    }
+    const bof = (kind: number) => {
+        const data = Buffer.alloc(16);
+        data.writeUInt16LE(0x0600, 0);
+        data.writeUInt16LE(kind, 2);
+        return record(0x0809, data);
+    };
+    const eof = record(0x000a, Buffer.alloc(0));
+    const number = (row: number, value: number) => {
+        const data = Buffer.alloc(14);
+        data.writeUInt16LE(row, 0);
+        data.writeDoubleLE(value, 6);
+        return record(0x0203, data);
+    };
+    const dimension = (rows: number) => {
+        const data = Buffer.alloc(14);
+        data.writeUInt32LE(rows, 4);
+        data.writeUInt16LE(1, 10);
+        return record(0x0200, data);
+    };
+
+    /**
+     * Globals naming `names.length` sheets, each at the sheet substream
+     * `targets[i]`; a fractional target points one byte before that substream.
+     */
+    function workbook(names: string[], targets: number[], substreams: Buffer[]): Buffer {
+        const boundsheet = (name: string) => {
+            const data = Buffer.alloc(8 + name.length);
+            data[6] = name.length;
+            data.write(name, 8, 'latin1');
+            return data;
+        };
+        const sheets = names.map(boundsheet);
+        const globals_length = bof(5).length + sheets.reduce((n, s) => n + 4 + s.length, 0) + eof.length;
+        const starts: number[] = [];
+        let at = globals_length;
+        for (const substream of substreams) {
+            starts.push(at);
+            at += substream.length;
+        }
+        sheets.forEach((data, i) => data.writeUInt32LE(starts[Math.floor(targets[i])] - (targets[i] % 1 ? 1 : 0), 0));
+        const stream = Buffer.concat([
+            bof(5), ...sheets.map((data) => record(0x0085, data)), eof, ...substreams,
+            record(0x0099, Buffer.alloc(4200)),
+        ]);
+        const file = CFB.utils.cfb_new();
+        CFB.utils.cfb_add(file, '/Workbook', stream);
+        return Buffer.from(CFB.write(file, { type: 'buffer' }) as Uint8Array);
+    }
+
+    it('gives a second sheet entry naming the same substream no rows', () => {
+        const substream = Buffer.concat([bof(0x10), dimension(1), number(0, 7), eof]);
+        const result = parse_xls(workbook(['A', 'B'], [0, 0], [substream]));
+        const data = get_data(result);
+        expect(data.sheets.map((sheet) => sheet.rowCount)).toEqual([1, 0]);
+        expect((result as { warnings: string[] }).warnings).toContain(
+            'Some sheet data could not be found. The file may be damaged.',
+        );
+    });
+
+    it('keeps a correctly placed sheet when a damaged entry before it would reach its BOF', () => {
+        const a = Buffer.concat([bof(0x10), dimension(1), number(0, 1), eof]);
+        const b = Buffer.concat([bof(0x10), dimension(2), number(1, 2), eof]);
+        // Sheet X's offset is one byte short of B's BOF; B's is exact.
+        const data = get_data(parse_xls(workbook(['A', 'X', 'B'], [0, 1.5, 1], [a, b])));
+        expect(data.sheets.map((sheet) => [sheet.name, sheet.rowCount])).toEqual([['A', 1], ['X', 0], ['B', 2]]);
+        expect(data.sheets[2].rows[1][0]?.raw).toBe(2);
+    });
+
+    it('ends a sheet at the next BOF so sheets cannot nest', () => {
+        // Sheet A's EOF is missing, so before this it ran on through sheet B.
+        const a = Buffer.concat([bof(0x10), dimension(1), number(0, 1)]);
+        const b = Buffer.concat([bof(0x10), dimension(2), number(1, 2), eof]);
+        const data = get_data(parse_xls(workbook(['A', 'B'], [0, 1], [a, b])));
+        expect(data.sheets.map((sheet) => sheet.rowCount)).toEqual([1, 2]);
+        expect(data.sheets[0].rows[0][0]?.raw).toBe(1);
+        expect(data.sheets[1].rows[1][0]?.raw).toBe(2);
     });
 });

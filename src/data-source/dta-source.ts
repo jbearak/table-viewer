@@ -9,6 +9,7 @@ import {
     create_workbook_budget,
 } from '../spreadsheet-safety';
 import { capped_column_details, stata_column_details } from './column-details';
+import { assert_dta_value_label_section } from './dta-label-section';
 import { TableReaderSource, type SourceNaming, type TableShape } from './table-reader-source';
 
 export const STATA_NAMING: SourceNaming = {
@@ -51,6 +52,12 @@ export class DtaDataSource extends TableReaderSource<DtaReader> {
             reader = openDta(bytes, options);
             assert_safe_sheet_shape(
                 create_workbook_budget(), reader.info.nobs, reader.variables.length, 0,
+            );
+            assert_dta_value_label_section(
+                (offset, length) => bytes.subarray(offset, offset + length),
+                bytes.length,
+                reader.info,
+                reader.variables,
             );
             return new DtaDataSource(reader, stata_table_shape(reader));
         } catch (error) {

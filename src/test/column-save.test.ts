@@ -234,3 +234,25 @@ describe('plan_csv_save with a column layout', () => {
         }))).rejects.toMatchObject({ conflict: { reason: 'structuralBasisChanged' } });
     });
 });
+
+describe('plan_csv_save on a file that is not UTF-8', () => {
+    it('refuses instead of writing U+FFFD into untouched rows', async () => {
+        // "café" in Windows-1252, then a row the edit changes.
+        const bytes = Uint8Array.from([...encoder.encode('name\ncaf'), 0xe9, ...encoder.encode('\nbob\n')]);
+        const file_path = '/tmp/latin1.csv';
+        const source = await build_csv_source(bytes, file_path);
+        const input: SavePlanInput = {
+            source,
+            file_path,
+            worksheets: [{ sheet_index: 0, edits: { '1:0': 'rob' }, wanted_bases: new Set(['1:0']) }],
+        };
+        expect(() => plan_csv_save(input)).toThrow('not UTF-8');
+    });
+
+    it('still saves UTF-8 with a byte-order mark', async () => {
+        const { output } = await plan('\ufeffname\ncafé\nbob\n', '/tmp/bom.csv', undefined, { '1:0': 'rob' });
+        expect(output).toContain('café');
+        expect(output).toContain('rob');
+        expect(output).not.toContain('bob');
+    });
+});

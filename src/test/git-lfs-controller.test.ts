@@ -192,6 +192,25 @@ describe('a working-tree file that is an LFS pointer', () => {
         expect(sheets[0].columnCount).toBe(0);
     });
 
+    it('does not read a pulled object past the size limit to check it is no pointer', async () => {
+        serve('file');
+        const panel = open_table();
+        await panel.__receive({ type: 'ready' });
+        await latest_lfs(panel, (value) => value !== undefined);
+        // The pull lands a 4 GB object; the rebuild declines it for its size,
+        // and the only question left is whether the file is still a pointer.
+        fake_git_lfs.pull_outcomes.push({ type: 'resolved' });
+        vscode_mock.__setStatImplementation(async () => ({ size: 4096 * 1024 * 1024, mtime: 9 }));
+        let reads_after_pull = 0;
+        vscode_mock.__setReadFileImplementation(async () => {
+            reads_after_pull += 1;
+            return enc.encode(RESOLVED_CSV);
+        });
+        await resolve(panel);
+        await vi.waitFor(() => expect(fake_git_lfs.calls.length).toBe(1));
+        expect(reads_after_pull).toBe(0);
+    });
+
     it('says the object is unresolvable on a host with no git-lfs port', async () => {
         serve('file');
         const panel = open_table({}, fake_viewer_host_without_lfs);
@@ -810,7 +829,13 @@ describe('the outcome of a download delivered while a layout change waits', () =
         const context = await open_with_a_layout_change_waiting();
         const { panel, ready, latest } = context;
         fake_git_lfs.pull_outcomes.push({ type: 'resolved' });
-        vscode_mock.__setStatImplementation(async () => ({ size: 4096 * 1024 * 1024, mtime: 9 }));
+        // The rebuild sees a file past the limit; by the time the controller
+        // checks, the file is a pointer again, at a pointer's size. (A probe
+        // that sees the large size knows without reading that it is no pointer.)
+        let rebuild_stats = 1;
+        vscode_mock.__setStatImplementation(async () => (rebuild_stats-- > 0
+            ? { size: 4096 * 1024 * 1024, mtime: 9 }
+            : { size: POINTER.length, mtime: 10 }));
         const before = posted(panel, 'workbookSnapshot').length;
         await resolve(panel);
         // Put back, not explained: there is no failure to name.

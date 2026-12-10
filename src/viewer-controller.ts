@@ -1,5 +1,6 @@
 import { create_refresh_end_notice } from './refresh-end-notice';
 import { randomUUID } from 'crypto';
+import { isUtf8 } from 'node:buffer';
 import { worksheet_append_schema_fingerprint } from './append-schema-fingerprint';
 import { CsvDataSource } from './data-source/csv-source';
 import {
@@ -2508,6 +2509,15 @@ export function plan_csv_save(
         throw new Error('CSV saves require exactly one worksheet payload.');
     }
     const { source: src } = input;
+    // Every row is decoded as UTF-8 and re-encoded on save, so any byte that
+    // is not UTF-8 (a Windows-1252 `é`, say) would come back as U+FFFD in
+    // rows the edit never touched.
+    if (src instanceof CsvDataSource && !isUtf8(src.file_bytes())) {
+        throw new Error(
+            'Cannot save this file: it is not UTF-8 text, and saving would replace '
+            + 'every character Table Viewer could not read. The file was left unchanged.',
+        );
+    }
     const { edits, wanted_bases, structural_changes } = input.worksheets[0];
     const sheet = src.meta().sheets[0];
     if (!sheet) throw new Error('CSV source has no worksheet.');
@@ -9041,6 +9051,10 @@ export function attach_viewer(
         }
         if (resolved_lfs_main?.oid === target.oid) return false;
         try {
+            // A pull that worked leaves the real object, which can be far past
+            // the file-size threshold the user may just have declined; only a
+            // file of pointer size is worth reading to find out.
+            if ((await host.fs.stat(uri)).size > MAX_POINTER_BYTES) return false;
             return parse_git_lfs_pointer(await host.fs.read_file(uri)) !== undefined;
         } catch {
             // Unreadable is not resolved; keep the banner and the button.

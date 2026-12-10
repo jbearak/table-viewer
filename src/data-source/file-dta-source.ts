@@ -1,5 +1,7 @@
 import type { DtaReader, Variable } from '@jbearak/dta-parser';
 import { openDtaFile } from '@jbearak/dta-parser/node';
+import * as fs from 'fs';
+import { assert_dta_value_label_section } from './dta-label-section';
 import { stata_observation_bytes, stata_table_shape } from './dta-source';
 import { open_file_source, type ObservedFileSource, SourceFile } from './source-file';
 import { TableReaderSource, assert_value_label_limits } from './table-reader-source';
@@ -67,6 +69,16 @@ export class FileDtaDataSource extends TableReaderSource<DtaReader> {
             const reader = openDtaFile(file.descriptor);
             try {
                 assert_file_backed_dta_row_size(reader.variables);
+                const fd = file.descriptor;
+                assert_dta_value_label_section(
+                    (offset, length) => {
+                        const bytes = Buffer.alloc(length);
+                        return bytes.subarray(0, fs.readSync(fd, bytes, 0, length, offset));
+                    },
+                    fs.fstatSync(fd).size,
+                    reader.info,
+                    reader.variables,
+                );
                 assert_value_label_limits(reader, reader.variables);
                 return new FileDtaDataSource(reader, file);
             } catch (error) {

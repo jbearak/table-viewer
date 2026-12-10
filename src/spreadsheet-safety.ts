@@ -24,6 +24,12 @@ export const MAX_XLSX_FORMULA_CHARACTERS = 8_192;
 // while bounding allocation before worksheet formula text is decoded.
 export const MAX_XLSX_FORMULA_XML_BYTES = MAX_XLSX_FORMULA_CHARACTERS * 8;
 export const MAX_CSV_ROWS = 1_000_000;
+/**
+ * Widest CSV/TSV the viewer opens: Excel's own column limit. Each row read
+ * holds one slot per column, so without a cap an 8 MB line of commas makes a
+ * single page of rows exhaust the host's heap.
+ */
+export const MAX_CSV_COLUMNS = 16_384;
 
 /**
  * The append row ceiling for a delimited source.

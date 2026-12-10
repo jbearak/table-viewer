@@ -255,3 +255,33 @@ describe('build_line_map', () => {
         expect(map).toEqual([1, 3]);
     });
 });
+
+describe('build_line_index retain_rows', () => {
+    it('counts every row but stores only the retained ones', () => {
+        const buf = enc('a,b\nc\nd,e,f\ng\n');
+        const index = build_line_index(buf, 0x2c, 2);
+        expect(index.rowCount).toBe(4);
+        expect(index.offsetOf(1)).toBe(4);
+        expect(index.fieldCountOf(1)).toBe(1);
+        // The last retained row still knows where it ends.
+        expect(index.endOffsetOf(1)).toBe(6);
+        expect(index.offsetOf(2)).toBe(6);
+        expect(() => index.fieldCountOf(2)).toThrow(RangeError);
+        expect(() => index.offsetOf(3)).toThrow(RangeError);
+    });
+
+    it('matches the unbounded index on the retained rows', () => {
+        for (const text of ['', 'x', 'x\n', 'a,b\r\nc', '"q\n1",2\n3\n', 'a\n\nb\n']) {
+            const buf = enc(text);
+            const full = build_line_index(buf);
+            for (const retain of [0, 1, 2, 10]) {
+                const bounded = build_line_index(buf, 0x2c, retain);
+                expect(bounded.rowCount).toBe(full.rowCount);
+                for (let r = 0; r < Math.min(retain, full.rowCount); r++) {
+                    expect([bounded.offsetOf(r), bounded.endOffsetOf(r), bounded.fieldCountOf(r)])
+                        .toEqual([full.offsetOf(r), full.endOffsetOf(r), full.fieldCountOf(r)]);
+                }
+            }
+        }
+    });
+});

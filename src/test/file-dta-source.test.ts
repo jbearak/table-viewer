@@ -175,3 +175,19 @@ describe('FileDtaDataSource', () => {
         }
     });
 });
+
+describe('opening something that is not a regular file', () => {
+    it.skipIf(process.platform === 'win32')('refuses a FIFO without blocking on it', async () => {
+        const { execFileSync } = await import('node:child_process');
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dta-fifo-'));
+        try {
+            const fifo = path.join(dir, 'x.dta');
+            execFileSync('mkfifo', [fifo]);
+            // A blocking open(2) on a FIFO with no writer never returns, so the
+            // old path hung this worker instead of rejecting.
+            await expect(FileDtaDataSource.open(fifo)).rejects.toThrow('not a regular file');
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});

@@ -11,6 +11,7 @@
 
 import { parse_xls_streaming } from '../parse-xls';
 import { ColumnarStore } from './columnar-store';
+import { SparseRowStoreBuilder, type SheetStore } from './sparse-row-store';
 import type { ColumnWindow, DataSource, IndexedRows, RowWindow, WorkbookMeta } from './interface';
 import type { MergeRange } from '../types';
 
@@ -20,7 +21,7 @@ interface SheetEntry {
     columnCount: number;
     merges: MergeRange[];
     hasFormatting: boolean;
-    store: ColumnarStore;
+    store: SheetStore;
 }
 
 export class XlsDataSource implements DataSource {
@@ -47,8 +48,18 @@ export class XlsDataSource implements DataSource {
             // intermediate (CellData|null)[][] is ever allocated. The fill seam
             // applies the same null/blank + raw-normalization rules this loop
             // used to apply inline.
-            const b = new ColumnarStore.Builder(s.rowCount, s.columnCount);
-            s.fill(b);
+            // Only rows that hold cells are stored, as in the .xlsx source, so
+            // a DIMENSION declaring a million empty rows costs nothing.
+            let store: SheetStore;
+            if (s.fill_present) {
+                const sparse = new SparseRowStoreBuilder(s.rowCount, s.columnCount);
+                s.fill_present(sparse);
+                store = sparse.build(s.merges);
+            } else {
+                const dense = new ColumnarStore.Builder(s.rowCount, s.columnCount);
+                s.fill(dense);
+                store = dense.build();
+            }
             return {
                 name: s.name,
                 rowCount: s.rowCount,
@@ -56,7 +67,7 @@ export class XlsDataSource implements DataSource {
                 merges: s.merges,
                 // workbook-level flag; parse_xls exposes no per-sheet formatting granularity
                 hasFormatting: has_formatting,
-                store: b.build(),
+                store,
             };
         });
         this._meta = {

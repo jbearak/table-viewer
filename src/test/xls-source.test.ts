@@ -1,3 +1,4 @@
+import CFB from 'cfb';
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import { join } from 'path';
@@ -120,5 +121,68 @@ describe('XlsDataSource', () => {
         ds.set_override('People', 'off');
         expect(ds.meta().sheets[0].rowCount).toBe(3);
         expect(ds.read_rows(0, 0, 1).rows[0][0]?.raw).toBe('Name');
+    });
+});
+
+describe('XlsDataSource on a sparse sheet', () => {
+    function record(type: number, data: Buffer): Buffer {
+        const header = Buffer.alloc(4);
+        header.writeUInt16LE(type, 0);
+        header.writeUInt16LE(data.length, 2);
+        return Buffer.concat([header, data]);
+    }
+
+    /** A one-sheet BIFF8 workbook declaring `rows` x `cols` with one number in its last cell. */
+    function sparse_workbook(rows: number, cols: number, cell_col = cols - 1): Buffer {
+        const bof = (kind: number) => {
+            const data = Buffer.alloc(16);
+            data.writeUInt16LE(0x0600, 0);
+            data.writeUInt16LE(kind, 2);
+            return record(0x0809, data);
+        };
+        const eof = record(0x000a, Buffer.alloc(0));
+        const boundsheet = Buffer.alloc(10);
+        boundsheet[6] = 2;
+        boundsheet.write('S1', 8, 'latin1');
+        const globals_length = bof(5).length + 4 + boundsheet.length + eof.length;
+        boundsheet.writeUInt32LE(globals_length, 0);
+        const dimension = Buffer.alloc(14);
+        dimension.writeUInt32LE(rows, 4);
+        dimension.writeUInt16LE(cols, 10);
+        const number = Buffer.alloc(14);
+        number.writeUInt16LE(rows - 1, 0);
+        number.writeUInt16LE(cell_col, 2);
+        number.writeDoubleLE(42, 6);
+        const stream = Buffer.concat([
+            bof(5), record(0x0085, boundsheet), eof,
+            bof(0x10), record(0x0200, dimension), record(0x0203, number),
+            // Past the 4 KB mini-stream cutoff, like any real workbook stream.
+            record(0x0099, Buffer.alloc(4200)),
+            eof,
+        ]);
+        const file = CFB.utils.cfb_new();
+        CFB.utils.cfb_add(file, '/Workbook', stream);
+        return Buffer.from(CFB.write(file, { type: 'buffer' }) as Uint8Array);
+    }
+
+    it('stores the rows that hold cells, not the declared rectangle', () => {
+        // A 5 KB file declaring 65,535 x 256 cells used to allocate the whole
+        // 16.7M-cell rectangle; at the 50M-cell budget that was about 800 MB.
+        const ds = new XlsDataSource(sparse_workbook(65_535, 256));
+        expect(ds.meta().sheets[0].rowCount).toBe(65_535);
+        const last = ds.read_rows(0, 65_534, 1).rows[0];
+        expect((last[255] as RenderedCell).formatted).toBe('42');
+        const blank = ds.read_rows(0, 10, 1).rows[0];
+        expect(blank).toHaveLength(256);
+        expect(blank.every((cell) => cell !== null && cell.formatted === '')).toBe(true);
+        const sheets = (ds as unknown as { sheets: { store: { populatedRows?: Int32Array } }[] }).sheets;
+        expect(Array.from(sheets[0].store.populatedRows ?? [])).toEqual([65_534]);
+    });
+
+    it('drops a cell outside the declared DIMENSION instead of failing the open', () => {
+        // The dense store this replaced only visited the declared extent.
+        const ds = new XlsDataSource(sparse_workbook(10, 2, 5));
+        expect(ds.meta().sheets[0].columnCount).toBe(2);
+        expect(ds.read_rows(0, 9, 1).rows[0].every((cell) => cell?.formatted === '')).toBe(true);
     });
 });
