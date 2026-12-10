@@ -338,18 +338,20 @@ function cell_has_formatting(cell: CellData): boolean {
 export function working_has_formatting(workings: WorkingSet[]): boolean {
     for (const working of workings) {
         // Formatting is checked before coverage, and coverage is looked up once
-        // per row: asking per cell walked every merge on the row each time.
-        const rows = new Map<number, (c: number) => boolean>();
+        // per row, one row at a time: asking per cell walked every merge on the
+        // row each time.
+        const candidates = new Map<number, number[]>();
         for (const [key, cell] of working.cells) {
             if (!cell_has_formatting(cell)) continue;
             const r = key_row(key);
-            let covered = rows.get(r);
-            if (covered === undefined) {
-                covered = row_coverage(working, r);
-                rows.set(r, covered);
-            }
-            if (covered(key_col(key))) continue; // densified -> null, skipped
-            return true;
+            const columns = candidates.get(r);
+            if (columns === undefined) candidates.set(r, [key_col(key)]);
+            else columns.push(key_col(key));
+        }
+        for (const [r, columns] of candidates) {
+            const covered = row_coverage(working, r);
+            // Covered cells are densified to null, so their formatting is gone.
+            if (columns.some((c) => !covered(c))) return true;
         }
     }
     return false;
