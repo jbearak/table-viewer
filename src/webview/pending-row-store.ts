@@ -990,7 +990,8 @@ export const APPENDED_BAND_MESSAGE = 'Appended rows stay at the end until you sa
 export const LAST_LIVE_COLUMN_MESSAGE = 'A sheet needs at least one column.';
 export const MERGE_SPLIT_MESSAGE = "Can't move part of a merged cell.";
 export const FILTERED_COLUMN_MOVE_MESSAGE = "Can't move a filtered column outside the sheet's filter range.";
-export const FILTERED_COLUMN_DELETE_MESSAGE = "Can't delete a filtered column. Clear its filter first.";
+export const FILTERED_COLUMN_DELETE_MESSAGE =
+    "Can't delete a column the workbook's AutoFilter filters. Clear that filter in Excel first.";
 export const TOO_MANY_PENDING_ROWS_MESSAGE =
     `A worksheet may keep at most ${MAX_PENDING_APPENDED_ROWS.toLocaleString('en-US')} pending rows.`;
 export const TOO_MANY_PENDING_COLUMNS_MESSAGE =

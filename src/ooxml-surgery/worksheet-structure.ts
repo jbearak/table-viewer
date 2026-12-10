@@ -259,7 +259,7 @@ function refuse(code: WorksheetStructureRefusalCode, detail?: string): never {
         'filtered-column-outside-range':
             "Can't move a filtered column outside the sheet's filter range.",
         'filtered-column-deleted':
-            "Can't delete a filtered column. Clear its filter first.",
+            "Can't delete a column the workbook's AutoFilter filters. Clear that filter in Excel first.",
         'content-past-sheet-end':
             "Can't save these row and column changes: they would push cells past the end of the sheet.",
     };
