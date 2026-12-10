@@ -633,6 +633,41 @@ describe('parts stored under another case', () => {
         expect(sheets.map((sheet) => sheet.rows[0][0])).toMatchObject([{ raw: 1 }, { raw: 2 }]);
     });
 
+    it('reads a drawing or table named under several case spellings no more than under one', () => {
+        const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+        const spellings = (name: string, count: number): string[] => Array.from({ length: count }, (_, i) =>
+            name.replace(/[a-z]/g, (letter, at: number) => ((i >> at) & 1 ? letter.toUpperCase() : letter)));
+        const rels = (targets: string[]): string => '<?xml version="1.0" encoding="UTF-8"?>'
+            + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + targets.join('') + '</Relationships>';
+        const reads_with = (count: number): Record<string, number> => {
+            const drawing = spellings('drawing', count).map((name, i) =>
+                `<Relationship Id="rD${i}" Type="${REL}/drawing" Target="../drawings/${name}1.xml"/>`);
+            const table = spellings('table', count).map((name, i) =>
+                `<Relationship Id="rT${i}" Type="${REL}/table" Target="../tables/${name}1.xml"/>`);
+            const raw = with_parts(build_fixture_xlsx({ sheets: [
+                { name: 'S', body: `<sheetData>${ROWS}</sheetData>` },
+                { name: 'T', body: `<sheetData>${ROWS}</sheetData>` },
+            ] }), {
+                '/xl/worksheets/_rels/sheet1.xml.rels': rels([...drawing, ...table]),
+                '/xl/worksheets/_rels/sheet2.xml.rels': rels(table),
+                '/xl/drawings/drawing1.xml': '<?xml version="1.0"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>',
+                '/xl/tables/table1.xml': `<?xml version="1.0"?><table xmlns="${MAIN}" id="1" name="T1" ref="A1:B2"><tableColumns count="1"><tableColumn id="1" name="a"><calculatedColumnFormula>T!A1</calculatedColumnFormula></tableColumn></tableColumns></table>`,
+            });
+            const read = vi.spyOn(ZipPackage.prototype, 'read');
+            try {
+                // The table's formula names T, so T refuses whichever sheet hosts it.
+                expect(scan_xlsx_structural_support(raw)[1].rows.supported).toBe(false);
+                const reads = (part: string): number => read.mock.calls
+                    .filter(([path]) => path.replace(/^\/+/, '').toLowerCase() === part).length;
+                return { drawing: reads('xl/drawings/drawing1.xml'), table: reads('xl/tables/table1.xml') };
+            } finally {
+                read.mockRestore();
+            }
+        };
+        expect(reads_with(16)).toEqual(reads_with(1));
+    });
+
     it('classifies a worksheet stored under another case as the worksheet the rels name', () => {
         const raw = workbook(`<sheetData><row r="1">${cell('A1', 1)}<c r="B1"><f>S!A1</f><v>1</v></c></row></sheetData>`);
         const zip = ZipPackage.open(raw);

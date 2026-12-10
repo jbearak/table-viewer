@@ -1595,7 +1595,12 @@ function scan_workbook_parts(
     // refuses the sheets it names. Unqualified references name the host,
     // which already refuses, except in charts, where the older conservative
     // reading (every sheet) is kept.
+    // Keyed by stored ZIP name: relationships can spell one part in several
+    // ASCII cases, and each spelling would otherwise inflate and scan it again.
+    const stored = (part: string): string => zip.find_part_name(part) ?? part;
     const scanned_parts = new Set<string>();
+    // What each host-scoped part says, read once and refused per host.
+    const part_texts = new Map<string, readonly string[]>();
     const refuse = (
         text: string,
         reason: StructuralRefusalReason,
@@ -1632,6 +1637,29 @@ function scan_workbook_parts(
     ): void => {
         for (const text of element_texts(raw, 0, raw.length, ignorable_ranges(raw, 0, raw.length), wanted)) visit(text);
     };
+    /** The references a VML drawing, control properties, or table part makes. */
+    const referenced_texts = (key: string, raw: Uint8Array | null): readonly string[] => {
+        if (raw === null) return [];
+        const texts: string[] = [];
+        if (key === 'vmlDrawing') {
+            // Legacy form controls: `<x:FmlaLink>`, `<x:FmlaRange>`, and kin.
+            each_element_text(raw, (local) => local.startsWith('Fmla'), (text) => texts.push(text));
+        } else if (key === 'ctrlProp') {
+            const properties = find_first_element_by_local_name(raw, 'formControlPr');
+            if (properties === null) return texts;
+            const open = opening_tag_text(raw, properties.element);
+            for (const attribute of ['fmlaLink', 'fmlaRange', 'fmlaGroup', 'fmlaTxbx']) {
+                texts.push(get_attr(open, attribute) ?? '');
+            }
+        } else {
+            each_element_text(
+                raw,
+                (local) => local === 'calculatedColumnFormula' || local === 'totalsRowFormula',
+                (text) => texts.push(text),
+            );
+        }
+        return texts;
+    };
     const scan_chart = (relationship: PartRelationship, host: string | undefined): void => {
         const raw = read_bytes(zip, relationship.part);
         if (raw === null) return;
@@ -1644,8 +1672,8 @@ function scan_workbook_parts(
         }
     };
     const scan_drawing = (relationship: PartRelationship, host: string | undefined): void => {
-        if (scanned_parts.has(relationship.part)) return;
-        scanned_parts.add(relationship.part);
+        if (scanned_parts.has(stored(relationship.part))) return;
+        scanned_parts.add(stored(relationship.part));
         const raw = read_bytes(zip, relationship.part);
         if (raw === null) return;
         const host_key = host === undefined ? undefined : sheet_name_key(host);
@@ -1657,8 +1685,8 @@ function scan_workbook_parts(
         for (const child of relationships_of(zip, relationship.part)) {
             const key = relationship_key(child.type);
             if (key === 'chart' || key === CHART_EX_RELATIONSHIP) {
-                if (child.external || scanned_parts.has(child.part)) continue;
-                scanned_parts.add(child.part);
+                if (child.external || scanned_parts.has(stored(child.part))) continue;
+                scanned_parts.add(stored(child.part));
                 scan_chart(child, host);
             } else if (key === 'hyperlink') {
                 // `#Data!A1` is a location in this workbook; anything else is a URI.
@@ -1684,30 +1712,19 @@ function scan_workbook_parts(
                 scan_drawing(relationship, sheet.name);
                 continue;
             }
-            const raw = key === 'vmlDrawing' || key === 'ctrlProp' || key === 'table'
-                ? read_bytes(zip, relationship.part)
-                : null;
-            if (raw === null) continue;
-            if (key === 'vmlDrawing') {
-                // Legacy form controls: `<x:FmlaLink>`, `<x:FmlaRange>`, and kin.
-                const reason = part_reason('legacy-drawing', relationship, sheet.name);
-                each_element_text(raw, (local) => local.startsWith('Fmla'), (text) => refuse(text, reason, host_key));
-            } else if (key === 'ctrlProp') {
-                const reason = part_reason('control', relationship, sheet.name);
-                const properties = find_first_element_by_local_name(raw, 'formControlPr');
-                if (properties === null) continue;
-                const open = opening_tag_text(raw, properties.element);
-                for (const attribute of ['fmlaLink', 'fmlaRange', 'fmlaGroup', 'fmlaTxbx']) {
-                    refuse(get_attr(open, attribute) ?? '', reason, host_key);
-                }
-            } else {
-                const reason = part_reason('table', relationship, sheet.name);
-                each_element_text(
-                    raw,
-                    (local) => local === 'calculatedColumnFormula' || local === 'totalsRowFormula',
-                    (text) => refuse(text, reason, host_key),
-                );
+            if (key !== 'vmlDrawing' && key !== 'ctrlProp' && key !== 'table') continue;
+            const cache_key = `${key}\u0000${stored(relationship.part)}`;
+            let texts = part_texts.get(cache_key);
+            if (texts === undefined) {
+                texts = referenced_texts(key, read_bytes(zip, relationship.part));
+                part_texts.set(cache_key, texts);
             }
+            const reason = part_reason(
+                key === 'vmlDrawing' ? 'legacy-drawing' : key === 'ctrlProp' ? 'control' : 'table',
+                relationship,
+                sheet.name,
+            );
+            for (const text of texts) refuse(text, reason, host_key);
         }
     }
     for (const path of chartsheet_paths) {
