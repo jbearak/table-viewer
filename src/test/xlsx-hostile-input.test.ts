@@ -237,6 +237,14 @@ describe('element counts past what a sheet can hold', () => {
             .toThrow(/more than 131,072 relationships/);
     });
 
+    it('refuses to open a workbook whose sheet .rels is past the relationship cap', async () => {
+        const raw = with_parts(workbook(`<sheetData>${ROWS}</sheetData>`), {
+            '/xl/worksheets/_rels/sheet1.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + '<Relationship Id="r" Type="t" Target="x.xml"/>'.repeat(MAX_PART_RELATIONSHIPS + 1) + '</Relationships>',
+        });
+        await expect(parse_xlsx(raw)).rejects.toThrow(/more than 131,072 relationships/);
+    });
+
     it('opens a sheet at the hyperlink limit with a relationship per link', async () => {
         const n = 65_530;
         const sheet_links = `<sheetData>${ROWS}</sheetData><hyperlinks>${Array.from({ length: n }, (_, i) =>
@@ -493,6 +501,15 @@ describe('calculation chain removal', () => {
             });
             return () => expect_gone(stale_save(raw), '/xl/calcChain.xml');
         }, 500);
+    });
+
+    it('keeps the chain when another .rels part is past the relationship cap', () => {
+        const raw = with_parts(base(), {
+            '/xl/drawings/_rels/drawing1.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + '<Relationship Id="r" Type="t" Target="x.xml"/>'.repeat(MAX_PART_RELATIONSHIPS + 1) + '</Relationships>',
+        });
+        const out = stale_save(raw);
+        expect(part_text(out, '/xl/calcChain.xml')).toBe(part_text(raw, '/xl/calcChain.xml'));
     });
 
     it('refuses when a reference to the removed chain would remain', () => {

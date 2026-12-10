@@ -1896,13 +1896,14 @@ function is_calc_chain_root(bytes: Uint8Array): boolean {
 function remove_calculation_chain(zip: ZipPackage): void {
     let rels_xml: string | null;
     let types_xml: string | null;
+    let relationships;
     try {
         types_xml = read_part_text(zip, '/[Content_Types].xml');
         rels_xml = read_part_text(zip, WORKBOOK_RELS_PATH);
+        relationships = rels_xml === null ? undefined : scan_relationships_document(rels_xml);
     } catch {
         return;
     }
-    const relationships = rels_xml === null ? undefined : scan_relationships_document(rels_xml);
     if (rels_xml !== null && relationships === undefined) return;
 
     const wanted = new Set<string>([part_name_key('xl/calcChain.xml')]);
@@ -2049,13 +2050,13 @@ function has_other_relationship_to(
         const source = /^(.*?)_rels\/([^/]*)\.rels$/i.exec(name);
         if (source === null || (source[1] !== '' && !source[1].endsWith('/'))) continue;
         const is_workbook = part_name_key(name) === workbook_key;
-        let xml: string | null;
+        let document;
         try {
-            xml = is_workbook ? workbook_rels : read_part_text(zip, `/${name}`);
+            const xml = is_workbook ? workbook_rels : read_part_text(zip, `/${name}`);
+            document = xml === null ? undefined : scan_relationships_document(xml);
         } catch {
             return true;
         }
-        const document = xml === null ? undefined : scan_relationships_document(xml);
         if (document === undefined) return true;
         for (const relationship of document.relationships) {
             const target = get_xml_attr(relationship.openTag, 'Target');
