@@ -500,3 +500,38 @@ export function encode_xml_attr(s: string): string {
             .replace(/\n/g, '&#10;'),
     );
 }
+
+/** A character XML cannot hold that ST_Xstring writes as `_xHHHH_`. */
+// eslint-disable-next-line no-control-regex
+const XSTRING_UNSAFE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/;
+// eslint-disable-next-line no-control-regex
+const XSTRING_UNSAFE_G = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+// A literal `_xHHHH` followed by `_`, or by a character about to be written
+// as an escape (whose own `_` would close the run).
+// eslint-disable-next-line no-control-regex
+const XSTRING_LITERAL_RUN_G = /_(?=x[0-9A-Fa-f]{4}(?:_|[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]))/g;
+const XSTRING_ESCAPE_G = /_x([0-9A-Fa-f]{4})_/g;
+
+/**
+ * Escape plain text for an ST_Xstring element (ECMA-376 Part 1, 22.9.2.19):
+ * the `<t>` of a shared, inline or rich string. A reader turns every
+ * `_xHHHH_` run back into one character, so the `_` that starts a literal
+ * run is written `_x005F_`, and a character XML forbids takes that form
+ * instead of being dropped. Applies before XML encoding, to element text only:
+ * attributes are not ST_Xstring and keep `strip_illegal_xml_chars`.
+ */
+export function escape_xstring(s: string): string {
+    // Unpaired surrogates have no escape; drop them first so the check below
+    // sees the text that will actually be written.
+    const text = s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+    if (text.indexOf('_') === -1 && !XSTRING_UNSAFE.test(text)) return text;
+    return text
+        .replace(XSTRING_LITERAL_RUN_G, '_x005F_')
+        .replace(XSTRING_UNSAFE_G, (c) => `_x${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}_`);
+}
+
+/** Expand ST_Xstring `_xHHHH_` escapes in already XML-decoded string text. */
+export function decode_xstring(s: string): string {
+    if (s.indexOf('_x') === -1) return s;
+    return s.replace(XSTRING_ESCAPE_G, (_whole, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}

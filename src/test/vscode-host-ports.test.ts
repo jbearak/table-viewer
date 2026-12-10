@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { vscode_host_ui_port } from '../vscode-host-ports';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { vscode_file_system_port, vscode_host_ui_port } from '../vscode-host-ports';
 import * as vscode_mock from './mocks/vscode';
 
 beforeEach(() => {
@@ -52,5 +55,36 @@ describe('VS Code host UI port', () => {
             'workbench.action.openSettings',
             query,
         );
+    });
+});
+
+describe('VS Code file system port', () => {
+    it('replaces a local file atomically on disk', async () => {
+        const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tv-vscode-port-')));
+        try {
+            const file = path.join(dir, 'book.csv');
+            fs.writeFileSync(file, 'old');
+            const inode = fs.statSync(file).ino;
+            const provider_write = vi.fn(async () => {});
+            vscode_mock.__setWriteFileImplementation(provider_write);
+
+            await vscode_file_system_port.write_file(vscode_mock.Uri.file(file), Buffer.from('new'));
+
+            expect(fs.readFileSync(file, 'utf8')).toBe('new');
+            expect(fs.statSync(file).ino).not.toBe(inode);
+            expect(provider_write).not.toHaveBeenCalled();
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('leaves other schemes to their filesystem provider', async () => {
+        const provider_write = vi.fn(async () => {});
+        vscode_mock.__setWriteFileImplementation(provider_write);
+        const uri = vscode_mock.Uri.from({ scheme: 'vscode-remote', authority: 'host', path: '/data/book.csv' });
+
+        await vscode_file_system_port.write_file(uri, Buffer.from('new'));
+
+        expect(provider_write).toHaveBeenCalledWith(expect.objectContaining({ scheme: 'vscode-remote' }), Buffer.from('new'));
     });
 });
