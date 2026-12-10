@@ -82,12 +82,16 @@ export function create_trusted_git_lfs_port(
         if (!trusted.has(directory)) {
             let answer = asking.get(directory);
             if (answer === undefined) {
-                answer = confirm(directory).catch(() => false).finally(() => asking.delete(directory));
+                // The approval is recorded before the prompt stops being
+                // shared, so no request in between asks again.
+                answer = confirm(directory).catch(() => false).then((allowed) => {
+                    if (allowed) trusted.add(directory);
+                    asking.delete(directory);
+                    return allowed;
+                });
                 asking.set(directory, answer);
             }
-            const allowed = await answer;
-            if (!allowed) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
-            trusted.add(directory);
+            if (!await answer) return { refused: { type: 'failed', reason: 'failed', detail: DECLINED_DETAIL } };
         }
         const real_file = path.join(directory, path.basename(file_path));
         return { resource: { ...resource, path: real_file, fsPath: real_file } };
