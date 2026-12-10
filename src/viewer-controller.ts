@@ -2518,6 +2518,18 @@ export function plan_csv_save(
             + 'every character Table Viewer could not read. The file was left unchanged.',
         );
     }
+    // A field whose opening quote never closes runs to the end of the file.
+    // The header line and untouched rows are written back from their parsed
+    // text, so a save would either copy the open quote through, swallowing
+    // every row written after it into that field, or drop or close the quote
+    // and silently rewrite a record nobody edited. Refuse rather than guess.
+    if (src instanceof CsvDataSource && src.endsInsideQuotedField) {
+        throw new Error(
+            'Cannot save this file: it ends inside a quoted field that is never closed, '
+            + 'so saving would either swallow new rows into that field or rewrite it. '
+            + 'Add the missing closing quote in a text editor first. The file was left unchanged.',
+        );
+    }
     const { edits, wanted_bases, structural_changes } = input.worksheets[0];
     const sheet = src.meta().sheets[0];
     if (!sheet) throw new Error('CSV source has no worksheet.');

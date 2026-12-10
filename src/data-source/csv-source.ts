@@ -43,6 +43,10 @@ export class CsvDataSource implements DataSource {
     /** Verbatim header line (terminator stripped) when row 0 was consumed as the
      *  column names; undefined otherwise. The save path re-prepends it. */
     readonly headerLine?: string;
+    /** The text ends inside a quoted field that never closes; saving refuses
+     *  (see `LineIndex.endsInsideQuotedField`). Covers the whole file, not
+     *  only the rows kept for display. */
+    readonly endsInsideQuotedField: boolean;
     private readonly index: LineIndex;
     private readonly _rowCount: number;
     private readonly _colCount: number;
@@ -100,6 +104,7 @@ export class CsvDataSource implements DataSource {
         // Only the rows that can be shown (plus a possible header row) are
         // indexed; the rest are just counted for the truncation banner.
         this.index = build_line_index(this.buf, delimiter.charCodeAt(0), max_rows + 1);
+        this.endsInsideQuotedField = this.index.endsInsideQuotedField;
 
         // When the first row is the header, grid row 0 is the second physical row
         // (_dataStart = 1) and the header's cells become the column names. An empty
