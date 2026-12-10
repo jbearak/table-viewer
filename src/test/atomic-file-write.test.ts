@@ -269,6 +269,36 @@ describe('write_file_atomic', () => {
         expect(fs.readFileSync(second, 'utf8')).toBe('second');
     });
 
+    posix_only('refuses to save through a link to a missing file', async () => {
+        const missing = path.join(dir, 'missing.xlsx');
+        const link = path.join(dir, 'link.xlsx');
+        fs.symlinkSync(missing, link);
+
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow('symlink to a missing file');
+
+        expect(fs.existsSync(missing)).toBe(false);
+        expect(fs.readlinkSync(link)).toBe(missing);
+    });
+
+    posix_only('refuses a link retargeted from one missing file to another', async () => {
+        const missing = path.join(dir, 'missing.xlsx');
+        const other = path.join(dir, 'other.xlsx');
+        const link = path.join(dir, 'link.xlsx');
+        fs.symlinkSync(missing, link);
+        const lstat = fs.promises.lstat;
+        vi.spyOn(fs.promises, 'lstat').mockImplementationOnce(async (...args: Parameters<typeof lstat>) => {
+            const result = await lstat(...args);
+            fs.unlinkSync(link);
+            fs.symlinkSync(other, link);
+            return result;
+        });
+
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow();
+
+        expect(fs.existsSync(missing)).toBe(false);
+        expect(fs.existsSync(other)).toBe(false);
+    });
+
     posix_only('refuses to write through a dangling link pointed at an existing file meanwhile', async () => {
         const missing = path.join(dir, 'missing.xlsx');
         const second = path.join(dir, 'second.xlsx');
@@ -283,7 +313,7 @@ describe('write_file_atomic', () => {
             return result;
         });
 
-        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow('changed on disk');
+        await expect(write_file_atomic(link, Buffer.from('new'))).rejects.toThrow();
 
         expect(fs.readFileSync(second, 'utf8')).toBe('second');
         expect(fs.existsSync(missing)).toBe(false);

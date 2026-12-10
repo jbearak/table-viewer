@@ -31,7 +31,7 @@ function delay(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-type Destination = { target: string; stat: fs.Stats | null } | { dangling_link: true };
+interface Destination { readonly target: string; readonly stat: fs.Stats | null }
 
 /**
  * Throw unless `file_path` still names what `resolve_destination` found, unchanged.
@@ -48,12 +48,7 @@ async function assert_destination_unchanged(file_path: string, destination: Dest
         throw error;
     };
     let unchanged: boolean;
-    if ('dangling_link' in destination) {
-        // Still a link, and still to nothing.
-        const link = await fs.promises.lstat(file_path).catch(missing);
-        const resolved = await fs.promises.realpath(file_path).catch(missing);
-        unchanged = link?.isSymbolicLink() === true && resolved === null;
-    } else if (destination.stat === null) {
+    if (destination.stat === null) {
         // A new file: nothing has taken its name since.
         unchanged = await fs.promises.lstat(file_path).catch(missing) === null;
     } else {
@@ -75,8 +70,12 @@ async function resolve_destination(file_path: string): Promise<Destination> {
         if (error_code(error) !== 'ENOENT') throw error;
     }
     // Missing: a new file, unless the name is a link whose target is missing.
+    // Writing through such a link creates whatever file it names at write
+    // time, which nothing checked; refuse it rather than follow it.
     const link = await fs.promises.lstat(file_path).catch(() => null);
-    if (link?.isSymbolicLink()) return { dangling_link: true };
+    if (link?.isSymbolicLink()) {
+        throw new Error('Cannot save: the path is a symlink to a missing file.');
+    }
     return { target: path.resolve(file_path), stat: null };
 }
 
@@ -148,9 +147,6 @@ export async function write_file_atomic(
         await fs.promises.writeFile(to, content);
         return { mode: 'in-place', reason };
     };
-    if ('dangling_link' in destination) {
-        return write_in_place(file_path, 'the path is a symlink to a missing file');
-    }
     const { target, stat } = destination;
     if (stat !== null) {
         if (!stat.isFile()) throw new Error('Not a regular file');
