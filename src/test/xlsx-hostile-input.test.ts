@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import CFB from 'cfb';
 import { build_fixture_xlsx, cell } from './helpers/xlsx-structure-fixture';
 import { scan_xlsx_structural_support } from '../xlsx-structural-support';
-import { write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
-import { parse_workbook_xml, parse_xlsx } from '../parse-xlsx';
+import { create_xlsx_append_style_dependency_fingerprinter, write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
+import { MAX_STYLE_ELEMENTS, parse_workbook_xml, parse_xlsx } from '../parse-xlsx';
 import { MAX_WORKBOOK_SHEETS } from '../spreadsheet-safety';
 import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
 import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
@@ -255,6 +255,19 @@ describe('workbook sheet count', () => {
         const raw = with_parts(workbook(`<sheetData>${ROWS}</sheetData>`), { '/xl/workbook.xml': many_sheets(2_000) });
         expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: 'x' }] }])).toThrow(/too many sheets/);
     });
+});
+
+describe('style tables the append path materializes', () => {
+    for (const [section, element] of [['fills', 'fill'], ['borders', 'border'], ['cellStyleXfs', 'xf']] as const) {
+        it(`refuses more ${section} than Excel allows`, () => {
+            const styles = (n: number): string => `<?xml version="1.0"?><styleSheet xmlns="${MAIN}">`
+                + `<${section}>${`<${element}/>`.repeat(n)}</${section}><cellXfs><xf/></cellXfs></styleSheet>`;
+            const raw = (n: number): Uint8Array => with_parts(workbook(`<sheetData>${ROWS}</sheetData>`), { '/xl/styles.xml': styles(n) });
+            expect(() => create_xlsx_append_style_dependency_fingerprinter(raw(MAX_STYLE_ELEMENTS))).not.toThrow();
+            expect(() => create_xlsx_append_style_dependency_fingerprinter(raw(MAX_STYLE_ELEMENTS + 1)))
+                .toThrow(new RegExp(`more than [\\d,]+ ${section}`));
+        });
+    }
 });
 
 describe('calculation chain removal', () => {

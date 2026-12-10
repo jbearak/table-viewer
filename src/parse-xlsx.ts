@@ -324,7 +324,7 @@ function parse_shared_strings(xml: string, compressed_bytes: number): ParsedXlsx
  */
 export const MAX_STYLE_ELEMENTS = 65_490;
 
-function style_element_counter(what: string): () => void {
+export function style_element_counter(what: string): () => void {
     let count = 0;
     return () => {
         count += 1;

@@ -50,6 +50,7 @@ import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
     parse_workbook_xml,
+    style_element_counter,
     resolve_part_path,
     worksheet_part_entries_from_package,
 } from './parse-xlsx';
@@ -184,7 +185,13 @@ function style_elements(styles: string, section_name: string, element_name: stri
     const section = find_element_section(styles, section_name)?.inner;
     if (section === undefined) return [];
     const elements: StyleElement[] = [];
-    iter_elements_markup(section, element_name, (open, inner) => elements.push({ open, inner }));
+    // Capped as `parse_styles` caps its tables: `<fill/>` repeated millions of
+    // times deflates to nothing, and each entry here is an allocation.
+    const count = style_element_counter(section_name);
+    iter_elements_markup(section, element_name, (open, inner) => {
+        count();
+        elements.push({ open, inner });
+    });
     return elements;
 }
 
