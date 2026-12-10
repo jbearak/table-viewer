@@ -48,3 +48,17 @@ it('saves escape-shaped header and cell text as typed and echoes it back unchang
     expect(echoed).not.toContain('"A"');
     viewer.dispose();
 });
+
+it('refuses typed header and cell text longer than Excel\'s 32,767 characters, and writes nothing', async () => {
+    for (const key of ['0:0', '2:0']) {
+        const viewer = await open_xlsx(workbook(), { state: { excelFirstRowHeaders: { FilledSheet: 'on' } } });
+        const original = viewer.file.bytes;
+        const result = await viewer.save([{
+            sheetIndex: 0,
+            cells: { [key]: { value: 'x'.repeat(32_768), base: key === '0:0' ? 'h1' : 'z' } },
+        }]);
+        expect(result.success).toBe(false);
+        expect(viewer.file.bytes).toBe(original);
+        viewer.dispose();
+    }
+});
