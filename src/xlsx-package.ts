@@ -1645,14 +1645,17 @@ function assert_no_table_header_edits(
         for (const table_part of direct_child_elements(xml, section.element)) {
             if (local_name(table_part.name) !== 'tablePart') continue;
             const attributes = tag_attributes(opening_tag_text(xml, table_part.element));
-            const local_scope = new Map(scope);
+            // The part's own declarations shadow the inherited scope, which is
+            // looked up rather than copied: a copy per part multiplied its size.
+            const own = new Map<string, string>();
             for (const { name, value } of attributes) {
-                if (name.startsWith('xmlns:')) local_scope.set(name.slice(6), value);
+                if (name.startsWith('xmlns:')) own.set(name.slice(6), value);
             }
+            const namespace = (prefix: string): string | undefined => own.get(prefix) ?? scope.get(prefix);
             const id = attributes.find(({ name }) => {
                 const colon = name.indexOf(':');
                 return colon > 0 && name.slice(colon + 1) === 'id'
-                    && RELATIONSHIP_NAMESPACES.has(local_scope.get(name.slice(0, colon)) ?? '');
+                    && RELATIONSHIP_NAMESPACES.has(namespace(name.slice(0, colon)) ?? '');
             })?.value;
             if (id === undefined || !table_ids.has(id)) unreadable();
         }

@@ -499,6 +499,15 @@ describe('Excel table header cells', () => {
         expect(() => edit(with_table({ part, rels: false }), 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
     });
 
+    it('checks repeated tableParts without copying the inherited namespaces for each', () => {
+        // Each tablePart copied every binding in scope: n bindings x n parts.
+        expect_linear((n) => {
+            const bindings = Array.from({ length: n }, (_, i) => ` xmlns:n${i}="urn:n${i}"`).join('');
+            const raw = with_table({ part: `<tableParts count="${n}"${bindings}>${'<tablePart r:id="rId1"/>'.repeat(n)}</tableParts>` });
+            return () => edit(raw, 1, 1, '7');
+        }, 400);
+    });
+
     it('still edits a sheet that only mentions tablePart without a table', () => {
         const empty = workbook(`${body}<tableParts count="0"/>`);
         expect(part_text(edit(empty, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
