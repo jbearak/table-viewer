@@ -147,13 +147,28 @@ function write_part_bytes(
     return zip.replace(path, bytes);
 }
 
+const strict_utf8 = new TextDecoder('utf-8', { fatal: true });
+
 /**
  * Replace a part read as text. Decoding dropped any byte-order mark, so the
- * part as stored is checked too.
+ * part as stored is checked too. That decoding also turned any byte that is
+ * not UTF-8 into U+FFFD, so a stray Latin-1 `é` anywhere in the part, even in
+ * a comment the edit never touches, would be written back as `�`.
  */
 function write_part_text(zip: ZipPackage, path: string, text: string): boolean {
     const stored = read_part_bytes(zip, path);
-    if (stored !== null) assert_utf8_part(stored, path);
+    if (stored !== null) {
+        assert_utf8_part(stored, path);
+        try {
+            strict_utf8.decode(stored);
+        } catch {
+            throw new Error(
+                `Cannot save this workbook: its part ${path.replace(/^\//, '')} is not valid UTF-8, `
+                + 'and Table Viewer can only rewrite UTF-8 parts. '
+                + 'Re-saving the file in Excel will normally fix it.',
+            );
+        }
+    }
     return write_part_bytes(zip, path, Buffer.from(text, 'utf8'));
 }
 

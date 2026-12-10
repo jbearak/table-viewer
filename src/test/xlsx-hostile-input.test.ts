@@ -415,6 +415,19 @@ describe('parts not encoded as UTF-8', () => {
         expect(() => save(latin_types, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: '5' }] }])).toThrow(/\[Content_Types\]\.xml is encoded/);
     });
 
+    it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {
+        const raw = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
+            calcChain: [{ sheet: 0, ref: 'B1' }],
+        });
+        const types = part_text(raw, '/[Content_Types].xml')!
+            .replace(/^<\?xml[^?]*\?>/, '')
+            .replace('</Types>', '<!-- café --></Types>');
+        const latin_types = with_parts(raw, { '/[Content_Types].xml': latin1(types) });
+        expect(() => save(latin_types, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: '5' }] }]))
+            .toThrow(/\[Content_Types\]\.xml is not valid UTF-8/);
+    });
+
     it('still saves when only parts it does not rewrite are Latin-1', () => {
         const raw = workbook(`<sheetData>${ROWS}</sheetData>`);
         const styles = part_text(raw, '/xl/styles.xml')!.replace('encoding="UTF-8"', 'encoding="ISO-8859-1"');
