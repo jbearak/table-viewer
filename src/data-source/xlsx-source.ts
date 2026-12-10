@@ -28,7 +28,10 @@ import type { RenderedCell } from './interface';
 import type { SparseCellSink } from './cell-fill';
 
 /** The reads XlsxDataSource makes of a sheet's cells. */
-type SheetStore = Pick<ColumnarStore, 'rowCount' | 'read_window' | 'read_rows_indexed' | 'read_columns'>;
+type SheetStore = Pick<ColumnarStore, 'rowCount' | 'read_window' | 'read_rows_indexed' | 'read_columns'> & {
+    /** The rows that hold cells, ascending; absent for a dense store. */
+    readonly populatedRows?: Int32Array;
+};
 
 const blank_cell = (): RenderedCell => ({ raw: '', formatted: '', bold: false, italic: false, rawType: 'empty' });
 
@@ -46,6 +49,7 @@ class SparseRowStore implements SheetStore {
         private readonly row_slot: Int32Array,
         private readonly inner: ColumnarStore,
         private readonly merges: MergeIndex,
+        readonly populatedRows: Int32Array,
     ) {}
 
     get rowCount(): number { return this.rows; }
@@ -127,6 +131,7 @@ class SparseRowStore implements SheetStore {
 
 class SparseRowStoreBuilder implements SparseCellSink {
     private row_slot: Int32Array | undefined;
+    private populated: Int32Array | undefined;
     private inner: InstanceType<typeof ColumnarStore.Builder> | undefined;
 
     constructor(private readonly row_count: number, private readonly col_count: number) {}
@@ -135,6 +140,7 @@ class SparseRowStoreBuilder implements SparseCellSink {
         const row_slot = new Int32Array(this.row_count).fill(-1);
         populated.forEach((row, slot) => { row_slot[row] = slot; });
         this.row_slot = row_slot;
+        this.populated = populated;
         this.inner = new ColumnarStore.Builder(populated.length, this.col_count);
     }
 
@@ -147,9 +153,12 @@ class SparseRowStoreBuilder implements SparseCellSink {
     }
 
     build(merges: readonly MergeRange[]): SparseRowStore {
-        if (!this.row_slot || !this.inner) throw new Error('sparse store built before its rows were declared');
+        if (!this.row_slot || !this.populated || !this.inner) {
+            throw new Error('sparse store built before its rows were declared');
+        }
         return new SparseRowStore(
             this.row_count, this.col_count, this.row_slot, this.inner.build(), new MergeIndex(merges),
+            this.populated,
         );
     }
 }
@@ -275,6 +284,10 @@ export class XlsxDataSource implements DataSource {
         // at (an out-of-range start_row would otherwise desync the two).
         const clamped = Math.max(0, Math.min(start_row, s.store.rowCount));
         return { startRow: clamped, rows: s.store.read_window(clamped, count) };
+    }
+
+    populated_canonical_rows(sheet_index: number): ArrayLike<number> | undefined {
+        return this.sheets[sheet_index]?.store.populatedRows;
     }
 
     read_rows_indexed(sheet_index: number, row_indices: ArrayLike<number>): IndexedRows {

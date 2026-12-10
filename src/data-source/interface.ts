@@ -269,6 +269,13 @@ export interface DataSource {
         count: number,
         column_indices: readonly number[],
     ): ColumnWindow;
+    /**
+     * The canonical source rows that hold any stored cell, ascending. Every
+     * other row reads as blank (or null under a merge) in every column, so a
+     * range aggregate can skip it. Optional, and `undefined` for a sheet the
+     * source holds densely: callers then read every row.
+     */
+    populated_canonical_rows?(sheet_index: number): ArrayLike<number> | undefined;
     /** Materialize only raw values for the requested columns. Optional for
      * third-party/test sources; callers use read_source_raw_columns for a
      * compatibility fallback through the fully rendered read path. */
