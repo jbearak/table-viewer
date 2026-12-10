@@ -49,11 +49,12 @@ function normalized_path(path: string): string {
 
 /**
  * The key two names share when they name the same OPC part. Part names compare
- * case-insensitively (ECMA-376 Part 2, §9.1.1.1), so `xl/a.xml` and `XL/A.xml`
- * are one part spelled twice. Lookups stay exact; this only finds collisions.
+ * case-insensitively over ASCII only (ECMA-376 Part 2, §9.1.1.1), so `xl/a.xml`
+ * and `XL/A.xml` are one part spelled twice, while `É.png` and `é.png` are two.
+ * Lookups stay exact; this only finds collisions.
  */
 function folded_path(name: string): string {
-    return name.toLowerCase();
+    return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
 const CASE_COLLISION = 'ZIP entry names differ only in case';

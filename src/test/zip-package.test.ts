@@ -228,6 +228,21 @@ describe('lazy XLSX ZIP packages', () => {
         expect(() => zip.add('/XL/Workbook.xml', Buffer.from('x'))).toThrow('differ only in case');
     });
 
+    it('folds only ASCII case when comparing part names, as OPC does', () => {
+        // ECMA-376 Part 2 compares part names case-insensitively over ASCII
+        // A-Z only, so `É.png` and `é.png` are two parts, while `A.xml` and
+        // `a.xml` are one.
+        const built = ZipPackage.open(readFileSync('src/test/fixtures/basic.xlsx'));
+        built.add('/xl/media/\u00c9.png', Buffer.from('upper'));
+        built.add('/xl/media/\u00e9.png', Buffer.from('lower'));
+        const accented = ZipPackage.open(built.write());
+        expect(Buffer.from(accented.read('/xl/media/\u00c9.png')!).toString()).toBe('upper');
+        expect(Buffer.from(accented.read('/xl/media/\u00e9.png')!).toString()).toBe('lower');
+        const zip = ZipPackage.open(readFileSync('src/test/fixtures/basic.xlsx'));
+        zip.add('/xl/A.xml', Buffer.from('x'));
+        expect(() => zip.add('/xl/a.xml', Buffer.from('y'))).toThrow('differ only in case');
+    });
+
     it('rejects a new member name that cannot fit a classic ZIP header', () => {
         const zip = ZipPackage.open(readFileSync('src/test/fixtures/basic.xlsx'));
         expect(() => zip.add(`/${'a'.repeat(0x10000)}`, Buffer.from('x')))
