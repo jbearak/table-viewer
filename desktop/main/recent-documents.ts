@@ -77,8 +77,10 @@ export function is_recent_path(
     if (typeof value !== 'string' || value === '' || !path_api.isAbsolute(value)) return false;
     // Windows calls `\Reports\a.csv` absolute, but it is relative to the
     // current drive, so it names a different file on another drive. Only a
-    // drive-qualified or UNC path names one file.
-    return path_api.sep !== '\\' || /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(value);
+    // drive-qualified path or a UNC path with a server and a share names one
+    // file; `\\.\` and `\\?\` device paths are left out.
+    return path_api.sep !== '\\'
+        || /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![.?][\\/])[^\\/]+[\\/][^\\/]+)/.test(value);
 }
 
 /** Parse one stored entry, or reject it. Anything unrecognized is dropped

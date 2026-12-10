@@ -259,6 +259,13 @@ describe('is_recent_path on Windows', () => {
         expect(is_recent_path('\\Reports\\before.csv', path.win32)).toBe(false);
         expect(is_recent_path('/Reports/before.csv', path.win32)).toBe(false);
         expect(is_recent_path('C:Reports\\before.csv', path.win32)).toBe(false);
+        // A UNC path needs both a server and a share.
+        expect(is_recent_path('//before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('\\\\server', path.win32)).toBe(false);
+        expect(is_recent_path('\\\\server\\', path.win32)).toBe(false);
+        // Device paths are not files a Recent row should reopen.
+        expect(is_recent_path('\\\\.\\C:\\before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('\\\\?\\C:\\before.csv', path.win32)).toBe(false);
     });
 
     it('still accepts a POSIX absolute path', () => {
