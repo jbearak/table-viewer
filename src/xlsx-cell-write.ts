@@ -1036,23 +1036,26 @@ interface NamespaceFrame {
     readonly start: number;
     readonly worksheet_document: boolean;
     readonly inside_sheet_data: boolean;
-    readonly missing_sheet_data_alternate: boolean;
+    /** Start of the nearest enclosing (or this) worksheet-child
+     *  `mc:AlternateContent`, inherited so finding it is not a stack walk. */
+    readonly alternate_start: number | undefined;
 }
 
+/**
+ * `prefix`'s namespace: the element's own declarations first, then `scopes`,
+ * each prefix's in-scope bindings innermost last. Kept per prefix rather than
+ * found by walking the element stack, which is quadratic in nesting depth.
+ */
 function resolve_prefix(
-    stack: readonly NamespaceFrame[],
+    scopes: ReadonlyMap<string, readonly string[]>,
     own: readonly NamespaceBinding[],
     prefix: string,
 ): string {
     for (let i = own.length - 1; i >= 0; i--) {
         if (own[i].prefix === prefix) return own[i].namespace;
     }
-    for (let depth = stack.length - 1; depth >= 0; depth--) {
-        const bindings = stack[depth].bindings;
-        for (let i = bindings.length - 1; i >= 0; i--) {
-            if (bindings[i].prefix === prefix) return bindings[i].namespace;
-        }
-    }
+    const bound = scopes.get(prefix);
+    if (bound !== undefined && bound.length > 0) return bound[bound.length - 1];
     return prefix === 'xml' ? 'http://www.w3.org/XML/1998/namespace' : '';
 }
 
@@ -1123,6 +1126,7 @@ function needs_namespace_body_scan(xml: Uint8Array, from: number, to: number): b
  */
 function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
     const stack: NamespaceFrame[] = [];
+    const scopes = new Map<string, string[]>();
     let pos = 0;
     let saw_document_element = false;
     let saw_sheet_data = false;
@@ -1172,6 +1176,7 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
             // Stop rather than deriving writable spans from malformed nesting.
             if (frame === undefined || frame.qname !== closing_qname) break;
             stack.pop();
+            for (const binding of frame.bindings) scopes.get(binding.prefix)?.pop();
             pos = tag_end + 1;
             continue;
         }
@@ -1194,7 +1199,7 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
             ?? (implicit_worksheet_namespace ? SPREADSHEETML_NS : '');
         const namespace = prefix === undefined
             ? default_namespace
-            : resolve_prefix(stack, declarations.bindings, prefix);
+            : resolve_prefix(scopes, declarations.bindings, prefix);
         const direct_worksheet_child = parent?.worksheet_document === true;
         const authoritative_sheet_data = !saw_sheet_data
             && direct_worksheet_child
@@ -1209,6 +1214,7 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
             && namespace === MARKUP_COMPATIBILITY_NS;
         const missing_sheet_data_alternate = direct_worksheet_child
             && exact_alternate_content;
+        const alternate_start = missing_sheet_data_alternate ? start : parent?.alternate_start;
 
         if (
             dimension === null
@@ -1297,18 +1303,17 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
         // With no direct worksheet body, an exact MC wrapper is explanatory only
         // when it is itself a worksheet child and contains a SpreadsheetML
         // `sheetData` candidate in one of its alternatives.
-        if (local_name === 'sheetData' && is_spreadsheetml_namespace(namespace)) {
-            for (let depth = stack.length - 1; depth >= 0; depth--) {
-                if (stack[depth].missing_sheet_data_alternate) {
-                    consider(
-                        'missing-sheet-data',
-                        stack[depth].start,
-                        0,
-                        'markup-compatibility-alternate-content',
-                    );
-                    break;
-                }
-            }
+        if (
+            local_name === 'sheetData'
+            && is_spreadsheetml_namespace(namespace)
+            && parent?.alternate_start !== undefined
+        ) {
+            consider(
+                'missing-sheet-data',
+                parent.alternate_start,
+                0,
+                'markup-compatibility-alternate-content',
+            );
         }
 
         if (!is_self_closing(xml, start, tag_end)) {
@@ -1319,8 +1324,13 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
                 start,
                 worksheet_document,
                 inside_sheet_data,
-                missing_sheet_data_alternate,
+                alternate_start,
             });
+            for (const binding of declarations.bindings) {
+                const bound = scopes.get(binding.prefix);
+                if (bound === undefined) scopes.set(binding.prefix, [binding.namespace]);
+                else bound.push(binding.namespace);
+            }
         }
         pos = tag_end + 1;
     }
