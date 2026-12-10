@@ -267,6 +267,16 @@ function build_run_xml(
 }
 
 /**
+ * Refuse typed text longer than Excel's per-cell limit. Text the file already
+ * held (`force_text`) or that a cut carries from another cell is left alone:
+ * refusing it would block saving a file over text no one typed here.
+ */
+function assert_typed_cell_text_length(edit: XlsxCellEdit, length: number): void {
+    if (edit.force_text || edit.movedFrom !== undefined) return;
+    assert_safe_xlsx_cell_text_length(length);
+}
+
+/**
  * Build the replacement `<c>` element for one cell.
  *
  * Strings are written as `t="inlineStr"` rather than appended to
@@ -277,16 +287,6 @@ function build_run_xml(
  * Excel writes it itself, and it confines the blast radius of an edit to the one
  * worksheet being saved.
  */
-/**
- * Refuse typed text longer than Excel's per-cell limit. Text the file already
- * held (`force_text`) or that a cut carries from another cell is left alone:
- * refusing it would block saving a file over text no one typed here.
- */
-function assert_typed_cell_text_length(edit: XlsxCellEdit, length: number): void {
-    if (edit.force_text || edit.movedFrom !== undefined) return;
-    assert_safe_xlsx_cell_text_length(length);
-}
-
 function build_cell_xml(
     row: number,
     col: number,
