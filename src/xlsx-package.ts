@@ -151,25 +151,32 @@ function write_part_bytes(
 const strict_utf8 = new TextDecoder('utf-8', { fatal: true });
 
 /**
+ * Refuse to rewrite a part as text unless its stored bytes are UTF-8. Every
+ * text rewrite decodes the part, which turns any byte that is not UTF-8 into
+ * U+FFFD, so a stray Latin-1 `é` anywhere in the part, even in a comment the
+ * edit never touches, would be written back as `�`. Every path that rewrites a
+ * part through text calls this on the bytes it decoded.
+ */
+function assert_rewritable_utf8(stored: Uint8Array, path: string): void {
+    assert_utf8_part(stored, path);
+    try {
+        strict_utf8.decode(stored);
+    } catch {
+        throw new Error(
+            `Cannot save this workbook: its part ${path.replace(/^\//, '')} is not valid UTF-8, `
+            + 'and Table Viewer can only rewrite UTF-8 parts. '
+            + 'Re-saving the file in Excel will normally fix it.',
+        );
+    }
+}
+
+/**
  * Replace a part read as text. Decoding dropped any byte-order mark, so the
- * part as stored is checked too. That decoding also turned any byte that is
- * not UTF-8 into U+FFFD, so a stray Latin-1 `é` anywhere in the part, even in
- * a comment the edit never touches, would be written back as `�`.
+ * part as stored is checked too.
  */
 function write_part_text(zip: ZipPackage, path: string, text: string): boolean {
     const stored = read_part_bytes(zip, path);
-    if (stored !== null) {
-        assert_utf8_part(stored, path);
-        try {
-            strict_utf8.decode(stored);
-        } catch {
-            throw new Error(
-                `Cannot save this workbook: its part ${path.replace(/^\//, '')} is not valid UTF-8, `
-                + 'and Table Viewer can only rewrite UTF-8 parts. '
-                + 'Re-saving the file in Excel will normally fix it.',
-            );
-        }
-    }
+    if (stored !== null) assert_rewritable_utf8(stored, path);
     return write_part_bytes(zip, path, Buffer.from(text, 'utf8'));
 }
 
@@ -1119,6 +1126,11 @@ export function write_xlsx_workbook_cell_edits(
         for (const part of stage.parts) {
             const index = index_by_part.get(part.part);
             if (index !== undefined) {
+                // The stage rendered this part from its decoded text.
+                assert_rewritable_utf8(
+                    read_worksheet_bytes(index, 'Could not read a worksheet to restructure'),
+                    `/${part.part}`,
+                );
                 worksheet_bytes.set(index, Buffer.from(part.newText, 'utf8'));
                 structural_parts.add(index);
             } else if (part.part === 'xl/workbook.xml') {
@@ -1130,6 +1142,11 @@ export function write_xlsx_workbook_cell_edits(
         for (const [index, result] of restructured) {
             structure.onRestructured?.(index, result.coordinates);
             if (!structural_parts.has(index)) {
+                // The restructure rebuilt the part from decoded spans of it.
+                assert_rewritable_utf8(
+                    read_worksheet_bytes(index, 'Could not read a worksheet to restructure'),
+                    `/${parts[index].path}`,
+                );
                 worksheet_bytes.set(index, result.worksheet_xml);
                 structural_parts.add(index);
             }

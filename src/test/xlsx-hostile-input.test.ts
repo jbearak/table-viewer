@@ -461,6 +461,37 @@ describe('parts not encoded as UTF-8', () => {
         expect(() => save(latin_types, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: '5' }] }])).toThrow(/\[Content_Types\]\.xml is encoded/);
     });
 
+    it('refuses a structural save of a worksheet holding a byte that is not UTF-8', () => {
+        // The structural stage decoded the part to text, so an untouched
+        // `<!--café-->` came back as `<!--caf�-->`.
+        const raw = with_parts(workbook(''), {
+            '/xl/worksheets/sheet1.xml': latin1(`<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="${MAIN}">`
+                + `<sheetData>${ROWS}</sheetData><!--café--></worksheet>`),
+        });
+        const inserted = insert_rows(source_row_layout(1, 1), { kind: 'source', sourceRow: 1 } as never, 'after', ['p1' as never]);
+        if (!inserted.ok) throw new Error('layout');
+        const write = (): Uint8Array => write_xlsx_workbook_cell_edits(raw, [], {
+            structure: {
+                anchors: [{
+                    target: { sheetIndex: 0, sheetName: 'S' } as never,
+                    name: 'S',
+                    bodyStart: 1,
+                    sourceRowCount: 2,
+                    sourceColumnCount: 2,
+                    changes: { appendedRows: [], tailRemovals: [], rowLayout: inserted.layout } as never,
+                }],
+                worksheets: [{
+                    sheetIndex: 0,
+                    layout: { bodyStart: 1, rowLayout: inserted.layout, columnLayout: source_column_layout(2) },
+                    insertedRowFormats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
+                    appendedRowFormats: [],
+                    insertedColumnFormats: new Map(),
+                }],
+            },
+        });
+        expect(write).toThrow(/xl\/worksheets\/sheet1\.xml is not valid UTF-8/);
+    });
+
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {
         const raw = build_fixture_xlsx({
             sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
