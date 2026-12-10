@@ -29,6 +29,24 @@ function errno(code: string): NodeJS.ErrnoException {
 }
 
 describe('write_file_atomic', () => {
+    it.runIf(process.platform === 'darwin')('keeps Finder tags and other extended attributes on macOS', async () => {
+        const { execFileSync } = await import('child_process');
+        const file = path.join(dir, 'tagged.xlsx');
+        fs.writeFileSync(file, 'old contents that are longer');
+        execFileSync('/usr/bin/xattr', ['-w', 'com.apple.metadata:_kMDItemUserTags', 'Red', file]);
+        execFileSync('/usr/bin/xattr', ['-w', 'user.tv-test', 'kept', file]);
+        const before = fs.statSync(file);
+
+        expect(await write_file_atomic(file, Buffer.from('new'))).toEqual({ mode: 'atomic' });
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(fs.statSync(file).ino).not.toBe(before.ino);
+        expect(execFileSync('/usr/bin/xattr', ['-p', 'user.tv-test', file], { encoding: 'utf8' }).trim()).toBe('kept');
+        expect(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.metadata:_kMDItemUserTags', file], { encoding: 'utf8' }).trim())
+            .toBe('Red');
+        expect(leftovers()).toEqual([]);
+    });
+
     posix_only('replaces the content through a new inode and keeps the mode', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'old contents');
@@ -94,7 +112,7 @@ describe('write_file_atomic', () => {
         const open = fs.promises.open;
         vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
             const handle = await open(...args);
-            if (args[1] === 'wx') {
+            if (String(args[0]).endsWith('.tmp')) {
                 vi.spyOn(handle, 'writeFile').mockRejectedValue(errno('ENOSPC'));
             }
             return handle;
@@ -152,7 +170,7 @@ describe('write_file_atomic', () => {
         const open = fs.promises.open;
         vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
             const handle = await open(...args);
-            if (args[1] === 'wx') fs.writeFileSync(file, 'someone else, longer');
+            if (String(args[0]).endsWith('.tmp')) fs.writeFileSync(file, 'someone else, longer');
             return handle;
         });
 

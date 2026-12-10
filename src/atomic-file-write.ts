@@ -1,3 +1,4 @@
+import { execFile } from 'child_process';
 import { randomBytes } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -47,6 +48,36 @@ async function resolve_destination(file_path: string): Promise<{ target: string;
     const link = await fs.promises.lstat(file_path).catch(() => null);
     if (link?.isSymbolicLink()) return { dangling_link: true };
     return { target: path.resolve(file_path), stat: null };
+}
+
+function run_cp(args: readonly string[]): Promise<boolean> {
+    return new Promise((resolve) => {
+        execFile('/bin/cp', [...args], { timeout: 60_000 }, (error) => resolve(error === null));
+    });
+}
+
+/**
+ * On macOS, start the temporary file as a copy of the original, so the
+ * rename keeps what a fresh file would lose: Finder tags and other extended
+ * attributes, and ACLs. Node has no API for these, but `cp -p` copies them.
+ * `-c` clones on APFS, so the copy costs no data I/O; without it the copy is
+ * plain. Returns an open handle on the copy, or null to create a fresh file.
+ */
+async function open_metadata_copy(target: string, temp: string): Promise<fs.promises.FileHandle | null> {
+    if (process.platform !== 'darwin') return null;
+    if (!await run_cp(['-c', '-p', target, temp]) && !await run_cp(['-p', target, temp])) {
+        await fs.promises.unlink(temp).catch(() => {});
+        return null;
+    }
+    try {
+        // O_NOFOLLOW: the copy must be the regular file `cp` just made.
+        const handle = await fs.promises.open(temp, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW);
+        await handle.truncate(0);
+        return handle;
+    } catch {
+        await fs.promises.unlink(temp).catch(() => {});
+        return null;
+    }
 }
 
 async function sync_directory(directory: string): Promise<void> {
@@ -105,7 +136,8 @@ export async function write_file_atomic(
 
     let handle: fs.promises.FileHandle;
     try {
-        handle = await fs.promises.open(temp, 'wx', mode);
+        handle = (stat === null ? null : await open_metadata_copy(target, temp))
+            ?? await fs.promises.open(temp, 'wx', mode);
     } catch (error) {
         if (TEMP_CREATE_DENIED_CODES.has(error_code(error) ?? '')) {
             return write_in_place(target, content, `a temporary file cannot be created beside it (${error_code(error)})`);
