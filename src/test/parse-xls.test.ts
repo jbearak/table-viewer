@@ -290,13 +290,19 @@ describe('parse_xls bounds on crafted record streams', () => {
             raw_record(0x003c, Buffer.from([4])),
             ...Array.from({ length: 50 }, () => raw_record(0x0099, Buffer.alloc(0))),
         ]);
-        const { records } = scan_records(stream, 1, new Set([0x0203]));
+        const { records } = scan_records(stream, 2, new Set([0x0203]));
         expect(records.map((record) => [record.type, [...record.data]])).toEqual([[0x0203, [3, 4]]]);
     });
 
     it('refuses a stream with more records than the cap before holding them all', () => {
         expect(() => scan_records(Buffer.alloc(4 * 11), 10)).toThrow('too many records');
         expect(scan_records(Buffer.alloc(4 * 10), 10).records).toHaveLength(10);
+        // CONTINUE records held as chunks of a kept record count too.
+        const continued = Buffer.concat([
+            raw_record(0x00fc, Buffer.alloc(8)),
+            ...Array.from({ length: 10 }, () => raw_record(0x003c, Buffer.alloc(0))),
+        ]);
+        expect(() => scan_records(continued, 10, new Set([0x00fc]))).toThrow('too many records');
     });
 
     it('decodes a LABEL split over many CONTINUE records in linear time', () => {
@@ -342,14 +348,17 @@ describe('parse_xls bounds on crafted record streams', () => {
         // workbook's merged-area budget; it used to become 16.7M Set keys.
         const whole_sheet = Buffer.concat([raw_record(0x0200, dim), merge([[0, 65_535, 0, 255]])]);
         expect(() => parse_stream(whole_sheet)).toThrow('too many merged cells');
-        // Overlaps open, as they always have for .xls, but each is charged:
-        // a thousand copies of one 10,000-cell merge pass the budget's 5M.
-        const overlapping = Buffer.concat([raw_record(0x0200, dim), merge([[0, 9, 0, 9], [5, 14, 5, 14]])]);
-        expect(parse_stream(overlapping).merges).toHaveLength(2);
-        const repeated = Buffer.concat([
+        // Overlaps open, as they always have for .xls; a range overlapping
+        // an earlier one is dropped, so each cell has one owner.
+        const overlapping = Buffer.concat([
             raw_record(0x0200, dim),
-            merge(Array.from({ length: 1000 }, () => [0, 99, 0, 99] as [number, number, number, number])),
+            merge([[0, 9, 0, 9], [5, 14, 5, 14], [20, 21, 0, 1], ...Array.from(
+                { length: 1000 }, () => [0, 99, 0, 99] as [number, number, number, number],
+            )]),
         ]);
-        expect(() => parse_stream(repeated)).toThrow('too many merged cells');
+        expect(parse_stream(overlapping).merges).toEqual([
+            { startRow: 0, startCol: 0, endRow: 9, endCol: 9 },
+            { startRow: 20, startCol: 0, endRow: 21, endCol: 1 },
+        ]);
     });
 });
