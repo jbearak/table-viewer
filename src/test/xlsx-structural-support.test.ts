@@ -600,6 +600,36 @@ describe('scan_xlsx_structural_support', () => {
             expect_supported(other);
         });
 
+        it('scans a drawing a chartsheet shares with a worksheet again for the chartsheet', () => {
+            // Unqualified, the link names the worksheet host; on a chartsheet
+            // it could be any worksheet, so every worksheet refuses.
+            for (const spelling of ['drawing1.xml', 'DRAWING1.XML']) {
+                const [, other] = scan({
+                    sheets: [report([DRAWING_REL(`../drawings/${spelling}`)], `${PLAIN_DATA}<drawing r:id="rId1"/>`), sheet('Other')],
+                    chartsheets: [{ name: 'Chart1', relationships: [DRAWING_REL()] }],
+                    parts: {
+                        'xl/drawings/drawing1.xml': `<xdr:wsDr ${WS_DR}><xdr:twoCellAnchor><xdr:sp macro="" textlink="A1"/></xdr:twoCellAnchor></xdr:wsDr>`,
+                    },
+                });
+                expect(refused(other)).toMatchObject({ code: 'unsupported-part', partKind: 'drawing' });
+            }
+        });
+
+        it('scans a chart\'s user shapes again when a chartsheet shares the chart\'s drawing', () => {
+            const [, other] = scan({
+                sheets: [report([DRAWING_REL('../drawings/DRAWING1.XML')], `${PLAIN_DATA}<drawing r:id="rId1"/>`), sheet('Other')],
+                chartsheets: [{ name: 'Chart1', relationships: [DRAWING_REL()] }],
+                parts: {
+                    'xl/drawings/drawing1.xml': `<xdr:wsDr ${WS_DR}/>`,
+                    'xl/drawings/_rels/drawing1.xml.rels': rels_xml([{ type: `${OD}/chart`, target: '../charts/chart1.xml' }]),
+                    'xl/charts/chart1.xml': '<c:chartSpace xmlns:c="urn:c"/>',
+                    'xl/charts/_rels/chart1.xml.rels': rels_xml([{ type: `${OD}/chartUserShapes`, target: '../drawings/drawing2.xml' }]),
+                    'xl/drawings/drawing2.xml': '<c:userShapes xmlns:c="urn:c" xmlns:cdr="urn:cdr"><cdr:relSizeAnchor><cdr:sp textlink="A1"/></cdr:relSizeAnchor></c:userShapes>',
+                },
+            });
+            expect(refused(other)).toMatchObject({ code: 'unsupported-part', partKind: 'drawing', part: 'xl/drawings/drawing2.xml' });
+        });
+
         it('refuses a sheet that a drawing hyperlink points into', () => {
             const [data, , other] = scan({
                 sheets: [sheet('Data'), report([DRAWING_REL()]), sheet('Other')],

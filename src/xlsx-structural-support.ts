@@ -1679,8 +1679,12 @@ function scan_workbook_parts(
             else if (!CHART_RELATIONSHIPS_WITHOUT_REFERENCES.has(key)) refuse_unclassified(child);
         }
     };
+    // A drawing (and a chart under it) is scanned once per host kind: an
+    // unqualified reference names its worksheet host, but under a chartsheet
+    // it may name any worksheet, so a worksheet's scan cannot stand in.
+    const host_kind = (host: string | undefined): string => host === undefined ? 'chartsheet' : 'worksheet';
     const scan_drawing = (relationship: PartRelationship, host: string | undefined): void => {
-        if (!first_scan('drawing', relationship.part)) return;
+        if (!first_scan(`drawing:${host_kind(host)}`, relationship.part)) return;
         const raw = read_bytes(zip, relationship.part);
         if (raw === null) return;
         const host_key = host === undefined ? undefined : sheet_name_key(host);
@@ -1692,7 +1696,7 @@ function scan_workbook_parts(
         for (const child of relationships_of(zip, relationship.part)) {
             const key = relationship_key(child.type);
             if (key === 'chart' || key === CHART_EX_RELATIONSHIP) {
-                if (child.external || !first_scan('chart', child.part)) continue;
+                if (child.external || !first_scan(`chart:${host_kind(host)}`, child.part)) continue;
                 scan_chart(child, host);
             } else if (key === 'hyperlink') {
                 // `#Data!A1` is a location in this workbook; anything else is a URI.
