@@ -326,4 +326,52 @@ describe('parts not encoded as UTF-8', () => {
     });
 });
 
+describe('Excel table header cells', () => {
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const body = `<sheetData><row r="1">${cell('A1', 'year')}${cell('B1', 'births')}</row>`
+        + `<row r="2">${cell('A2', 2021)}${cell('B2', 120)}</row><row r="3">${cell('A3', 2022)}${cell('B3', 98)}</row></sheetData>`;
+    const with_table = (options: { part?: string; header_rows?: string; ref?: string; rels?: boolean } = {}): Uint8Array => {
+        const raw = workbook(`${body}${options.part ?? '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>'}`);
+        return with_parts(raw, {
+            '/xl/tables/table1.xml': `<?xml version="1.0" encoding="UTF-8"?><table xmlns="${MAIN}" id="1" name="Births" displayName="Births" ref="${options.ref ?? 'A1:B3'}"`
+                + `${options.header_rows === undefined ? '' : ` headerRowCount="${options.header_rows}"`}><tableColumns count="2">`
+                + '<tableColumn id="1" name="year"/><tableColumn id="2" name="births"/></tableColumns></table>',
+            '/xl/worksheets/_rels/sheet1.xml.rels': options.rels === false ? null
+                : `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+                + `<Relationship Id="rId1" Type="${R}/table" Target="../tables/table1.xml"/></Relationships>`,
+        });
+    };
+    const edit = (raw: Uint8Array, row: number, col: number, value: string): Uint8Array =>
+        save(raw, [{ sheetIndex: 0, edits: [{ row, col, value }] }]);
+
+    it('refuses a value or formula edit to a header cell', () => {
+        const raw = with_table();
+        expect(() => edit(raw, 0, 1, 'deaths')).toThrow(/B1: it is a header of the Excel table "Births"/);
+        expect(() => edit(raw, 0, 0, '=1+1')).toThrow(/A1: it is a header/);
+        expect(() => edit(raw, 0, 0, '')).toThrow(/A1: it is a header/);
+    });
+
+    it('still edits body cells, cells outside the table, and appended rows', () => {
+        const raw = with_table();
+        expect(part_text(edit(raw, 1, 1, '7'), '/xl/worksheets/sheet1.xml')).toContain('<c r="B2"><v>7</v></c>');
+        expect(() => edit(raw, 0, 3, 'note')).not.toThrow();
+        expect(() => edit(raw, 5, 0, '2030')).not.toThrow();
+    });
+
+    it('allows header-row edits when the table has no header row', () => {
+        expect(() => edit(with_table({ header_rows: '0' }), 0, 1, 'x')).not.toThrow();
+    });
+
+    it('matches the tablePart relationship id by namespace and the ref in any case', () => {
+        const raw = with_table({ part: `<tableParts count="1"><tablePart xmlns:x="${R}" x:id="rId1"/></tableParts>`, ref: 'a1:b3' });
+        expect(() => edit(raw, 0, 1, 'deaths')).toThrow(/it is a header/);
+    });
+
+    it('refuses edits when a table part cannot be followed', () => {
+        expect(() => edit(with_table({ rels: false }), 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+        const unbound = with_table({ part: '<tableParts count="1"><tablePart id="rId1"/></tableParts>' });
+        expect(() => edit(unbound, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+    });
+});
+
 export { part_text, part_bytes };

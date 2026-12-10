@@ -815,7 +815,7 @@ function read_text(zip: ZipPackage, path: string): string | null {
 }
 
 /** Resolve a relationship target against the part that owns the `.rels`. */
-function resolve_target(source_part: string, target: string): string {
+export function resolve_target(source_part: string, target: string): string {
     const base = target.startsWith('/')
         ? []
         : source_part.split('/').slice(0, -1);

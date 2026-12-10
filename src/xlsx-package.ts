@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
     apply_utf8_splices,
+    col_index_to_letter,
     update_formula_cached_values,
     worksheet_formula_dependencies,
     worksheet_formula_move_edits,
@@ -26,6 +27,7 @@ import {
     direct_child_elements,
     find_first_element_by_local_name,
     get_tag_attr,
+    index_of_bytes,
     opening_tag_text,
     scan_rows,
     utf8_text,
@@ -52,8 +54,8 @@ import {
     worksheet_part_entries_from_package,
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
-import { rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
-import { xml_byte_encoding } from './xlsx-structural-support';
+import { parse_relationships, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
+import { resolve_target, xml_byte_encoding } from './xlsx-structural-support';
 import { remove_hyperlink_relationships, type XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { PendingRowId } from './pending-changes';
@@ -1024,6 +1026,16 @@ export function write_xlsx_workbook_cell_edits(
         return content;
     };
     const sheet_names = parts.map((part) => part.name);
+    for (const { sheetIndex, edits } of active) {
+        const part = parts[sheetIndex];
+        if (edits.length === 0 || part === undefined) continue;
+        assert_no_table_header_edits(
+            zip,
+            part.path,
+            read_worksheet_bytes(sheetIndex, 'Could not read a worksheet to save'),
+            edits,
+        );
+    }
     // The structural stage: every later step reads the restructured and
     // rendered parts through `read_worksheet_bytes`, in prospective
     // coordinates, exactly as it reads an unchanged part.
@@ -1512,6 +1524,104 @@ export function write_xlsx_workbook_cell_edits(
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
     return zip.write();
+}
+
+const RELATIONSHIP_NAMESPACES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships',
+]);
+const TABLE_REF_RE = /^([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)$/;
+
+function column_number(letters: string): number {
+    let column = 0;
+    for (const letter of letters.toUpperCase()) column = column * 26 + letter.charCodeAt(0) - 64;
+    return column - 1;
+}
+
+/** Every attribute of one opening tag, values XML-decoded. */
+function tag_attributes(open: string): Array<{ readonly name: string; readonly value: string }> {
+    const out: Array<{ name: string; value: string }> = [];
+    const pattern = /([^\s=/<>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+    for (let match = pattern.exec(open); match !== null; match = pattern.exec(open)) {
+        out.push({ name: match[1], value: decode_xml(match[2] ?? match[3] ?? '') });
+    }
+    return out;
+}
+
+/**
+ * Refuse a cell edit that lands in an Excel table's header row.
+ *
+ * A header cell's text is also the table column's name in the table part, so
+ * writing the cell alone left `tableColumn name="births"` over a cell reading
+ * `deaths`, which Excel repairs on open. Edits elsewhere, appended rows
+ * included, are untouched. Each `<tablePart>` is followed through the sheet's
+ * relationships, its `r:id` matched by namespace rather than by spelling;
+ * one that cannot be followed refuses the edit, since its header row is then
+ * unknown.
+ */
+function assert_no_table_header_edits(
+    zip: ZipPackage,
+    sheet_path: string,
+    xml: Uint8Array,
+    edits: readonly XlsxCellEdit[],
+): void {
+    if (index_of_bytes(xml, 'tableParts') === -1) return;
+    const root = find_first_element_by_local_name(xml, 'worksheet');
+    const section = root === null ? null : direct_child_elements(xml, root.element)
+        .find((child) => local_name(child.name) === 'tableParts');
+    if (root === null || section === undefined || section === null) return;
+    const unreadable = (): never => {
+        throw new Error(
+            'Cannot edit this worksheet: it contains an Excel table Table Viewer cannot read, '
+            + 'so it cannot tell which cells are table headers.',
+        );
+    };
+    const scope = new Map<string, string>();
+    for (const element of [root, section]) {
+        for (const { name, value } of tag_attributes(opening_tag_text(xml, element.element))) {
+            if (name.startsWith('xmlns:')) scope.set(name.slice(6), value);
+        }
+    }
+    let relationships: ReturnType<typeof parse_relationships> | undefined;
+    for (const table_part of direct_child_elements(xml, section.element)) {
+        if (local_name(table_part.name) !== 'tablePart') continue;
+        const attributes = tag_attributes(opening_tag_text(xml, table_part.element));
+        const local_scope = new Map(scope);
+        for (const { name, value } of attributes) {
+            if (name.startsWith('xmlns:')) local_scope.set(name.slice(6), value);
+        }
+        const id = attributes.find(({ name }) => {
+            const colon = name.indexOf(':');
+            return colon > 0 && name.slice(colon + 1) === 'id'
+                && RELATIONSHIP_NAMESPACES.has(local_scope.get(name.slice(0, colon)) ?? '');
+        })?.value;
+        if (id === undefined) unreadable();
+        relationships ??= parse_relationships(read_part_text(zip, `/${rels_path_for_part(sheet_path)}`) ?? '');
+        const relationship = relationships.get(id!);
+        if (relationship === undefined || relationship.external) unreadable();
+        const table = read_part_bytes(zip, `/${resolve_target(sheet_path, relationship!.target)}`);
+        const table_root = table === null ? null : find_first_element_by_local_name(table, 'table');
+        if (table === null || table_root === null) unreadable();
+        const open = opening_tag_text(table!, table_root!.element);
+        const ref = get_xml_attr(open, 'ref')?.trim().match(TABLE_REF_RE);
+        const header_rows_text = get_xml_attr(open, 'headerRowCount') ?? '1';
+        if (!ref || !/^\d+$/.test(header_rows_text)) unreadable();
+        const header_rows = Number(header_rows_text);
+        if (header_rows === 0) continue;
+        const first_row = Number(ref![2]) - 1;
+        const first_col = column_number(ref![1]);
+        const last_col = column_number(ref![3]);
+        for (const edit of edits) {
+            if (edit.row < first_row || edit.row >= first_row + header_rows) continue;
+            if (edit.col < first_col || edit.col > last_col) continue;
+            const name = get_xml_attr(open, 'displayName') ?? get_xml_attr(open, 'name') ?? '';
+            throw new Error(
+                `Cannot edit ${col_index_to_letter(edit.col)}${edit.row + 1}: it is a header of the `
+                + `Excel table ${name === '' ? '' : `"${name}" `}and also names a table column. `
+                + 'Rename the column in Excel instead.',
+            );
+        }
+    }
 }
 
 /** Backward-compatible one-worksheet entry point. */
