@@ -1115,7 +1115,11 @@ function parse_canonical_decimal(value: string): ExactDecimal | undefined {
         };
     }
 
-    const trailing_zeroes = digits.length - digits.replace(/0+$/, '').length;
+    // An index scan, not /0+$/: that regex retries from every zero in an
+    // inner run, so a long numeric-text cell made sorting quadratic.
+    let significant = digits.length;
+    while (digits.charCodeAt(significant - 1) === 0x30) significant -= 1;
+    const trailing_zeroes = digits.length - significant;
     if (trailing_zeroes > 0) digits = digits.slice(0, -trailing_zeroes);
     const exponent = BigInt(match[4] ?? '0')
         - BigInt(fraction.length)

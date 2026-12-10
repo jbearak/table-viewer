@@ -258,6 +258,52 @@ describe('SQLite file-state structural validation', () => {
         expectValidationCategory(database, 'counter');
     });
 
+    it('reads one snapshot when another connection commits mid-validation', () => {
+        const database = createDatabase();
+        insertEntry(database, { activeSheetIndex: 1 }, { revision: 1, recency: 1 });
+        const file = database.location()!;
+        const writer = new DatabaseSync(file, { timeout: 0 });
+        databases.push(writer);
+        // Another window's save: the entry takes the next revision and the
+        // counter moves past it, in one committed transaction.
+        const commit_peer_write = (): void => {
+            try {
+                writer.exec(`BEGIN IMMEDIATE;
+                    UPDATE entries SET state_revision = (SELECT next_revision FROM state_meta);
+                    UPDATE state_meta SET next_revision = next_revision + 1;
+                    COMMIT`);
+            } catch {
+                // Busy behind the validator's read lock; the peer retries later.
+                if (writer.isTransaction) writer.exec('ROLLBACK');
+            }
+        };
+        let injected = false;
+        const interleaved = new Proxy(database, {
+            get(target, property) {
+                if (property === 'prepare') {
+                    return (sql: string) => {
+                        if (!injected && sql.includes('max(state_revision)')) {
+                            injected = true;
+                            commit_peer_write();
+                        }
+                        return target.prepare(sql);
+                    };
+                }
+                const value = Reflect.get(target, property, target) as unknown;
+                return typeof value === 'function' ? value.bind(target) : value;
+            },
+        });
+
+        expect(validate_sqlite_file_state_database(interleaved, { identity: desktopIdentity }))
+            .toMatchObject({ nextRevision: 2, entryCount: 1 });
+        expect(injected).toBe(true);
+        expect(database.isTransaction).toBe(false);
+        // The peer's write goes through once validation has finished.
+        commit_peer_write();
+        expect(validate_sqlite_file_state_database(database, { identity: desktopIdentity }))
+            .toMatchObject({ nextRevision: 3 });
+    });
+
     it('rejects foreign-key damage without deleting the offending row', () => {
         const database = createDatabase();
         database.exec('PRAGMA foreign_keys = OFF');

@@ -3010,54 +3010,28 @@ describe('file coordinator identity', () => {
         coordinator.dispose();
     });
 
-    it('rejects provider readiness when complete-entry migration is unsupported', async () => {
+    it('keeps a local file\'s draft out of a provider file with the same fsPath', async () => {
+        // The bare fsPath key belongs to the local file. Copying it into the
+        // provider's entry put the local draft into the provider editor, and
+        // Save wrote it into the provider file.
         const resource = vscode_mock.Uri.from({
-            scheme: 'memfs', authority: 'unsupported', path: '/book.xlsx',
-            query: '', fragment: '', fsPath: '/legacy/unsupported-book.xlsx',
+            scheme: 'memfs', authority: 'workspace', path: '/report.csv',
+            query: '', fragment: '', fsPath: '/work/report.csv',
         });
-        const legacy = canonical_file_key(resource.fsPath);
-        const base = mapped_state_store({ [legacy]: { activeSheetIndex: 7 } });
-        const backing: FileStateStore = {
-            read: base.backing.read,
-            compare_and_set: base.backing.compare_and_set,
-            canonicalize_path: base.backing.canonicalize_path,
-            touch: base.backing.touch,
+        const local = canonical_file_key(resource.fsPath);
+        const local_draft = {
+            pendingEdits: sheet_edits({ '0:0': { value: 'LOCAL DRAFT', base: 'open' } }),
         };
-        const store = with_in_memory_authority_transactions(backing);
-        const coordinator = acquire_file_coordinator(resource, store);
-
-        await expect(coordinator.state_ready()).rejects.toThrow(
-            'Provider state migration requires an atomic complete-entry copy.',
-        );
-
-        expect(base.value(coordinator.statePath)).toBeUndefined();
-        expect(base.value(legacy)).toEqual({ activeSheetIndex: 7 });
-        coordinator.dispose();
-    });
-
-    it('upgrades a provider key from the legacy canonical fsPath without deleting it', async () => {
-        const resource = vscode_mock.Uri.from({
-            scheme: 'memfs', authority: 'workspace', path: '/book.xlsx',
-            query: '', fragment: '', fsPath: '/legacy/provider-book.xlsx',
-        });
-        const legacy = canonical_file_key(resource.fsPath);
-        const base = mapped_state_store({ [legacy]: { activeSheetIndex: 6 } });
-        const copy_entry_if_absent = vi.fn(
-            (source: string, destination: string, copy_id: string) => (
-                base.backing.copy_entry_if_absent!(source, destination, copy_id)
-            ),
-        );
+        const base = mapped_state_store({ [local]: local_draft });
+        const copy_entry_if_absent = vi.fn(base.backing.copy_entry_if_absent!);
         const store: AuthorityFileStateStore = { ...base.store, copy_entry_if_absent };
         const coordinator = acquire_file_coordinator(resource, store);
         await coordinator.state_ready();
 
-        expect(copy_entry_if_absent).toHaveBeenCalledWith(
-            legacy,
-            coordinator.statePath,
-            `provider-migration:${JSON.stringify([legacy, coordinator.statePath])}`,
-        );
-        expect(base.value(coordinator.statePath)).toEqual({ activeSheetIndex: 6 });
-        expect(base.value(legacy)).toEqual({ activeSheetIndex: 6 });
+        expect(coordinator.statePath).not.toBe(local);
+        expect(copy_entry_if_absent).not.toHaveBeenCalled();
+        expect(base.value(coordinator.statePath)).toBeUndefined();
+        expect(base.value(local)).toEqual(local_draft);
         coordinator.dispose();
     });
 

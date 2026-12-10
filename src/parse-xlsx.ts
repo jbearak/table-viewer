@@ -25,6 +25,7 @@ import {
     type StreamingWorkbook,
 } from './data-source/cell-fill';
 import {
+    bounded_number_format_code,
     serial_to_iso,
     create_number_format_resolver,
     is_valid_excel_date_serial,
@@ -373,7 +374,7 @@ export function parse_styles(xml: string): { fonts: FontEntry[]; xfs: XfEntry[];
             const id = get_attr(open_tag, 'numFmtId');
             const code = get_attr(open_tag, 'formatCode');
             if (id && code) {
-                format_map.set(parseInt(id, 10), code);
+                format_map.set(parseInt(id, 10), bounded_number_format_code(code));
             }
         });
     }

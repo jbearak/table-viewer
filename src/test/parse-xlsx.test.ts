@@ -720,6 +720,47 @@ describe('parse_xlsx', () => {
             });
         });
 
+        it('reads a number format code longer than Excel allows as General', async () => {
+            // The code went to the grid with every cell it styled and its
+            // literal was copied into each formatted value: a 38 KB file with
+            // a 200,000-character code exhausted memory on its first page.
+            // ID 14 is built in as a date, so dropping the code would have
+            // shown 5 as a date.
+            const at_limit = `&quot;${'a'.repeat(252)}&quot;0`;
+            const too_long = `&quot;${'a'.repeat(253)}&quot;0`;
+            const styles = `<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="3">
+    <numFmt numFmtId="164" formatCode="${at_limit}"/>
+    <numFmt numFmtId="165" formatCode="${too_long}"/>
+    <numFmt numFmtId="14" formatCode="${too_long}"/>
+  </numFmts>
+  <fonts count="1"><font/></fonts>
+  <cellXfs count="4">
+    <xf numFmtId="0" fontId="0"/>
+    <xf numFmtId="164" fontId="0"/>
+    <xf numFmtId="165" fontId="0"/>
+    <xf numFmtId="14" fontId="0"/>
+  </cellXfs>
+</styleSheet>`;
+            const sheet = `<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData><row r="1">
+    <c r="A1" s="1"><v>5</v></c>
+    <c r="B1" s="2"><v>5</v></c>
+    <c r="C1" s="3"><v>5</v></c>
+  </row></sheetData>
+</worksheet>`;
+            const { data } = await parse_xlsx(build_test_xlsx(sheet, { styles_xml: styles }));
+            const [kept, custom, built_in] = data.sheets[0].rows[0];
+            expect(kept?.formatted).toBe(`${'a'.repeat(252)}5`);
+            expect(kept?.numberFormat?.code).toHaveLength(255);
+            for (const cell of [custom, built_in]) {
+                expect(cell).toMatchObject({ raw: 5, formatted: '5' });
+                expect(cell?.numberFormat).toEqual({ code: 'General' });
+            }
+        });
+
         it('retains resolved recipes on physical cells in dense and streaming parses', async () => {
             const styles = `<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">

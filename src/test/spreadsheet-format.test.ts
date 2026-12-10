@@ -8,7 +8,7 @@ import {
     resolve_number_format,
     serial_to_iso,
 } from '../spreadsheet-format';
-import { classify_xlsx_cell_value } from '../xlsx-cell-value';
+import { classify_xlsx_cell_value, fits_excel_number_precision } from '../xlsx-cell-value';
 
 const MS_PER_DAY = 86400000;
 const MIN_JS_DATE_MS = Date.UTC(-271821, 3, 20);
@@ -383,5 +383,14 @@ describe('spreadsheet-format date serial guards', () => {
     it('throws a clear range error for finite but out-of-range serials', () => {
         const { max } = get_test_bounds(0);
         expect(() => serial_to_iso(max + 1, 0)).toThrow('out of range');
+    });
+});
+
+describe('fits_excel_number_precision', () => {
+    it('trims zeros around a long inner run of zeros in linear time', () => {
+        // /0+$/ retried from every zero of the inner run; this took about 12 s.
+        expect(fits_excel_number_precision(`0.1${'0'.repeat(200_000)}1`)).toBe(false);
+        expect(fits_excel_number_precision(`000123${'0'.repeat(200_000)}`)).toBe(true);
+        expect(fits_excel_number_precision('0.000')).toBe(true);
     });
 });

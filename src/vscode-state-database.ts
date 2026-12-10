@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
     open_sqlite_file_state_store,
@@ -63,10 +64,20 @@ export interface OpenedVscodeStateDatabase {
 export function vscode_state_open_failure_message(
     databasePath: string,
     cause: unknown,
+    databaseExists = true,
 ): string {
-    const detail = cause instanceof Error && cause.message.length > 0
+    const detail = (cause instanceof Error && cause.message.length > 0
         ? cause.message
-        : String(cause);
+        : String(cause)).replace(/\.$/, '');
+    if (!databaseExists) {
+        // A first launch interrupted while creating the database leaves only
+        // its leftovers beside the path, which block every later open. There
+        // is no file to move, so name the folder that holds them.
+        return `Table Viewer could not create its state database at ${databasePath}: ${detail}. `
+            + 'Close any other windows using it and reload. If the problem persists, move '
+            + `the folder ${path.dirname(databasePath)} aside and reload to start with fresh `
+            + 'state. Table Viewer will not modify or delete it for you.';
+    }
     return `Table Viewer could not open its state database at ${databasePath}: ${detail}. `
         + 'Close any other windows using it and reload. If the problem persists, move '
         + 'that file aside and reload to start with fresh state. Table Viewer will not '
@@ -120,7 +131,10 @@ export async function open_vscode_state_database(
         // Rethrown with the path and the original cause attached, never swallowed
         // and never replaced: `cause` keeps the backend's own category and stage
         // available to anything that wants to classify the failure.
-        throw new Error(vscode_state_open_failure_message(databasePath, error), { cause: error });
+        throw new Error(
+            vscode_state_open_failure_message(databasePath, error, fs.existsSync(databasePath)),
+            { cause: error },
+        );
     }
 
     let closePromise: Promise<void> | undefined;

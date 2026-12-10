@@ -214,6 +214,17 @@ describe('VS Code state database open failure', () => {
         expect(message).toMatch(/will not\s+modify or delete it/);
     });
 
+    it('names the folder to move aside when the database file was never created', async () => {
+        const openStore = vi.fn(async () => { throw new Error('requires explicit recovery'); });
+
+        const failure = await open({ openStore }).catch((error: unknown) => error) as Error;
+
+        expect(fs.existsSync(vscode_state_database_path(storageDirectory))).toBe(false);
+        expect(failure.message).toContain('requires explicit recovery');
+        expect(failure.message).toContain(`move the folder ${path.resolve(storageDirectory)} aside`);
+        expect(failure.message).not.toMatch(/move\s+that file aside/);
+    });
+
     it('reports a non-Error rejection without losing it', async () => {
         const openStore = vi.fn(async () => { throw 'refused as a string'; });
 

@@ -243,6 +243,18 @@ describe('table transforms', () => {
         expect([...result.indices!]).toEqual([1, 2]);
     });
 
+    it('sorts a long numeric text with an inner run of zeros in linear time', async () => {
+        // Trailing zeros were found with /0+$/, which retries from every zero
+        // of an inner run: a 200 KB cell like this took 12 s to sort.
+        const long = `0.1${'0'.repeat(200_000)}1`;
+        const source = new Source([[cell('2')], [cell(long)], [cell('0.1')]]);
+        const result = await compute_transform(source, 0, {
+            sort: [{ colIndex: 0, direction: 'asc' }],
+            filters: [],
+        });
+        expect([...result.indices!]).toEqual([2, 1, 0]);
+    });
+
     it('infers canonical CSV decimals as numeric but preserves zero-padded identifiers as text', async () => {
         const decimals = new Source([
             [cell('1.10')],

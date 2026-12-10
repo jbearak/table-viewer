@@ -442,6 +442,60 @@ describe('parse_xls sheet ranges', () => {
         expect(data.sheets[2].rows[1][0]?.raw).toBe(2);
     });
 
+    it('reads a number format code longer than Excel allows as General', () => {
+        // Its literal was copied into every formatted cell, so one large
+        // FORMAT record made each numeric cell that long. ID 14 is built in
+        // as a date, so dropping the code would have shown 5 as a date.
+        const format = (index: number, code: string) => {
+            const data = Buffer.alloc(5 + code.length);
+            data.writeUInt16LE(index, 0);
+            data.writeUInt16LE(code.length, 2);
+            data.write(code, 5, 'latin1');
+            return record(0x041e, data);
+        };
+        const xf = (format_index: number) => {
+            const data = Buffer.alloc(20);
+            data.writeUInt16LE(format_index, 2);
+            return record(0x00e0, data);
+        };
+        const styled_number = (column: number, xf_index: number, value: number) => {
+            const data = Buffer.alloc(14);
+            data.writeUInt16LE(column, 2);
+            data.writeUInt16LE(xf_index, 4);
+            data.writeDoubleLE(value, 6);
+            return record(0x0203, data);
+        };
+        const sheet_entry = Buffer.alloc(9);
+        sheet_entry[6] = 1;
+        sheet_entry.write('S', 8, 'latin1');
+        const globals_before_sheet = Buffer.concat([
+            bof(5),
+            format(164, `"${'a'.repeat(252)}"0`),
+            format(165, `"${'a'.repeat(253)}"0`),
+            format(14, `"${'a'.repeat(253)}"0`),
+            xf(164),
+            xf(165),
+            xf(14),
+        ]);
+        const sheets_offset = globals_before_sheet.length + 4 + sheet_entry.length + eof.length;
+        sheet_entry.writeUInt32LE(sheets_offset, 0);
+        const width2 = Buffer.alloc(14);
+        width2.writeUInt32LE(1, 4);
+        width2.writeUInt16LE(3, 10);
+        const stream = Buffer.concat([
+            globals_before_sheet, record(0x0085, sheet_entry), eof,
+            bof(0x10), record(0x0200, width2), styled_number(0, 0, 5), styled_number(1, 1, 5), styled_number(2, 2, 5), eof,
+            record(0x0099, Buffer.alloc(4200)),
+        ]);
+        const file = CFB.utils.cfb_new();
+        CFB.utils.cfb_add(file, '/Workbook', stream);
+        const data = get_data(parse_xls(Buffer.from(CFB.write(file, { type: 'buffer' }) as Uint8Array)));
+        const [kept, custom, built_in] = data.sheets[0].rows[0];
+        expect(kept?.formatted).toBe(`${'a'.repeat(252)}5`);
+        expect(custom).toMatchObject({ raw: 5, formatted: '5' });
+        expect(built_in).toMatchObject({ raw: 5, formatted: '5' });
+    });
+
     it('ends a sheet at the next BOF so sheets cannot nest', () => {
         // Sheet A's EOF is missing, so before this it ran on through sheet B.
         const a = Buffer.concat([bof(0x10), dimension(1), number(0, 1)]);

@@ -54,7 +54,11 @@ export function rich_text_to_markdown(value: RichText): string {
     // part of an escape sequence or delimiter.
     const close_to = (target_len: number): void => {
         if (open.length <= target_len) return;
-        const trail = out.match(/[ \t\n\r]+$/)?.[0] ?? '';
+        // A backward scan, not /[ \t\n\r]+$/: that regex retries from every
+        // character of a long whitespace run, once per closed style.
+        let trail_start = out.length;
+        while (trail_start > 0 && ' \t\n\r'.includes(out[trail_start - 1])) trail_start -= 1;
+        const trail = out.slice(trail_start);
         if (trail) out = out.slice(0, out.length - trail.length);
         for (let i = open.length - 1; i >= target_len; i--) out += CLOSE[open[i]];
         open.length = target_len;

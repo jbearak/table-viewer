@@ -526,6 +526,30 @@ export function validate_sqlite_file_state_database(
     database: DatabaseSync,
     options: SqliteFileStateValidationOptions,
 ): ValidatedSqliteFileStateMetadata {
+    // One read transaction, so every check sees the same snapshot. Separate
+    // statements let another window's write land between reading the counters
+    // and reading the rows, and a healthy database was refused as corrupt.
+    // A savepoint also nests inside a caller's transaction.
+    database.exec('SAVEPOINT tv_validate_file_state');
+    let validated = false;
+    try {
+        const result = validate_snapshot(database, options);
+        validated = true;
+        return result;
+    } finally {
+        try {
+            database.exec('RELEASE tv_validate_file_state');
+        } catch (error) {
+            // Don't mask the validation error with a failed release.
+            if (validated) throw error;
+        }
+    }
+}
+
+function validate_snapshot(
+    database: DatabaseSync,
+    options: SqliteFileStateValidationOptions,
+): ValidatedSqliteFileStateMetadata {
     validate_pragmas(database, options.identity);
     validate_schema_objects(database, options.identity);
     validate_integer_storage(database);

@@ -278,6 +278,21 @@ export function number_format_is_date(format: XlsxNumberFormat, value?: number):
     return number_format_section_from(compiled, value).isDate;
 }
 
+/** Excel refuses custom number format codes longer than this. */
+export const MAX_NUMBER_FORMAT_CODE_LENGTH = 255;
+
+/**
+ * The number format code a workbook's format record is read as. A code longer
+ * than Excel allows can only come from another writer. It went to the grid with
+ * every cell it styles, and its literal text was copied into each formatted
+ * value, so one large code made a small file exhaust memory on open. Such a
+ * code reads as General. Dropping it instead would let its ID fall back to a
+ * built-in format, and ID 14 would show a plain number as a date.
+ */
+export function bounded_number_format_code(code: string): string {
+    return code.length <= MAX_NUMBER_FORMAT_CODE_LENGTH ? code : 'General';
+}
+
 /** Check whether an XF format index refers to a date/time format. */
 export function is_date_format(xf_index: number, xfs: XfEntry[], format_map: Map<number, string>): boolean {
     const format = resolve_number_format(xf_index, xfs, format_map, 0);
