@@ -26,6 +26,7 @@ import type { PackedFormulaDependencies } from './data-source/interface';
 import {
     direct_child_elements,
     find_first_element_by_local_name,
+    type QualifiedElementSpan,
     get_tag_attr,
     index_of_bytes,
     opening_tag_text,
@@ -1620,10 +1621,10 @@ const TABLE_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
  *
  * Once the sheet mentions `tablePart` anywhere, every table relationship of
  * the sheet is checked, whether or not a direct `<tableParts>` names it: one
- * inside `mc:AlternateContent` still makes a table. Each direct `<tablePart>` is also followed, its `r:id`
- * matched by namespace rather than by spelling. A table that cannot be read,
- * or a `<tablePart>` that cannot be followed, refuses the edit, since its
- * header row is then unknown.
+ * inside `mc:AlternateContent` still makes a table. Each `<tablePart>`, direct
+ * or nested, is also followed, its `r:id` matched by namespace rather than by
+ * spelling. A table that cannot be read, or a `<tablePart>` that cannot be
+ * followed, refuses the edit, since its header row is then unknown.
  *
  * Edits are in original coordinates, as the table parts are. That is safe
  * because the structural scan refuses to restructure a sheet with tables.
@@ -1653,34 +1654,43 @@ function assert_no_table_header_edits(
     // table relationship to follow leaves its header row unknown.
     if (table_ids.size === 0 && find_first_element_by_local_name(xml, 'tablePart') !== null) unreadable();
 
-    const root = find_first_element_by_local_name(xml, 'worksheet');
-    const section = root === null ? undefined : direct_child_elements(xml, root.element)
-        .find((child) => local_name(child.name) === 'tableParts');
-    if (root !== null && section !== undefined) {
-        const scope = new Map<string, string>();
-        for (const element of [root, section]) {
-            for (const { name, value } of tag_attributes(opening_tag_text(xml, element.element)) ?? unreadable()) {
-                if (name.startsWith('xmlns:')) scope.set(name.slice(6), value);
-            }
+    // Every live `<tablePart>`, direct or inside `mc:AlternateContent`, must
+    // name a table relationship: one that does not leaves a table whose header
+    // row is unknown, even beside a direct table that resolves. Its `r:id` is
+    // matched by namespace rather than by spelling, each element's own
+    // declarations layered over the inherited scope rather than copied into it.
+    type Scope = (prefix: string) => string | undefined;
+    const scope_of = (element: QualifiedElementSpan, parent: Scope) => {
+        const attributes = tag_attributes(opening_tag_text(xml, element.element)) ?? unreadable();
+        const own = new Map<string, string>();
+        for (const { name, value } of attributes) {
+            if (name.startsWith('xmlns:')) own.set(name.slice(6), value);
         }
-        for (const table_part of direct_child_elements(xml, section.element)) {
-            if (local_name(table_part.name) !== 'tablePart') continue;
-            const attributes = tag_attributes(opening_tag_text(xml, table_part.element)) ?? unreadable();
-            // The part's own declarations shadow the inherited scope, which is
-            // looked up rather than copied: a copy per part multiplied its size.
-            const own = new Map<string, string>();
-            for (const { name, value } of attributes) {
-                if (name.startsWith('xmlns:')) own.set(name.slice(6), value);
+        const scope: Scope = own.size === 0 ? parent : (prefix) => (own.has(prefix) ? own.get(prefix) : parent(prefix));
+        return { attributes, scope };
+    };
+    const TABLE_CONTAINERS: ReadonlySet<string> = new Set(['tableParts', 'AlternateContent', 'Choice', 'Fallback']);
+    const visit = (parent: QualifiedElementSpan, scope: Scope, depth: number): void => {
+        for (const child of direct_child_elements(xml, parent.element)) {
+            const name = local_name(child.name);
+            if (name !== 'tablePart' && !TABLE_CONTAINERS.has(name)) continue;
+            const own = scope_of(child, scope);
+            if (name !== 'tablePart') {
+                // Markup compatibility nests a handful deep; more is not a table.
+                if (depth >= 8) unreadable();
+                visit(child, own.scope, depth + 1);
+                continue;
             }
-            const namespace = (prefix: string): string | undefined => own.get(prefix) ?? scope.get(prefix);
-            const id = attributes.find(({ name }) => {
-                const colon = name.indexOf(':');
-                return colon > 0 && name.slice(colon + 1) === 'id'
-                    && RELATIONSHIP_NAMESPACES.has(namespace(name.slice(0, colon)) ?? '');
+            const id = own.attributes.find(({ name: attribute }) => {
+                const colon = attribute.indexOf(':');
+                return colon > 0 && attribute.slice(colon + 1) === 'id'
+                    && RELATIONSHIP_NAMESPACES.has(own.scope(attribute.slice(0, colon)) ?? '');
             })?.value;
             if (id === undefined || !table_ids.has(id)) unreadable();
         }
-    }
+    };
+    const root = find_first_element_by_local_name(xml, 'worksheet');
+    if (root !== null) visit(root, scope_of(root, () => undefined).scope, 0);
 
     for (const id of table_ids) {
         const relationship = relationships.get(id)!;

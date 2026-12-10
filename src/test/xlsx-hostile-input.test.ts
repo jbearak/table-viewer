@@ -589,6 +589,15 @@ describe('Excel table header cells', () => {
         expect(() => edit(text, 0, 0, 'x')).not.toThrow();
     });
 
+    it('refuses a nested tablePart it cannot follow beside a direct table it can', () => {
+        const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+        const raw = with_table({
+            part: '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>'
+                + `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="x14"><tableParts count="1"><tablePart r:id="rId2"/></tableParts></mc:Choice></mc:AlternateContent>`,
+        });
+        expect(() => edit(raw, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+    });
+
     it('refuses a tablePart whose attributes cannot be read, without rescanning them', () => {
         // An attribute name with no `=` was rescanned from each of its characters.
         const raw = with_table({ part: `<tableParts count="1"><tablePart r:id="rId1" ${'a'.repeat(16_000)}/></tableParts>` });
