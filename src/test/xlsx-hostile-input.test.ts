@@ -225,4 +225,59 @@ describe('lowercase cell references', () => {
     });
 });
 
+describe('calculation chain removal', () => {
+    const CALC_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain';
+    const base = (): Uint8Array => build_fixture_xlsx({
+        sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
+        calcChain: [{ sheet: 0, ref: 'B1' }],
+    });
+    /** Overwrites B1's formula, which makes the chain stale. */
+    const stale_save = (raw: Uint8Array): Uint8Array => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 1, value: '5' }] }]);
+    const patched = (edits: Array<[string, string, string]>, extra: Record<string, string | null> = {}): Uint8Array => {
+        const raw = base();
+        const parts: Record<string, string | null> = { ...extra };
+        for (const [path, from, to] of edits) {
+            const text = parts[path] ?? part_text(raw, path)!;
+            expect(text).toContain(from);
+            parts[path] = text.replace(from, to);
+        }
+        return with_parts(raw, parts);
+    };
+    const expect_gone = (out: Uint8Array, path: string): void => {
+        expect(part_bytes(out, path)).toBeNull();
+        expect(part_text(out, '/[Content_Types].xml')!.toLowerCase()).not.toContain('calc');
+        expect(part_text(out, '/xl/_rels/workbook.xml.rels')).not.toContain(CALC_TYPE);
+    };
+
+    it('removes an override whose part name differs only in case', () => {
+        expect_gone(stale_save(patched([['/[Content_Types].xml', 'PartName="/xl/calcChain.xml"', 'PartName="/xl/CALCCHAIN.xml"']])), '/xl/calcChain.xml');
+    });
+
+    it('removes a relationship whose target is percent-encoded', () => {
+        expect_gone(stale_save(patched([['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="calc%43hain.xml"']])), '/xl/calcChain.xml');
+    });
+
+    it('finds a chain stored at another path through its relationship', () => {
+        const raw = base();
+        const chain = part_text(raw, '/xl/calcChain.xml')!;
+        const moved = patched([
+            ['/[Content_Types].xml', 'PartName="/xl/calcChain.xml"', 'PartName="/xl/calc/chain.xml"'],
+            ['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="calc/chain.xml"'],
+        ], { '/xl/calcChain.xml': null, '/xl/calc/chain.xml': chain });
+        expect(part_text(moved, '/xl/calc/chain.xml')).toBe(chain);
+        expect_gone(stale_save(moved), '/xl/calc/chain.xml');
+    });
+
+    it('refuses a calcChain relationship that points at a part that is not a chain', () => {
+        const raw = patched([['/xl/_rels/workbook.xml.rels', 'Target="calcChain.xml"', 'Target="worksheets/sheet1.xml"']]);
+        expect(() => stale_save(raw)).toThrow(/not a calculation chain/);
+    });
+
+    it('refuses when a reference to the removed chain would remain', () => {
+        const raw = patched([['/[Content_Types].xml', '</Types>',
+            '<x:Override xmlns:x="urn:other" PartName="/xl/calcChain.xml" ContentType="application/xml"/></Types>']]);
+        expect(() => stale_save(raw)).toThrow(/could not be removed safely/);
+    });
+});
+
 export { part_text, part_bytes };

@@ -1477,7 +1477,7 @@ export function write_xlsx_workbook_cell_edits(
             : write_part_text(zip, replacement.path, replacement.text);
         if (!written) throw new Error('Could not update a worksheet to save');
     }
-    if (calculation_chain_stale) remove_part(zip, '/xl/calcChain.xml');
+    if (calculation_chain_stale) remove_calculation_chain(zip);
 
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
@@ -1493,67 +1493,142 @@ export function write_xlsx_cell_edits(
     return write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: sheet_index, edits }]);
 }
 
+const CALC_CHAIN_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships/calcChain',
+]);
+const CONTENT_TYPES_NAMESPACES: ReadonlySet<string> = new Set([
+    'http://schemas.openxmlformats.org/package/2006/content-types',
+    'http://purl.oclc.org/ooxml/package/content-types',
+]);
+const WORKBOOK_RELS_PATH = '/xl/_rels/workbook.xml.rels';
+
 /**
- * Remove a part and every reference to it: the container entry, the content-type
- * override, and the workbook relationship.
- *
- * All three, because a package that still points at a part it no longer contains
- * is exactly the corruption the removal was meant to avoid — `cfb_del` is a
- * container operation and knows nothing about OOXML's reference graph.
- *
- * All three or none, for the same reason: every partial removal is its own broken
- * package, so the reference edits are computed before any is applied and a failure
- * to compute them abandons the removal entirely.
+ * A part name as OPC compares them: no leading slash, percent-escapes decoded,
+ * ASCII case folded. `/xl/CALCCHAIN.xml` and `calc%43hain.xml` (resolved) both
+ * name `xl/calcChain.xml`, and missing either left a reference to a deleted part.
  */
-function remove_part(zip: ZipPackage, part_path: string): void {
-    if (!zip.has(part_path)) return;
-    // Planned in full before anything is mutated, then committed in one go.
-    //
-    // Ordering alone cannot make this safe, because every order leaves *some*
-    // half-done package: delete first and the part is gone but still referenced;
-    // strip the override first and the part is still there, typed by the
-    // `<Default Extension="xml">` fallback rather than as a calc chain; strip the
-    // relationship first and it is an unreferenced orphan. Each of those is a
-    // package that says one thing and contains another, and the `catch` below would
-    // hide whichever one happened.
-    //
-    // Planning is what removes the middle: computing the two replacement texts
-    // touches nothing, so a throw there leaves the package exactly as it was, and
-    // the three writes that follow are assignments and a container delete with no
-    // parsing left to fail between them.
-    let planned: Array<() => void>;
+function part_name_key(name: string): string {
+    let decoded = name;
     try {
-        planned = plan_reference_removals(zip, part_path);
+        decoded = decodeURIComponent(name);
     } catch {
-        // calcChain is a pure recalculation cache. Leaving it in place costs a
-        // stale chain Excel rebuilds on the next calculation; failing the save
-        // would cost the user the edit they asked to keep. So the plan is
-        // abandoned whole, and the package goes out untouched and consistent.
-        return;
+        // A malformed escape is compared as written.
     }
-    for (const commit of planned) commit();
-    zip.remove(part_path);
+    return decoded.replace(/^\/+/, '').replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+/** The local name of a part's root element, or null when it has none. */
+function root_local_name(bytes: Uint8Array): string | null {
+    const text = utf8_text(bytes, 0, Math.min(bytes.length, 4096));
+    const match = /^(?:\uFEFF)?(?:\s+|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*<([^\s/>]+)/.exec(text);
+    return match === null ? null : local_name(match[1]);
 }
 
 /**
- * Work out how to drop every reference to `part_path`, without changing anything.
+ * Remove the calculation chain and every reference to it: the container entry,
+ * the content-type override, and the workbook relationship.
  *
- * Returns one thunk per part that needs rewriting; each captures its already-built
- * replacement text, so applying them cannot fail partway on a parse. A part with no
- * reference to remove contributes no thunk.
+ * The chain is found through the workbook's calcChain relationship, so one
+ * stored somewhere other than `xl/calcChain.xml` goes too; `xl/calcChain.xml`
+ * itself is still removed when no relationship names it. A relationship can
+ * point anywhere, so each part must have a `<calcChain>` root before it is
+ * deleted; anything else refuses the save rather than delete a real part.
+ *
+ * All three or none: every partial removal is its own broken package, so the
+ * reference edits are computed before any is applied. When they cannot be
+ * computed the removal is abandoned whole: a stale chain is a cache Excel
+ * rebuilds, and failing the save would cost the user the edit. When they can,
+ * but a reference to a removed part would still remain, the save is refused.
  */
-function plan_reference_removals(
-    zip: ZipPackage,
-    part_path: string,
-): Array<() => void> {
-    const commits: Array<() => void> = [];
-    const plan = (path: string, stripped: string | null): void => {
-        if (stripped === null) return;
-        commits.push(() => { write_part_text(zip, path, stripped); });
+function remove_calculation_chain(zip: ZipPackage): void {
+    let rels_xml: string | null;
+    let types_xml: string | null;
+    try {
+        types_xml = read_part_text(zip, '/[Content_Types].xml');
+        rels_xml = read_part_text(zip, WORKBOOK_RELS_PATH);
+    } catch {
+        return;
+    }
+    const relationships = rels_xml === null ? undefined : scan_relationships_document(rels_xml);
+    if (rels_xml !== null && relationships === undefined) return;
+
+    const wanted = new Set<string>([part_name_key('xl/calcChain.xml')]);
+    const by_relationship = new Set<string>();
+    for (const relationship of relationships?.relationships ?? []) {
+        const type = get_xml_attr(relationship.openTag, 'Type');
+        const target = get_xml_attr(relationship.openTag, 'Target');
+        if (type === null || !CALC_CHAIN_RELATIONSHIP_TYPES.has(type) || target === null) continue;
+        if (get_xml_attr(relationship.openTag, 'TargetMode') === 'External') continue;
+        const key = part_name_key(resolve_part_path(target));
+        wanted.add(key);
+        by_relationship.add(key);
+    }
+    const parts = zip.part_names().filter((name) => wanted.has(part_name_key(name)));
+    for (const name of parts) {
+        const bytes = read_part_bytes(zip, `/${name}`);
+        if (bytes !== null && root_local_name(bytes) === 'calcChain') continue;
+        if (!by_relationship.has(part_name_key(name))) {
+            // `xl/calcChain.xml` by name alone, holding something else: not
+            // ours to delete, and nothing says it is a chain.
+            parts.splice(parts.indexOf(name), 1);
+            continue;
+        }
+        throw new Error(
+            'Cannot save this workbook: its calculation chain relationship points at a part '
+            + 'that is not a calculation chain. Re-saving the file in Excel will normally fix it.',
+        );
+    }
+    if (parts.length === 0) return;
+    const removed = new Set(parts.map(part_name_key));
+
+    let stripped_types: string | null;
+    let stripped_rels: string | null;
+    try {
+        stripped_types = types_xml === null ? null : remove_namespaced_children(
+            types_xml,
+            'Types',
+            'Override',
+            CONTENT_TYPES_NAMESPACES,
+            (tag) => removed.has(part_name_key(get_xml_attr(tag, 'PartName') ?? '')),
+        );
+        stripped_rels = rels_xml === null ? null : relationships_removed(rels_xml, removed);
+    } catch {
+        return;
+    }
+    // A reference the removal could not strip (another namespace, say) would
+    // name a part the package no longer has.
+    const remaining = (xml: string | null, root: string, child: string, attribute: string,
+        key: (value: string) => string): boolean => {
+        if (xml === null) return false;
+        const bytes = Buffer.from(xml, 'utf8');
+        const found = find_first_element_by_local_name(bytes, root);
+        if (found === null) return false;
+        return direct_child_elements(bytes, found.element).some((element) => {
+            if (local_name(element.name) !== child) return false;
+            const open = opening_tag_text(bytes, element.element);
+            const value = get_xml_attr(open, attribute);
+            return value !== null && get_xml_attr(open, 'TargetMode') !== 'External'
+                && removed.has(key(value));
+        });
     };
-    plan('/[Content_Types].xml', content_type_override_removed(zip, part_path));
-    plan('/xl/_rels/workbook.xml.rels', workbook_relationship_removed(zip, part_path));
-    return commits;
+    if (
+        remaining(stripped_types, 'Types', 'Override', 'PartName', part_name_key)
+        || remaining(stripped_rels, 'Relationships', 'Relationship', 'Target',
+            (target) => part_name_key(resolve_part_path(target)))
+    ) {
+        throw new Error(
+            'Cannot save this workbook: a reference to its calculation chain could not be '
+            + 'removed safely. Re-saving the file in Excel will normally fix it.',
+        );
+    }
+    if (stripped_types !== null && stripped_types !== types_xml) {
+        write_part_text(zip, '/[Content_Types].xml', stripped_types);
+    }
+    if (stripped_rels !== null && stripped_rels !== rels_xml) {
+        write_part_text(zip, WORKBOOK_RELS_PATH, stripped_rels);
+    }
+    for (const name of parts) zip.remove(`/${name}`);
 }
 
 function local_name(name: string): string {
@@ -1601,70 +1676,19 @@ function remove_namespaced_children(
 }
 
 /**
- * The text of `[Content_Types].xml` with a part's `<Override>` gone, or null when
- * there is nothing to change (no such part file, or no override naming it).
- *
- * Computes only -- see `remove_part`, which needs every reference edit to be known
- * good before any of them is applied.
- *
- * Located quote-aware, then removed by span. A `[^>]*` match cut the tag at a
- * legal `>` inside an earlier attribute value, so an `<Override>` carrying one
- * never matched at all and the package kept a content type naming a part it no
- * longer contains — exactly the inconsistency Excel offers to repair, and the one
- * this removal exists to prevent.
- */
-function content_type_override_removed(
-    zip: ZipPackage,
-    part_name: string,
-): string | null {
-    const xml = read_part_text(zip, '/[Content_Types].xml');
-    if (!xml) return null;
-    const stripped = remove_namespaced_children(
-        xml,
-        'Types',
-        'Override',
-        new Set([
-            'http://schemas.openxmlformats.org/package/2006/content-types',
-            'http://purl.oclc.org/ooxml/package/content-types',
-        ]),
-        // `get_xml_attr` decodes, as in `worksheet_part_path`: an encoded spelling of the
-        // same part name is the same part, and missing it leaves an override for a
-        // part that is no longer in the package.
-        (tag) => get_xml_attr(tag, 'PartName') === part_name,
-    );
-    return stripped === xml ? null : stripped;
-}
-
-/**
- * The text of `xl/_rels/workbook.xml.rels` with the relationship targeting a part
- * gone, or null when there is nothing to change. Computes only, as above.
- *
+ * Workbook relationships text without those targeting a removed part.
  * Targets are matched after resolution, since the same part is spelled both
  * `calcChain.xml` (relative to `xl/`) and `/xl/calcChain.xml` in the wild.
+ * Located quote-aware and removed by span; see `remove_namespaced_children`.
  */
-function workbook_relationship_removed(
-    zip: ZipPackage,
-    part_path: string,
-): string | null {
-    const xml = read_part_text(zip, '/xl/_rels/workbook.xml.rels');
-    if (!xml) return null;
-    const wanted = part_path.replace(/^\//, '');
-    // See `content_type_override_removed`: same quote-aware location, and a
-    // relationship left pointing at a deleted part is the other half of the same
-    // broken package.
+function relationships_removed(xml: string, removed: ReadonlySet<string>): string {
     const document = scan_relationships_document(xml);
     if (document === undefined) throw new Error('Malformed workbook relationships part');
     const bytes = Buffer.from(xml, 'utf8');
-    const stripped = utf8_text(apply_utf8_splices(bytes, document.relationships.flatMap(
-        (relationship) => {
-            const path = get_xml_attr(relationship.openTag, 'Target');
-            if (path === null || resolve_part_path(path) !== wanted) return [];
-            return [{
-                start: relationship.element.start,
-                end: relationship.element.end,
-                text: '',
-            }];
-        },
-    )));
-    return stripped === xml ? null : stripped;
+    return utf8_text(apply_utf8_splices(bytes, document.relationships.flatMap((relationship) => {
+        const target = get_xml_attr(relationship.openTag, 'Target');
+        if (target === null || get_xml_attr(relationship.openTag, 'TargetMode') === 'External') return [];
+        if (!removed.has(part_name_key(resolve_part_path(target)))) return [];
+        return [{ start: relationship.element.start, end: relationship.element.end, text: '' }];
+    })));
 }
