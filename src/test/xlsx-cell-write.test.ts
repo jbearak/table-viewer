@@ -740,16 +740,16 @@ describe('apply_cell_edits', () => {
         expect(iso_to_serial('2024-01-15T23:59:59', 0)).not.toBeNull();
     });
 
-    it('drops control characters XML 1.0 cannot represent', () => {
+    it('writes control characters in string text as ST_Xstring escapes', () => {
         // Pasted from a terminal or a PDF, invisible in the grid, and fatal in the
-        // part: there is no escape for these, so a numeric reference would be just
-        // as invalid as the byte.
+        // part as raw bytes or numeric references. String text has its own
+        // escape (`_xHHHH_`), so they are kept that way rather than dropped.
         const out = apply_cell_edits(
             doc('<row r="1"><c r="A1" t="s"><v>0</v></c></row>'),
             [{ row: 0, col: 0, value: 'a\u000bb\u0000c' }],
             OPTS,
         );
-        expect(out).toContain('abc');
+        expect(out).toContain('a_x000B_b_x0000_c');
         expect(out).not.toContain('\u000b');
         expect(out).not.toContain('\u0000');
 
@@ -760,7 +760,7 @@ describe('apply_cell_edits', () => {
             [{ row: 0, col: 0, value: 'x\uFFFEy\uFFFFz' }],
             OPTS,
         );
-        expect(noncharacters).toContain('xyz');
+        expect(noncharacters).toContain('x_xFFFE_y_xFFFF_z');
         expect(noncharacters).not.toContain('\uFFFE');
         expect(noncharacters).not.toContain('\uFFFF');
 

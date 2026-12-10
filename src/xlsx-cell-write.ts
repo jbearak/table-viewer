@@ -5,6 +5,7 @@ import {
     remove_attr,
     replace_attr_value,
     strip_illegal_xml_chars,
+    escape_xstring,
 } from './ooxml-xml';
 import {
     direct_child_elements,
@@ -189,6 +190,11 @@ export function encode_xml(s: string): string {
     );
 }
 
+/** Encode string text for a `<t>` element: ST_Xstring escapes, then XML. */
+export function encode_xml_string_text(s: string): string {
+    return encode_xml(escape_xstring(s));
+}
+
 /** A user-entered XLSX formula. CSV/TSV never call this writer. */
 export function is_xlsx_formula_edit(edit: XlsxCellEdit): boolean {
     return xlsx_edit_writes_formula(edit.value, edit.runs, edit.force_text === true);
@@ -234,7 +240,7 @@ function build_run_xml(
     namespace_prefix: string,
 ): string {
     const q = (name: string): string => `${namespace_prefix}${name}`;
-    const text = `<${q('t')} xml:space="preserve">${encode_xml(run.text)}</${q('t')}>`;
+    const text = `<${q('t')} xml:space="preserve">${encode_xml_string_text(run.text)}</${q('t')}>`;
     if (text_styles_equal(run.style, cell_style)) return `<${q('r')}>${text}</${q('r')}>`;
     const base = namespace_prefix === '' ? font_base : font_base.replace(
         /<(\/?)([A-Za-z_][\w.-]*)(?=[\s/>])/g,
@@ -303,7 +309,7 @@ function build_cell_xml(
     // still clears the cell rather than writing an empty string, which is what
     // the classification would have done with it anyway.
     if (edit.force_text && value !== '') {
-        return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml(value)}</${q('t')}></${q('is')}></${q('c')}>`;
+        return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(value)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
     const classified = classify_xlsx_cell_value(value, {
         datemode: options.datemode,
@@ -329,7 +335,7 @@ function build_cell_xml(
         case 'iso-date':
             return `<${q('c')} r="${ref}"${style_attr} t="d"><${q('v')}>${encode_xml(classified.text)}</${q('v')}></${q('c')}>`;
         case 'string':
-            return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml(classified.text)}</${q('t')}></${q('is')}></${q('c')}>`;
+            return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(classified.text)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
 }
 

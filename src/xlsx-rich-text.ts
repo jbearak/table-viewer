@@ -9,7 +9,7 @@
  * and cell-style bits).
  */
 
-import { get_attr, get_text, iter_elements, decode_xml } from './ooxml-xml';
+import { get_attr, get_text, iter_elements, decode_xml, decode_xstring } from './ooxml-xml';
 import {
     normalize_rich_text,
     normalize_text_style,
@@ -85,7 +85,7 @@ export function parse_xlsx_string_item(inner: string): ParsedXlsxString {
     iter_elements(inner, 'r', (_open, r_inner) => {
         const t = get_text(r_inner, 't');
         if (t === null) return;
-        const run_text = decode_xml(t);
+        const run_text = decode_xstring(decode_xml(t));
         text += run_text;
         const rpr = get_text(r_inner, 'rPr');
         if (rpr === null) {
@@ -98,7 +98,7 @@ export function parse_xlsx_string_item(inner: string): ParsedXlsxString {
     // the plain single-<t> form.
     if (runs.length === 0) {
         const t = get_text(inner, 't');
-        return t !== null ? decode_xml(t) : '';
+        return t !== null ? decode_xstring(decode_xml(t)) : '';
     }
     return { text, runs };
 }
