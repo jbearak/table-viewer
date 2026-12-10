@@ -35,6 +35,45 @@ describe('compile_workbook_formula_graph', () => {
         expect(graph.invalidatedBy([{ sheetIndex: 1, row: 1, column: 0 }]).size).toBe(0);
     });
 
+    it('indexes Header Row names once instead of scanning them per reference', () => {
+        let reads = 0;
+        const headers = Array.from({ length: 256 }, (_, index) => `${'H'.repeat(200)}${index}`);
+        const counted = new Proxy(headers, {
+            get(target, property, receiver) {
+                if (typeof property === 'string' && /^\d+$/.test(property)) reads += 1;
+                return Reflect.get(target, property, receiver);
+            },
+        });
+        const references: number[] = [];
+        const formula_cells: number[] = [];
+        for (let row = 0; row < 200; row += 1) {
+            formula_cells.push(row, 0);
+            references.push(row, 0, 1, 0, row % 2);
+        }
+        const graph = compile_workbook_formula_graph([
+            {
+                formulaCells: formula_cells,
+                structuredFormulaReferences: {
+                    names: [headers[255].toLowerCase(), headers[3].toUpperCase()],
+                    references,
+                },
+                sourceRowCount: 5,
+            },
+            {
+                formulaCells: [],
+                sourceRowCount: 5,
+                columnNames: counted,
+                excelFirstRowHeader: { active: true, sourceRow: 0 },
+            },
+        ]);
+
+        // Names match case-insensitively, as Excel matches them.
+        expect(graph.invalidatedBy([{ sheetIndex: 1, row: 2, column: 255 }]).forSheet(0).has(0, 0)).toBe(true);
+        expect(graph.invalidatedBy([{ sheetIndex: 1, row: 2, column: 3 }]).forSheet(0).has(1, 0)).toBe(true);
+        // A scan per reference read all 256 names 200 times.
+        expect(reads).toBeLessThanOrEqual(2 * headers.length);
+    });
+
     it('skips a full-column reference when the Header Row sheet has no body', () => {
         const graph = compile_workbook_formula_graph([
             {

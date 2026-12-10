@@ -510,7 +510,7 @@ export function* calculate_workbook_formula_steps(
     const header_name_counts = sheets.map((_sheet, sheet_index) => {
         const counts = new Map<string, number>();
         for (const name of column_names[sheet_index] ?? []) {
-            const key = name.toLocaleLowerCase();
+            const key = sheet_name_key(name);
             counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         return counts;
@@ -526,6 +526,36 @@ export function* calculate_workbook_formula_steps(
             && !edit.writesFormula
         ) pending_header_names.set(`${edit.sheetIndex}:${edit.column}`, edit.value.trim());
     }
+    // Columns a structured reference can name, by name key, built once per
+    // sheet. A renamed column answers to its pending name, and to its
+    // original name while that name is unique.
+    const header_column_index: (ReadonlyMap<string, readonly number[]> | undefined)[] = [];
+    const header_columns = (
+        sheet_index: number,
+        names: readonly string[],
+    ): ReadonlyMap<string, readonly number[]> => {
+        const cached = header_column_index[sheet_index];
+        if (cached !== undefined) return cached;
+        const by_key = new Map<string, number[]>();
+        const add = (key: string, column: number): void => {
+            const columns = by_key.get(key);
+            if (columns === undefined) by_key.set(key, [column]);
+            else if (columns[columns.length - 1] !== column) columns.push(column);
+        };
+        for (let column = 0; column < names.length; column += 1) {
+            // A Pending Column has no source header to match.
+            if (source_columns[sheet_index] !== undefined
+                && source_columns[sheet_index]![column] === undefined) continue;
+            const original_key = sheet_name_key(names[column]);
+            const pending = pending_header_names.get(`${sheet_index}:${column}`);
+            add(pending === undefined ? original_key : sheet_name_key(pending), column);
+            if (pending !== undefined && header_name_counts[sheet_index].get(original_key) === 1) {
+                add(original_key, column);
+            }
+        }
+        header_column_index[sheet_index] = by_key;
+        return by_key;
+    };
     const targets = new Set(request.targets.map(address_key));
     const memo = new Map<string, Scalar>();
     const visiting = new Set<string>();
@@ -803,24 +833,8 @@ export function* calculate_workbook_formula_steps(
                 if (!sheet.excelFirstRowHeader?.active || !names) {
                     return HEADER_ROW_OFF;
                 }
-                const matches: number[] = [];
-                for (let column = 0; column < names.length; column += 1) {
-                    const original = names[column];
-                    // A Pending Column has no source header to match.
-                    if (source_columns[source_sheet] !== undefined
-                        && source_columns[source_sheet]![column] === undefined) continue;
-                    const pending = pending_header_names.get(`${source_sheet}:${column}`);
-                    const original_is_unique = header_name_counts[source_sheet]
-                        .get(original.toLocaleLowerCase()) === 1;
-                    if (
-                        (pending ?? original).localeCompare(
-                            ref.columnName, undefined, { sensitivity: 'accent' },
-                        ) === 0
-                        || (pending !== undefined && original_is_unique && original.localeCompare(
-                            ref.columnName, undefined, { sensitivity: 'accent' },
-                        ) === 0)
-                    ) matches.push(column);
-                }
+                const matches = header_columns(source_sheet, names)
+                    .get(sheet_name_key(ref.columnName)) ?? [];
                 if (matches.length === 0) return UNKNOWN_COLUMN;
                 if (matches.length > 1) return AMBIGUOUS_COLUMN;
                 const header_row = sheet.excelFirstRowHeader.sourceRow ?? 0;

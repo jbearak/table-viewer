@@ -365,10 +365,9 @@ export function retarget_renamed_structured_formula(
         const source_sheet = ref.sheetName === undefined
             ? formula_sheet_index
             : find_sheet_index(sheet_names, ref.sheetName);
+        const column_key = sheet_name_key(ref.columnName);
         const rename = renames.find((candidate) => candidate.sheetIndex === source_sheet
-            && candidate.oldName.localeCompare(
-                ref.columnName, undefined, { sensitivity: 'accent' },
-            ) === 0);
+            && sheet_name_key(candidate.oldName) === column_key);
         if (!rename) {
             out += formula.slice(index, index + parsed.length);
             index += parsed.length;
