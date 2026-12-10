@@ -1094,6 +1094,7 @@ function* formula_tags_by_search(
     // formulas in one cell quadratic.
     let searched_to = from;
     let cell_start = -1;
+    let cell_tag_end = -1;
     while (position < to) {
         const at = indexOf_live(xml, '<f', position, ranges, to);
         if (at === -1) return;
@@ -1105,6 +1106,8 @@ function* formula_tags_by_search(
             if (xml[cell] === LESS_THAN_BYTE && xml[cell + 1] === LOWER_C_BYTE
                 && is_tag_boundary(xml[cell + 2]) && ignorable_end(ranges, cell) === undefined) {
                 cell_start = cell;
+                // Once per cell: every formula in it shares this tag.
+                cell_tag_end = find_tag_end(xml, cell, to);
                 break;
             }
         }
@@ -1114,7 +1117,7 @@ function* formula_tags_by_search(
             nameEnd: at + 2,
             tagEnd: tag_end,
             cellStart: cell_start,
-            cellTagEnd: cell_start === -1 ? -1 : find_tag_end(xml, cell_start, to),
+            cellTagEnd: cell_tag_end,
         };
         position = tag_end + 1;
     }
@@ -1140,6 +1143,10 @@ function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] | 
         ? formula_tags_by_walk(xml, from, to, ranges)
         : formula_tags_by_search(xml, from, to, ranges);
     let open_until = -1;
+    // The owning cell's `r`, read once per cell: re-reading a long cell tag
+    // for each of many formulas in it made the scan quadratic.
+    let owner_start = -1;
+    let owner_ref: string | null = null;
     for (const tag of tags) {
         if (tag.start < open_until) return null;
         const raw_kind = get_tag_attr(xml, tag.start, tag.tagEnd + 1, 't');
@@ -1147,7 +1154,11 @@ function scan_cell_formulas(xml: Uint8Array, sheet_data: Span): CellFormula[] | 
             ? raw_kind
             : 'normal';
         const ref = get_tag_attr(xml, tag.start, tag.tagEnd + 1, 'ref');
-        const cell = (tag.cellStart === -1 ? null : get_tag_attr(xml, tag.cellStart, tag.cellTagEnd + 1, 'r'))
+        if (tag.cellStart !== owner_start) {
+            owner_start = tag.cellStart;
+            owner_ref = owner_start === -1 ? null : get_tag_attr(xml, owner_start, tag.cellTagEnd + 1, 'r');
+        }
+        const cell = owner_ref
             ?? ref?.split(':')[0]
             ?? '?';
         let text: string | undefined;

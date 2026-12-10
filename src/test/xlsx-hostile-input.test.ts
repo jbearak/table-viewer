@@ -126,6 +126,17 @@ describe('quadratic scans over malformed worksheets', () => {
         }, 2000);
     });
 
+    it('formulas in one cell read the owning cell tag once, prefixed or not', () => {
+        for (const prefix of ['', 'x:']) {
+            const xmlns = prefix === '' ? '' : ` xmlns:x="${MAIN}"`;
+            expect_linear((n) => {
+                const padding = Array.from({ length: n }, (_, i) => ` a${i}="1"`).join('');
+                const raw = workbook(`<sheetData${xmlns}><row r="1"><${prefix}c r="A1"${padding}>${`<${prefix}f/>`.repeat(n)}<${prefix}v>1</${prefix}v></${prefix}c></row></sheetData>`);
+                return () => scan_xlsx_structural_support(raw);
+            }, 600);
+        }
+    });
+
     it('a formula nested in another refuses structural edits on every sheet', () => {
         const raw = build_fixture_xlsx({ sheets: [
             { name: 'S', body: `<sheetData><row r="1"><c r="A1"><f>T!<f>A1</f></f><v>1</v></c></row></sheetData>` },
