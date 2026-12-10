@@ -337,6 +337,15 @@ describe('parts not encoded as UTF-8', () => {
             .toThrow(/xl\/worksheets\/sheet1\.xml is encoded as ISO-8859-1/);
     });
 
+    it('reads the encoding from a declaration padded past its first few hundred bytes', () => {
+        const raw = with_parts(workbook(''), {
+            '/xl/worksheets/sheet1.xml': latin1(`<?xml version="1.0"${' '.repeat(1_000)}encoding="ISO-8859-1"?><worksheet xmlns="${MAIN}"><sheetData>`
+                + '<row r="1"><c r="A1"><v>1</v></c><c r="B1" t="inlineStr"><is><t>café</t></is></c></row></sheetData></worksheet>'),
+        });
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: 'héllo' }] }]))
+            .toThrow(/encoded as ISO-8859-1/);
+    });
+
     it('refuses to rewrite a Latin-1 or UTF-16 worksheet .rels', () => {
         const rels = `<Relationships xmlns="${RELS_NS}"><Relationship Id="rId9" Type="${LINK_TYPE}" Target="https://example.com/café" TargetMode="External"/></Relationships>`;
         const sheet = { '/xl/worksheets/sheet1.xml': sheet_xml(`<sheetData>${ROWS}</sheetData><hyperlinks><hyperlink ref="B2" r:id="rId9" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></hyperlinks>`) };

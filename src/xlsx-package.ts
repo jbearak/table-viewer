@@ -115,11 +115,19 @@ function read_part_text(zip: ZipPackage, path: string): string | null {
  */
 function assert_utf8_part(bytes: Uint8Array, path: string): void {
     const { encoding, bom } = xml_byte_encoding(bytes);
-    const declared = encoding !== 'utf-8'
-        ? encoding
-        : /^<\?xml\s[^?]*?\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(
-            utf8_text(bytes, bom, Math.min(bytes.length, bom + 256)),
-        )?.slice(1).find((value) => value !== undefined);
+    let declared: string | undefined = encoding === 'utf-8' ? undefined : encoding;
+    if (declared === undefined && /^<\?xml[ \t\r\n]/.test(utf8_text(bytes, bom, Math.min(bytes.length, bom + 6)))) {
+        // The declaration runs to the first `?>`, however much whitespace pads it.
+        const end = index_of_bytes(bytes, '?>', bom);
+        if (end === -1) {
+            throw new Error(
+                `Cannot save this workbook: its part ${path.replace(/^\//, '')} has an unterminated XML declaration. `
+                + 'Re-saving the file in Excel will normally fix it.',
+            );
+        }
+        declared = /\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(utf8_text(bytes, bom, end))
+            ?.slice(1).find((value) => value !== undefined);
+    }
     if (declared === undefined || declared.toLowerCase() === 'utf-8') return;
     throw new Error(
         `Cannot save this workbook: its part ${path.replace(/^\//, '')} is encoded as `
