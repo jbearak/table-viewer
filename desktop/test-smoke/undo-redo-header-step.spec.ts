@@ -664,6 +664,32 @@ test('"Use row N as header" from a selected cell, on this worksheet and on all o
     await expect_shown(page, { headers: ['item', 'count'], body: ['fig|3', 'kiwi|5'] });
 });
 
+test('"Use row N as header on all sheets" names the file row the gutter shows while a sort orders the rows', async () => {
+    const more_rows: Rows = [[9, 9], ['item', 'count'], ['fig', 3], ['kiwi', 5]];
+    const { page } = await open_file('use-row-n-sorted.xlsx', workbook(sheet('Data', TITLED), sheet('More', more_rows)));
+    await expect_shown(page, { headers: NO_HEADER, body: TITLED_BODY });
+    await sort_descending(page, 0);
+    // Descending by A: name, cherry, banana, apple, 1.
+    const sorted = ['name|qty', 'cherry|30', 'banana|20', 'apple|10', '1|2'];
+    await expect_shown(page, { body: sorted, undo: 'Undo Sort' });
+    const row = 0;
+    const point = await cell_point(page, 1, row);
+    await page.mouse.click(point.x, point.y);
+    await page.getByRole('button', { name: 'Header row scope' }).click();
+    const menu = page.getByRole('menu');
+    // This worksheet's own item waits for natural order, as the row menu's does.
+    await expect(menu.getByRole('menuitem')).toHaveText([
+        'Use first row as header on all 2 sheets',
+        'Show first row as data on all 2 sheets',
+        'Use row 2 as header on all 2 sheets',
+    ]);
+    await choose(menu, 'Use row 2 as header on all 2 sheets');
+    await expect_shown(page, { headers: ['name', 'qty'], undo: 'Undo Use row 2 as header on all sheets' });
+    await page.locator('.sheet-tab', { hasText: 'More' }).click();
+    await expect(page.locator('.sheet-tab.active')).toHaveText('More');
+    await expect_shown(page, { headers: ['item', 'count'], body: ['fig|3', 'kiwi|5'] });
+});
+
 test('Undo pressed again while a header step is being undone is carried out after it, with no message', async () => {
     const { page } = await open_file('pressed-again.xlsx', workbook(sheet('Data', TITLED)));
     await type_into_cell(page, 1, 2, 'pear');

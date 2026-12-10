@@ -14767,28 +14767,31 @@ export function App(): React.JSX.Element {
         || header_fence
         || excel_header_queue !== null
         || pending_transforms.some(Boolean);
-    // "Use row N as header", for the row the selection is on. Offered where the
-    // row menu offers "Use row as header": not in preview, and not while a sort
-    // or an enabled filter orders this worksheet's rows.
-    const header_choice = excel_header !== undefined
-        && !preview_mode
-        && current_transform.sort.length === 0
-        && !current_transform.filters.some((filter) => filter.enabled)
-        && !header_waits_for_transform(active_sheet_index, true, false)
+    // "Use row N as header", for the row the selection is on, where the chevron
+    // is. This worksheet's item is offered where the row menu offers "Use row
+    // as header": not while a sort or an enabled filter orders its rows. The
+    // all-sheets item names file rows, so this worksheet's order does not matter.
+    const header_choice = has_multiple_sheets && excel_header !== undefined && !preview_mode
         ? header_row_choice
         : undefined;
+    const header_choice_here = header_choice !== undefined
+        && current_transform.sort.length === 0
+        && !current_transform.filters.some((filter) => filter.enabled)
+        && !header_waits_for_transform(active_sheet_index, true, false);
     const header_choice_items: ToolbarScopeMenu['items'] = header_choice === undefined
         ? []
         : [
             { kind: 'separator' },
-            {
-                label: `Use row ${header_choice.source_row + 1} as header`,
-                disabled: promote_row_blocked
-                    || header_queue_busy
-                    || any_transform_pending
-                    || transform_ui_blocked,
-                on_click: () => handle_promote_row_to_header(header_choice.display_row),
-            },
+            ...(header_choice_here
+                ? [{
+                    label: `Use row ${header_choice.source_row + 1} as header`,
+                    disabled: promote_row_blocked
+                        || header_queue_busy
+                        || any_transform_pending
+                        || transform_ui_blocked,
+                    on_click: () => handle_promote_row_to_header(header_choice.display_row),
+                }]
+                : []),
             {
                 label: `Use row ${header_choice.source_row + 1} as header on ${all_sheets}`,
                 disabled: header_queue_busy

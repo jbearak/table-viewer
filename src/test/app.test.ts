@@ -2659,7 +2659,7 @@ describe('Excel first-row header toggle', () => {
             ]);
         });
 
-        it('is not offered while a sort orders this sheet\'s rows', async () => {
+        it('offers only the all-sheets item while a sort orders this sheet\'s rows', async () => {
             await render_app();
             const meta = excel_meta_multi([true, true]);
             for (const sheet of meta.sheets) sheet.sourceRowCount = 3;
@@ -2677,6 +2677,7 @@ describe('Excel first-row header toggle', () => {
             expect(menu_items().map(([label]) => label)).toEqual([
                 'Use first row as header on all 2 sheets',
                 'Show first row as data on all 2 sheets',
+                'Use row 3 as header on all 2 sheets',
             ]);
         });
     });
