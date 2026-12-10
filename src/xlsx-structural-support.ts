@@ -1535,6 +1535,18 @@ function scan_workbook_parts(
     let every: StructuralRefusalReason | undefined;
     const all_sheets = worksheets.map((sheet) => sheet_name_key(sheet.name));
     const chartsheet_paths: string[] = [];
+    // Parts already scanned as each kind, keyed by stored ZIP name:
+    // relationships can spell one part in several ASCII cases, or name it more
+    // than once, and each would otherwise inflate and scan it again. A part
+    // named as two kinds is scanned as both.
+    const stored = (part: string): string => zip.find_part_name(part) ?? part;
+    const scanned_parts = new Set<string>();
+    const first_scan = (kind: string, part: string): boolean => {
+        const key = `${kind}\u0000${stored(part)}`;
+        if (scanned_parts.has(key)) return false;
+        scanned_parts.add(key);
+        return true;
+    };
 
     for (const relationship of relationships_of(zip, 'xl/workbook.xml')) {
         const key = relationship_key(relationship.type);
@@ -1550,8 +1562,8 @@ function scan_workbook_parts(
             };
             continue;
         }
-        if (key === 'chartsheet') chartsheet_paths.push(relationship.part);
-        if (key !== 'pivotCacheDefinition') continue;
+        if (key === 'chartsheet' && first_scan('chartsheet', relationship.part)) chartsheet_paths.push(relationship.part);
+        if (key !== 'pivotCacheDefinition' || !first_scan('pivot', relationship.part)) continue;
         const reason: StructuralRefusalReason = {
             code: 'unsupported-part',
             partKind: 'pivot-cache',
@@ -1595,10 +1607,6 @@ function scan_workbook_parts(
     // refuses the sheets it names. Unqualified references name the host,
     // which already refuses, except in charts, where the older conservative
     // reading (every sheet) is kept.
-    // Keyed by stored ZIP name: relationships can spell one part in several
-    // ASCII cases, and each spelling would otherwise inflate and scan it again.
-    const stored = (part: string): string => zip.find_part_name(part) ?? part;
-    const scanned_parts = new Set<string>();
     // What each host-scoped part says, read once and refused per host.
     const part_texts = new Map<string, readonly string[]>();
     const refuse = (
@@ -1672,8 +1680,7 @@ function scan_workbook_parts(
         }
     };
     const scan_drawing = (relationship: PartRelationship, host: string | undefined): void => {
-        if (scanned_parts.has(stored(relationship.part))) return;
-        scanned_parts.add(stored(relationship.part));
+        if (!first_scan('drawing', relationship.part)) return;
         const raw = read_bytes(zip, relationship.part);
         if (raw === null) return;
         const host_key = host === undefined ? undefined : sheet_name_key(host);
@@ -1685,8 +1692,7 @@ function scan_workbook_parts(
         for (const child of relationships_of(zip, relationship.part)) {
             const key = relationship_key(child.type);
             if (key === 'chart' || key === CHART_EX_RELATIONSHIP) {
-                if (child.external || scanned_parts.has(stored(child.part))) continue;
-                scanned_parts.add(stored(child.part));
+                if (child.external || !first_scan('chart', child.part)) continue;
                 scan_chart(child, host);
             } else if (key === 'hyperlink') {
                 // `#Data!A1` is a location in this workbook; anything else is a URI.

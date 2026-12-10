@@ -659,7 +659,7 @@ describe('parts stored under another case', () => {
         expect(sheets.map((sheet) => sheet.rows[0][0])).toMatchObject([{ raw: 1 }, { raw: 2 }]);
     });
 
-    it('reads a drawing or table named under several case spellings no more than under one', () => {
+    it('reads a drawing, table or pivot cache named under several case spellings no more than under one', () => {
         const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
         const spellings = (name: string, count: number): string[] => Array.from({ length: count }, (_, i) =>
             name.replace(/[a-z]/g, (letter, at: number) => ((i >> at) & 1 ? letter.toUpperCase() : letter)));
@@ -671,10 +671,16 @@ describe('parts stored under another case', () => {
                 `<Relationship Id="rD${i}" Type="${REL}/drawing" Target="../drawings/${name}1.xml"/>`);
             const table = spellings('table', count).map((name, i) =>
                 `<Relationship Id="rT${i}" Type="${REL}/table" Target="../tables/${name}1.xml"/>`);
-            const raw = with_parts(build_fixture_xlsx({ sheets: [
+            const pivot = spellings('pivot', count).map((name, i) =>
+                `<Relationship Id="rP${i}" Type="${REL}/pivotCacheDefinition" Target="pivotCache/${name}1.xml"/>`);
+            const base = build_fixture_xlsx({ sheets: [
                 { name: 'S', body: `<sheetData>${ROWS}</sheetData>` },
                 { name: 'T', body: `<sheetData>${ROWS}</sheetData>` },
-            ] }), {
+            ] });
+            const workbook_rels = part_text(base, '/xl/_rels/workbook.xml.rels')!;
+            const raw = with_parts(base, {
+                '/xl/_rels/workbook.xml.rels': workbook_rels.replace('</Relationships>', `${pivot.join('')}</Relationships>`),
+                '/xl/pivotCache/pivot1.xml': `<?xml version="1.0"?><pivotCacheDefinition xmlns="${MAIN}"><cacheSource type="worksheet"><worksheetSource sheet="S" ref="A1:B2"/></cacheSource></pivotCacheDefinition>`,
                 '/xl/worksheets/_rels/sheet1.xml.rels': rels([...drawing, ...table]),
                 '/xl/worksheets/_rels/sheet2.xml.rels': rels(table),
                 '/xl/drawings/drawing1.xml': '<?xml version="1.0"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>',
@@ -682,11 +688,15 @@ describe('parts stored under another case', () => {
             });
             const read = vi.spyOn(ZipPackage.prototype, 'read');
             try {
-                // The table's formula names T, so T refuses whichever sheet hosts it.
-                expect(scan_xlsx_structural_support(raw)[1].rows.supported).toBe(false);
+                // The table's formula names T and the pivot cache reads S.
+                expect(scan_xlsx_structural_support(raw).map((sheet) => sheet.rows.supported)).toEqual([false, false]);
                 const reads = (part: string): number => read.mock.calls
                     .filter(([path]) => path.replace(/^\/+/, '').toLowerCase() === part).length;
-                return { drawing: reads('xl/drawings/drawing1.xml'), table: reads('xl/tables/table1.xml') };
+                return {
+                    drawing: reads('xl/drawings/drawing1.xml'),
+                    table: reads('xl/tables/table1.xml'),
+                    pivot: reads('xl/pivotcache/pivot1.xml'),
+                };
             } finally {
                 read.mockRestore();
             }
