@@ -13,6 +13,7 @@ import {
     type StructuralRefusal,
     type WorksheetStructuralSupport,
     type XlsxStructuralSupportOptions,
+    formula_targets,
 } from '../xlsx-structural-support';
 
 const MAIN_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -1242,4 +1243,15 @@ describe('worksheet child inventory', () => {
     // Unzips and scans every committed workbook: about 1.5 s locally, so a
     // shared CI runner can pass the default 5 s.
     }, 60_000);
+});
+
+describe('formula_targets', () => {
+    it('reads an unquoted qualifier whose name starts with a letter outside the BMP', () => {
+        // `𠀋` is one letter but two UTF-16 units; read by unit it was no
+        // qualifier, and the formula's worksheet went unnoticed.
+        const targets = formula_targets('=𠀋表!A2+Übersicht!B3');
+        expect([...targets.sheets].sort()).toEqual(['übersicht', '𠀋表'].sort());
+        expect(targets.unqualified).toBe(false);
+        expect([...formula_targets('=𠀋量*2').identifiers]).toEqual(['𠀋量']);
+    });
 });

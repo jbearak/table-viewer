@@ -268,6 +268,11 @@ describe('workbook formula stage: cell formulas', () => {
             expect(formula_of(report, 'A1')).toBe(`${name}!A2`);
             expect(formula_of(report, 'A2')).toBe(`'${name}'!A2`);
             expect(formula_of(report, 'A3')).toBe('A3');
+            // Both qualified formulas read the restructured worksheet, so their caches go.
+            expect(outcome.invalidations).toEqual(expect.arrayContaining([
+                { sheetIndex: 1, row: 0, column: 0 },
+                { sheetIndex: 1, row: 1, column: 0 },
+            ]));
         }
     });
 

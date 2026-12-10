@@ -641,11 +641,26 @@ export interface FormulaTargets {
 const IDENTIFIER_START = /[\p{L}_\\]/u;
 const IDENTIFIER_PART = /[\p{L}\p{N}_.\\]/u;
 
-function identifier_end(formula: string, offset: number): number {
-    if (!IDENTIFIER_START.test(formula[offset] ?? '')) return offset;
-    let end = offset + 1;
-    while (end < formula.length && IDENTIFIER_PART.test(formula[end])) end += 1;
+/** The whole character at `offset`, so a letter outside the BMP reads as a letter. */
+function code_point_text_at(formula: string, offset: number): string {
+    const code_point = formula.codePointAt(offset);
+    return code_point === undefined ? '' : String.fromCodePoint(code_point);
+}
+
+/** End of a run of `IDENTIFIER_PART` characters starting at `offset`. */
+function identifier_part_end(formula: string, offset: number): number {
+    let end = offset;
+    while (end < formula.length) {
+        const char = code_point_text_at(formula, end);
+        if (!IDENTIFIER_PART.test(char)) break;
+        end += char.length;
+    }
     return end;
+}
+
+function identifier_end(formula: string, offset: number): number {
+    if (!IDENTIFIER_START.test(code_point_text_at(formula, offset))) return offset;
+    return identifier_part_end(formula, offset);
 }
 
 /**
@@ -654,9 +669,7 @@ function identifier_end(formula: string, offset: number): number {
  * so this accepts any identifier character in the first position too.
  */
 function sheet_name_end(formula: string, offset: number): number {
-    let end = offset;
-    while (end < formula.length && IDENTIFIER_PART.test(formula[end])) end += 1;
-    return end;
+    return identifier_part_end(formula, offset);
 }
 
 interface Qualifier {
