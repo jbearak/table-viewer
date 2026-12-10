@@ -5667,7 +5667,11 @@ describe('xlsx edit sessions', () => {
     });
 
     it('conflicts instead of expanding a row display recipe past the pending byte bound', async () => {
-        const long_number_format = '0'.repeat(32_767);
+        // The longest number format Excel allows. Widening the sheet repeats it
+        // into each new slot of the row recipe, which takes the draft (held
+        // just under the bound by one long pending value) past the bound.
+        const long_number_format = '0'.repeat(255);
+        const width_growth_margin = 40_000;
         const styled = CFB.read(bytes, { type: 'buffer' });
         const styles = CFB.find(styled, '/xl/styles.xml')!;
         const styles_before = Buffer.from(styles.content as Uint8Array).toString('utf8');
@@ -5742,7 +5746,14 @@ describe('xlsx edit sessions', () => {
                 formatTemplates: [admission.formatTemplate!],
                 appendedRows: [{
                     id: admission.rowIds![0],
-                    cells: {},
+                    cells: {
+                        0: {
+                            value: 'x'.repeat(
+                                MAX_PENDING_USER_CHANGES_ENCODED_BYTES - width_growth_margin,
+                            ),
+                            valueEditOrder: 1,
+                        },
+                    },
                     formatTemplateId: admission.formatTemplate!.id,
                     createdOrder: 1,
                 }],
