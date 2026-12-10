@@ -638,6 +638,9 @@ describe('calculate_workbook_formulas', () => {
         ['=MEDIAN(A1:A2)', 'unsupported function'],
         ['=SUM(A1:A2', 'parse error'],
         ['=1/0', 'numeric error'],
+        // Excel gives #NUM! for 0^0 where JavaScript gives 1.
+        ['=0^0', 'numeric error'],
+        ['=(A1-1)^(A1-1)', 'numeric error'],
         // What a formula becomes when a row or column it named is deleted.
         ['=#REF!*A1', 'invalid reference'],
         ['=SUM(Sheet1!#REF!)', 'invalid reference'],

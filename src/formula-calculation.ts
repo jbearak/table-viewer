@@ -840,8 +840,11 @@ export function* calculate_workbook_formula_steps(
                 const right = yield* this.unary();
                 const a = arithmetic_number(left);
                 const b = arithmetic_number(right);
+                // Excel gives #NUM! for 0^0; JavaScript's `**` gives 1.
                 left = arithmetic_error(a) ?? arithmetic_error(b)
-                    ?? finite_number((a as number) ** (b as number));
+                    ?? (a === 0 && b === 0
+                        ? NUMERIC_ERROR
+                        : finite_number((a as number) ** (b as number)));
             }
         }
 
