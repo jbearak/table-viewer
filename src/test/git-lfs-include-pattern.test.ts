@@ -82,9 +82,12 @@ beforeAll(() => {
     for (let i = 0; i < 300; i += 1) rows.push(`${i},v${i}`);
     const body = `${rows.join('\n')}\n`;
     full_size = Buffer.byteLength(body);
-    for (const name of [...NAMES, COMMA_NAME]) {
+    for (const name of [...NAMES, COMMA_NAME, 'root.csv']) {
         fs.writeFileSync(path.join(src, name), body);
     }
+    // Same name as a root file, one directory down.
+    fs.mkdirSync(path.join(src, 'nested'));
+    fs.writeFileSync(path.join(src, 'nested', 'root.csv'), body);
     git(src, 'checkout', '-q', '-B', BRANCH);
     commit_all(src);
     git(src, 'push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`);
@@ -140,6 +143,18 @@ describe('an object that is missing from the remote', () => {
         expect((outcome as { detail?: string }).detail ?? '')
             .not.toMatch(/[0-9a-f]{20,}/u);
         fs.rmSync(iso, { recursive: true, force: true });
+    }, 60_000);
+});
+
+describe('pulling a root file', () => {
+    it('leaves a same-named file in a subdirectory a pointer', async () => {
+        if (!available) return;
+        const nested = path.join(repo, 'nested', 'root.csv');
+        expect(fs.statSync(nested).size).toBeLessThan(200);
+        const outcome = await node_git_lfs_port.pull(uri_for('root.csv'));
+        expect(outcome).toEqual({ type: 'resolved' });
+        expect(fs.statSync(path.join(repo, 'root.csv')).size).toBe(full_size);
+        expect(fs.statSync(nested).size).toBeLessThan(200);
     }, 60_000);
 });
 
