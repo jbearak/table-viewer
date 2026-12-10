@@ -461,6 +461,8 @@ export function parse_workbook_xml(xml: string): {
         const rId = sheet_relationship_id(open_tag, sheets_bindings);
         if (name) {
             sheets.push({ name, rId, worksheetId });
+            // Here rather than after the scan, so reader and writer both stop at the limit.
+            assert_safe_sheet_count(sheets.length);
         }
     });
 
@@ -523,8 +525,11 @@ function add_namespace_bindings(bindings: Map<string, string>, open_tag: string)
  * A file that uses `r:` without declaring it at all is read the old way.
  */
 function sheet_relationship_id(open_tag: string, inherited: ReadonlyMap<string, string>): string {
-    const bindings = new Map(inherited);
-    add_namespace_bindings(bindings, open_tag);
+    // The sheet's own declarations over the inherited scope, without copying it:
+    // a copy per sheet cost sheets x root declarations.
+    const own = new Map<string, string>();
+    add_namespace_bindings(own, open_tag);
+    const bindings = { get: (prefix: string) => own.has(prefix) ? own.get(prefix) : inherited.get(prefix) };
     const id = namespaced_relationship_id(open_tag, bindings);
     if (id !== null) return id;
     const r = bindings.get('r');

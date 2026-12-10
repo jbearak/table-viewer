@@ -5,7 +5,8 @@ import CFB from 'cfb';
 import { build_fixture_xlsx, cell } from './helpers/xlsx-structure-fixture';
 import { scan_xlsx_structural_support } from '../xlsx-structural-support';
 import { write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
-import { parse_xlsx } from '../parse-xlsx';
+import { parse_workbook_xml, parse_xlsx } from '../parse-xlsx';
+import { MAX_WORKBOOK_SHEETS } from '../spreadsheet-safety';
 import { scan_worksheet_hyperlinks } from '../xlsx-hyperlink-write';
 import { restructure_worksheet, WorksheetStructureRefusalError } from '../ooxml-surgery/worksheet-structure';
 import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
@@ -237,6 +238,22 @@ describe('lowercase cell references', () => {
         const raw = workbook(`<dimension ref="a1:b2"/><sheetData>${ROWS}</sheetData>`);
         const saved = save(raw, [{ sheetIndex: 0, edits: [{ row: 4, col: 3, value: 'far' }] }]);
         expect(part_text(saved, '/xl/worksheets/sheet1.xml')).toContain('<dimension ref="A1:D5"/>');
+    });
+});
+
+describe('workbook sheet count', () => {
+    const many_sheets = (count: number, declarations = 0): string => {
+        const xmlns = Array.from({ length: declarations }, (_, i) => ` xmlns:n${i}="urn:n${i}"`).join('');
+        const sheets = Array.from({ length: count }, (_, i) => `<sheet name="S${i}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('');
+        return `<?xml version="1.0"?><workbook xmlns="${MAIN}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"${xmlns}>`
+            + `<sheets>${sheets}</sheets></workbook>`;
+    };
+
+    it('stops enumerating sheets at the limit, on read and on save', () => {
+        expect(parse_workbook_xml(many_sheets(MAX_WORKBOOK_SHEETS)).sheets).toHaveLength(MAX_WORKBOOK_SHEETS);
+        expect(() => parse_workbook_xml(many_sheets(MAX_WORKBOOK_SHEETS + 1, 5_000))).toThrow(/too many sheets/);
+        const raw = with_parts(workbook(`<sheetData>${ROWS}</sheetData>`), { '/xl/workbook.xml': many_sheets(2_000) });
+        expect(() => save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: 'x' }] }])).toThrow(/too many sheets/);
     });
 });
 
