@@ -109,7 +109,8 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(fs.readFileSync(file, 'utf8')).toBe('old');
     });
 
-    it('leaves the original intact and removes the temporary file when the write fails', async () => {
+    // Windows writes an existing file in place; no temporary file or rename.
+    posix_only('leaves the original intact and removes the temporary file when the write fails', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');
         const open = fs.promises.open;
@@ -127,7 +128,7 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(leftovers()).toEqual([]);
     });
 
-    it('removes the temporary file when the rename fails', async () => {
+    posix_only('removes the temporary file when the rename fails', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');
         vi.spyOn(fs.promises, 'rename').mockRejectedValue(errno('EXDEV'));
@@ -138,7 +139,7 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(leftovers()).toEqual([]);
     });
 
-    it('retries a rename refused while another process holds the file', async () => {
+    posix_only('retries a rename refused while another process holds the file', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');
         const rename = fs.promises.rename;
@@ -155,7 +156,7 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(leftovers()).toEqual([]);
     });
 
-    it('falls back to an in-place write, with the reason, when the rename keeps failing', async () => {
+    posix_only('falls back to an in-place write, with the reason, when the rename keeps failing', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');
         vi.spyOn(fs.promises, 'rename').mockRejectedValue(errno('EPERM'));
@@ -167,7 +168,7 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(leftovers()).toEqual([]);
     });
 
-    it('refuses to replace a file another program changed during the write', async () => {
+    posix_only('refuses to replace a file another program changed during the write', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');
         const open = fs.promises.open;
@@ -341,7 +342,7 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(fs.existsSync(missing)).toBe(false);
     });
 
-    it('checks for an outside change again before each rename retry', async () => {
+    posix_only('checks for an outside change again before each rename retry', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');
         const rename = fs.promises.rename;
@@ -359,7 +360,7 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(leftovers()).toEqual([]);
     });
 
-    it('checks for an outside change again before falling back to an in-place write', async () => {
+    posix_only('checks for an outside change again before falling back to an in-place write', async () => {
         const file = path.join(dir, 'book.xlsx');
         fs.writeFileSync(file, 'original');
         let calls = 0;
@@ -373,6 +374,128 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
 
         expect(fs.readFileSync(file, 'utf8')).toBe('someone else, longer');
         expect(leftovers()).toEqual([]);
+    });
+});
+
+describe('write_file_atomic metadata on each platform', { timeout: 20_000 }, () => {
+    type Call = [string, readonly string[]];
+    /** A `cp` stand-in that records its calls; `copy` makes the copy succeed. */
+    function fake_cp(copy: boolean): { calls: Call[]; run: (file: string, args: readonly string[]) => Promise<boolean> } {
+        const calls: Call[] = [];
+        return {
+            calls,
+            run: async (file, args) => {
+                calls.push([file, args]);
+                if (!copy) return false;
+                const [source, destination] = args.slice(-2);
+                fs.copyFileSync(source, destination);
+                fs.chmodSync(destination, fs.statSync(source).mode & 0o7777);
+                return true;
+            },
+        };
+    }
+
+    it('writes an existing file in place on Windows, where a rename would reset its ACL', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const inode = fs.statSync(file).ino;
+        const cp = fake_cp(true);
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'), { platform: 'win32', run_command: cp.run });
+
+        expect(outcome).toEqual({
+            mode: 'in-place',
+            reason: 'replacing it would reset its permissions to the folder\'s on Windows',
+        });
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(fs.statSync(file).ino).toBe(inode);
+        expect(cp.calls).toEqual([]);
+        expect(leftovers()).toEqual([]);
+    });
+
+    posix_only('starts the temporary file from GNU cp --attributes-only on Linux, so ACLs and xattrs survive', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original contents');
+        fs.chmodSync(file, 0o640);
+        const inode = fs.statSync(file).ino;
+        const cp = fake_cp(true);
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'), { platform: 'linux', run_command: cp.run });
+
+        expect(outcome).toEqual({ mode: 'atomic' });
+        expect(cp.calls).toHaveLength(1);
+        const [program, args] = cp.calls[0];
+        expect(program).toBe('/bin/cp');
+        expect(args.slice(0, 3)).toEqual(['--attributes-only', '--preserve=all', file]);
+        expect(path.dirname(args[3])).toBe(dir);
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(fs.statSync(file).ino).not.toBe(inode);
+        expect(fs.statSync(file).mode & 0o7777).toBe(0o640);
+        expect(leftovers()).toEqual([]);
+    });
+
+    posix_only('writes in place, with the reason, when no cp on Linux can copy the metadata', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const inode = fs.statSync(file).ino;
+        const cp = fake_cp(false);
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'), { platform: 'linux', run_command: cp.run });
+
+        expect(outcome).toEqual({
+            mode: 'in-place',
+            reason: 'its extended attributes and permissions could not be copied to a temporary file',
+        });
+        expect(cp.calls.map(([program]) => program)).toEqual(['/bin/cp', '/usr/bin/cp']);
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(fs.statSync(file).ino).toBe(inode);
+        expect(leftovers()).toEqual([]);
+    });
+
+    posix_only('writes in place, with the reason, when cp cannot copy the metadata on macOS', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const inode = fs.statSync(file).ino;
+        const cp = fake_cp(false);
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'), { platform: 'darwin', run_command: cp.run });
+
+        expect(outcome).toMatchObject({ mode: 'in-place' });
+        expect(cp.calls.map(([, args]) => args.slice(0, -2))).toEqual([['-c', '-p'], ['-p']]);
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(fs.statSync(file).ino).toBe(inode);
+        expect(leftovers()).toEqual([]);
+    });
+
+    posix_only('writes in place, not through a fresh file, when the metadata copy cannot be truncated', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        const inode = fs.statSync(file).ino;
+        const open = fs.promises.open;
+        vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+            const handle = await open(...args);
+            if (String(args[0]).endsWith('.tmp')) vi.spyOn(handle, 'truncate').mockRejectedValue(errno('EIO'));
+            return handle;
+        });
+
+        const outcome = await write_file_atomic(file, Buffer.from('new'), { platform: 'darwin', run_command: fake_cp(true).run });
+
+        expect(outcome).toMatchObject({ mode: 'in-place' });
+        expect(fs.readFileSync(file, 'utf8')).toBe('new');
+        expect(fs.statSync(file).ino).toBe(inode);
+        expect(leftovers()).toEqual([]);
+    });
+
+    posix_only('creates a new file from a fresh 0600 temporary file without running cp', async () => {
+        const file = path.join(dir, 'new.csv');
+        const cp = fake_cp(true);
+
+        expect(await write_file_atomic(file, Buffer.from('a\n'), { platform: 'linux', run_command: cp.run }))
+            .toEqual({ mode: 'atomic' });
+
+        expect(cp.calls).toEqual([]);
+        expect(fs.readFileSync(file, 'utf8')).toBe('a\n');
+        expect(fs.statSync(file).mode & 0o7777).toBe(0o600);
     });
 });
 

@@ -12,6 +12,9 @@ export interface AtomicWriteOptions {
     /** Pauses between rename attempts while another process holds the file
      *  (Windows reports EPERM/EBUSY/EACCES then). */
     readonly rename_retry_delays_ms?: readonly number[];
+    /** Test seams: the platform to behave as, and how `cp` is run. */
+    readonly platform?: NodeJS.Platform;
+    readonly run_command?: CommandRunner;
 }
 
 const DEFAULT_RENAME_RETRY_DELAYS_MS: readonly number[] = [10, 25, 50, 100, 200];
@@ -81,29 +84,50 @@ async function resolve_destination(file_path: string): Promise<Destination> {
     return { target: path.resolve(file_path), stat: null };
 }
 
-function run_cp(args: readonly string[]): Promise<boolean> {
-    return new Promise((resolve) => {
-        execFile('/bin/cp', [...args], { timeout: 60_000 }, (error) => resolve(error === null));
-    });
-}
+/** Runs a program; resolves whether it exited 0. */
+export type CommandRunner = (file: string, args: readonly string[]) => Promise<boolean>;
+
+const run_command: CommandRunner = (file, args) => new Promise((resolve) => {
+    execFile(file, [...args], { timeout: 60_000 }, (error) => resolve(error === null));
+});
 
 /**
- * On macOS, start the temporary file as a copy of the original, so the
- * rename keeps what a fresh file would lose: Finder tags and other extended
- * attributes, and ACLs. Node has no API for these, but `cp -p` copies them.
- * `-c` clones on APFS, so the copy costs no data I/O; without it the copy is
- * plain. Returns an open handle on the copy, or null to create a fresh file.
+ * Start the temporary file as a copy of the original's metadata, so the
+ * rename keeps what a fresh file would lose: extended attributes (Finder tags
+ * on macOS) and ACLs. Node has no API for these, but `cp` copies them.
+ * macOS: `cp -p`, with `-c` to clone on APFS so the copy costs no data I/O.
+ * Linux: GNU `cp --attributes-only --preserve=all`, which copies no data.
+ * Returns an open, empty handle on the copy, or null when it cannot be made.
  */
-async function open_metadata_copy(target: string, temp: string): Promise<fs.promises.FileHandle | null> {
-    if (process.platform !== 'darwin') return null;
-    if (!await run_cp(['-c', '-p', target, temp]) && !await run_cp(['-p', target, temp])) {
+async function open_metadata_copy(
+    target: string,
+    temp: string,
+    platform: NodeJS.Platform,
+    run: CommandRunner,
+): Promise<fs.promises.FileHandle | null> {
+    const attempts: [string, string[]][] = platform === 'darwin'
+        ? [['/bin/cp', ['-c', '-p', target, temp]], ['/bin/cp', ['-p', target, temp]]]
+        : ['/bin/cp', '/usr/bin/cp'].map((cp) => [cp, ['--attributes-only', '--preserve=all', target, temp]]);
+    let copied = false;
+    for (const [file, args] of attempts) {
+        if (await run(file, args)) {
+            copied = true;
+            break;
+        }
+    }
+    if (!copied) {
         await fs.promises.unlink(temp).catch(() => {});
         return null;
     }
     try {
         // O_NOFOLLOW: the copy must be the regular file `cp` just made.
         const handle = await fs.promises.open(temp, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW);
-        await handle.truncate(0);
+        try {
+            await handle.truncate(0);
+        } catch (error) {
+            await handle.close().catch(() => {});
+            throw error;
+        }
         return handle;
     } catch {
         await fs.promises.unlink(temp).catch(() => {});
@@ -111,10 +135,10 @@ async function open_metadata_copy(target: string, temp: string): Promise<fs.prom
     }
 }
 
-async function sync_directory(directory: string): Promise<void> {
+async function sync_directory(directory: string, platform: NodeJS.Platform): Promise<void> {
     // Windows cannot open a directory for fsync; elsewhere it makes the rename
     // durable. Best-effort: the bytes are already in place.
-    if (process.platform === 'win32') return;
+    if (platform === 'win32') return;
     let handle: fs.promises.FileHandle | undefined;
     try {
         handle = await fs.promises.open(directory, 'r');
@@ -135,8 +159,11 @@ async function sync_directory(directory: string): Promise<void> {
  * its link and the target is replaced. Cases where a rename would change what
  * the user has fall back to an ordinary in-place write and say why: a file
  * with other hard links (the rename would split them), one owned by another
- * user (it would become ours), a directory we cannot create files in, and a
- * rename that another process's open handle keeps refusing (Windows).
+ * user (it would become ours), one whose extended attributes and ACLs `cp`
+ * cannot carry to the temporary file (they would be lost), a directory we
+ * cannot create files in, and a rename that another process's open handle
+ * keeps refusing. On Windows an existing file is always written in place: a
+ * rename would replace its own ACL with the one the folder passes down.
  */
 export async function write_file_atomic(
     file_path: string,
@@ -150,6 +177,7 @@ export async function write_file_atomic(
         return { mode: 'in-place', reason };
     };
     const { target, stat } = destination;
+    const platform = options.platform ?? process.platform;
     if (stat !== null) {
         if (!stat.isFile()) throw new Error('Not a regular file');
         // A rename would replace a read-only file the in-place write refuses.
@@ -161,6 +189,9 @@ export async function write_file_atomic(
         if (uid !== undefined && uid !== 0 && Number(stat.uid) !== uid) {
             return write_in_place(target, 'the file is owned by another user');
         }
+        if (platform === 'win32') {
+            return write_in_place(target, 'replacing it would reset its permissions to the folder\'s on Windows');
+        }
     }
     const mode = stat === null ? 0o600 : Number(stat.mode) & 0o7777;
     const directory = path.dirname(target);
@@ -168,20 +199,27 @@ export async function write_file_atomic(
     const temp = path.join(directory, `.tv-save-${randomBytes(8).toString('hex')}.tmp`);
 
     let handle: fs.promises.FileHandle;
-    try {
-        handle = (stat === null ? null : await open_metadata_copy(target, temp))
-            ?? await fs.promises.open(temp, 'wx', mode);
-    } catch (error) {
-        if (TEMP_CREATE_DENIED_CODES.has(error_code(error) ?? '')) {
-            return write_in_place(target, `a temporary file cannot be created beside it (${error_code(error)})`);
+    if (stat !== null) {
+        const copy = await open_metadata_copy(target, temp, platform, options.run_command ?? run_command);
+        if (copy === null) {
+            return write_in_place(target, 'its extended attributes and permissions could not be copied to a temporary file');
         }
-        throw error;
+        handle = copy;
+    } else {
+        try {
+            handle = await fs.promises.open(temp, 'wx', mode);
+        } catch (error) {
+            if (TEMP_CREATE_DENIED_CODES.has(error_code(error) ?? '')) {
+                return write_in_place(target, `a temporary file cannot be created beside it (${error_code(error)})`);
+            }
+            throw error;
+        }
     }
     let renamed = false;
     try {
         try {
             // The open mode is masked by the umask; the copy must match exactly.
-            if (process.platform !== 'win32') {
+            if (platform !== 'win32') {
                 await handle.chmod(mode);
                 // Keep the group (and, for root, the owner); best-effort.
                 if (stat !== null) await handle.chown(Number(stat.uid), Number(stat.gid)).catch(() => {});
@@ -211,6 +249,6 @@ export async function write_file_atomic(
     } finally {
         if (!renamed) await fs.promises.unlink(temp).catch(() => {});
     }
-    await sync_directory(directory);
+    await sync_directory(directory, platform);
     return { mode: 'atomic' };
 }
