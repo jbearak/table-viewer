@@ -115,10 +115,13 @@ class SparseRowStore implements SheetStore {
         row: number,
         column_indices: readonly number[] | null,
     ): (RenderedCell | null)[] {
-        const cell = (column: number) => this.merges.is_covered(row, column) ? null : blank_cell();
-        return column_indices === null
-            ? Array.from({ length: this.cols }, (_, column) => cell(column))
-            : column_indices.map(cell);
+        const width = column_indices === null ? this.cols : column_indices.length;
+        const out: (RenderedCell | null)[] = [];
+        for (let index = 0; index < width; index++) {
+            const column = column_indices === null ? index : column_indices[index];
+            out.push(this.merges.is_covered(row, column) ? null : blank_cell());
+        }
+        return out;
     }
 }
 
