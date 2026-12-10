@@ -629,6 +629,23 @@ describe('Excel table header cells', () => {
         expect(() => edit(raw, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
     });
 
+    it('refuses a tablePart the container walk cannot reach', () => {
+        // The outer AlternateContent ends at the inner one's close tag, so its
+        // Choice never closes in range and the walk stopped before rId2.
+        const MC = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+        const hidden = with_table({
+            part: '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>'
+                + `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice Requires="x14">`
+                + '<tableParts count="1"><tablePart r:id="rId2"/></tableParts>'
+                + '<mc:AlternateContent><mc:Fallback/></mc:AlternateContent></mc:Choice></mc:AlternateContent>',
+        });
+        expect(() => edit(hidden, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+        const elsewhere = with_table({
+            part: '<tableParts count="1"><tablePart r:id="rId1"/></tableParts><extLst><ext uri="x"><x:tablePart xmlns:x="urn:x" r:id="rId2"/></ext></extLst>',
+        });
+        expect(() => edit(elsewhere, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
+    });
+
     it('refuses a tablePart whose attributes cannot be read, without rescanning them', () => {
         // An attribute name with no `=` was rescanned from each of its characters.
         const raw = with_table({ part: `<tableParts count="1"><tablePart r:id="rId1" ${'a'.repeat(16_000)}/></tableParts>` });

@@ -28,7 +28,10 @@ import {
     find_first_element_by_local_name,
     type QualifiedElementSpan,
     get_tag_attr,
+    ignorable_ranges,
     index_of_bytes,
+    indexOf_live,
+    is_tag_boundary,
     opening_tag_text,
     scan_rows,
     utf8_text,
@@ -1623,6 +1626,38 @@ function tag_attributes(open: string): Array<{ readonly name: string; readonly v
     }
 }
 
+/** Bytes that end a qualified name's prefix when walking back from its colon. */
+function is_prefix_byte(code: number): boolean {
+    return code !== 0x3c && code !== 0x3e && code !== 0x2f && code !== 0x22 && code !== 0x27
+        && code !== 0x3d && code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d;
+}
+
+/**
+ * How many live opening tags have the local name `local`, under any prefix,
+ * in one pass. A prefix longer than 256 bytes is counted without looking for
+ * its `<`: counting too many only refuses, and the bound keeps a run like
+ * `a:b:c:…` from being walked back over once per match.
+ */
+function count_live_openers(xml: Uint8Array, local: string): number {
+    const ranges = ignorable_ranges(xml, 0, xml.length);
+    let count = 0;
+    for (let at = indexOf_live(xml, local, 0, ranges); at !== -1; at = indexOf_live(xml, local, at + local.length, ranges)) {
+        if (!is_tag_boundary(xml[at + local.length])) continue;
+        let before = at - 1;
+        if (xml[before] === 0x3a) {
+            const floor = Math.max(0, at - 257);
+            before -= 1;
+            while (before >= floor && is_prefix_byte(xml[before])) before -= 1;
+            if (before < floor) {
+                count += 1;
+                continue;
+            }
+        }
+        if (xml[before] === 0x3c) count += 1;
+    }
+    return count;
+}
+
 const TABLE_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
     'http://schemas.openxmlformats.org/officeDocument/2006/relationships/table',
     'http://purl.oclc.org/ooxml/officeDocument/relationships/table',
@@ -1667,10 +1702,6 @@ function assert_no_table_header_edits(
     for (const [id, relationship] of relationships) {
         if (TABLE_RELATIONSHIP_TYPES.has(relationship.type)) table_ids.add(id);
     }
-    // A live `<tablePart>` anywhere, inside `mc:AlternateContent` say, with no
-    // table relationship to follow leaves its header row unknown.
-    if (table_ids.size === 0 && find_first_element_by_local_name(xml, 'tablePart') !== null) unreadable();
-
     // Every live `<tablePart>`, direct or inside `mc:AlternateContent`, must
     // name a table relationship: one that does not leaves a table whose header
     // row is unknown, even beside a direct table that resolves. Its `r:id` is
@@ -1704,10 +1735,16 @@ function assert_no_table_header_edits(
                     && RELATIONSHIP_NAMESPACES.has(own.scope(attribute.slice(0, colon)) ?? '');
             })?.value;
             if (id === undefined || !table_ids.has(id)) unreadable();
+            followed += 1;
         }
     };
+    let followed = 0;
     const root = find_first_element_by_local_name(xml, 'worksheet');
     if (root !== null) visit(root, scope_of(root, () => undefined).scope, 0);
+    // A `<tablePart>` the walk did not reach, under some other wrapper or past
+    // markup it could not pair (nested same-name `mc:AlternateContent` ends
+    // the outer one early), was never checked: refuse rather than miss it.
+    if (followed !== count_live_openers(xml, 'tablePart')) unreadable();
 
     // Several relationships may name one table part; each part is read once,
     // where a read per relationship inflated it that many times.
