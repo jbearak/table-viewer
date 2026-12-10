@@ -8,6 +8,7 @@ import {
     RECENT_DISPLAY_LIMIT,
     RECENT_HISTORY_LIMIT,
     clear_recent_entries,
+    is_recent_path,
     read_recent_entries,
     recent_documents_file_path,
     record_recent_entry,
@@ -246,5 +247,21 @@ describe('clear_recent_entries', () => {
 
     it('is silent when there is nothing to clear', () => {
         expect(() => clear_recent_entries(user_data)).not.toThrow();
+    });
+});
+
+describe('is_recent_path on Windows', () => {
+    it('accepts only a drive-qualified or UNC path', () => {
+        expect(is_recent_path('C:\\Reports\\before.csv', path.win32)).toBe(true);
+        expect(is_recent_path('c:/Reports/before.csv', path.win32)).toBe(true);
+        expect(is_recent_path('\\\\server\\share\\before.csv', path.win32)).toBe(true);
+        // Absolute to path.win32, but relative to whichever drive is current.
+        expect(is_recent_path('\\Reports\\before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('/Reports/before.csv', path.win32)).toBe(false);
+        expect(is_recent_path('C:Reports\\before.csv', path.win32)).toBe(false);
+    });
+
+    it('still accepts a POSIX absolute path', () => {
+        expect(is_recent_path('/Users/a/before.csv', path.posix)).toBe(true);
     });
 });

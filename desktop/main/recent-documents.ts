@@ -70,8 +70,15 @@ function is_record(value: unknown): value is Record<string, unknown> {
  * resolved: the directory they were relative to was never recorded, and
  * guessing the current one is exactly the wrong-file outcome.
  */
-export function is_recent_path(value: unknown): value is string {
-    return typeof value === 'string' && value !== '' && path.isAbsolute(value);
+export function is_recent_path(
+    value: unknown,
+    path_api: Pick<typeof path, 'isAbsolute' | 'sep'> = path,
+): value is string {
+    if (typeof value !== 'string' || value === '' || !path_api.isAbsolute(value)) return false;
+    // Windows calls `\Reports\a.csv` absolute, but it is relative to the
+    // current drive, so it names a different file on another drive. Only a
+    // drive-qualified or UNC path names one file.
+    return path_api.sep !== '\\' || /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(value);
 }
 
 /** Parse one stored entry, or reject it. Anything unrecognized is dropped
