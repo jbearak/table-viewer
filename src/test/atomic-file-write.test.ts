@@ -182,6 +182,25 @@ describe('write_file_atomic', { timeout: 20_000 }, () => {
         expect(fs.readFileSync(file, 'utf8')).toBe('someone else, longer');
         expect(leftovers()).toEqual([]);
     });
+
+    it('refuses to replace a file another program rewrote at the same size with its mtime restored', async () => {
+        const file = path.join(dir, 'book.xlsx');
+        fs.writeFileSync(file, 'original');
+        // Whole seconds, so restoring the mtime is exact.
+        fs.utimesSync(file, 1_000_000, 1_000_000);
+        const access = fs.promises.access;
+        vi.spyOn(fs.promises, 'access').mockImplementation(async (...args: Parameters<typeof access>) => {
+            await access(...args);
+            fs.writeFileSync(file, 'ORIGINAL');
+            fs.utimesSync(file, 1_000_000, 1_000_000);
+        });
+
+        await expect(write_file_atomic(file, Buffer.from('new'))).rejects.toThrow('changed on disk');
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('ORIGINAL');
+        expect(leftovers()).toEqual([]);
+    });
+
     posix_only('refuses to save when the link is pointed at another file during the write', async () => {
         const first = path.join(dir, 'first.xlsx');
         const second = path.join(dir, 'second.xlsx');

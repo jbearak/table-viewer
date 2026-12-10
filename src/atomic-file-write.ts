@@ -31,7 +31,9 @@ function delay(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-interface Destination { readonly target: string; readonly stat: fs.Stats | null }
+/** Bigint stats: nanosecond times, so an edit that restores the mtime still
+ *  shows in the ctime, which no program can set. */
+interface Destination { readonly target: string; readonly stat: fs.BigIntStats | null }
 
 /**
  * Throw unless `file_path` still names what `resolve_destination` found, unchanged.
@@ -54,9 +56,9 @@ async function assert_destination_unchanged(file_path: string, destination: Dest
     } else {
         const { target, stat } = destination;
         const resolved = await fs.promises.realpath(file_path).catch(() => null);
-        const now = await fs.promises.stat(target).catch(() => null);
+        const now = await fs.promises.stat(target, { bigint: true }).catch(() => null);
         unchanged = resolved === target && now !== null && now.dev === stat.dev && now.ino === stat.ino
-            && now.size === stat.size && now.mtimeMs === stat.mtimeMs;
+            && now.size === stat.size && now.mtimeNs === stat.mtimeNs && now.ctimeNs === stat.ctimeNs;
     }
     if (!unchanged) throw new Error('The file changed on disk while it was being saved.');
 }
@@ -65,7 +67,7 @@ async function assert_destination_unchanged(file_path: string, destination: Dest
 async function resolve_destination(file_path: string): Promise<Destination> {
     try {
         const target = await fs.promises.realpath(file_path);
-        return { target, stat: await fs.promises.stat(target) };
+        return { target, stat: await fs.promises.stat(target, { bigint: true }) };
     } catch (error) {
         if (error_code(error) !== 'ENOENT') throw error;
     }
@@ -152,15 +154,15 @@ export async function write_file_atomic(
         if (!stat.isFile()) throw new Error('Not a regular file');
         // A rename would replace a read-only file the in-place write refuses.
         await fs.promises.access(target, fs.constants.W_OK);
-        if (stat.nlink > 1) {
+        if (stat.nlink > 1n) {
             return write_in_place(target, 'the file has other hard links');
         }
         const uid = process.getuid?.();
-        if (uid !== undefined && uid !== 0 && stat.uid !== uid) {
+        if (uid !== undefined && uid !== 0 && Number(stat.uid) !== uid) {
             return write_in_place(target, 'the file is owned by another user');
         }
     }
-    const mode = stat === null ? 0o600 : stat.mode & 0o7777;
+    const mode = stat === null ? 0o600 : Number(stat.mode) & 0o7777;
     const directory = path.dirname(target);
     // Fixed length, so a name near the filesystem's limit still has room.
     const temp = path.join(directory, `.tv-save-${randomBytes(8).toString('hex')}.tmp`);
@@ -182,7 +184,7 @@ export async function write_file_atomic(
             if (process.platform !== 'win32') {
                 await handle.chmod(mode);
                 // Keep the group (and, for root, the owner); best-effort.
-                if (stat !== null) await handle.chown(stat.uid, stat.gid).catch(() => {});
+                if (stat !== null) await handle.chown(Number(stat.uid), Number(stat.gid)).catch(() => {});
             }
             await handle.writeFile(content);
             await handle.sync();
