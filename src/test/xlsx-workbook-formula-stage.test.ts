@@ -271,6 +271,39 @@ describe('workbook formula stage: cell formulas', () => {
         }
     });
 
+    it('refuses a move that would lengthen a formula past Excel\'s 8,192 characters, and writes nothing', () => {
+        // 1,400 references to column A: moving A past Z makes each one a character longer.
+        const references = Array.from({ length: 1_400 }, (_, index) => `A${index + 2}`).join('+');
+        expect(references.length).toBeLessThanOrEqual(8_192);
+        const columns = 27;
+        for (const shared of [false, true]) {
+            const formula = shared
+                ? `<f t="shared" ref="B1:B2" si="0">${references}</f><v>0</v>`
+                : `<f>${references}</f><v>0</v>`;
+            const outcome = stage({
+                sheets: [
+                    {
+                        name: 'Data',
+                        xml: grid(2, columns, { B1: formula, ...(shared ? { B2: '<f t="shared" si="0"/><v>0</v>' } : {}) }),
+                        rows: 2,
+                        columns,
+                        columnLayout: (layout) => ok(move_columns(layout, [source_column(0)], 'end')),
+                    },
+                    {
+                        name: 'Report',
+                        xml: grid(0, 0, { A1: `<f>${references.replace(/A/g, 'Data!A').slice(0, 8_000).replace(/\+[^+]*$/, '')}</f><v>0</v>` }),
+                        rows: 1,
+                        columns: 1,
+                    },
+                ],
+            });
+            expect(outcome.parts).toEqual([]);
+            expect(outcome.refusals.length).toBeGreaterThan(0);
+            expect(outcome.refusals.every((refusal) => refusal.code === 'formula-too-long')).toBe(true);
+            expect(outcome.refusals[0].message).toContain('8,192-character limit');
+        }
+    });
+
     it('refuses a formula it cannot render, names its worksheet and cell, and writes nothing', () => {
         const outcome = stage({
             sheets: [
