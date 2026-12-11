@@ -1190,6 +1190,7 @@ function rekey_saved_row_provenance(
 function saved_row_cell_overlay(
     historical: PendingRowCell | undefined,
     persisted: PendingRowCell | undefined,
+    keep_move = false,
 ): CellOverlayState {
     const value = pending_cell_value(historical);
     const base = pending_cell_value(persisted);
@@ -1210,7 +1211,11 @@ function saved_row_cell_overlay(
             historical?.formulaAnchors ?? null,
             persisted?.formulaAnchors ?? null,
         );
-    const value_dimension_changed = value_changed || value_metadata_changed;
+    // A cut that a save wrote stays visible as a move, so Undo refuses it the
+    // way it refuses any saved cut (`plan_history_replay`): putting the value
+    // back would not retarget the formulas the save pointed at the destination.
+    const value_dimension_changed = value_changed || value_metadata_changed
+        || (keep_move && historical?.movedFrom !== undefined);
     if (!value_dimension_changed && !link_changed) return absent_overlay();
     if (value_dimension_changed && link_changed) {
         return combined_overlay(
@@ -1283,6 +1288,13 @@ function saved_row_cell_changes(
                     assignment.savedRow.cells[source_column],
                     assignment.worksheet,
                     assignments,
+                ),
+                // A gesture that changed this cell keeps its move, as an
+                // ordinary saved cell's history does; one that left it alone
+                // does not.
+                !structural_values_equal(
+                    delta.before?.cells[source_column],
+                    delta.after.cells[source_column],
                 ),
             );
         const cell = build_cell_history_delta({

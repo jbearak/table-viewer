@@ -286,16 +286,96 @@ function with_layout_change(
     }
 }
 
+/**
+ * Appended rows and tail removals being replayed, edited in place.
+ *
+ * A paste can append up to 10,000 rows, and each row is its own change (a tail
+ * removal once saved). Rebuilding and validating the whole worksheet's changes
+ * for every row made undoing such a paste quadratic, so consecutive row and
+ * removal changes edit this working copy and the result is validated once,
+ * when a layout change or the end of the plan needs it.
+ */
+interface WorkingRows {
+    readonly rows: PendingAppendedRow[];
+    readonly row_ids: Set<string>;
+    readonly templates: Map<string, PendingStructuralChanges['formatTemplates'][number]>;
+    /** How many working rows use each template. */
+    readonly template_uses: Map<string, number>;
+    readonly removals: PendingTailRemoval[];
+    readonly removal_ids: Set<string>;
+}
+
+function working_rows(changes: PendingStructuralChanges): WorkingRows {
+    const rows = [...pending_rows(changes)];
+    const removals = [...changes.tailRemovals];
+    const template_uses = new Map<string, number>();
+    for (const row of rows) {
+        template_uses.set(row.formatTemplateId, (template_uses.get(row.formatTemplateId) ?? 0) + 1);
+    }
+    return {
+        rows,
+        row_ids: new Set(rows.map((row) => row.id)),
+        templates: new Map(changes.formatTemplates.map((template) => [template.id, template])),
+        template_uses,
+        removals,
+        removal_ids: new Set(removals.map((removal) => removal.appendHistoryId)),
+    };
+}
+
+/** Where an entry sits in a working list; replay mostly touches the tail. */
+function working_index<T>(
+    entries: readonly T[],
+    ids: ReadonlySet<string>,
+    id: string,
+    id_of: (entry: T) => string,
+): number {
+    if (!ids.has(id)) return -1;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+        if (id_of(entries[index]) === id) return index;
+    }
+    return -1;
+}
+
+function row_id(row: PendingAppendedRow): string {
+    return row.id;
+}
+
+function removal_id(removal: PendingTailRemoval): string {
+    return removal.appendHistoryId;
+}
+
+/**
+ * Put `row` at `index` in the working copy, or false when the index is out of
+ * range or the row's template is unknown. Templates no row uses are dropped at
+ * each step, so one that goes unused and comes back moves to the end, as it
+ * did when every step was validated on its own.
+ */
 function with_row(
-    changes: PendingStructuralChanges,
+    working: WorkingRows,
     row: PendingAppendedRow | null,
     pending_row_id: string,
     index: number | null,
     templates: Extract<HistoryChange, { kind: 'rowAppend' }>['delta']['formatTemplates'],
-): PendingStructuralChanges | undefined {
-    const rows = [...pending_rows(changes)];
-    const current_index = rows.findIndex((candidate) => candidate.id === pending_row_id);
-    if (current_index >= 0) rows.splice(current_index, 1);
+): boolean {
+    const { rows } = working;
+    const current_index = working_index(rows, working.row_ids, pending_row_id, row_id);
+    const uses = working.template_uses;
+    const release = (template_id: string): void => {
+        const count = (uses.get(template_id) ?? 0) - 1;
+        if (count > 0) {
+            uses.set(template_id, count);
+            return;
+        }
+        uses.delete(template_id);
+        working.templates.delete(template_id);
+    };
+    // Released after the new row is counted, so a row replaced in place keeps
+    // its template where it is.
+    const replaced_template = current_index >= 0 ? rows[current_index].formatTemplateId : undefined;
+    if (current_index >= 0) {
+        rows.splice(current_index, 1);
+        working.row_ids.delete(pending_row_id);
+    }
     if (row !== null) {
         const resolved_index = index ?? (() => {
             const next = rows.findIndex(
@@ -303,51 +383,62 @@ function with_row(
             );
             return next < 0 ? rows.length : next;
         })();
-        if (resolved_index < 0 || resolved_index > rows.length) return undefined;
+        if (resolved_index < 0 || resolved_index > rows.length) return false;
         rows.splice(resolved_index, 0, row);
+        working.row_ids.add(row.id);
+        uses.set(row.formatTemplateId, (uses.get(row.formatTemplateId) ?? 0) + 1);
     }
-    const template_by_id = new Map(changes.formatTemplates.map((template) => [
-        template.id,
-        template,
-    ]));
-    for (const template of templates) template_by_id.set(template.id, template);
-    const used = new Set(rows.map((candidate) => candidate.formatTemplateId));
-    try {
-        return own_pending_structural_changes({
-            ...changes,
-            appendedRows: rows,
-            formatTemplates: [...template_by_id.values()].filter(
-                (template) => used.has(template.id),
-            ),
-        });
-    } catch {
-        return undefined;
+    if (replaced_template !== undefined) release(replaced_template);
+    for (const template of templates) {
+        if (uses.has(template.id)) working.templates.set(template.id, template);
     }
+    return row === null || working.templates.has(row.formatTemplateId);
 }
 
+/** Put `removal` at `index` in the working copy, or false when the index is out of range. */
 function with_removal(
-    changes: PendingStructuralChanges,
+    working: WorkingRows,
     removal: PendingTailRemoval | null,
     append_history_id: string,
     index: number | null,
-): PendingStructuralChanges | undefined {
-    const removals = [...changes.tailRemovals];
-    const current_index = removals.findIndex(
-        (candidate) => candidate.appendHistoryId === append_history_id,
-    );
-    if (current_index >= 0) removals.splice(current_index, 1);
+): boolean {
+    const { removals } = working;
+    const current_index = working_index(removals, working.removal_ids, append_history_id, removal_id);
+    if (current_index >= 0) {
+        removals.splice(current_index, 1);
+        working.removal_ids.delete(append_history_id);
+    }
     if (removal !== null) {
+        // Removals are kept in source order, and a saved paste's arrive in it.
+        const last = removals[removals.length - 1];
         const resolved_index = index ?? (() => {
+            if (last === undefined || last.sourceRow <= removal.sourceRow) return removals.length;
             const next = removals.findIndex(
                 (candidate) => candidate.sourceRow > removal.sourceRow,
             );
             return next < 0 ? removals.length : next;
         })();
-        if (resolved_index < 0 || resolved_index > removals.length) return undefined;
+        if (resolved_index < 0 || resolved_index > removals.length) return false;
         removals.splice(resolved_index, 0, removal);
+        working.removal_ids.add(removal.appendHistoryId);
     }
+    return true;
+}
+
+/** The validated changes a working copy describes, or undefined when they are invalid. */
+function settle_working_rows(
+    changes: PendingStructuralChanges,
+    working: WorkingRows,
+): PendingStructuralChanges | undefined {
     try {
-        return own_pending_structural_changes({ ...changes, tailRemovals: removals });
+        return own_pending_structural_changes({
+            ...changes,
+            appendedRows: working.rows,
+            formatTemplates: [...working.templates.values()].filter(
+                (template) => working.template_uses.has(template.id),
+            ),
+            tailRemovals: working.removals,
+        });
     } catch {
         return undefined;
     }
@@ -366,7 +457,17 @@ export function plan_pending_row_history_replay(
         worksheet: WorksheetTarget;
         expected: PendingStructuralChanges;
         current: PendingStructuralChanges;
+        working?: WorkingRows;
     }>();
+    // Fold a run of row changes back into `current`; false when it is invalid.
+    const settle = (state: { current: PendingStructuralChanges; working?: WorkingRows }): boolean => {
+        if (state.working === undefined) return true;
+        const next = settle_working_rows(state.current, state.working);
+        state.working = undefined;
+        if (next === undefined) return false;
+        state.current = next;
+        return true;
+    };
     for (const change of action_replay_changes(action, direction)) {
         if (!structural(change)) continue;
         const key = worksheet_target_key(change.delta.worksheet);
@@ -377,6 +478,9 @@ export function plan_pending_row_history_replay(
             state = { worksheet: change.delta.worksheet, expected: current, current };
             states.set(key, state);
         }
+        if (change.kind !== 'rowAppend' && change.kind !== 'tailRemoval' && !settle(state)) {
+            return { kind: 'refused', reason: 'conflict' };
+        }
         if (change.kind === 'rowAppend') {
             const expected = direction === 'undo' ? change.delta.after : change.delta.before;
             const desired = direction === 'undo' ? change.delta.before : change.delta.after;
@@ -386,10 +490,15 @@ export function plan_pending_row_history_replay(
             const desired_index = direction === 'undo'
                 ? change.delta.beforeIndex
                 : change.delta.afterIndex;
-            const index = pending_rows(state.current).findIndex(
-                (row) => row.id === change.delta.pendingRowId,
+            state.working ??= working_rows(state.current);
+            const working = state.working;
+            const index = working_index(
+                working.rows,
+                working.row_ids,
+                change.delta.pendingRowId,
+                row_id,
             );
-            const current = index < 0 ? null : pending_rows(state.current)[index];
+            const current = index < 0 ? null : working.rows[index];
             if (
                 !equal(
                     current === null ? null : without_row_height(current),
@@ -399,15 +508,13 @@ export function plan_pending_row_history_replay(
             ) {
                 return { kind: 'refused', reason: 'conflict' };
             }
-            const next = with_row(
-                state.current,
+            if (!with_row(
+                working,
                 desired === null || current === null ? desired : with_current_height(desired, current),
                 change.delta.pendingRowId,
                 desired_index,
                 change.delta.formatTemplates,
-            );
-            if (next === undefined) return { kind: 'refused', reason: 'conflict' };
-            state.current = next;
+            )) return { kind: 'refused', reason: 'conflict' };
             continue;
         }
         if (change.kind === 'rowLayout' || change.kind === 'columnLayout') {
@@ -433,10 +540,15 @@ export function plan_pending_row_history_replay(
         const desired_index = direction === 'undo'
             ? change.delta.beforeIndex
             : change.delta.afterIndex;
-        const index = state.current.tailRemovals.findIndex(
-            (removal) => removal.appendHistoryId === change.delta.appendHistoryId,
+        state.working ??= working_rows(state.current);
+        const working = state.working;
+        const index = working_index(
+            working.removals,
+            working.removal_ids,
+            change.delta.appendHistoryId,
+            removal_id,
         );
-        const current = index < 0 ? null : state.current.tailRemovals[index];
+        const current = index < 0 ? null : working.removals[index];
         if (
             !equal(current, expected)
             || (
@@ -447,14 +559,15 @@ export function plan_pending_row_history_replay(
         ) {
             return { kind: 'refused', reason: 'conflict' };
         }
-        const next = with_removal(
-            state.current,
+        if (!with_removal(
+            working,
             desired,
             change.delta.appendHistoryId,
             desired_index,
-        );
-        if (next === undefined) return { kind: 'refused', reason: 'conflict' };
-        state.current = next;
+        )) return { kind: 'refused', reason: 'conflict' };
+    }
+    for (const state of states.values()) {
+        if (!settle(state)) return { kind: 'refused', reason: 'conflict' };
     }
     return {
         kind: 'plan',
