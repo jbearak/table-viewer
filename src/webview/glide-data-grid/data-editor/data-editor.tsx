@@ -4053,13 +4053,18 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                             }
                             if (newVal !== undefined) {
                                 const target = cellData.clipboardData;
+                                // A matched cut writes the cells recorded at cut
+                                // time, so their literal mark is already verified;
+                                // the move itself is told by `movedFrom`.
                                 const copiedFrom = cutSources === undefined
                                     ? verifiedCopyOrigin(
                                         dataItem,
                                         target?.source ?? destinationSource,
                                         expectedOperation,
                                     )
-                                    : undefined;
+                                    : dataItem.copyMark?.literal === true
+                                        ? { literal: true as const }
+                                        : undefined;
                                 editList.push({
                                     ...newVal,
                                     ...(copiedFrom === undefined ? {} : { copiedFrom }),

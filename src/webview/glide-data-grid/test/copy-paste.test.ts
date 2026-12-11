@@ -1000,7 +1000,8 @@ describe("text copy record", () => {
         // A bare CR and a leading quote survive: nothing is parsed from text.
         const { text, html } = record([["=1+1", "a\rb"], ['"review', "Ready"]]);
         expect(html).not.toContain("data-tv-raw");
-        const cells = resolveTextCopy(html, text.replace(/\n/g, "\r\n"))!;
+        // A clipboard may rewrite line endings and add one at the end.
+        const cells = resolveTextCopy(html, `${text.replace(/\n/g, "\r\n")}\r\n`)!;
         expect(cells.map(row => row.map(cell => cell.rawValue))).toEqual([["=1+1", "a\rb"], ['"review', "Ready"]]);
         const token = currentClipboardOperationId();
         expect(cells[0][1].copyMark).toEqual({ operationId: token, literal: true });

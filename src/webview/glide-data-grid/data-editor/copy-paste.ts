@@ -105,7 +105,8 @@ interface TextCopyRecord {
 
 let currentTextCopy: TextCopyRecord | undefined;
 
-const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n");
+// Platform clipboards may rewrite line endings or add one at the end.
+const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n").replace(/\n$/, "");
 
 /**
  * Record a text copy as this window's latest copy, and give the HTML flavor

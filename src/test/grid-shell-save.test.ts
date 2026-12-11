@@ -1913,6 +1913,38 @@ describe('GridShell paste of a copied plain cell', () => {
 });
 
 describe('GridShell edit order and move provenance', () => {
+    it.each([
+        ['markup characters', 'Budget *draft* v2', undefined],
+        ['a formula-looking string', '=1+1', { runs: [{ text: '=1+1' }] }],
+    ])('moves a cut plain cell holding %s as its literal text', async (_kind, text, runs) => {
+        grid_mock.text_for_source_row = () => [text, 'Old', ''];
+        const store = create_edit_session_store({ session_id: 'session-1' });
+        await render_grid({
+            visible_to_source: [0, 1],
+            source_to_visible: [0, 1, undefined],
+            hidden_count: 1,
+        }, {
+            edit_session: store,
+            edit_syntax: 'markdown',
+        });
+
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([
+                { location: [0, 0], value: { kind: 'text', data: '' } },
+                {
+                    location: [1, 0],
+                    value: { kind: 'text', data: text },
+                    movedFrom: [0, 0],
+                    copiedFrom: { literal: true },
+                },
+            ], 'paste');
+        });
+
+        const destination = store.snapshot().get('0:1');
+        expect(destination).toMatchObject({ value: text, movedFrom: { row: 0, col: 0 } });
+        expect(destination?.valueRuns).toEqual(runs);
+    });
+
     it('gives a cut source and destination the same move order', async () => {
         const store = create_edit_session_store({ session_id: 'session-1' });
         await render_grid({
