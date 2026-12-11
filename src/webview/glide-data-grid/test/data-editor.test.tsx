@@ -14,6 +14,7 @@ import {
 import type { CustomCell, EditListItem, SizedGridColumn } from "../internal/data-grid/data-grid-types.js";
 import type { DataEditorRef } from "../data-editor/data-editor.js";
 import { assert } from "../common/support.js";
+import { recordTextCopy } from "../data-editor/copy-paste.js";
 import { vi, type Mock, expect, describe, test, beforeEach, afterEach } from "vitest";
 import type { GridKeyEventArgs } from "../internal/data-grid/event-args.js";
 
@@ -4307,6 +4308,119 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 copiedFrom: { literal: true },
             }),
         ]), "paste");
+    });
+
+    test("a cut of a cell holding a tab still moves", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: col === 1 && row === 2 ? "a\tb" : `${col}, ${row}`,
+            displayData: col === 1 && row === 2 ? "a\tb" : `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 100 },
+            },
+        });
+        const editSpy = vi.fn();
+        const errorSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+                onClipboardPasteError={errorSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        fireEvent.keyDown(canvas, { key: "ArrowRight", shiftKey: true });
+        const copied = new Map<string, string>();
+        fireEvent.cut(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob([copied.get(type)!], { type })),
+                }]),
+            },
+        });
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy.mock.calls.length + errorSpy.mock.calls.length).toBeGreaterThan(0));
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(editSpy).toHaveBeenCalledWith(expect.arrayContaining([
+            expect.objectContaining({
+                location: [1, 3],
+                value: expect.objectContaining({ data: "a\tb" }),
+                movedFrom: [1, 2],
+            }),
+        ]), "paste");
+    });
+
+    test("a copy made while the clipboard is read still vouches for itself", async () => {
+        const editSpy = vi.fn(() => true);
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor {...basicProps} onPaste={true} onCellsEdited={editSpy} />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        Object.assign(navigator, {
+            clipboard: {
+                // The copy lands after the paste read the token, before the
+                // clipboard read returns, and the clipboard is that copy.
+                read: vi.fn(async () => {
+                    const text = "Budget *draft* v2";
+                    const html = recordTextCopy(
+                        text,
+                        "elsewhere",
+                        [[text]],
+                        [{ displayRow: 0 }],
+                        [{ displayColumn: 0 }],
+                        Uint8Array.from([1]),
+                    );
+                    return [{
+                        types: ["text/html", "text/plain"],
+                        getType: vi.fn(async (type: string) =>
+                            new Blob([type === "text/html" ? html : text], { type })),
+                    }];
+                }),
+            },
+        });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
+            location: [1, 3],
+            copiedFrom: { literal: true },
+        })], "paste");
     });
 
     test("a cut pasted back onto its own cell, or onto a cell reading the same, still moves", async () => {

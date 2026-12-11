@@ -71,6 +71,7 @@ import {
     beginClipboardOperation,
     currentClipboardOperationId,
     resolveTextCopy,
+    ownCopyCells,
     type ClipboardAction,
     type CopyBuffer,
     type CutSourceIdentity,
@@ -3864,8 +3865,11 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 let expectedOperation: string | undefined;
                 // The host's own text copy, exactly, when the clipboard is it.
                 const fromClipboard = (html: string | undefined, plain: string | undefined) => {
-                    data = resolveTextCopy(html, plain)
-                        ?? (html === undefined ? undefined : decodeHTML(html));
+                    const own = resolveTextCopy(html, plain);
+                    // A match is the record that is current now; a copy made
+                    // since the token was read would have replaced it.
+                    if (own !== undefined) expectedOperation = currentClipboardOperationId();
+                    data = own ?? (html === undefined ? undefined : decodeHTML(html));
                     if (data === undefined) text = plain;
                 };
 
@@ -4297,9 +4301,10 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 if (operationId === undefined
                     || pendingClipboardOperationIdRef.current !== operationId) return;
                 if (action === "cut") {
-                    pendingCutCellsRef.current = decodeHTML(getCopyBufferContents(
-                        cells, columnIndexes, action, operationId,
-                    ).textHtml);
+                    // The cut's own cells, exactly, from the record the copy
+                    // made, as its paste reads them.
+                    const { textHtml } = getCopyBufferContents(cells, columnIndexes, action, operationId);
+                    pendingCutCellsRef.current = ownCopyCells(operationId) ?? decodeHTML(textHtml);
                 }
                 if (!copyHeaders || action === "cut") {
                     copyToClipboard(cells, columnIndexes, e, action, operationId);

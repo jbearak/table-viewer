@@ -181,6 +181,12 @@ function recordBufferCopy(operationId: string, text: string, buffer: CopyBuffer)
     };
 }
 
+/** The cells of the latest own copy, when `operationId` is still its token. */
+export function ownCopyCells(operationId: string): CopyBuffer | undefined {
+    const record = currentTextCopy;
+    return record?.operationId === operationId ? record.cells() : undefined;
+}
+
 /**
  * The cells of the host's latest text copy, when this clipboard is that copy:
  * its HTML names the copy's token and its plain text is the copied text.
@@ -683,8 +689,9 @@ export interface CutSourceCell {
 // still matches its own source cells; the move then writes the cut's own
 // cells, not the clipboard's copy of them.
 function cutComparableValue(value: CellBuffer["rawValue"] | CellBuffer["formatted"] | undefined): string | undefined {
+    // The HTML flavor also writes a tab as four spaces.
     return JSON.stringify(value, (_key, item: unknown) =>
-        typeof item === "string" ? item.replace(/\r\n?/g, "\n") : item);
+        typeof item === "string" ? item.replace(/\r\n?/g, "\n").replace(/\t/g, "    ") : item);
 }
 
 export function cutSourceCells(
