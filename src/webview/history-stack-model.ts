@@ -1289,10 +1289,12 @@ function saved_row_cell_changes(
                     assignment.worksheet,
                     assignments,
                 ),
-                // Only the gesture that made the move keeps it.
+                // A gesture that changed this cell keeps its move, as an
+                // ordinary saved cell's history does; one that left it alone
+                // does not.
                 !structural_values_equal(
-                    delta.before?.cells[source_column]?.movedFrom,
-                    delta.after.cells[source_column]?.movedFrom,
+                    delta.before?.cells[source_column],
+                    delta.after.cells[source_column],
                 ),
             );
         const cell = build_cell_history_delta({

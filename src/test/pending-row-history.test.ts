@@ -535,6 +535,78 @@ describe('pending-row history planning', () => {
         expect(columns(cut_saved.redoStack.at(-1))).toEqual([1]);
     });
 
+    it('refuses to undo an edit to a saved cut destination in an appended row', () => {
+        // Undoing the edit would restore the move as live, and then undoing
+        // the cut would pass the saved-cut check.
+        const blank = row('a', 1);
+        const movedFrom = {
+            row: 1,
+            col: 0,
+            order: 2,
+            rowIdentity: { kind: 'source' as const, sourceRow: 1 },
+        };
+        const cut: PendingAppendedRow = {
+            ...blank,
+            cells: { 0: { value: '10', valueEditOrder: 2, movedFrom } },
+        };
+        const edited: PendingAppendedRow = {
+            ...blank,
+            cells: { 0: { value: '11', valueEditOrder: 3, movedFrom } },
+        };
+        const history = rekey_saved_appended_row_history(record_actions([
+            { label: 'Append row', changes: [row_change('a', null, blank, null, 0)] },
+            { label: 'Move cell', changes: [row_change('a', blank, cut, 0, 0)] },
+            { label: 'Edit cell', changes: [row_change('a', cut, edited, 0, 0)] },
+        ]), [{
+            worksheet,
+            pendingRowId: 'a',
+            sourceRow: 2,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: edited.cells, format: template.format },
+        }]);
+        const edit = history.undoStack.at(-1);
+        expect(edit?.action.label).toBe('Edit cell');
+        expect(plan_history_replay(edit!.action, 'undo', () => ({
+            overlay: absent_overlay(),
+            persisted: history_value('11'),
+        }))).toMatchObject({ kind: 'refused', reason: 'conflict', sourceRow: 2, sourceColumn: 0 });
+    });
+
+    it('moves a template that goes unused and comes back to the end', () => {
+        const first = { id: 'first', format: { kind: 'none' as const } };
+        const second = { id: 'second', format: { kind: 'none' as const } };
+        const using = (id: string, createdOrder: number, template_id: string): PendingAppendedRow => ({
+            id,
+            cells: {},
+            formatTemplateId: template_id,
+            createdOrder,
+        });
+        const a = using('a', 1, first.id);
+        const b = using('b', 2, second.id);
+        const c = using('c', 3, first.id);
+        const change = (
+            id: string,
+            before: PendingAppendedRow | null,
+            after: PendingAppendedRow | null,
+            beforeIndex: number | null,
+            afterIndex: number | null,
+        ): HistoryChange => ({
+            kind: 'rowAppend',
+            delta: { worksheet, pendingRowId: id, before, after, beforeIndex, afterIndex, formatTemplates: [first, second] },
+        });
+        const current = own_pending_structural_changes({
+            formatTemplates: [first, second],
+            appendedRows: [a, b],
+        });
+        const result = plan_pending_row_history_replay({
+            label: 'Swap rows',
+            changes: [change('a', a, null, 0, null), change('c', null, c, null, 1)],
+        }, 'redo', () => current);
+        if (result.kind !== 'plan') throw new Error(`Expected a plan, got ${result.kind}`);
+        expect(result.plans[0].next.formatTemplates.map((template) => template.id))
+            .toEqual(['second', 'first']);
+    });
+
     it('replays one row changed twice in one gesture', () => {
         const a = row('a', 1, 'one');
         const b = row('a', 1, 'two');

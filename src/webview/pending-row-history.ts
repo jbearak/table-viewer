@@ -299,6 +299,8 @@ interface WorkingRows {
     readonly rows: PendingAppendedRow[];
     readonly row_ids: Set<string>;
     readonly templates: Map<string, PendingStructuralChanges['formatTemplates'][number]>;
+    /** How many working rows use each template. */
+    readonly template_uses: Map<string, number>;
     readonly removals: PendingTailRemoval[];
     readonly removal_ids: Set<string>;
 }
@@ -306,10 +308,15 @@ interface WorkingRows {
 function working_rows(changes: PendingStructuralChanges): WorkingRows {
     const rows = [...pending_rows(changes)];
     const removals = [...changes.tailRemovals];
+    const template_uses = new Map<string, number>();
+    for (const row of rows) {
+        template_uses.set(row.formatTemplateId, (template_uses.get(row.formatTemplateId) ?? 0) + 1);
+    }
     return {
         rows,
         row_ids: new Set(rows.map((row) => row.id)),
         templates: new Map(changes.formatTemplates.map((template) => [template.id, template])),
+        template_uses,
         removals,
         removal_ids: new Set(removals.map((removal) => removal.appendHistoryId)),
     };
@@ -337,7 +344,12 @@ function removal_id(removal: PendingTailRemoval): string {
     return removal.appendHistoryId;
 }
 
-/** Put `row` at `index` in the working copy, or false when the index is out of range. */
+/**
+ * Put `row` at `index` in the working copy, or false when the index is out of
+ * range or the row's template is unknown. Templates no row uses are dropped at
+ * each step, so one that goes unused and comes back moves to the end, as it
+ * did when every step was validated on its own.
+ */
 function with_row(
     working: WorkingRows,
     row: PendingAppendedRow | null,
@@ -347,7 +359,18 @@ function with_row(
 ): boolean {
     const { rows } = working;
     const current_index = working_index(rows, working.row_ids, pending_row_id, row_id);
+    const uses = working.template_uses;
+    const release = (template_id: string): void => {
+        const count = (uses.get(template_id) ?? 0) - 1;
+        if (count > 0) {
+            uses.set(template_id, count);
+            return;
+        }
+        uses.delete(template_id);
+        working.templates.delete(template_id);
+    };
     if (current_index >= 0) {
+        release(rows[current_index].formatTemplateId);
         rows.splice(current_index, 1);
         working.row_ids.delete(pending_row_id);
     }
@@ -361,9 +384,12 @@ function with_row(
         if (resolved_index < 0 || resolved_index > rows.length) return false;
         rows.splice(resolved_index, 0, row);
         working.row_ids.add(row.id);
+        uses.set(row.formatTemplateId, (uses.get(row.formatTemplateId) ?? 0) + 1);
     }
-    for (const template of templates) working.templates.set(template.id, template);
-    return true;
+    for (const template of templates) {
+        if (uses.has(template.id)) working.templates.set(template.id, template);
+    }
+    return row === null || working.templates.has(row.formatTemplateId);
 }
 
 /** Put `removal` at `index` in the working copy, or false when the index is out of range. */
@@ -380,7 +406,10 @@ function with_removal(
         working.removal_ids.delete(append_history_id);
     }
     if (removal !== null) {
+        // Removals are kept in source order, and a saved paste's arrive in it.
+        const last = removals[removals.length - 1];
         const resolved_index = index ?? (() => {
+            if (last === undefined || last.sourceRow <= removal.sourceRow) return removals.length;
             const next = removals.findIndex(
                 (candidate) => candidate.sourceRow > removal.sourceRow,
             );
@@ -398,13 +427,12 @@ function settle_working_rows(
     changes: PendingStructuralChanges,
     working: WorkingRows,
 ): PendingStructuralChanges | undefined {
-    const used = new Set(working.rows.map((candidate) => candidate.formatTemplateId));
     try {
         return own_pending_structural_changes({
             ...changes,
             appendedRows: working.rows,
             formatTemplates: [...working.templates.values()].filter(
-                (template) => used.has(template.id),
+                (template) => working.template_uses.has(template.id),
             ),
             tailRemovals: working.removals,
         });
