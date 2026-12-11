@@ -11,6 +11,7 @@ import type {
     CsvSaveOperation,
     PerFileState,
 } from '../types';
+import type { RichText } from '../cell-content';
 import { decode_stored_per_file_state } from '../types';
 import { CompactSelection } from '../webview/glide-data-grid';
 import { webview_formula_workbook } from '../webview/formula-anchor-model';
@@ -902,6 +903,47 @@ describe('GridShell CSV save', () => {
                 observedBase: { value: 'base' },
             },
         });
+    });
+
+    it.each([
+        ['formatted text', 'bold x', { runs: [{ text: 'bold', style: { bold: true } }, { text: ' x' }] }],
+        // Plain runs keep a formula-looking string text; a reload reads no runs.
+        ['a literal formula-looking string', '=1+1', { runs: [{ text: '=1+1' }] }],
+    ] as [string, string, RichText][])('clears a saved cell holding %s observed before its success terminal', async (_kind, value, runs) => {
+        // The loaded page still shows the cell as it was before the save, so
+        // the in-flight save's value is the persisted side until the reload.
+        // That side includes the save's runs, or the observation records an
+        // unformatted file side that never matches what the save wrote.
+        const operation: CsvSaveOperation = {
+            editSessionId: 'session-1',
+            saveRequestId: 'formatted',
+            worksheets: [{
+                sheetIndex: 0,
+                edits: { '0:0': value },
+                dirtyEdits: {
+                    '0:0': { value, base: 'base', valueRuns: runs, formattingKnown: true },
+                },
+            }],
+        };
+        const edit_session = create_edit_session_store(
+            { session_id: 'session-1' },
+            operation.worksheets[0].dirtyEdits,
+        );
+        const { editing_ref } = await render_grid(undefined, {
+            save_lifecycle: { revision: 4, state: 'active', operation },
+            edit_session,
+            edit_syntax: 'markdown',
+        });
+
+        await act(async () => {
+            window.dispatchEvent(new MessageEvent('message', { data: {
+                type: 'saveResult',
+                success: true,
+                lifecycle: { revision: 5, state: 'succeeded', operation },
+            } }));
+        });
+        expect(Object.fromEntries(edit_session.snapshot())).toEqual({});
+        expect(editing_ref.current!.has_uncommitted_changes()).toBe(false);
     });
 
     it('adopts a host-observed base and includes it in the retry payload', async () => {
