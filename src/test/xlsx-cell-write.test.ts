@@ -2584,12 +2584,14 @@ describe('write_xlsx_cell_edits', () => {
         }];
         expect(() => write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 1 })))
             .toThrow(/B2 on "People" holds a picture/);
-        // A cut from another cell, or pasting back onto the same cell, still saves.
-        expect(() => write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 0 }))).not.toThrow();
+        // Rewriting the cell would drop the picture even when pasted back onto it.
         expect(() => write_xlsx_workbook_cell_edits(pictured, [{
             sheetIndex: 0,
             edits: [{ row: 1, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } }],
-        }])).not.toThrow();
+        }])).toThrow(/B2 on "People" holds a picture/);
+        // A cut from another cell still saves, and leaves the picture alone.
+        const other = write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 0 }));
+        expect(part(other, '/xl/worksheets/sheet1.xml')!.toString('utf8')).toContain('<c r="B2" t="e" vm="1">');
     });
 
     it('applies chained moves in order and respects explicit formula edit order', async () => {

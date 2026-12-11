@@ -1496,8 +1496,9 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             );
+            // Pasted back onto its own cell, the rewrite still drops the
+            // metadata, so that is refused too.
             for (const move of sheet_moves) {
-                if (move.sourceRow === move.destinationRow && move.sourceColumn === move.destinationColumn) continue;
                 if (!pictured.has(`${move.sourceRow}:${move.sourceColumn}`)) continue;
                 throw new Error(
                     `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
