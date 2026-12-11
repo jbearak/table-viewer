@@ -41,13 +41,32 @@ function to_vscode_uri(resource: ResourceUriLike): vscode.Uri {
     });
 }
 
+/**
+ * Only regular files are tables. A local FIFO or device (a repository can ship
+ * one, or a symlink to one, with a `.csv` name) never finishes reading: VS
+ * Code's readFile blocks on a FIFO for good and grows /dev/zero until the
+ * extension host runs out of memory. VS Code's stat reports neither as a
+ * File, so both the stat and every read check it first, as the desktop port
+ * does (desktop/main/desktop-host-ports.ts). Other schemes are left to their
+ * providers.
+ */
+async function stat_regular_file(uri: vscode.Uri): Promise<vscode.FileStat> {
+    const stat = await vscode.workspace.fs.stat(uri);
+    if (uri.scheme === 'file' && (stat.type & vscode.FileType.File) === 0) {
+        throw new Error('Not a regular file');
+    }
+    return stat;
+}
+
 export const vscode_file_system_port: FileSystemPort = {
     async stat(resource) {
-        const stat = await vscode.workspace.fs.stat(to_vscode_uri(resource));
+        const stat = await stat_regular_file(to_vscode_uri(resource));
         return { size: stat.size, mtime: stat.mtime };
     },
-    read_file(resource) {
-        return Promise.resolve(vscode.workspace.fs.readFile(to_vscode_uri(resource)));
+    async read_file(resource) {
+        const uri = to_vscode_uri(resource);
+        await stat_regular_file(uri);
+        return vscode.workspace.fs.readFile(uri);
     },
     async write_file(resource, content) {
         const uri = to_vscode_uri(resource);

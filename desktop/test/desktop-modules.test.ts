@@ -70,6 +70,7 @@ import {
     WINDOWS_FILE_ASSOCIATIONS,
     portable_file_association_commands,
     register_portable_file_associations,
+    registry_executable,
 } from '../main/windows-file-associations';
 
 describe('portable Windows file associations', () => {
@@ -208,6 +209,15 @@ describe('portable Windows file associations', () => {
 
         expect(result).toBe(false);
         expect(seen).toHaveLength(SUPPORTED_FILE_EXTENSIONS.length * 4);
+    });
+
+    it('runs reg.exe by absolute path, never from the working directory', () => {
+        expect(registry_executable({ SystemRoot: 'D:\\Win' })).toBe('D:\\Win\\System32\\reg.exe');
+        expect(registry_executable({ SYSTEMROOT: 'C:\\Windows' })).toBe('C:\\Windows\\System32\\reg.exe');
+        // Missing, relative or drive-relative roots fall back to the default.
+        for (const SystemRoot of [undefined, '', 'Windows', '.\\', '\\Windows', 'C:Windows']) {
+            expect(registry_executable({ SystemRoot })).toBe('C:\\Windows\\System32\\reg.exe');
+        }
     });
 });
 

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import * as path from 'node:path';
 import { TABLE_FILE_EXTENSIONS, TABLE_FORMATS } from '../../src/table-format';
 
 export const WINDOWS_FILE_ASSOCIATIONS = TABLE_FORMATS.map(
@@ -55,9 +56,32 @@ export function portable_file_association_commands(
     return commands;
 }
 
+/**
+ * The absolute path of Windows' own `reg.exe`.
+ *
+ * A bare `reg.exe` is unsafe: libuv, like `CreateProcess`, tries the working
+ * directory before `PATH`, and a launch by file association can start this app in
+ * the opened file's folder. A `reg.exe` shipped next to a `.csv` would then run
+ * on every start (see git-executable.ts for the same rule for `git`). Only a
+ * `SystemRoot` with a drive letter or UNC prefix is used, so the lookup can't
+ * fall back to the working directory or its drive.
+ */
+export function registry_executable(
+    env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+    let system_root: string | undefined;
+    for (const [name, value] of Object.entries(env)) {
+        if (name.toUpperCase() === 'SYSTEMROOT') system_root = value?.trim();
+    }
+    const root = system_root && /^(?:[a-zA-Z]:[\\/]|[\\/]{2}[^\\/])/u.test(system_root)
+        ? system_root
+        : 'C:\\Windows';
+    return path.win32.join(root, 'System32', 'reg.exe');
+}
+
 function run_registry_command(args: readonly string[]): Promise<void> {
     return new Promise((resolve, reject) => {
-        execFile('reg.exe', [...args], { windowsHide: true }, (error) => {
+        execFile(registry_executable(), [...args], { windowsHide: true }, (error) => {
             if (error) reject(error);
             else resolve();
         });
