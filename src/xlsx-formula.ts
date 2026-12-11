@@ -1903,8 +1903,9 @@ export function translate_a1_formula(
         }
 
         // An unquoted worksheet name that looks like a cell (`Q1!A2`,
-        // `FY2024!B3`, `Q1:Q4!B2`) names a sheet, which never moves.
-        const sheet_end = unquoted_3d_prefix_at(formula, index)?.end
+        // `FY2024!B3`, `Q1:Q4!B2`) names a sheet, which never moves. Right
+        // after a `!` it is a cell, as in `Q1!A1:Q1!B2`.
+        const sheet_end = formula[index - 1] === '!' ? undefined : unquoted_3d_prefix_at(formula, index)?.end
             ?? (() => {
                 const prefix = sheet_prefix_at(formula, index).prefix;
                 return prefix === undefined ? undefined : index + prefix.length;

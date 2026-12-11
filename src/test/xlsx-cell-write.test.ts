@@ -671,14 +671,14 @@ describe('apply_cell_edits', () => {
                 doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
                 [{ row: 0, col: 1, value }],
                 OPTS,
-            ), value).toThrow('The formula in B1 has an unclosed parenthesis, bracket or quote');
+            ), value).toThrow('The formula in B1 has an unmatched parenthesis, brace, bracket or quote');
         }
         // A grouped formula's source is checked too.
         expect(() => apply_cell_edits(
             doc('<row r="1"><c r="A1"><f t="array" ref="A1">SUM(B1:B2)</f><v>3</v></c></row>'),
             [{ row: 0, col: 0, value: '=SUM(B1:B2', preserve_formula_group: true }],
             OPTS,
-        )).toThrow('The formula in A1 has an unclosed parenthesis, bracket or quote');
+        )).toThrow('The formula in A1 has an unmatched parenthesis, brace, bracket or quote');
     });
 
     it('still writes balanced formulas with strings, quoted names, structured references and arrays', () => {

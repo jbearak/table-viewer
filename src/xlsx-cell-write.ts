@@ -397,7 +397,7 @@ function existing_date_serial(
 function assert_formula_delimiters_balanced(value: string, ref: string): void {
     if (formula_delimiters_balanced(value.slice(1))) return;
     throw new Error(
-        `The formula in ${ref} has an unclosed parenthesis, bracket or quote, so Excel couldn't open the saved file. `
+        `The formula in ${ref} has an unmatched parenthesis, brace, bracket or quote, so Excel couldn't open the saved file. `
         + 'Fix or clear the formula, then save again.',
     );
 }
