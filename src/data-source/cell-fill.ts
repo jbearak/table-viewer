@@ -201,6 +201,7 @@ function render_cell(cell: CellData): RenderedCell {
     if (cell.xlsxIsoDate) rendered.xlsxIsoDate = true;
     if (cell.richText) rendered.richText = cell.richText;
     if (cell.hyperlink) rendered.hyperlink = cell.hyperlink;
+    if (cell.hyperlinkRangeOffset) rendered.hyperlinkRangeOffset = cell.hyperlinkRangeOffset;
     return rendered;
 }
 

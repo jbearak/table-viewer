@@ -226,6 +226,20 @@ describe('a cut moves its cell\'s hyperlink at Save', () => {
         expect(hyperlinks(saved)).toEqual(['<x:hyperlink ref=\'C3\' location="S!A1"/>']);
     });
 
+    it.each([true, false])('uses the last covering link for preview and Save (range last: %s)', async rangeLast => {
+        const single = '<hyperlink ref="A1" location="Sheet2!B1"/>';
+        const range = '<hyperlink ref="A1:A2" location="Sheet2!A2"/>';
+        const bytes = workbook({ A1: 'site', A2: 'other' }, rangeLast ? single + range : range + single);
+        const source = await build_source_from_buffer(bytes, 'links.xlsx', { excelHeaderOverrides: { S: 'off' } });
+        const read = () => source.read_rows(0, 0, 1).rows[0][0];
+        const preview = replay_grid_links({}, [{ sheetIndex: 0, sourceRow: 0, sourceColumn: 0,
+            destinationRow: 0, destinationColumn: 1 }], 0, 2, read, source.meta().sheets[0].hyperlinkRanges);
+        const saved = save(bytes, cut_edits({ A1: 'site' }, [{ from: 'A1', to: 'B1', order: 1 }]));
+        const expected = { kind: 'internal', location: rangeLast ? 'Sheet2!A2' : 'Sheet2!B1' };
+        expect((await reopened(saved)).B1.link).toEqual(expected);
+        expect(preview.get('0:1')).toEqual(expected);
+    });
+
     it('projects a ranged link onto the cut destination before Save without expanding it', async () => {
         const bytes = workbook({ A1: 'Label', A2: 'site', B2: 'other' },
             '<hyperlink ref="$A$1:$A$1048576" r:id="rId1" tooltip="Visit"/>',
@@ -481,6 +495,18 @@ describe('a cut moves its cell\'s hyperlink at Save', () => {
         const over = workbook({ A2: 'x' }, ranged.repeat(32_765));
         expect(() => save(over, cut_edits({ A2: 'x' }, [{ from: 'A2', to: 'B2', order: 1 }])))
             .toThrow('Can\'t save: this worksheet would have more than 65,530 links.');
+    });
+
+    it('rejects duplicate link sections before removing a row even without cuts', () => {
+        const bytes = workbook(
+            { A1: 'head', A2: 'gone' },
+            '<hyperlink ref="A1" location="Sheet2!A1"/>',
+            undefined,
+            '<hyperlinks><hyperlink ref="A2" location="Sheet2!A2"/></hyperlinks>',
+        );
+        expect(() => save(bytes, [], undefined, {
+            row_changes: { sourceRowCount: 2, removeRows: [1], appendRows: [] },
+        })).toThrow(/more than one list of links/);
     });
 
     it('takes removed tail rows out of every link, ranged ones too, before moving links', () => {

@@ -895,13 +895,11 @@ export function replay_worksheet_links(
     const sections = direct_child_elements(source, markup.root.element).filter((candidate) =>
         local_name(candidate.name) === 'hyperlinks'
         && is_spreadsheet_element(source, candidate, markup.rootScope, markup.implicitNamespace));
-    // The reader shows the first list's links; Excel's reading of a second is
-    // unknown, so a cut can't tell which link it moves.
-    if (sections.length > 1 && moves.length > 0) {
+    // Updating only the first list could leave links on moved or deleted cells.
+    if (sections.length > 1) {
         throw new Error(
-            `Can't save this cut: worksheet${replay.sheet_name === undefined ? '' : ` "${replay.sheet_name}"`}`
-            + ' has more than one list of links, so Table Viewer can\'t tell which link a cell has. '
-            + 'Undo the cut, or move the cells in Excel.',
+            `Can't save: worksheet${replay.sheet_name === undefined ? '' : ` "${replay.sheet_name}"`}`
+            + ' has more than one list of links. Repair the worksheet in Excel before saving these changes.',
         );
     }
     const section = sections[0];

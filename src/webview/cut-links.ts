@@ -1,20 +1,23 @@
 import { cell_key } from '../cell-key';
-import type { CellHyperlink } from '../cell-content';
+import type { CellHyperlink, RichCellFields } from '../cell-content';
 import type { SheetMeta } from '../data-source/interface';
 import { covers, replay_cell_links } from '../cut-link-replay';
 import type { XlsxFormulaCellMove } from '../xlsx-formula';
 
 export type CutLink = CellHyperlink | null | 'unknown';
-type ReadCell = (row: number, column: number) => { readonly hyperlink?: CellHyperlink } | null | undefined;
+type ReadCell = (row: number, column: number) => Pick<RichCellFields, 'hyperlink' | 'hyperlinkRangeOffset'> | null | undefined;
 
 function loaded_link(read: ReadCell, row: number, column: number, ranges: SheetMeta['hyperlinkRanges'] = []): CutLink {
     const cell = read(row, column);
-    if (cell?.hyperlink) return cell.hyperlink;
-    for (let i = ranges.length - 1; i >= 0; i--) {
+    if (cell === undefined) return 'unknown';
+    // Save moves the last element covering the source. Only later ranges
+    // can supersede the cell's own link.
+    const offset = cell?.hyperlinkRangeOffset ?? 0;
+    for (let i = ranges.length - 1; i >= offset; i--) {
         const range = ranges[i];
         if (covers(range, row, column)) return range.link;
     }
-    return cell === undefined ? 'unknown' : null;
+    return cell?.hyperlink ?? null;
 }
 
 // The edit store survives sheet switches. Keep these display hints out of drafts

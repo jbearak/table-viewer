@@ -57,6 +57,8 @@ export interface RichCellFields {
     richText?: RichText;
     /** The cell's hyperlink (Excel: at most one per cell). */
     hyperlink?: CellHyperlink;
+    /** Number of worksheet range links preceding this cell's link in XML order. */
+    hyperlinkRangeOffset?: number;
 }
 
 const STYLE_KEYS = ['bold', 'italic', 'underline', 'strikethrough'] as const;

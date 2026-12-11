@@ -1231,10 +1231,8 @@ function parse_worksheet_core(
             }
             const { row, col } = cell_ref;
             const key = `${row}:${col}`;
-            const existing = cells.get(key);
-            if (existing) {
-                existing.hyperlink = hyperlink;
-            } else {
+            let cell = cells.get(key);
+            if (!cell) {
                 // Same in-progress ceiling as the cell loop above — hyperlink
                 // refs are attacker-controlled and must not bypass it.
                 if (cells.size >= MAX_WORKBOOK_CELLS) {
@@ -1245,13 +1243,15 @@ function parse_worksheet_core(
                 // The optional display attribute is the link's text when the
                 // cell has no value of its own.
                 const display = scanned_link.display;
-                const cell: CellData = display !== null && display !== ''
-                    ? { raw: display, formatted: display, bold: false, italic: false, hyperlink }
-                    : { raw: null, formatted: '', bold: false, italic: false, hyperlink };
+                cell = display !== null && display !== ''
+                    ? { raw: display, formatted: display, bold: false, italic: false }
+                    : { raw: null, formatted: '', bold: false, italic: false };
                 cells.set(key, cell);
                 if (row + 1 > max_row) max_row = row + 1;
                 if (col + 1 > max_col) max_col = col + 1;
             }
+            cell.hyperlink = hyperlink;
+            if (hyperlinkRanges.length) cell.hyperlinkRangeOffset = hyperlinkRanges.length;
     }
 
     const sorted_formula_cells: number[] = [];

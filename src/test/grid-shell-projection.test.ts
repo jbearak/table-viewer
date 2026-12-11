@@ -9178,6 +9178,47 @@ describe('GridShell cut hyperlinks', () => {
         expect(painted()).toEqual(link);
     });
 
+    it.each(['site', ''])('removes the moved link in an appended row with text %j', async text => {
+        const pending = create_pending_row_store({ session_id: 'cut' });
+        pending.append_rows('cut', ['new'], { id: 'plain', format: { kind: 'none' } }, 1);
+        grid_mock.get_row.mockImplementation(() => [
+            { raw: text, formatted: text, bold: false, italic: false, hyperlink: link },
+        ] as any);
+        const initial = props({
+            editing_session_held: true, csv_editable: true, edit_syntax: 'markdown',
+            edit_session_id: 'cut', pending_row_store: pending,
+            edit_session: create_edit_session_store({ session_id: 'cut' }),
+        });
+        const GridShell = await render_grid(initial);
+        const paste = grid_mock.props!.onCellsEdited as (items: unknown[], source: string) => unknown;
+        await act(async () => {
+            expect(paste([
+                { location: [1, 1], value: { kind: 'text', data: text }, movedFrom: [0, 0] },
+                { location: [0, 0], value: { kind: 'text', data: '' } },
+            ], 'paste')).toBe(true);
+        });
+        const destination = () => pending.snapshot().appendedRows[0].cells[2];
+        const move = destination()!.movedFrom!;
+        await act(async () => root!.render(React.createElement(GridShell, {
+            ...initial,
+            cell_moves: [{ sheetIndex: 0, order: move.order, sourceRow: 0, sourceColumn: 0,
+                destinationRow: 1, destinationColumn: 2 }],
+        })));
+        const menu = grid_mock.props!.onCellContextMenu as
+            (cell: [number, number], event: Record<string, unknown>) => void;
+        await act(async () => menu([1, 1], {
+            preventDefault: vi.fn(), bounds: { x: 0, y: 0, width: 40, height: 24 },
+            localEventX: 10, localEventY: 10,
+        }));
+        await act(async () => find_button((label) => label.startsWith('Edit hyperlink'))!.click());
+        expect((field('hyperlink-target') as HTMLInputElement).value).toBe(link.target);
+        await act(async () => button('Remove link').click());
+        expect(destination()).toMatchObject({ value: text, movedFrom: move, link: null });
+        const painted = (grid_mock.props!.getCellContent as
+            (cell: [number, number]) => { data: { hyperlink?: typeof link } })([1, 1]);
+        expect(painted.data.hyperlink).toBeUndefined();
+    });
+
     it('paints the original link on the destination and allows its removal before Save', async () => {
         const { store, painted } = await cut();
         expect(store.get('0:2')?.link).toBeUndefined();
