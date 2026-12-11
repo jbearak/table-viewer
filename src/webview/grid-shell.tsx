@@ -137,7 +137,7 @@ import {
 } from './transform-ui-model';
 import {
     copied_cell_text,
-    copied_text_is_literal,
+    copied_literal,
     format_selection_tsv,
     copy_truncation_message,
     display_row_indices,
@@ -7953,13 +7953,13 @@ export function GridShell({
      * are text and never anchored.
      */
     const plan_pending_column_text = useCallback((
-        edits: readonly { readonly pendingColumnId: string; readonly rowKey: string; readonly text: string; readonly literal?: true }[],
+        edits: readonly { readonly pendingColumnId: string; readonly rowKey: string; readonly text: string; readonly literal?: true | 'string' }[],
         before: PendingStructuralChanges,
     ): ReturnType<typeof plan_pending_column_cells> | 'refused' => {
         const gesture_order = issue_value_edit_order();
         const planned: PendingColumnCellEdit[] = [];
         for (const edit of edits) {
-            const parsed = parse_committed_edit(edit.text, edit_syntax, edit.literal === true);
+            const parsed = parse_committed_edit(edit.text, edit_syntax, edit.literal ?? false);
             const existing = before.pendingColumns
                 ?.find((column) => column.id === edit.pendingColumnId)?.cells[edit.rowKey];
             const formula_fields = commit_formula_fields(
@@ -7993,7 +7993,7 @@ export function GridShell({
         structure_context.worksheet,
     ]);
     const commit_pending_column_cells = useCallback((
-        edits: readonly { readonly pendingColumnId: string; readonly rowKey: string; readonly text: string; readonly literal?: true }[],
+        edits: readonly { readonly pendingColumnId: string; readonly rowKey: string; readonly text: string; readonly literal?: true | 'string' }[],
         label: string,
     ): boolean => {
         const before = pending_store.snapshot();
@@ -9315,8 +9315,9 @@ export function GridShell({
                 : pending_column_value_display(value_cell, shown, number_format, edit_syntax === 'markdown');
             // A Pending Column cell has no worksheet identity to copy, but its
             // plain text is still literal, as Edit > Copy marks it.
-            const copy_literal = edit_syntax === 'markdown' && !is_formula
-                && (value_cell === undefined || copied_text_is_literal(undefined, value_cell));
+            const copy_literal = edit_syntax !== 'markdown' || is_formula
+                ? undefined
+                : value_cell === undefined ? true : copied_literal(undefined, value_cell);
             const grid_cell = build_grid_cell(
                 0,
                 [{
@@ -9336,7 +9337,7 @@ export function GridShell({
                 link_modifier_held,
                 diff_colors,
             );
-            return copy_literal ? { ...grid_cell, copyLiteral: true } : grid_cell;
+            return copy_literal === undefined ? grid_cell : { ...grid_cell, copyLiteral: copy_literal };
         },
         [
             auto_fit_active,
@@ -9469,11 +9470,14 @@ export function GridShell({
                         ...(pending_formula === undefined
                             ? {}
                             : { formula: pending_formula }),
-                        ...(edit_syntax === 'markdown' && pending_formula === undefined
-                            && (pending_value_cell === undefined
-                                || copied_text_is_literal(undefined, pending_value_cell))
-                            ? { literal: true as const }
-                            : {}),
+                        ...(edit_syntax !== 'markdown' || pending_formula !== undefined
+                            ? {}
+                            : pending_value_cell === undefined
+                                ? { literal: true as const }
+                                : (() => {
+                                    const literal = copied_literal(undefined, pending_value_cell);
+                                    return literal === undefined ? {} : { literal };
+                                })()),
                     },
                 };
             }
@@ -9703,9 +9707,12 @@ export function GridShell({
                     projectionGeneration: mapping_generation,
                     rowIdentity: { kind: 'source', sourceRow: source_row },
                     ...(formula === undefined ? {} : { formula }),
-                    ...(edit_syntax === 'markdown' && copied_text_is_literal(loaded_cell, dirty)
-                        ? { literal: true as const }
-                        : {}),
+                    ...(() => {
+                        const literal = edit_syntax === 'markdown'
+                            ? copied_literal(loaded_cell, dirty)
+                            : undefined;
+                        return literal === undefined ? {} : { literal };
+                    })(),
                 },
             };
         },
@@ -9903,14 +9910,14 @@ export function GridShell({
             // The app's own copy of a plain cell is its literal value: it is
             // committed as exactly that text, never read as markup or as a
             // formula (see literal_cell_edit).
-            const literal_paste = (copied_from: EditListItem['copiedFrom']): boolean => (
-                edit_syntax === 'markdown' && copied_from?.literal === true
+            const literal_paste = (copied_from: EditListItem['copiedFrom']): true | 'string' | undefined => (
+                edit_syntax === 'markdown' ? copied_from?.literal : undefined
             );
             const column_edits: {
                 pendingColumnId: string;
                 rowKey: string;
                 text: string;
-                literal?: true;
+                literal?: true | 'string';
             }[] = [];
             const rest: EditListItem[] = [];
             for (const item of items) {
@@ -9934,7 +9941,7 @@ export function GridShell({
                     pendingColumnId: target.pendingColumnId,
                     rowKey: target.rowKey,
                     text: item_text(item.value),
-                    ...(literal_paste(item.copiedFrom) ? { literal: true as const } : {}),
+                    ...(literal_paste(item.copiedFrom) === undefined ? {} : { literal: literal_paste(item.copiedFrom) }),
                 });
             }
             // A paste that admitted rows below the sheet records them in the
@@ -10010,7 +10017,7 @@ export function GridShell({
             const formula_gesture = edit_syntax === 'markdown'
                 && source !== 'edit'
                 && items.some(({ value, copiedFrom }) => (
-                    !literal_paste(copiedFrom) && xlsx_edit_writes_formula(item_text(value), undefined)
+                    literal_paste(copiedFrom) === undefined && xlsx_edit_writes_formula(item_text(value), undefined)
                 ));
             const explicit_gesture_order = move_gesture || formula_gesture
                 ? issue_value_edit_order()
@@ -10110,7 +10117,7 @@ export function GridShell({
                             })();
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
                     const parsed = origin?.parsed
-                        ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom));
+                        ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom) ?? false);
                     const formula_fields = commit_formula_fields(
                         parsed.text,
                         xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs),
@@ -10230,7 +10237,7 @@ export function GridShell({
                     source_row,
                     source_col: source_column,
                     value: text,
-                    ...(literal_paste(copiedFrom) ? { literal: true as const } : {}),
+                    ...(literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }
                         : {}),
@@ -11919,28 +11926,31 @@ export function GridShell({
             source_row: number | undefined,
             row_cells: (RenderedCell | null)[] | undefined,
             column: number,
-        ): boolean => {
-            if (edit_syntax !== 'markdown') return false;
+        ): 0 | 1 | 2 => {
+            const kind = (literal: true | 'string' | undefined) => (
+                literal === undefined ? 0 : literal === 'string' ? 2 : 1
+            );
+            if (edit_syntax !== 'markdown') return 0;
             const pending = copy_virtual_column(column);
             if (pending !== undefined) {
                 const row_key = pending_column_row_target(display_row)?.key;
-                if (row_key === undefined) return false;
+                if (row_key === undefined) return 0;
                 // An open editor's text is markup in progress.
                 if (live?.kind === 'pendingColumn' && live.pendingColumnId === pending.id
-                    && live.rowKey === row_key) return false;
+                    && live.rowKey === row_key) return 0;
                 const cell = pending.cells[row_key];
-                return cell === undefined || copied_text_is_literal(undefined, cell);
+                return cell === undefined ? 1 : kind(copied_literal(undefined, cell));
             }
             if (projected?.kind === 'pending' || projected?.kind === 'replacement') {
                 if (live?.kind === 'pending' && live.pendingRowId === projected.row.id
-                    && live.sourceColumn === column) return false;
+                    && live.sourceColumn === column) return 0;
                 const cell = projected.row.cells[column];
-                return cell === undefined || copied_text_is_literal(undefined, cell);
+                return cell === undefined ? 1 : kind(copied_literal(undefined, cell));
             }
-            if (source_row === undefined || column >= sheet_meta.columnCount) return false;
+            if (source_row === undefined || column >= sheet_meta.columnCount) return 0;
             const key = cell_key(source_row, column);
-            if (live?.kind === 'source' && live.key === key) return false;
-            return copied_text_is_literal(row_cells?.[column], dirty.get(key));
+            if (live?.kind === 'source' && live.key === key) return 0;
+            return kind(copied_literal(row_cells?.[column], dirty.get(key)));
         };
         const header_cells = include_header
             ? selection.source_columns.map((source_column) =>
@@ -11995,7 +12005,7 @@ export function GridShell({
                             },
                 );
                 for (const column of selection.source_columns) {
-                    literal.push(literal_cell(display_row, projected, source_row, row_cells_read, column) ? 1 : 0);
+                    literal.push(literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
         );

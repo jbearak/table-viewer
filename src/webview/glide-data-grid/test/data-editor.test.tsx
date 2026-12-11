@@ -3832,8 +3832,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -3935,8 +3938,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4012,8 +4018,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
             Object.assign(navigator, {
                 clipboard: {
                     read: vi.fn(async () => [{
-                        types: ["text/html"],
-                        getType: vi.fn(async () => new Blob([payload], { type: "text/html" })),
+                        types: ["text/html", "text/plain"],
+                        getType: vi.fn(async (type: string) => new Blob(
+                            [type === "text/html" ? payload : copied.get("text/plain")!],
+                            { type },
+                        )),
                     }]),
                 },
             });
@@ -4042,7 +4051,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         ], "paste");
 
         // The same HTML from another operation is not this grid's copy.
-        await pasteHtml(html.replace(/data-tv-operation="[^"]*"/g, 'data-tv-operation="0000000000000000"'));
+        await pasteHtml(html.replace(/data-tv-(operation|copy)="[^"]*"/g, 'data-tv-$1="0000000000000000"'));
         expect(editSpy.mock.calls[0][0].every((item: EditListItem) => item.copiedFrom === undefined))
             .toBe(true);
     });
@@ -4288,8 +4297,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4423,6 +4435,69 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         })], "paste");
     });
 
+    test("a cut's HTML beside other plain text cannot clear the cut's source", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: `${col}, ${row}`,
+            displayData: `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 100 },
+            },
+        });
+        const editSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        fireEvent.keyDown(canvas, { key: "ArrowRight", shiftKey: true });
+        const copied = new Map<string, string>();
+        fireEvent.cut(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? copied.get("text/html")! : "something else"],
+                        { type },
+                    )),
+                }]),
+            },
+        });
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        const [items] = editSpy.mock.calls[0] as unknown as [readonly EditListItem[]];
+        expect(items.every(item => item.movedFrom === undefined && item.location[1] === 3)).toBe(true);
+    });
+
     test("a cut pasted back onto its own cell, or onto a cell reading the same, still moves", async () => {
         const source = "workbook-1/sheet-1/projection-1";
         const cell = ([col, row]: Item): GridCell => ({
@@ -4471,8 +4546,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4497,8 +4575,8 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([again.get("text/html")!], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob([again.get(type)!], { type })),
                 }]),
             },
         });
@@ -4572,8 +4650,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4641,8 +4722,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4707,8 +4791,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });

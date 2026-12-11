@@ -305,6 +305,9 @@ export function isRectangleEqual(a: Rectangle | undefined, b: Rectangle | undefi
 
 export type CellActiviationBehavior = "double-click" | "single-click" | "second-click";
 
+/** A literal copied value: `true`, or `"string"` when the cell holds a string. */
+export type LiteralKind = true | "string";
+
 export type ClipboardRowIdentity =
     | { readonly kind: "source"; readonly sourceRow: number }
     | { readonly kind: "pending"; readonly pendingRowId: string };
@@ -336,16 +339,17 @@ export interface BaseGridCell {
         readonly rowIdentity?: ClipboardRowIdentity;
         readonly formula?: string;
         /**
-         * The copied text is the cell's literal value: a plain string, not
-         * markup, so a paste must not read it as formatting.
+         * The copied text is the cell's literal value, not markup, so a paste
+         * must not read it as formatting. `"string"`: the cell holds a
+         * string, which a paste keeps a string however its text reads.
          */
-        readonly literal?: true;
+        readonly literal?: LiteralKind;
     };
     /**
      * The copied text is a literal value, for a cell with no clipboard
      * identity of its own (see `clipboardData.literal`).
      */
-    readonly copyLiteral?: true;
+    readonly copyLiteral?: LiteralKind;
     readonly activationBehaviorOverride?: CellActiviationBehavior;
 }
 
@@ -536,7 +540,7 @@ export type EditListItem = {
 /** What a verified internal copy says about a pasted value. */
 export type PasteOrigin = {
     /** The copied text is a literal value (see `clipboardData.literal`). */
-    readonly literal?: true;
+    readonly literal?: LiteralKind;
     /** The cell it was copied from, when that is on the destination's worksheet. */
     readonly cell?: {
         readonly sourceColumn: number;

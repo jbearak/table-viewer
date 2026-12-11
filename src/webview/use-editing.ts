@@ -180,7 +180,7 @@ export interface CellValueEdit {
     readonly source_col: number;
     readonly value: string;
     /** `value` is literal text, not editor markup (the app's own copy of a plain cell). */
-    readonly literal?: true;
+    readonly literal?: true | 'string';
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
@@ -338,11 +338,11 @@ function plan_value_write(
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
-    /** Whether the persisted cell holds a formula; undefined when unknown. */
-    persisted_is_formula?: boolean,
+    /** What the persisted cell holds; undefined when unknown. */
+    persisted_kind?: 'formula' | 'string' | 'other',
 ): PlannedOverlayWrite {
     const parsed = typeof input === 'string'
-        ? parse_committed_edit(input, syntax, edit?.literal === true)
+        ? parse_committed_edit(input, syntax, edit?.literal ?? false)
         : input;
     // A pending link change is its own dimension: a text revert must not
     // discard it, and a text commit must carry it forward.
@@ -408,8 +408,8 @@ function plan_value_write(
     // literal `=1+1` (the app's own copy of a string) over the formula `=1+1`
     // still writes. Typed or other pasted text keeps the text comparison.
     const kind_changed = syntax === 'markdown'
-        && edit?.literal === true
-        && persisted_is_formula === true
+        && edit?.literal !== undefined
+        && persisted_kind === 'formula'
         && !xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs);
     if (!kind_changed && cell_edits_equal(parsed, persisted_view)) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
@@ -915,7 +915,7 @@ export function use_editing(
             const anchor = syntax === 'markdown' ? options?.anchor_formula : undefined;
             if (anchor !== undefined) {
                 for (const edit of edits) {
-                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal === true);
+                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
                     if (!xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs)) continue;
                     if (edit.openedValue !== undefined
                         && cell_edits_equal(parsed, parse_cell_edit(edit.openedValue, syntax))) continue;
@@ -937,7 +937,7 @@ export function use_editing(
                 label,
                 additional_history_changes,
                 (edit, before_entry, _before_overlay, persisted) => {
-                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal === true);
+                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
                     const formula_anchors = anchors_by_edit.get(edit);
                     const persisted_cell = 'persistedCell' in edit
                         ? edit.persistedCell
@@ -1006,7 +1006,15 @@ export function use_editing(
                         formula_reference_bases_for(parsed, formula_anchors),
                         formula_anchors,
                         persisted_view,
-                        persisted_cell === undefined ? undefined : persisted_cell?.formula !== undefined,
+                        persisted_cell == null
+                            ? undefined
+                            : persisted_cell.formula !== undefined
+                                ? 'formula'
+                                : persisted_cell.rawType === 'string'
+                                    ? 'string'
+                                    : persisted_cell.rawType === undefined || persisted_cell.rawType === 'empty'
+                                        ? undefined
+                                        : 'other',
                     );
                 },
                 additional_mutations,

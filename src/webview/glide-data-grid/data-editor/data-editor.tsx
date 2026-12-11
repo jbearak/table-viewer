@@ -72,6 +72,7 @@ import {
     currentClipboardOperationId,
     resolveTextCopy,
     ownCopyCells,
+    withoutCopyProvenance,
     type ClipboardAction,
     type CopyBuffer,
     type CutSourceIdentity,
@@ -3863,19 +3864,24 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 // the clipboard is, so a copy made while this paste waits for
                 // admission cannot vouch for what it took.
                 let expectedOperation: string | undefined;
+                // Not this window's verified copy: someone else's table.
+                const strippedHtml = (html: string | undefined) => {
+                    const decoded = html === undefined ? undefined : decodeHTML(html);
+                    return decoded === undefined ? undefined : withoutCopyProvenance(decoded);
+                };
                 // The host's own text copy, exactly, when the clipboard is it.
                 const fromClipboard = (html: string | undefined, plain: string | undefined) => {
                     const own = resolveTextCopy(html, plain);
                     // A match is the record that is current now; a copy made
                     // since the token was read would have replaced it.
                     if (own !== undefined) expectedOperation = currentClipboardOperationId();
-                    data = own ?? (html === undefined ? undefined : decodeHTML(html));
+                    data = own ?? strippedHtml(html);
                     if (data === undefined) text = plain;
                 };
 
                 if (captured?.html !== undefined || captured?.text !== undefined) {
                     expectedOperation = captured.operationId;
-                    data = captured.textCopy ?? (captured.html === undefined ? undefined : decodeHTML(captured.html));
+                    data = captured.textCopy ?? strippedHtml(captured.html);
                     if (data === undefined) text = captured.text;
                 } else if (navigator.clipboard.read !== undefined) {
                     expectedOperation = currentClipboardOperationId();
@@ -4066,8 +4072,8 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                         target?.source ?? destinationSource,
                                         expectedOperation,
                                     )
-                                    : dataItem.copyMark?.literal === true
-                                        ? { literal: true as const }
+                                    : dataItem.copyMark?.literal !== undefined
+                                        ? { literal: dataItem.copyMark.literal }
                                         : undefined;
                                 editList.push({
                                     ...newVal,

@@ -123,14 +123,23 @@ export function parse_cell_edit(input: string, syntax: EditSyntax): ParsedCellEd
  * `xlsx_edit_writes_formula`), so a copied string `=1+1` stays a string.
  */
 export function literal_cell_edit(text: string, syntax: EditSyntax): ParsedCellEdit {
+    // Number-looking text from a string cell (` 123 `, `00123`) is not yet
+    // kept a string: unstyled runs reduce to the value at save, which the
+    // writer classifies. That needs a save-side marker (`force_text`).
     return syntax === 'markdown' && is_xlsx_formula_text(text)
         ? { text, rich: rich_text_from_plain(text) }
         : { text };
 }
 
 /** A committed edit's text, parsed as the editor does unless it is literal. */
-export function parse_committed_edit(input: string, syntax: EditSyntax, literal = false): ParsedCellEdit {
-    return literal ? literal_cell_edit(input, syntax) : parse_cell_edit(input, syntax);
+export function parse_committed_edit(
+    input: string,
+    syntax: EditSyntax,
+    literal: boolean | 'string' = false,
+): ParsedCellEdit {
+    return literal === false
+        ? parse_cell_edit(input, syntax)
+        : literal_cell_edit(input, syntax);
 }
 
 /** A ParsedCellEdit as the format-neutral value pending-changes.ts compares. */

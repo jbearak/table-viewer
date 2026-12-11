@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
     format_selection_tsv,
+    copied_literal,
     copied_text_is_literal,
     copy_truncation_message,
     display_row_indices,
@@ -396,5 +397,17 @@ describe('copied_text_is_literal', () => {
             value: 'draft',
             valueRuns: { runs: [{ text: 'draft', style: { italic: true } }] },
         })).toBe(false);
+    });
+});
+
+describe('copied_literal', () => {
+    it('keeps a string cell a string, and other plain values literal', () => {
+        expect(copied_literal({ ...cell(' 123 '), rawType: 'string' }, undefined)).toBe('string');
+        expect(copied_literal({ ...cell('123'), rawType: 'number' }, undefined)).toBe(true);
+        // A pending literal string (explicit plain runs) is a string; typed text is not.
+        expect(copied_literal(cell('x'), { value: '00123', valueRuns: { runs: [{ text: '00123' }] } }))
+            .toBe('string');
+        expect(copied_literal(cell('x'), { value: '00123' })).toBe(true);
+        expect(copied_literal({ ...cell('6'), formula: '=A1' }, undefined)).toBeUndefined();
     });
 });

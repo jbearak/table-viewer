@@ -142,6 +142,20 @@ export function copied_text_is_literal(
 }
 
 /**
+ * How a copied cell's text pastes: `undefined` as editor text, `true` as its
+ * literal text, `"string"` as literal text that stays a string (the cell
+ * holds a string, so ` 123 ` or `00123` must not save as a number).
+ */
+export function copied_literal(
+    cell: RenderedCell | null | undefined,
+    dirty: { readonly value: string; readonly valueRuns?: RichText } | undefined,
+): true | 'string' | undefined {
+    if (!copied_text_is_literal(cell, dirty)) return undefined;
+    if (dirty !== undefined) return dirty.valueRuns !== undefined ? 'string' : true;
+    return cell?.rawType === 'string' ? 'string' : true;
+}
+
+/**
  * Serializes selected display rows and an explicit ordered source-column list to
  * TSV. The source list may be non-contiguous; its order is the clipboard order.
  *

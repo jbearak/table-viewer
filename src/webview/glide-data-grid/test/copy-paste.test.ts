@@ -1012,6 +1012,14 @@ describe("text copy record", () => {
         });
     });
 
+    test("matches a copy that ends in a line break when the clipboard adds another", () => {
+        const { text, html } = record([["a"], [""]]);
+        expect(text).toBe("a\n");
+        expect(resolveTextCopy(html, "a\n")).toBeDefined();
+        expect(resolveTextCopy(html, "a\r\n\r\n")).toBeDefined();
+        expect(resolveTextCopy(html, "a")).toBeUndefined();
+    });
+
     test("is not used for other text, another token, or after another copy", () => {
         const { text, html } = record([["6", "x"]]);
         expect(resolveTextCopy(html, "6\ty")).toBeUndefined();

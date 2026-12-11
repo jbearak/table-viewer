@@ -5,6 +5,7 @@ import {
     type GridCell,
     BooleanEmpty,
     BooleanIndeterminate,
+    type LiteralKind,
     type PasteOrigin,
 } from "../internal/data-grid/data-grid-types.js";
 import { translate_a1_formula } from "../../../xlsx-formula.js";
@@ -43,7 +44,7 @@ type BasicCellBuffer = {
  */
 export interface CopyMark {
     readonly operationId: string;
-    readonly literal?: true;
+    readonly literal?: LiteralKind;
 }
 
 export type CellBuffer = (StringArrayCellBuffer | BasicCellBuffer) & {
@@ -101,7 +102,7 @@ interface CopyRecord {
 let currentTextCopy: CopyRecord | undefined;
 
 // Platform clipboards may rewrite line endings or add one at the end.
-const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n");
 
 /**
  * Record a text copy as this window's latest copy, and give the HTML flavor
@@ -114,6 +115,7 @@ export function recordTextCopy(
     values: readonly (readonly string[])[],
     rows: readonly TextCopyRow[],
     columns: readonly TextCopyColumn[],
+    /** Row-major: 0 not literal, 1 literal, 2 a literal string (see LiteralKind). */
     literal: Uint8Array,
 ): string {
     const operationId = beginClipboardOperation();
@@ -142,12 +144,15 @@ function textCopyCells(
     return values.map((row, r) => row.map((value, c) => {
         const { displayRow, rowIdentity, locationRow } = rows[r] ?? { displayRow: 0 };
         const { displayColumn, sourceColumn } = columns[c] ?? { displayColumn: c };
-        const isLiteral = literal[r * width + c] === 1;
+        const kind = literal[r * width + c];
         return {
             rawValue: value,
             formatted: value,
             format: "string" as const,
-            copyMark: { operationId, ...(isLiteral ? { literal: true as const } : {}) },
+            copyMark: {
+                operationId,
+                ...(kind === 1 ? { literal: true as const } : kind === 2 ? { literal: "string" as const } : {}),
+            },
             ...(rowIdentity === undefined || locationRow === undefined || sourceColumn === undefined
                 ? {}
                 : {
@@ -181,6 +186,15 @@ function recordBufferCopy(operationId: string, text: string, buffer: CopyBuffer)
     };
 }
 
+/**
+ * Clipboard HTML that is not this window's verified copy, as plain cells: an
+ * old or forged token, cut or copy mark, or formula must not vouch for a
+ * paste, clear a cut's source, or carry a formula.
+ */
+export function withoutCopyProvenance(buffer: CopyBuffer): CopyBuffer {
+    return buffer.map(row => row.map(({ clipboardData: _data, copyMark: _mark, ...cell }) => cell as CellBuffer));
+}
+
 /** The cells of the latest own copy, when `operationId` is still its token. */
 export function ownCopyCells(operationId: string): CopyBuffer | undefined {
     const record = currentTextCopy;
@@ -196,7 +210,10 @@ export function resolveTextCopy(html: string | undefined, text: string | undefin
     const record = currentTextCopy;
     if (record === undefined || html === undefined || text === undefined) return undefined;
     const token = /<table\b[^>]*\bdata-tv-copy="([A-Za-z0-9-]{16,128})"/.exec(html)?.[1];
-    if (token !== record.operationId || normalizeLineEndings(text) !== record.text) return undefined;
+    const pasted = normalizeLineEndings(text);
+    if (token !== record.operationId || (pasted !== record.text && pasted !== `${record.text}\n`)) {
+        return undefined;
+    }
     return record.cells();
 }
 export type CopyBuffer = CellBuffer[][];
@@ -261,7 +278,9 @@ function convertCellToBuffer(
             ? undefined
             : {
                 operationId,
-                ...(literal === true || cell.copyLiteral === true ? { literal: true as const } : {}),
+                ...(literal !== undefined
+                    ? { literal }
+                    : cell.copyLiteral !== undefined ? { literal: cell.copyLiteral } : {}),
             };
         return {
             ...buffer,
@@ -463,7 +482,7 @@ function clipboardHtmlAttributes(cell: CellBuffer): string {
         ...(mark !== undefined && data?.operationId === undefined
             ? [`data-tv-operation=${formatHtmlAttributeContent(mark.operationId)}`]
             : []),
-        ...(mark?.literal === true ? [`data-tv-literal="1"`] : []),
+        ...(mark?.literal === undefined ? [] : [`data-tv-literal="${mark.literal === "string" ? "string" : "1"}"`]),
     ];
     if (data === undefined) return markFields.length === 0 ? "" : ` ${markFields.join(" ")}`;
     const fields = [
@@ -568,9 +587,10 @@ export function getCopyBufferContents(
 function decodedCopyMark(cell: HTMLTableCellElement): CopyMark | undefined {
     const operationId = cell.getAttribute("data-tv-operation");
     if (operationId === null || !OPERATION_ID.test(operationId)) return undefined;
+    const literal = cell.getAttribute("data-tv-literal");
     return {
         operationId,
-        ...(cell.getAttribute("data-tv-literal") === "1" ? { literal: true as const } : {}),
+        ...(literal === "1" ? { literal: true as const } : literal === "string" ? { literal: "string" as const } : {}),
     };
 }
 
@@ -656,9 +676,9 @@ export function verifiedCopyOrigin(
         && metadata.operationId === mark.operationId
         && destinationSource !== undefined
         && metadata.source === destinationSource;
-    if (!sameSheetCell && mark.literal !== true) return undefined;
+    if (!sameSheetCell && mark.literal === undefined) return undefined;
     return {
-        ...(mark.literal === true ? { literal: true as const } : {}),
+        ...(mark.literal === undefined ? {} : { literal: mark.literal }),
         ...(sameSheetCell
             ? {
                 cell: {
