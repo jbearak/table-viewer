@@ -246,6 +246,12 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
     const rows: string[][] = [];
     const fields: string[] = [];
     let field = '';
+    // Start of the pending run of literal characters not yet appended to
+    // `field`, or -1. Appending each run as one slice, rather than one char at
+    // a time, keeps a long field (a stray quote swallowing the rest of a large
+    // file, or a one-line file) near its own size instead of ~30 bytes of
+    // heap per character.
+    let run = -1;
     let in_quotes = false;
     // True when the next char begins a fresh field — only then can a `"` open a
     // quoted field. Matches build_line_index's `field_start` gate.
@@ -256,6 +262,12 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
     let row_dirty = false;
     const n = text.length;
 
+    const flush = (end: number) => {
+        if (run >= 0) {
+            field += text.slice(run, end);
+            run = -1;
+        }
+    };
     const end_row = () => {
         fields.push(field);
         rows.push(fields.slice());
@@ -269,6 +281,7 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
         const ch = text[i];
         if (in_quotes) {
             if (ch === '"') {
+                flush(i);
                 if (i + 1 < n && text[i + 1] === '"') {
                     field += raw ? '""' : '"'; // escaped quote ("") -> one literal "
                     i++;
@@ -278,7 +291,7 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
                 if (raw) field += '"';
                 continue;
             }
-            field += ch;
+            if (run < 0) run = i;
             continue;
         }
         if (ch === '"' && field_start) {
@@ -289,6 +302,7 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
             continue;
         }
         if (ch === delimiter) {
+            flush(i);
             fields.push(field);
             field = '';
             field_start = true;
@@ -296,14 +310,16 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
             continue;
         }
         if (ch === '\n' || ch === '\r') {
+            flush(i);
             if (ch === '\r' && i + 1 < n && text[i + 1] === '\n') i++; // CRLF
             end_row();
             continue;
         }
-        field += ch; // literal char (incl. a stray quote in an unquoted field)
+        if (run < 0) run = i; // literal char (incl. a stray quote in an unquoted field)
         field_start = false;
         row_dirty = true;
     }
+    flush(n);
     // Flush the final row only if it carried content (no trailing terminator).
     if (row_dirty) {
         fields.push(field);

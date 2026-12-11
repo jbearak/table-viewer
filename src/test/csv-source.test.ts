@@ -82,6 +82,26 @@ describe('CsvDataSource', () => {
                 ['5', '7'],
             ]);
     });
+    it('keeps a field that a stray quote stretches over the rest of the file near its own size', () => {
+        // A stray opening quote turns the rest of the file into one field.
+        // Building it a character at a time cost ~34 bytes of heap per
+        // character, so a 170 MB file ran the host out of memory.
+        const tail = 'x,'.repeat(8 * 1024 * 1024); // 16 MiB swallowed by the quote
+        const ds = new CsvDataSource(enc(`id,note\n1,ok\n2,"${tail}\n`), ',', 10000, {
+            firstRowIsHeader: true,
+        });
+        const before = process.memoryUsage().heapUsed;
+        const rows = ds.read_rows(0, 0, 2).rows;
+        const columns = ds.read_columns(0, 1, 1, [1, 1]).rows;
+        const header = new CsvDataSource(enc(`"${tail}`), ',', 10, { firstRowIsHeader: true });
+        const grown = process.memoryUsage().heapUsed - before;
+        expect(rows[1][1]?.raw).toBe(`${tail}\n`);
+        expect(columns[0][0]?.raw).toBe(`${tail}\n`);
+        expect(header.meta().sheets[0].columnNames?.[0]).toBe(tail);
+        // About 50 MiB of source text is decoded here; per-character
+        // concatenation grew the heap past 1.5 GiB.
+        expect(grown).toBeLessThan(400 * 1024 * 1024);
+    });
     it('reads indexed rows with order, duplicates, padding, headers, and CSV parity', () => {
         const ds = new CsvDataSource(enc(
             'Name,Note,Value\n'

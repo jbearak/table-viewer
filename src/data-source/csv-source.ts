@@ -370,7 +370,18 @@ function split_csv_selected_columns(
     let field_start = true;
     let row_dirty = false;
 
+    // Start of the pending run of requested literal characters, or -1. Runs
+    // are appended as one slice each so a long field stays near its own size
+    // (see split_csv_rows_with in line-index.ts).
+    let run = -1;
+    const flush = (end: number) => {
+        if (run >= 0) {
+            field += text.slice(run, end);
+            run = -1;
+        }
+    };
     const end_field = () => {
+        flush(index);
         if (requested) {
             for (const position of requested) selected[position] = field;
         }
@@ -388,10 +399,12 @@ function split_csv_selected_columns(
         row_dirty = false;
     };
 
-    for (let index = 0; index < text.length; index++) {
+    let index = 0;
+    for (; index < text.length; index++) {
         const character = text[index];
         if (in_quotes) {
             if (character === '"') {
+                flush(index);
                 if (index + 1 < text.length && text[index + 1] === '"') {
                     if (requested) field += '"';
                     index += 1;
@@ -400,7 +413,7 @@ function split_csv_selected_columns(
                 in_quotes = false;
                 continue;
             }
-            if (requested) field += character;
+            if (requested && run < 0) run = index;
             continue;
         }
         if (character === '"' && field_start) {
@@ -415,13 +428,14 @@ function split_csv_selected_columns(
             continue;
         }
         if (character === '\n' || character === '\r') {
+            flush(index);
             if (character === '\r' && index + 1 < text.length && text[index + 1] === '\n') {
                 index += 1;
             }
             end_row();
             continue;
         }
-        if (requested) field += character;
+        if (requested && run < 0) run = index;
         field_start = false;
         row_dirty = true;
     }
