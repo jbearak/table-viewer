@@ -45,7 +45,16 @@ describe('rich_text_to_markdown', () => {
     });
 
     it('escapes literal markup characters', () => {
-        expect(rich_text_to_markdown(rt({ text: '2*3 ~ <u> \\ >' }))).toBe('2\\*3 \\~ \\<u\\> \\\\ \\>');
+        expect(rich_text_to_markdown(rt({ text: '2*3 ~ <u> \\ >' }))).toBe('2\\*3 \\~ \\<u\\> \\ \\>');
+    });
+
+    it('writes a backslash as is unless the parser would read it as an escape', () => {
+        expect(rich_text_to_markdown(rt({ text: 'C:\\Reports\\May.xlsx' }))).toBe('C:\\Reports\\May.xlsx');
+        expect(rich_text_to_markdown(rt({ text: '\\\\server\\share' }))).toBe('\\\\server\\share');
+        expect(rich_text_to_markdown(rt({ text: 'a\\' }))).toBe('a\\');
+        // Before an escaped character, and before markup, the run is doubled.
+        expect(rich_text_to_markdown(rt({ text: 'C:\\*.csv' }))).toBe('C:\\\\\\*.csv');
+        expect(rich_text_to_markdown(rt({ text: 'C:\\', style: { bold: true } }))).toBe('**C:\\\\**');
     });
 
     it('serializes empty rich text as empty string', () => {
@@ -100,7 +109,21 @@ describe('markdown_to_rich_text', () => {
     });
 
     it('decodes escapes', () => {
-        expect(markdown_to_rich_text('2\\*3 \\~ \\<u\\> \\\\')).toEqual({ runs: [{ text: '2*3 ~ <u> \\' }] });
+        expect(markdown_to_rich_text('2\\*3 \\~ \\<u\\> \\\\\\>')).toEqual({ runs: [{ text: '2*3 ~ <u> \\>' }] });
+    });
+
+    it('keeps backslashes that escape nothing', () => {
+        // Typed Windows paths lost every backslash: `\R` read as an escaped `R`.
+        expect(markdown_to_rich_text('C:\\Reports\\May.xlsx')).toEqual({ runs: [{ text: 'C:\\Reports\\May.xlsx' }] });
+        expect(markdown_to_rich_text('\\\\server\\share\\f.xlsx')).toEqual({ runs: [{ text: '\\\\server\\share\\f.xlsx' }] });
+        expect(markdown_to_rich_text('DOMAIN\\user')).toEqual({ runs: [{ text: 'DOMAIN\\user' }] });
+    });
+
+    it('reads a backslash run before markup as CommonMark escapes', () => {
+        expect(markdown_to_rich_text('\\\\**b**')).toEqual({
+            runs: [{ text: '\\' }, { text: 'b', style: { bold: true } }],
+        });
+        expect(markdown_to_rich_text('\\\\\\*x')).toEqual({ runs: [{ text: '\\*x' }] });
     });
 
     it('a lone trailing backslash is literal', () => {
@@ -232,6 +255,38 @@ describe('round-trip invariants', () => {
             const md = rich_text_to_markdown(value);
             expect(markdown_to_rich_text(md), `via ${JSON.stringify(md)}`)
                 .toEqual(normalize_rich_text(value));
+        }
+    });
+
+    it('text with backslashes next to markup and escapes round-trips', () => {
+        // Every run over a small alphabet that puts backslashes before
+        // escapable characters, other characters, run ends and style changes.
+        const alphabet = ['\\', '*', '<', 'a', ' '];
+        const styles = [undefined, { bold: true as const }, { underline: true as const }];
+        const texts: string[] = [''];
+        for (let length = 1; length <= 3; length += 1) {
+            for (const prefix of texts.filter((text) => text.length === length - 1)) {
+                for (const ch of alphabet) texts.push(prefix + ch);
+            }
+        }
+        const nonempty = texts.filter((text) => text !== '');
+        for (const first of nonempty) for (const second of ['\\', 'a\\', '\\*', 'b']) {
+            for (const s0 of styles) for (const s1 of styles) {
+                const value: RichText = {
+                    runs: [
+                        s0 ? { text: first, style: s0 } : { text: first },
+                        s1 ? { text: second, style: s1 } : { text: second },
+                    ],
+                };
+                const md = rich_text_to_markdown(value);
+                const parsed = markdown_to_rich_text(md);
+                // Boundary whitespace may lose its style, never its text.
+                expect(parsed.runs.map((run) => run.text).join(''), `via ${JSON.stringify(md)}`)
+                    .toBe(first + second);
+                if (!/[ ]/.test(first)) {
+                    expect(parsed, `via ${JSON.stringify(md)}`).toEqual(normalize_rich_text(value));
+                }
+            }
         }
     });
 

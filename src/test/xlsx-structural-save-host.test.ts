@@ -978,3 +978,40 @@ describe('styled text and plain values in a structural save', () => {
         }, edits)).resolves.toBeDefined();
     }, 60_000);
 });
+
+describe('appending many .xlsx rows', () => {
+    // Saving appended rows captured each row's on-disk format for its Undo
+    // receipt by reopening the package and scanning the whole worksheet:
+    // rows × worksheet size, synchronously in the host. A paste can append
+    // thousands of rows.
+    async function worksheet_reads_for_save(count: number): Promise<number> {
+        const viewer = await open_xlsx(representative_workbook(), { state: HEADER_ON });
+        const admission = await viewer.append('paste', count);
+        expect(admission).toMatchObject({ granted: true });
+        await viewer.settle('paste', true);
+        const changes: Partial<WorksheetPendingEdits> = {
+            formatTemplates: [admission.formatTemplate!],
+            appendedRows: admission.rowIds!.map((id, index) => ({
+                id,
+                cells: { 0: { value: `Item ${index}` }, 1: { value: String(index) } },
+                formatTemplateId: admission.formatTemplate!.id,
+                createdOrder: index + 1,
+            })),
+            appendBasis: admission.appendBasis!,
+        };
+        expect(await viewer.publish(0, changes)).toBe(true);
+        const reads = vi.spyOn(ZipPackage.prototype, 'read');
+        const saved = await viewer.save([{ sheetIndex: 0, structural: changes }]);
+        expect(saved.success).toBe(true);
+        expect((saved.receipt as { appendedRows: unknown[] }).appendedRows).toHaveLength(count);
+        const worksheet_reads = reads.mock.calls
+            .filter(([path]) => path === '/xl/worksheets/sheet1.xml').length;
+        reads.mockRestore();
+        viewer.dispose();
+        return worksheet_reads;
+    }
+
+    it('reads the worksheet a fixed number of times however many rows a save appends', async () => {
+        expect(await worksheet_reads_for_save(40)).toBe(await worksheet_reads_for_save(1));
+    });
+});

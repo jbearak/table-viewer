@@ -128,9 +128,10 @@ import {
 } from './structural-editing-capability';
 import {
     persisted_saved_row_snapshot,
-    physical_row_format,
+    physical_row_format_reader,
     saved_pending_row_fingerprint,
     saved_row_snapshot_fingerprint,
+    first_changed_saved_row,
     saved_row_unchanged,
     source_row_cells_for_fingerprint,
 } from './saved-append-row';
@@ -242,6 +243,7 @@ import {
     type PendingAppendedRow,
     type PendingAppendBasis,
     type StructuralBasis,
+    type PendingRowFormat,
     type PendingRowFormatTemplate,
     type PendingTailRemoval,
     type PendingStructuralChanges,
@@ -2087,19 +2089,25 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         produce: (raw) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
-                for (const removal of worksheet.structural.tailRemovals) {
-                    if (!saved_row_unchanged(src, worksheet.sheetIndex, removal, raw)) {
-                        structural_save_error(
-                            worksheet.worksheetOperationIndex,
-                            worksheet.structural,
-                            'savedSuffixChanged',
-                            'A saved appended row changed after it was saved.',
-                            {
-                                pendingRowIds: [],
-                                tailRemovalIds: [removal.appendHistoryId],
-                            },
-                        );
-                    }
+                const changed = first_changed_saved_row(
+                    src,
+                    worksheet.sheetIndex,
+                    worksheet.structural.tailRemovals,
+                    raw,
+                );
+                if (changed !== -1) {
+                    structural_save_error(
+                        worksheet.worksheetOperationIndex,
+                        worksheet.structural,
+                        'savedSuffixChanged',
+                        'A saved appended row changed after it was saved.',
+                        {
+                            pendingRowIds: [],
+                            tailRemovalIds: [
+                                worksheet.structural.tailRemovals[changed].appendHistoryId,
+                            ],
+                        },
+                    );
                 }
                 if (pending_rows(worksheet.structural).length === 0) continue;
                 for (const template of worksheet.structural.formatTemplates) {
@@ -12099,6 +12107,7 @@ export function attach_viewer(
                 seen.add(sheet_index);
                 removal_count += requested.removals.length;
                 if (removal_count > MAX_PENDING_APPENDED_ROWS) throw new Error('invalid');
+                const checks: Parameters<typeof first_changed_saved_row>[2][number][] = [];
                 for (const [index, removal] of requested.removals.entries()) {
                     if (
                         !is_plain_record(removal)
@@ -12122,13 +12131,14 @@ export function attach_viewer(
                         || authority.sourceRow !== source_row
                         || authority.savedFingerprint !== saved_fingerprint
                     ) throw new Error('unauthorized');
-                    if (!saved_row_unchanged(
-                        source,
-                        sheet_index,
-                        { sourceRow: source_row, savedRow: authority.savedRow },
-                        file_format.id === 'xlsx' ? raw : undefined,
-                    )) throw new Error('changed');
+                    checks.push({ sourceRow: source_row, savedRow: authority.savedRow });
                 }
+                if (first_changed_saved_row(
+                    source,
+                    sheet_index,
+                    checks,
+                    file_format.id === 'xlsx' ? raw : undefined,
+                ) !== -1) throw new Error('changed');
             }
             await reply(true);
         } catch {
@@ -13384,15 +13394,31 @@ export function attach_viewer(
                     current_state.state as PerFileState,
                 );
                 try {
-                    const appendedRows = save_receipt.appendedRows.map((assignment) => {
+                    // One package read per worksheet, not per row: a paste can
+                    // append thousands of rows.
+                    const rows_by_sheet = new Map<number, number[]>();
+                    for (const assignment of save_receipt.appendedRows) {
                         const sheet = persisted_source.meta().sheets[assignment.sheetIndex];
                         if (!sheet) throw new Error('A saved row receipt lost its worksheet.');
-                        const physical_format = physical_row_format(
+                        const rows = rows_by_sheet.get(assignment.sheetIndex) ?? [];
+                        rows.push(assignment.sourceRow);
+                        rows_by_sheet.set(assignment.sheetIndex, rows);
+                    }
+                    const readers = new Map<number, (index: number) => PendingRowFormat>();
+                    for (const [sheet_index, rows] of rows_by_sheet) {
+                        readers.set(sheet_index, physical_row_format_reader(
                             persisted_source,
-                            assignment.sheetIndex,
-                            assignment.sourceRow,
+                            sheet_index,
+                            rows,
                             saved_bytes,
-                        );
+                        ));
+                    }
+                    const read_counts = new Map<number, number>();
+                    const appendedRows = save_receipt.appendedRows.map((assignment) => {
+                        // Rows were listed per sheet in this same order.
+                        const read_index = read_counts.get(assignment.sheetIndex) ?? 0;
+                        read_counts.set(assignment.sheetIndex, read_index + 1);
+                        const physical_format = readers.get(assignment.sheetIndex)!(read_index);
                         const inherited_viewer_height = assignment.savedRow?.format.kind === 'xlsx'
                             ? assignment.savedRow.format.viewerRowHeight
                             : undefined;
@@ -18649,14 +18675,12 @@ export function attach_viewer(
                                 !== template.format.styleFingerprint)
                     ))
                 ) return false;
-                for (const removal of desired.tailRemovals) {
-                    if (!saved_row_unchanged(
-                        replay_source,
-                        structural.resolvedSheetIndex,
-                        removal,
-                        is_xlsx ? xlsx_bytes! : undefined,
-                    )) return false;
-                }
+                if (first_changed_saved_row(
+                    replay_source,
+                    structural.resolvedSheetIndex,
+                    desired.tailRemovals,
+                    is_xlsx ? xlsx_bytes! : undefined,
+                ) !== -1) return false;
             }
         } catch {
             return false;

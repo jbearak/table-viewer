@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { build_source_from_buffer } from '../data-source/from-buffer';
+import { ZipPackage } from '../zip-package';
 import {
+    first_changed_saved_row,
     persisted_saved_row_snapshot,
     physical_row_format,
     saved_row_unchanged,
@@ -87,5 +89,41 @@ describe('saved appended rows', () => {
         const savedRow = snapshot_of(source, source.meta().sheets[0].sourceRowCount - 1, undefined);
         expect(() => saved_row_unchanged(source, 0, { sourceRow: 5, savedRow }, undefined))
             .toThrow(/no longer available/u);
+    });
+
+    it('checks many saved XLSX rows with one read of the worksheet', async () => {
+        // Undo of a large paste checks every saved row; each check reopened
+        // the package and scanned the whole worksheet.
+        const bytes = new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'basic.xlsx')));
+        const source = await build_source_from_buffer(bytes, 'book.xlsx');
+        const rows = source.meta().sheets[0].sourceRowCount;
+        const saved = Array.from({ length: rows }, (_, row) => ({
+            sourceRow: row,
+            savedRow: snapshot_of(source, row, bytes),
+        }));
+        expect(saved.length).toBeGreaterThan(1);
+        const reads = vi.spyOn(ZipPackage.prototype, 'read');
+        try {
+            expect(first_changed_saved_row(source, 0, saved, bytes)).toBe(-1);
+            expect(reads.mock.calls.filter(([path]) => path.startsWith('/xl/worksheets/'))).toHaveLength(1);
+        } finally {
+            reads.mockRestore();
+        }
+        const changed = saved.map((entry, index) => index === 1
+            ? { ...entry, savedRow: { ...entry.savedRow, format: { kind: 'none' as const } } }
+            : entry);
+        expect(first_changed_saved_row(source, 0, changed, bytes)).toBe(1);
+
+        // A later row that can't be read doesn't hide an earlier change: the
+        // rows are still compared in order.
+        const zip = ZipPackage.open(bytes);
+        const sheet = Buffer.from(zip.read('/xl/worksheets/sheet1.xml')!).toString('utf8');
+        zip.replace('/xl/worksheets/sheet1.xml', Buffer.from(
+            sheet.replace('<row r="3" ', '<row r="3" ht="-1" '),
+            'utf8',
+        ));
+        const broken = zip.write();
+        expect(() => first_changed_saved_row(source, 0, saved, broken)).toThrow(/invalid height/);
+        expect(first_changed_saved_row(source, 0, changed, broken)).toBe(1);
     });
 });

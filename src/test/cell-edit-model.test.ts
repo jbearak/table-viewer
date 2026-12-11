@@ -68,6 +68,13 @@ describe('parse_cell_edit / cell_edits_equal', () => {
         expect(parse_cell_edit('a \\*b\\*', 'markdown')).toEqual({ text: 'a *b*' });
     });
 
+    it('a typed Windows path keeps its backslashes, and opens as typed', () => {
+        for (const path of ['C:\\Reports\\May.xlsx', '\\\\server\\share\\f.xlsx', 'DOMAIN\\user']) {
+            expect(parse_cell_edit(path, 'markdown')).toEqual({ text: path });
+            expect(cell_edit_text({ raw: path }, 'markdown')).toBe(path);
+        }
+    });
+
     it('retyping a cell\'s own content compares equal; a formatting-only change does not', () => {
         const cell = {
             raw: 'plain bold',
