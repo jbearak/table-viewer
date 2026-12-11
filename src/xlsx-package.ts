@@ -10,6 +10,7 @@ import {
     type CellArea,
     type ExcelTablePlacement,
     worksheet_content_cells,
+    worksheet_rich_string_cells,
     worksheet_value_metadata_cells,
     writable_worksheet_sheet_data,
     type XlsxCellEdit,
@@ -53,6 +54,7 @@ import {
     get_attr as get_xml_attr,
     namespace_declarations,
     find_element_section,
+    iter_elements,
     iter_elements_markup,
 } from './ooxml-xml';
 import { font_to_style } from './xlsx-rich-text';
@@ -67,7 +69,11 @@ import {
 import type { DateMode } from './spreadsheet-format';
 import { parse_relationships, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
 import { resolve_target, workbook_defined_names, xml_byte_encoding } from './xlsx-structural-support';
-import { remove_hyperlink_relationships, type XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
+import {
+    remove_hyperlink_relationships,
+    scan_worksheet_hyperlinks,
+    type XlsxHyperlinkEdit,
+} from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { PendingRowId } from './pending-changes';
 import type { PendingColumnId } from './worksheet-layout';
@@ -1504,15 +1510,28 @@ export function write_xlsx_workbook_cell_edits(
                 const key = `${move.destinationRow}:${move.destinationColumn}`;
                 first_paste.set(key, Math.min(first_paste.get(key) ?? Infinity, move.order ?? 0));
             }
+            // Formatted runs and phonetic readings are lost the same way: the
+            // writer writes the text plain, wherever it lands.
+            const rich = worksheet_rich_string_cells(
+                worksheet_scan_input(content),
+                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+            );
+            const formatted = new Set(rich.inline);
+            if (rich.shared.size > 0) {
+                const rich_items = rich_shared_string_items(zip, new Set(rich.shared.values()));
+                for (const [key, item] of rich.shared) if (rich_items.has(item)) formatted.add(key);
+            }
             for (const move of sheet_moves) {
                 const key = `${move.sourceRow}:${move.sourceColumn}`;
-                if (!pictured.has(key)) continue;
+                if (!pictured.has(key) && !formatted.has(key)) continue;
                 if ((first_paste.get(key) ?? Infinity) < (move.order ?? 0)) continue;
-                throw new Error(
-                    `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
-                    + ` on "${parts[sheet_index]?.name ?? 'this sheet'}" holds a picture or other cell content`
-                    + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
-                );
+                const cell = `${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
+                    + ` on "${parts[sheet_index]?.name ?? 'this sheet'}"`;
+                throw new Error(pictured.has(key)
+                    ? `Can't save this cut: ${cell} holds a picture or other cell content`
+                        + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.'
+                    : `Can't save this cut: ${cell} holds text with formatting or a phonetic reading`
+                        + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.');
             }
         }
         const destinations_by_operation = new Set(moves.map((move) =>
@@ -1555,7 +1574,56 @@ export function write_xlsx_workbook_cell_edits(
                 );
             }
         }
+        // A hyperlink belongs to its cell's address, and this save moves only
+        // values, so the link would stay on the emptied source and the moved
+        // text would lose it. Pasted back onto its own cell, the link stays.
+        for (const [sheet_index, sheet_moves] of moves_by_sheet) {
+            const part = parts[sheet_index];
+            if (part === undefined) continue;
+            const linked = scan_worksheet_hyperlinks(read_worksheet_bytes(
+                sheet_index,
+                'Could not read a worksheet to validate a move',
+            )).map((link) => parse_a1_area(link.ref)).filter((area) => area !== null);
+            if (linked.length === 0) continue;
+            for (const move of sheet_moves) {
+                if (move.sourceRow === move.destinationRow && move.sourceColumn === move.destinationColumn) continue;
+                if (!linked.some((area) => move.sourceRow >= area.first_row && move.sourceRow <= area.last_row
+                    && move.sourceColumn >= area.first_col && move.sourceColumn <= area.last_col)) continue;
+                throw new Error(
+                    `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
+                    + ` on "${part.name}" has a link, and Table Viewer can't move links. `
+                    + 'Undo the cut, or move the cells in Excel.',
+                );
+            }
+        }
         const retarget_formula = compile_a1_formula_move_retargeter(sheet_names, moves);
+        // An Excel table keeps its calculated column's formula, and its totals
+        // row's, in the table part, for the rows Excel adds next. This save
+        // retargets cell formulas only, so a moved input would leave the
+        // table's copy pointing at the emptied cell.
+        for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
+            const tables = read_worksheet_excel_tables(
+                zip,
+                parts[sheet_index].path,
+                read_worksheet_bytes(sheet_index, 'Could not read a worksheet to validate a move'),
+                () => {
+                    throw new Error(
+                        `Can't save this cut: worksheet "${sheet_names[sheet_index]}" contains an Excel table `
+                        + 'Table Viewer cannot read, so it cannot tell whether the table\'s formulas refer to the moved cells.',
+                    );
+                },
+            );
+            for (const table of tables) {
+                for (const formula of table.formulas) {
+                    if (retarget_formula(`=${formula}`, sheet_index) === `=${formula}`) continue;
+                    const name = excel_table_name(table.open);
+                    throw new Error(
+                        `Can't save this cut: the formula of table${name === '' ? '' : ` "${name}"`} refers to cells it moves, `
+                        + 'and Table Viewer can\'t change a table\'s formulas. Undo the cut, or move the cells in Excel.',
+                    );
+                }
+            }
+        }
         // Excel moves a defined name with the cells it names, but this save
         // only retargets cell formulas, and the calculator reads names as they
         // are. Refuse rather than leave the name on the emptied cell.
@@ -2016,6 +2084,8 @@ interface ExcelTableRectangle {
     readonly header_rows: number;
     /** The `ref`'s first row as written, where its header rows start. */
     readonly written_first_row: number;
+    /** Its calculated column and totals row formulas, decoded. */
+    readonly formulas: readonly string[];
 }
 
 /** A table's display name from its opening `<table>` tag, or ''. */
@@ -2034,6 +2104,36 @@ function excel_table_name(open: string): string {
  * spelling. A table that cannot be read, or a `<tablePart>` that cannot be
  * followed, is unreadable, since where that table sits is then unknown.
  */
+/** The rows and columns of an A1 cell or range reference, 0-based, or null. */
+function parse_a1_area(ref: string): { first_row: number; last_row: number; first_col: number; last_col: number } | null {
+    const match = /^\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/.exec(ref.trim().toUpperCase());
+    if (!match) return null;
+    const rows = [Number(match[2]) - 1, Number(match[4] ?? match[2]) - 1];
+    const cols = [column_number(match[1]), column_number(match[3] ?? match[1])];
+    return {
+        first_row: Math.min(...rows),
+        last_row: Math.max(...rows),
+        first_col: Math.min(...cols),
+        last_col: Math.max(...cols),
+    };
+}
+
+/**
+ * Which of `items` (0-based shared string indices) hold formatted runs or a
+ * phonetic reading. Reads the part the reader reads.
+ */
+function rich_shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): Set<number> {
+    const found = new Set<number>();
+    const xml = read_part_text(zip, '/xl/sharedStrings.xml');
+    if (xml === null) return found;
+    let index = 0;
+    iter_elements(xml, 'si', (_open, inner) => {
+        if (items.has(index) && /<(?:r|rPh)[\s>/]/.test(inner)) found.add(index);
+        index += 1;
+    });
+    return found;
+}
+
 function read_worksheet_excel_tables(
     zip: ZipPackage,
     sheet_path: string,
@@ -2112,7 +2212,16 @@ function read_worksheet_excel_tables(
         if (!ref || !/^\d+$/.test(header_rows_text)) unreadable();
         const [first_row, last_row] = [Number(ref![2]) - 1, Number(ref![4]) - 1];
         const [first_col, last_col] = [column_number(ref![1]), column_number(ref![3])];
+        const table_text = utf8_text(table!, 0, table!.length);
+        const formulas: string[] = [];
+        for (const tag of ['calculatedColumnFormula', 'totalsRowFormula']) {
+            iter_elements_markup(table_text, tag, (_open, inner) => {
+                const formula = decode_xml(inner).trim().replace(/^=/, '');
+                if (formula !== '') formulas.push(formula);
+            });
+        }
         tables.push({
+            formulas,
             open,
             first_row: Math.min(first_row, last_row),
             last_row: Math.max(first_row, last_row),

@@ -2603,6 +2603,106 @@ describe('write_xlsx_cell_edits', () => {
         }])).not.toThrow();
     });
 
+    it('refuses a cut whose source text has formatted runs or a phonetic reading', () => {
+        // A2 is shared string 4 ("Alice"); A3 becomes an inline string with a reading.
+        const formatted = patched_basic([
+            ['/xl/sharedStrings.xml', '<si><t>Alice</t></si>',
+                '<si><r><rPr><strike/></rPr><t>Ali</t></r><r><t>ce</t></r></si>'],
+            ['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+                '<c r="A3" t="inlineStr"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>'],
+        ]);
+        const cut = (row: number, value: string) => [{
+            sheetIndex: 0,
+            edits: [
+                { row, col: 0, value: '' },
+                { row: 5, col: 4, value, movedFrom: { row, col: 0 } },
+            ],
+        }];
+        expect(() => write_xlsx_workbook_cell_edits(formatted, cut(1, 'Alice')))
+            .toThrow(/A2 on "People" holds text with formatting or a phonetic reading/);
+        expect(() => write_xlsx_workbook_cell_edits(formatted, cut(2, 'Bob')))
+            .toThrow(/A3 on "People" holds text with formatting or a phonetic reading/);
+        // Rewriting the cell writes the text plain even when pasted back onto it.
+        expect(() => write_xlsx_workbook_cell_edits(formatted, [{
+            sheetIndex: 0,
+            edits: [{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0 } }],
+        }])).toThrow(/A2 on "People" holds text with formatting/);
+        // Plain text moves as before, from the same sheet and string table.
+        const plain = patched_basic([
+            ['/xl/sharedStrings.xml', '<si><t>Alice</t></si>',
+                '<si><r><rPr><strike/></rPr><t>Ali</t></r><r><t>ce</t></r></si>'],
+        ]);
+        expect(() => write_xlsx_workbook_cell_edits(plain, cut(2, 'Bob'))).not.toThrow();
+        // Once an earlier cut has pasted over the formatted text, cutting that cell on is fine.
+        expect(() => write_xlsx_workbook_cell_edits(formatted, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 1, col: 0, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
+                { row: 5, col: 4, value: '30', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 2 } },
+            ],
+        }])).not.toThrow();
+    });
+
+    it('refuses a cut whose source cell has a link', () => {
+        const linked = patched_basic([[
+            '/xl/worksheets/sheet1.xml',
+            '<pageMargins ',
+            '<hyperlinks><hyperlink ref="b2:B3" location="Inventory!A1" display="30"/></hyperlinks><pageMargins ',
+        ]]);
+        const cut = (row: number, col: number, value: string) => [{
+            sheetIndex: 0,
+            edits: [
+                { row, col, value: '' },
+                { row: 5, col: 4, value, movedFrom: { row, col } },
+            ],
+        }];
+        expect(() => write_xlsx_workbook_cell_edits(linked, cut(2, 1, '25')))
+            .toThrow(/B3 on "People" has a link, and Table Viewer can't move links/);
+        // Pasted back where it was cut from, the link stays with its cell.
+        expect(() => write_xlsx_workbook_cell_edits(linked, [{
+            sheetIndex: 0,
+            edits: [{ row: 1, col: 1, value: '30', movedFrom: { row: 1, col: 1 } }],
+        }])).not.toThrow();
+        // A cell outside the link moves as before.
+        expect(() => write_xlsx_workbook_cell_edits(linked, cut(1, 2, 'TRUE'))).not.toThrow();
+    });
+
+    it('refuses a cut that moves a cell an Excel table formula refers to', () => {
+        const file = CFB.read(readFileSync('src/test/fixtures/basic.xlsx'), { type: 'buffer' });
+        const replace = (path: string, from: string, to: string) => {
+            const entry = CFB.find(file, path)!;
+            const after = Buffer.from(entry.content as Uint8Array).toString('utf8').replace(from, to);
+            entry.content = Buffer.from(after, 'utf8');
+            entry.size = entry.content.length;
+        };
+        replace('/xl/worksheets/sheet1.xml', '</worksheet>', '<tableParts count="1"><tablePart r:id="rIdT"/></tableParts></worksheet>');
+        replace('/[Content_Types].xml', '</Types>', '<Override PartName="/xl/tables/table1.xml" '
+            + 'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>');
+        CFB.utils.cfb_add(file, '/xl/worksheets/_rels/sheet1.xml.rels', Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + '<Relationship Id="rIdT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" '
+            + 'Target="../tables/table1.xml"/></Relationships>'));
+        CFB.utils.cfb_add(file, '/xl/tables/table1.xml', Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            + 'id="1" name="Staff" displayName="Staff" ref="A1:D3"><tableColumns count="4">'
+            + '<tableColumn id="1" name="Name"/><tableColumn id="2" name="Age"/><tableColumn id="3" name="Active"/>'
+            + '<tableColumn id="4" name="Joined"><calculatedColumnFormula>$F$1&amp;[@Name]</calculatedColumnFormula></tableColumn>'
+            + '</tableColumns></table>'));
+        const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true });
+        const tabled = written instanceof Uint8Array ? written : new Uint8Array(written as ArrayBufferLike);
+        const cut = (from: { row: number; col: number }, value: string) => [{
+            sheetIndex: 0,
+            edits: [
+                { row: from.row, col: from.col, value: '' },
+                { row: 7, col: 7, value, movedFrom: from },
+            ],
+        }];
+        expect(() => write_xlsx_workbook_cell_edits(tabled, cut({ row: 0, col: 5 }, '')))
+            .toThrow(/the formula of table "Staff" refers to cells it moves/);
+        expect(() => write_xlsx_workbook_cell_edits(tabled, cut({ row: 1, col: 1 }, '30'))).not.toThrow();
+    });
+
     it('applies chained moves in order and respects explicit formula edit order', async () => {
         const raw = patched_basic([[
             '/xl/worksheets/sheet1.xml',
