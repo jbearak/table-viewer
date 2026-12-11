@@ -19103,7 +19103,10 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
             persistedHyperlink: null,
         });
         expect(cell_delta).toBeDefined();
-        const format_template = { id: 'restored-template', format: { kind: 'none' as const } };
+        const format_template = {
+            id: 'restored-format:saved-row-id',
+            format: { kind: 'none' as const },
+        };
         const restored_row = {
             id: 'saved-row-id',
             cells: { 0: { value: 'saved' } },
@@ -19134,6 +19137,10 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         await undo_via_menu();
         await vi.waitUntil(() => sent(post_message, 'requestRestoreSavedRows') !== undefined);
         const restoration = sent(post_message, 'requestRestoreSavedRows');
+        // The host labels the format it restores with the ID this history
+        // gave the row, so the replay below names the template it reserved.
+        expect(restoration.appendHistoryIds).toEqual(['saved-row-id']);
+        expect(restoration.formatTemplateIds).toEqual(['restored-format:saved-row-id']);
         await dispatch_host_message({
             type: 'restoreSavedRowsResult',
             requestId: restoration.requestId,

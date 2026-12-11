@@ -594,6 +594,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: source_generation,
             appendHistoryIds: [assignment.pendingRowId],
+            formatTemplateIds: [`restored-format:${assignment.pendingRowId}`],
         });
         const restoration = panel.__messages.find((message) => (
             typeof message === 'object'
@@ -604,8 +605,7 @@ describe('xlsx edit sessions', () => {
         expect(restoration.granted, restoration.reason).toBe(true);
         const format = assignment.savedRow!.format;
         const template = {
-            id: `restored-format:${createHash('sha256')
-                .update(JSON.stringify(format)).digest('hex')}`,
+            id: `restored-format:${assignment.pendingRowId}`,
             format,
         };
         const row = {
@@ -7804,6 +7804,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
+            formatTemplateIds: [`restored-format:${restoration.assignment.pendingRowId}`],
         });
         expect(panel.__messages).toContainEqual(expect.objectContaining({
             type: 'restoreSavedRowsResult',
@@ -7862,6 +7863,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
+            formatTemplateIds: [`restored-format:${restoration.assignment.pendingRowId}`],
         });
         expect(panel.__messages).toContainEqual(expect.objectContaining({
             type: 'restoreSavedRowsResult',
@@ -8036,6 +8038,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
+            formatTemplateIds: [`restored-format:${restoration.assignment.pendingRowId}`],
         });
         expect(panel.__messages).toContainEqual(expect.objectContaining({
             type: 'restoreSavedRowsResult',
@@ -8147,6 +8150,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: [restoration.assignment.pendingRowId],
+            formatTemplateIds: [`restored-format:${restoration.assignment.pendingRowId}`],
         });
         expect(panel.__messages).toContainEqual(expect.objectContaining({
             type: 'restoreSavedRowsResult',
@@ -8239,6 +8243,51 @@ describe('xlsx edit sessions', () => {
 
         const restore_session = await request_edit_session_when_available(panel, 'restore-edit');
         const restored_source = latest_snapshot(panel);
+        // The window names each restored row's template, and the host labels
+        // the format it owns with that name. A request without names, with a
+        // name outside the restored-format namespace, or with one name for two
+        // different formats is refused before anything is reserved.
+        expect(JSON.stringify(assignments[0].savedRow!.format))
+            .not.toBe(JSON.stringify(assignments[1].savedRow!.format));
+        const refused_restoration = async (
+            request_id: string,
+            format_template_ids: unknown,
+        ) => {
+            await panel.__receive({
+                type: 'requestRestoreSavedRows',
+                requestId: request_id,
+                editSessionId: restore_session,
+                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
+                sourceGeneration: restored_source.sourceGeneration,
+                appendHistoryIds: admission.rowIds!,
+                formatTemplateIds: format_template_ids,
+            } as unknown as Extract<import('../types').WebviewMessage, { type: 'requestRestoreSavedRows' }>);
+            await controller_of(panel).drain();
+            return panel.__messages.find((message) => (
+                typeof message === 'object'
+                && message !== null
+                && (message as { type?: unknown }).type === 'restoreSavedRowsResult'
+                && (message as { requestId?: unknown }).requestId === request_id
+            )) as Extract<import('../types').HostMessage, { type: 'restoreSavedRowsResult' }>;
+        };
+        expect((await refused_restoration('restore-without-template-ids', undefined)).granted)
+            .toBe(false);
+        expect((await refused_restoration(
+            'restore-short-template-ids',
+            [`restored-format:${admission.rowIds![0]}`],
+        )).granted).toBe(false);
+        expect((await refused_restoration(
+            'restore-foreign-template-ids',
+            admission.rowIds!.map(() => admission.formatTemplate!.id),
+        )).granted).toBe(false);
+        const shared = await refused_restoration(
+            'restore-one-id-two-formats',
+            admission.rowIds!.map(() => `restored-format:${admission.rowIds![0]}`),
+        );
+        expect(shared).toMatchObject({
+            granted: false,
+            reason: 'A saved row format identity conflicts with current pending work.',
+        });
         await panel.__receive({
             type: 'requestRestoreSavedRows',
             requestId: 'restore-two-row-batch',
@@ -8246,6 +8295,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: restored_source.sourceGeneration,
             appendHistoryIds: admission.rowIds!,
+            formatTemplateIds: admission.rowIds!.map((id) => `restored-format:${id}`),
         });
         const restoration = panel.__messages.find((message) => (
             typeof message === 'object'
@@ -8351,8 +8401,7 @@ describe('xlsx edit sessions', () => {
         const restored_templates = assignments.map((assignment) => {
             const format = assignment.savedRow!.format;
             return {
-                id: `restored-format:${createHash('sha256')
-                    .update(JSON.stringify(format)).digest('hex')}`,
+                id: `restored-format:${assignment.pendingRowId}`,
                 format,
             };
         });
@@ -8401,6 +8450,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: restored_source.sourceGeneration,
             appendHistoryIds: admission.rowIds!,
+            formatTemplateIds: admission.rowIds!.map((id) => `restored-format:${id}`),
         });
         const retry = panel.__messages.find((message) => (
             typeof message === 'object'
@@ -8542,6 +8592,7 @@ describe('xlsx edit sessions', () => {
             worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
             sourceGeneration: latest_snapshot(panel).sourceGeneration,
             appendHistoryIds: admission.rowIds!,
+            formatTemplateIds: admission.rowIds!.map((id) => `restored-format:${id}`),
         });
         const repeated = panel.__messages.find((message) => (
             typeof message === 'object'

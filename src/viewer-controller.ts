@@ -230,6 +230,7 @@ import {
     MAX_PENDING_APPENDED_ROWS,
     MAX_PENDING_COLUMNS,
     MAX_PENDING_ROW_ID_LENGTH,
+    RESTORED_FORMAT_TEMPLATE_PREFIX,
     own_pending_structural_changes,
     appended_rows,
     has_inserted_or_moved_rows,
@@ -12303,12 +12304,25 @@ export function attach_viewer(
         const ids = Array.isArray(message.appendHistoryIds)
             ? message.appendHistoryIds
             : [];
+        // The renderer's history already names each restored row's template;
+        // the host labels the format it owns with that name (and checks the
+        // name is used for one format only), so the replay that follows can
+        // name the template this restoration reserved.
+        const requested_template_ids = Array.isArray(message.formatTemplateIds)
+            ? message.formatTemplateIds
+            : [];
         if (
             !requested_target
             || ids.length === 0
             || ids.length > MAX_PENDING_APPENDED_ROWS
             || new Set(ids).size !== ids.length
             || ids.some((id) => typeof id !== 'string' || id.length === 0 || id.length > 128)
+            || requested_template_ids.length !== ids.length
+            || requested_template_ids.some((id) => (
+                typeof id !== 'string'
+                || !id.startsWith(RESTORED_FORMAT_TEMPLATE_PREFIX)
+                || id.length > MAX_PENDING_ROW_ID_LENGTH
+            ))
         ) {
             await refuse('The saved-row restoration request is invalid.');
             return;
@@ -12445,21 +12459,22 @@ export function attach_viewer(
             await refuse('The saved row format no longer matches this file.');
             return;
         }
-        const template_by_fingerprint = new Map<string, PendingRowFormatTemplate>();
-        const template_for_authority = authorities.map((authority) => {
+        const template_by_id = new Map<string, PendingRowFormatTemplate>();
+        const template_for_authority: PendingRowFormatTemplate[] = [];
+        for (const [index, authority] of authorities.entries()) {
             const format = authority!.savedRow.format;
-            const fingerprint = content_digest(new TextEncoder().encode(JSON.stringify(format)));
-            let template = template_by_fingerprint.get(fingerprint);
+            const id = requested_template_ids[index];
+            let template = template_by_id.get(id);
             if (template === undefined) {
-                template = Object.freeze({
-                    id: `restored-format:${fingerprint}`,
-                    format,
-                });
-                template_by_fingerprint.set(fingerprint, template);
+                template = Object.freeze({ id, format });
+                template_by_id.set(id, template);
+            } else if (JSON.stringify(template.format) !== JSON.stringify(format)) {
+                await refuse('A saved row format identity conflicts with current pending work.');
+                return;
             }
-            return template;
-        });
-        const templates = [...template_by_fingerprint.values()];
+            template_for_authority.push(template);
+        }
+        const templates = [...template_by_id.values()];
         const tentative_templates = [...(durable?.formatTemplates ?? [])];
         for (const template of templates) {
             const existing = tentative_templates.find((candidate) => candidate.id === template.id);

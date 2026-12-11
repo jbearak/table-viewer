@@ -9334,6 +9334,7 @@ export function App(): React.JSX.Element {
                     const restoration_groups = new Map<string, {
                         worksheet: WorksheetTarget;
                         ids: string[];
+                        templateIds: string[];
                     }>();
                     for (const change of replay_entry.action.changes) {
                         if (
@@ -9348,11 +9349,13 @@ export function App(): React.JSX.Element {
                         const group = restoration_groups.get(key) ?? {
                             worksheet: change.delta.worksheet,
                             ids: [],
+                            templateIds: [],
                         };
                         group.ids.push(change.delta.pendingRowId);
+                        group.templateIds.push(desired.formatTemplateId);
                         restoration_groups.set(key, group);
                     }
-                    for (const { worksheet, ids } of restoration_groups.values()) {
+                    for (const { worksheet, ids, templateIds } of restoration_groups.values()) {
                         const sheet_index = worksheet_target_index(sheets, worksheet);
                         if (sheet_index === undefined) {
                             // The worksheet the rows were saved on is gone.
@@ -9383,6 +9386,7 @@ export function App(): React.JSX.Element {
                                 worksheet,
                                 sourceGeneration: source_generation,
                                 appendHistoryIds: ids,
+                                formatTemplateIds: templateIds,
                             });
                         });
                         if (history_document_ref.current !== replay_document) return;

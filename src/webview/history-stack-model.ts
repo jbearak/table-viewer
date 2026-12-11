@@ -21,6 +21,7 @@ import {
     type SavedAppendedRowSnapshot,
     type StructuralBasis,
     pending_rows,
+    RESTORED_FORMAT_TEMPLATE_PREFIX,
 } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
 import { append_source_rows_to_layout, type ColumnLayout, type RowLayout } from '../worksheet-layout';
@@ -2256,7 +2257,7 @@ export function rekey_committed_tail_removal_history(
                 structural_values_equal(candidate.format, format));
             if (template === undefined) {
                 template = Object.freeze({
-                    id: `restored-format:${append_history_id}`,
+                    id: `${RESTORED_FORMAT_TEMPLATE_PREFIX}${append_history_id}`,
                     format,
                 });
                 candidates.push(template);
