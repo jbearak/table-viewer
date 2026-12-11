@@ -292,9 +292,9 @@ describe("copy-paste", () => {
         const result = getCopyBufferContents(cells, columnIndexes);
 
         expect(result.textPlain).toBe("Display  Hello");
-        // Spaces are kept by the table's `white-space` style, not by markup per space.
+        // A run of spaces alternates `&nbsp;` and a space; no element per space.
         expect(result.textHtml).toContain(
-            '<td gdg-raw-value="Hello" gdg-format="string">Display  Hello</td>'
+            '<td gdg-raw-value="Hello" gdg-format="string">Display&nbsp; Hello</td>'
         );
         expect(result.textHtml).toContain("white-space:pre-wrap");
     });
@@ -1067,5 +1067,20 @@ test("a padded field's HTML grows with its text, not per space", () => {
         [{ displayColumn: 0 }, { displayColumn: 1 }],
         new Uint8Array(2),
     );
-    expect(html.length).toBeLessThanOrEqual(text.length + 500);
+    // `&nbsp;` in a run costs a few bytes a space, never an element.
+    expect(html.length).toBeLessThanOrEqual(6 * text.length);
+    expect(html).not.toMatch(/<span/);
+    // Pasted back as someone else's HTML, the spaces are spaces again.
+    expect(decodeHTML(html)?.[0][0].rawValue).toBe(values[0][0]);
+});
+
+test("a leading space and a run of spaces survive an external paste of the HTML", () => {
+    const html = getCopyBufferContents([[{
+        kind: GridCellKind.Text,
+        data: " a   b",
+        displayData: " a   b",
+        allowOverlay: true,
+    }]], [0]).textHtml;
+    expect(html).toContain(">&nbsp;a&nbsp; &nbsp;b<");
+    expect(decodeHTML(html)?.[0][0].formatted).toBe(" a   b");
 });

@@ -411,6 +411,10 @@ function createTextBuffer(copyBuffer: CopyBuffer): string {
 const HTML_TABLE_STYLE =
     `<style type="text/css"><!--br {mso-data-placement:same-cell;} td {white-space:pre-wrap;}--></style>`;
 
+function alternateSpaces(count: number): string {
+    return "&nbsp; ".repeat(count >> 1) + (count % 2 === 1 ? "&nbsp;" : "");
+}
+
 function formatHtmlTextContent(text: string): string {
     // The following formatting for the `html` variable ensures that when pasting,
     // spaces are preserved in both Google Sheets and Excel. This is done by:
@@ -419,7 +423,13 @@ function formatHtmlTextContent(text: string): string {
     //    paste operation
     // 3. Escaping markup first (fork change), so cell text such as `</td><td>` stays text instead of
     //    becoming extra cells when the HTML flavor is pasted.
-    return escapeHtmlText(text).replace(/\t/g, "    ");
+    // Importers that ignore CSS (Excel, Word) collapse runs of spaces, so a
+    // run alternates `&nbsp;` with a space and a leading space is `&nbsp;`.
+    // Entities, not elements: the markup stays a few bytes a space.
+    return escapeHtmlText(text)
+        .replace(/\t/g, "    ")
+        .replace(/ {2,}/g, run => alternateSpaces(run.length))
+        .replace(/^ /, "&nbsp;");
 }
 
 // The HTML parser rewrites a literal CR (alone or before LF) to LF in both
