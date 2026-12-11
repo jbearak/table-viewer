@@ -812,8 +812,20 @@ export function rebase_restores_rewritten_formula(
     if (!overlay_is_plain_content(delta.beforeOverlay) || !overlay_is_plain_content(delta.afterOverlay)) {
         return false;
     }
+    return delta_restores_formula_over(delta, saved.value);
+}
+
+/**
+ * Whether either side of `delta` shows formula text other than `saved`: the
+ * text a replay of that side would write back over the saved file. Rich text
+ * that starts with `=` is not a formula.
+ */
+export function delta_restores_formula_over(
+    delta: CellHistoryDelta,
+    saved: HistoryValue,
+): boolean {
     const restores_formula = (value: HistoryValue): boolean =>
-        !history_values_equal(value, saved.value!)
+        !history_values_equal(value, saved)
         && xlsx_edit_writes_formula(value.text, value.runs?.runs.length ? value.runs.runs : undefined);
     return restores_formula(recorded_value_content(delta, 'undo'))
         || restores_formula(recorded_value_content(delta, 'redo'));

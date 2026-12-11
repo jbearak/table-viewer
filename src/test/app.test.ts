@@ -26,6 +26,7 @@ import { sheet_edits } from './pending-edits-helper';
 import {
     MAX_PENDING_CHANGES_ENCODED_BYTES,
     MAX_PENDING_USER_CHANGES_ENCODED_BYTES,
+    type PendingAppendedRow,
     type PendingStructuralConflict,
 } from '../pending-changes';
 import {
@@ -19478,6 +19479,110 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
 
     it('undoes back to formula-like text in a file whose saves rewrite no formulas', async () => {
         const post_message = await undo_formula_overwrite_after_save({ cut: true, editSyntax: 'plain' });
+        await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
+        expect(sent(post_message, 'showWarning')).toBeUndefined();
+    });
+
+    /**
+     * The same overwrite in a row added to Sheet1 rather than a source cell:
+     * the row held `=Rates!A1*2`, then 99, and the save that wrote it also
+     * carried a cut on Rates when `cut` is set. Then press Undo.
+     */
+    async function undo_added_row_formula_overwrite_after_save(cut: boolean) {
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sheet1', 'Rates'], false);
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' },
+        }));
+        await acquire_editing_session(post_message, 'saved-edit-session');
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        const row = (value: string): PendingAppendedRow => ({
+            id: 'row-a',
+            cells: { 0: { value } },
+            formatTemplateId: 'plain',
+            createdOrder: 1,
+        });
+        const record = props.history_store!.stage_record({
+            label: 'Edit cell',
+            changes: [{
+                kind: 'rowAppend',
+                delta: {
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    pendingRowId: 'row-a',
+                    before: row('=Rates!A1*2'),
+                    after: row('99'),
+                    beforeIndex: 0,
+                    afterIndex: 0,
+                    formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                },
+            }],
+        });
+        expect(record.commit()).toBe(true);
+        record.notify();
+        const operation: CsvSaveOperation = {
+            editSessionId: 'saved-edit-session',
+            saveRequestId: 'save-1',
+            worksheets: [
+                {
+                    sheetIndex: 0,
+                    sheetName: 'Sheet1',
+                    edits: {},
+                    dirtyEdits: {},
+                    structuralChanges: {
+                        formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                        appendedRows: [row('99')],
+                        tailRemovals: [],
+                        conflicts: [],
+                    },
+                },
+                ...(cut ? [{
+                    sheetIndex: 1,
+                    sheetName: 'Rates',
+                    edits: { '0:0': '', '2:0': '10' },
+                    dirtyEdits: {
+                        '0:0': { value: '', base: '10' },
+                        '2:0': { value: '10', base: '', movedFrom: { row: 0, col: 0, order: 1 } },
+                    },
+                }] : []),
+            ],
+        };
+        await dispatch_host_message({
+            type: 'saveOperationStarted',
+            lifecycle: { revision: 1, state: 'active', operation },
+        });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 2, state: 'succeeded', operation },
+            receipt: {
+                appendedRows: [{
+                    sheetIndex: 0,
+                    sheetName: 'Sheet1',
+                    pendingRowId: 'row-a',
+                    sourceRow: 1,
+                    savedFingerprint: 'saved-row-fingerprint',
+                    savedRow: { cells: { 0: { value: '99' } }, format: { kind: 'none' } },
+                }],
+                removedSourceRows: [],
+            },
+        });
+        post_message.mockClear();
+        await undo_via_menu();
+        return post_message;
+    }
+
+    it('refuses to undo an added row back to a formula a cut in the same save rewrote', async () => {
+        const post_message = await undo_added_row_formula_overwrite_after_save(true);
+        await vi.waitUntil(() => sent(post_message, 'showWarning') !== undefined);
+        expect(sent(post_message, 'showWarning').message).toBe(
+            "Can't undo past a save that moved cells or renamed columns: "
+            + 'formulas from before it no longer match the file.',
+        );
+        expect(sent(post_message, 'requestEditSession')).toBeUndefined();
+    });
+
+    it('undoes an added row back to its formula after a save that moved nothing', async () => {
+        const post_message = await undo_added_row_formula_overwrite_after_save(false);
         await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
         expect(sent(post_message, 'showWarning')).toBeUndefined();
     });

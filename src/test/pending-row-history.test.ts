@@ -355,6 +355,78 @@ describe('pending-row history planning', () => {
         });
     });
 
+    describe('a formula typed into an added row, then overwritten, saved with a cut or rename', () => {
+        // The save rewrote formulas that read the cut source (or the renamed
+        // column), but the added row's recorded formula is text from before it.
+        const blank = row('a', 1);
+        const formula: PendingAppendedRow = { ...blank, cells: { 0: { value: '=Rates!B2*2', valueEditOrder: 2 } } };
+        const overwritten: PendingAppendedRow = { ...blank, cells: { 0: { value: '99', valueEditOrder: 3 } } };
+        const recorded = () => record_actions([
+            { label: 'Append row', changes: [row_change('a', null, blank, null, 0)] },
+            { label: 'Edit cell', changes: [row_change('a', blank, formula, 0, 0)] },
+            { label: 'Edit cell', changes: [row_change('a', formula, overwritten, 0, 0)] },
+        ]);
+        const saved = (rewroteFormulas: boolean) => [{
+            worksheet,
+            pendingRowId: 'a',
+            sourceRow: 2,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: overwritten.cells, format: template.format },
+            ...(rewroteFormulas ? { rewroteFormulas: true as const } : {}),
+        }];
+
+        it('refuses to undo back to the formula, and everything before it', () => {
+            const history = rekey_saved_appended_row_history(recorded(), saved(true));
+            expect(history.undoStack).toEqual([]);
+            expect(peek_history(history, 'undo')).toMatchObject({
+                kind: 'blocked',
+                barrier: { reason: 'formula-rewrite-save' },
+            });
+        });
+
+        it('still undoes back to the formula when the save rewrote none', () => {
+            const history = rekey_saved_appended_row_history(recorded(), saved(false));
+            const top = history.undoStack.at(-1);
+            expect(history.undoStack).toHaveLength(3);
+            expect(plan_history_replay(top!.action, 'undo', () => ({
+                overlay: absent_overlay(),
+                persisted: history_value('99'),
+            }))).toMatchObject({
+                kind: 'plan',
+                writes: [{ entry: expect.objectContaining({ value: '=Rates!B2*2', base: '99' }) }],
+            });
+        });
+
+        it('drops a redo that would type the formula again', () => {
+            const six: PendingAppendedRow = { ...blank, cells: { 0: { value: '6', valueEditOrder: 2 } } };
+            const typed = record_actions([
+                { label: 'Append row', changes: [row_change('a', null, blank, null, 0)] },
+                { label: 'Edit cell', changes: [row_change('a', blank, six, 0, 0)] },
+                { label: 'Type formula', changes: [row_change('a', six, formula, 0, 0)] },
+            ]);
+            const undone = commit_history_move(typed, 'undo', typed.undoStack.at(-1)!);
+            if (undone.kind !== 'moved') throw new Error('not moved');
+            // The undo left the row showing 6, and that is what was saved.
+            const history = rekey_saved_appended_row_history(undone.state, [{
+                ...saved(true)[0],
+                savedRow: { cells: six.cells, format: template.format },
+            }]);
+            expect(history.redoStack).toEqual([]);
+            // What the undo stack holds restores no formula, and stays.
+            expect(history.undoStack.map((entry) => entry.action.label)).toEqual(['Append row', 'Edit cell']);
+            expect(history.barrier).toBeUndefined();
+        });
+
+        it('keeps an overwrite of the formula that brings back only plain text', () => {
+            // Undoing the formula's own typing brings back the empty cell.
+            const history = rekey_saved_appended_row_history(record_actions([
+                { label: 'Append row', changes: [row_change('a', null, blank, null, 0)] },
+                { label: 'Type formula', changes: [row_change('a', blank, formula, 0, 0)] },
+            ]), [{ ...saved(true)[0], savedRow: { cells: formula.cells, format: template.format } }]);
+            expect(history.undoStack.map((entry) => entry.action.label)).toEqual(['Append row', 'Type formula']);
+        });
+    });
+
     it('rekeys cut provenance through save, undo, save, redo, and save', () => {
         const appended = row('pending-a', 1, 'cut me');
         const destination = build_cell_history_delta({

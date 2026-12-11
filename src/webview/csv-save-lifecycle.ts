@@ -11,6 +11,7 @@ import {
     sanitized_wire_worksheet_target,
     save_lifecycle_correlation,
     worksheet_target_key,
+    worksheet_target_lookup,
     worksheet_target_matches,
     type CsvDirtyMap,
     type CsvSaveLifecycle,
@@ -19,6 +20,7 @@ import {
     type CsvSaveWorksheetOperation,
     type SheetPendingEditCells,
     type TerminalCsvSaveLifecycle,
+    type WorksheetIdentity,
     type WorksheetPendingEdits,
     type WorksheetTarget,
 } from '../types';
@@ -508,6 +510,28 @@ export function saved_worksheet_rewrites_formulas(
     const header_row = header.sourceRow ?? 0;
     return Object.keys(worksheet.edits)
         .some((key) => parse_cell_key(key)?.sourceRow === header_row);
+}
+
+/**
+ * Whether a save rewrote formula text anywhere in the workbook: whether any
+ * worksheet it wrote does (`saved_worksheet_rewrites_formulas`), since a cut
+ * on one worksheet retargets formulas on every other. `sheets` resolves each
+ * worksheet's Header Row; only an .xlsx save rewrites formulas at all.
+ */
+export function save_operation_rewrites_formulas(
+    operation: CsvSaveOperation,
+    sheets: readonly (WorksheetIdentity & { readonly excelFirstRowHeader?: SavedHeaderRow })[],
+    xlsx: boolean,
+): boolean {
+    if (!xlsx) return false;
+    const sheet_index_for = worksheet_target_lookup(sheets);
+    return save_operation_worksheets(operation).some((worksheet) => {
+        const sheet_index = sheet_index_for(worksheet);
+        return saved_worksheet_rewrites_formulas(
+            worksheet,
+            sheet_index === undefined ? undefined : sheets[sheet_index]?.excelFirstRowHeader,
+        );
+    });
 }
 
 export function remove_operation_owned_pending_structural_changes(

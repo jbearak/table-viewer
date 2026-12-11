@@ -241,7 +241,7 @@ import {
     save_lifecycle_correlation,
     save_operation_worksheets,
     saved_history_cells,
-    saved_worksheet_rewrites_formulas,
+    save_operation_rewrites_formulas,
     terminal_csv_save_settles_operation,
     type CsvSaveProjection,
 } from './csv-save-lifecycle';
@@ -702,6 +702,15 @@ interface WidthWriteSheet {
     readonly auto_fit_change?: AutoFitChange;
     /** The Pending Column widths the caller has just replaced: see `PendingWidthSheet`. */
     readonly pending_column_widths_before?: Readonly<Record<string, number | undefined>>;
+}
+
+/**
+ * Whether the open document is an .xlsx workbook. The window is told no file
+ * type, but only an .xlsx edits cell text as inline markup, so the host's edit
+ * syntax answers it.
+ */
+function edit_syntax_is_xlsx(syntax: 'plain' | 'markdown'): boolean {
+    return syntax === 'markdown';
 }
 
 /** Whether an action is a column-width or row-height step. */
@@ -4681,14 +4690,11 @@ export function App(): React.JSX.Element {
                 resolved.push([sheet_index, worksheet]);
             }
             const saved_cells: SavedHistoryCell[] = [];
-            // Across the whole save: a cut on one worksheet rewrites formulas on
-            // every other. Only an .xlsx save rewrites formula text at all.
-            const rewrote_formulas = disposition === 'tombstone'
-                && edit_syntax_ref.current === 'markdown'
-                && resolved.some(([sheet_index, worksheet]) => saved_worksheet_rewrites_formulas(
-                    worksheet,
-                    meta_ref.current?.sheets[sheet_index]?.excelFirstRowHeader,
-                ));
+            const rewrote_formulas = disposition === 'tombstone' && save_operation_rewrites_formulas(
+                operation,
+                meta_ref.current?.sheets ?? [],
+                edit_syntax_is_xlsx(edit_syntax_ref.current),
+            );
             for (const [sheet_index, worksheet] of resolved) {
                 const entries = edit_session_registry_ref.current!
                     .for_sheet(sheet_index).snapshot();
@@ -4895,6 +4901,13 @@ export function App(): React.JSX.Element {
             return true;
         }
         const operation_worksheets = save_operation_worksheets(operation);
+        // Rows the save wrote alongside a cut or a column rename; see
+        // `hydrate_and_install`, which marks the cells it wrote the same way.
+        const rewrote_formulas = save_operation_rewrites_formulas(
+            operation,
+            sheets,
+            edit_syntax_is_xlsx(edit_syntax_ref.current),
+        );
         const saved_history_rows = receipt.appendedRows.flatMap((assignment) => {
             const sheet_index = worksheet_target_index(sheets, assignment);
             if (sheet_index === undefined) return [];
@@ -4940,6 +4953,7 @@ export function App(): React.JSX.Element {
                         ? {}
                         : { highlights: row.highlights }),
                 },
+                ...(rewrote_formulas ? { rewroteFormulas: true as const } : {}),
             }];
         });
         history_store_ref.current!.rekey_saved_rows(saved_history_rows);

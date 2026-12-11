@@ -44,6 +44,7 @@ import {
     history_value,
     history_values_equal,
     hyperlink_only_overlay,
+    delta_restores_formula_over,
     rebase_restores_rewritten_formula,
     rebase_saved_cell_delta,
     value_only_overlay,
@@ -1005,6 +1006,11 @@ export interface SavedHistoryRowAssignment {
     readonly sourceRow: number;
     readonly savedFingerprint: string;
     readonly savedRow: SavedAppendedRowSnapshot;
+    /**
+     * The same save also moved cells or renamed a column, and rewrote the
+     * formulas that read them (see `SavedCellContent.rewroteFormulas`).
+     */
+    readonly rewroteFormulas?: true;
 }
 
 function pending_cell_value(cell: PendingRowCell | undefined): HistoryValue {
@@ -1829,7 +1835,30 @@ export function rekey_saved_appended_row_history(
     if (redoStack === undefined) {
         return refused(state, 'Save appended rows', bounds.hardMaxBytes).state;
     }
-    return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
+    // A row the save wrote alongside a cut or a column rename: its cells'
+    // history now reads as edits over the saved row, and a side holding
+    // formula text from before the rewrite would bring that text back.
+    const rewritten = saved.filter((row) => row.rewroteFormulas === true);
+    if (rewritten.length === 0) {
+        return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
+    }
+    const reachable = reachable_past_rewritten_formulas(
+        { ...state, undoStack, redoStack },
+        (delta) => {
+            const row = rewritten.find((candidate) => candidate.sourceRow === delta.sourceRow
+                && worksheet_target_matches(delta.worksheet, candidate.worksheet));
+            return row !== undefined && delta_restores_formula_over(
+                delta,
+                pending_cell_value(row.savedRow.cells[delta.sourceColumn]),
+            );
+        },
+    );
+    return bound_rekeyed_history({
+        ...state,
+        undoStack: reachable.undoStack,
+        redoStack: reachable.redoStack,
+        ...(reachable.barrier ? { barrier: FORMULA_REWRITE_SAVE_BARRIER } : {}),
+    }, bounds);
 }
 
 /** One source cell a save wrote, and the content it left there. */
@@ -1876,23 +1905,14 @@ export function rebase_saved_cell_history(
     // An action that would bring back formula text the save rewrote cannot be
     // rebased faithfully, and leaving it as recorded is not enough: a later
     // save of the same cell would rebase it then, with nothing left to say
-    // the text is stale. It goes, with everything it stands in front of: the
-    // older undos, and the redos after it.
-    const restores_rewritten_formula = (entry: HistoryEntry): boolean =>
-        entry.action.changes.some((change) => {
-            if (change.kind !== 'cell') return false;
-            const cell = saved_for(change.delta);
-            return cell !== undefined && rebase_restores_rewritten_formula(change.delta, cell);
-        });
-    const reachable = (entries: readonly HistoryEntry[]): readonly HistoryEntry[] => {
-        for (let index = entries.length - 1; index >= 0; index -= 1) {
-            if (restores_rewritten_formula(entries[index])) return entries.slice(index + 1);
-        }
-        return entries;
-    };
-    const undo_reachable = reachable(state.undoStack);
-    const redo_reachable = reachable(state.redoStack);
-    const cut_undo = undo_reachable.length < state.undoStack.length;
+    // the text is stale.
+    const reachable = reachable_past_rewritten_formulas(state, (delta) => {
+        const cell = saved_for(delta);
+        return cell !== undefined && rebase_restores_rewritten_formula(delta, cell);
+    });
+    const undo_reachable = reachable.undoStack;
+    const redo_reachable = reachable.redoStack;
+    const cut_undo = reachable.barrier;
 
     let changed = cut_undo || redo_reachable.length < state.redoStack.length;
     const rebase_stack = (
@@ -1946,8 +1966,41 @@ export function rebase_saved_cell_history(
         ...state,
         undoStack,
         redoStack,
-        ...(cut_undo ? { barrier: { reason: 'formula-rewrite-save', label: 'Save' } } : {}),
+        ...(cut_undo ? { barrier: FORMULA_REWRITE_SAVE_BARRIER } : {}),
     }, bounds);
+}
+
+const FORMULA_REWRITE_SAVE_BARRIER: HistoryBarrier = { reason: 'formula-rewrite-save', label: 'Save' };
+
+/**
+ * The entries of both stacks a save that rewrote formulas leaves reachable.
+ * An entry with a cell change `restores` names would write formula text from
+ * before that rewrite back over the saved file; it goes with everything it
+ * stands in front of: the older undos, and the redos after it. `barrier` says
+ * whether the undo stack lost any, so Undo stops at a `formula-rewrite-save`
+ * barrier there.
+ */
+function reachable_past_rewritten_formulas(
+    state: HistoryStackState,
+    restores: (delta: CellHistoryDelta) => boolean,
+): {
+    readonly undoStack: readonly HistoryEntry[];
+    readonly redoStack: readonly HistoryEntry[];
+    readonly barrier: boolean;
+} {
+    const reachable = (entries: readonly HistoryEntry[]): readonly HistoryEntry[] => {
+        for (let index = entries.length - 1; index >= 0; index -= 1) {
+            if (entries[index].action.changes.some((change) =>
+                change.kind === 'cell' && restores(change.delta))) return entries.slice(index + 1);
+        }
+        return entries;
+    };
+    const undoStack = reachable(state.undoStack);
+    return {
+        undoStack,
+        redoStack: reachable(state.redoStack),
+        barrier: undoStack.length < state.undoStack.length,
+    };
 }
 
 export interface SavedTailRemovalCommit {
