@@ -6,6 +6,8 @@ import {
 import { workbook_3d_formula_references } from './xlsx-formula';
 
 const STRIDE = 7;
+const MAX_ROW = 1_048_576;
+const MAX_COLUMN = 16_384;
 
 /**
  * Append the packed dependency records a formula reads through 3D
@@ -24,7 +26,10 @@ export function collect_3d_formula_dependencies(
     out: number[],
 ): void {
     if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) return;
-    const references = workbook_3d_formula_references(formula, sheet_index, sheet_names);
+    const references = [
+        ...workbook_3d_formula_references(formula, sheet_index, sheet_names),
+        ...reference_function_records(formula, sheet_names.length),
+    ];
     const ranges = references.filter((reference) =>
         reference.firstRow !== reference.lastRow
         || reference.firstColumn !== reference.lastColumn).length;
@@ -47,6 +52,33 @@ export function collect_3d_formula_dependencies(
             reference.lastColumn,
         );
     }
+}
+
+/**
+ * `INDIRECT` and `OFFSET` build the cells they read from their arguments, so
+ * no reference in the text names them, and editing what they read left their
+ * cached results (and their dependents') stale. Such a formula is read as
+ * depending on every cell of every worksheet, as Excel treats them as
+ * volatile: any value edit recalculates it, or removes its cache for Excel
+ * to recalculate.
+ */
+const REFERENCE_FUNCTION = /(?:^|[^A-Za-z0-9_.])(?:_xlfn\.)?(?:INDIRECT|OFFSET)\s*\(/iu;
+
+function reference_function_records(
+    formula: string,
+    sheet_count: number,
+): { sourceSheetIndex: number; firstRow: number; firstColumn: number; lastRow: number; lastColumn: number }[] {
+    // String literals, quoted sheet names and bracketed table columns (where
+    // an apostrophe escapes the next character) can spell the name as text.
+    const code = formula.replace(/"(?:[^"]|"")*"?|'(?:[^']|'')*'?|\[(?:[^\]']|'.)*\]?/gu, '""');
+    if (!REFERENCE_FUNCTION.test(code)) return [];
+    return Array.from({ length: sheet_count }, (_, sourceSheetIndex) => ({
+        sourceSheetIndex,
+        firstRow: 0,
+        firstColumn: 0,
+        lastRow: MAX_ROW - 1,
+        lastColumn: MAX_COLUMN - 1,
+    }));
 }
 
 /**
