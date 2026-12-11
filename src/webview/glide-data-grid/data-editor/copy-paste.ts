@@ -123,7 +123,10 @@ function convertCellToBuffer(
             } as ClipboardCellData;
         const copyMark: CopyMark | undefined = operationId === undefined
             ? undefined
-            : { operationId, ...(literal === true ? { literal: true as const } : {}) };
+            : {
+                operationId,
+                ...(literal === true || cell.copyLiteral === true ? { literal: true as const } : {}),
+            };
         return {
             ...buffer,
             ...(clipboardData !== undefined && validClipboardData(clipboardData) ? { clipboardData } : {}),

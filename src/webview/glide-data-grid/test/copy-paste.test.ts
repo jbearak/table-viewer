@@ -960,3 +960,17 @@ describe("verifiedCopyOrigin", () => {
         expect(verifiedCopyOrigin(makeCellBuffer("Budget *draft* v2"), "sheet-a")).toBeUndefined();
     });
 });
+
+test("a cell with no clipboard identity can still mark its copied text literal", () => {
+    const operationId = beginClipboardOperation();
+    const html = getCopyBufferContents([[{
+        kind: GridCellKind.Text,
+        data: "a*b*c",
+        displayData: "a*b*c",
+        allowOverlay: true,
+        copyLiteral: true,
+    }]], [0], "copy", operationId).textHtml;
+    const [[cell]] = decodeHTML(html)!;
+    expect(cell.copyMark).toEqual({ operationId, literal: true });
+    expect(verifiedCopyOrigin(cell, "sheet-a")).toEqual({ literal: true });
+});

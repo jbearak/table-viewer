@@ -9319,7 +9319,11 @@ export function GridShell({
             const formatted = value_cell === undefined || is_formula
                 ? shown
                 : pending_column_value_display(value_cell, shown, number_format, edit_syntax === 'markdown');
-            return build_grid_cell(
+            // A Pending Column cell has no worksheet identity to copy, but its
+            // plain text is still literal, as Edit > Copy marks it.
+            const copy_literal = edit_syntax === 'markdown' && !is_formula
+                && (value_cell === undefined || copied_text_is_literal(undefined, value_cell));
+            const grid_cell = build_grid_cell(
                 0,
                 [{
                     raw: shown === '' ? null : shown,
@@ -9338,6 +9342,7 @@ export function GridShell({
                 link_modifier_held,
                 diff_colors,
             );
+            return copy_literal ? { ...grid_cell, copyLiteral: true } : grid_cell;
         },
         [
             auto_fit_active,
@@ -11986,6 +11991,8 @@ export function GridShell({
             max_rows,
             (display_row, texts) => {
                 if (buffer === null) return;
+                // Past what one paste may change, the copy is text only, and
+                // its paste is then external (no shortcut, no literal text).
                 if ((buffer.length + 1) * width > MAX_HISTORY_ACTION_CELLS) {
                     buffer = null;
                     return;

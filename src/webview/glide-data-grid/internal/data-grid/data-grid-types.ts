@@ -341,6 +341,11 @@ export interface BaseGridCell {
          */
         readonly literal?: true;
     };
+    /**
+     * The copied text is a literal value, for a cell with no clipboard
+     * identity of its own (see `clipboardData.literal`).
+     */
+    readonly copyLiteral?: true;
     readonly activationBehaviorOverride?: CellActiviationBehavior;
 }
 
