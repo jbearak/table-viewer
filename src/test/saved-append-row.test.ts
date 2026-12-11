@@ -230,6 +230,32 @@ describe('saved appended rows', () => {
             // Relationships that don't parse could name a notes part.
             await expect(changed_with(with_sheet_parts(basic, '<Relationships>')))
                 .rejects.toThrow(/could not read the notes/);
+            // Markup that breaks off partway could hide the note after it.
+            const malformed = [
+                with_sheet_parts(
+                    basic,
+                    comments.replace('/></Relationships>', '></Relationships>'),
+                    { '/xl/comments1.xml': notes('A3') },
+                ),
+                with_sheet_parts(basic, comments, {
+                    '/xl/comments1.xml': notes('A2', 'A3').replace('</commentList>', ''),
+                }),
+                with_sheet_parts(basic, comments, {
+                    '/xl/comments1.xml': notes('A2', 'A3').replace(/<\/comment>(?=<\/commentList>)/, ''),
+                }),
+            ];
+            for (const bytes of malformed) {
+                await expect(changed_with(bytes)).rejects.toThrow(/could not read the notes/);
+            }
+            // Scanned as UTF-8, a UTF-16 part looks like it holds no notes.
+            const utf16 = (xml: string) => new Uint8Array(Buffer.from(`\ufeff${xml}`, 'utf16le'));
+            const zip = ZipPackage.open(with_sheet_parts(basic, comments));
+            zip.add('/xl/comments1.xml', utf16(notes('A3')));
+            await expect(changed_with(zip.write())).rejects.toThrow(/could not read the notes/);
+            const rels_zip = ZipPackage.open(basic);
+            rels_zip.add('/xl/worksheets/_rels/sheet1.xml.rels', utf16(comments));
+            rels_zip.add('/xl/comments1.xml', enc.encode(notes('A3')));
+            await expect(changed_with(rels_zip.write())).rejects.toThrow(/could not read the notes/);
         });
     });
 });
