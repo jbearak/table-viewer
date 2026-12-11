@@ -1578,7 +1578,16 @@ export function write_xlsx_workbook_cell_edits(
                 // The grid planned a formula's calculation before Save.
                 if (edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
                 const text = shown(source);
-                if (text === null || lines(text) !== lines(edit.value)) continue;
+                if (text === null) continue;
+                const string = source.type === 's' || source.type === 'inlineStr';
+                // A number, date or error with metadata reads in the grid as its
+                // format shows it, not as the stored `<v>`: with the cut's own
+                // record, the record is enough. A move recorded before the
+                // record existed must still match, as a number when it is one.
+                const matches = lines(text) === lines(edit.value)
+                    || (!string && edit.movedFrom?.content !== undefined)
+                    || (!string && text.trim() !== '' && Number(text) === Number(edit.value.trim()));
+                if (!matches) continue;
                 // Written with the source cell's own name and the declarations
                 // its row and cell made, so it means what it meant there.
                 carried_by_cell.set(`${edit.row}:${edit.col}`, {

@@ -1746,6 +1746,40 @@ describe('GridShell edit order and move provenance', () => {
         });
     });
 
+    it('records that a cut moved no stored value when its source was already edited', async () => {
+        // The source's text is the file's, but the user bolded it: Save must
+        // write what was moved, not recover the plain stored string.
+        const store = create_edit_session_store({ session_id: 'session-1' }, {
+            '0:0': {
+                value: 'base',
+                base: 'base',
+                valueRuns: { runs: [{ text: 'base', style: { bold: true } }] },
+                formattingKnown: true,
+            },
+        });
+        await render_grid({
+            visible_to_source: [0, 1],
+            source_to_visible: [0, 1, undefined],
+            hidden_count: 1,
+        }, {
+            edit_session: store,
+            edit_syntax: 'markdown',
+        });
+
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([
+                { location: [0, 0], value: { kind: 'text', data: '' } },
+                {
+                    location: [1, 0],
+                    value: { kind: 'text', data: '**base**' },
+                    movedFrom: [0, 0],
+                },
+            ], 'paste');
+        });
+
+        expect(store.snapshot().get('0:1')?.movedFrom?.content).toBeNull();
+    });
+
     it('orders an explicit same-formula paste after a move but ignores an unchanged edit close', async () => {
         grid_mock.text_for_source_row = () => ['source', 'destination', '=A1'];
         const store = create_edit_session_store({ session_id: 'session-1' });

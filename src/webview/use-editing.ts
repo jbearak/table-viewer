@@ -187,7 +187,7 @@ export interface CellValueEdit {
         readonly source_col: number;
         readonly row_identity?: RowIdentity;
         /** Set by the commit from the pre-gesture store: see `PendingCellMoveProvenance.content`. */
-        readonly content?: { readonly row: number; readonly col: number };
+        readonly content?: { readonly row: number; readonly col: number } | null;
     };
     /** Explicit persisted side for a canonical cell outside display-row space. */
     readonly persistedCell?: EditableSourceCell | null;

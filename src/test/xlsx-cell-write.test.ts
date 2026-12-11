@@ -2629,6 +2629,25 @@ describe('write_xlsx_cell_edits', () => {
         expect(formula).not.toContain('vm=');
     });
 
+    it('moves a number carrying metadata, whatever its format shows', () => {
+        const numbered = patched_basic([[
+            '/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" vm="2"><v>1.5</v></c>',
+        ]]);
+        const saved = (moved: XlsxCellEdit['movedFrom'], value: string): string => part(
+            write_xlsx_workbook_cell_edits(numbered, [{ sheetIndex: 0, edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value, movedFrom: moved },
+            ] }]),
+            '/xl/worksheets/sheet1.xml',
+        )!.toString('utf8');
+        // The grid shows 1.50; the cut's record is enough.
+        expect(saved({ row: 1, col: 1, content: { row: 1, col: 1 } }, '1.50')).toMatch(/<c r="B3"[^>]* vm="2"><v>1.5<\/v>/);
+        // A move from an older draft matches as a number.
+        expect(saved({ row: 1, col: 1 }, '1.50')).toMatch(/<c r="B3"[^>]* vm="2"><v>1.5<\/v>/);
+        expect(saved({ row: 1, col: 1 }, '7')).not.toContain('vm=');
+        expect(saved({ row: 1, col: 1, content: null }, '1.50')).not.toContain('vm=');
+    });
+
     it('moves formatted text and phonetic readings with a cut', () => {
         // A2 is shared string 4 ("Alice"); A3 becomes an inline string with a reading.
         const formatted = patched_basic([

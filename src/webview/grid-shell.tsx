@@ -10113,7 +10113,9 @@ export function GridShell({
                                     row: moved_source.row,
                                     col: moved_source.col,
                                     order: pending_gesture_order,
-                                    ...(origin === undefined ? {} : { content: origin.content }),
+                                    // No origin: the moved value isn't a stored one (null, not a
+                                    // pre-`content` move, which Save would try to recover).
+                                    content: origin?.content ?? null,
                                     ...(movedFromRowIdentity === undefined ? {} : {
                                         rowIdentity: movedFromRowIdentity,
                                     }),
@@ -10236,7 +10238,9 @@ export function GridShell({
                                 ...(movedFromRowIdentity === undefined ? {} : {
                                     row_identity: movedFromRowIdentity,
                                 }),
-                                ...(origin === undefined ? {} : { content: origin.content }),
+                                // No origin: the moved value isn't a stored one (null, not a
+                                    // pre-`content` move, which Save would try to recover).
+                                    content: origin?.content ?? null,
                             },
                             ...(origin?.parsed === undefined ? {} : { parsed: origin.parsed }),
                         };
