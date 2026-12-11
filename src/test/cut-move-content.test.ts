@@ -44,7 +44,7 @@ describe('cut_move_origin', () => {
             .toEqual({ content: { row: 9, col: 9 }, parsed: { text: 'Approved Rejected' } });
         const typed: DirtyEntry = { value: 'typed', base: 'Approved Rejected' };
         expect(cut_move_origin(new Map([['1:1', typed]]), from(1), get_cell, 'markdown')).toBeUndefined();
-        const written_after_cut: DirtyEntry = { ...forwarded, movedFrom: { row: 9, col: 9, order: 1 } };
+        const written_after_cut: DirtyEntry = { ...forwarded, movedFrom: { row: 9, col: 9, order: 1, content: null } };
         expect(cut_move_origin(new Map([['1:1', written_after_cut]]), from(1), get_cell, 'markdown'))
             .toBeUndefined();
         // A source in a Pending Row was never saved.
@@ -61,6 +61,11 @@ describe('movedFrom.content persistence', () => {
         expect(sanitized_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: moved })?.movedFrom).toEqual(moved);
         expect(own_pending_row_cells({ 0: { value: 'a', movedFrom: moved } })[0].movedFrom).toEqual(moved);
         expect(move_provenance_equal(moved, without_move_content(moved))).toBe(false);
-        expect(without_move_content(moved)).toEqual({ row: 1, col: 1, order: 3 });
+        expect(without_move_content(moved)).toEqual({ row: 1, col: 1, order: 3, content: null });
+        // Null (written over) survives validation and differs from absent (a legacy move).
+        const cleared = without_move_content(moved);
+        expect(sanitized_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: cleared })?.movedFrom).toEqual(cleared);
+        expect(own_pending_row_cells({ 0: { value: 'a', movedFrom: cleared } })[0].movedFrom).toEqual(cleared);
+        expect(move_provenance_equal(cleared, { row: 1, col: 1, order: 3 })).toBe(false);
     });
 });

@@ -259,11 +259,12 @@ function with_current_file_side(
     ));
 }
 
-/** A move with its `content` record dropped: the value was written over. */
+/**
+ * A move whose value was written over: `content` becomes null, which says so
+ * (absent means a move recorded before `content` existed).
+ */
 export function without_move_content<M extends { readonly content?: unknown }>(moved: M): M {
-    if (moved.content === undefined) return moved;
-    const { content: _content, ...rest } = moved;
-    return rest as M;
+    return moved.content === null ? moved : { ...moved, content: null };
 }
 
 /**
@@ -285,7 +286,7 @@ export function cut_move_origin(
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
     if (source !== undefined && dirty_entry_value_dimension_present(source)) {
         const content = source.movedFrom?.content;
-        if (content === undefined) return undefined;
+        if (content === undefined || content === null) return undefined;
         // A formula moves as the text the clipboard holds, as any cut does.
         if (xlsx_edit_writes_formula(source.value, source.valueRuns?.runs)) return { content };
         return {
@@ -335,7 +336,9 @@ function plan_value_write(
         : undefined;
     let moved_from = edit?.movedFrom === undefined
         ? before_entry?.movedFrom
-        : edit.editOrder === undefined ? before_entry?.movedFrom : {
+        : edit.editOrder === undefined
+            ? before_entry?.movedFrom === undefined ? undefined : without_move_content(before_entry.movedFrom)
+            : {
             row: edit.movedFrom.source_row,
             col: edit.movedFrom.source_col,
             order: edit.editOrder,

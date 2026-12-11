@@ -2161,7 +2161,7 @@ export interface CsvDirtyEntry {
          * set by a cut, cleared by any later change to the value. `.xlsx`
          * Save writes that stored value, runs, reading and picture included.
          */
-        readonly content?: { readonly row: number; readonly col: number };
+        readonly content?: { readonly row: number; readonly col: number } | null;
     };
     /** Order of the last explicit value edit to this cell. */
     readonly valueEditOrder?: number;
@@ -2407,7 +2407,8 @@ function is_valid_move_provenance(
         && is_valid_value_edit_order(value.order)
         && (value.rowIdentity === undefined
             || sanitized_move_row_identity(value.rowIdentity) !== undefined)
-        && (value.content === undefined || sanitized_move_content(value.content) !== undefined)
+        && (value.content === undefined || value.content === null
+            || sanitized_move_content(value.content) !== undefined)
         && (
             value.previous === undefined
             || Array.isArray(value.previous)
@@ -2438,6 +2439,8 @@ export function move_provenance_equal(
 ): boolean {
     if (left?.row !== right?.row || left?.col !== right?.col || left?.order !== right?.order
         || JSON.stringify(left?.rowIdentity) !== JSON.stringify(right?.rowIdentity)
+        || (left?.content === null) !== (right?.content === null)
+        || (left?.content === undefined) !== (right?.content === undefined)
         || left?.content?.row !== right?.content?.row
         || left?.content?.col !== right?.content?.col) return false;
     const left_previous = left?.previous ?? [];
@@ -2664,7 +2667,7 @@ export function sanitized_dirty_entry(entry: {
         && (entry.movedFrom.rowIdentity === undefined
             || sanitized_move_row_identity(entry.movedFrom.rowIdentity) !== undefined)
         && previous_moves.every((move) => move !== undefined)
-        && (entry.movedFrom.content === undefined
+        && (entry.movedFrom.content === undefined || entry.movedFrom.content === null
             || sanitized_move_content(entry.movedFrom.content) !== undefined)
         ? {
             row: entry.movedFrom.row as number,
@@ -2675,7 +2678,9 @@ export function sanitized_dirty_entry(entry: {
             }),
             ...(previous_moves.length === 0 ? {} : { previous: previous_moves as CellMoveIntent[] }),
             ...(entry.movedFrom.content === undefined ? {} : {
-                content: sanitized_move_content(entry.movedFrom.content)!,
+                content: entry.movedFrom.content === null
+                    ? null
+                    : sanitized_move_content(entry.movedFrom.content)!,
             }),
         }
         : undefined;

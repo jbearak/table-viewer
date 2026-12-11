@@ -4025,6 +4025,29 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(editSpy).toHaveBeenCalledWith(expect.arrayContaining([
             expect.objectContaining({ location: [1, 4], movedFrom: [1, 2] }),
         ]), "paste");
+
+        // A new cut, pasted back onto the cell it was cut from.
+        editSpy.mockClear();
+        rerender(shown(at(1, 2)));
+        const again = new Map<string, string>();
+        fireEvent.cut(window, {
+            clipboardData: { types: [], setData: (type: string, value: string) => again.set(type, value) },
+        });
+        await vi.waitFor(() => expect(again.get("text/html")).toContain("data-tv-operation"));
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: ["text/html"],
+                    getType: vi.fn(async () => new Blob([again.get("text/html")!], { type: "text/html" })),
+                }]),
+            },
+        });
+        fireEvent.paste(window);
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(editSpy).toHaveBeenCalledWith([
+            expect.objectContaining({ location: [1, 2], movedFrom: [1, 2] }),
+        ], "paste");
     });
 
     test("a refused row cut leaves the last cut on the clipboard pasteable", async () => {

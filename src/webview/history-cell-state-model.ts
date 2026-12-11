@@ -1167,7 +1167,7 @@ function copy_overlay(
                         })),
                     }),
                     ...(value.movedFrom.content === undefined ? {} : {
-                        content: { ...value.movedFrom.content },
+                        content: value.movedFrom.content === null ? null : { ...value.movedFrom.content },
                     }),
                 },
             }),

@@ -339,7 +339,8 @@ describe('pending edits affected by file changes', () => {
             base: 'a',
             formattingKnown: true,
             observedBase: { value: 'current file' },
-            movedFrom: { row: 4, col: 3, order: 7 },
+            // Typed over: no longer the value the cut moved.
+            movedFrom: { row: 4, col: 3, order: 7, content: null },
             valueEditOrder: 7,
         });
     });
@@ -945,7 +946,7 @@ describe('use_editing — markdown syntax', () => {
         // Typing the same text still replaces what the cut moved: the grid's
         // text can't show a phonetic reading or superscript.
         await act(async () => { hook_result!.commit_edit(0, 0, 'Bob'); });
-        expect(hook_result!.dirty_cells.get('0:0')?.movedFrom).toEqual({ row: 0, col: 1, order: 7 });
+        expect(hook_result!.dirty_cells.get('0:0')?.movedFrom).toEqual({ row: 0, col: 1, order: 7, content: null });
         // So does any other text; the move itself stays for formula retargeting.
         await act(async () => { cut(); });
         await act(async () => { hook_result!.commit_edit(0, 0, 'Alice'); });
@@ -953,7 +954,7 @@ describe('use_editing — markdown syntax', () => {
             value: 'Alice',
             movedFrom: { row: 0, col: 1, order: 7 },
         });
-        expect(hook_result!.dirty_cells.get('0:0')?.movedFrom?.content).toBeUndefined();
+        expect(hook_result!.dirty_cells.get('0:0')?.movedFrom?.content).toBeNull();
     });
 
     it('keeps a cut\'s own value and kind on a cell that shows the same text', async () => {

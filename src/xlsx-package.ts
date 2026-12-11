@@ -1501,45 +1501,71 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             )) content_sources.add(`${sheet_index}:${key}`);
-            // A stored empty string reads as blank, so the grid never clears
-            // it when the cell is cut: the save clears it.
+            // What the file stores at every move source, and at the saved cell
+            // each moved value came from. A move recorded before
+            // `movedFrom.content` existed has no record; its value came from its
+            // own source, so that is read (a chain's origin can't be known).
+            const worksheet = active.find((entry) => entry.sheetIndex === sheet_index);
+            const origin_of = (edit: XlsxCellEdit): { row: number; col: number } | undefined => {
+                if (edit.movedFrom === undefined || edit.movedFrom.content === null) return undefined;
+                return edit.movedFrom.content ?? { row: edit.movedFrom.row, col: edit.movedFrom.col };
+            };
             const stored = worksheet_cell_value_sources(
                 worksheet_scan_input(content),
-                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+                [
+                    ...sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+                    ...(worksheet?.edits ?? []).flatMap((edit) => {
+                        const origin = origin_of(edit);
+                        return origin === undefined ? [] : [origin];
+                    }),
+                ],
             );
-            const shared_blank = new Set<number>();
+            const shared_index = (source: WorksheetCellValueSource): number | undefined => {
+                if (source.type !== 's' || source.cached === null) return undefined;
+                const text = /^<[^>]*>([\s\S]*)<\/[^>]*>$/.exec(source.cached)?.[1];
+                return text !== undefined && /^\s*\d+\s*$/.test(text) ? Number(text) : undefined;
+            };
+            const shared_wanted = new Set<number>();
             for (const source of stored.values()) {
-                if (source.type === 's' && !source.formula) {
-                    const index = /<v>\s*(\d+)\s*<\/v>/.exec(source.inner)?.[1];
-                    if (index !== undefined) shared_blank.add(Number(index));
-                }
+                const index = shared_index(source);
+                if (index !== undefined) shared_wanted.add(index);
             }
-            const blank_items = shared_blank.size === 0 ? new Set<number>() : blank_shared_string_items(zip, shared_blank);
-            for (const [key, source] of stored) {
-                if (source.formula || source.vm !== null) continue;
-                const inline = source.type === 'inlineStr' ? /<is\b[^>]*>([\s\S]*)<\/is>/.exec(source.inner)?.[1] : undefined;
-                const index = source.type === 's' ? /<v>\s*(\d+)\s*<\/v>/.exec(source.inner)?.[1] : undefined;
-                const blank = inline !== undefined
-                    ? string_item_text(inline) === ''
-                    : index !== undefined && blank_items.has(Number(index));
-                if (blank) blank_sources.add(`${sheet_index}:${key}`);
+            const shared_texts = shared_wanted.size === 0
+                ? new Map<number, string>()
+                : shared_string_texts(zip, shared_wanted);
+            // The text the grid shows for a stored value, or null for a formula.
+            const shown = (source: WorksheetCellValueSource): string | null => {
+                if (source.formula) return null;
+                if (source.type === 'inlineStr') {
+                    const is = /<(?:[\w.-]+:)?is\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?is\s*>)/.exec(source.inner);
+                    return is === null ? '' : string_item_text(is[1] ?? '');
+                }
+                const index = shared_index(source);
+                if (index !== undefined) return shared_texts.get(index) ?? null;
+                if (source.cached === null) return '';
+                const raw = /^<[^>]*?(?:\/>|>([\s\S]*)<\/[^>]*>)$/.exec(source.cached)?.[1] ?? '';
+                return decode_xml(raw);
+            };
+            // A stored value that reads as blank (an empty string, a cell with
+            // only metadata) is never cleared by the grid when it is cut, since
+            // the cell already shows nothing: the save clears it.
+            for (const move of sheet_moves) {
+                const key = `${move.sourceRow}:${move.sourceColumn}`;
+                const source = stored.get(key);
+                if (source !== undefined && shown(source) === '') blank_sources.add(`${sheet_index}:${key}`);
             }
             // A cut carries the stored value, which a rewrite from the grid's
             // text would lose: a string's runs and phonetic reading, a picture
-            // placed in the cell (`vm`), cell metadata (`cm`). The edit names
-            // the saved cell its value still is (`movedFrom.content`); an edit
-            // made after the cut clears that, and the value is written as typed.
-            const worksheet = active.find((entry) => entry.sheetIndex === sheet_index);
-            const contents = (worksheet?.edits ?? []).flatMap((edit) =>
-                edit.movedFrom?.content === undefined ? [] : [edit.movedFrom.content]);
-            const sources = contents.length === 0
-                ? new Map<string, WorksheetCellValueSource>()
-                : worksheet_cell_value_sources(worksheet_scan_input(content), contents);
+            // placed in the cell (`vm`), cell metadata (`cm`). Only while the
+            // moved text is still what that cell shows: an edit made after the
+            // cut (`content: null`), or a source changed since, is written as
+            // its text.
+            const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
             for (const edit of worksheet?.edits ?? []) {
-                const from = edit.movedFrom?.content;
+                const from = origin_of(edit);
                 if (from === undefined) continue;
-                const source = sources.get(`${from.row}:${from.col}`);
+                const source = stored.get(`${from.row}:${from.col}`);
                 if (source === undefined) continue;
                 // A formula moves through the formula path: its text is
                 // retargeted and Excel recalculates its result, picture included.
@@ -1551,10 +1577,15 @@ export function write_xlsx_workbook_cell_edits(
                 if (!metadata && source.type !== 's' && source.type !== 'inlineStr') continue;
                 // The grid planned a formula's calculation before Save.
                 if (edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
-                // Declarations the source's row or cell made come along. The
-                // worksheet scan has already refused cells outside SpreadsheetML,
-                // so none of them can rebind the cell's own name.
-                carried_by_cell.set(`${edit.row}:${edit.col}`, { attributes: source.attributes, inner: source.inner });
+                const text = shown(source);
+                if (text === null || lines(text) !== lines(edit.value)) continue;
+                // Written with the source cell's own name and the declarations
+                // its row and cell made, so it means what it meant there.
+                carried_by_cell.set(`${edit.row}:${edit.col}`, {
+                    name: source.name,
+                    attributes: source.attributes,
+                    inner: source.inner,
+                });
             }
             if (carried_by_cell.size > 0) {
                 active = active.map((entry) => entry.sheetIndex !== sheet_index ? entry : {
@@ -2167,14 +2198,14 @@ function string_item_text(inner: string): string {
     return typeof parsed === 'string' ? parsed : parsed.text;
 }
 
-/** Which of `items` (0-based shared string indices) read as empty text. */
-function blank_shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): Set<number> {
-    const found = new Set<number>();
+/** The text of each of `items` (0-based shared string indices), as the reader shows it. */
+function shared_string_texts(zip: ZipPackage, items: ReadonlySet<number>): Map<number, string> {
+    const found = new Map<number, string>();
     const xml = read_part_text(zip, '/xl/sharedStrings.xml');
     if (xml === null) return found;
     let index = 0;
     iter_elements(xml, 'si', (_open, inner) => {
-        if (items.has(index) && string_item_text(inner) === '') found.add(index);
+        if (items.has(index)) found.set(index, string_item_text(inner));
         index += 1;
     });
     return found;

@@ -132,7 +132,7 @@ export interface XlsxCellEdit {
          * The saved cell whose stored value this cell's value still is: set
          * by the cut, cleared by any later change to the value.
          */
-        readonly content?: { readonly row: number; readonly col: number };
+        readonly content?: { readonly row: number; readonly col: number } | null;
         readonly previous?: readonly {
             readonly sourceRow: number;
             readonly sourceCol: number;
@@ -153,13 +153,11 @@ export interface XlsxCellEdit {
 
 /** A cell's value as the file holds it, for a cut to carry. */
 export interface XlsxCarriedCellContent {
+    /** The source `<c>` element's qualified name. */
+    readonly name: string;
     /** Pre-rendered attributes besides `r` and `s`, from the source cell. */
     readonly attributes: string;
-    /**
-     * The source `<c>` element's inner XML, from the same worksheet part, for
-     * a value. For a formula, the source's raw cached `<v>` element (or '');
-     * the formula itself is the edit's retargeted text.
-     */
+    /** The source `<c>` element's inner XML, from the same worksheet part. */
     readonly inner: string;
 }
 
@@ -332,16 +330,11 @@ function build_cell_xml(
         const cached = formula_result === undefined
             ? ''
             : `<${q('v')}>${encode_xml(formula_result)}</${q('v')}>`;
-        if (edit.carried !== undefined) {
-            // A cut keeps the cell's metadata and result: its references are
-            // retargeted to the same cells, so the result still holds.
-            return `<${q('c')} r="${ref}"${style_attr}${edit.carried.attributes}>`
-                + `<${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${edit.carried.inner}</${q('c')}>`;
-        }
         return `<${q('c')} r="${ref}"${style_attr}><${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
     }
     if (edit.carried !== undefined) {
-        return `<${q('c')} r="${ref}"${style_attr}${edit.carried.attributes}>${edit.carried.inner}</${q('c')}>`;
+        const { name, attributes, inner } = edit.carried;
+        return `<${name} r="${ref}"${style_attr}${attributes}>${inner}</${name}>`;
     }
     // A rich edit whose runs still carry styling beyond the cell's own font is
     // written as a rich inline string — checked ahead of the scalar paths
@@ -1571,6 +1564,8 @@ export function worksheet_content_cells(
 
 /** A requested cell as the file holds it, for a cut to carry. */
 export interface WorksheetCellValueSource {
+    /** The `<c>` element's qualified name, as written. */
+    readonly name: string;
     /** The cell's `t`, or null. */
     readonly type: string | null;
     readonly vm: string | null;
@@ -1627,6 +1622,7 @@ export function worksheet_cell_value_sources(
         carried_attributes(open, attributes, false);
         const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
         found.set(`${row}:${col}`, {
+            name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
             type: get_attr(open, 't'),
             vm: get_attr(open, 'vm'),
             cm: get_attr(open, 'cm'),

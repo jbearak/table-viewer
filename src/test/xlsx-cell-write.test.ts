@@ -2612,7 +2612,7 @@ describe('write_xlsx_cell_edits', () => {
         // Content a caller supplies is ignored: only the file's is carried.
         expect(cell(sheet([{
             row: 4, col: 4, value: 'x',
-            carried: { attributes: ' t="e" vm="9"', inner: '<v>#N/A</v>' },
+            carried: { name: 'c', attributes: ' t="e" vm="9"', inner: '<v>#N/A</v>' },
         }]), 'E5')).not.toContain('vm=');
         // A formula whose result is a picture moves as a formula: Excel
         // recalculates it, picture included.
@@ -2674,8 +2674,18 @@ describe('write_xlsx_cell_edits', () => {
         // Pasted back onto its own cell, nothing is lost.
         expect(cell(sheet([{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } }]), 'A2'))
             .toMatch(/ t="s"><v>4<\/v><\/c>$/);
-        // Without the record, the destination is written as its text.
+        // A move from a draft saved before the record existed carries the
+        // source's stored value while the text is still what it shows...
+        expect(cell(sheet(cut(1, 'Alice', false)), 'E6')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        // ...and is written as its text once it isn't.
         expect(cell(sheet(cut(1, 'Alicia', false)), 'E6')).toContain('<t xml:space="preserve">Alicia</t>');
+        // Written over after the cut (`content: null`): its text, even when equal.
+        expect(cell(sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 5, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: null } },
+        ]), 'E6')).toContain('<t xml:space="preserve">Alice</t>');
+        // A source changed since the cut (its text no longer the moved text) isn't carried.
+        expect(cell(sheet(cut(1, 'Bob')), 'E6')).not.toContain('<v>4</v>');
         // A block cut moving A2:A3 down one row: the grid names each cell's origin.
         const block = sheet([
             { row: 1, col: 0, value: '' },
@@ -2706,6 +2716,30 @@ describe('write_xlsx_cell_edits', () => {
         }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
         expect(saved).not.toMatch(/<c r="A3"[^>]*>\s*<is>/);
         expect(saved).toMatch(/<c r="E6"[^>]* t="inlineStr"><is><t><\/t><\/is><\/c>/);
+    });
+
+    it('clears cut sources that read as blank: an empty string or only metadata', () => {
+        for (const stored of ['<c r="A3" t="inlineStr"><is/></c>', '<c r="A3" cm="1"/>']) {
+            const blank = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>', stored]]);
+            const saved = part(write_xlsx_workbook_cell_edits(blank, [{
+                sheetIndex: 0,
+                edits: [{ row: 5, col: 4, value: '', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } }],
+            }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+            expect(saved).toMatch(/<c r="A3"\/>|<c r="A3"><\/c>/);
+        }
+    });
+
+    it('writes a moved cell under its own name, so a prefixed source keeps its namespace', () => {
+        const prefixed = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<x:c xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" r="A3" t="s"><x:v>4</x:v></x:c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(prefixed, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Alice', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<x:c r="E6" xmlns:x="http:\/\/schemas.openxmlformats.org\/spreadsheetml\/2006\/main" t="s"><x:v>4<\/x:v><\/x:c>/);
     });
 
     it('carries a stored value whose row redeclares the worksheet namespace', () => {

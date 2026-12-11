@@ -108,10 +108,11 @@ export interface PendingCellMoveProvenance {
     /**
      * The saved source-row cell whose stored value this cell's value still
      * is. A cut sets it, carrying it along a chain of cuts; any later change
-     * to this cell's value clears it. Save then writes that stored value
-     * (runs, phonetic reading, picture) rather than the grid's text.
+     * to this cell's value sets it to null. Save then writes that stored value
+     * (runs, phonetic reading, picture) rather than the grid's text. Absent
+     * only on a move recorded before this existed.
      */
-    readonly content?: PendingCellMoveContent;
+    readonly content?: PendingCellMoveContent | null;
 }
 
 export interface PendingCellMoveContent {
@@ -818,7 +819,7 @@ function own_pending_move(value: unknown): PendingCellMoveProvenance | undefined
         || !integer(value.col, MAX_SHEET_COLUMNS)
         || !Number.isSafeInteger(value.order) || (value.order as number) < 0
         || (value.rowIdentity !== undefined && own_row_identity(value.rowIdentity) === undefined)
-        || (value.content !== undefined && (!is_plain_record(value.content)
+        || (value.content !== undefined && value.content !== null && (!is_plain_record(value.content)
             || !has_only_keys(value.content, ['row', 'col'])
             || !integer(value.content.row, MAX_PENDING_ROW_INDEX)
             || !integer(value.content.col, MAX_SHEET_COLUMNS)))
@@ -860,7 +861,7 @@ function own_pending_move(value: unknown): PendingCellMoveProvenance | undefined
         ...(previous.length === 0 ? {} : {
             previous: Object.freeze(previous as PendingCellMoveIntent[]),
         }),
-        ...(value.content === undefined ? {} : {
+        ...(value.content === undefined ? {} : value.content === null ? { content: null } : {
             content: Object.freeze({
                 row: (value.content as Record<string, number>).row,
                 col: (value.content as Record<string, number>).col,
