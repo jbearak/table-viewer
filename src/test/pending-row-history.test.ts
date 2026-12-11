@@ -40,6 +40,7 @@ import {
     type HistoryChange,
     type HistoryStackState,
 } from '../webview/history-stack-model';
+import { plan_history_replay } from '../webview/history-replay-model';
 
 const worksheet: WorksheetTarget = {
     sheetIndex: 0,
@@ -441,6 +442,44 @@ describe('pending-row history planning', () => {
         if (redone.kind !== 'moved') throw new Error('Expected cut redo move');
         history = rekey_saved_appended_row_history(redone.state, saved);
         assert_rekeyed(history);
+    });
+
+    it('refuses to undo a saved cut into an appended row', () => {
+        // Undo would put the value back without reversing the move, so a
+        // formula Save retargeted onto the appended row would keep reading it.
+        const blank = row('a', 1);
+        const movedFrom = {
+            row: 1,
+            col: 0,
+            order: 2,
+            rowIdentity: { kind: 'source' as const, sourceRow: 1 },
+        };
+        const filled: PendingAppendedRow = {
+            ...blank,
+            cells: { 0: { value: '10', valueEditOrder: 2, movedFrom } },
+        };
+        const history = rekey_saved_appended_row_history(record_actions([
+            { label: 'Append row', changes: [row_change('a', null, blank, null, 0)] },
+            { label: 'Move cell', changes: [row_change('a', blank, filled, 0, 0)] },
+        ]), [{
+            worksheet,
+            pendingRowId: 'a',
+            sourceRow: 2,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: filled.cells, format: template.format },
+        }]);
+        const cut = history.undoStack.at(-1);
+        expect(cut?.action.label).toBe('Move cell');
+        const result = plan_history_replay(cut!.action, 'undo', () => ({
+            overlay: absent_overlay(),
+            persisted: history_value('10'),
+        }));
+        expect(result).toMatchObject({
+            kind: 'refused',
+            reason: 'conflict',
+            sourceRow: 2,
+            sourceColumn: 0,
+        });
     });
 
     it('rekeys a pending-row highlight edit onto the saved physical row', () => {
