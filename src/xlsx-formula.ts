@@ -49,6 +49,57 @@ export function is_xlsx_formula_text(value: string): boolean {
     return value.startsWith('=') && value.length > 1;
 }
 
+/**
+ * Whether a formula body (without its `=`) has every string, quoted sheet
+ * name, and bracket closed, and every `(` and `{` closed in order. Excel
+ * can't load an `<f>` that fails this: it offers to repair the file and drops
+ * the formula. This is only a lexical check, so it passes text that a full
+ * parser would reject (`1 +* 2`), but it never rejects a formula Excel wrote.
+ */
+export function formula_delimiters_balanced(body: string): boolean {
+    const open: string[] = [];
+    let index = 0;
+    while (index < body.length) {
+        const char = body[index]!;
+        if (char === '"' || char === "'") {
+            let end = index + 1;
+            for (;;) {
+                if (end >= body.length) return false;
+                if (body[end] !== char) end += 1;
+                else if (body[end + 1] === char) end += 2;
+                else break;
+            }
+            index = end + 1;
+            continue;
+        }
+        if (char === '[') {
+            // Brackets nest inside structured references (`Table1[[#Data],[A]]`),
+            // and `'` escapes the next bracket character inside them.
+            let depth = 0;
+            let end = index;
+            for (;;) {
+                if (end >= body.length) return false;
+                const current = body[end]!;
+                if (current === "'" && end + 1 < body.length && /[\[\]#'@]/.test(body[end + 1]!)) {
+                    end += 2;
+                    continue;
+                }
+                if (current === '[') depth += 1;
+                else if (current === ']' && --depth === 0) break;
+                end += 1;
+            }
+            index = end + 1;
+            continue;
+        }
+        if (char === '(' || char === '{') open.push(char);
+        else if (char === ')' && open.pop() !== '(') return false;
+        else if (char === '}' && open.pop() !== '{') return false;
+        else if (char === ']') return false;
+        index += 1;
+    }
+    return open.length === 0;
+}
+
 function column_index(letters: string): number {
     let index = 0;
     for (const char of letters.toUpperCase()) {

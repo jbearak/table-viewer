@@ -665,6 +665,41 @@ describe('apply_cell_edits', () => {
         )).toThrow('Formula exceeds Excel\'s maximum length');
     });
 
+    it('refuses a formula with an unclosed parenthesis, bracket or quote, naming the cell', () => {
+        for (const value of ['=SUM(A2:A3', '="abc', "='Other sheet!A1", '=Table1[[#This Row],[Cost]', '=SUM(A1))', '={1,2', '=foo(']) {
+            expect(() => apply_cell_edits(
+                doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+                [{ row: 0, col: 1, value }],
+                OPTS,
+            ), value).toThrow('The formula in B1 has an unclosed parenthesis, bracket or quote');
+        }
+        // A grouped formula's source is checked too.
+        expect(() => apply_cell_edits(
+            doc('<row r="1"><c r="A1"><f t="array" ref="A1">SUM(B1:B2)</f><v>3</v></c></row>'),
+            [{ row: 0, col: 0, value: '=SUM(B1:B2', preserve_formula_group: true }],
+            OPTS,
+        )).toThrow('The formula in A1 has an unclosed parenthesis, bracket or quote');
+    });
+
+    it('still writes balanced formulas with strings, quoted names, structured references and arrays', () => {
+        for (const value of [
+            '=IF(A1=")",1,2)',
+            "='It''s (Q1)'!A1+1",
+            "=SUM(Table1[[#This Row],[Cost '[USD']]])",
+            '=Table1[@Cost]*2',
+            '=SUM({1,2;3,4})',
+            '=[1]Sheet1!A1',
+            '=_xlfn.LAMBDA(_xlpm.x,_xlpm.x+1)(2)',
+            '=1 +* 2',
+        ]) {
+            expect(apply_cell_edits(
+                doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
+                [{ row: 0, col: 1, value }],
+                OPTS,
+            ), value).toContain('<f>');
+        }
+    });
+
     it('writes cell text up to Excel\'s 32,767-character limit and refuses longer text', () => {
         const at_limit = 'x'.repeat(32_767);
         expect(apply_cell_edits(
