@@ -57,6 +57,8 @@ export function font_style(
  * the caller to keep this module canvas/theme-free.
  */
 export interface CellEditOverlay {
+    /** Override the loaded link, including an explicit clear after a cut. */
+    hyperlink?: RenderedCell['hyperlink'] | null;
     /** Raw dirty text used for editing, copying, diffing, and saving. */
     dirty_value?: string;
     /** Formatting-on paint text for a scalar dirty XLSX value. */
@@ -550,7 +552,10 @@ export function build_grid_cell(
     link_modifier_held = false,
     diff_colors: DiffColors = DIFF_FALLBACK_COLORS,
 ): GridCell {
-    const c = cells?.[col];
+    const loaded = cells?.[col];
+    const c = overlay?.hyperlink === undefined || overlay.hyperlink === (loaded?.hyperlink ?? null)
+        ? loaded
+        : { ...(loaded ?? EMPTY_CELL), hyperlink: overlay.hyperlink ?? undefined };
     if (!c && !overlay) return BLANK;
     // A formula cell paints its cached result, but editing is an operation on
     // the formula itself. Supplying edit_value leaves displayData and copyData

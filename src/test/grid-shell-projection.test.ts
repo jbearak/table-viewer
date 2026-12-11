@@ -6106,8 +6106,10 @@ describe('GridShell link-only edits', () => {
             },
         }));
         const get_cell_content = grid_mock.props!.getCellContent as
-            (cell: [number, number]) => { displayData: string };
-        expect(get_cell_content([0, 0]).displayData).toBe('1,234.50');
+            (cell: [number, number]) => { data: { lines: Array<Array<{ text: string }>> } };
+        const { data } = get_cell_content([0, 0]);
+        expect(data).toMatchObject({ hyperlink: { target: 'https://a.test/' } });
+        expect(data.lines.flat().map((part) => part.text).join('')).toBe('1,234.50');
     });
 
     it('formats a dirty numeric value immediately and keeps its edit data raw', async () => {
@@ -7008,8 +7010,10 @@ describe('GridShell link-only edits', () => {
             },
         }));
         const get_cell_content = grid_mock.props!.getCellContent as
-            (cell: [number, number]) => { displayData: string };
-        expect(get_cell_content([0, 0]).displayData).toBe('typed');
+            (cell: [number, number]) => { data: { lines: Array<Array<{ text: string }>> } };
+        const { data } = get_cell_content([0, 0]);
+        expect(data).toMatchObject({ hyperlink: { target: 'https://a.test/' } });
+        expect(data.lines.flat().map((part) => part.text).join('')).toBe('typed');
     });
 });
 
@@ -9097,6 +9101,79 @@ describe('GridShell row resizing', () => {
         // row numbers: the request that crosses to the host is the size of the gesture,
         // not of the selection.
         expect(on_row_resize.mock.calls[0][0]).toEqual([{ start: 0, end: 9_999 }]);
+    });
+});
+
+describe('GridShell cut hyperlinks', () => {
+    const link = { kind: 'external' as const, target: 'https://example.com/' };
+    const other = { kind: 'external' as const, target: 'https://other.example/' };
+
+    async function cut(override?: typeof link | null) {
+        const store = create_edit_session_store({ session_id: 'cut' }, {
+            ...(override === undefined ? {} : {
+                '0:0': { value: 'site', base: 'site', link: override, baseLink: link },
+            }),
+            '0:2': { value: 'plain', base: 'plain', link: other, baseLink: null },
+        });
+        const history = create_history_store();
+        grid_mock.get_row.mockImplementation(() => [
+            { raw: 'site', formatted: 'site', bold: false, italic: false, hyperlink: link },
+            null,
+            { raw: 'plain', formatted: 'plain', bold: false, italic: false },
+        ] as any);
+        const initial = props({
+            editing_session_held: true, csv_editable: true, edit_syntax: 'markdown',
+            edit_session_id: 'cut', edit_session: store, history_store: history,
+        });
+        const GridShell = await render_grid(initial);
+        const paste = grid_mock.props!.onCellsEdited as (items: unknown[], source: string) => unknown;
+        await act(async () => {
+            expect(paste([
+                { location: [1, 0], value: { kind: 'text', data: 'site' }, movedFrom: [0, 0] },
+                { location: [0, 0], value: { kind: 'text', data: '' } },
+            ], 'paste')).toBe(true);
+        });
+        expect(history.snapshot().undoStack).toHaveLength(1);
+        expect(history.snapshot().undoStack[0].action.changes).toHaveLength(2);
+        expect(store.get('0:0')?.link).toBeUndefined();
+        const move = store.get('0:2')!.movedFrom!;
+        const render_moves = async (active: boolean) => {
+            await act(async () => root!.render(React.createElement(GridShell, {
+                ...initial,
+                cell_moves: active ? [{
+                    sheetIndex: 0, sourceRow: 0, sourceColumn: 0,
+                    destinationRow: 0, destinationColumn: 2, order: move.order,
+                }] : [],
+            })));
+        };
+        await render_moves(true);
+        const painted = (column: number) => (grid_mock.props!.getCellContent as
+            (cell: [number, number]) => { data: { hyperlink?: typeof link } })([column, 0]).data.hyperlink;
+        expect(painted(0)).toBeUndefined();
+        return { store, painted };
+    }
+
+    it('paints the original link on the destination and allows its removal before Save', async () => {
+        const { store, painted } = await cut();
+        expect(store.get('0:2')?.link).toBeUndefined();
+        expect(painted(1)).toEqual(link);
+        const menu = grid_mock.props!.onCellContextMenu as
+            (cell: [number, number], event: Record<string, unknown>) => void;
+        await act(async () => menu([1, 0], {
+            preventDefault: vi.fn(), bounds: { x: 0, y: 0, width: 40, height: 24 },
+            localEventX: 10, localEventY: 10,
+        }));
+        await act(async () => find_button((text) => text.startsWith('Edit hyperlink'))!.click());
+        expect((field('hyperlink-target') as HTMLInputElement).value).toBe(link.target);
+        await act(async () => button('Remove link').click());
+        expect(painted(1)).toBeUndefined();
+        expect(store.get('0:2')).toMatchObject({ link: null, baseLink: null, value: 'site' });
+    });
+
+    it.each([null, other])('moves a pending link override (%j) as part of the cut', async (override) => {
+        const { store, painted } = await cut(override);
+        expect(store.get('0:2')).toMatchObject({ link: override, baseLink: null });
+        expect(painted(1)).toEqual(override ?? undefined);
     });
 });
 

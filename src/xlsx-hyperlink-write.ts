@@ -43,6 +43,11 @@ import {
 } from './ooxml-relationships';
 import type { CellHyperlink } from './cell-content';
 import {
+    replay_rectangle_links,
+    type CutLinkMove,
+    type LinkRectangle,
+} from './cut-link-replay';
+import {
     apply_utf8_splices,
     col_index_to_letter,
     writable_worksheet_sheet_data,
@@ -294,7 +299,21 @@ function scan_located_worksheet_hyperlinks(
     markup: WorksheetMarkup,
     section: QualifiedElementSpan,
 ): readonly ScannedWorksheetHyperlink[] {
-    const found: ScannedWorksheetHyperlink[] = [];
+    return scan_located_hyperlink_elements(xml, markup, section).map(({ link }) => link);
+}
+
+/** A scanned link with where its element sits in the worksheet. */
+interface LocatedHyperlink {
+    readonly link: ScannedWorksheetHyperlink;
+    readonly span: QualifiedElementSpan;
+}
+
+function scan_located_hyperlink_elements(
+    xml: Uint8Array,
+    markup: WorksheetMarkup,
+    section: QualifiedElementSpan,
+): readonly LocatedHyperlink[] {
+    const found: LocatedHyperlink[] = [];
     const section_scope = element_scope(xml, section, markup.rootScope);
     const limit = WORKSHEET_CHILD_LIMITS.get('hyperlink')!;
     const children = direct_child_elements(xml, section.element, limit);
@@ -315,12 +334,15 @@ function scan_located_worksheet_hyperlinks(
         if (!ref) continue;
         const bindings = element_scope(xml, child, section_scope);
         found.push({
-            element: utf8_text(xml, child.element.start, child.element.end),
-            r_id: namespaced_relationship_id(open, bindings),
-            ref,
-            display: get_attr(open, 'display'),
-            location: get_attr(open, 'location'),
-            tooltip: get_attr(open, 'tooltip'),
+            link: {
+                element: utf8_text(xml, child.element.start, child.element.end),
+                r_id: namespaced_relationship_id(open, bindings),
+                ref,
+                display: get_attr(open, 'display'),
+                location: get_attr(open, 'location'),
+                tooltip: get_attr(open, 'tooltip'),
+            },
+            span: child,
         });
     }
     return found;
@@ -582,6 +604,19 @@ function canonical_link_edits(
 }
 
 /**
+ * The reader refuses a sheet with more links than its limit, so writing one
+ * would save a workbook that can't be reopened.
+ */
+function assert_worksheet_link_count(count: number): void {
+    const link_limit = WORKSHEET_CHILD_LIMITS.get('hyperlink')!;
+    if (count > link_limit) {
+        throw new Error(
+            `Can't save: this worksheet would have more than ${link_limit.toLocaleString('en-US')} links.`,
+        );
+    }
+}
+
+/**
  * Apply a worksheet's hyperlink edits to its XML and `.rels` text.
  *
  * `rels_xml` is the current `.rels` part text, or null when the sheet has
@@ -721,14 +756,7 @@ export function apply_hyperlink_edits(
 
     // Splice the worksheet once, even when adding both a section and `xmlns:r`.
     const elements = [...kept, ...added];
-    // The reader refuses a sheet with more links than this, so writing one
-    // would save a workbook that can't be reopened.
-    const link_limit = WORKSHEET_CHILD_LIMITS.get('hyperlink')!;
-    if (elements.length > link_limit) {
-        throw new Error(
-            `Can't save: this worksheet would have more than ${link_limit.toLocaleString('en-US')} links.`,
-        );
-    }
+    assert_worksheet_link_count(elements.length);
     const sheet_splices: Array<{ start: number; end: number; text: string }> = [];
     if (elements.length === 0) {
         if (section) sheet_splices.push({
@@ -775,5 +803,178 @@ export function apply_hyperlink_edits(
     return {
         sheet_xml: return_text ? utf8_text(updated_sheet) : updated_sheet,
         rels_xml: updated_rels,
+    };
+}
+
+/** What a save does to a worksheet's own links before its link edits. */
+export interface WorksheetLinkReplay {
+    /** Rows removed from the sheet's tail: no link covers them afterwards. */
+    readonly clear_rows?: readonly number[];
+    /** The save's cuts on this sheet, in the sheet's coordinates. */
+    readonly moves?: readonly CutLinkMove[];
+    /** For the refusal's message. */
+    readonly sheet_name?: string;
+}
+
+/** An `A1` or `A1:C3` ref as one rectangle, or null. */
+function parse_link_ref(ref: string): LinkRectangle | null {
+    const match = /^([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?$/.exec(ref.trim());
+    if (match === null) return null;
+    const column = (letters: string): number => {
+        let n = 0;
+        for (const letter of letters) n = n * 26 + letter.charCodeAt(0) - 64;
+        return n - 1;
+    };
+    const rows = [Number(match[2]) - 1, Number(match[4] ?? match[2]) - 1];
+    const columns = [column(match[1]), column(match[3] ?? match[1])];
+    if (rows.some((row) => row < 0 || row >= 1_048_576) || columns.some((col) => col >= 16_384)) return null;
+    return {
+        firstRow: Math.min(...rows),
+        lastRow: Math.max(...rows),
+        firstColumn: Math.min(...columns),
+        lastColumn: Math.max(...columns),
+    };
+}
+
+/** `A2`, never `A2:A2`. */
+function link_ref_text(rect: LinkRectangle): string {
+    const first = cell_ref(rect.firstRow, rect.firstColumn);
+    return rect.firstRow === rect.lastRow && rect.firstColumn === rect.lastColumn
+        ? first
+        : `${first}:${cell_ref(rect.lastRow, rect.lastColumn)}`;
+}
+
+/** Where the unprefixed `ref` attribute's value sits in an opening tag. */
+function ref_value_span(open: string): { start: number; end: number } | null {
+    let cursor = 1;
+    while (cursor < open.length && !/[\s/>]/.test(open[cursor])) cursor += 1;
+    while (cursor < open.length) {
+        while (/\s/.test(open[cursor] ?? '')) cursor += 1;
+        if (cursor >= open.length || open[cursor] === '/' || open[cursor] === '>') return null;
+        const start = cursor;
+        while (cursor < open.length && !/[\s=/>]/.test(open[cursor])) cursor += 1;
+        const name = open.slice(start, cursor);
+        while (/\s/.test(open[cursor] ?? '')) cursor += 1;
+        if (open[cursor] !== '=') return null;
+        cursor += 1;
+        while (/\s/.test(open[cursor] ?? '')) cursor += 1;
+        const quote = open[cursor];
+        if (quote !== '"' && quote !== "'") return null;
+        const value_start = cursor + 1;
+        const value_end = open.indexOf(quote, value_start);
+        if (value_end === -1) return null;
+        if (name === 'ref') return { start: value_start, end: value_end };
+        cursor = value_end + 1;
+    }
+    return null;
+}
+
+/**
+ * Move a worksheet's own links as a save's cuts and tail removals leave them,
+ * verbatim: every attribute, the relationship and `display` are the element's
+ * own, and only `ref` changes. Removed tail rows leave every link first; then
+ * the cuts are replayed in gesture order (see cut-link-replay.ts). A link
+ * split around a cell becomes one element per rectangle, sharing its
+ * relationship; a relationship goes only with the last element naming it.
+ *
+ * Returns the input unchanged, `rels_xml: null`, when no link moves.
+ */
+export function replay_worksheet_links(
+    source: Uint8Array,
+    read_rels: () => string | null,
+    replay: WorksheetLinkReplay,
+): HyperlinkWriteResult<Uint8Array> {
+    const unchanged = { sheet_xml: source, rels_xml: null };
+    const moves = (replay.moves ?? []).filter((move) =>
+        move.sourceRow !== move.destinationRow || move.sourceColumn !== move.destinationColumn);
+    const clear_rows = replay.clear_rows ?? [];
+    if (moves.length === 0 && clear_rows.length === 0) return unchanged;
+    const markup = worksheet_markup_names(source, false);
+    const sections = direct_child_elements(source, markup.root.element).filter((candidate) =>
+        local_name(candidate.name) === 'hyperlinks'
+        && is_spreadsheet_element(source, candidate, markup.rootScope, markup.implicitNamespace));
+    // The reader shows the first list's links; Excel's reading of a second is
+    // unknown, so a cut can't tell which link it moves.
+    if (sections.length > 1 && moves.length > 0) {
+        throw new Error(
+            `Can't save this cut: worksheet${replay.sheet_name === undefined ? '' : ` "${replay.sheet_name}"`}`
+            + ' has more than one list of links, so Table Viewer can\'t tell which link a cell has. '
+            + 'Undo the cut, or move the cells in Excel.',
+        );
+    }
+    const section = sections[0];
+    if (section === undefined) return unchanged;
+    const located = scan_located_hyperlink_elements(source, markup, section);
+    const areas = located.map(({ link }) => parse_link_ref(link.ref));
+    const cleared = [...new Set(clear_rows)].sort((a, b) => a - b);
+    let tail_changed = false;
+    const starting = areas.map((area) => {
+        if (area === null) return [];
+        let firstRow = area.firstRow;
+        const rects: LinkRectangle[] = [];
+        for (const row of cleared) {
+            if (row < firstRow) continue;
+            if (row > area.lastRow) break;
+            if (row > firstRow) rects.push({ ...area, firstRow, lastRow: row - 1 });
+            firstRow = row + 1;
+        }
+        if (firstRow === area.firstRow) return [area];
+        tail_changed = true;
+        if (firstRow <= area.lastRow) rects.push({ ...area, firstRow });
+        return rects;
+    });
+    const replayed = replay_rectangle_links(starting.map((rects) => ({ rects })), moves);
+    if (!replayed.touched && !tail_changed) return unchanged;
+
+    const elements_of = (origin: number, rects: readonly LinkRectangle[]): string => {
+        const { link, span } = located[origin];
+        const open = opening_tag_text(source, span.element);
+        const value = ref_value_span(open)!;
+        const rest = link.element.slice(open.length);
+        return rects.map((rect) =>
+            `${open.slice(0, value.start)}${link_ref_text(rect)}${open.slice(value.end)}${rest}`).join('');
+    };
+    const splices: Array<{ start: number; end: number; text: string }> = [];
+    const placed: string[] = [];
+    let count = 0;
+    const surviving_ids = new Set<string>();
+    const original_ids = new Set<string>();
+    for (const link of replayed.links) {
+        const { link: scanned, span } = located[link.origin];
+        if (!link.placed && scanned.r_id !== null) original_ids.add(scanned.r_id);
+        // An unreadable ref takes no part, and stays as it is.
+        const opaque = areas[link.origin] === null;
+        const changed = !opaque && (link.changed || starting[link.origin].length !== 1
+            || starting[link.origin][0] !== areas[link.origin]);
+        const rects = opaque ? [] : link.rects;
+        const survives = opaque || rects.length > 0;
+        if (survives && scanned.r_id !== null) surviving_ids.add(scanned.r_id);
+        if (link.placed) {
+            placed.push(elements_of(link.origin, rects));
+            count += 1;
+            continue;
+        }
+        if (!changed) {
+            count += 1;
+            continue;
+        }
+        count += rects.length;
+        splices.push({ start: span.element.start, end: span.element.end, text: elements_of(link.origin, rects) });
+    }
+    assert_worksheet_link_count(count);
+    if (count === 0) {
+        splices.length = 0;
+        splices.push({ start: section.element.start, end: section.element.end, text: '' });
+    } else if (placed.length > 0) {
+        splices.push({ start: section.element.inner_end, end: section.element.inner_end, text: placed.join('') });
+    }
+    const removed = new Set([...original_ids].filter((id) => !surviving_ids.has(id)));
+    const rels_xml = removed.size ? read_rels() : null;
+    const next_rels = rels_xml === null
+        ? null
+        : remove_hyperlink_relationships(rels_xml, removed);
+    return {
+        sheet_xml: apply_utf8_splices(source, splices),
+        rels_xml: next_rels === rels_xml ? null : next_rels,
     };
 }

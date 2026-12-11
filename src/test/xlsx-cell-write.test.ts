@@ -2998,7 +2998,7 @@ describe('write_xlsx_cell_edits', () => {
         expect(saved).toMatch(/<row xmlns:x="urn:vendor" r="3"[^>]*>.*<c r="B3"[^>]* t="e" vm="1"><v>#VALUE!<\/v><\/c>/);
     });
 
-    it('refuses a cut whose source cell has a link', () => {
+    it('moves the source link while preserving the rest of its range', () => {
         const linked = patched_basic([[
             '/xl/worksheets/sheet1.xml',
             '<pageMargins ',
@@ -3011,8 +3011,10 @@ describe('write_xlsx_cell_edits', () => {
                 { row: 5, col: 4, value, movedFrom: { row, col } },
             ],
         }];
-        expect(() => write_xlsx_workbook_cell_edits(linked, cut(2, 1, '25')))
-            .toThrow(/B3 on "People" has a link, and Table Viewer can't move links/);
+        const saved = part(write_xlsx_workbook_cell_edits(linked, cut(2, 1, '25')),
+            '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toContain('<hyperlink ref="B2" location="Inventory!A1"');
+        expect(saved).toContain('<hyperlink ref="E6" location="Inventory!A1"');
         // Pasted back where it was cut from, the link stays with its cell.
         expect(() => write_xlsx_workbook_cell_edits(linked, [{
             sheetIndex: 0,
@@ -3020,20 +3022,6 @@ describe('write_xlsx_cell_edits', () => {
         }])).not.toThrow();
         // A cell outside the link moves as before.
         expect(() => write_xlsx_workbook_cell_edits(linked, cut(1, 2, 'TRUE'))).not.toThrow();
-        // The links checked are the ones this save leaves: one added before
-        // the cut refuses, and one removed before it doesn't.
-        const single = patched_basic([[
-            '/xl/worksheets/sheet1.xml',
-            '<pageMargins ',
-            '<hyperlinks><hyperlink ref="B3" location="Inventory!A1"/></hyperlinks><pageMargins ',
-        ]]);
-        const with_link = (row: number, col: number, value: string, link: { kind: 'internal'; location: string } | null) => [{
-            ...cut(row, col, value)[0],
-            link_edits: [{ row, col, link }],
-        }];
-        expect(() => write_xlsx_workbook_cell_edits(single, with_link(1, 2, 'TRUE', { kind: 'internal', location: 'Inventory!A1' })))
-            .toThrow(/C2 on "People" has a link/);
-        expect(() => write_xlsx_workbook_cell_edits(single, with_link(2, 1, '25', null))).not.toThrow();
     });
 
     it('refuses a cut that moves a cell an Excel table formula refers to', () => {

@@ -1589,7 +1589,10 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             // A tooltip-only change keeps the location the file holds, which a
             // row or column change in this save may already have adjusted.
             const observed_link = observed_links.get(key);
-            const keep_location = entry.link?.kind === 'internal'
+            // A cut replaces the destination's location. The old location
+            // there cannot identify a tooltip-only edit on the moved link.
+            const keep_location = entry.movedFrom === undefined
+                && entry.link?.kind === 'internal'
                 && observed_link?.kind === 'internal'
                 && observed_link.location === entry.link.location;
             link_edits.push({
@@ -1598,15 +1601,8 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 ...(keep_location ? { keepLocation: true } : {}),
             });
         }
-        // A worksheet hyperlink is owned outside its row element. Clear links
-        // captured in removed-row snapshots or they can recreate deleted cells.
-        for (const removal of structural.tailRemovals) {
-            for (const [column, cell] of Object.entries(removal.savedRow.cells)) {
-                if (cell.link !== undefined) {
-                    link_edits.push({ row: removal.sourceRow, col: Number(column), link: null });
-                }
-            }
-        }
+        // The package writer clears removed rows before replaying cuts.
+        // Clearing their old addresses here would erase newly moved links.
         const append_shells: Array<NonNullable<
             import('./xlsx-package').XlsxWorksheetCellEdits['row_changes']
         >['appendRows'][number]> = [];

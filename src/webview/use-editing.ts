@@ -185,6 +185,9 @@ export interface CellValueEdit {
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
     readonly editOrder?: number;
+    /** During a cut, replace the destination's pending link edit with the
+     * source's. An empty object drops the edit, null moves an explicit clear. */
+    readonly cutLink?: { readonly link?: CellHyperlink | null };
     readonly movedFrom?: {
         readonly source_row: number;
         readonly source_col: number;
@@ -219,6 +222,8 @@ export interface CellHyperlinkEdit {
     readonly source_row: number;
     readonly source_col: number;
     readonly value: CellHyperlink | null;
+    /** Revert relative to the link left by cuts, keeping the on-disk conflict base. */
+    readonly movedLink?: import('./cut-links').CutLink;
 }
 
 /**
@@ -334,7 +339,7 @@ function plan_value_write(
     persisted_link: CellHyperlink | null,
     persisted_formatting_known: boolean,
     syntax: EditSyntax,
-    edit?: Pick<CellValueEdit, 'source_row' | 'source_col' | 'editOrder' | 'movedFrom' | 'literal'>,
+    edit?: Pick<CellValueEdit, 'source_row' | 'source_col' | 'editOrder' | 'movedFrom' | 'literal' | 'cutLink'>,
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
@@ -350,7 +355,9 @@ function plan_value_write(
         : input;
     // A pending link change is its own dimension: a text revert must not
     // discard it, and a text commit must carry it forward.
-    const link_dimension = before_entry?.link !== undefined
+    const link_dimension = edit?.cutLink !== undefined
+        ? edit.cutLink.link === undefined ? undefined : { link: edit.cutLink.link, baseLink: persisted_link }
+        : before_entry?.link !== undefined
         ? { link: before_entry.link, baseLink: before_entry.baseLink ?? null }
         : undefined;
     let moved_from = edit?.movedFrom === undefined
@@ -442,7 +449,8 @@ function plan_value_write(
             persisted,
             persisted_link,
         ),
-            link_dimension === undefined ? 'in-overlay' : 'link-only',
+            link_dimension === undefined || moved_from !== undefined || value_edit_order !== undefined
+                ? 'in-overlay' : 'link-only',
         );
     }
 
@@ -514,6 +522,7 @@ function plan_hyperlink_write(
     next: CellHyperlink | null,
     base: ParsedCellEdit,
     persisted_link: CellHyperlink | null,
+    moved_link: CellHyperlink | null | 'unknown' = persisted_link,
 ): PlannedOverlayWrite {
     const base_link = before_entry?.link !== undefined
         ? before_entry.baseLink ?? null
@@ -532,8 +541,8 @@ function plan_hyperlink_write(
             : entry
     );
 
-    if (hyperlinks_equal(next, persisted_link)) {
-        // The requested link now matches the file. Drop the dimension, keeping
+    if (moved_link !== 'unknown' && hyperlinks_equal(next, moved_link)) {
+        // The requested link now matches what Save would leave. Drop the dimension, keeping
         // any value edit. Comparing with the ORIGINAL base would be wrong after
         // an external A -> C change: choosing A is then a real pending write
         // against current C, even though it equals the historical review base.
@@ -1082,6 +1091,7 @@ export function use_editing(
                     persisted.history !== undefined
                         ? persisted.history.hyperlink
                         : get_cell?.(edit.source_row, edit.source_col)?.hyperlink ?? null,
+                    edit.movedLink,
                 )) === 'committed',
         [run_edit_gesture, get_cell],
     );

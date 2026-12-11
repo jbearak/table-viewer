@@ -148,3 +148,39 @@ for (const kind of ['csv', 'xlsx'] as const) {
         });
     }
 }
+
+test('cut moves the stored link through undo, redo and save', async () => {
+    const bytes = build_fixture_xlsx({
+        sheets: [{
+            name: 'Data',
+            body: '<sheetData>' + ROWS.map((cells, i) =>
+                row(i + 1, cells.map((value, j) => cell(`${'ABC'[j]}${i + 1}`, value)))).join('')
+                + '</sheetData><hyperlinks><hyperlink ref="A2" location="Data!B2"/>'
+                + '<hyperlink ref="C3" location="Data!B3"/></hyperlinks>',
+        }],
+    });
+    const { file, page } = await open_file('links.xlsx', Buffer.from(bytes));
+    await expect_body(page, NATURAL);
+    await select_cell(page, 1, 0);
+    const clipboard = await page.evaluateHandle(() => {
+        const data = new DataTransfer();
+        window.dispatchEvent(new ClipboardEvent('cut', { clipboardData: data, bubbles: true, cancelable: true }));
+        return data;
+    });
+    await expect.poll(() => clipboard.evaluate(data => data.getData('text/plain'))).toContain('Alice');
+    await select_cell(page, 3, 1);
+    await clipboard.evaluate(data => {
+        window.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    const moved = ['|30|New York', 'Bob|25|Alice'];
+    await expect_body(page, moved);
+    await history(page, 'undo');
+    await expect_body(page, NATURAL);
+    await history(page, 'redo');
+    await expect_body(page, moved);
+    await save_changes(page);
+    await expect.poll(async () => {
+        const rows = (await read_workbook(file))?.data.sheets[0].rows;
+        return [rows?.[1]?.[0]?.hyperlink, rows?.[2]?.[2]?.hyperlink];
+    }).toEqual([undefined, { kind: 'internal', location: 'Data!B2' }]);
+});
