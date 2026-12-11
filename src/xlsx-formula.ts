@@ -1685,22 +1685,13 @@ export function retarget_moved_a1_formula(
     );
 }
 
-/**
- * Resolve supported A1 qualifiers once against the workbook's sheet slots.
- *
- * A 3D reference such as `Sales:Orders!B2` reads the same cells on every
- * worksheet from the first named to the last, in tab order. It is listed once
- * for each of those worksheets, so a change on any of them reaches the
- * formula. A span whose ends do not both name a worksheet here, or whose
- * cells are not a plain A1 reference, is taken to cover every worksheet or
- * every cell, since what it reads is unknown.
- */
+/** Resolve supported A1 qualifiers once against the workbook's sheet slots. */
 export function workbook_a1_formula_references(
     formula: string,
     formula_sheet_index: number,
     sheet_names: readonly string[],
 ): WorkbookA1FormulaReference[] {
-    const resolved = a1_formula_references(formula).flatMap((reference) => {
+    return a1_formula_references(formula).flatMap((reference) => {
         const source_sheet_index = reference.sheetName === undefined
             ? formula_sheet_index
             : find_sheet_index(sheet_names, reference.sheetName);
@@ -1713,12 +1704,42 @@ export function workbook_a1_formula_references(
             lastColumn: reference.lastColumn,
         }];
     });
+}
+
+/**
+ * The cells a formula reads through 3D references, which
+ * {@link workbook_a1_formula_references} leaves out.
+ *
+ * `Sales:Orders!B2` reads the same cells on every worksheet from the first
+ * named to the last, in tab order, so it is listed once for each of them. A
+ * span whose ends do not both name a worksheet here, or whose cells are not a
+ * plain A1 reference, covers every worksheet or every cell, since what it
+ * reads is unknown. Areas `workbook_a1_formula_references` already lists for
+ * the formula are left out.
+ */
+export function workbook_3d_formula_references(
+    formula: string,
+    formula_sheet_index: number,
+    sheet_names: readonly string[],
+): WorkbookA1FormulaReference[] {
     // Every 3D form has a `:` before a `!`; most formulas have neither.
     const colon = formula.indexOf(':');
-    if (colon < 0 || formula.indexOf('!', colon) < 0) return resolved;
-    const seen = new Set(resolved.map((reference) => three_d_key(reference)));
-    for (const issue of formula_reference_tokens(formula).issues) {
-        if (issue.kind !== 'threeDimensional') continue;
+    if (colon < 0 || formula.indexOf('!', colon) < 0) return [];
+    const issues = formula_reference_tokens(formula).issues.flatMap((issue) => {
+        if (issue.kind === 'threeDimensional') return [issue];
+        // `S1:Orders!B2` lexes as a range from cell S1, but Excel reads it as
+        // a span from the worksheet named S1.
+        const [own, first, last] = issue.worksheets;
+        return issue.kind === 'mixedSheets' && issue.worksheets.length === 3
+            && own === undefined && first !== undefined && last !== undefined
+            ? [{ ...issue, worksheets: [first, last] }]
+            : [];
+    });
+    if (issues.length === 0) return [];
+    const seen = new Set(workbook_a1_formula_references(formula, formula_sheet_index, sheet_names)
+        .map((reference) => three_d_key(reference)));
+    const resolved: WorkbookA1FormulaReference[] = [];
+    for (const issue of issues) {
         for (const reference of three_d_references(formula, issue, sheet_names)) {
             const key = three_d_key(reference);
             if (seen.has(key)) continue;

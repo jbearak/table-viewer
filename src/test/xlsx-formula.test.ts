@@ -10,6 +10,7 @@ import {
     structured_formula_reference_at,
     structured_formula_references,
     translate_a1_formula,
+    workbook_3d_formula_references,
     workbook_a1_formula_references,
 } from '../xlsx-formula';
 
@@ -281,9 +282,12 @@ describe('workbook_a1_formula_references', () => {
     });
 });
 
-describe('workbook_a1_formula_references across 3D spans', () => {
+describe('workbook_3d_formula_references', () => {
     const sheets = ['Sales', 'Rates', 'Orders', 'Totals'];
-    const read = (formula: string) => workbook_a1_formula_references(formula, 3, sheets)
+    const read = (formula: string) => [
+        ...workbook_a1_formula_references(formula, 3, sheets),
+        ...workbook_3d_formula_references(formula, 3, sheets),
+    ]
         .map(({ sourceSheetIndex, firstRow, firstColumn, lastRow, lastColumn }) =>
             [sourceSheetIndex, firstRow, firstColumn, lastRow, lastColumn]);
 
@@ -298,6 +302,13 @@ describe('workbook_a1_formula_references across 3D spans', () => {
         expect(read('=SUM(Sales:Rates!B:B)+C3')).toEqual([
             [3, 2, 2, 2, 2], [0, 0, 1, 1_048_575, 1], [1, 0, 1, 1_048_575, 1],
         ]);
+    });
+
+    it('reads a span whose first worksheet is named like a cell', () => {
+        const named = ['S1', 'Rates', 'Orders', 'Totals'];
+        expect(workbook_3d_formula_references('=SUM(S1:Orders!B2)', 3, named)
+            .map(({ sourceSheetIndex, firstRow, firstColumn }) => [sourceSheetIndex, firstRow, firstColumn]))
+            .toEqual([[0, 1, 1], [1, 1, 1], [2, 1, 1]]);
     });
 
     it('covers every worksheet when an end of the span is not one of them', () => {

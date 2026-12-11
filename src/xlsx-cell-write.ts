@@ -68,6 +68,10 @@ import {
     shared_formula_expansion,
 } from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
+import {
+    admit_3d_formula_dependencies,
+    collect_3d_formula_dependencies,
+} from './three-d-formula-dependencies';
 
 export { iso_to_serial } from './xlsx-cell-value';
 
@@ -1533,6 +1537,8 @@ interface WorksheetFormulaCell {
 
 interface WorksheetFormulaState {
     readonly dependencies: number[];
+    /** 3D records, for `admit_3d_formula_dependencies`. */
+    readonly threeD: number[];
     readonly formulas: readonly WorksheetFormulaCell[];
 }
 
@@ -1900,6 +1906,7 @@ function worksheet_formula_state(
     }
 
     const dependencies: number[] = [];
+    const three_d: number[] = [];
     for (const formula of formulas) {
         let effective: string | undefined;
         if (formula.type === 'shared' && formula.reference === null) {
@@ -1941,28 +1948,54 @@ function worksheet_formula_state(
                     reference.lastColumn,
                 );
             }
+            collect_3d_formula_dependencies(
+                formula_budget,
+                formula_text,
+                formula.row,
+                formula.col,
+                sheet_index,
+                sheet_names,
+                three_d,
+            );
         }
     }
-    return { dependencies, formulas };
+    return { dependencies, threeD: three_d, formulas };
 }
 
-/** Read workbook-resolved dependencies without materializing worksheet cells. */
+/** One sheet's dependencies, read on their own, with its 3D records admitted. */
+function own_sheet_formula_dependencies(
+    xml: Uint8Array,
+    sheet_data: Span,
+    sheet_name: string | undefined,
+): number[] {
+    const budget = create_workbook_budget();
+    const state = worksheet_formula_state(xml, sheet_data, sheet_name, 0, [sheet_name ?? ''], budget);
+    admit_3d_formula_dependencies(budget, [state]);
+    return state.dependencies;
+}
+
+/**
+ * Read workbook-resolved dependencies without materializing worksheet cells.
+ * The 3D records come apart, for `admit_3d_formula_dependencies` once every
+ * sheet is read.
+ */
 export function worksheet_formula_dependencies(
     xml: Uint8Array,
     sheet_index: number,
     sheet_names: readonly string[],
     formula_budget: WorkbookBudget = create_workbook_budget(),
-): readonly number[] {
+): { readonly dependencies: number[]; readonly threeD: number[] } {
     const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    if (!sheet_data) return [];
-    return worksheet_formula_state(
+    if (!sheet_data) return { dependencies: [], threeD: [] };
+    const { dependencies, threeD } = worksheet_formula_state(
         xml,
         sheet_data,
         sheet_names[sheet_index],
         sheet_index,
         sheet_names,
         formula_budget,
-    ).dependencies;
+    );
+    return { dependencies, threeD };
 }
 
 /**
@@ -2315,11 +2348,11 @@ function apply_cell_edits_bytes(
         const prepare = (): FormulaCacheRewrite => {
             const direct_invalidated_formula_keys = unplanned
                 ? new Set(compile_workbook_formula_graph([{
-                    formulaDependencies: worksheet_formula_state(
+                    formulaDependencies: own_sheet_formula_dependencies(
                         xml,
                         sheet_data,
                         options.sheet_name,
-                    ).dependencies,
+                    ),
                 }]).invalidatedBy(edits.map((edit) => ({
                     sheetIndex: 0,
                     row: edit.row,

@@ -62,6 +62,11 @@ export interface WorkbookBudget {
     total_formula_references: number;
     total_formula_ranges: number;
     total_merged_cells: number;
+    /**
+     * Records collected for 3D references, which are charged to the
+     * reference and range totals only when admitted after every sheet.
+     */
+    collected_3d_references: number;
 }
 
 export class FileSizeLimitExceededError extends Error {
@@ -83,6 +88,7 @@ export function create_workbook_budget(): WorkbookBudget {
         total_formula_references: 0,
         total_formula_ranges: 0,
         total_merged_cells: 0,
+        collected_3d_references: 0,
     };
 }
 

@@ -17,6 +17,10 @@ import {
     type WorkbookBudget,
 } from './spreadsheet-safety';
 import {
+    admit_3d_formula_dependencies,
+    collect_3d_formula_dependencies,
+} from './three-d-formula-dependencies';
+import {
     densify,
     make_streaming_sheet,
     working_has_formatting,
@@ -646,6 +650,12 @@ function parse_dimension(xml: Uint8Array): { row_count: number; col_count: numbe
 interface WorksheetWorking extends WorkingSet {
     merges: MergeRange[];
     formula_dependencies: number[];
+    /**
+     * Dependencies read through 3D references, in the packed layout of
+     * `formula_dependencies`, one formula's records together, until
+     * `admit_3d_formula_dependencies` adds what fits to it.
+     */
+    three_d_formula_dependencies: number[];
     structured_formula_names: string[];
     structured_formula_references: number[];
     formula_cells: number[];
@@ -814,6 +824,7 @@ function parse_worksheet_core(
     const cells = new Map<string, CellData>();
     const opaque_formula_cells = new Set<string>();
     const formula_dependencies: number[] = [];
+    const three_d_formula_dependencies: number[] = [];
     const structured_formula_names: string[] = [];
     const structured_formula_name_indices = new Map<string, number>();
     const packed_structured_formula_references: number[] = [];
@@ -1091,6 +1102,15 @@ function parse_worksheet_core(
                                 reference.lastColumn,
                             );
                         }
+                        collect_3d_formula_dependencies(
+                            budget,
+                            formula_text,
+                            row,
+                            col,
+                            sheet_index,
+                            sheet_names,
+                            three_d_formula_dependencies,
+                        );
                         for (const reference of structured_formula_references(formula_text)) {
                             const source_sheet_index = reference.sheetName === undefined
                                 ? sheet_index
@@ -1293,6 +1313,7 @@ function parse_worksheet_core(
         merged_cells,
         merges: normalized_merges,
         formula_dependencies,
+        three_d_formula_dependencies,
         structured_formula_names,
         structured_formula_references: packed_structured_formula_references,
         formula_cells,
@@ -1398,6 +1419,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
     // Parse each worksheet
     const sheets: SheetData[] = [];
     const workings: WorksheetWorking[] = [];
+    const parsed: { readonly index: number; readonly working: WorksheetWorking }[] = [];
 
     const sheet_names = present_entries.map(({ entry }) => entry.name);
 
@@ -1423,6 +1445,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
             worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
         );
         workings.push(working);
+        parsed.push({ index: sheets.length, working });
 
         sheets.push({
             name: entry.name,
@@ -1449,6 +1472,16 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
         });
     }
 
+    admit_3d_formula_dependencies(budget, workings.map((working) => ({
+        dependencies: working.formula_dependencies,
+        threeD: working.three_d_formula_dependencies,
+    })));
+    for (const { index, working } of parsed) {
+        if (working.formula_dependencies.length > 0) {
+            sheets[index] = { ...sheets[index], formulaDependencies: working.formula_dependencies };
+        }
+    }
+
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
 }
 
@@ -1463,9 +1496,10 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget } =
         open_xlsx_workbook(buffer);
 
-    const sheets: StreamingSheet[] = [];
-    // Computed per sheet rather than over a list of every sheet's working set,
-    // so each sheet's cells and merges are released once its store is filled.
+    // Each worksheet's working set is held until every sheet is parsed:
+    // 3D dependencies are admitted only once the workbook's totals are known.
+    const sheets: (StreamingSheet | WorksheetWorking)[] = [];
+    const entries: { readonly name: string; readonly worksheetId: string | undefined }[] = [];
     let has_formatting = false;
 
     const sheet_names = present_entries.map(({ entry }) => entry.name);
@@ -1491,20 +1525,36 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
             worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
         );
         has_formatting ||= working_has_formatting([working]);
-        sheets.push(make_streaming_sheet(
-            entry.name,
-            working,
-            working.merges,
-            entry.worksheetId,
-            working.formula_dependencies,
-            working.structured_formula_references.length ? {
-                names: working.structured_formula_names,
-                references: working.structured_formula_references,
-            } : undefined,
-            working.formula_cells,
-            working.pending_formula_cells,
-        ));
+        entries[sheets.length] = { name: entry.name, worksheetId: entry.worksheetId };
+        sheets.push(working);
     }
 
-    return { sheets, hasFormatting: has_formatting, warnings: [] };
+    admit_3d_formula_dependencies(
+        budget,
+        sheets.flatMap((sheet) => 'three_d_formula_dependencies' in sheet ? [{
+            dependencies: sheet.formula_dependencies,
+            threeD: sheet.three_d_formula_dependencies,
+        }] : []),
+    );
+    return {
+        sheets: sheets.map((sheet, index) => {
+            if (!('three_d_formula_dependencies' in sheet)) return sheet;
+            const working = sheet;
+            return make_streaming_sheet(
+                entries[index].name,
+                working,
+                working.merges,
+                entries[index].worksheetId,
+                working.formula_dependencies,
+                working.structured_formula_references.length ? {
+                    names: working.structured_formula_names,
+                    references: working.structured_formula_references,
+                } : undefined,
+                working.formula_cells,
+                working.pending_formula_cells,
+            );
+        }),
+        hasFormatting: has_formatting,
+        warnings: [],
+    };
 }
