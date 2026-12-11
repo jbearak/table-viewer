@@ -892,6 +892,18 @@ describe('column names in a structural save', () => {
         await expect(plan_directly(representative_workbook(), HEADER_ON, without_price(), { '0:1': 'Price' }))
             .rejects.toThrow('A deleted column on this sheet is named Price. Restore it or choose another name.');
     });
+
+    it('refuses a name another column gave up in the same save, since a formula typed after the renames would follow it', async () => {
+        const vacated = 'Another column on this sheet was named Item until an unsaved rename. Save first, or choose another name.';
+        const raw = representative_workbook();
+        await expect(plan_directly(raw, HEADER_ON, {}, { '0:0': 'Product', '0:1': 'Item' }))
+            .rejects.toThrow(vacated);
+        await expect(plan_directly(raw, HEADER_ON, without_price([{ id: 'new', header: 'item' }]), { '0:0': 'Product' }))
+            .rejects.toThrow(vacated);
+        // Its own name back, respelled, or a rename alone is fine.
+        await expect(plan_directly(raw, HEADER_ON, {}, { '0:0': 'ITEM', '0:1': 'Count' })).resolves.toBeDefined();
+        await expect(plan_directly(raw, HEADER_ON, {}, { '0:0': 'Product' })).resolves.toBeDefined();
+    });
 });
 
 describe('the workbook formula limit in a structural save', () => {

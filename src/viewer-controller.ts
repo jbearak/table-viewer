@@ -93,7 +93,7 @@ import { get_raw_cell_text } from './cell-display';
 import { cell_key, parse_cell_key } from './cell-key';
 import type { CellHyperlink, RichText, RichTextRun } from './cell-content';
 import { xlsx_edit_writes_formula } from './xlsx-cell-value';
-import { committed_column_name, normalized_column_name, renames_structured_references } from './column-name';
+import { committed_column_name, normalized_column_name, renames_structured_references, vacated_column_name_message } from './column-name';
 import type { XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type {
     AuthorityFileStateStore,
@@ -1894,6 +1894,20 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         const removed = new Set(worksheet.structure?.layout.columnLayout.removedSourceColumns ?? []);
         const pending_names = (worksheet.structure === undefined ? [] : worksheet.structural.pendingColumns ?? [])
             .map((column) => normalized_column_name(column.header));
+        // A saved name another column gave up in this save is refused too:
+        // the rename rewrites `[@Old]` to the new name, which would carry a
+        // formula typed after it to the wrong column.
+        const vacated = new Map<string, number>();
+        for (const column of changed_columns) {
+            const saved_key = normalized_column_name(source_names[column] ?? '');
+            if (saved_key !== '' && saved_key !== normalized_column_name(final_names[column] ?? '')) {
+                vacated.set(saved_key, column);
+            }
+        }
+        for (const normalized of pending_names) {
+            const column = vacated.get(normalized);
+            if (column !== undefined) throw new Error(vacated_column_name_message(source_names[column]!));
+        }
         for (const column of changed_columns) {
             const normalized = normalized_column_name(final_names[column]);
             if (normalized === '') continue;
@@ -1901,6 +1915,10 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 normalized_column_name(source_names[candidate] ?? '') === normalized);
             if (deleted !== undefined) {
                 throw new Error(`A deleted column on this sheet is named ${source_names[deleted]}. Restore it or choose another name.`);
+            }
+            const vacated_by = vacated.get(normalized);
+            if (vacated_by !== undefined && vacated_by !== column) {
+                throw new Error(vacated_column_name_message(source_names[vacated_by]!));
             }
             if (pending_names.includes(normalized) || final_names.some((name, candidate) => (
                 candidate !== column
