@@ -1,6 +1,11 @@
 import { get_raw_cell_text } from '../cell-display';
+import { rich_text_has_styles, type RichText } from '../cell-content';
+import { cell_edit_base } from '../cell-edit-model';
 import type { RenderedCell } from '../data-source/interface';
 import type { DisplayRowInterval } from '../types';
+import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
+import type { CopyBuffer } from './glide-data-grid/data-editor/copy-paste';
+import { unquote } from './glide-data-grid/data-editor/data-editor-fns';
 import type { MergeIndex } from './merge-index';
 
 export function* display_row_indices(
@@ -114,6 +119,84 @@ export function copy_truncation_message(
  */
 export function copied_cell_text(cell: RenderedCell, show_formatting: boolean): string {
     return show_formatting ? cell.formatted : get_raw_cell_text(cell.raw);
+}
+
+/**
+ * Whether the text Copy writes for a cell is its literal value: a plain string
+ * with no formula and no formatting, pending or loaded. A paste of it must
+ * not read asterisks or underscores in it as Markdown. Formatting is what the
+ * editor treats as rich (see cell_edit_base): runs, or a whole-cell style.
+ */
+export function copied_text_is_literal(
+    cell: RenderedCell | null | undefined,
+    dirty: { readonly value: string; readonly valueRuns?: RichText } | undefined,
+): boolean {
+    if (dirty !== undefined) {
+        return dirty.valueRuns === undefined && !xlsx_edit_writes_formula(dirty.value, undefined);
+    }
+    if (cell == null) return true;
+    if (cell.formula !== undefined) return false;
+    const base = cell_edit_base(cell);
+    return base.rich === undefined || !rich_text_has_styles(base.rich);
+}
+
+/**
+ * Where each cell of a text copy came from, so a paste of that same text can
+ * be told apart from someone else's text that happens to match a cell. Copy
+ * writes text only, with no HTML to carry this.
+ */
+export interface TextCopyRecord {
+    readonly text: string;
+    readonly source: string;
+    readonly operationId: string;
+    /** Per copied row: its display row and source row (undefined: not a source row). */
+    readonly rows: readonly { readonly displayRow: number; readonly sourceRow: number | undefined }[];
+    /** Per copied column: its display column and source column (undefined: a Pending Column). */
+    readonly columns: readonly { readonly displayColumn: number; readonly sourceColumn: number | undefined }[];
+    /** Row-major: 1 where the cell's copied text is literal (see copied_text_is_literal). */
+    readonly literal: Uint8Array;
+}
+
+/**
+ * The paste buffer for `text` when it is exactly the recorded copy: the cells
+ * the plain-text reader makes of it, each carrying the clipboard identity of
+ * the cell it was copied from. Undefined when the text is anything else, or
+ * when the reader would not split it into the copied rectangle (a copied
+ * value holding a tab, a line break, or a leading quote).
+ */
+export function text_copy_buffer(
+    record: TextCopyRecord | null | undefined,
+    text: string,
+): CopyBuffer | undefined {
+    if (!record || text.replace(/\r\n/g, '\n') !== record.text) return undefined;
+    const cells = unquote(text);
+    const width = record.columns.length;
+    // The reader gives a one-column copy ending in a blank cell an empty last
+    // row; the buffer keeps that row empty, as the plain paste would.
+    if (
+        cells.length !== record.rows.length
+        || cells.some((row, r) => row.length !== width
+            && !(width === 1 && row.length === 0 && r === cells.length - 1))
+    ) {
+        return undefined;
+    }
+    return cells.map((row, r) => row.map((cell, c) => {
+        const { displayRow, sourceRow } = record.rows[r];
+        const { displayColumn, sourceColumn } = record.columns[c];
+        if (sourceRow === undefined || sourceColumn === undefined) return cell;
+        return {
+            ...cell,
+            clipboardData: {
+                source: record.source,
+                location: [sourceColumn, sourceRow] as const,
+                gridLocation: [displayColumn, displayRow] as const,
+                rowIdentity: { kind: 'source' as const, sourceRow },
+                ...(record.literal[r * width + c] === 1 ? { literal: true as const } : {}),
+                action: 'copy' as const,
+                operationId: record.operationId,
+            },
+        };
+    }));
 }
 
 /**

@@ -115,6 +115,17 @@ export function parse_cell_edit(input: string, syntax: EditSyntax): ParsedCellEd
     return rich_text_has_styles(rich) ? { text, rich } : { text };
 }
 
+/**
+ * The editor spelling of a literal plain string: what to commit so that
+ * {@link parse_cell_edit} gives back exactly `text`. A paste of the app's own
+ * copy of a plain cell uses it, so `*draft*` stays two asterisks around a word
+ * instead of becoming an italic run. Formula text is left alone, since the
+ * parser does not read it as markup.
+ */
+export function literal_edit_text(text: string, syntax: EditSyntax): string {
+    return edit_display_text({ text }, syntax);
+}
+
 /** A ParsedCellEdit as the format-neutral value pending-changes.ts compares. */
 export function edit_value(edit: ParsedCellEdit): EditableCellValue {
     return edit.rich ? rich_value(edit.rich) : plain_value(edit.text);

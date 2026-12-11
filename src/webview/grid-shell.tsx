@@ -137,6 +137,9 @@ import {
 } from './transform-ui-model';
 import {
     copied_cell_text,
+    copied_text_is_literal,
+    text_copy_buffer,
+    type TextCopyRecord,
     format_selection_tsv,
     copy_truncation_message,
     display_row_indices,
@@ -216,6 +219,7 @@ import {
     cell_edit_text,
     cell_whole_style,
     dirty_value_edit_text,
+    literal_edit_text,
     parse_cell_edit,
     type EditSyntax,
 } from '../cell-edit-model';
@@ -9690,6 +9694,9 @@ export function GridShell({
                     projectionGeneration: mapping_generation,
                     rowIdentity: { kind: 'source', sourceRow: source_row },
                     ...(formula === undefined ? {} : { formula }),
+                    ...(edit_syntax === 'markdown' && copied_text_is_literal(loaded_cell, dirty)
+                        ? { literal: true as const }
+                        : {}),
                 },
             };
         },
@@ -9751,6 +9758,10 @@ export function GridShell({
      * would. A cell that shows exactly the pasted text, with no pending edit,
      * keeps its value. Formula text is a formula decision even when it
      * matches (see `formula_gesture`), so it still pastes.
+     *
+     * Asked only of a verified copy returning to the cell it was copied from
+     * (`copiedFrom`). Other text that merely looks the same, such as `6` over
+     * a formula showing 6 or `1.23` over a stored 1.2345, is a new value.
      */
     const pasted_copy_of_cell = useCallback(
         (source_row: number, source_column: number, text: string): boolean => {
@@ -9873,6 +9884,22 @@ export function GridShell({
             // identity. Alone they are one `columnLayout` action; beside
             // source or Pending Row cells they join that gesture's pending
             // arm below, so the whole gesture is one action, all or nothing.
+            const item_text = (value: EditListItem['value']): string => (
+                value.kind === GridCellKind.Text
+                    ? value.data ?? ''
+                    : value.kind === GridCellKind.Custom && is_rich_text_cell(value)
+                        ? value.data.edit_value ?? ''
+                        : ''
+            );
+            // The app's own copy of a plain cell is its literal value: commit
+            // the editor spelling that parses back to exactly that text, so
+            // asterisks in it stay asterisks rather than become formatting.
+            const committed_paste_text = (
+                text: string,
+                copied_from: EditListItem['copiedFrom'],
+            ): string => (
+                copied_from?.literal === true ? literal_edit_text(text, edit_syntax) : text
+            );
             const column_edits: { pendingColumnId: string; rowKey: string; text: string }[] = [];
             const rest: EditListItem[] = [];
             for (const item of items) {
@@ -9892,15 +9919,10 @@ export function GridShell({
                 const target = captured
                     ?? pending_column_overlay_target(item.location[0], item.location[1]);
                 if (target === undefined) continue;
-                const value = item.value;
                 column_edits.push({
                     pendingColumnId: target.pendingColumnId,
                     rowKey: target.rowKey,
-                    text: value.kind === GridCellKind.Text
-                        ? value.data ?? ''
-                        : value.kind === GridCellKind.Custom && is_rich_text_cell(value)
-                            ? value.data.edit_value ?? ''
-                            : '',
+                    text: committed_paste_text(item_text(item.value), item.copiedFrom),
                 });
             }
             // A paste that admitted rows below the sheet records them in the
@@ -10016,6 +10038,7 @@ export function GridShell({
                 movedFromRowIdentity,
                 targetRowIdentity,
                 targetSourceColumn,
+                copiedFrom,
             } of items) {
                 const [display_column, row] = location;
                 const target_display_row = targetRowIdentity === undefined
@@ -10053,11 +10076,7 @@ export function GridShell({
                 );
                 if (targetRowIdentity?.kind === 'pending' && pending_row === undefined) continue;
                 if (pending_row !== undefined) {
-                    const text = value.kind === GridCellKind.Text
-                        ? value.data ?? ''
-                        : value.kind === GridCellKind.Custom && is_rich_text_cell(value)
-                            ? value.data.edit_value ?? ''
-                            : '';
+                    const text = item_text(value);
                     const existing = pending_row.cells[source_column];
                     pending_gesture_order ??= issue_value_edit_order();
                     const moved_source = movedFrom === undefined
@@ -10083,7 +10102,8 @@ export function GridShell({
                                 };
                             })();
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
-                    const parsed = origin?.parsed ?? parse_cell_edit(text, edit_syntax);
+                    const parsed = origin?.parsed
+                        ?? parse_cell_edit(committed_paste_text(text, copiedFrom), edit_syntax);
                     const formula_fields = commit_formula_fields(
                         parsed.text,
                         xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs),
@@ -10185,14 +10205,13 @@ export function GridShell({
                 // A Pending Row Removal is read-only. Glide's paste path does
                 // not consult the cell's editability, so refuse it here too.
                 if (is_removed_source_row_ref.current(source_row)) continue;
-                const text = value.kind === GridCellKind.Text
-                    ? value.data ?? ''
-                    : value.kind === GridCellKind.Custom && is_rich_text_cell(value)
-                        ? value.data.edit_value ?? ''
-                        : '';
+                const text = item_text(value);
                 if (
                     source === 'paste'
                     && movedFrom === undefined
+                    && copiedFrom?.rowIdentity.kind === 'source'
+                    && copiedFrom.rowIdentity.sourceRow === source_row
+                    && copiedFrom.sourceColumn === source_column
                     && pasted_copy_of_cell(source_row, source_column, text)
                 ) continue;
                 const explicitly_ordered = move_gesture
@@ -10203,7 +10222,7 @@ export function GridShell({
                 edits.push({
                     source_row,
                     source_col: source_column,
-                    value: text,
+                    value: committed_paste_text(text, copiedFrom),
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }
                         : {}),
@@ -11742,6 +11761,12 @@ export function GridShell({
         const identity = projected_columns[display]?.identity;
         return identity?.kind === 'pending' ? pending_columns_by_id.get(identity.pendingColumnId) : undefined;
     }, [copy_columns, pending_columns_by_id, projected_columns, sheet_meta.columnCount]);
+    const last_text_copy_ref = useRef<TextCopyRecord | null>(null);
+    /** The buffer for a plain-text paste that is exactly this grid's last text copy. */
+    const resolve_plain_text_paste = useCallback(
+        (text: string) => text_copy_buffer(last_text_copy_ref.current, text),
+        [],
+    );
     const copy_source_selection = useCallback((
         selection: Parameters<typeof format_selection_tsv>[0],
         include_header = false,
@@ -11864,13 +11889,63 @@ export function GridShell({
             }
             return displayed_row ?? source_cells;
         };
+        // Which cell each copied value came from, for a paste of this text
+        // (see `resolve_plain_text_paste`), noted as the copy reads each row.
+        // A header row is not a cell.
+        const copied_rows: {
+            displayRow: number;
+            sourceRow: number | undefined;
+            cells: (RenderedCell | null)[] | undefined;
+        }[] = [];
         const result = format_selection_tsv(
             selection,
-            get_displayed_row,
+            (row_index) => {
+                const cells = get_displayed_row(row_index);
+                if (include_header) return cells;
+                const projected = pending_projection.row_at(row_index);
+                const source_row = cells === undefined
+                    || (projected !== undefined && projected.kind !== 'source')
+                    ? undefined
+                    : projected?.kind === 'source'
+                        ? projected.identity?.sourceRow ?? get_source_row(projected.sourceDisplayRow)
+                        : get_source_row(row_index);
+                copied_rows.push({ displayRow: row_index, sourceRow: source_row, cells });
+                return cells;
+            },
             merge_index,
             show_formatting,
             max_rows,
         );
+        last_text_copy_ref.current = include_header ? null : (() => {
+            const width = selection.source_columns.length;
+            const rows = copied_rows;
+            const literal = new Uint8Array(rows.length * width);
+            if (edit_syntax === 'markdown') {
+                rows.forEach(({ sourceRow, cells }, r) => {
+                    if (sourceRow === undefined) return;
+                    selection.source_columns.forEach((source_column, c) => {
+                        if (source_column >= sheet_meta.columnCount) return;
+                        const key = cell_key(sourceRow, source_column);
+                        // An open editor's text is markup in progress.
+                        if (live?.kind === 'source' && live.key === key) return;
+                        if (copied_text_is_literal(cells?.[source_column], dirty.get(key))) {
+                            literal[r * width + c] = 1;
+                        }
+                    });
+                });
+            }
+            return {
+                text: result.text,
+                source: clipboard_source,
+                operationId: globalThis.crypto.randomUUID(),
+                rows: rows.map(({ displayRow, sourceRow }) => ({ displayRow, sourceRow })),
+                columns: selection.source_columns.map((source_column) => ({
+                    displayColumn: display_column_for_source(source_column) ?? source_column,
+                    sourceColumn: source_column < sheet_meta.columnCount ? source_column : undefined,
+                })),
+                literal,
+            };
+        })();
         const warning = copy_truncation_message(result);
         if (warning) {
             host_bridge.postMessage({ type: 'showWarning', message: warning });
@@ -11888,6 +11963,7 @@ export function GridShell({
             header ? `${header}${result.text ? `\n${result.text}` : ''}` : result.text,
         );
     }, [
+        clipboard_source,
         columns,
         copy_virtual_column,
         display_column_for_source,
@@ -11902,6 +11978,7 @@ export function GridShell({
         pending_rendered_rows,
         read_live_edit,
         removal_rendered_rows,
+        sheet_meta.columnCount,
         sheet_meta.columnNames,
         sheet_meta.estimatedRowBytes,
         show_formatting,
@@ -13784,6 +13861,7 @@ export function GridShell({
                 cutValidationKey={cut_validation_key}
                 clipboardSource={clipboard_source}
                 clipboardProjectionGeneration={mapping_generation}
+                resolvePlainTextPaste={resolve_plain_text_paste}
                 onClipboardPasteError={(message) => {
                     host_bridge.postMessage({ type: 'showWarning', message });
                 }}

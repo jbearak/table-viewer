@@ -6,6 +6,7 @@ import {
     cell_effective_rich_text,
     cell_whole_style,
     edit_display_text,
+    literal_edit_text,
     parse_cell_edit,
 } from '../cell-edit-model';
 import {
@@ -101,6 +102,26 @@ describe('edit_display_text', () => {
         }, 'markdown')).toBe('a *b*');
         expect(edit_display_text({ text: '2*3' }, 'markdown')).toBe('2\\*3');
         expect(edit_display_text({ text: '2*3' }, 'plain')).toBe('2*3');
+    });
+});
+
+describe('literal_edit_text', () => {
+    it.each([
+        'Budget *draft* v2',
+        '**bold** and __under__',
+        'a_b_c * x ~~y~~ `code` \\ back\\slash',
+        '[link](https://example.com) <u>tag</u>',
+        '***',
+        '\\*escaped\\*',
+        'line one\nline *two*',
+        '',
+    ])('parses back to the literal text %j', (text) => {
+        expect(parse_cell_edit(literal_edit_text(text, 'markdown'), 'markdown')).toEqual({ text });
+    });
+
+    it('leaves formula text and plain syntax alone', () => {
+        expect(literal_edit_text('=E5*F5', 'markdown')).toBe('=E5*F5');
+        expect(literal_edit_text('*x*', 'plain')).toBe('*x*');
     });
 });
 

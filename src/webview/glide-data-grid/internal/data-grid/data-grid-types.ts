@@ -335,6 +335,11 @@ export interface BaseGridCell {
         /** Stable row identity for cut provenance across source rebases. */
         readonly rowIdentity?: ClipboardRowIdentity;
         readonly formula?: string;
+        /**
+         * The copied text is the cell's literal value: a plain string, not
+         * markup, so a paste must not read it as formatting.
+         */
+        readonly literal?: true;
     };
     readonly activationBehaviorOverride?: CellActiviationBehavior;
 }
@@ -516,6 +521,19 @@ export type EditListItem = {
     movedFromRowIdentity?: ClipboardRowIdentity;
     targetRowIdentity?: ClipboardRowIdentity;
     targetSourceColumn?: number;
+    /**
+     * The cell a pasted value was copied from, when the paste is this grid's
+     * own copy (verified by its operation, not by its text).
+     */
+    copiedFrom?: PasteOrigin;
+};
+
+/** Where a verified internal copy took a pasted value from. */
+export type PasteOrigin = {
+    readonly sourceColumn: number;
+    readonly rowIdentity: ClipboardRowIdentity;
+    /** The copied text is a literal value (see `clipboardData.literal`). */
+    readonly literal?: true;
 };
 
 /**

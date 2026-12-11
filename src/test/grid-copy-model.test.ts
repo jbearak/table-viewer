@@ -1,9 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
     format_selection_tsv,
+    copied_text_is_literal,
     copy_truncation_message,
     display_row_indices,
     max_copy_rows_for_columns,
+    text_copy_buffer,
+    type TextCopyRecord,
 } from '../webview/grid-copy-model';
 import type { RenderedCell } from '../data-source/interface';
 import type { MergeRange } from '../types';
@@ -367,5 +370,83 @@ describe('copy_truncation_message', () => {
             true,
         );
         expect(out.text).toBe('a\t');
+    });
+});
+
+describe('copied_text_is_literal', () => {
+    it('is true for a plain string, loaded or pending, and for a blank cell', () => {
+        expect(copied_text_is_literal(cell('Budget *draft* v2'), undefined)).toBe(true);
+        expect(copied_text_is_literal(null, undefined)).toBe(true);
+        expect(copied_text_is_literal(cell('old'), { value: 'a *b*' })).toBe(true);
+    });
+
+    it('is false for formulas and formatted runs', () => {
+        expect(copied_text_is_literal({ ...cell('6'), formula: '=C2*2' }, undefined)).toBe(false);
+        expect(copied_text_is_literal({
+            ...cell('bold word'),
+            richText: { runs: [{ text: 'bold', style: { bold: true } }, { text: ' word' }] },
+        }, undefined)).toBe(false);
+        expect(copied_text_is_literal(cell('x'), { value: '=A1' })).toBe(false);
+        // A whole-cell style is formatting too, as the editor reads it.
+        expect(copied_text_is_literal({ ...cell('*x*'), bold: true }, undefined)).toBe(false);
+        expect(copied_text_is_literal(cell('x'), {
+            value: 'draft',
+            valueRuns: { runs: [{ text: 'draft', style: { italic: true } }] },
+        })).toBe(false);
+    });
+});
+
+describe('text_copy_buffer', () => {
+    const record: TextCopyRecord = {
+        text: '6\tBudget *draft* v2\nx\ty',
+        source: 'sheet-1',
+        operationId: 'op-0000000000000001',
+        rows: [{ displayRow: 3, sourceRow: 7 }, { displayRow: 4, sourceRow: undefined }],
+        columns: [{ displayColumn: 0, sourceColumn: 2 }, { displayColumn: 1, sourceColumn: 5 }],
+        literal: Uint8Array.from([0, 1, 1, 1]),
+    };
+
+    it('gives each copied cell its source identity for the same text', () => {
+        const buffer = text_copy_buffer(record, '6\tBudget *draft* v2\r\nx\ty');
+        expect(buffer?.map((row) => row.map((item) => item.rawValue))).toEqual([
+            ['6', 'Budget *draft* v2'],
+            ['x', 'y'],
+        ]);
+        expect(buffer![0][0].clipboardData).toEqual({
+            source: 'sheet-1',
+            location: [2, 7],
+            gridLocation: [0, 3],
+            rowIdentity: { kind: 'source', sourceRow: 7 },
+            action: 'copy',
+            operationId: 'op-0000000000000001',
+        });
+        expect(buffer![0][1].clipboardData).toMatchObject({ location: [5, 7], literal: true });
+        // A row that was not a source row carries no identity.
+        expect(buffer![1][0].clipboardData).toBeUndefined();
+    });
+
+    it('keeps a one-column copy whose last cell is blank', () => {
+        const column: TextCopyRecord = {
+            ...record,
+            text: '6/1/23\n',
+            columns: [{ displayColumn: 0, sourceColumn: 2 }],
+            literal: new Uint8Array(2),
+        };
+        const buffer = text_copy_buffer(column, '6/1/23\r\n');
+        expect(buffer?.map((row) => row.map((item) => item.rawValue))).toEqual([['6/1/23'], []]);
+        expect(buffer![0][0].clipboardData).toMatchObject({ location: [2, 7] });
+    });
+
+    it('is undefined for other text, or text the reader would split differently', () => {
+        expect(text_copy_buffer(record, '6\tBudget draft v2\nx\ty')).toBeUndefined();
+        expect(text_copy_buffer(null, record.text)).toBeUndefined();
+        // Copied cells `"a`, `b"` and `c`: the reader joins the first two.
+        const quoted = {
+            ...record,
+            text: '"a\tb"\tc\nx\ty\tz',
+            columns: [...record.columns, { displayColumn: 2, sourceColumn: 6 }],
+            literal: new Uint8Array(6),
+        };
+        expect(text_copy_buffer(quoted, quoted.text)).toBeUndefined();
     });
 });

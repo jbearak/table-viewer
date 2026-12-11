@@ -5,6 +5,7 @@ import {
     type GridCell,
     BooleanEmpty,
     BooleanIndeterminate,
+    type PasteOrigin,
 } from "../internal/data-grid/data-grid-types.js";
 import { translate_a1_formula } from "../../../xlsx-formula.js";
 import { MAX_HISTORY_ACTION_CELLS } from "../../../history-limits.js";
@@ -20,6 +21,7 @@ export interface ClipboardCellData {
         | { readonly kind: "source"; readonly sourceRow: number }
         | { readonly kind: "pending"; readonly pendingRowId: string };
     readonly formula?: string;
+    readonly literal?: true;
     readonly action: ClipboardAction;
     readonly operationId?: string;
 }
@@ -76,6 +78,7 @@ function validClipboardData(value: ClipboardCellData): boolean {
         && (value.action === "copy" || value.action === "cut")
         && typeof value.operationId === "string"
         && /^[A-Za-z0-9-]{16,128}$/.test(value.operationId)
+        && (value.literal === undefined || value.literal === true)
         && (value.formula === undefined || (
             value.formula.startsWith("=")
             && value.formula.length > 1
@@ -290,6 +293,7 @@ function clipboardHtmlAttributes(cell: CellBuffer): string {
     if (data.operationId !== undefined) {
         fields.push(`data-tv-operation=${formatHtmlAttributeContent(data.operationId)}`);
     }
+    if (data.literal === true) fields.push(`data-tv-literal="1"`);
     if (data.rowIdentity?.kind === "source") {
         fields.push(`data-tv-row-kind="source"`);
         fields.push(`data-tv-source-row="${data.rowIdentity.sourceRow}"`);
@@ -396,6 +400,7 @@ function decodedClipboardData(cell: HTMLTableCellElement): ClipboardCellData | u
         ...(projectionGeneration === undefined ? {} : { projectionGeneration }),
         ...(rowIdentity === undefined ? {} : { rowIdentity }),
         ...(formula === undefined ? {} : { formula }),
+        ...(cell.getAttribute("data-tv-literal") === "1" ? { literal: true as const } : {}),
         action: action as ClipboardAction,
         ...(operationId === undefined ? {} : { operationId }),
     };
@@ -420,6 +425,33 @@ export function resolveCopyBufferValue(
         destination.location[1] - metadata.location[1],
         destination.location[0] - metadata.location[0],
     );
+}
+
+/**
+ * The cell a pasted value was copied from, when it is this grid's own copy:
+ * a copy (a cut is a move) from the destination's workbook source, and either
+ * the clipboard operation this grid last wrote or a buffer the host matched to
+ * its own text copy (`trusted`).
+ */
+export function verifiedCopyOrigin(
+    cell: CellBuffer,
+    destination: Pick<ClipboardCellData, "source"> | undefined,
+    expectedOperationId: string | undefined,
+    trusted = false,
+): PasteOrigin | undefined {
+    const metadata = cell.clipboardData;
+    if (
+        metadata === undefined
+        || destination === undefined
+        || metadata.action !== "copy"
+        || metadata.source !== destination.source
+        || (!trusted && (expectedOperationId === undefined || metadata.operationId !== expectedOperationId))
+    ) return undefined;
+    return {
+        sourceColumn: metadata.location[0],
+        rowIdentity: metadata.rowIdentity ?? { kind: "source", sourceRow: metadata.location[1] },
+        ...(metadata.literal === true ? { literal: true as const } : {}),
+    };
 }
 
 /**
