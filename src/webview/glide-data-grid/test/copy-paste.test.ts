@@ -1029,3 +1029,26 @@ test("explicit line breaks after a list each count", () => {
     const html = `<table><tr><td><ol><li>Wash</li><li>Dry</li></ol><br><br>Then store.</td></tr></table>`;
     expect(decodeHTML(html)?.[0][0].rawValue).toBe("Wash\nDry\n\n\nThen store.");
 });
+
+test("a text copy's HTML stays close to its text size", () => {
+    // 100 x 100 cells of short, typical values: per-cell metadata in the
+    // HTML (tens of bytes a cell) would dwarf text like this.
+    const values = Array.from({ length: 100 }, (_, row) =>
+        Array.from({ length: 100 }, (_, column) => (column % 3 === 0 ? `${row * 100 + column}` : `item ${column}`)));
+    const text = values.map(row => row.join("\t")).join("\n");
+    const html = recordTextCopy(
+        text,
+        "sheet-a",
+        values,
+        values.map((_, row) => ({
+            displayRow: row,
+            rowIdentity: { kind: "source" as const, sourceRow: row },
+            locationRow: row,
+        })),
+        values[0].map((_, column) => ({ displayColumn: column, sourceColumn: column })),
+        new Uint8Array(10_000).fill(1),
+    );
+    expect(html.length).toBeLessThanOrEqual(3 * text.length);
+    // At most a fixed tag overhead per cell, whatever the values.
+    expect(html.length - text.length).toBeLessThanOrEqual(10 * 10_000 + 200);
+});
