@@ -28,6 +28,53 @@ function snapshot_of(
     );
 }
 
+const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const COMMENTS_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments';
+const THREADED_TYPE = 'http://schemas.microsoft.com/office/2017/10/relationships/threadedComment';
+
+/**
+ * `basic.xlsx` with its first worksheet's relationships replaced by `rels`
+ * (no part when null), plus the given parts, as another program would leave it.
+ */
+function with_sheet_parts(
+    bytes: Uint8Array,
+    rels: string | null,
+    parts: Record<string, string> = {},
+): Uint8Array {
+    const zip = ZipPackage.open(bytes);
+    if (rels !== null) zip.add('/xl/worksheets/_rels/sheet1.xml.rels', enc.encode(rels));
+    for (const [path, xml] of Object.entries(parts)) zip.add(path, enc.encode(xml));
+    return zip.write();
+}
+
+function relationships(...entries: readonly [type: string, target: string][]): string {
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${RELS_NS}">${
+        entries.map(([type, target], index) =>
+            `<Relationship Id="rId${index + 1}" Type="${type}" Target="${target}"/>`).join('')
+    }</Relationships>`;
+}
+
+/** A notes part holding one note on each of `refs`. */
+function notes(...refs: readonly string[]): string {
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        + '<authors><author>Maria</author></authors><commentList>'
+        + refs.map((ref) => `<comment ref="${ref}" authorId="0"><text><r><t>Approved by Maria</t></r></text></comment>`).join('')
+        + '</commentList></comments>';
+}
+
+/** A threaded-comments part: one thread with a reply on each of `refs`. */
+function threads(...refs: readonly string[]): string {
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
+        + refs.map((ref, index) => {
+            const id = `{00000000-0000-0000-0000-00000000000${index}}`;
+            return `<threadedComment ref="${ref}" dT="2026-01-01T00:00:00.00" personId="{00000000-0000-0000-0000-0000000000AA}" id="${id}"><text>Approved</text></threadedComment>`
+                + `<threadedComment ref="${ref}" dT="2026-01-01T00:00:00.00" personId="{00000000-0000-0000-0000-0000000000AA}" id="{10000000-0000-0000-0000-00000000000${index}}" parentId="${id}"><text>Agreed</text></threadedComment>`;
+        }).join('')
+        + '</ThreadedComments>';
+}
+
 describe('saved appended rows', () => {
     it('recognizes an untouched CSV tail row and notices a changed one', async () => {
         const saved_source = await build_source_from_buffer(
@@ -105,7 +152,11 @@ describe('saved appended rows', () => {
         const reads = vi.spyOn(ZipPackage.prototype, 'read');
         try {
             expect(first_changed_saved_row(source, 0, saved, bytes)).toBe(-1);
-            expect(reads.mock.calls.filter(([path]) => path.startsWith('/xl/worksheets/'))).toHaveLength(1);
+            // The worksheet, and its relationships (for notes), once each.
+            const paths = reads.mock.calls.map(([path]) => path);
+            expect(paths.filter((path) => path === '/xl/worksheets/sheet1.xml')).toHaveLength(1);
+            expect(paths.filter((path) => path === '/xl/worksheets/_rels/sheet1.xml.rels'))
+                .toHaveLength(1);
         } finally {
             reads.mockRestore();
         }
@@ -125,5 +176,98 @@ describe('saved appended rows', () => {
         const broken = zip.write();
         expect(() => first_changed_saved_row(source, 0, saved, broken)).toThrow(/invalid height/);
         expect(first_changed_saved_row(source, 0, changed, broken)).toBe(1);
+    });
+    describe('with a note another program added', () => {
+        const basic = new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'basic.xlsx')));
+
+        /** The last row's saved snapshot, then a check against `bytes`. */
+        async function changed_with(bytes: Uint8Array): Promise<number> {
+            const source = await build_source_from_buffer(basic, 'book.xlsx');
+            const last = source.meta().sheets[0].sourceRowCount - 1;
+            // Worksheet row 3 holds the last row; the snapshot is from the
+            // file as saved, before the note.
+            expect(last).toBe(2);
+            const saved = [{ sourceRow: last, savedRow: snapshot_of(source, last, basic) }];
+            const now = await build_source_from_buffer(bytes, 'book.xlsx');
+            return first_changed_saved_row(now, 0, saved, bytes);
+        }
+
+        it('counts a saved row that gained a note as changed, and not one whose neighbour did', async () => {
+            // Removing the row would leave the note on the empty cell, and the
+            // next row written there would carry it.
+            const rels = relationships([COMMENTS_TYPE, '../comments1.xml']);
+            expect(await changed_with(with_sheet_parts(basic, rels, { '/xl/comments1.xml': notes('A3') })))
+                .toBe(0);
+            expect(await changed_with(with_sheet_parts(basic, rels, { '/xl/comments1.xml': notes('$D$3') })))
+                .toBe(0);
+            expect(await changed_with(with_sheet_parts(basic, rels, { '/xl/comments1.xml': notes('A2', 'B1') })))
+                .toBe(-1);
+            expect(await changed_with(with_sheet_parts(basic, rels, { '/xl/comments1.xml': notes() })))
+                .toBe(-1);
+        });
+
+        it('counts a threaded comment the same way', async () => {
+            const rels = relationships([THREADED_TYPE, '../threadedComments/threadedComment1.xml']);
+            const part = '/xl/threadedComments/threadedComment1.xml';
+            expect(await changed_with(with_sheet_parts(basic, rels, { [part]: threads('C3') }))).toBe(0);
+            expect(await changed_with(with_sheet_parts(basic, rels, { [part]: threads('C2') }))).toBe(-1);
+        });
+
+        it('refuses when the notes cannot be read', async () => {
+            const comments = relationships([COMMENTS_TYPE, '../comments1.xml']);
+            await expect(changed_with(with_sheet_parts(basic, comments))).rejects.toThrow(/could not read the notes/);
+            await expect(changed_with(with_sheet_parts(basic, comments, {
+                '/xl/comments1.xml': notes('A3:B3'),
+            }))).rejects.toThrow(/could not read the notes/);
+            await expect(changed_with(with_sheet_parts(basic, comments, {
+                '/xl/comments1.xml': notes('').replace(' ref=""', ''),
+            }))).rejects.toThrow(/could not read the notes/);
+            await expect(changed_with(with_sheet_parts(
+                basic,
+                relationships([THREADED_TYPE, '../threadedComments/threadedComment1.xml']),
+                { '/xl/threadedComments/threadedComment1.xml': '<other/>' },
+            ))).rejects.toThrow(/could not read the notes/);
+            // Relationships that don't parse could name a notes part.
+            await expect(changed_with(with_sheet_parts(basic, '<Relationships>')))
+                .rejects.toThrow(/could not read the notes/);
+            // Markup that breaks off partway could hide the note after it.
+            const malformed = [
+                with_sheet_parts(
+                    basic,
+                    comments.replace('/></Relationships>', '></Relationships>'),
+                    { '/xl/comments1.xml': notes('A3') },
+                ),
+                // A relationship that doesn't parse, or a later one reusing its Id.
+                with_sheet_parts(basic, comments.replace('Id="rId1"', 'Id=rId1'), {
+                    '/xl/comments1.xml': notes('A3'),
+                }),
+                with_sheet_parts(
+                    basic,
+                    comments.replace(
+                        '</Relationships>',
+                        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/" TargetMode="External"/></Relationships>',
+                    ),
+                    { '/xl/comments1.xml': notes('A3') },
+                ),
+                with_sheet_parts(basic, comments, {
+                    '/xl/comments1.xml': notes('A2', 'A3').replace('</commentList>', ''),
+                }),
+                with_sheet_parts(basic, comments, {
+                    '/xl/comments1.xml': notes('A2', 'A3').replace(/<\/comment>(?=<\/commentList>)/, ''),
+                }),
+            ];
+            for (const bytes of malformed) {
+                await expect(changed_with(bytes)).rejects.toThrow(/could not read the notes/);
+            }
+            // Scanned as UTF-8, a UTF-16 part looks like it holds no notes.
+            const utf16 = (xml: string) => new Uint8Array(Buffer.from(`\ufeff${xml}`, 'utf16le'));
+            const zip = ZipPackage.open(with_sheet_parts(basic, comments));
+            zip.add('/xl/comments1.xml', utf16(notes('A3')));
+            await expect(changed_with(zip.write())).rejects.toThrow(/could not read the notes/);
+            const rels_zip = ZipPackage.open(basic);
+            rels_zip.add('/xl/worksheets/_rels/sheet1.xml.rels', utf16(comments));
+            rels_zip.add('/xl/comments1.xml', enc.encode(notes('A3')));
+            await expect(changed_with(rels_zip.write())).rejects.toThrow(/could not read the notes/);
+        });
     });
 });

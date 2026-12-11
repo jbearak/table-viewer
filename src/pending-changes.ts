@@ -109,6 +109,8 @@ export interface PendingCellMoveProvenance {
 
 export const MAX_PENDING_APPENDED_ROWS = 10_000;
 export const MAX_PENDING_ROW_ID_LENGTH = 128;
+/** The template-ID namespace for formats a saved appended row is restored with. */
+export const RESTORED_FORMAT_TEMPLATE_PREFIX = 'restored-format:';
 export const MAX_PENDING_FORMAT_TEMPLATES = MAX_PENDING_APPENDED_ROWS;
 export const MAX_PENDING_FORMULA_REFERENCE_BASES = 256;
 /**

@@ -4138,6 +4138,13 @@ export type WebviewMessage =
         worksheet: WorksheetTarget;
         sourceGeneration: number;
         appendHistoryIds: readonly string[];
+        /**
+         * The format-template ID the renderer's history gives each restored
+         * row, in `appendHistoryIds` order. The host labels the format it reads
+         * from its own saved-row record with these, so the replay that follows
+         * names the template the host reserved.
+         */
+        formatTemplateIds: readonly string[];
     }
     /**
      * What the desktop Edit menu's Undo and Redo items should read and whether
