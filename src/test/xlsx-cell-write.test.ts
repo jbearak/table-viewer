@@ -2666,6 +2666,20 @@ describe('write_xlsx_cell_edits', () => {
         }])).not.toThrow();
         // A cell outside the link moves as before.
         expect(() => write_xlsx_workbook_cell_edits(linked, cut(1, 2, 'TRUE'))).not.toThrow();
+        // The links checked are the ones this save leaves: one added before
+        // the cut refuses, and one removed before it doesn't.
+        const single = patched_basic([[
+            '/xl/worksheets/sheet1.xml',
+            '<pageMargins ',
+            '<hyperlinks><hyperlink ref="B3" location="Inventory!A1"/></hyperlinks><pageMargins ',
+        ]]);
+        const with_link = (row: number, col: number, value: string, link: { kind: 'internal'; location: string } | null) => [{
+            ...cut(row, col, value)[0],
+            link_edits: [{ row, col, link }],
+        }];
+        expect(() => write_xlsx_workbook_cell_edits(single, with_link(1, 2, 'TRUE', { kind: 'internal', location: 'Inventory!A1' })))
+            .toThrow(/C2 on "People" has a link/);
+        expect(() => write_xlsx_workbook_cell_edits(single, with_link(2, 1, '25', null))).not.toThrow();
     });
 
     it('refuses a cut that moves a cell an Excel table formula refers to', () => {

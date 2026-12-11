@@ -1577,13 +1577,23 @@ export function write_xlsx_workbook_cell_edits(
         // A hyperlink belongs to its cell's address, and this save moves only
         // values, so the link would stay on the emptied source and the moved
         // text would lose it. Pasted back onto its own cell, the link stays.
+        // The links checked are the ones this save leaves: a link edit
+        // replaces or removes the link whose ref is exactly its cell.
         for (const [sheet_index, sheet_moves] of moves_by_sheet) {
             const part = parts[sheet_index];
             if (part === undefined) continue;
+            const link_edits = new Map<string, XlsxHyperlinkEdit>();
+            for (const edit of active.find((entry) => entry.sheetIndex === sheet_index)?.link_edits ?? []) {
+                link_edits.set(`${a1_column_letters(edit.col + 1)}${edit.row + 1}`, edit);
+            }
             const linked = scan_worksheet_hyperlinks(read_worksheet_bytes(
                 sheet_index,
                 'Could not read a worksheet to validate a move',
-            )).map((link) => parse_a1_area(link.ref)).filter((area) => area !== null);
+            )).filter((link) => !link_edits.has(link.ref))
+                .map((link) => link.ref)
+                .concat([...link_edits].filter(([, edit]) => edit.link !== null).map(([ref]) => ref))
+                .map(parse_a1_area)
+                .filter((area) => area !== null);
             if (linked.length === 0) continue;
             for (const move of sheet_moves) {
                 if (move.sourceRow === move.destinationRow && move.sourceColumn === move.destinationColumn) continue;
@@ -2093,17 +2103,6 @@ function excel_table_name(open: string): string {
     return get_xml_attr(open, 'displayName') ?? get_xml_attr(open, 'name') ?? '';
 }
 
-/**
- * Every Excel table on one worksheet, calling `unreadable` (which throws)
- * when any of them cannot be read.
- *
- * Once the sheet mentions `tablePart` anywhere, every table relationship of
- * the sheet is read, whether or not a direct `<tableParts>` names it: one
- * inside `mc:AlternateContent` still makes a table. Each `<tablePart>`, direct
- * or nested, is also followed, its `r:id` matched by namespace rather than by
- * spelling. A table that cannot be read, or a `<tablePart>` that cannot be
- * followed, is unreadable, since where that table sits is then unknown.
- */
 /** The rows and columns of an A1 cell or range reference, 0-based, or null. */
 function parse_a1_area(ref: string): { first_row: number; last_row: number; first_col: number; last_col: number } | null {
     const match = /^\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/.exec(ref.trim().toUpperCase());
@@ -2134,6 +2133,17 @@ function rich_shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): 
     return found;
 }
 
+/**
+ * Every Excel table on one worksheet, calling `unreadable` (which throws)
+ * when any of them cannot be read.
+ *
+ * Once the sheet mentions `tablePart` anywhere, every table relationship of
+ * the sheet is read, whether or not a direct `<tableParts>` names it: one
+ * inside `mc:AlternateContent` still makes a table. Each `<tablePart>`, direct
+ * or nested, is also followed, its `r:id` matched by namespace rather than by
+ * spelling. A table that cannot be read, or a `<tablePart>` that cannot be
+ * followed, is unreadable, since where that table sits is then unknown.
+ */
 function read_worksheet_excel_tables(
     zip: ZipPackage,
     sheet_path: string,
