@@ -1771,7 +1771,10 @@ function three_d_references(
     // when quoted, but the A1 text after it cannot.
     const bang = formula.lastIndexOf('!', issue.end - 1);
     const cells = bang >= issue.start ? a1_formula_reference_at(formula, bang + 1) : undefined;
-    const area = cells === undefined || cells.reference.sheetName !== undefined
+    // Cells the A1 token does not cover to the end of the span, such as
+    // `A1 : B2`, are unknown.
+    const area = cells === undefined || bang + 1 + cells.length !== issue.end
+        || cells.reference.sheetName !== undefined
         ? { firstRow: 0, firstColumn: 0, lastRow: MAX_ROW - 1, lastColumn: MAX_COLUMN - 1 }
         : {
             firstRow: cells.reference.firstRow,

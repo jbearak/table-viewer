@@ -317,6 +317,11 @@ describe('workbook_3d_formula_references', () => {
             .map(({ sourceSheetIndex }) => sourceSheetIndex)).toEqual([0, 1, 2]);
     });
 
+    it('covers every cell when the A1 text does not reach the end of the span', () => {
+        expect(read('=SUM(Sales:Orders!A1 : B2)').filter(([sheet]) => sheet === 1))
+            .toContainEqual([1, 0, 0, 1_048_575, 16_383]);
+    });
+
     it('covers every worksheet when an end of the span is not one of them', () => {
         expect(read('=SUM(Sales:Missing!B2)').map(([sheet]) => sheet)).toEqual([0, 1, 2, 3]);
     });
