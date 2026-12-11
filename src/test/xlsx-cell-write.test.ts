@@ -2859,6 +2859,19 @@ describe('write_xlsx_cell_edits', () => {
         expect(moved).toContain(`<x:c r="E3" xmlns:x="${main}" t="s"><x:v>4</x:v></x:c>`);
     });
 
+    it('keeps formatting the user added to a legacy move', () => {
+        // A draft from before the record: Alice cut to E6, then bolded there.
+        const saved = part(write_xlsx_workbook_cell_edits(readFileSync('src/test/fixtures/basic.xlsx'), [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Alice', runs: [{ text: 'Alice', style: { bold: true } }],
+                    movedFrom: { row: 1, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<c r="E6"[^>]*t="inlineStr"><is><r><rPr>.*<b\/><\/rPr><t xml:space="preserve">Alice<\/t><\/r><\/is><\/c>/);
+    });
+
     it('never matches a legacy destination typed as 000 to a stored zero', () => {
         const zero = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" cm="1"><v>0</v></c>']]);
         const saved = part(write_xlsx_workbook_cell_edits(zero, [{

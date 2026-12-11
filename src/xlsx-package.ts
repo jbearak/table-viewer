@@ -1561,6 +1561,9 @@ export function write_xlsx_workbook_cell_edits(
             for (const edit of worksheet?.edits ?? []) {
                 const from = origin_of(edit);
                 if (from === undefined) continue;
+                // A move from before the record existed carried plain text, so
+                // runs on it are formatting the user added since: theirs to keep.
+                if (edit.movedFrom?.content === undefined && edit.runs !== undefined) continue;
                 const source = stored.get(`${from.row}:${from.col}`);
                 if (source === undefined) continue;
                 // A formula moves through the formula path: its text is
