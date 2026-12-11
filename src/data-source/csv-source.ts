@@ -47,6 +47,10 @@ export class CsvDataSource implements DataSource {
      *  (see `LineIndex.endsInsideQuotedField`). Covers the whole file, not
      *  only the rows kept for display. */
     readonly endsInsideQuotedField: boolean;
+    /** A closing quote is followed by more text, so a save would respell
+     *  rows nobody edited; saving refuses (see
+     *  `LineIndex.textAfterClosingQuote`). Covers the whole file. */
+    readonly textAfterClosingQuote: boolean;
     private readonly index: LineIndex;
     private readonly _rowCount: number;
     private readonly _colCount: number;
@@ -90,7 +94,7 @@ export class CsvDataSource implements DataSource {
         // the index would see the BOM as 3 literal bytes before the first field
         // (so a following `"` would NOT be treated as a field start), while the
         // string parser — fed BOM-free text — would open a quoted field. Removing
-        // it once here keeps both views aligned and drops the BOM from saves.
+        // it once here keeps both views aligned; the save path writes it back.
         this.fileBytes = buf;
         this.buf = (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf)
             ? buf.subarray(3)
@@ -105,6 +109,7 @@ export class CsvDataSource implements DataSource {
         // indexed; the rest are just counted for the truncation banner.
         this.index = build_line_index(this.buf, delimiter.charCodeAt(0), max_rows + 1);
         this.endsInsideQuotedField = this.index.endsInsideQuotedField;
+        this.textAfterClosingQuote = this.index.textAfterClosingQuote;
 
         // When the first row is the header, grid row 0 is the second physical row
         // (_dataStart = 1) and the header's cells become the column names. An empty

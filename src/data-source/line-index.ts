@@ -26,6 +26,13 @@ export interface LineIndex {
      * writes after it, or close the field, changing bytes nobody edited.
      */
     endsInsideQuotedField: boolean;
+    /**
+     * True when a quoted field's closing quote is followed by more text before
+     * the delimiter or line end (`"Hello" she said`). The parsers read that as
+     * one field without its quotes (`Hello she said`), and a save writes the
+     * field back that way, changing a row nobody edited.
+     */
+    textAfterClosingQuote: boolean;
 }
 
 /**
@@ -72,8 +79,15 @@ export function build_line_index(
     // True when the next byte begins a fresh field (buffer start, post-delimiter,
     // or post-row-boundary) — only then can a `"` open a quoted field.
     let field_start = true;
+    // A quoted field just closed: only a delimiter or a line end may follow.
+    let after_close = false;
+    let text_after_close = false;
     for (let i = 0; i < buf.length; i++) {
         const b = buf[i];
+        if (after_close) {
+            after_close = false;
+            if (b !== delimiter && b !== LF && b !== CR) text_after_close = true;
+        }
         if (in_quotes) {
             if (b === QUOTE) {
                 if (i + 1 < buf.length && buf[i + 1] === QUOTE) {
@@ -81,6 +95,7 @@ export function build_line_index(
                     continue;
                 }
                 in_quotes = false; // closing quote
+                after_close = true;
             }
             continue;
         }
@@ -134,6 +149,7 @@ export function build_line_index(
         endOffsetOf: (r) => (r + 1 < row_count ? arr[retained(r + 1, arr.length)] : buf.length),
         fieldCountOf: (r) => counts[retained(r, counts.length)],
         endsInsideQuotedField: in_quotes,
+        textAfterClosingQuote: text_after_close,
     };
 }
 

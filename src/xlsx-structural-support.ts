@@ -639,7 +639,7 @@ export interface FormulaTargets {
 }
 
 const IDENTIFIER_START = /[\p{L}_\\]/u;
-const IDENTIFIER_PART = /[\p{L}\p{N}_.\\]/u;
+const IDENTIFIER_PART = /[\p{L}\p{M}\p{N}_.\\]/u;
 
 /** The whole character at `offset`, so a letter outside the BMP reads as a letter. */
 function code_point_text_at(formula: string, offset: number): string {

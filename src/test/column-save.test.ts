@@ -218,6 +218,18 @@ describe('plan_csv_save with a column layout', () => {
         expect(rows_only.output).toBe('a,"b, c"\n2,3\n1\n');
     });
 
+    it('refuses deleting a column that would leave Excel\'s `sep=` line as the header', async () => {
+        // `sep=;` alone on the first line names another separator, so the
+        // written file would refuse its next save.
+        await expect(plan('sep=;,id\nx,1\n', '/tmp/c.csv', (bytes) => changes(
+            bytes, 1, 2, layout([s(0), s(1)], [1]),
+        ))).rejects.toThrow('first line read "sep=;"');
+        // Deleting the other column keeps the header as it was.
+        expect((await plan('sep=;,id\nx,1\n', '/tmp/c.csv', (bytes) => changes(
+            bytes, 1, 2, layout([s(0), s(1)], [0]),
+        ))).output).toBe('id\n1\n');
+    });
+
     it('refuses an edit in a removed column and rich content in a Pending Column', async () => {
         await expect(plan('a,b\n1,2\n', '/tmp/c.csv', (bytes) => changes(bytes, 1, 2, layout([s(0), s(1)], [1])), { '0:1': 'x' }))
             .rejects.toThrow('addresses a removed row or column');

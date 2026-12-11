@@ -19,6 +19,7 @@ import {
 } from './formula-dependencies';
 import type { FormulaCalculationResult } from './formula-calculation';
 import {
+    a1_column_letters,
     compile_a1_formula_move_retargeter,
     find_sheet_index,
     retarget_renamed_structured_formula,
@@ -555,7 +556,7 @@ const THREADED_COMMENT_RELATIONSHIP
     = 'http://schemas.microsoft.com/office/2017/10/relationships/threadedComment';
 /** The most notes a worksheet's notes part is read for; past it, it refuses. */
 const MAX_WORKSHEET_NOTES = 1_048_576;
-const NOTE_REF = /^\$?[A-Za-z]{1,3}\$?([1-9][0-9]{0,6})$/;
+const NOTE_REF = /^\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})$/;
 
 /**
  * The 0-based rows of a worksheet that a note or threaded comment is attached
@@ -563,7 +564,16 @@ const NOTE_REF = /^\$?[A-Za-z]{1,3}\$?([1-9][0-9]{0,6})$/;
  * refuses instead of leaving a note on a row that is gone.
  */
 function worksheet_note_rows(zip: ZipPackage, sheet_path: string): ReadonlySet<number> {
-    const rows = new Set<number>();
+    return new Set(worksheet_note_cells(zip, sheet_path).map((cell) => cell.row));
+}
+
+/** The 0-based cells a note or threaded comment is attached to, read as
+ *  {@link worksheet_note_rows} reads them. */
+function worksheet_note_cells(
+    zip: ZipPackage,
+    sheet_path: string,
+): readonly { readonly row: number; readonly col: number }[] {
+    const rows: { row: number; col: number }[] = [];
     const unreadable = (): never => {
         throw new Error('Table Viewer could not read the notes on this worksheet.');
     };
@@ -618,7 +628,9 @@ function worksheet_note_rows(zip: ZipPackage, sheet_path: string): ReadonlySet<n
             const ref = get_xml_attr(opening_tag_text(xml, child.element), 'ref');
             const match = ref === null ? null : NOTE_REF.exec(ref);
             if (match === null) unreadable();
-            rows.add(Number(match![1]) - 1);
+            let col = 0;
+            for (const letter of match![1].toUpperCase()) col = col * 26 + letter.charCodeAt(0) - 64;
+            rows.push({ row: Number(match![2]) - 1, col: col - 1 });
         }
     }
     return rows;
@@ -1496,6 +1508,26 @@ export function write_xlsx_workbook_cell_edits(
                 source_edit === undefined ? content_sources.has(source_key) : source_edit.value !== ''
             )) {
                 throw new Error('A move source was not cleared');
+            }
+        }
+        // Excel moves a note with its cell, but this save writes only cell
+        // values, so the note would stay on the emptied source and describe
+        // whatever is typed there next. Structural edits are refused on
+        // sheets with notes, so these are the moves' own coordinates.
+        for (const [sheet_index, sheet_moves] of moves_by_sheet) {
+            const part = parts[sheet_index];
+            if (part === undefined) continue;
+            const noted = new Set(worksheet_note_cells(zip, part.path).map((cell) => `${cell.row}:${cell.col}`));
+            if (noted.size === 0) continue;
+            for (const move of sheet_moves) {
+                // Pasted back where it was cut from, the note stays with its cell.
+                if (move.sourceRow === move.destinationRow && move.sourceColumn === move.destinationColumn) continue;
+                if (!noted.has(`${move.sourceRow}:${move.sourceColumn}`)) continue;
+                throw new Error(
+                    `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
+                    + ` on "${part.name}" has a note, and Table Viewer can't move notes. `
+                    + 'Undo the cut, or move the cells in Excel.',
+                );
             }
         }
         const retarget_formula = compile_a1_formula_move_retargeter(sheet_names, moves);
