@@ -703,6 +703,25 @@ describe('workbook formula stage: conditional formatting and data validation', (
         expect(outcome.refusals).toMatchObject([{ code: 'conditional-formatting-priority', sheetIndex: 1 }]);
     });
 
+    it('refuses a relative rule over separate areas whose top-left corner is not one of its cells', () => {
+        const run = (sqref: string, formula: string) => stage({
+            sheets: [{
+                name: 'Data',
+                xml: grid(8, 4) + cf(sqref, formula, 1),
+                rows: 8,
+                columns: 4,
+                rowLayout: (layout) => ok(delete_rows(layout, [source(2)], () => 0)),
+            }],
+        });
+        // B3 D4 B7 loses row 3: D3 B6 has its corner at B3, a cell it doesn't cover.
+        expect(run('B3 D4 B7', 'B3=1').refusals).toMatchObject([{ code: 'rule-anchor', sheetIndex: 0 }]);
+        // Already uncovered before the change.
+        expect(run('D2 B6', 'B2=1').refusals).toMatchObject([{ code: 'rule-anchor', sheetIndex: 0 }]);
+        // A corner the rule covers, or a formula with no relative reference, is fine.
+        expect(run('B2 D4 B7', 'B2=1').refusals).toEqual([]);
+        expect(run('B3 D4 B7', '$B$1=1').refusals).toEqual([]);
+    });
+
     it('splits on an insertion between the covered cells and the cells they name', () => {
         const outcome = stage({
             sheets: [{
