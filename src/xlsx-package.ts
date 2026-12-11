@@ -1220,6 +1220,8 @@ export interface XlsxWorkbookWriteOptions {
     /** Topology parsed from the verified source, in current worksheet order. */
     readonly formulaDependencies?: readonly {
         readonly formulaDependencies?: PackedFormulaDependencies;
+        /** A sheet's 3D-reference records; without them a 3D sum's cache is kept. */
+        readonly optionalFormulaDependencies?: PackedFormulaDependencies;
     }[];
     /** Opaque cache plan precomputed for this exact edit set. */
     readonly formulaWritePlan?: XlsxFormulaWritePlan;

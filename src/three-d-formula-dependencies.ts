@@ -5,6 +5,8 @@ import {
 } from './spreadsheet-safety';
 import { workbook_3d_formula_references } from './xlsx-formula';
 
+const STRIDE = 7;
+
 /**
  * Append the packed dependency records a formula reads through 3D
  * references to `out`, uncharged: they are a sheet's optional dependencies,
@@ -46,3 +48,45 @@ export function collect_3d_formula_dependencies(
         );
     }
 }
+
+/**
+ * Drop, in place, each formula's collected 3D records that cannot fit beside
+ * every ordinary reference the workbook's budget charged, so the metadata
+ * carries only what the formula graph could keep. The graph checks again
+ * when it compiles; this only spares a snapshot the records it would discard.
+ */
+export function prune_3d_formula_dependencies(
+    budget: WorkbookBudget,
+    sheets: readonly number[][],
+): void {
+    let references_left = MAX_WORKBOOK_FORMULA_REFERENCES - budget.total_formula_references;
+    let ranges_left = MAX_WORKBOOK_FORMULA_RANGES - budget.total_formula_ranges;
+    for (const records of sheets) {
+        let kept = 0;
+        let offset = 0;
+        while (offset < records.length) {
+            let end = offset;
+            let references = 0;
+            let ranges = 0;
+            while (
+                end < records.length
+                && records[end] === records[offset]
+                && records[end + 1] === records[offset + 1]
+            ) {
+                references += 1;
+                if (records[end + 3] !== records[end + 5] || records[end + 4] !== records[end + 6]) {
+                    ranges += 1;
+                }
+                end += STRIDE;
+            }
+            if (references <= references_left && ranges <= ranges_left) {
+                references_left -= references;
+                ranges_left -= ranges;
+                for (let index = offset; index < end; index += 1) records[kept++] = records[index];
+            }
+            offset = end;
+        }
+        records.length = kept;
+    }
+}
+

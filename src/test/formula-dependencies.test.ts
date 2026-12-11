@@ -4,9 +4,11 @@ import {
     compile_workbook_formula_graph,
     plan_workbook_formula_recalculation,
 } from '../formula-dependencies';
+import { prune_3d_formula_dependencies } from '../three-d-formula-dependencies';
 import {
     MAX_WORKBOOK_FORMULAS,
     MAX_WORKBOOK_FORMULA_RANGES,
+    create_workbook_budget,
 } from '../spreadsheet-safety';
 
 describe('compile_workbook_formula_graph', () => {
@@ -350,6 +352,18 @@ describe('compile_workbook_formula_graph', () => {
         expect(touched(1, 5, 5)).toEqual([]);
         expect(touched(1, 9, 9)).toEqual(['1:3']);
         expect(touched(0, 9, 9)).toEqual(['1:3']);
+    });
+
+    it('drops, before publishing, 3D records the graph could never keep', () => {
+        const budget = create_workbook_budget();
+        budget.total_formula_ranges = MAX_WORKBOOK_FORMULA_RANGES - 1;
+        // A two-range span cannot fit; the next formula's exact cells can.
+        const records = [
+            0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6,
+            1, 3, 0, 9, 9, 9, 9, 1, 3, 1, 9, 9, 9, 9,
+        ];
+        prune_3d_formula_dependencies(budget, [records]);
+        expect(records).toEqual([1, 3, 0, 9, 9, 9, 9, 1, 3, 1, 9, 9, 9, 9]);
     });
 
     it('leaves optional 3D records out of the limit a save must fit', () => {

@@ -16,7 +16,10 @@ import {
     MAX_WORKBOOK_FORMULAS,
     type WorkbookBudget,
 } from './spreadsheet-safety';
-import { collect_3d_formula_dependencies } from './three-d-formula-dependencies';
+import {
+    collect_3d_formula_dependencies,
+    prune_3d_formula_dependencies,
+} from './three-d-formula-dependencies';
 import {
     densify,
     make_streaming_sheet,
@@ -1466,6 +1469,10 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
         });
     }
 
+    prune_3d_formula_dependencies(budget, workings.map((working) => working.three_d_formula_dependencies));
+    for (const sheet of sheets) {
+        if (sheet.optionalFormulaDependencies?.length === 0) delete sheet.optionalFormulaDependencies;
+    }
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
 }
 
@@ -1484,6 +1491,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     // Computed per sheet rather than over a list of every sheet's working set,
     // so each sheet's cells and merges are released once its store is filled.
     let has_formatting = false;
+    const three_d: number[][] = [];
 
     const sheet_names = present_entries.map(({ entry }) => entry.name);
 
@@ -1508,6 +1516,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
             worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
         );
         has_formatting ||= working_has_formatting([working]);
+        three_d.push(working.three_d_formula_dependencies);
         sheets.push(make_streaming_sheet(
             entry.name,
             working,
@@ -1524,5 +1533,9 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         ));
     }
 
+    prune_3d_formula_dependencies(budget, three_d);
+    for (const sheet of sheets) {
+        if (sheet.optionalFormulaDependencies?.length === 0) delete sheet.optionalFormulaDependencies;
+    }
     return { sheets, hasFormatting: has_formatting, warnings: [] };
 }
