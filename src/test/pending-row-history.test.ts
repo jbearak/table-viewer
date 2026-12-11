@@ -102,6 +102,10 @@ function replay(
     return result.plans[0].next;
 }
 
+function pending_rows_of(changes: PendingStructuralChanges): readonly PendingAppendedRow[] {
+    return changes.appendedRows ?? [];
+}
+
 function record_actions(actions: readonly HistoryAction[]): HistoryStackState {
     return actions.reduce((current, action) => {
         const outcome = record_history_action(current, action);
@@ -480,6 +484,89 @@ describe('pending-row history planning', () => {
             sourceRow: 2,
             sourceColumn: 0,
         });
+    });
+
+    it('keeps a saved cut only in the gesture that made it', () => {
+        const blank = row('a', 1);
+        const movedFrom = {
+            row: 1,
+            col: 0,
+            order: 2,
+            rowIdentity: { kind: 'source' as const, sourceRow: 1 },
+        };
+        const cut: PendingAppendedRow = {
+            ...blank,
+            cells: { 0: { value: '10', valueEditOrder: 2, movedFrom } },
+        };
+        const typed: PendingAppendedRow = {
+            ...cut,
+            cells: { ...cut.cells, 1: { value: 'note', valueEditOrder: 3 } },
+        };
+        const recorded = record_actions([
+            { label: 'Append row', changes: [row_change('a', null, blank, null, 0)] },
+            { label: 'Move cell', changes: [row_change('a', blank, cut, 0, 0)] },
+            { label: 'Edit cell', changes: [row_change('a', cut, typed, 0, 0)] },
+        ]);
+        const saved = (savedRow: PendingAppendedRow) => [{
+            worksheet,
+            pendingRowId: 'a',
+            sourceRow: 2,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: savedRow.cells, format: template.format },
+        }];
+        const read = () => ({ overlay: absent_overlay(), persisted: history_value('') });
+        const columns = (entry: { action: HistoryAction } | undefined) =>
+            entry?.action.changes.map((change) =>
+                change.kind === 'cell' ? change.delta.sourceColumn : change.kind);
+
+        // Typed, then saved: undoing the typing is still allowed.
+        const typed_saved = rekey_saved_appended_row_history(recorded, saved(typed));
+        const edit = typed_saved.undoStack.at(-1);
+        expect(edit?.action.label).toBe('Edit cell');
+        expect(columns(edit)).toEqual([1]);
+        expect(plan_history_replay(edit!.action, 'undo', read).kind).toBe('plan');
+
+        // Typing undone before the save: redoing it carries no move.
+        const undo = peek_history(recorded, 'undo');
+        if (undo.kind !== 'available') throw new Error('Expected an undo');
+        const undone = commit_history_move(recorded, 'undo', undo.entry);
+        if (undone.kind !== 'moved') throw new Error('Expected the undo to move');
+        const cut_saved = rekey_saved_appended_row_history(undone.state, saved(cut));
+        expect(columns(cut_saved.redoStack.at(-1))).toEqual([1]);
+    });
+
+    it('replays one row changed twice in one gesture', () => {
+        const a = row('a', 1, 'one');
+        const b = row('a', 1, 'two');
+        const c = row('a', 1, 'three');
+        const action: HistoryAction = {
+            label: 'Edit twice',
+            changes: [row_change('a', a, b, 0, 0), row_change('a', b, c, 0, 0)],
+        };
+        expect(pending_rows_of(replay(action, 'undo', state([c])))).toEqual([a]);
+        expect(pending_rows_of(replay(action, 'redo', state([a])))).toEqual([c]);
+        const removal = (sourceRow: number): PendingTailRemoval => ({
+            appendHistoryId: 'saved-a',
+            sourceRow,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: {}, format: template.format },
+        });
+        const removals: HistoryAction = {
+            label: 'Remove twice',
+            changes: [0, 1].map((step) => ({
+                kind: 'tailRemoval' as const,
+                delta: {
+                    worksheet,
+                    appendHistoryId: 'saved-a',
+                    before: step === 0 ? null : removal(8),
+                    after: step === 0 ? removal(8) : null,
+                    beforeIndex: step === 0 ? null : 0,
+                    afterIndex: step === 0 ? 0 : null,
+                },
+            })),
+        };
+        expect(replay(removals, 'undo', state([])).tailRemovals).toEqual([]);
+        expect(replay(removals, 'redo', state([])).tailRemovals).toEqual([]);
     });
 
     it('rekeys a pending-row highlight edit onto the saved physical row', () => {

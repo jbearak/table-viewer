@@ -70,4 +70,35 @@ describe('pending-row history replay cost', () => {
         expect(redone.plans[0].next.appendedRows).toEqual(rows);
         expect(validations.count).toBe(1);
     });
+
+    it('validates a saved paste\'s tail removals once, not once per row', () => {
+        const removals = Array.from({ length: 200 }, (_, index) => ({
+            appendHistoryId: `row-${index}`,
+            sourceRow: 2 + index,
+            savedFingerprint: `fingerprint-${index}`,
+            savedRow: { cells: {}, format: template.format },
+        }));
+        const action: HistoryAction = {
+            label: 'Paste',
+            changes: removals.map((removal) => ({
+                kind: 'tailRemoval' as const,
+                delta: {
+                    worksheet,
+                    appendHistoryId: removal.appendHistoryId,
+                    before: removal,
+                    after: null,
+                    beforeIndex: null,
+                    afterIndex: null,
+                },
+            })),
+        };
+        const empty = pending_changes.own_pending_structural_changes({});
+
+        validations.count = 0;
+        const undone = plan_pending_row_history_replay(action, 'undo', () => empty);
+        expect(undone.kind).toBe('plan');
+        if (undone.kind !== 'plan') return;
+        expect(undone.plans[0].next.tailRemovals).toHaveLength(200);
+        expect(validations.count).toBe(1);
+    });
 });
