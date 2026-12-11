@@ -2986,6 +2986,15 @@ export function plan_csv_save(
             + 'text table can\'t hold. Remove it and save again. The file was left unchanged.',
         );
     }
+    // The source declares no other separator (checked above), so an edit made
+    // the first line read as Excel's `sep=` line; every later save would refuse.
+    const written_separator = src instanceof CsvDataSource ? declared_csv_separator(bytes) : undefined;
+    if (written_separator !== undefined && written_separator !== get_delimiter(input.file_path)) {
+        throw new Error(
+            `Cannot save this file: the edit would make its first line read "sep=${written_separator}", `
+            + 'which Excel takes as a different separator. The file was left unchanged.',
+        );
+    }
     return {
         observed_bases: [observed_bases],
         produce: fixed_csv_bytes_producer(bytes),
