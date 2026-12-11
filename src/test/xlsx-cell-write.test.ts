@@ -2723,6 +2723,35 @@ describe('write_xlsx_cell_edits', () => {
         expect(saved).toMatch(/<c r="E6"[^>]*ph="1"/);
     });
 
+    it('never clears a picture into a destination row in another namespace', () => {
+        // Rebinding the cells' (default) namespace on the destination row: the
+        // worksheet scan refuses the save, so nothing is cleared or written.
+        const rebound = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns="urn:vendor" r="3"'],
+        ]);
+        expect(() => write_xlsx_workbook_cell_edits(rebound, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },
+            ],
+        }])).toThrow(/different XML namespace/);
+        // A row declaring some other prefix leaves the cells in SpreadsheetML.
+        const other = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns:x="urn:vendor" r="3"'],
+        ]);
+        const saved = part(write_xlsx_workbook_cell_edits(other, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<row xmlns:x="urn:vendor" r="3"[^>]*>.*<c r="B3"[^>]* t="e" vm="1"><v>#VALUE!<\/v><\/c>/);
+    });
+
     it('refuses a cut whose source cell has a link', () => {
         const linked = patched_basic([[
             '/xl/worksheets/sheet1.xml',
