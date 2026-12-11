@@ -233,7 +233,7 @@ const custom_editor_registrations: {
     options: unknown;
 }[] = [];
 
-let stat_impl: ((uri: UriLike) => Promise<{ size: number; mtime: number }>) | undefined;
+let stat_impl: ((uri: UriLike) => Promise<{ type?: number; size: number; mtime: number }>) | undefined;
 let read_file_impl: ((uri: UriLike) => Promise<Uint8Array>) | undefined;
 let write_file_impl: ((uri: UriLike, content: Uint8Array) => Promise<void>) | undefined;
 let create_directory_impl: ((uri: UriLike) => Promise<void>) | undefined;
@@ -628,6 +628,13 @@ export class Range {
     ) {}
 }
 
+export const FileType = {
+    Unknown: 0,
+    File: 1,
+    Directory: 2,
+    SymbolicLink: 64,
+} as const;
+
 export const TextEditorRevealType = {
     AtTop: 1,
 };
@@ -636,9 +643,9 @@ export const workspace = {
     workspaceFile: undefined as UriLike | undefined,
     workspaceFolders: undefined as readonly { uri: UriLike }[] | undefined,
     fs: {
-        async stat(uri: UriLike): Promise<{ size: number; mtime: number }> {
-            if (!stat_impl) return { size: 0, mtime: 0 };
-            return stat_impl(uri);
+        async stat(uri: UriLike): Promise<{ type: number; size: number; mtime: number }> {
+            if (!stat_impl) return { type: FileType.File, size: 0, mtime: 0 };
+            return { type: FileType.File, ...await stat_impl(uri) };
         },
         async readFile(uri: UriLike): Promise<Uint8Array> {
             if (!read_file_impl) return new Uint8Array();
@@ -742,7 +749,7 @@ export function __getRegisteredCommands(): string[] {
 }
 
 export function __setStatImplementation(
-    impl: (uri: UriLike) => Promise<{ size: number; mtime: number }>,
+    impl: (uri: UriLike) => Promise<{ type?: number; size: number; mtime: number }>,
 ): void {
     stat_impl = impl;
 }

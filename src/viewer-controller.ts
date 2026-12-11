@@ -2623,6 +2623,17 @@ export function plan_csv_save(
             + 'every character Table Viewer could not read. The file was left unchanged.',
         );
     }
+    // UTF-16 text without a byte-order mark passes that check when it is
+    // mostly ASCII: each NUL high byte is valid UTF-8. Its fields carry those
+    // NULs, so an edit that changes a field's length leaves every later
+    // character misaligned for a UTF-16 reader, and the rows after the edit
+    // read as one garbled record. UTF-8 tables don't hold NULs, so refuse any.
+    if (src instanceof CsvDataSource && src.file_bytes().indexOf(0) !== -1) {
+        throw new Error(
+            'Cannot save this file: it contains NUL bytes, as UTF-16 text does, and '
+            + 'Table Viewer saves only UTF-8. The file was left unchanged.',
+        );
+    }
     // A field whose opening quote never closes runs to the end of the file.
     // The header line and untouched rows are written back from their parsed
     // text, so a save would either copy the open quote through, swallowing
@@ -2912,6 +2923,14 @@ export function plan_csv_save(
     // producer in a separate scope so it retains only the final bytes, never the
     // chunk array or source windows used to assemble them.
     const bytes = concatenate_csv_chunks(chunks);
+    // The source holds no NUL (checked above), so one here came from an edit.
+    // Writing it would make the file refuse every later save.
+    if (src instanceof CsvDataSource && bytes.indexOf(0) !== -1) {
+        throw new Error(
+            'Cannot save this file: an edited cell contains a NUL character, which a '
+            + 'text table can\'t hold. Remove it and save again. The file was left unchanged.',
+        );
+    }
     return {
         observed_bases: [observed_bases],
         produce: fixed_csv_bytes_producer(bytes),

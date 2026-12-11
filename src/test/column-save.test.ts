@@ -249,6 +249,33 @@ describe('plan_csv_save on a file that is not UTF-8', () => {
         expect(() => plan_csv_save(input)).toThrow('not UTF-8');
     });
 
+    it('refuses UTF-16 without a byte-order mark, which passes as UTF-8', async () => {
+        // ID<Tab>Units / A<Tab>20 / B<Tab>30 in UTF-16LE: ASCII with NUL high
+        // bytes is valid UTF-8. Saving 21 over 20 left the B row misaligned.
+        const text = 'ID\tUnits\nA\t20\nB\t30\n';
+        const bytes = new Uint8Array(Buffer.from(text, 'utf16le'));
+        const file_path = '/tmp/utf16.tsv';
+        const source = await build_csv_source(bytes, file_path);
+        const input: SavePlanInput = {
+            source,
+            file_path,
+            worksheets: [{ sheet_index: 0, edits: { '1:1': '21' }, wanted_bases: new Set(['1:1']) }],
+        };
+        expect(() => plan_csv_save(input)).toThrow('contains NUL bytes');
+    });
+
+    it('refuses an edit that would write a NUL into the file', async () => {
+        const bytes = encoder.encode('name\nbob\n');
+        const file_path = '/tmp/nul.csv';
+        const source = await build_csv_source(bytes, file_path);
+        const input: SavePlanInput = {
+            source,
+            file_path,
+            worksheets: [{ sheet_index: 0, edits: { '0:0': 'b\u0000b' }, wanted_bases: new Set(['0:0']) }],
+        };
+        expect(() => plan_csv_save(input)).toThrow('contains a NUL character');
+    });
+
     it('still saves UTF-8 with a byte-order mark', async () => {
         const { output } = await plan('\ufeffname\ncafé\nbob\n', '/tmp/bom.csv', undefined, { '1:0': 'rob' });
         expect(output).toContain('café');

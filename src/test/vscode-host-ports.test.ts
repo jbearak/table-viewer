@@ -87,6 +87,48 @@ describe('VS Code file system port', () => {
 
         expect(provider_write).toHaveBeenCalledWith(expect.objectContaining({ scheme: 'vscode-remote' }), Buffer.from('new'));
     });
+
+    // VS Code 1.134 reports a FIFO as type 0 and a symlink to /dev/zero as
+    // type 64 (SymbolicLink alone), both size 0. Its readFile blocks on the
+    // FIFO for good and grew the extension host past 8 GB on /dev/zero.
+    it.each([
+        ['a FIFO', vscode_mock.FileType.Unknown],
+        ['a symlink to a device', vscode_mock.FileType.SymbolicLink],
+        ['a directory', vscode_mock.FileType.Directory],
+    ])('refuses to stat or read %s', async (_label, type) => {
+        vscode_mock.__setStatImplementation(async () => ({ type, size: 0, mtime: 1 }));
+        const provider_read = vi.fn(async () => new Uint8Array(1));
+        vscode_mock.__setReadFileImplementation(provider_read);
+        const uri = vscode_mock.Uri.file('/repo/data.csv');
+
+        await expect(vscode_file_system_port.stat(uri)).rejects.toThrow('Not a regular file');
+        await expect(vscode_file_system_port.read_file(uri)).rejects.toThrow('Not a regular file');
+        expect(provider_read).not.toHaveBeenCalled();
+    });
+
+    it('reads a regular file, including through a symlink', async () => {
+        vscode_mock.__setStatImplementation(async () => ({
+            type: vscode_mock.FileType.File | vscode_mock.FileType.SymbolicLink,
+            size: 1,
+            mtime: 1,
+        }));
+        vscode_mock.__setReadFileImplementation(async () => new Uint8Array([65]));
+        const uri = vscode_mock.Uri.file('/repo/data.csv');
+
+        await expect(vscode_file_system_port.stat(uri)).resolves.toEqual({ size: 1, mtime: 1 });
+        await expect(vscode_file_system_port.read_file(uri)).resolves.toEqual(new Uint8Array([65]));
+    });
+
+    it('leaves other schemes to their provider, without an extra stat before reading', async () => {
+        const provider_stat = vi.fn(async () => ({ type: vscode_mock.FileType.Unknown, size: 1, mtime: 1 }));
+        vscode_mock.__setStatImplementation(provider_stat);
+        vscode_mock.__setReadFileImplementation(async () => new Uint8Array([65]));
+        const uri = vscode_mock.Uri.from({ scheme: 'git', path: '/repo/data.csv' });
+
+        await expect(vscode_file_system_port.read_file(uri)).resolves.toEqual(new Uint8Array([65]));
+        expect(provider_stat).not.toHaveBeenCalled();
+        await expect(vscode_file_system_port.stat(uri)).resolves.toEqual({ size: 1, mtime: 1 });
+    });
 });
 
 describe('VS Code Git LFS port', () => {
