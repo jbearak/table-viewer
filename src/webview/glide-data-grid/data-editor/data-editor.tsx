@@ -4027,7 +4027,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                             const rawValue = resolveCopyBufferValue(
                                 dataItem,
                                 cellData.clipboardData,
-                                pendingClipboardOperationIdRef.current,
+                                expectedOperation,
                             );
                             let newVal = pasteToCell(cellData, index, rawValue, dataItem.formatted);
                             // Fork addition: renderers report pasting a cell's own

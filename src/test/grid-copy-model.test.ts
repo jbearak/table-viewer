@@ -385,6 +385,11 @@ describe('copied_text_is_literal', () => {
             richText: { runs: [{ text: 'bold', style: { bold: true } }, { text: ' word' }] },
         }, undefined)).toBe(false);
         expect(copied_text_is_literal(cell('x'), { value: '=A1' })).toBe(false);
+        // A pasted literal `=1+1` is kept as explicit unstyled runs: still literal.
+        expect(copied_text_is_literal(cell('x'), {
+            value: '=1+1',
+            valueRuns: { runs: [{ text: '=1+1' }] },
+        })).toBe(true);
         // A whole-cell style is formatting too, as the editor reads it.
         expect(copied_text_is_literal({ ...cell('*x*'), bold: true }, undefined)).toBe(false);
         expect(copied_text_is_literal(cell('x'), {

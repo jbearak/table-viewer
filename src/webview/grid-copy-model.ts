@@ -130,7 +130,10 @@ export function copied_text_is_literal(
     dirty: { readonly value: string; readonly valueRuns?: RichText } | undefined,
 ): boolean {
     if (dirty !== undefined) {
-        return dirty.valueRuns === undefined && !xlsx_edit_writes_formula(dirty.value, undefined);
+        // Explicit unstyled runs are how a literal string is kept (see
+        // literal_cell_edit), so they are literal too.
+        return !xlsx_edit_writes_formula(dirty.value, dirty.valueRuns?.runs)
+            && (dirty.valueRuns === undefined || !rich_text_has_styles(dirty.valueRuns));
     }
     if (cell == null) return true;
     if (cell.formula !== undefined) return false;

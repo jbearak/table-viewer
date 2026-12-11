@@ -1898,6 +1898,26 @@ describe('GridShell paste of a copied plain cell', () => {
         });
     });
 
+    it('writes a copied string over a formula of the same text', async () => {
+        grid_mock.formula_for_source_cell = (_row, column) => (column === 1 ? '=1+1' : undefined);
+        grid_mock.text_for_source_row = () => ['=1+1', '2', ''];
+        const { edit_session } = await render_grid(
+            { visible_to_source: [0, 1, 2], source_to_visible: [0, 1, 2], hidden_count: 0 },
+            { edit_syntax: 'markdown' },
+        );
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{
+                location: [1, 0],
+                value: { kind: 'text', data: '=1+1' },
+                copiedFrom: { literal: true },
+            }], 'paste');
+        });
+        expect(edit_session!.get('0:1')).toMatchObject({
+            value: '=1+1',
+            valueRuns: { runs: [{ text: '=1+1' }] },
+        });
+    });
+
     it('still reads other pasted text as the editor does', async () => {
         const { edit_session } = await render_sheet();
         await paste_into_b1();

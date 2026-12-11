@@ -292,9 +292,11 @@ describe("copy-paste", () => {
         const result = getCopyBufferContents(cells, columnIndexes);
 
         expect(result.textPlain).toBe("Display  Hello");
+        // Spaces are kept by the table's `white-space` style, not by markup per space.
         expect(result.textHtml).toContain(
-            '<td gdg-raw-value="Hello" gdg-format="string">Display<span> </span><span> </span>Hello</td>'
+            '<td gdg-raw-value="Hello" gdg-format="string">Display  Hello</td>'
         );
+        expect(result.textHtml).toContain("white-space:pre-wrap");
     });
 
     test("Simple text cell with special chars", () => {
@@ -1052,4 +1054,18 @@ test("a text copy's HTML stays close to its text size", () => {
     expect(html.length).toBeLessThanOrEqual(3 * text.length);
     // At most a fixed tag overhead per cell, whatever the values.
     expect(html.length - text.length).toBeLessThanOrEqual(10 * 10_000 + 200);
+});
+
+test("a padded field's HTML grows with its text, not per space", () => {
+    const values = [[`x${" ".repeat(100_000)}y`, "z"]];
+    const text = values[0].join("\t");
+    const html = recordTextCopy(
+        text,
+        "sheet-a",
+        values,
+        [{ displayRow: 0 }],
+        [{ displayColumn: 0 }, { displayColumn: 1 }],
+        new Uint8Array(2),
+    );
+    expect(html.length).toBeLessThanOrEqual(text.length + 500);
 });

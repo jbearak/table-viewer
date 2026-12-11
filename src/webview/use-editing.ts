@@ -338,6 +338,8 @@ function plan_value_write(
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
+    /** Whether the persisted cell holds a formula; undefined when unknown. */
+    persisted_is_formula?: boolean,
 ): PlannedOverlayWrite {
     const parsed = typeof input === 'string'
         ? parse_committed_edit(input, syntax, edit?.literal === true)
@@ -402,7 +404,14 @@ function plan_value_write(
     // Semantic comparison: retyping a bold cell's own `**markup**`, however
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    if (cell_edits_equal(parsed, persisted_view)) {
+    // A formula and a string of the same text are different values: a
+    // literal `=1+1` (the app's own copy of a string) over the formula `=1+1`
+    // still writes. Typed or other pasted text keeps the text comparison.
+    const kind_changed = syntax === 'markdown'
+        && edit?.literal === true
+        && persisted_is_formula === true
+        && !xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs);
+    if (!kind_changed && cell_edits_equal(parsed, persisted_view)) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
@@ -997,6 +1006,7 @@ export function use_editing(
                         formula_reference_bases_for(parsed, formula_anchors),
                         formula_anchors,
                         persisted_view,
+                        persisted_cell === undefined ? undefined : persisted_cell?.formula !== undefined,
                     );
                 },
                 additional_mutations,

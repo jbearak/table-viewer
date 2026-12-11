@@ -87,23 +87,18 @@ export interface TextCopyColumn {
 }
 
 /**
- * The host's own text copy, held in memory: its exact cells, which of them
- * are literal text, and where each came from. The clipboard carries only the
- * text and this copy's token; a paste uses the record when both match.
+ * This window's latest own copy, held in memory: its exact cells, which of
+ * them are literal text or formulas, and where each came from. The clipboard
+ * carries the text and this copy's token; a paste uses the record when both
+ * match, and reads the clipboard's HTML only when it is someone else's.
  */
-interface TextCopyRecord {
+interface CopyRecord {
     readonly operationId: string;
-    readonly source: string;
     readonly text: string;
-    readonly rows: readonly TextCopyRow[];
-    readonly columns: readonly TextCopyColumn[];
-    /** Row-major cell values; a row shorter than `columns` (a header) is padded. */
-    readonly values: readonly (readonly string[])[];
-    /** Row-major: 1 where the cell's text is a literal value. */
-    readonly literal: Uint8Array;
+    readonly cells: () => CopyBuffer;
 }
 
-let currentTextCopy: TextCopyRecord | undefined;
+let currentTextCopy: CopyRecord | undefined;
 
 // Platform clipboards may rewrite line endings or add one at the end.
 const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n").replace(/\n$/, "");
@@ -124,19 +119,66 @@ export function recordTextCopy(
     const operationId = beginClipboardOperation();
     currentTextCopy = {
         operationId,
-        source,
         text: normalizeLineEndings(text),
-        rows,
-        columns,
-        values,
-        literal,
+        cells: () => textCopyCells(operationId, source, values, rows, columns, literal),
     };
-    const lines = [`<table data-tv-copy="${operationId}"><tbody>`];
+    const lines = [HTML_TABLE_STYLE, `<table data-tv-copy="${operationId}"><tbody>`];
     for (const row of values) {
         lines.push("<tr>", ...row.map(cell => `<td>${formatHtmlTextContent(cell)}</td>`), "</tr>");
     }
     lines.push("</tbody></table>");
     return lines.join("");
+}
+
+function textCopyCells(
+    operationId: string,
+    source: string,
+    values: readonly (readonly string[])[],
+    rows: readonly TextCopyRow[],
+    columns: readonly TextCopyColumn[],
+    literal: Uint8Array,
+): CopyBuffer {
+    const width = columns.length;
+    return values.map((row, r) => row.map((value, c) => {
+        const { displayRow, rowIdentity, locationRow } = rows[r] ?? { displayRow: 0 };
+        const { displayColumn, sourceColumn } = columns[c] ?? { displayColumn: c };
+        const isLiteral = literal[r * width + c] === 1;
+        return {
+            rawValue: value,
+            formatted: value,
+            format: "string" as const,
+            copyMark: { operationId, ...(isLiteral ? { literal: true as const } : {}) },
+            ...(rowIdentity === undefined || locationRow === undefined || sourceColumn === undefined
+                ? {}
+                : {
+                    clipboardData: {
+                        source,
+                        location: [sourceColumn, locationRow] as const,
+                        gridLocation: [displayColumn, displayRow] as const,
+                        rowIdentity,
+                        action: "copy" as const,
+                        operationId,
+                    },
+                }),
+        };
+    }));
+}
+
+/**
+ * Record a copy Glide's own handler made, as the cells it wrote: the HTML
+ * flavor is for other apps, and a parse of it would not give these back
+ * exactly (a bare CR comes back as LF).
+ */
+function recordBufferCopy(operationId: string, text: string, buffer: CopyBuffer): void {
+    if (operationId !== currentClipboardOperation) return;
+    currentTextCopy = {
+        operationId,
+        text: normalizeLineEndings(text),
+        // As a paste of the HTML gave them: scalar values as their text.
+        cells: () => buffer.map(row => row.map(cell => cell.format === "string-array"
+            ? cell
+            : { ...cell, rawValue: cell.rawValue?.toString() ?? "" } as CellBuffer)),
+    };
 }
 
 /**
@@ -149,30 +191,7 @@ export function resolveTextCopy(html: string | undefined, text: string | undefin
     if (record === undefined || html === undefined || text === undefined) return undefined;
     const token = /<table\b[^>]*\bdata-tv-copy="([A-Za-z0-9-]{16,128})"/.exec(html)?.[1];
     if (token !== record.operationId || normalizeLineEndings(text) !== record.text) return undefined;
-    const width = record.columns.length;
-    return record.values.map((row, r) => row.map((value, c) => {
-        const { displayRow, rowIdentity, locationRow } = record.rows[r] ?? { displayRow: 0 };
-        const { displayColumn, sourceColumn } = record.columns[c] ?? { displayColumn: c };
-        const literal = record.literal[r * width + c] === 1;
-        return {
-            rawValue: value,
-            formatted: value,
-            format: "string" as const,
-            copyMark: { operationId: record.operationId, ...(literal ? { literal: true as const } : {}) },
-            ...(rowIdentity === undefined || locationRow === undefined || sourceColumn === undefined
-                ? {}
-                : {
-                    clipboardData: {
-                        source: record.source,
-                        location: [sourceColumn, locationRow] as const,
-                        gridLocation: [displayColumn, displayRow] as const,
-                        rowIdentity,
-                        action: "copy" as const,
-                        operationId: record.operationId,
-                    },
-                }),
-        };
-    }));
+    return record.cells();
 }
 export type CopyBuffer = CellBuffer[][];
 export type CutSourceIdentity = CopyBuffer;
@@ -387,6 +406,11 @@ function createTextBuffer(copyBuffer: CopyBuffer): string {
     return lines.join("\n");
 }
 
+// Cell text keeps its spaces through `white-space`, set once, rather than
+// markup per space: a padded field would otherwise grow many times over.
+const HTML_TABLE_STYLE =
+    `<style type="text/css"><!--br {mso-data-placement:same-cell;} td {white-space:pre-wrap;}--></style>`;
+
 function formatHtmlTextContent(text: string): string {
     // The following formatting for the `html` variable ensures that when pasting,
     // spaces are preserved in both Google Sheets and Excel. This is done by:
@@ -395,9 +419,7 @@ function formatHtmlTextContent(text: string): string {
     //    paste operation
     // 3. Escaping markup first (fork change), so cell text such as `</td><td>` stays text instead of
     //    becoming extra cells when the HTML flavor is pasted.
-    return escapeHtmlText(text)
-        .replace(/\t/g, "    ")
-        .replace(/ {2,}/g, match => "<span> </span>".repeat(match.length));
+    return escapeHtmlText(text).replace(/\t/g, "    ");
 }
 
 // The HTML parser rewrites a literal CR (alone or before LF) to LF in both
@@ -456,9 +478,12 @@ function clipboardHtmlAttributes(cell: CellBuffer): string {
     return ` ${[...fields, ...markFields].join(" ")}`;
 }
 
-function createHtmlBuffer(copyBuffer: CopyBuffer): string {
+function createHtmlBuffer(copyBuffer: CopyBuffer, operationId?: string): string {
     const lines: string[] = [];
-    lines.push(`<style type="text/css"><!--br {mso-data-placement:same-cell;}--></style>`, "<table><tbody>");
+    lines.push(
+        HTML_TABLE_STYLE,
+        operationId === undefined ? "<table><tbody>" : `<table data-tv-copy="${operationId}"><tbody>`,
+    );
     for (const row of copyBuffer) {
         lines.push("<tr>");
         for (const cell of row) {
@@ -516,7 +541,8 @@ export function getCopyBufferContents(
 } {
     const copyBuffer = createBufferFromGridCells(cells, columnIndexes, action, operationId);
     const textPlain = createTextBuffer(copyBuffer);
-    const textHtml = createHtmlBuffer(copyBuffer);
+    const textHtml = createHtmlBuffer(copyBuffer, operationId);
+    if (operationId !== undefined) recordBufferCopy(operationId, textPlain, copyBuffer);
     return {
         textPlain,
         textHtml,
