@@ -9,6 +9,18 @@ describe("unquote", () => {
         expect(unquote("\"\u{1F642}\"\tOK").map(r => r.map(c => c.rawValue))).toEqual([["\u{1F642}", "OK"]]);
     });
 
+    it("keeps a quote inside an unquoted field literal", () => {
+        const values = (text: string) => unquote(text).map(r => r.map(c => c.rawValue));
+        expect(values(`24" monitor\tship\nCable\tcollect`)).toEqual([
+            [`24" monitor`, "ship"],
+            ["Cable", "collect"],
+        ]);
+        expect(values(`5'11"\ttall\n"a ""b"" c"\td`)).toEqual([
+            [`5'11"`, "tall"],
+            [`a "b" c`, "d"],
+        ]);
+    });
+
     it("keeps a trailing empty field after a final tab", () => {
         expect(unquote("Name\t").map(r => r.map(c => c.rawValue))).toEqual([["Name", ""]]);
     });

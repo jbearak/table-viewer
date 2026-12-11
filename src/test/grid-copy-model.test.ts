@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
     format_selection_tsv,
+    copied_literal,
+    copied_text_is_literal,
     copy_truncation_message,
     display_row_indices,
     max_copy_rows_for_columns,
@@ -367,5 +369,45 @@ describe('copy_truncation_message', () => {
             true,
         );
         expect(out.text).toBe('a\t');
+    });
+});
+
+describe('copied_text_is_literal', () => {
+    it('is true for a plain string, loaded or pending, and for a blank cell', () => {
+        expect(copied_text_is_literal(cell('Budget *draft* v2'), undefined)).toBe(true);
+        expect(copied_text_is_literal(null, undefined)).toBe(true);
+        expect(copied_text_is_literal(cell('old'), { value: 'a *b*' })).toBe(true);
+    });
+
+    it('is false for formulas and formatted runs', () => {
+        expect(copied_text_is_literal({ ...cell('6'), formula: '=C2*2' }, undefined)).toBe(false);
+        expect(copied_text_is_literal({
+            ...cell('bold word'),
+            richText: { runs: [{ text: 'bold', style: { bold: true } }, { text: ' word' }] },
+        }, undefined)).toBe(false);
+        expect(copied_text_is_literal(cell('x'), { value: '=A1' })).toBe(false);
+        // A pasted literal `=1+1` is kept as explicit unstyled runs: still literal.
+        expect(copied_text_is_literal(cell('x'), {
+            value: '=1+1',
+            valueRuns: { runs: [{ text: '=1+1' }] },
+        })).toBe(true);
+        // A whole-cell style is formatting too, as the editor reads it.
+        expect(copied_text_is_literal({ ...cell('*x*'), bold: true }, undefined)).toBe(false);
+        expect(copied_text_is_literal(cell('x'), {
+            value: 'draft',
+            valueRuns: { runs: [{ text: 'draft', style: { italic: true } }] },
+        })).toBe(false);
+    });
+});
+
+describe('copied_literal', () => {
+    it('keeps a string cell a string, and other plain values literal', () => {
+        expect(copied_literal({ ...cell(' 123 '), rawType: 'string' }, undefined)).toBe('string');
+        expect(copied_literal({ ...cell('123'), rawType: 'number' }, undefined)).toBe(true);
+        // A pending literal string (explicit plain runs) is a string; typed text is not.
+        expect(copied_literal(cell('x'), { value: '00123', valueRuns: { runs: [{ text: '00123' }] } }))
+            .toBe('string');
+        expect(copied_literal(cell('x'), { value: '00123' })).toBe(true);
+        expect(copied_literal({ ...cell('6'), formula: '=A1' }, undefined)).toBeUndefined();
     });
 });

@@ -1,0 +1,432 @@
+// @vitest-environment jsdom
+
+// A cut of a cell holding literal text, from the grid to the saved file.
+//
+// GridShell turns the cut into edit-store entries the way the data editor
+// hands it one (source cleared, destination written with `movedFrom` and the
+// copy's literal mark read off the source cell). The entries the stores then
+// hold are posted, as Save posts them, to the real host controller, which
+// writes the file. Each text has to stay the text it was: no Markdown runs in
+// the grid, no `<f>` in the workbook, the exact field in the CSV.
+
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { RowWindow } from '../data-source/interface';
+import { build_source_from_buffer } from '../data-source/from-buffer';
+import { create_edit_session_store, type EditSessionStore } from '../webview/edit-session-store';
+import { create_pending_row_store, type PendingRowStore } from '../webview/pending-row-store';
+import { collect_save_payload } from '../webview/csv-save-model';
+import { parse_xlsx } from '../parse-xlsx';
+import { csv_table_profile, simulate_process_restart_for_tests } from '../viewer-controller';
+import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
+import { open_xlsx, part_text } from './helpers/xlsx-viewer';
+import * as vscode_mock from './mocks/vscode';
+
+type GridItem = {
+    location: [number, number];
+    value: { kind: string; data: string };
+    copiedFrom?: { literal?: true | 'string' };
+    targetRowIdentity?: unknown;
+    targetSourceColumn?: number;
+    movedFrom?: [number, number];
+    movedFromRowIdentity?: unknown;
+};
+
+type ClipboardData = {
+    location: [number, number];
+    gridLocation: [number, number];
+    rowIdentity: unknown;
+    literal?: true | 'string';
+};
+
+const grid_mock = vi.hoisted(() => ({
+    props: null as null | {
+        onCellsEdited?: (items: readonly unknown[], source: string) => boolean | 'refused' | void;
+        getCellContent?: (cell: [number, number]) => {
+            data?: string;
+            clipboardData?: unknown;
+        };
+    },
+    // The source rows as the file's own reader gives them.
+    rows: [] as unknown[][],
+}));
+
+vi.mock('../webview/glide-data-grid', () => {
+    const React = require('react') as typeof import('react');
+    const empty_selection = {
+        length: 0,
+        toArray: () => [],
+        toRanges: () => [],
+        first: () => undefined,
+        last: () => undefined,
+        hasIndex: () => false,
+        equals: (other: unknown) => other === empty_selection,
+        add: () => empty_selection,
+        remove: () => empty_selection,
+        *[Symbol.iterator]() {},
+    };
+    return {
+        CompactSelection: {
+            empty: () => empty_selection,
+            fromSingleSelection: () => empty_selection,
+        },
+        direction: () => 'ltr',
+        DataEditor: React.forwardRef((props: unknown, ref: React.ForwardedRef<unknown>) => {
+            grid_mock.props = props as typeof grid_mock.props;
+            React.useImperativeHandle(ref, () => ({
+                updateCells: vi.fn(),
+                scrollTo: vi.fn(),
+                dismissOverlay: vi.fn(),
+                openOverlay: vi.fn(() => true),
+                focus: vi.fn(),
+            }));
+            return React.createElement(
+                'div',
+                { className: 'data-editor-stub' },
+                React.createElement('div', { className: 'dvn-scroller' }),
+            );
+        }),
+        GridCellKind: { Text: 'text' },
+    };
+});
+
+vi.mock('../webview/use-row-loader', () => {
+    const source_row = (display_row: number) => (
+        display_row < grid_mock.rows.length ? display_row : undefined
+    );
+    return {
+        use_row_loader: () => ({
+            ensure_rows: vi.fn(),
+            ensure_row_intervals: vi.fn(),
+            pin_rows: () => Symbol('pin'),
+            unpin_rows: vi.fn(),
+            trim_rows: vi.fn(),
+            ensure_rows_loaded: async () => true,
+            get_row: (display_row: number) => {
+                const row = source_row(display_row);
+                return row === undefined ? undefined : grid_mock.rows[row];
+            },
+            get_source_row: source_row,
+            get_cell_raw_for_source: (row: number, col: number) => {
+                const found = grid_mock.rows[row]?.[col] as { raw?: unknown } | null | undefined;
+                if (grid_mock.rows[row] === undefined) return undefined;
+                return found == null ? '' : String(found.raw ?? '');
+            },
+            get_cell_for_source: (row: number, col: number) => {
+                if (grid_mock.rows[row] === undefined) return undefined;
+                return grid_mock.rows[row][col] ?? null;
+            },
+            has_source_row: (row: number) => grid_mock.rows[row] !== undefined,
+            // Identity projection: every source row is resident at its own display row.
+            get_display_row_for_source: (row: number) => (
+                grid_mock.rows[row] === undefined ? undefined : row
+            ),
+            get_compare_status: () => undefined,
+            get_compare_base: () => undefined,
+            get_page_size: () => 100,
+            resident_row_ranges: () => [{ start: 0, end: grid_mock.rows.length }],
+            sample_loaded_rows: () => [],
+            present_saved_cells: vi.fn(),
+            restore_saved_cells: () => false,
+            saved_cells_active: () => false,
+            loaded_generation: () => 1,
+            version: 0,
+        }),
+    };
+});
+
+vi.mock('../webview/vscode-theme', () => ({
+    use_vscode_theme: () => ({
+        theme: {},
+        highContrast: false,
+        dirtyBg: 'rgba(204, 167, 0, 0.16)',
+        conflictBg: 'rgba(229, 75, 75, 0.22)',
+    }),
+    theme_font_size_px: () => 13,
+    tint_from_color: (_c: string, _a: number, fallback: string) => fallback,
+}));
+
+vi.mock('../webview/row-resize-overlay', () => ({
+    RowResizeOverlay: React.forwardRef((_props: unknown, ref: React.ForwardedRef<unknown>) => {
+        React.useImperativeHandle(ref, () => ({ set_target: vi.fn() }));
+        return null;
+    }),
+}));
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
+
+afterEach(() => {
+    act(() => { root?.unmount(); });
+    root = null;
+    container?.remove();
+    container = null;
+    grid_mock.props = null;
+    grid_mock.rows = [];
+    vi.unstubAllGlobals();
+    for (const panel of vscode_mock.__getPanels()) panel.dispose();
+    vi.restoreAllMocks();
+    vscode_mock.__reset();
+    simulate_process_restart_for_tests();
+});
+
+const SESSION = 'session-1';
+
+/** Render GridShell over `rows`, editable, with Markdown edit syntax. */
+async function render_grid(
+    rows: RowWindow['rows'],
+    column_count: number,
+    stores: { edit_session: EditSessionStore; pending_row_store?: PendingRowStore },
+) {
+    grid_mock.rows = rows.map((cells) => [...cells]);
+    vi.resetModules();
+    vi.stubGlobal('acquireVsCodeApi', () => ({
+        postMessage: vi.fn(),
+        getState: vi.fn(),
+        setState: vi.fn(),
+    }));
+    const { GridShell } = await import('../webview/grid-shell');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const columns = Array.from({ length: column_count }, (_, index) => index);
+    const props = {
+        sheet_meta: {
+            name: 'Sheet1',
+            rowCount: rows.length,
+            sourceRowCount: rows.length,
+            columnCount: column_count,
+            merges: [],
+            hasFormatting: false,
+        },
+        sheet_index: 0,
+        generation: 1,
+        source_generation: 1,
+        show_formatting: false,
+        edit_activation_id: 1,
+        column_projection: {
+            visible_to_source: columns,
+            source_to_visible: columns,
+            hidden_count: 0,
+        },
+        column_widths: {},
+        row_heights: {},
+        on_columns_resized: vi.fn(),
+        on_row_resize: vi.fn(),
+        merges: [],
+        editing_session_held: true,
+        csv_editable: true,
+        edit_session_id: SESSION,
+        edit_syntax: 'markdown' as const,
+        on_save_request: () => undefined,
+        editing_ref: React.createRef(),
+        ...stores,
+    };
+    await act(async () => {
+        root!.render(React.createElement(GridShell, props as never));
+    });
+}
+
+function clipboard_data(col: number, display_row: number): ClipboardData {
+    const content = grid_mock.props!.getCellContent!([col, display_row]);
+    return content.clipboardData as ClipboardData;
+}
+
+/**
+ * Cut one cell onto another, as the data editor reports a matched cut: the
+ * cleared source first, then the destination with the source's location,
+ * row identity, and literal mark.
+ */
+async function cut_cell(from: [number, number], to: [number, number], text: string) {
+    const source = clipboard_data(...from);
+    const destination = clipboard_data(...to);
+    const items: GridItem[] = [
+        {
+            location: source.gridLocation,
+            targetRowIdentity: source.rowIdentity,
+            targetSourceColumn: source.location[0],
+            value: { kind: 'text', data: '' },
+        },
+        {
+            location: destination.gridLocation,
+            value: { kind: 'text', data: text },
+            ...(source.literal === undefined ? {} : { copiedFrom: { literal: source.literal } }),
+            targetRowIdentity: destination.rowIdentity,
+            targetSourceColumn: destination.location[0],
+            movedFrom: source.location,
+            movedFromRowIdentity: source.rowIdentity,
+        },
+    ];
+    let result: unknown;
+    await act(async () => {
+        result = grid_mock.props!.onCellsEdited!(items, 'paste');
+    });
+    expect(result).not.toBe('refused');
+    return source;
+}
+
+/** What `=1+1` is kept as when it is text, not a formula; the Markdown text needs no runs. */
+function literal_runs(text: string) {
+    return text.startsWith('=') ? { runs: [{ text }] } : undefined;
+}
+
+/** The `<c>` element for `ref` in sheet 1, or undefined when the cell is absent. */
+function cell_xml(bytes: Uint8Array, ref: string): string | undefined {
+    const xml = part_text(bytes, 'xl/worksheets/sheet1.xml')!;
+    return new RegExp(`<c r="${ref}"(?:[^>]*/>|[^>]*>[\\s\\S]*?</c>)`).exec(xml)?.[0];
+}
+
+async function expect_saved_text(bytes: Uint8Array, ref: string, row: number, col: number, text: string) {
+    const xml = cell_xml(bytes, ref);
+    expect(xml).toBeDefined();
+    expect(xml).not.toContain('<f');
+    const parsed = (await parse_xlsx(bytes)).data.sheets[0].rows[row][col];
+    expect(parsed?.raw).toBe(text);
+    expect(parsed?.formula).toBeUndefined();
+    expect(parsed?.richText?.runs.some((run) => run.style !== undefined) ?? false).toBe(false);
+}
+
+async function expect_saved_empty(bytes: Uint8Array, ref: string, row: number, col: number) {
+    const xml = cell_xml(bytes, ref);
+    if (xml !== undefined) {
+        expect(xml).not.toContain('<f');
+        expect(xml).not.toContain('<v>');
+        expect(xml).not.toContain('<t');
+    }
+    const parsed = (await parse_xlsx(bytes)).data.sheets[0].rows[row]?.[col];
+    expect(parsed?.raw ?? null).toBeNull();
+}
+
+const TEXTS = [
+    ['Markdown-looking text', 'Budget *draft* v2'],
+    ['a formula-looking string', '=1+1'],
+] as const;
+
+describe('a cut of literal text stays literal in the grid and the saved file', () => {
+    it.each(TEXTS)('from a stored XLSX string cell: %s', async (_kind, text) => {
+        const bytes = build_fixture_xlsx({
+            sheets: [{
+                name: 'Data',
+                body: `<sheetData>${row(1, [cell('A1', { s: 0 }), cell('B1', { s: 1 })])}</sheetData>`,
+            }],
+            sharedStrings: [text, 'Old'],
+        });
+        const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        const source = await build_source_from_buffer(bytes, 'cut.xlsx');
+        const store = create_edit_session_store({ session_id: SESSION });
+        await render_grid(source.read_rows(0, 0, 1).rows, 2, { edit_session: store });
+
+        // A1 → B1.
+        const copied = await cut_cell([0, 0], [1, 0], text);
+        expect(copied.literal).toBe('string');
+
+        const destination = store.snapshot().get('0:1');
+        expect(destination).toMatchObject({
+            value: text,
+            base: 'Old',
+            movedFrom: { row: 0, col: 0, content: { row: 0, col: 0 } },
+        });
+        expect(destination?.valueRuns).toEqual(literal_runs(text));
+        expect(store.snapshot().get('0:0')).toMatchObject({ value: '', base: text });
+
+        const payload = collect_save_payload(store.snapshot());
+        if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+        const saved = await viewer.save([{ sheetIndex: 0, cells: payload.dirtyEdits as never }]);
+        expect(saved).toMatchObject({ success: true });
+
+        await expect_saved_text(viewer.file.bytes, 'B1', 0, 1, text);
+        await expect_saved_empty(viewer.file.bytes, 'A1', 0, 0);
+    });
+
+    it.each(TEXTS)('from a Pending Row cell: %s', async (_kind, text) => {
+        const bytes = build_fixture_xlsx({
+            sheets: [{
+                name: 'Data',
+                body: `<sheetData>${row(1, [cell('A1', 'Keep'), cell('B1', 'Old')])}</sheetData>`,
+            }],
+        });
+        const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        const append = await viewer.append('append', 1);
+        expect(append).toMatchObject({ granted: true });
+        await viewer.settle('append', true);
+        const pending_id = append.rowIds![0]!;
+
+        const store = create_edit_session_store({ session_id: SESSION });
+        const pending = create_pending_row_store({ session_id: SESSION });
+        expect(pending.append_rows(SESSION, [pending_id], append.formatTemplate!, 1, append.appendBasis))
+            .toBe(true);
+        const source = await build_source_from_buffer(bytes, 'pending.xlsx');
+        await render_grid(source.read_rows(0, 0, 1).rows, 2, {
+            edit_session: store,
+            pending_row_store: pending,
+        });
+
+        // The pending value: the text pasted into A2 from a copy of plain text,
+        // so it holds the literal characters and was never saved.
+        const pending_a2 = clipboard_data(0, 1);
+        expect(pending_a2.rowIdentity).toEqual({ kind: 'pending', pendingRowId: pending_id });
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{
+                location: [0, 1],
+                value: { kind: 'text', data: text },
+                copiedFrom: { literal: true },
+                targetRowIdentity: pending_a2.rowIdentity,
+                targetSourceColumn: 0,
+            }], 'paste');
+        });
+        expect(pending.snapshot().appendedRows[0].cells[0]).toMatchObject({ value: text });
+
+        // A2 (pending) → B1.
+        const copied = await cut_cell([0, 1], [1, 0], text);
+        expect(copied.literal).toBeDefined();
+
+        const destination = store.snapshot().get('0:1');
+        expect(destination).toMatchObject({
+            value: text,
+            base: 'Old',
+            movedFrom: { rowIdentity: { kind: 'pending', pendingRowId: pending_id } },
+        });
+        expect(destination?.valueRuns).toEqual(literal_runs(text));
+        expect(pending.snapshot().appendedRows[0].cells[0]?.value ?? '').toBe('');
+
+        const payload = collect_save_payload(store.snapshot());
+        if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+        const structural = pending.snapshot();
+        expect(await viewer.publish(0, { ...structural, cells: payload.dirtyEdits as never })).toBe(true);
+        const saved = await viewer.save([{
+            sheetIndex: 0,
+            structural,
+            cells: payload.dirtyEdits as never,
+        }]);
+        expect(saved).toMatchObject({ success: true });
+
+        await expect_saved_text(viewer.file.bytes, 'B1', 0, 1, text);
+        await expect_saved_empty(viewer.file.bytes, 'A2', 1, 0);
+    });
+
+    it.each(TEXTS)('from a CSV cell: %s', async (_kind, text) => {
+        const csv = `name,note\n${text},Old\n`;
+        const bytes = new TextEncoder().encode(csv);
+        const viewer = await open_xlsx(bytes, { profile: csv_table_profile() });
+        const source = await build_source_from_buffer(bytes, 'cut.csv');
+        const store = create_edit_session_store({ session_id: SESSION });
+        await render_grid(source.read_rows(0, 0, 1).rows, 2, { edit_session: store });
+
+        await cut_cell([0, 0], [1, 0], text);
+
+        const destination = store.snapshot().get('0:1');
+        expect(destination).toMatchObject({ value: text, base: 'Old', movedFrom: { row: 0, col: 0 } });
+        expect(destination?.valueRuns).toEqual(literal_runs(text));
+        expect(store.snapshot().get('0:0')).toMatchObject({ value: '', base: text });
+
+        const payload = collect_save_payload(store.snapshot());
+        if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+        const saved = await viewer.save([{ sheetIndex: 0, cells: payload.dirtyEdits as never }]);
+        expect(saved).toMatchObject({ success: true });
+
+        expect(new TextDecoder().decode(viewer.file.bytes)).toBe(`name,note\n,${text}\n`);
+    });
+});

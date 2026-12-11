@@ -259,7 +259,13 @@ export function split_csv_raw_fields(text: string, delimiter: string): string[] 
 function split_csv_rows_with(text: string, delimiter: string, raw: boolean): string[][] {
     const rows: string[][] = [];
     const fields: string[] = [];
-    let field = '';
+    // A field is built from slices of `text` between the characters that end a
+    // plain run (quotes, delimiters, terminators), joined once per field.
+    // Appending one character at a time would make V8 build a rope node per
+    // character, some 32 bytes of heap for each byte of a long cell.
+    let parts: string[] = [];
+    // Start of the pending plain run: text[run, i) belongs to the field.
+    let run = 0;
     let in_quotes = false;
     // True when the next char begins a fresh field — only then can a `"` open a
     // quoted field. Matches build_line_index's `field_start` gate.
@@ -270,11 +276,18 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
     let row_dirty = false;
     const n = text.length;
 
-    const end_row = () => {
-        fields.push(field);
+    const take = (end: number) => {
+        if (end > run) parts.push(text.slice(run, end));
+    };
+    const end_field = (end: number) => {
+        take(end);
+        fields.push(parts.length === 1 ? parts[0] : parts.join(''));
+        parts = [];
+    };
+    const end_row = (end: number) => {
+        end_field(end);
         rows.push(fields.slice());
         fields.length = 0;
-        field = '';
         field_start = true;
         row_dirty = false;
     };
@@ -284,44 +297,50 @@ function split_csv_rows_with(text: string, delimiter: string, raw: boolean): str
         if (in_quotes) {
             if (ch === '"') {
                 if (i + 1 < n && text[i + 1] === '"') {
-                    field += raw ? '""' : '"'; // escaped quote ("") -> one literal "
+                    // Escaped quote ("") -> one literal ", or both in raw mode.
+                    if (!raw) {
+                        take(i + 1);
+                        run = i + 2;
+                    }
                     i++;
                     continue;
                 }
                 in_quotes = false; // closing quote
-                if (raw) field += '"';
-                continue;
+                if (!raw) {
+                    take(i);
+                    run = i + 1;
+                }
             }
-            field += ch;
             continue;
         }
         if (ch === '"' && field_start) {
-            if (raw) field += '"';
+            if (!raw) {
+                take(i);
+                run = i + 1;
+            }
             in_quotes = true;
             field_start = false;
             row_dirty = true;
             continue;
         }
         if (ch === delimiter) {
-            fields.push(field);
-            field = '';
+            end_field(i);
+            run = i + 1;
             field_start = true;
             row_dirty = true;
             continue;
         }
         if (ch === '\n' || ch === '\r') {
+            end_row(i);
             if (ch === '\r' && i + 1 < n && text[i + 1] === '\n') i++; // CRLF
-            end_row();
+            run = i + 1;
             continue;
         }
-        field += ch; // literal char (incl. a stray quote in an unquoted field)
+        // A literal char (incl. a stray quote in an unquoted field) extends the run.
         field_start = false;
         row_dirty = true;
     }
     // Flush the final row only if it carried content (no trailing terminator).
-    if (row_dirty) {
-        fields.push(field);
-        rows.push(fields.slice());
-    }
+    if (row_dirty) end_row(n);
     return rows;
 }

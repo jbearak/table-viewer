@@ -1197,15 +1197,20 @@ test('a workbook row copied with Copy and pasted onto itself is no edit', async 
     // The Joined cell is a date, and Copy writes what it shows.
     const copied = await app!.evaluate(({ clipboard }) => clipboard.readText());
     expect(copied).toBe('Bob\t25\tFALSE\t6/1/23');
+    // The HTML flavor carries the copy's token: plain text alone pastes as
+    // someone else's text.
+    const copied_html = await app!.evaluate(({ clipboard }) => clipboard.readHTML());
+    expect(copied_html).toContain('data-tv-copy');
 
-    // Paste that text back, as Cmd/Ctrl+V delivers it, carried on the event
+    // Paste that copy back, as Cmd/Ctrl+V delivers it, carried on the event
     // so another run's copy cannot replace it first.
     const before = (await sent_types()).length;
-    await page.evaluate((text) => {
+    await page.evaluate(({ text, html }) => {
         const data = new DataTransfer();
         data.setData('text/plain', text);
+        data.setData('text/html', html);
         window.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true }));
-    }, copied);
+    }, { text: copied, html: copied_html });
     // The paste has run once it lets go of the session it asked for, or once
     // it left an edit, which keeps the session.
     const paste_settled = async () => {

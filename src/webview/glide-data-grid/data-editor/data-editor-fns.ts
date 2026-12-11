@@ -129,7 +129,9 @@ export function unquote(str: string): CopyBuffer {
                         result.push(current);
                         current = [];
                     }
-                } else if (char === `"`) {
+                } else if (char === `"` && index === start) {
+                    // Only a quote that begins a field opens a quoted field;
+                    // one later in the field (an inch mark) is literal text.
                     state = State.inString;
                 }
                 break;

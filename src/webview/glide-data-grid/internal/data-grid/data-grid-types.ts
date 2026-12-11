@@ -305,6 +305,9 @@ export function isRectangleEqual(a: Rectangle | undefined, b: Rectangle | undefi
 
 export type CellActiviationBehavior = "double-click" | "single-click" | "second-click";
 
+/** A literal copied value: `true`, or `"string"` when the cell holds a string. */
+export type LiteralKind = true | "string";
+
 export type ClipboardRowIdentity =
     | { readonly kind: "source"; readonly sourceRow: number }
     | { readonly kind: "pending"; readonly pendingRowId: string };
@@ -335,7 +338,18 @@ export interface BaseGridCell {
         /** Stable row identity for cut provenance across source rebases. */
         readonly rowIdentity?: ClipboardRowIdentity;
         readonly formula?: string;
+        /**
+         * The copied text is the cell's literal value, not markup, so a paste
+         * must not read it as formatting. `"string"` also records that the
+         * cell held a string (not yet used to save the paste as text).
+         */
+        readonly literal?: LiteralKind;
     };
+    /**
+     * The copied text is a literal value, for a cell with no clipboard
+     * identity of its own (see `clipboardData.literal`).
+     */
+    readonly copyLiteral?: LiteralKind;
     readonly activationBehaviorOverride?: CellActiviationBehavior;
 }
 
@@ -516,6 +530,22 @@ export type EditListItem = {
     movedFromRowIdentity?: ClipboardRowIdentity;
     targetRowIdentity?: ClipboardRowIdentity;
     targetSourceColumn?: number;
+    /**
+     * What the pasted value carries from this window's latest copy, verified
+     * by the copy's token, never by its text. Absent for an external paste.
+     */
+    copiedFrom?: PasteOrigin;
+};
+
+/** What a verified internal copy says about a pasted value. */
+export type PasteOrigin = {
+    /** The copied text is a literal value (see `clipboardData.literal`). */
+    readonly literal?: LiteralKind;
+    /** The cell it was copied from, when that is on the destination's worksheet. */
+    readonly cell?: {
+        readonly sourceColumn: number;
+        readonly rowIdentity: ClipboardRowIdentity;
+    };
 };
 
 /**

@@ -47,6 +47,7 @@ import {
     dirty_value_edit_text,
     edit_display_text,
     parse_cell_edit,
+    parse_committed_edit,
     type EditableSourceCell,
     type EditSyntax,
     type ParsedCellEdit,
@@ -178,6 +179,8 @@ export interface CellValueEdit {
     readonly source_row: number;
     readonly source_col: number;
     readonly value: string;
+    /** `value` is literal text, not editor markup (the app's own copy of a plain cell). */
+    readonly literal?: true | 'string';
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
@@ -331,12 +334,20 @@ function plan_value_write(
     persisted_link: CellHyperlink | null,
     persisted_formatting_known: boolean,
     syntax: EditSyntax,
-    edit?: Pick<CellValueEdit, 'source_row' | 'source_col' | 'editOrder' | 'movedFrom'>,
+    edit?: Pick<CellValueEdit, 'source_row' | 'source_col' | 'editOrder' | 'movedFrom' | 'literal'>,
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
+    /**
+     * What the persisted cell holds; undefined when unknown. Only `formula`
+     * decides anything yet: `string` and `other` matter once a copied string
+     * can be saved as text (the follow-up write-as-text flag).
+     */
+    persisted_kind?: 'formula' | 'string' | 'other',
 ): PlannedOverlayWrite {
-    const parsed = typeof input === 'string' ? parse_cell_edit(input, syntax) : input;
+    const parsed = typeof input === 'string'
+        ? parse_committed_edit(input, syntax, edit?.literal ?? false)
+        : input;
     // A pending link change is its own dimension: a text revert must not
     // discard it, and a text commit must carry it forward.
     const link_dimension = before_entry?.link !== undefined
@@ -397,7 +408,14 @@ function plan_value_write(
     // Semantic comparison: retyping a bold cell's own `**markup**`, however
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    if (cell_edits_equal(parsed, persisted_view)) {
+    // A formula and a string of the same text are different values: a
+    // literal `=1+1` (the app's own copy of a string) over the formula `=1+1`
+    // still writes. Typed or other pasted text keeps the text comparison.
+    const kind_changed = syntax === 'markdown'
+        && edit?.literal !== undefined
+        && persisted_kind === 'formula'
+        && !xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs);
+    if (!kind_changed && cell_edits_equal(parsed, persisted_view)) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
@@ -901,7 +919,7 @@ export function use_editing(
             const anchor = syntax === 'markdown' ? options?.anchor_formula : undefined;
             if (anchor !== undefined) {
                 for (const edit of edits) {
-                    const parsed = edit.parsed ?? parse_cell_edit(edit.value, syntax);
+                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
                     if (!xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs)) continue;
                     if (edit.openedValue !== undefined
                         && cell_edits_equal(parsed, parse_cell_edit(edit.openedValue, syntax))) continue;
@@ -923,7 +941,7 @@ export function use_editing(
                 label,
                 additional_history_changes,
                 (edit, before_entry, _before_overlay, persisted) => {
-                    const parsed = edit.parsed ?? parse_cell_edit(edit.value, syntax);
+                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
                     const formula_anchors = anchors_by_edit.get(edit);
                     const persisted_cell = 'persistedCell' in edit
                         ? edit.persistedCell
@@ -992,6 +1010,15 @@ export function use_editing(
                         formula_reference_bases_for(parsed, formula_anchors),
                         formula_anchors,
                         persisted_view,
+                        persisted_cell == null
+                            ? undefined
+                            : persisted_cell.formula !== undefined
+                                ? 'formula'
+                                : persisted_cell.rawType === 'string'
+                                    ? 'string'
+                                    : persisted_cell.rawType === undefined || persisted_cell.rawType === 'empty'
+                                        ? undefined
+                                        : 'other',
                     );
                 },
                 additional_mutations,

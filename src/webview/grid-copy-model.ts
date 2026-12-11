@@ -1,6 +1,9 @@
 import { get_raw_cell_text } from '../cell-display';
+import { rich_text_has_styles, type RichText } from '../cell-content';
+import { cell_edit_base } from '../cell-edit-model';
 import type { RenderedCell } from '../data-source/interface';
 import type { DisplayRowInterval } from '../types';
+import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import type { MergeIndex } from './merge-index';
 
 export function* display_row_indices(
@@ -117,6 +120,43 @@ export function copied_cell_text(cell: RenderedCell, show_formatting: boolean): 
 }
 
 /**
+ * Whether the text Copy writes for a cell is its literal value: a plain string
+ * with no formula and no formatting, pending or loaded. A paste of it must
+ * not read asterisks or underscores in it as Markdown. Formatting is what the
+ * editor treats as rich (see cell_edit_base): runs, or a whole-cell style.
+ */
+export function copied_text_is_literal(
+    cell: RenderedCell | null | undefined,
+    dirty: { readonly value: string; readonly valueRuns?: RichText } | undefined,
+): boolean {
+    if (dirty !== undefined) {
+        // Explicit unstyled runs are how a literal string is kept (see
+        // literal_cell_edit), so they are literal too.
+        return !xlsx_edit_writes_formula(dirty.value, dirty.valueRuns?.runs)
+            && (dirty.valueRuns === undefined || !rich_text_has_styles(dirty.valueRuns));
+    }
+    if (cell == null) return true;
+    if (cell.formula !== undefined) return false;
+    const base = cell_edit_base(cell);
+    return base.rich === undefined || !rich_text_has_styles(base.rich);
+}
+
+/**
+ * How a copied cell's text pastes: `undefined` as editor text, `true` as its
+ * literal text, `"string"` as literal text from a cell that held a string.
+ * The `"string"` marker only records that; saving such a paste as text
+ * (` 123 ` or `00123` rather than a number) is a follow-up.
+ */
+export function copied_literal(
+    cell: RenderedCell | null | undefined,
+    dirty: { readonly value: string; readonly valueRuns?: RichText } | undefined,
+): true | 'string' | undefined {
+    if (!copied_text_is_literal(cell, dirty)) return undefined;
+    if (dirty !== undefined) return dirty.valueRuns !== undefined ? 'string' : true;
+    return cell?.rawType === 'string' ? 'string' : true;
+}
+
+/**
  * Serializes selected display rows and an explicit ordered source-column list to
  * TSV. The source list may be non-contiguous; its order is the clipboard order.
  *
@@ -131,6 +171,8 @@ export function format_selection_tsv(
     merge_index: MergeIndex,
     show_formatting: boolean,
     max_rows: number = DEFAULT_MAX_ROWS,
+    /** Each emitted row's display row and cell texts, as they are joined. */
+    on_row?: (display_row: number, cells: readonly string[]) => void,
 ): TsvResult {
     let non_resident = false;
     const explicit_rows = selection.row_indices;
@@ -167,6 +209,7 @@ export function format_selection_tsv(
             }
             cells.push(copied_cell_text(cell, show_formatting));
         }
+        on_row?.(abs_row, cells);
         lines.push(cells.join('\t'));
     }
 

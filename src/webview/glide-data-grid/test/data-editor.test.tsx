@@ -14,6 +14,7 @@ import {
 import type { CustomCell, EditListItem, SizedGridColumn } from "../internal/data-grid/data-grid-types.js";
 import type { DataEditorRef } from "../data-editor/data-editor.js";
 import { assert } from "../common/support.js";
+import { recordTextCopy } from "../data-editor/copy-paste.js";
 import { vi, type Mock, expect, describe, test, beforeEach, afterEach } from "vitest";
 import type { GridKeyEventArgs } from "../internal/data-grid/event-args.js";
 
@@ -3831,8 +3832,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -3934,8 +3938,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -3961,6 +3968,534 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 movedFrom: [2, 2],
             }),
         ]), "paste");
+    });
+
+    test("a paste of this grid's own copy says which cell each value came from", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: `${col}, ${row}`,
+            displayData: `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 100 },
+                ...(col === 1 ? { literal: true as const } : {}),
+            },
+        });
+        const editSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        fireEvent.keyDown(canvas, { key: "ArrowRight", shiftKey: true });
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        const html = copied.get("text/html")!;
+        expect(html).toContain('data-tv-literal="1"');
+        const pasteHtml = async (payload: string) => {
+            Object.assign(navigator, {
+                clipboard: {
+                    read: vi.fn(async () => [{
+                        types: ["text/html", "text/plain"],
+                        getType: vi.fn(async (type: string) => new Blob(
+                            [type === "text/html" ? payload : copied.get("text/plain")!],
+                            { type },
+                        )),
+                    }]),
+                },
+            });
+            editSpy.mockClear();
+            fireEvent.paste(window);
+            await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        };
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        vi.useRealTimers();
+        await pasteHtml(html);
+        expect(editSpy).toHaveBeenCalledWith([
+            expect.objectContaining({
+                location: [1, 3],
+                copiedFrom: {
+                    literal: true,
+                    cell: { sourceColumn: 1, rowIdentity: { kind: "source", sourceRow: 102 } },
+                },
+            }),
+            expect.objectContaining({
+                location: [2, 3],
+                copiedFrom: { cell: { sourceColumn: 2, rowIdentity: { kind: "source", sourceRow: 102 } } },
+            }),
+        ], "paste");
+
+        // The same HTML from another operation is not this grid's copy.
+        await pasteHtml(html.replace(/data-tv-(operation|copy)="[^"]*"/g, 'data-tv-$1="0000000000000000"'));
+        expect(editSpy.mock.calls[0][0].every((item: EditListItem) => item.copiedFrom === undefined))
+            .toBe(true);
+    });
+
+    test("a copy made while a paste waits for admission does not unvouch for it", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: `${col}, ${row}`,
+            displayData: `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row },
+                // Its formula moves with the paste, not its cached result.
+                ...(col === 1 && row === 2 ? { formula: "=A1" } : {}),
+            },
+        });
+        const editSpy = vi.fn(() => true);
+        let admit!: () => void;
+        const admission = vi.fn(() => new Promise<void>((resolve) => {
+            admit = resolve;
+        }));
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+                onPasteAdmission={admission}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        vi.useRealTimers();
+        // The event's clipboard data is taken now, before admission.
+        fireEvent.paste(window, {
+            clipboardData: {
+                types: ["text/html", "text/plain"],
+                getData: (type: string) => copied.get(type) ?? "",
+            },
+        });
+        await vi.waitFor(() => expect(admission).toHaveBeenCalledOnce());
+        // Another copy lands before the paste is admitted.
+        const recopied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => recopied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(recopied.get("text/html")).toContain("data-tv-operation"));
+        admit();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
+            location: [1, 3],
+            value: expect.objectContaining({ data: "=A2" }),
+            copiedFrom: { cell: { sourceColumn: 1, rowIdentity: { kind: "source", sourceRow: 2 } } },
+        })], "paste");
+    });
+
+    test("a paste of its own copy keeps a bare CR the HTML would lose", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: row === 2 ? "a\rb" : `${col}, ${row}`,
+            displayData: row === 2 ? "a\rb" : `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row },
+            },
+        });
+        const editSpy = vi.fn(() => true);
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-copy"));
+        // A sanitizing clipboard re-serializes the HTML, turning the CR into LF.
+        const html = new DOMParser().parseFromString(copied.get("text/html")!, "text/html").body.innerHTML;
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        vi.useRealTimers();
+        fireEvent.paste(window, {
+            clipboardData: {
+                types: ["text/html", "text/plain"],
+                getData: (type: string) => (type === "text/html" ? html : copied.get(type) ?? ""),
+            },
+        });
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
+            location: [1, 3],
+            value: expect.objectContaining({ data: "a\rb" }),
+        })], "paste");
+    });
+
+    test("plain text alone is an external paste, even when it matches a copy", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: `${col}, ${row}`,
+            displayData: `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row },
+                literal: true as const,
+            },
+        });
+        const editSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        // Another app replaced the HTML; only the same text is left.
+        Object.assign(navigator, {
+            clipboard: { read: undefined, readText: vi.fn(async () => copied.get("text/plain")) },
+        });
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        vi.useRealTimers();
+        fireEvent.paste(window);
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith([
+            expect.not.objectContaining({ copiedFrom: expect.anything() }),
+        ], "paste");
+    });
+
+    test("a cut of a plain cell carries its literal mark to the move", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: col === 1 && row === 2 ? "Budget *draft* v2" : `${col}, ${row}`,
+            displayData: col === 1 && row === 2 ? "Budget *draft* v2" : `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 100 },
+                ...(col === 1 ? { literal: true as const } : {}),
+            },
+        });
+        const editSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        fireEvent.keyDown(canvas, { key: "ArrowRight", shiftKey: true });
+        const copied = new Map<string, string>();
+        fireEvent.cut(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        const html = copied.get("text/html")!;
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
+                }]),
+            },
+        });
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith(expect.arrayContaining([
+            expect.objectContaining({
+                location: [1, 3],
+                value: expect.objectContaining({ data: "Budget *draft* v2" }),
+                movedFrom: [1, 2],
+                copiedFrom: { literal: true },
+            }),
+        ]), "paste");
+    });
+
+    test("a cut of a cell holding a tab still moves", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: col === 1 && row === 2 ? "a\tb" : `${col}, ${row}`,
+            displayData: col === 1 && row === 2 ? "a\tb" : `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 100 },
+            },
+        });
+        const editSpy = vi.fn();
+        const errorSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+                onClipboardPasteError={errorSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        fireEvent.keyDown(canvas, { key: "ArrowRight", shiftKey: true });
+        const copied = new Map<string, string>();
+        fireEvent.cut(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob([copied.get(type)!], { type })),
+                }]),
+            },
+        });
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy.mock.calls.length + errorSpy.mock.calls.length).toBeGreaterThan(0));
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(editSpy).toHaveBeenCalledWith(expect.arrayContaining([
+            expect.objectContaining({
+                location: [1, 3],
+                value: expect.objectContaining({ data: "a\tb" }),
+                movedFrom: [1, 2],
+            }),
+        ]), "paste");
+    });
+
+    test("a copy made while the clipboard is read still vouches for itself", async () => {
+        const editSpy = vi.fn(() => true);
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor {...basicProps} onPaste={true} onCellsEdited={editSpy} />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        Object.assign(navigator, {
+            clipboard: {
+                // The copy lands after the paste read the token, before the
+                // clipboard read returns, and the clipboard is that copy.
+                read: vi.fn(async () => {
+                    const text = "Budget *draft* v2";
+                    const html = recordTextCopy(
+                        text,
+                        "elsewhere",
+                        [[text]],
+                        [{ displayRow: 0 }],
+                        [{ displayColumn: 0 }],
+                        Uint8Array.from([1]),
+                    );
+                    return [{
+                        types: ["text/html", "text/plain"],
+                        getType: vi.fn(async (type: string) =>
+                            new Blob([type === "text/html" ? html : text], { type })),
+                    }];
+                }),
+            },
+        });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
+            location: [1, 3],
+            copiedFrom: { literal: true },
+        })], "paste");
+    });
+
+    test("a cut's HTML beside other plain text cannot clear the cut's source", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: `${col}, ${row}`,
+            displayData: `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 100 },
+            },
+        });
+        const editSpy = vi.fn();
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        fireEvent.keyDown(canvas, { key: "ArrowRight", shiftKey: true });
+        const copied = new Map<string, string>();
+        fireEvent.cut(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? copied.get("text/html")! : "something else"],
+                        { type },
+                    )),
+                }]),
+            },
+        });
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        const [items] = editSpy.mock.calls[0] as unknown as [readonly EditListItem[]];
+        expect(items.every(item => item.movedFrom === undefined && item.location[1] === 3)).toBe(true);
     });
 
     test("a cut pasted back onto its own cell, or onto a cell reading the same, still moves", async () => {
@@ -4011,8 +4546,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4037,8 +4575,8 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([again.get("text/html")!], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob([again.get(type)!], { type })),
                 }]),
             },
         });
@@ -4112,8 +4650,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4181,8 +4722,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });
@@ -4247,8 +4791,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         Object.assign(navigator, {
             clipboard: {
                 read: vi.fn(async () => [{
-                    types: ["text/html"],
-                    getType: vi.fn(async () => new Blob([html], { type: "text/html" })),
+                    types: ["text/html", "text/plain"],
+                    getType: vi.fn(async (type: string) => new Blob(
+                        [type === "text/html" ? html : copied.get("text/plain")!],
+                        { type },
+                    )),
                 }]),
             },
         });

@@ -5,6 +5,8 @@ import {
     type GridCell,
     BooleanEmpty,
     BooleanIndeterminate,
+    type LiteralKind,
+    type PasteOrigin,
 } from "../internal/data-grid/data-grid-types.js";
 import { translate_a1_formula } from "../../../xlsx-formula.js";
 import { MAX_HISTORY_ACTION_CELLS } from "../../../history-limits.js";
@@ -36,9 +38,187 @@ type BasicCellBuffer = {
     format: "string" | "number" | "boolean" | "url";
     clipboardData?: ClipboardCellData;
 };
+/**
+ * This app's mark on a copied cell: the copy operation that wrote it, and
+ * whether its text is a literal value (a plain string, not markup).
+ */
+export interface CopyMark {
+    readonly operationId: string;
+    readonly literal?: LiteralKind;
+}
+
 export type CellBuffer = (StringArrayCellBuffer | BasicCellBuffer) & {
     clipboardData?: ClipboardCellData;
+    copyMark?: CopyMark;
 };
+
+const OPERATION_ID = /^[A-Za-z0-9-]{16,128}$/;
+
+// The last copy or cut any grid in this window wrote. A sheet switch remounts
+// the grid, so this lives at module scope: a paste carrying this token is this
+// window's latest copy; any other payload, or plain text alone, is external.
+let currentClipboardOperation: string | undefined;
+
+/** Start a copy or cut: the token its clipboard payload carries. */
+export function beginClipboardOperation(): string {
+    currentClipboardOperation = globalThis.crypto.randomUUID();
+    currentTextCopy = undefined;
+    return currentClipboardOperation;
+}
+
+/** The token of the latest copy or cut, as a paste reads it when it takes the clipboard. */
+export function currentClipboardOperationId(): string | undefined {
+    return currentClipboardOperation;
+}
+
+/** A copied row's worksheet identity, when it has one. */
+export interface TextCopyRow {
+    readonly displayRow: number;
+    readonly rowIdentity?:
+        | { readonly kind: "source"; readonly sourceRow: number }
+        | { readonly kind: "pending"; readonly pendingRowId: string };
+    /** The workbook row the identity stands at (`location[1]`). */
+    readonly locationRow?: number;
+}
+
+/** A copied column's worksheet identity, when it is a source column. */
+export interface TextCopyColumn {
+    readonly displayColumn: number;
+    readonly sourceColumn?: number;
+}
+
+/**
+ * This window's latest own copy, held in memory: its exact cells, which of
+ * them are literal text or formulas, and where each came from. The clipboard
+ * carries the text and this copy's token; a paste uses the record when both
+ * match, and reads the clipboard's HTML only when it is someone else's.
+ */
+interface CopyRecord {
+    readonly operationId: string;
+    readonly text: string;
+    readonly cells: () => CopyBuffer;
+}
+
+let currentTextCopy: CopyRecord | undefined;
+
+// Platform clipboards may rewrite line endings or add one at the end.
+const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n");
+
+/**
+ * Record a text copy as this window's latest copy, and give the HTML flavor
+ * to write beside `text`: a plain table of the cell texts, as other apps
+ * expect, whose only Table Viewer content is the copy's token.
+ */
+export function recordTextCopy(
+    text: string,
+    source: string,
+    values: readonly (readonly string[])[],
+    rows: readonly TextCopyRow[],
+    columns: readonly TextCopyColumn[],
+    /** Row-major: 0 not literal, 1 literal, 2 a literal string (see LiteralKind). */
+    literal: Uint8Array,
+): string {
+    const operationId = beginClipboardOperation();
+    currentTextCopy = {
+        operationId,
+        text: normalizeLineEndings(text),
+        cells: () => textCopyCells(operationId, source, values, rows, columns, literal),
+    };
+    const lines = [HTML_TABLE_STYLE, `<table data-tv-copy="${operationId}"><tbody>`];
+    for (const row of values) {
+        lines.push("<tr>", ...row.map(cell => `<td>${formatHtmlTextContent(cell)}</td>`), "</tr>");
+    }
+    lines.push("</tbody></table>");
+    return lines.join("");
+}
+
+function textCopyCells(
+    operationId: string,
+    source: string,
+    values: readonly (readonly string[])[],
+    rows: readonly TextCopyRow[],
+    columns: readonly TextCopyColumn[],
+    literal: Uint8Array,
+): CopyBuffer {
+    const width = columns.length;
+    return values.map((row, r) => row.map((value, c) => {
+        const { displayRow, rowIdentity, locationRow } = rows[r] ?? { displayRow: 0 };
+        const { displayColumn, sourceColumn } = columns[c] ?? { displayColumn: c };
+        const kind = literal[r * width + c];
+        return {
+            rawValue: value,
+            formatted: value,
+            format: "string" as const,
+            copyMark: {
+                operationId,
+                ...(kind === 1 ? { literal: true as const } : kind === 2 ? { literal: "string" as const } : {}),
+            },
+            ...(rowIdentity === undefined || locationRow === undefined || sourceColumn === undefined
+                ? {}
+                : {
+                    clipboardData: {
+                        source,
+                        location: [sourceColumn, locationRow] as const,
+                        gridLocation: [displayColumn, displayRow] as const,
+                        rowIdentity,
+                        action: "copy" as const,
+                        operationId,
+                    },
+                }),
+        };
+    }));
+}
+
+/**
+ * Record a copy Glide's own handler made, as the cells it wrote: the HTML
+ * flavor is for other apps, and a parse of it would not give these back
+ * exactly (a bare CR comes back as LF).
+ */
+function recordBufferCopy(operationId: string, text: string, buffer: CopyBuffer): void {
+    if (operationId !== currentClipboardOperation) return;
+    currentTextCopy = {
+        operationId,
+        text: normalizeLineEndings(text),
+        // As a paste of the HTML gave them: scalar values as their text.
+        cells: () => buffer.map(row => row.map(cell => cell.format === "string-array"
+            ? cell
+            : { ...cell, rawValue: cell.rawValue?.toString() ?? "" } as CellBuffer)),
+    };
+}
+
+/**
+ * Clipboard HTML that is not this window's verified copy, as plain cells: an
+ * old or forged token, cut or copy mark, or formula must not vouch for a
+ * paste, clear a cut's source, or carry a formula.
+ */
+export function withoutCopyProvenance(buffer: CopyBuffer): CopyBuffer {
+    return buffer.map(row => row.map(({ clipboardData: _data, copyMark: _mark, ...cell }) => cell as CellBuffer));
+}
+
+/** The cells of the latest own copy, when `operationId` is still its token. */
+export function ownCopyCells(operationId: string): CopyBuffer | undefined {
+    const record = currentTextCopy;
+    return record?.operationId === operationId ? record.cells() : undefined;
+}
+
+/**
+ * The cells of the host's latest text copy, when this clipboard is that copy:
+ * its HTML names the copy's token and its plain text is the copied text.
+ * Anything else is undefined, and pastes as other text does.
+ */
+export function resolveTextCopy(html: string | undefined, text: string | undefined): CopyBuffer | undefined {
+    const record = currentTextCopy;
+    if (record === undefined || html === undefined || text === undefined) return undefined;
+    const token = /<table\b[^>]*\bdata-tv-copy="([A-Za-z0-9-]{16,128})"/.exec(html)?.[1];
+    const pasted = normalizeLineEndings(text);
+    // A clipboard may add a final line ending, or drop the one a copy ends
+    // with (a last row of one empty cell).
+    const matches = pasted === record.text
+        || pasted === `${record.text}\n`
+        || (record.text.endsWith("\n") && pasted === record.text.slice(0, -1));
+    if (token !== record.operationId || !matches) return undefined;
+    return record.cells();
+}
 export type CopyBuffer = CellBuffer[][];
 export type CutSourceIdentity = CopyBuffer;
 
@@ -75,7 +255,7 @@ function validClipboardData(value: ClipboardCellData): boolean {
                     && value.rowIdentity.pendingRowId.length <= 128))
         && (value.action === "copy" || value.action === "cut")
         && typeof value.operationId === "string"
-        && /^[A-Za-z0-9-]{16,128}$/.test(value.operationId)
+        && OPERATION_ID.test(value.operationId)
         && (value.formula === undefined || (
             value.formula.startsWith("=")
             && value.formula.length > 1
@@ -89,12 +269,27 @@ function convertCellToBuffer(
     operationId?: string,
 ): CellBuffer {
     const withClipboardData = <T extends CellBuffer>(buffer: T): T => {
+        const { literal, ...identity } = cell.clipboardData ?? {};
         const clipboardData = cell.clipboardData === undefined
             ? undefined
-            : { ...cell.clipboardData, action, ...(operationId === undefined ? {} : { operationId }) };
-        return clipboardData !== undefined && validClipboardData(clipboardData)
-            ? { ...buffer, clipboardData }
-            : buffer;
+            : {
+                ...identity,
+                action,
+                ...(operationId === undefined ? {} : { operationId }),
+            } as ClipboardCellData;
+        const copyMark: CopyMark | undefined = operationId === undefined
+            ? undefined
+            : {
+                operationId,
+                ...(literal !== undefined
+                    ? { literal }
+                    : cell.copyLiteral !== undefined ? { literal: cell.copyLiteral } : {}),
+            };
+        return {
+            ...buffer,
+            ...(clipboardData !== undefined && validClipboardData(clipboardData) ? { clipboardData } : {}),
+            ...(copyMark === undefined ? {} : { copyMark }),
+        };
     };
     if (cell.copyData !== undefined) {
         return withClipboardData({
@@ -191,13 +386,14 @@ function createBufferFromGridCells(
     const copyBuffer: CopyBuffer = cells.map(row => {
         return row.map((cell, cellIndex) => {
             if (cell.span !== undefined && cell.span[0] !== columnIndexes[cellIndex]) {
+                const { literal: _literal, ...identity } = cell.clipboardData ?? {};
                 const clipboardData = cell.clipboardData === undefined
                     ? undefined
                     : {
-                        ...cell.clipboardData,
+                        ...identity,
                         action,
                         ...(operationId === undefined ? {} : { operationId }),
-                    };
+                    } as ClipboardCellData;
                 return {
                     formatted: "",
                     rawValue: "",
@@ -238,6 +434,15 @@ function createTextBuffer(copyBuffer: CopyBuffer): string {
     return lines.join("\n");
 }
 
+// Cell text keeps its spaces through `white-space`, set once, rather than
+// markup per space: a padded field would otherwise grow many times over.
+const HTML_TABLE_STYLE =
+    `<style type="text/css"><!--br {mso-data-placement:same-cell;} td {white-space:pre-wrap;}--></style>`;
+
+function alternateSpaces(count: number): string {
+    return "&nbsp; ".repeat(count >> 1) + (count % 2 === 1 ? "&nbsp;" : "");
+}
+
 function formatHtmlTextContent(text: string): string {
     // The following formatting for the `html` variable ensures that when pasting,
     // spaces are preserved in both Google Sheets and Excel. This is done by:
@@ -246,9 +451,16 @@ function formatHtmlTextContent(text: string): string {
     //    paste operation
     // 3. Escaping markup first (fork change), so cell text such as `</td><td>` stays text instead of
     //    becoming extra cells when the HTML flavor is pasted.
+    // Importers that ignore CSS (Excel, Word) collapse runs of spaces, so a
+    // run alternates `&nbsp;` with a space and a leading space is `&nbsp;`.
+    // Entities, not elements: the markup stays a few bytes a space.
     return escapeHtmlText(text)
         .replace(/\t/g, "    ")
-        .replace(/ {2,}/g, match => "<span> </span>".repeat(match.length));
+        .replace(/ {2,}/g, run => alternateSpaces(run.length))
+        // A space starting or ending the cell or a line in it, which
+        // importers would otherwise drop. A CR is already `&#13;` here.
+        .replace(/(^|\n|&#13;) /g, "$1&nbsp;")
+        .replace(/ (?=\n|&#13;|$)/g, "&nbsp;");
 }
 
 // The HTML parser rewrites a literal CR (alone or before LF) to LF in both
@@ -271,7 +483,14 @@ function formatHtmlAttributeContent(attrText: string): string {
 
 function clipboardHtmlAttributes(cell: CellBuffer): string {
     const data = cell.clipboardData;
-    if (data === undefined) return "";
+    const mark = cell.copyMark;
+    const markFields = [
+        ...(mark !== undefined && data?.operationId === undefined
+            ? [`data-tv-operation=${formatHtmlAttributeContent(mark.operationId)}`]
+            : []),
+        ...(mark?.literal === undefined ? [] : [`data-tv-literal="${mark.literal === "string" ? "string" : "1"}"`]),
+    ];
+    if (data === undefined) return markFields.length === 0 ? "" : ` ${markFields.join(" ")}`;
     const fields = [
         `data-tv-clipboard="1"`,
         `data-tv-source=${formatHtmlAttributeContent(data.source)}`,
@@ -297,12 +516,15 @@ function clipboardHtmlAttributes(cell: CellBuffer): string {
         fields.push(`data-tv-row-kind="pending"`);
         fields.push(`data-tv-pending-row=${formatHtmlAttributeContent(data.rowIdentity.pendingRowId)}`);
     }
-    return ` ${fields.join(" ")}`;
+    return ` ${[...fields, ...markFields].join(" ")}`;
 }
 
-function createHtmlBuffer(copyBuffer: CopyBuffer): string {
+function createHtmlBuffer(copyBuffer: CopyBuffer, operationId?: string): string {
     const lines: string[] = [];
-    lines.push(`<style type="text/css"><!--br {mso-data-placement:same-cell;}--></style>`, "<table><tbody>");
+    lines.push(
+        HTML_TABLE_STYLE,
+        operationId === undefined ? "<table><tbody>" : `<table data-tv-copy="${operationId}"><tbody>`,
+    );
     for (const row of copyBuffer) {
         lines.push("<tr>");
         for (const cell of row) {
@@ -344,6 +566,11 @@ function createHtmlBuffer(copyBuffer: CopyBuffer): string {
 // - A string directly and the td has a `gdg-raw-value` attribute with the raw value
 // - An anchor tag with a href and the text is the formatted value
 // - An ordered list with each item containing a `gdg-raw-value` attribute with the raw value
+/** The HTML clipboard flavor of a copy buffer, as Glide's own copy writes it. */
+export function copyBufferHtml(copyBuffer: CopyBuffer): string {
+    return createHtmlBuffer(copyBuffer);
+}
+
 export function getCopyBufferContents(
     cells: readonly (readonly GridCell[])[],
     columnIndexes: readonly number[],
@@ -355,10 +582,25 @@ export function getCopyBufferContents(
 } {
     const copyBuffer = createBufferFromGridCells(cells, columnIndexes, action, operationId);
     const textPlain = createTextBuffer(copyBuffer);
-    const textHtml = createHtmlBuffer(copyBuffer);
+    const textHtml = createHtmlBuffer(copyBuffer, operationId);
+    if (operationId !== undefined) recordBufferCopy(operationId, textPlain, copyBuffer);
     return {
         textPlain,
         textHtml,
+    };
+}
+
+// Decoded copy marks (`data-tv-operation`, `data-tv-literal`) are not
+// trusted by a paste: an own copy pastes from its record, and other HTML has
+// its provenance stripped (withoutCopyProvenance). They are still written so
+// the cut's fallback buffer and older readers see the same cells.
+function decodedCopyMark(cell: HTMLTableCellElement): CopyMark | undefined {
+    const operationId = cell.getAttribute("data-tv-operation");
+    if (operationId === null || !OPERATION_ID.test(operationId)) return undefined;
+    const literal = cell.getAttribute("data-tv-literal");
+    return {
+        operationId,
+        ...(literal === "1" ? { literal: true as const } : literal === "string" ? { literal: "string" as const } : {}),
     };
 }
 
@@ -423,6 +665,42 @@ export function resolveCopyBufferValue(
 }
 
 /**
+ * What a pasted value carries from this window's latest copy: whether its
+ * text is a literal value, and, from the same worksheet, the cell it was
+ * copied from. Anything else, including plain text alone or an older copy's
+ * payload, is an external paste and carries nothing.
+ */
+export function verifiedCopyOrigin(
+    cell: CellBuffer,
+    destinationSource: string | undefined,
+    /** The latest copy's token when the paste took the clipboard. */
+    expectedOperationId: string | undefined,
+): PasteOrigin | undefined {
+    const mark = cell.copyMark;
+    if (mark === undefined || expectedOperationId === undefined || mark.operationId !== expectedOperationId) {
+        return undefined;
+    }
+    const metadata = cell.clipboardData;
+    const sameSheetCell = metadata !== undefined
+        && metadata.action === "copy"
+        && metadata.operationId === mark.operationId
+        && destinationSource !== undefined
+        && metadata.source === destinationSource;
+    if (!sameSheetCell && mark.literal === undefined) return undefined;
+    return {
+        ...(mark.literal === undefined ? {} : { literal: mark.literal }),
+        ...(sameSheetCell
+            ? {
+                cell: {
+                    sourceColumn: metadata.location[0],
+                    rowIdentity: metadata.rowIdentity ?? { kind: "source" as const, sourceRow: metadata.location[1] },
+                },
+            }
+            : {}),
+    };
+}
+
+/**
  * Return projected source cells only when the entire payload is one valid cut
  * from the destination's current projection. A copied or cross-sheet payload
  * must never clear cells in this grid.
@@ -441,8 +719,9 @@ export interface CutSourceCell {
 // still matches its own source cells; the move then writes the cut's own
 // cells, not the clipboard's copy of them.
 function cutComparableValue(value: CellBuffer["rawValue"] | CellBuffer["formatted"] | undefined): string | undefined {
+    // The HTML flavor also writes a tab as four spaces.
     return JSON.stringify(value, (_key, item: unknown) =>
-        typeof item === "string" ? item.replace(/\r\n?/g, "\n") : item);
+        typeof item === "string" ? item.replace(/\r\n?/g, "\n").replace(/\t/g, "    ") : item);
 }
 
 export function cutSourceCells(
@@ -583,6 +862,47 @@ function renderedRowGroups(table: Element): Element[][] {
     return groups;
 }
 
+/**
+ * A cell's text as it reads: `textContent`, except that each list item starts
+ * a new line, as a browser renders it. Whitespace between a list's items is
+ * markup indentation and is not rendered.
+ */
+function visibleCellText(cell: Element, explicitBreaks: ReadonlySet<Node>): string {
+    if (cell.querySelector("li") === null) return cell.textContent ?? "";
+    let text = "";
+    // A list ends its line: text after it starts a new one.
+    let breakBeforeText = false;
+    const newLine = () => {
+        if (text !== "" && !text.endsWith("\n")) text += "\n";
+    };
+    const walk = (node: Node): void => {
+        // A `<br>` is a line break of its own, never source whitespace.
+        if (explicitBreaks.has(node)) {
+            if (breakBeforeText) newLine();
+            breakBeforeText = false;
+            text += "\n";
+            return;
+        }
+        if (node.nodeType === Node.TEXT_NODE) {
+            const parent = node.parentNode?.nodeName;
+            const data = (node as Text).data;
+            if (data.trim() === "" && (parent === "OL" || parent === "UL" || breakBeforeText)) return;
+            if (breakBeforeText) newLine();
+            breakBeforeText = false;
+            text += data;
+            return;
+        }
+        if (node.nodeName === "LI") {
+            breakBeforeText = false;
+            newLine();
+        }
+        for (let child = node.firstChild; child !== null; child = child.nextSibling) walk(child);
+        if (node.nodeName === "OL" || node.nodeName === "UL") breakBeforeText = true;
+    };
+    walk(cell);
+    return text;
+}
+
 function decodeCell(el: HTMLTableCellElement): CellBuffer {
     // be careful not to use innerText here as its behavior is not well defined for non DOM attached nodes
     const clone: HTMLTableCellElement = el.cloneNode(true) as HTMLTableCellElement;
@@ -594,15 +914,25 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
     const isAppleNumbers = para?.children.length === 1 && para.children[0].nodeName === "FONT";
 
     const brs = clone.querySelectorAll("br");
+    const explicitBreaks = new Set<Node>();
     for (const br of brs) {
-        br.replaceWith("\n");
+        const lineBreak = clone.ownerDocument.createTextNode("\n");
+        explicitBreaks.add(lineBreak);
+        br.replaceWith(lineBreak);
     }
 
     const attributeValue = clone.getAttribute("gdg-raw-value");
     const formatValue = (clone.getAttribute("gdg-format") ?? "string") as any; // fix me at some point
     const clipboardData = decodedClipboardData(clone);
-    const withClipboardData = clipboardData === undefined ? {} : { clipboardData };
-    if (clone.querySelector("a") !== null) {
+    const copyMark = decodedCopyMark(clone);
+    const withClipboardData = {
+        ...(clipboardData === undefined ? {} : { clipboardData }),
+        ...(copyMark === undefined ? {} : { copyMark }),
+    };
+    // Glide's own copy marks a link cell `gdg-format="url"` and a list cell's
+    // items with `gdg-raw-value`. Ordinary HTML uses links and lists as text,
+    // so only those markers make them a URL or a value array.
+    if (formatValue === "url" && clone.querySelector("a") !== null) {
         return {
             // raw value is the href
             rawValue: clone.querySelector("a")?.getAttribute("href") ?? "",
@@ -611,7 +941,10 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
             ...withClipboardData,
         };
     }
-    if (clone.querySelector("ol") !== null) {
+    if (
+        clone.querySelector("ol") !== null
+        && (formatValue === "string-array" || clone.querySelector("li[gdg-raw-value]") !== null)
+    ) {
         const rawValues = [...clone.querySelectorAll("li")];
         return {
             rawValue: rawValues.map(x => x.getAttribute("gdg-raw-value") ?? ""),
@@ -630,7 +963,7 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
             ...withClipboardData,
         };
     }
-    let textContent = clone.textContent ?? "";
+    let textContent = visibleCellText(clone, explicitBreaks);
     if (isAppleNumbers) {
         // replace any newline not preceded by a newline
         textContent = textContent.replace(/\n(?!\n)/g, "");

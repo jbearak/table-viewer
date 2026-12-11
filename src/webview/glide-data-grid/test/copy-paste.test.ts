@@ -1,6 +1,12 @@
 /* eslint-disable sonarjs/no-duplicate-string */
 import { GridCellKind, type GridCell, BooleanIndeterminate } from "../index.js";
 import {
+    beginClipboardOperation,
+    copyBufferHtml,
+    currentClipboardOperationId,
+    recordTextCopy,
+    resolveTextCopy,
+    verifiedCopyOrigin,
     cutSourceGridLocations,
     copyBufferContainsCut,
     decodeHTML,
@@ -286,9 +292,11 @@ describe("copy-paste", () => {
         const result = getCopyBufferContents(cells, columnIndexes);
 
         expect(result.textPlain).toBe("Display  Hello");
+        // A run of spaces alternates `&nbsp;` and a space; no element per space.
         expect(result.textHtml).toContain(
-            '<td gdg-raw-value="Hello" gdg-format="string">Display<span> </span><span> </span>Hello</td>'
+            '<td gdg-raw-value="Hello" gdg-format="string">Display&nbsp; Hello</td>'
         );
+        expect(result.textHtml).toContain("white-space:pre-wrap");
     });
 
     test("Simple text cell with special chars", () => {
@@ -710,6 +718,37 @@ describe("decodeHTML table structure", () => {
     const texts = (decoded: ReturnType<typeof decodeHTML>) =>
         decoded?.map(row => row.map(cell => cell.rawValue));
 
+    test("ordinary HTML keeps a cell's visible list and link text", () => {
+        const html = `<table>
+            <tr>
+                <td><ol>
+                    <li>Wash</li>
+                    <li>Dry</li>
+                </ol></td>
+                <td>Ready</td>
+            </tr>
+            <tr>
+                <td>Hold until <a href="https://example.com/approval">approval</a> arrives.</td>
+                <td>Pending</td>
+            </tr>
+            <tr>
+                <td>Steps:<ul><li>Cut<ul><li>Fold</li></ul></li><li>Pack</li></ul></td>
+                <td></td>
+            </tr>
+            <tr>
+                <td><ol><li>Wash</li><li>Dry</li></ol>Then store.</td>
+                <td><ul><li>Only</li></ul>
+                </td>
+            </tr>
+        </table>`;
+        expect(decodeHTML(html)).toEqual([
+            [makeCellBuffer("Wash\nDry"), makeCellBuffer("Ready")],
+            [makeCellBuffer("Hold until approval arrives."), makeCellBuffer("Pending")],
+            [makeCellBuffer("Steps:\nCut\nFold\nPack"), blank],
+            [makeCellBuffer("Wash\nDry\nThen store."), makeCellBuffer("Only")],
+        ]);
+    });
+
     test("keeps header and footer rows in rendered order", () => {
         const html = `<table>
             <tfoot><tr><td>Total</td><td>3</td></tr></tfoot>
@@ -890,4 +929,187 @@ test("a cut still matches when the clipboard re-serialized its HTML and lost the
     expect(pasted?.[0][0].rawValue).toBe("first\nsecond");
     expect(cutSourceGridLocations(pasted!, "workbook-1/sheet-1", operationId, expected))
         .toEqual([[0, 0]]);
+});
+
+describe("verifiedCopyOrigin", () => {
+    const copied = (operationId: string, literal: boolean): CellBuffer => decodeHTML(copyBufferHtml([[{
+        formatted: "Budget *draft* v2",
+        rawValue: "Budget *draft* v2",
+        format: "string",
+        clipboardData: {
+            source: "sheet-a",
+            location: [3, 1],
+            gridLocation: [3, 1],
+            rowIdentity: { kind: "source", sourceRow: 1 },
+            action: "copy",
+            operationId,
+        },
+        copyMark: { operationId, ...(literal ? { literal: true as const } : {}) },
+    }]]))![0][0];
+
+    test("names the source cell on its own sheet and only literalness on another", () => {
+        const operationId = beginClipboardOperation();
+        const cell = copied(operationId, true);
+        expect(verifiedCopyOrigin(cell, "sheet-a", operationId)).toEqual({
+            literal: true,
+            cell: { sourceColumn: 3, rowIdentity: { kind: "source", sourceRow: 1 } },
+        });
+        expect(verifiedCopyOrigin(cell, "sheet-b", operationId)).toEqual({ literal: true });
+        expect(verifiedCopyOrigin(copied(operationId, false), "sheet-b", operationId)).toBeUndefined();
+    });
+
+    test("an older copy's payload, or text without a mark, is external", () => {
+        const older = copied(beginClipboardOperation(), true);
+        const current = beginClipboardOperation();
+        expect(verifiedCopyOrigin(older, "sheet-a", current)).toBeUndefined();
+        expect(verifiedCopyOrigin(makeCellBuffer("Budget *draft* v2"), "sheet-a", current)).toBeUndefined();
+    });
+});
+
+test("a cell with no clipboard identity can still mark its copied text literal", () => {
+    const operationId = beginClipboardOperation();
+    const html = getCopyBufferContents([[{
+        kind: GridCellKind.Text,
+        data: "a*b*c",
+        displayData: "a*b*c",
+        allowOverlay: true,
+        copyLiteral: true,
+    }]], [0], "copy", operationId).textHtml;
+    const [[cell]] = decodeHTML(html)!;
+    expect(cell.copyMark).toEqual({ operationId, literal: true });
+    expect(verifiedCopyOrigin(cell, "sheet-a", operationId)).toEqual({ literal: true });
+});
+
+describe("text copy record", () => {
+    const record = (values: string[][]) => {
+        const text = values.map(row => row.join("\t")).join("\n");
+        const html = recordTextCopy(
+            text,
+            "sheet-a",
+            values,
+            values.map((_, row) => ({
+                displayRow: row,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 10 },
+                locationRow: row + 10,
+            })),
+            values[0].map((_, column) => ({ displayColumn: column, sourceColumn: column })),
+            Uint8Array.from(values.flat().map((_, index) => index % 2)),
+        );
+        return { text, html };
+    };
+
+    test("gives back the exact copied cells when the token and the text both match", () => {
+        // A bare CR and a leading quote survive: nothing is parsed from text.
+        const { text, html } = record([["=1+1", "a\rb"], ['"review', "Ready"]]);
+        expect(html).not.toContain("data-tv-raw");
+        // A clipboard may rewrite line endings and add one at the end.
+        const cells = resolveTextCopy(html, `${text.replace(/\n/g, "\r\n")}\r\n`)!;
+        expect(cells.map(row => row.map(cell => cell.rawValue))).toEqual([["=1+1", "a\rb"], ['"review', "Ready"]]);
+        const token = currentClipboardOperationId();
+        expect(cells[0][1].copyMark).toEqual({ operationId: token, literal: true });
+        expect(verifiedCopyOrigin(cells[1][0], "sheet-a", token)).toEqual({
+            cell: { sourceColumn: 0, rowIdentity: { kind: "source", sourceRow: 11 } },
+        });
+    });
+
+    test("matches a copy that ends in a line break when the clipboard adds another", () => {
+        const { text, html } = record([["a"], [""]]);
+        expect(text).toBe("a\n");
+        expect(resolveTextCopy(html, "a\n")).toBeDefined();
+        expect(resolveTextCopy(html, "a\r\n\r\n")).toBeDefined();
+        // Or drops the line ending the copy ends with.
+        expect(resolveTextCopy(html, "a")).toBeDefined();
+        expect(resolveTextCopy(html, "b")).toBeUndefined();
+    });
+
+    test("is not used for other text, another token, or after another copy", () => {
+        const { text, html } = record([["6", "x"]]);
+        expect(resolveTextCopy(html, "6\ty")).toBeUndefined();
+        expect(resolveTextCopy(html.replace(/data-tv-copy="[^"]*"/, 'data-tv-copy="0000000000000000"'), text))
+            .toBeUndefined();
+        expect(resolveTextCopy(undefined, text)).toBeUndefined();
+        beginClipboardOperation();
+        expect(resolveTextCopy(html, text)).toBeUndefined();
+    });
+
+    test("writes an ordinary table for other apps", () => {
+        const { html } = record([["a <b>", "c"]]);
+        expect(decodeHTML(html)?.map(row => row.map(cell => cell.rawValue))).toEqual([["a <b>", "c"]]);
+    });
+});
+
+test("explicit line breaks after a list each count", () => {
+    const html = `<table><tr><td><ol><li>Wash</li><li>Dry</li></ol><br><br>Then store.</td></tr></table>`;
+    expect(decodeHTML(html)?.[0][0].rawValue).toBe("Wash\nDry\n\n\nThen store.");
+});
+
+test("a text copy's HTML stays close to its text size", () => {
+    // 100 x 100 cells of short, typical values: per-cell metadata in the
+    // HTML (tens of bytes a cell) would dwarf text like this.
+    const values = Array.from({ length: 100 }, (_, row) =>
+        Array.from({ length: 100 }, (_, column) => (column % 3 === 0 ? `${row * 100 + column}` : `item ${column}`)));
+    const text = values.map(row => row.join("\t")).join("\n");
+    const html = recordTextCopy(
+        text,
+        "sheet-a",
+        values,
+        values.map((_, row) => ({
+            displayRow: row,
+            rowIdentity: { kind: "source" as const, sourceRow: row },
+            locationRow: row,
+        })),
+        values[0].map((_, column) => ({ displayColumn: column, sourceColumn: column })),
+        new Uint8Array(10_000).fill(1),
+    );
+    expect(html.length).toBeLessThanOrEqual(3 * text.length);
+    // At most a fixed tag overhead per cell, whatever the values.
+    expect(html.length - text.length).toBeLessThanOrEqual(10 * 10_000 + 200);
+});
+
+test("a padded field's HTML grows with its text, not per space", () => {
+    const values = [[`x${" ".repeat(100_000)}y`, "z"]];
+    const text = values[0].join("\t");
+    const html = recordTextCopy(
+        text,
+        "sheet-a",
+        values,
+        [{ displayRow: 0 }],
+        [{ displayColumn: 0 }, { displayColumn: 1 }],
+        new Uint8Array(2),
+    );
+    // `&nbsp;` in a run costs a few bytes a space, never an element.
+    expect(html.length).toBeLessThanOrEqual(6 * text.length);
+    expect(html).not.toMatch(/<span/);
+    // Pasted back as someone else's HTML, the spaces are spaces again.
+    expect(decodeHTML(html)?.[0][0].rawValue).toBe(values[0][0]);
+});
+
+test("a leading space and a run of spaces survive an external paste of the HTML", () => {
+    const html = getCopyBufferContents([[{
+        kind: GridCellKind.Text,
+        data: " a   b",
+        displayData: " a   b",
+        allowOverlay: true,
+    }]], [0]).textHtml;
+    expect(html).toContain(">&nbsp;a&nbsp; &nbsp;b<");
+    expect(decodeHTML(html)?.[0][0].formatted).toBe(" a   b");
+});
+
+test.each([
+    ["a space starting a line", "one\n two", "one\n&nbsp;two"],
+    ["a space ending a line", "one \ntwo", "one&nbsp;\ntwo"],
+    ["trailing padding of even length", "x  ", "x&nbsp;&nbsp;"],
+    ["trailing padding of odd length", "x   ", "x&nbsp; &nbsp;"],
+    ["a space ending a line before CRLF", "a \r\nb", "a&nbsp;&#13;\nb"],
+    ["a space starting a line after CRLF", "a\r\n b", "a&#13;\n&nbsp;b"],
+    ["a space starting a line after a bare CR", "a\r b", "a&#13;&nbsp;b"],
+])("%s is kept for importers that ignore CSS", (_case, text, markup) => {
+    const html = getCopyBufferContents([[{
+        kind: GridCellKind.Text,
+        data: text,
+        displayData: text,
+        allowOverlay: true,
+    }]], [0]).textHtml;
+    expect(html).toContain(`>${markup}<`);
+    expect(decodeHTML(html)?.[0][0].formatted).toBe(text);
 });

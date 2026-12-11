@@ -654,6 +654,53 @@ describe('GridShell cell wrapping', () => {
         expect((grid_mock.props!.rowHeight as (row: number) => number)(1)).toBe(60);
     });
 
+    it('marks a plain Pending Column cell literal for the native Ctrl+C copy', async () => {
+        const pending = create_pending_row_store({ session_id: 'session' });
+        const before = pending.snapshot();
+        pending.stage_replace('session', before, {
+            ...before,
+            columnLayout: {
+                columns: [
+                    { kind: 'source', sourceColumn: 0 },
+                    { kind: 'pending', pendingColumnId: 'c1' },
+                    { kind: 'pending', pendingColumnId: 'c2' },
+                    { kind: 'source', sourceColumn: 1 },
+                    { kind: 'source', sourceColumn: 2 },
+                ],
+                removedSourceColumns: [],
+                discardedPendingColumns: [],
+            },
+            pendingColumns: [{
+                id: 'c1',
+                header: 'New column',
+                cells: { 's:0': { value: 'a*b*c' } },
+                format: { kind: 'none' },
+                createdOrder: 1,
+            }, {
+                id: 'c2',
+                header: 'Styled column',
+                cells: {
+                    's:0': { value: 'abc', valueRuns: { runs: [{ text: 'abc', style: { bold: true } }] } },
+                },
+                format: { kind: 'none' },
+                createdOrder: 2,
+            }],
+        })!.commit();
+        await render_grid(props({
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            edit_session_id: 'session',
+            pending_row_store: pending,
+        }));
+        const content = grid_mock.props!.getCellContent as (
+            location: [number, number],
+        ) => { copyLiteral?: true };
+        expect(content([1, 0]).copyLiteral).toBe(true);
+        // Formatted text is not literal.
+        expect(content([2, 0]).copyLiteral).toBeUndefined();
+    });
+
     it('uses the retargeted pending formula for editing and clipboard metadata', async () => {
         const pending = create_pending_row_store({ session_id: 'session' });
         pending.append_rows('session', ['pending-row-1'], {
