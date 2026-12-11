@@ -33,6 +33,11 @@ export interface LineIndex {
      * field back that way, changing a row nobody edited.
      */
     textAfterClosingQuote: boolean;
+    /**
+     * Bytes in the longest field, quotes included. One quote that never
+     * closes makes the rest of the file a single field.
+     */
+    longestFieldBytes: number;
 }
 
 /**
@@ -82,6 +87,9 @@ export function build_line_index(
     // A quoted field just closed: only a delimiter or a line end may follow.
     let after_close = false;
     let text_after_close = false;
+    // Where the current field's bytes begin, and the longest field so far.
+    let field_begin = 0;
+    let longest_field = 0;
     for (let i = 0; i < buf.length; i++) {
         const b = buf[i];
         if (after_close) {
@@ -107,9 +115,12 @@ export function build_line_index(
         if (b === delimiter) {
             fields++;
             field_start = true;
+            if (i - field_begin > longest_field) longest_field = i - field_begin;
+            field_begin = i + 1;
             continue;
         }
         if (b === LF || b === CR) {
+            if (i - field_begin > longest_field) longest_field = i - field_begin;
             let next = i + 1;
             if (b === CR && next < buf.length && buf[next] === LF) next++;
             // The row that just ended contributes its field count here; the next
@@ -122,11 +133,13 @@ export function build_line_index(
                 row_count++;
             }
             i = next - 1;
+            field_begin = next;
             field_start = true;
             continue;
         }
         field_start = false;
     }
+    if (buf.length - field_begin > longest_field) longest_field = buf.length - field_begin;
     // No trailing newline: the final row never hit a boundary, so flush its count.
     if (field_counts.length < Math.min(row_count, retain_rows)) field_counts.push(fields);
 
@@ -150,6 +163,7 @@ export function build_line_index(
         fieldCountOf: (r) => counts[retained(r, counts.length)],
         endsInsideQuotedField: in_quotes,
         textAfterClosingQuote: text_after_close,
+        longestFieldBytes: longest_field,
     };
 }
 

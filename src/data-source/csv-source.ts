@@ -8,7 +8,7 @@ import type {
     WorkbookMeta,
 } from './interface';
 import { build_line_index, build_line_map, split_csv_rows, type LineIndex } from './line-index';
-import { MAX_CSV_COLUMNS } from '../spreadsheet-safety';
+import { MAX_CSV_COLUMNS, MAX_CSV_FIELD_BYTES } from '../spreadsheet-safety';
 
 /**
  * DataSource backed by a UTF-8 CSV/TSV byte buffer.
@@ -108,6 +108,12 @@ export class CsvDataSource implements DataSource {
         // Only the rows that can be shown (plus a possible header row) are
         // indexed; the rest are just counted for the truncation banner.
         this.index = build_line_index(this.buf, delimiter.charCodeAt(0), max_rows + 1);
+        if (this.index.longestFieldBytes > MAX_CSV_FIELD_BYTES) {
+            throw new Error(
+                `File has a cell too long to open safely (max ${MAX_CSV_FIELD_BYTES / (1024 * 1024)} MiB in one cell). `
+                + 'A quote that never closes makes the rest of the file one cell.',
+            );
+        }
         this.endsInsideQuotedField = this.index.endsInsideQuotedField;
         this.textAfterClosingQuote = this.index.textAfterClosingQuote;
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { CsvDataSource } from '../data-source/csv-source';
-import { MAX_CSV_COLUMNS } from '../spreadsheet-safety';
+import { MAX_CSV_COLUMNS, MAX_CSV_FIELD_BYTES } from '../spreadsheet-safety';
 import { serialize_csv } from '../serialize-csv';
 import { transformed_window } from '../table-transform';
 import type { CellData } from '../types';
@@ -81,6 +81,20 @@ describe('CsvDataSource', () => {
                 ['multi\nline', null],
                 ['5', '7'],
             ]);
+    });
+    it('refuses a file with one cell too long to show, such as a quote that never closes', () => {
+        // The grid holds a field's whole text in one cell: a stray quote that
+        // swallowed the rest of a 170 MB file stalled the window for minutes.
+        const long = 'x'.repeat(MAX_CSV_FIELD_BYTES - 2);
+        const opens = new CsvDataSource(enc(`id,note\n1,"${long}"\n`), ',', 10000, { firstRowIsHeader: true });
+        expect(opens.read_rows(0, 0, 1).rows[0][1]?.raw).toBe(long);
+        expect(() => new CsvDataSource(enc(`id,note\n1,ok\n2,"${long}x\n3,ok\n`), ',', 10000))
+            .toThrow(/a cell too long to open safely \(max 8 MiB in one cell\)/);
+        // A one-line file, the header included, and a TSV.
+        expect(() => new CsvDataSource(enc(`${long}xyz`), ',', 10000, { firstRowIsHeader: true }))
+            .toThrow(/too long to open safely/);
+        expect(() => new CsvDataSource(enc(`a\t${long}xyz\r\nb\tc`), '\t', 10000))
+            .toThrow(/too long to open safely/);
     });
     it('reads indexed rows with order, duplicates, padding, headers, and CSV parity', () => {
         const ds = new CsvDataSource(enc(

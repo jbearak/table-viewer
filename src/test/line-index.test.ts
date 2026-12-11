@@ -68,6 +68,11 @@ describe('build_line_index', () => {
         expect(idx.rowCount).toBe(2);
         expect(idx.offsetOf(1)).toBe('a,b\n'.length);
     });
+    it('measures the longest field in bytes, quotes included', () => {
+        expect(build_line_index(enc('ab,cde\r\nf,"g,h\ni"\nj')).longestFieldBytes).toBe('"g,h\ni"'.length);
+        expect(build_line_index(enc('a,b\n"open')).longestFieldBytes).toBe('"open'.length);
+        expect(build_line_index(enc('')).longestFieldBytes).toBe(0);
+    });
     it('honours the delimiter for field-start detection (TSV)', () => {
         // Tab-delimited: the `"` after the tab starts a quoted field, so its
         // embedded newline must not split the row. With the comma default this

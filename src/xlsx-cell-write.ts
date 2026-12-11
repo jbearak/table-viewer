@@ -1560,6 +1560,43 @@ export function worksheet_value_metadata_cells(
     return found;
 }
 
+/**
+ * Which requested cells hold text with formatted runs (`<r>`) or a phonetic
+ * reading (`<rPh>`), which the writer can't carry: it writes a cell's text
+ * plain. Inline strings are answered here; a shared string's index is
+ * returned for the caller to look up in the shared strings part.
+ */
+export function worksheet_rich_string_cells(
+    source: Uint8Array | string,
+    coordinates: Iterable<{ readonly row: number; readonly col: number }>,
+): { readonly inline: Set<string>; readonly shared: Map<string, number> } {
+    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
+    const wanted = new Set<string>();
+    for (const { row, col } of coordinates) wanted.add(`${row}:${col}`);
+    const inline = new Set<string>();
+    const shared = new Map<string, number>();
+    const sheet_data = scan_worksheet_structure(xml).sheet_data;
+    if (!sheet_data || wanted.size === 0) return { inline, shared };
+    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        capture_cell: (row, col) => wanted.has(`${row}:${col}`),
+        on_cell: (row, col, cell) => {
+            const key = `${row}:${col}`;
+            const type = get_attr(opening_tag_text(xml, cell), 't');
+            if (type === 'inlineStr') {
+                const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
+                if (is !== null && (find_first_element(xml, 'r', is.inner_start, is.inner_end) !== null
+                    || find_first_element(xml, 'rPh', is.inner_start, is.inner_end) !== null)) inline.add(key);
+            } else if (type === 's') {
+                const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+                if (v === null) return;
+                const text = decode_xml(Buffer.from(xml.subarray(v.inner_start, v.inner_end)).toString('utf8')).trim();
+                if (/^\d+$/.test(text)) shared.set(key, Number(text));
+            }
+        },
+    });
+    return { inline, shared };
+}
+
 /** One pending splice: replace `[start, end)` with `text`. */
 interface Splice { start: number; end: number; text: string }
 
