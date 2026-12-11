@@ -1281,10 +1281,16 @@ function unquoted_3d_prefix_at(
     formula: string,
     offset: number,
 ): { readonly first: string; readonly last: string; readonly end: number } | undefined {
-    if (!/[A-Za-z_\\]/.test(formula[offset] ?? '')) return undefined;
-    let index = offset + 1;
-    while (index < formula.length && (identifier_character(formula[index]) || formula[index] === '\\')) {
-        index += 1;
+    // Unquoted names start with any letter, as in `sheet_prefix_at`:
+    // `Übersicht:Abschluss!B2`.
+    const first = formula.codePointAt(offset);
+    if (first === undefined || !/[\p{L}_\\]/u.test(String.fromCodePoint(first))) return undefined;
+    let index = offset + String.fromCodePoint(first).length;
+    while (index < formula.length) {
+        const code_point = formula.codePointAt(index)!;
+        const char = String.fromCodePoint(code_point);
+        if (char !== '\\' && !identifier_character(char)) break;
+        index += char.length;
     }
     if (formula[index] !== ':') return undefined;
     const last = sheet_qualifier_at(formula, index + 1);

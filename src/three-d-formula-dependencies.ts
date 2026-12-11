@@ -24,8 +24,17 @@ export function collect_3d_formula_dependencies(
 ): void {
     if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) return;
     const references = workbook_3d_formula_references(formula, sheet_index, sheet_names);
+    const ranges = references.filter((reference) =>
+        reference.firstRow !== reference.lastRow
+        || reference.firstColumn !== reference.lastColumn).length;
+    // A formula past either cap could never be admitted. Skipped, it takes
+    // no room from a later one that could.
+    if (
+        budget.collected_3d_references + references.length > MAX_WORKBOOK_FORMULA_REFERENCES
+        || budget.collected_3d_ranges + ranges > MAX_WORKBOOK_FORMULA_RANGES
+    ) return;
     budget.collected_3d_references += references.length;
-    if (budget.collected_3d_references > MAX_WORKBOOK_FORMULA_REFERENCES) return;
+    budget.collected_3d_ranges += ranges;
     for (const reference of references) {
         out.push(
             row,

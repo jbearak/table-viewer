@@ -311,6 +311,12 @@ describe('workbook_3d_formula_references', () => {
             .toEqual([[0, 1, 1], [1, 1, 1], [2, 1, 1]]);
     });
 
+    it('reads a span between worksheets named with letters outside ASCII', () => {
+        const named = ['Übersicht', 'Mitte', 'Abschluss', '売上'];
+        expect(workbook_3d_formula_references('=SUM(Übersicht:Abschluss!B2)', 3, named)
+            .map(({ sourceSheetIndex }) => sourceSheetIndex)).toEqual([0, 1, 2]);
+    });
+
     it('covers every worksheet when an end of the span is not one of them', () => {
         expect(read('=SUM(Sales:Missing!B2)').map(([sheet]) => sheet)).toEqual([0, 1, 2, 3]);
     });
