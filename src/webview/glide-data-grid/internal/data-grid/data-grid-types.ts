@@ -522,18 +522,21 @@ export type EditListItem = {
     targetRowIdentity?: ClipboardRowIdentity;
     targetSourceColumn?: number;
     /**
-     * The cell a pasted value was copied from, when the paste is this grid's
-     * own copy (verified by its operation, not by its text).
+     * What the pasted value carries from this window's latest copy, verified
+     * by the copy's token, never by its text. Absent for an external paste.
      */
     copiedFrom?: PasteOrigin;
 };
 
-/** Where a verified internal copy took a pasted value from. */
+/** What a verified internal copy says about a pasted value. */
 export type PasteOrigin = {
-    readonly sourceColumn: number;
-    readonly rowIdentity: ClipboardRowIdentity;
     /** The copied text is a literal value (see `clipboardData.literal`). */
     readonly literal?: true;
+    /** The cell it was copied from, when that is on the destination's worksheet. */
+    readonly cell?: {
+        readonly sourceColumn: number;
+        readonly rowIdentity: ClipboardRowIdentity;
+    };
 };
 
 /**

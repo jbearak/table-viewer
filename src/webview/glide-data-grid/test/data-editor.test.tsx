@@ -4030,14 +4030,13 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
             expect.objectContaining({
                 location: [1, 3],
                 copiedFrom: {
-                    sourceColumn: 1,
-                    rowIdentity: { kind: "source", sourceRow: 102 },
                     literal: true,
+                    cell: { sourceColumn: 1, rowIdentity: { kind: "source", sourceRow: 102 } },
                 },
             }),
             expect.objectContaining({
                 location: [2, 3],
-                copiedFrom: { sourceColumn: 2, rowIdentity: { kind: "source", sourceRow: 102 } },
+                copiedFrom: { cell: { sourceColumn: 2, rowIdentity: { kind: "source", sourceRow: 102 } } },
             }),
         ], "paste");
 
@@ -4047,7 +4046,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
             .toBe(true);
     });
 
-    test("a plain-text paste the host recognizes as its own copy says where it came from", async () => {
+    test("plain text alone is an external paste, even when it matches a copy", async () => {
         const source = "workbook-1/sheet-1/projection-1";
         const cell = ([col, row]: Item): GridCell => ({
             kind: GridCellKind.Text,
@@ -4059,25 +4058,10 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 location: [col, row] as const,
                 gridLocation: [col, row] as const,
                 rowIdentity: { kind: "source" as const, sourceRow: row },
+                literal: true as const,
             },
         });
         const editSpy = vi.fn();
-        const resolve = vi.fn((text: string) => text === "Budget *draft* v2"
-            ? [[{
-                rawValue: text,
-                formatted: text,
-                format: "string" as const,
-                clipboardData: {
-                    source,
-                    location: [1, 0] as const,
-                    gridLocation: [1, 0] as const,
-                    rowIdentity: { kind: "source" as const, sourceRow: 0 },
-                    literal: true as const,
-                    action: "copy" as const,
-                    operationId: "host-copy-0000000001",
-                },
-            }]]
-            : undefined);
         vi.useFakeTimers();
         render(
             <EventedDataEditor
@@ -4085,7 +4069,6 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 getCellContent={cell}
                 onPaste={true}
                 onCellsEdited={editSpy}
-                resolvePlainTextPaste={resolve}
             />,
             { wrapper: Context }
         );
@@ -4094,26 +4077,30 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
         sendClick(canvas, {
             clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        // Another app replaced the HTML; only the same text is left.
+        Object.assign(navigator, {
+            clipboard: { read: undefined, readText: vi.fn(async () => copied.get("text/plain")) },
+        });
+        sendClick(canvas, {
+            clientX: 300,
             clientY: 36 + 32 * 3 + 16,
         });
         vi.useRealTimers();
-        const pasteText = async (text: string) => {
-            Object.assign(navigator, {
-                clipboard: { read: undefined, readText: vi.fn(async () => text) },
-            });
-            editSpy.mockClear();
-            fireEvent.paste(window);
-            await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
-        };
-        await pasteText("Budget *draft* v2");
-        expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
-            location: [1, 3],
-            value: expect.objectContaining({ data: "Budget *draft* v2" }),
-            copiedFrom: { sourceColumn: 1, rowIdentity: { kind: "source", sourceRow: 0 }, literal: true },
-        })], "paste");
-
-        await pasteText("Budget *final* v2");
-        expect(editSpy.mock.calls[0][0][0].copiedFrom).toBeUndefined();
+        fireEvent.paste(window);
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith([
+            expect.not.objectContaining({ copiedFrom: expect.anything() }),
+        ], "paste");
     });
 
     test("a cut pasted back onto its own cell, or onto a cell reading the same, still moves", async () => {

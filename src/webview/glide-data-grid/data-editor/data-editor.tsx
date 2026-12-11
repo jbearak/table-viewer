@@ -68,6 +68,7 @@ import {
     getCopyBufferContents,
     resolveCopyBufferValue,
     verifiedCopyOrigin,
+    beginClipboardOperation,
     type ClipboardAction,
     type CopyBuffer,
     type CutSourceIdentity,
@@ -239,12 +240,6 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
     /** Stable worksheet identity used to validate a cut before a trailing row exists. */
     readonly clipboardSource?: string;
     readonly clipboardProjectionGeneration?: number;
-    /**
-     * Fork addition: a plain-text paste the host recognizes as its own text
-     * copy, returned as that copy's buffer with each cell's clipboard identity.
-     * The host matched the text, so its cells count as a verified copy.
-     */
-    readonly resolvePlainTextPaste?: (text: string) => CopyBuffer | undefined;
     /**
      * Fork addition: merged cell ranges in cell coordinates (x = column,
      * y = row, width = column span, height = row span). Each range renders as
@@ -921,7 +916,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         cutValidationKey,
         clipboardSource,
         clipboardProjectionGeneration,
-        resolvePlainTextPaste,
         copyHeaders = false,
         freezeColumns = 0,
         cellActivationBehavior = "second-click",
@@ -3894,17 +3888,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     return;
                 }
 
-                // Fork addition: the host's own text copy carries no HTML, so
-                // it says which cells the text came from.
-                let hostTextCopy = false;
-                if (data === undefined && text !== undefined && resolvePlainTextPaste !== undefined) {
-                    const resolved = resolvePlainTextPaste(text);
-                    if (resolved !== undefined) {
-                        data = resolved;
-                        hostTextCopy = true;
-                    }
-                }
-
                 const [targetCol, targetRow] = target;
                 const destinationClipboard = getMangledCellContent(target).clipboardData;
                 const targets_trailing_row = showTrailingBlankRow
@@ -4052,14 +4035,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                             if (newVal !== undefined) {
                                 const target = cellData.clipboardData;
                                 const copiedFrom = cutSources === undefined
-                                    ? verifiedCopyOrigin(
-                                        dataItem,
-                                        target ?? (destinationSource === undefined
-                                            ? undefined
-                                            : { source: destinationSource }),
-                                        pendingClipboardOperationIdRef.current,
-                                        hostTextCopy,
-                                    )
+                                    ? verifiedCopyOrigin(dataItem, target?.source ?? destinationSource)
                                     : undefined;
                                 editList.push({
                                     ...newVal,
@@ -4169,7 +4145,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             pasteTopologyKey,
             clipboardSource,
             clipboardProjectionGeneration,
-            resolvePlainTextPaste,
             onClipboardPasteError,
             rowMarkerOffset,
             rows,
@@ -4318,7 +4293,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     onCopyRowsLimited?.({ action, selected: selectedRows.length, copied: 0 });
                     return;
                 }
-                operationId = globalThis.crypto.randomUUID();
+                operationId = beginClipboardOperation();
                 pendingClipboardOperationIdRef.current = operationId;
                 pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
                 pendingCutCellsRef.current = undefined;

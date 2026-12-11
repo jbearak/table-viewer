@@ -1,6 +1,9 @@
 /* eslint-disable sonarjs/no-duplicate-string */
 import { GridCellKind, type GridCell, BooleanIndeterminate } from "../index.js";
 import {
+    beginClipboardOperation,
+    copyBufferHtml,
+    verifiedCopyOrigin,
     cutSourceGridLocations,
     copyBufferContainsCut,
     decodeHTML,
@@ -727,11 +730,17 @@ describe("decodeHTML table structure", () => {
                 <td>Steps:<ul><li>Cut<ul><li>Fold</li></ul></li><li>Pack</li></ul></td>
                 <td></td>
             </tr>
+            <tr>
+                <td><ol><li>Wash</li><li>Dry</li></ol>Then store.</td>
+                <td><ul><li>Only</li></ul>
+                </td>
+            </tr>
         </table>`;
         expect(decodeHTML(html)).toEqual([
             [makeCellBuffer("Wash\nDry"), makeCellBuffer("Ready")],
             [makeCellBuffer("Hold until approval arrives."), makeCellBuffer("Pending")],
             [makeCellBuffer("Steps:\nCut\nFold\nPack"), blank],
+            [makeCellBuffer("Wash\nDry\nThen store."), makeCellBuffer("Only")],
         ]);
     });
 
@@ -915,4 +924,39 @@ test("a cut still matches when the clipboard re-serialized its HTML and lost the
     expect(pasted?.[0][0].rawValue).toBe("first\nsecond");
     expect(cutSourceGridLocations(pasted!, "workbook-1/sheet-1", operationId, expected))
         .toEqual([[0, 0]]);
+});
+
+describe("verifiedCopyOrigin", () => {
+    const copied = (operationId: string, literal: boolean): CellBuffer => decodeHTML(copyBufferHtml([[{
+        formatted: "Budget *draft* v2",
+        rawValue: "Budget *draft* v2",
+        format: "string",
+        clipboardData: {
+            source: "sheet-a",
+            location: [3, 1],
+            gridLocation: [3, 1],
+            rowIdentity: { kind: "source", sourceRow: 1 },
+            action: "copy",
+            operationId,
+        },
+        copyMark: { operationId, ...(literal ? { literal: true as const } : {}) },
+    }]]))![0][0];
+
+    test("names the source cell on its own sheet and only literalness on another", () => {
+        const operationId = beginClipboardOperation();
+        const cell = copied(operationId, true);
+        expect(verifiedCopyOrigin(cell, "sheet-a")).toEqual({
+            literal: true,
+            cell: { sourceColumn: 3, rowIdentity: { kind: "source", sourceRow: 1 } },
+        });
+        expect(verifiedCopyOrigin(cell, "sheet-b")).toEqual({ literal: true });
+        expect(verifiedCopyOrigin(copied(operationId, false), "sheet-b")).toBeUndefined();
+    });
+
+    test("an older copy's payload, or text without a mark, is external", () => {
+        const older = copied(beginClipboardOperation(), true);
+        beginClipboardOperation();
+        expect(verifiedCopyOrigin(older, "sheet-a")).toBeUndefined();
+        expect(verifiedCopyOrigin(makeCellBuffer("Budget *draft* v2"), "sheet-a")).toBeUndefined();
+    });
 });

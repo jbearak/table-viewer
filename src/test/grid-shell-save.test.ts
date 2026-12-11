@@ -34,22 +34,15 @@ const grid_mock = vi.hoisted(() => ({
                 value: { kind: string; data: string };
                 movedFrom?: [number, number];
                 copiedFrom?: {
-                    sourceColumn: number;
-                    rowIdentity: { kind: 'source'; sourceRow: number };
                     literal?: true;
+                    cell?: {
+                        sourceColumn: number;
+                        rowIdentity: { kind: 'source'; sourceRow: number };
+                    };
                 };
             }[],
             source: string,
         ) => boolean | 'refused' | void;
-        resolvePlainTextPaste?: (text: string) => readonly (readonly {
-            rawValue: unknown;
-            clipboardData?: {
-                location: readonly [number, number];
-                rowIdentity?: unknown;
-                literal?: true;
-                action: string;
-            };
-        }[])[] | undefined;
         onGridSelectionChange?: (selection: unknown) => void;
         onKeyDown?: (args: Record<string, unknown>) => void;
         getCellContent?: (cell: [number, number]) => {
@@ -182,6 +175,8 @@ vi.mock('../webview/use-row-loader', () => ({
         // An editor mounted on a cell pins that cell's row while it is open.
         pin_rows: () => Symbol('pin'),
         unpin_rows: vi.fn(),
+        trim_rows: vi.fn(),
+        ensure_rows_loaded: async () => true,
         // Rows are looked up by display row but their *contents* are addressed by
         // source row, exactly as the real loader does: the host ships each page's
         // sourceRows alongside its rows, and a permuted view reorders the rows
@@ -1660,7 +1655,7 @@ describe('GridShell paste of the text Copy wrote', () => {
     const DATE_RAW = '2023-06-01T00:00:00.000Z';
     // The paste of this grid's own copy of A1, as Glide reports it once the
     // copy is verified (see verifiedCopyOrigin).
-    const OWN_COPY = { sourceColumn: 0, rowIdentity: { kind: 'source' as const, sourceRow: 0 } };
+    const OWN_COPY = { cell: { sourceColumn: 0, rowIdentity: { kind: 'source' as const, sourceRow: 0 } } };
     // `null`: text from anywhere else.
     const paste = async (data: string, copiedFrom: typeof OWN_COPY | null = OWN_COPY) => {
         await act(async () => {
@@ -1749,21 +1744,26 @@ describe('GridShell paste of the text Copy wrote', () => {
 
     it('writes a copy of another cell that shows the same text', async () => {
         const { edit_session } = await render_date_cell();
-        await paste('6/1/23', { sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 1 } });
+        await paste('6/1/23', { cell: { sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 1 } } });
         expect(edit_session!.get('0:0')).toMatchObject({ value: '6/1/23', base: DATE_RAW });
     });
 
-    it('recognizes its own text copy pasted back onto the copied cells', async () => {
-        const write_text = vi.fn(async (_text: string) => {});
+    it('marks its own copy so pasting the row back changes nothing', async () => {
+        // A formula showing 6, a cell starting with a quote, and plain text:
+        // the plain-text reader would merge the last two.
+        const write = vi.fn(async (_items: readonly { items: Record<string, Blob> }[]) => {});
+        vi.stubGlobal('ClipboardItem', class {
+            constructor(readonly items: Record<string, Blob>) {}
+        });
         Object.defineProperty(navigator, 'clipboard', {
             configurable: true,
-            value: { writeText: write_text },
+            value: { writeText: vi.fn(async () => {}), write },
         });
-        grid_mock.text_for_source_row = () => ['6', 'Budget *draft* v2', ''];
-        grid_mock.formula_for_source_cell = (_row, column) => (column === 0 ? '=C1*2' : undefined);
+        grid_mock.text_for_source_row = () => ['6', '"review', 'Ready'];
+        grid_mock.formula_for_source_cell = (_row, column) => (column === 0 ? '=B1*2' : undefined);
         const grid_actions_ref = React.createRef<GridActionsHandle | null>() as
             React.MutableRefObject<GridActionsHandle | null>;
-        await render_grid(
+        const { edit_session } = await render_grid(
             { visible_to_source: [0, 1, 2], source_to_visible: [0, 1, 2], hidden_count: 0 },
             { edit_syntax: 'markdown', show_formatting: true, grid_actions_ref } as never,
         );
@@ -1771,7 +1771,7 @@ describe('GridShell paste of the text Copy wrote', () => {
             grid_mock.props!.onGridSelectionChange!({
                 current: {
                     cell: [0, 0],
-                    range: { x: 0, y: 0, width: 2, height: 1 },
+                    range: { x: 0, y: 0, width: 3, height: 1 },
                     rangeStack: [],
                 },
                 columns: CompactSelection.empty(),
@@ -1779,36 +1779,65 @@ describe('GridShell paste of the text Copy wrote', () => {
             });
         });
         await act(async () => grid_actions_ref.current!.copy_selection());
-        expect(write_text).toHaveBeenCalledWith('6\tBudget *draft* v2');
-        const buffer = grid_mock.props!.resolvePlainTextPaste!('6\tBudget *draft* v2');
-        expect(buffer?.map((row) => row.map((cell) => [cell.rawValue, cell.clipboardData]))).toEqual([[
-            ['6', expect.objectContaining({
-                location: [0, 0],
-                rowIdentity: { kind: 'source', sourceRow: 0 },
-                action: 'copy',
-            })],
-            ['Budget *draft* v2', expect.objectContaining({
-                location: [1, 0],
-                rowIdentity: { kind: 'source', sourceRow: 0 },
-                literal: true,
-                action: 'copy',
-            })],
-        ]]);
-        // The formula is not a literal value.
-        expect(buffer![0][0].clipboardData!.literal).toBeUndefined();
-        // Only the copied text is the copy: a trailing line break, or any
-        // other change, makes it someone else's text.
-        expect(grid_mock.props!.resolvePlainTextPaste!('6\tBudget *draft* v2\r\n')).toBeUndefined();
-        expect(grid_mock.props!.resolvePlainTextPaste!('6\tBudget draft v2')).toBeUndefined();
+        await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+        const item = write.mock.calls[0][0][0];
+        expect(await item.items['text/plain'].text()).toBe('6\t"review\tReady');
+        // The module the shell loaded, which holds the current copy's token.
+        const { decodeHTML, verifiedCopyOrigin } = await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const pasted = decodeHTML(await item.items['text/html'].text())!;
+        expect(pasted[0].map((cell) => cell.rawValue)).toEqual(['6', '"review', 'Ready']);
+        const origins = pasted[0].map((cell) => verifiedCopyOrigin(cell, 'Sheet1-source'));
+        // Another worksheet learns only which values are literal text.
+        expect(origins).toEqual([undefined, { literal: true }, { literal: true }]);
+        const source = (grid_mock.props!.getCellContent as unknown as (
+            cell: [number, number],
+        ) => { clipboardData?: { source: string } })([0, 0]).clipboardData!.source;
+        const items = pasted[0].map((cell, column) => ({
+            location: [column, 0] as [number, number],
+            value: { kind: 'text', data: String(cell.rawValue) },
+            copiedFrom: verifiedCopyOrigin(cell, source) as never,
+        }));
+        expect(items[0].copiedFrom).toEqual({
+            cell: { sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 0 } },
+        });
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!(items, 'paste');
+        });
+        expect(edit_session!.snapshot().size).toBe(0);
+    });
+});
+
+describe('GridShell copy with headers', () => {
+    it('marks the header and the plain cells as literal text', async () => {
+        const write = vi.fn(async (_items: readonly { items: Record<string, Blob> }[]) => {});
+        vi.stubGlobal('ClipboardItem', class {
+            constructor(readonly items: Record<string, Blob>) {}
+        });
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: vi.fn(async () => {}), write },
+        });
+        grid_mock.text_for_source_row = (row) => (row === 0 ? ['Budget *draft* v2', '6', ''] : ['', '', '']);
+        grid_mock.formula_for_source_cell = (_row, column) => (column === 1 ? '=A1' : undefined);
+        const grid_actions_ref = React.createRef<GridActionsHandle | null>() as
+            React.MutableRefObject<GridActionsHandle | null>;
+        await render_grid(
+            { visible_to_source: [0, 1], source_to_visible: [0, 1, undefined], hidden_count: 1 },
+            { edit_syntax: 'markdown', grid_actions_ref } as never,
+        );
+        await act(async () => grid_actions_ref.current!.copy_sheet());
+        await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+        const { decodeHTML } = await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const pasted = decodeHTML(await write.mock.calls[0][0][0].items['text/html'].text())!;
+        expect(pasted.map((row) => row.map((cell) => [cell.rawValue, cell.copyMark?.literal]))).toEqual([
+            [[expect.any(String), true], [expect.any(String), true]],
+            [['Budget *draft* v2', true], ['6', undefined]],
+        ]);
     });
 });
 
 describe('GridShell paste of a copied plain cell', () => {
-    const paste_into_b1 = async (copiedFrom?: {
-        sourceColumn: number;
-        rowIdentity: { kind: 'source'; sourceRow: number };
-        literal?: true;
-    }) => {
+    const paste_into_b1 = async (copiedFrom?: { literal?: true }) => {
         await act(async () => {
             grid_mock.props!.onCellsEdited!([{
                 location: [1, 0],
@@ -1827,7 +1856,8 @@ describe('GridShell paste of a copied plain cell', () => {
 
     it('keeps the asterisks of a plain cell copied inside the app', async () => {
         const { edit_session } = await render_sheet();
-        await paste_into_b1({ sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 0 }, literal: true });
+        // From any sheet of the workbook: only the literal mark matters.
+        await paste_into_b1({ literal: true });
         const entry = edit_session!.get('0:1');
         expect(entry).toMatchObject({ value: 'Budget *draft* v2', base: 'Old' });
         expect(entry?.valueRuns).toBeUndefined();
