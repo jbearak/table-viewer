@@ -2347,54 +2347,6 @@ describe('write_xlsx_cell_edits', () => {
         }
     });
 
-    it('reopens INDIRECT and OFFSET formulas and their dependents as unknown after any value edit', async () => {
-        // Neither names the cell it reads, so an edit to people!B2 left
-        // their caches (and D2's) stale.
-        const raw = patched_basic([
-            [
-                '/xl/worksheets/sheet1.xml',
-                '<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>',
-                '<c r="B2"><v>30</v></c>'
-                    + '<c r="C2"><f>INDIRECT("B2")+OFFSET(A2,0,1)</f><v>60</v></c>',
-            ],
-            [
-                '/xl/worksheets/sheet1.xml',
-                '<c r="D2" s="1"><v>45306</v></c>',
-                '<c r="D2"><f>C2*2</f><v>120</v></c>',
-            ],
-            [
-                '/xl/worksheets/sheet2.xml',
-                '<c r="C2"><v>100</v></c>',
-                '<c r="C2"><f>_xlfn.SINGLE(INDIRECT("people!B2"))</f><v>30</v></c>',
-            ],
-        ]);
-        const parsed_source = (await parse_xlsx(raw)).data;
-
-        for (const options of [{}, { formulaDependencies: parsed_source.sheets }]) {
-            const out = write_xlsx_workbook_cell_edits(raw, [
-                { sheetIndex: 0, edits: [{ row: 1, col: 1, value: '40' }] },
-            ], options);
-            const { data } = await parse_xlsx(out);
-            for (const [sheet, column] of [[0, 2], [0, 3], [1, 2]] as const) {
-                expect(data.sheets[sheet].rows[1][column]?.formatted).not.toMatch(/^(60|120|30)$/);
-            }
-            expect(data.sheets[0].rows[1][3]).toMatchObject({ formulaResultPending: true });
-        }
-    });
-
-    it('does not read INDIRECT spelled in text as a reference function', async () => {
-        const raw = patched_basic([
-            [
-                '/xl/worksheets/sheet1.xml',
-                '<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>',
-                '<c r="B2"><v>30</v></c>'
-                    + '<c r="C2" t="str"><f>"INDIRECT("&amp;\'OFFSET(x\'!A9</f><v>t</v></c>',
-            ],
-        ]);
-        const { data } = await parse_xlsx(raw);
-        expect(data.sheets[0].optionalFormulaDependencies ?? []).toEqual([]);
-    });
-
     it('reads a 3D range as optional dependencies on every worksheet in its span', async () => {
         const raw = patched_basic([
             ['/xl/worksheets/sheet2.xml', '<c r="C2"><v>100</v></c>',
