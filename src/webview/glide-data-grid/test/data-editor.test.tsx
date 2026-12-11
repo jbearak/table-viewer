@@ -12,7 +12,6 @@ import {
     type Item,
 } from "../index.js";
 import type { CustomCell, EditListItem, SizedGridColumn } from "../internal/data-grid/data-grid-types.js";
-import { beginClipboardOperation } from "../data-editor/copy-paste.js";
 import type { DataEditorRef } from "../data-editor/data-editor.js";
 import { assert } from "../common/support.js";
 import { vi, type Mock, expect, describe, test, beforeEach, afterEach } from "vitest";
@@ -4108,7 +4107,14 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         });
         await vi.waitFor(() => expect(admission).toHaveBeenCalledOnce());
         // Another copy lands before the paste is admitted.
-        beginClipboardOperation();
+        const recopied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => recopied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(recopied.get("text/html")).toContain("data-tv-operation"));
         admit();
         await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
         expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
