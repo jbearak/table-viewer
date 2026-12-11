@@ -143,8 +143,9 @@ export function copied_text_is_literal(
 
 /**
  * How a copied cell's text pastes: `undefined` as editor text, `true` as its
- * literal text, `"string"` as literal text that stays a string (the cell
- * holds a string, so ` 123 ` or `00123` must not save as a number).
+ * literal text, `"string"` as literal text from a cell that held a string.
+ * The `"string"` marker only records that; saving such a paste as text
+ * (` 123 ` or `00123` rather than a number) is a follow-up.
  */
 export function copied_literal(
     cell: RenderedCell | null | undefined,

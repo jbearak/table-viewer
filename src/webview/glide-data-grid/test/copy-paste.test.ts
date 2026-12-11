@@ -1017,7 +1017,9 @@ describe("text copy record", () => {
         expect(text).toBe("a\n");
         expect(resolveTextCopy(html, "a\n")).toBeDefined();
         expect(resolveTextCopy(html, "a\r\n\r\n")).toBeDefined();
-        expect(resolveTextCopy(html, "a")).toBeUndefined();
+        // Or drops the line ending the copy ends with.
+        expect(resolveTextCopy(html, "a")).toBeDefined();
+        expect(resolveTextCopy(html, "b")).toBeUndefined();
     });
 
     test("is not used for other text, another token, or after another copy", () => {
@@ -1091,4 +1093,20 @@ test("a leading space and a run of spaces survive an external paste of the HTML"
     }]], [0]).textHtml;
     expect(html).toContain(">&nbsp;a&nbsp; &nbsp;b<");
     expect(decodeHTML(html)?.[0][0].formatted).toBe(" a   b");
+});
+
+test.each([
+    ["a space starting a line", "one\n two", "one\n&nbsp;two"],
+    ["a space ending a line", "one \ntwo", "one&nbsp;\ntwo"],
+    ["trailing padding of even length", "x  ", "x&nbsp;&nbsp;"],
+    ["trailing padding of odd length", "x   ", "x&nbsp; &nbsp;"],
+])("%s is kept for importers that ignore CSS", (_case, text, markup) => {
+    const html = getCopyBufferContents([[{
+        kind: GridCellKind.Text,
+        data: text,
+        displayData: text,
+        allowOverlay: true,
+    }]], [0]).textHtml;
+    expect(html).toContain(`>${markup}<`);
+    expect(decodeHTML(html)?.[0][0].formatted).toBe(text);
 });

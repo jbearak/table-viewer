@@ -338,7 +338,11 @@ function plan_value_write(
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
-    /** What the persisted cell holds; undefined when unknown. */
+    /**
+     * What the persisted cell holds; undefined when unknown. Only `formula`
+     * decides anything yet: `string` and `other` matter once a copied string
+     * can be saved as text (the follow-up write-as-text flag).
+     */
     persisted_kind?: 'formula' | 'string' | 'other',
 ): PlannedOverlayWrite {
     const parsed = typeof input === 'string'

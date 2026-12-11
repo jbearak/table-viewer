@@ -211,9 +211,12 @@ export function resolveTextCopy(html: string | undefined, text: string | undefin
     if (record === undefined || html === undefined || text === undefined) return undefined;
     const token = /<table\b[^>]*\bdata-tv-copy="([A-Za-z0-9-]{16,128})"/.exec(html)?.[1];
     const pasted = normalizeLineEndings(text);
-    if (token !== record.operationId || (pasted !== record.text && pasted !== `${record.text}\n`)) {
-        return undefined;
-    }
+    // A clipboard may add a final line ending, or drop the one a copy ends
+    // with (a last row of one empty cell).
+    const matches = pasted === record.text
+        || pasted === `${record.text}\n`
+        || (record.text.endsWith("\n") && pasted === record.text.slice(0, -1));
+    if (token !== record.operationId || !matches) return undefined;
     return record.cells();
 }
 export type CopyBuffer = CellBuffer[][];
@@ -454,7 +457,10 @@ function formatHtmlTextContent(text: string): string {
     return escapeHtmlText(text)
         .replace(/\t/g, "    ")
         .replace(/ {2,}/g, run => alternateSpaces(run.length))
-        .replace(/^ /, "&nbsp;");
+        // A space starting or ending the cell or a line in it, which
+        // importers would otherwise drop.
+        .replace(/(^|\n) /g, "$1&nbsp;")
+        .replace(/ (?=\n|$)/g, "&nbsp;");
 }
 
 // The HTML parser rewrites a literal CR (alone or before LF) to LF in both
@@ -584,6 +590,10 @@ export function getCopyBufferContents(
     };
 }
 
+// Decoded copy marks (`data-tv-operation`, `data-tv-literal`) are not
+// trusted by a paste: an own copy pastes from its record, and other HTML has
+// its provenance stripped (withoutCopyProvenance). They are still written so
+// the cut's fallback buffer and older readers see the same cells.
 function decodedCopyMark(cell: HTMLTableCellElement): CopyMark | undefined {
     const operationId = cell.getAttribute("data-tv-operation");
     if (operationId === null || !OPERATION_ID.test(operationId)) return undefined;

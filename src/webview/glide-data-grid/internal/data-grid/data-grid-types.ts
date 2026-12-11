@@ -340,8 +340,8 @@ export interface BaseGridCell {
         readonly formula?: string;
         /**
          * The copied text is the cell's literal value, not markup, so a paste
-         * must not read it as formatting. `"string"`: the cell holds a
-         * string, which a paste keeps a string however its text reads.
+         * must not read it as formatting. `"string"` also records that the
+         * cell held a string (not yet used to save the paste as text).
          */
         readonly literal?: LiteralKind;
     };
