@@ -373,6 +373,17 @@ describe('compile_workbook_formula_graph', () => {
         const kept = [0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6];
         prune_3d_formula_dependencies(structured, [kept]);
         expect(kept).toHaveLength(14);
+
+        // Each formula is checked on its own; the graph picks among those
+        // that fit one at a time but not together.
+        const pair = create_workbook_budget();
+        pair.total_formula_ranges = MAX_WORKBOOK_FORMULA_RANGES - 2;
+        const both = [
+            0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6,
+            1, 3, 0, 7, 7, 8, 8, 1, 3, 1, 7, 7, 8, 8,
+        ];
+        prune_3d_formula_dependencies(pair, [both]);
+        expect(both).toHaveLength(28);
     });
 
     it('leaves optional 3D records out of the limit a save must fit', () => {

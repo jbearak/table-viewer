@@ -52,7 +52,9 @@ export function collect_3d_formula_dependencies(
 /**
  * Drop, in place, each formula's collected 3D records that cannot fit beside
  * every ordinary A1 reference the workbook's budget charged, so the metadata
- * carries only what the formula graph could keep. Structured references are
+ * carries only what the formula graph could keep. Each formula is checked on
+ * its own: which of several fit together depends on the Header Row, so the
+ * graph decides that. Structured references are
  * left out of that count: the graph keeps them only under an active Header
  * Row, which can change after open. The graph checks again when it compiles;
  * this only spares a snapshot the records it could never keep.
@@ -61,9 +63,9 @@ export function prune_3d_formula_dependencies(
     budget: WorkbookBudget,
     sheets: readonly number[][],
 ): void {
-    let references_left = MAX_WORKBOOK_FORMULA_REFERENCES
+    const references_left = MAX_WORKBOOK_FORMULA_REFERENCES
         - (budget.total_formula_references - budget.structured_references);
-    let ranges_left = MAX_WORKBOOK_FORMULA_RANGES
+    const ranges_left = MAX_WORKBOOK_FORMULA_RANGES
         - (budget.total_formula_ranges - budget.structured_ranges);
     for (const records of sheets) {
         let kept = 0;
@@ -84,8 +86,6 @@ export function prune_3d_formula_dependencies(
                 end += STRIDE;
             }
             if (references <= references_left && ranges <= ranges_left) {
-                references_left -= references;
-                ranges_left -= ranges;
                 for (let index = offset; index < end; index += 1) records[kept++] = records[index];
             }
             offset = end;
