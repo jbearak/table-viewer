@@ -544,6 +544,74 @@ export function xlsx_append_row_format_reader(
     sheet_index: number,
     requests: readonly XlsxAppendRowFormatRequest[],
 ): (index: number) => XlsxPendingRowFormat {
+    return xlsx_saved_append_row_reader(raw, sheet_index, requests).format_at;
+}
+
+const COMMENTS_RELATIONSHIP_SUFFIX = '/relationships/comments';
+const THREADED_COMMENT_RELATIONSHIP
+    = 'http://schemas.microsoft.com/office/2017/10/relationships/threadedComment';
+/** The most notes a worksheet's notes part is read for; past it, it refuses. */
+const MAX_WORKSHEET_NOTES = 1_048_576;
+const NOTE_REF = /^\$?[A-Za-z]{1,3}\$?([1-9][0-9]{0,6})$/;
+
+/**
+ * The 0-based rows of a worksheet that a note or threaded comment is attached
+ * to. Throws when a notes part cannot be read, so a caller that removes rows
+ * refuses instead of leaving a note on a row that is gone.
+ */
+function worksheet_note_rows(zip: ZipPackage, sheet_path: string): ReadonlySet<number> {
+    const rows = new Set<number>();
+    const unreadable = (): never => {
+        throw new Error('Table Viewer could not read the notes on this worksheet.');
+    };
+    const rels_xml = read_part_text(zip, `/${rels_path_for_part(sheet_path)}`);
+    if (rels_xml === null) return rows;
+    // A relationships part that doesn't parse could hide a notes part.
+    if (scan_relationships_document(rels_xml) === undefined) unreadable();
+    for (const relationship of parse_relationships(rels_xml).values()) {
+        if (relationship.external) continue;
+        const threaded = relationship.type === THREADED_COMMENT_RELATIONSHIP;
+        if (!threaded && !relationship.type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) continue;
+        const bytes = read_part_bytes(zip, `/${resolve_target(sheet_path, relationship.target)}`);
+        if (bytes === null) unreadable();
+        const xml = bytes!;
+        const parent = threaded
+            ? find_first_element_by_local_name(xml, 'ThreadedComments')
+            : find_first_element_by_local_name(xml, 'commentList');
+        if (parent === null) {
+            // A notes part with no list holds no notes; a threaded-comment part
+            // must have its root.
+            if (threaded) unreadable();
+            continue;
+        }
+        const children = direct_child_elements(xml, parent.element, MAX_WORKSHEET_NOTES);
+        if (children.length > MAX_WORKSHEET_NOTES) unreadable();
+        const local = threaded ? 'threadedComment' : 'comment';
+        for (const child of children) {
+            if (child.name.slice(child.name.lastIndexOf(':') + 1) !== local) continue;
+            const ref = get_xml_attr(opening_tag_text(xml, child.element), 'ref');
+            const match = ref === null ? null : NOTE_REF.exec(ref);
+            if (match === null) unreadable();
+            rows.add(Number(match![1]) - 1);
+        }
+    }
+    return rows;
+}
+
+/**
+ * {@link xlsx_append_row_format_reader}, plus the rows of the same worksheet
+ * that carry a note, read from the same opened package. A saved appended row
+ * that another program has since given a note is no longer the row that was
+ * saved: removing it would leave the note behind for the next row there.
+ */
+export function xlsx_saved_append_row_reader(
+    raw: Uint8Array,
+    sheet_index: number,
+    requests: readonly XlsxAppendRowFormatRequest[],
+): {
+    readonly format_at: (index: number) => XlsxPendingRowFormat;
+    readonly note_rows: () => ReadonlySet<number>;
+} {
     if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
         throw new Error('Invalid worksheet append format request');
     }
@@ -580,7 +648,8 @@ export function xlsx_append_row_format_reader(
         return templateSourceRow;
     });
     if (requests.length === 0) {
-        return () => { throw new Error('Invalid worksheet append format request'); };
+        const invalid = (): never => { throw new Error('Invalid worksheet append format request'); };
+        return { format_at: invalid, note_rows: invalid };
     }
 
     let zip: ZipPackage;
@@ -655,7 +724,7 @@ export function xlsx_append_row_format_reader(
         return value;
     };
 
-    return (index) => {
+    const format_at = (index: number): XlsxPendingRowFormat => {
         const request = requests[index];
         if (request === undefined) throw new Error('Invalid worksheet append format request');
         const { column_count, viewer_row_height } = request;
@@ -794,6 +863,11 @@ export function xlsx_append_row_format_reader(
             ...(nativeRowHeight === undefined ? {} : { nativeRowHeight }),
             ...(viewer_row_height === undefined ? {} : { viewerRowHeight: viewer_row_height }),
         });
+    };
+    let note_rows: ReadonlySet<number> | undefined;
+    return {
+        format_at,
+        note_rows: () => note_rows ??= worksheet_note_rows(zip, part.path),
     };
 }
 

@@ -12,7 +12,7 @@ import type {
     PendingRowFormat,
     SavedAppendedRowSnapshot,
 } from './pending-changes';
-import { xlsx_append_row_format_reader } from './xlsx-package';
+import { xlsx_saved_append_row_reader } from './xlsx-package';
 
 function content_digest(bytes: Uint8Array): string {
     return createHash('sha256').update(bytes).digest('hex');
@@ -220,13 +220,33 @@ export function physical_row_format_reader(
     source_rows: readonly number[],
     xlsx_bytes: Uint8Array | undefined,
 ): (index: number) => PendingRowFormat {
-    if (xlsx_bytes === undefined) return () => ({ kind: 'none' });
+    return physical_row_reader(source, sheet_index, source_rows, xlsx_bytes).format_at;
+}
+
+const NO_NOTE_ROWS: ReadonlySet<number> = new Set();
+
+/**
+ * {@link physical_row_format_reader}, plus the worksheet rows that carry a
+ * note (none for CSV/TSV), from the same read of the package.
+ */
+function physical_row_reader(
+    source: DataSource,
+    sheet_index: number,
+    source_rows: readonly number[],
+    xlsx_bytes: Uint8Array | undefined,
+): {
+    readonly format_at: (index: number) => PendingRowFormat;
+    readonly note_rows: () => ReadonlySet<number>;
+} {
+    if (xlsx_bytes === undefined) {
+        return { format_at: () => ({ kind: 'none' }), note_rows: () => NO_NOTE_ROWS };
+    }
     const sheet = source.meta().sheets[sheet_index];
     if (!sheet) throw new Error('A saved appended row lost its worksheet.');
     const header_source_row = sheet.excelFirstRowHeader?.active === true
         ? sheet.excelFirstRowHeader.sourceRow
         : undefined;
-    return xlsx_append_row_format_reader(
+    return xlsx_saved_append_row_reader(
         xlsx_bytes,
         sheet_index,
         source_rows.map((source_row) => ({
@@ -239,8 +259,8 @@ export function physical_row_format_reader(
 
 /**
  * Whether the worksheet row at `sourceRow` still holds exactly the cells and
- * physical format that were saved there. Viewer-only state (row height,
- * highlights) is not compared. `source` and `xlsx_bytes` must describe the
+ * physical format that were saved there, and no note. Viewer-only state (row
+ * height, highlights) is not compared. `source` and `xlsx_bytes` must describe the
  * same verified file; CSV/TSV pass no bytes. Throws when the row cannot be
  * read at all.
  */
@@ -272,7 +292,7 @@ export function first_changed_saved_row(
     if (saved.length === 0) return -1;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const format_at = physical_row_format_reader(
+    const { format_at, note_rows } = physical_row_reader(
         source,
         sheet_index,
         saved.map((entry) => entry.sourceRow),
@@ -280,6 +300,10 @@ export function first_changed_saved_row(
     );
     return saved.findIndex((entry, index) => {
         const format = format_at(index);
+        // A note another program attached to the row is not part of what was
+        // saved there. Removing the row would leave the note behind, and the
+        // next row written at that position would wear it.
+        if (note_rows().has(entry.sourceRow)) return true;
         return saved_row_physical_fingerprint({
             cells: source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow),
             format,

@@ -18,6 +18,7 @@ import {
 } from '../types';
 import { parse_xlsx } from '../parse-xlsx';
 import { capture_xlsx_append_row_format } from '../xlsx-package';
+import { ZipPackage } from '../zip-package';
 import {
     MAX_PENDING_CHANGES_ENCODED_BYTES,
     MAX_PENDING_USER_CHANGES_ENCODED_BYTES,
@@ -8099,6 +8100,98 @@ describe('xlsx edit sessions', () => {
             authorities: [{ ...people, appendHistoryIds: [], pendingRowIds: [] }],
         });
         expect((await validate('stale-retention-retired'))?.valid).toBe(false);
+    });
+
+    it('refuses to remove a saved appended row that another program gave a note', async () => {
+        // Removing the row would leave the note on its empty cell, and the
+        // next row saved there would carry it.
+        const panel = await open_ready_xlsx(file_path, versioned_state_store({}));
+        const opened = latest_snapshot(panel).sourceGeneration;
+        const assignment = await save_appended_row(panel, 'noted');
+        await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened);
+        const people = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+        await panel.__receive({
+            type: 'retainedSavedAppendAuthoritiesChanged',
+            authorities: [{ ...people, appendHistoryIds: [assignment.pendingRowId], pendingRowIds: [] }],
+        });
+        const removal = {
+            appendHistoryId: assignment.pendingRowId,
+            sourceRow: assignment.sourceRow,
+            savedFingerprint: assignment.savedFingerprint,
+        };
+        const validate = async (request_id: string) => {
+            const session = await request_edit_session_when_available(panel, `${request_id}-edit`);
+            await panel.__receive({
+                type: 'validateTailRemovalReplay',
+                requestId: request_id,
+                editSessionId: session,
+                sourceGeneration: latest_snapshot(panel).sourceGeneration,
+                worksheets: [{ ...people, removals: [removal] }],
+            });
+            await panel.__receive({ type: 'releaseEditSession', editSessionId: session });
+            return (panel.__messages.find((message) => (
+                typeof message === 'object'
+                && message !== null
+                && (message as { type?: unknown }).type === 'tailRemovalReplayValidated'
+                && (message as { requestId?: unknown }).requestId === request_id
+            )) as { valid?: boolean } | undefined)?.valid;
+        };
+        /** The saved file with one note on `ref`, written by another program. */
+        const note_on = async (ref: string) => {
+            const zip = ZipPackage.open(bytes);
+            zip.add('/xl/worksheets/_rels/sheet1.xml.rels', Buffer.from(
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/>'
+                + '</Relationships>',
+            ));
+            zip.add('/xl/comments1.xml', Buffer.from(
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                + '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                + `<authors><author>Maria</author></authors><commentList><comment ref="${ref}" authorId="0">`
+                + '<text><r><t>Approved by Maria</t></r></text></comment></commentList></comments>',
+            ));
+            const before = latest_snapshot(panel).sourceGeneration;
+            bytes = zip.write();
+            await vscode_mock.__getActiveWatchers()[0].__fireChange();
+            await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before);
+        };
+
+        // A note on another row leaves the saved row removable.
+        await note_on(`A${assignment.sourceRow}`);
+        expect(await validate('noted-elsewhere')).toBe(true);
+
+        await note_on(`B${assignment.sourceRow + 1}`);
+        expect(await validate('noted-row')).toBe(false);
+        const before_save = new Uint8Array(bytes);
+        const session = await request_edit_session_when_available(panel, 'noted-save-edit');
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: workbook_request(session, 'noted-save', save_worksheet({
+                edits: {},
+                dirtyEdits: {},
+                structuralChanges: {
+                    formatTemplates: [],
+                    appendedRows: [],
+                    tailRemovals: [{ ...removal, savedRow: assignment.savedRow! }],
+                    conflicts: [],
+                },
+            })),
+        });
+        await wait_for_observable(() => save_results(panel).some(
+            (result) => result.lifecycle.operation.saveRequestId === 'noted-save',
+        ));
+        expect(save_results(panel).find(
+            (result) => result.lifecycle.operation.saveRequestId === 'noted-save',
+        )).toMatchObject({
+            success: false,
+            rejection: {
+                reason: 'structuralConflict',
+                structuralReason: 'savedSuffixChanged',
+                tailRemovalIds: [assignment.pendingRowId],
+            },
+        });
+        expect(Buffer.from(bytes).equals(before_save)).toBe(true);
     });
 
     it('keeps saved-row authority while its worksheet is temporarily absent', async () => {
