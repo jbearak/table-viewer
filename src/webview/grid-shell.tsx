@@ -3427,18 +3427,23 @@ export function GridShell({
                 const key = `${source_row}:${col}`;
                 const saved = saved_edits_ref.current[key];
                 if (cell == null || saved === undefined) return cell;
+                const runs = saved_dirty_ref.current[key]?.valueRuns;
+                // A saved formula is persisted as its source, whatever font
+                // the cell has; anything else is the saved text and its runs.
+                const formula = edit_syntax === 'markdown'
+                    && xlsx_edit_writes_formula(saved, runs?.runs);
                 return {
                     ...cell,
                     raw: saved,
-                    richText: saved_dirty_ref.current[key]?.valueRuns,
-                    formula: undefined,
+                    richText: formula ? undefined : runs,
+                    formula: formula ? saved : undefined,
                     // The link stays as loaded. The observation reads a link
                     // only for an entry with a pending link change, and until
                     // the reload the loaded link is that entry's own base link,
                     // so no link change is observed in the meantime.
                 };
             },
-            [version],
+            [version, edit_syntax],
         ),
     });
     const cut_validation_key = useMemo(() => Object.freeze({

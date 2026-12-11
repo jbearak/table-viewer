@@ -83,6 +83,7 @@ const grid_mock = vi.hoisted(() => ({
     source_row_for_display: null as null | ((display_row: number) => number | undefined),
     text_for_source_row: null as null | ((source_row: number) => readonly string[]),
     formula_for_source_cell: null as null | ((source_row: number, column: number) => string | undefined),
+    bold_for_source_cell: null as null | ((source_row: number, column: number) => boolean),
     // A cell's display text when it differs from its raw value (a formatted date or number).
     formatted_for_source_cell: null as null | ((source_row: number, column: number) => string | undefined),
     number_format_for_source_cell: null as null | ((source_row: number, column: number) => { code: string } | undefined),
@@ -99,7 +100,7 @@ const loaded_cell = vi.hoisted(() => (source_row: number, column: number, raw: s
     const cell = {
         raw,
         formatted: grid_mock.formatted_for_source_cell?.(source_row, column) ?? raw,
-        bold: false,
+        bold: grid_mock.bold_for_source_cell?.(source_row, column) ?? false,
         italic: false,
         ...(formula === undefined ? {} : { formula }),
         ...(number_format === undefined ? {} : { numberFormat: number_format }),
@@ -525,6 +526,7 @@ afterEach(() => {
     grid_mock.source_row_for_display = null;
     grid_mock.text_for_source_row = null;
     grid_mock.formula_for_source_cell = null;
+    grid_mock.bold_for_source_cell = null;
     grid_mock.formatted_for_source_cell = null;
     grid_mock.number_format_for_source_cell = null;
     grid_mock.saved_cells = undefined;
@@ -923,6 +925,42 @@ describe('GridShell CSV save', () => {
                 dirtyEdits: {
                     '0:0': { value, base: 'base', valueRuns: runs, formattingKnown: true },
                 },
+            }],
+        };
+        const edit_session = create_edit_session_store(
+            { session_id: 'session-1' },
+            operation.worksheets[0].dirtyEdits,
+        );
+        const { editing_ref } = await render_grid(undefined, {
+            save_lifecycle: { revision: 4, state: 'active', operation },
+            edit_session,
+            edit_syntax: 'markdown',
+        });
+
+        await act(async () => {
+            window.dispatchEvent(new MessageEvent('message', { data: {
+                type: 'saveResult',
+                success: true,
+                lifecycle: { revision: 5, state: 'succeeded', operation },
+            } }));
+        });
+        expect(Object.fromEntries(edit_session.snapshot())).toEqual({});
+        expect(editing_ref.current!.has_uncommitted_changes()).toBe(false);
+    });
+
+    it('clears a saved formula in a bold cell observed before its success terminal', async () => {
+        // The cell's own font is bold, but a formula is persisted as its
+        // source, not as bold text.
+        grid_mock.text_for_source_row = () => ['2', '', ''];
+        grid_mock.formula_for_source_cell = (row, column) => (row === 0 && column === 0 ? '=1+1' : undefined);
+        grid_mock.bold_for_source_cell = (row, column) => row === 0 && column === 0;
+        const operation: CsvSaveOperation = {
+            editSessionId: 'session-1',
+            saveRequestId: 'bold-formula',
+            worksheets: [{
+                sheetIndex: 0,
+                edits: { '0:0': '=2+2' },
+                dirtyEdits: { '0:0': { value: '=2+2', base: '=1+1', formattingKnown: true } },
             }],
         };
         const edit_session = create_edit_session_store(
