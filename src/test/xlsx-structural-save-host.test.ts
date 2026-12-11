@@ -893,16 +893,21 @@ describe('column names in a structural save', () => {
             .rejects.toThrow('A deleted column on this sheet is named Price. Restore it or choose another name.');
     });
 
-    it('refuses a name another column gave up in the same save, since a formula typed after the renames would follow it', async () => {
-        const vacated = 'Another column on this sheet was named Item until an unsaved rename. Save first, or choose another name.';
+    it('refuses a new formula naming a column name one column gave up and another took, since it could mean either', async () => {
+        const refusal = 'A new formula names the column Item, but one column gave up that name and another took it in these unsaved renames, so it could mean either. Save the renames first, then enter the formula.';
         const raw = representative_workbook();
-        await expect(plan_directly(raw, HEADER_ON, {}, { '0:0': 'Product', '0:1': 'Item' }))
-            .rejects.toThrow(vacated);
-        await expect(plan_directly(raw, HEADER_ON, without_price([{ id: 'new', header: 'item' }]), { '0:0': 'Product' }))
-            .rejects.toThrow(vacated);
-        // Its own name back, respelled, or a rename alone is fine.
-        await expect(plan_directly(raw, HEADER_ON, {}, { '0:0': 'ITEM', '0:1': 'Count' })).resolves.toBeDefined();
-        await expect(plan_directly(raw, HEADER_ON, {}, { '0:0': 'Product' })).resolves.toBeDefined();
+        const swap = { '0:0': 'Product', '0:1': 'Item' };
+        await expect(plan_directly(raw, HEADER_ON, {}, { ...swap, '1:5': '=[@Item]*2' }))
+            .rejects.toThrow(refusal);
+        await expect(plan_directly(
+            raw, HEADER_ON, without_price([{ id: 'new', header: 'item' }]), { '0:0': 'Product', '1:5': '=[@Item]' },
+        )).rejects.toThrow(refusal);
+        // The renames alone, a formula naming another column, or a column
+        // taking its own name back respelled are fine: existing formulas
+        // follow their columns.
+        await expect(plan_directly(raw, HEADER_ON, {}, swap)).resolves.toBeDefined();
+        await expect(plan_directly(raw, HEADER_ON, {}, { ...swap, '1:5': '=[@Total]*2' })).resolves.toBeDefined();
+        await expect(plan_directly(raw, HEADER_ON, {}, { '0:0': 'ITEM', '1:5': '=[@Item]' })).resolves.toBeDefined();
     });
 });
 

@@ -39,12 +39,18 @@ export function renames_structured_references(
 
 /**
  * Why a column may not take a name another column held before an unsaved
- * rename. Save rewrites structured references (`[@Cost]`) from each renamed
- * column's saved name to its new one, so a formula typed after the renames
- * that names the reused spelling would be sent to the column that gave it up.
+ * rename. Save rewrites structured references (`[@Cost]`) in the formulas it
+ * writes from each renamed column's saved name to its new one, so a formula
+ * typed after the renames that names the reused spelling would be sent to the
+ * column that gave it up.
  */
 export function vacated_column_name_message(name: string): string {
     return `Another column on this sheet was named ${name} until an unsaved rename. Save first, or choose another name.`;
+}
+
+/** Save's refusal of a new formula that names such a reused column name. */
+export function reused_column_name_formula_message(name: string): string {
+    return `A new formula names the column ${name}, but one column gave up that name and another took it in these unsaved renames, so it could mean either. Save the renames first, then enter the formula.`;
 }
 
 /**
