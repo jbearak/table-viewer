@@ -2763,7 +2763,10 @@ export function plan_csv_save(
     // padded; otherwise records keep their own widths, as before.
     const column_writer = layout?.columns;
     if (column_writer !== undefined && src.headerLine !== undefined) {
-        pending_prefix = column_writer.header(src.headerLine) + line_ending;
+        // A header left with one empty field is quoted like any such record;
+        // one that was already an empty line stays one.
+        const header = column_writer.header(src.headerLine);
+        pending_prefix = (header === '' && src.headerLine !== '' ? '""' : header) + line_ending;
     }
     function serialize_layout_rows(
         rows: Iterable<readonly (RenderedCell | null)[]>,

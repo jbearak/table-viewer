@@ -265,4 +265,12 @@ describe('plan_csv_save with a column layout and records of one empty field', ()
         ), { '3:0': '' });
         expect(output).toBe('h\n""\n\na\n""\n');
     });
+
+    it('quotes a header left with one empty field', async () => {
+        const { output } = await plan('name,\nAlice,1\n', '/tmp/c.csv', (bytes) => changes(
+            bytes, 1, 2,
+            layout([s(0), s(1)], [0]),
+        ));
+        expect(output).toBe('""\n1\n');
+    });
 });
