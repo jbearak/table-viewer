@@ -3217,6 +3217,17 @@ describe('write_xlsx_cell_edits', () => {
         expect(data.sheets[0].rows[1][3]?.formula).toBeUndefined();
     });
 
+    it('writes formula-looking text with explicit plain runs as a string', async () => {
+        const raw = readFileSync('src/test/fixtures/basic.xlsx');
+        const out = write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [{ row: 1, col: 3, value: '=1+1', runs: [{ text: '=1+1' }] }],
+        }]);
+        const { data } = await parse_xlsx(out);
+        expect(data.sheets[0].rows[1][3]).toMatchObject({ raw: '=1+1' });
+        expect(data.sheets[0].rows[1][3]?.formula).toBeUndefined();
+    });
+
     it('allows a blank source cell to participate in an otherwise coherent move', () => {
         const raw = readFileSync('src/test/fixtures/basic.xlsx');
         expect(() => write_xlsx_workbook_cell_edits(raw, [{

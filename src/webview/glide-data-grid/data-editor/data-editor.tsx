@@ -69,6 +69,8 @@ import {
     resolveCopyBufferValue,
     verifiedCopyOrigin,
     beginClipboardOperation,
+    currentClipboardOperationId,
+    resolveTextCopy,
     type ClipboardAction,
     type CopyBuffer,
     type CutSourceIdentity,
@@ -226,6 +228,16 @@ export interface PasteRowsAdmission {
     /** Exact topology expected after installing only this admission's rows. */
     readonly topologyKey: unknown;
     rollback(): void;
+}
+
+/** A paste event's clipboard, taken while the event is live. */
+interface CapturedPaste {
+    readonly html?: string;
+    readonly text?: string;
+    /** The latest copy's token at that moment. */
+    readonly operationId?: string;
+    /** The host's own text copy, when the clipboard was it at that moment. */
+    readonly textCopy?: CopyBuffer;
 }
 
 export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "imageWindowLoader"> {
@@ -3756,7 +3768,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
     const performPasteInternal = React.useCallback(
         async (
             e?: ClipboardEvent,
-            captured?: { readonly html?: string; readonly text?: string },
+            captured?: CapturedPaste,
             topologyKeyAtStart = pasteTopologyKeyRef.current
         ) => {
             if (!keybindings.paste) return;
@@ -3846,39 +3858,46 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 const textPlain = "text/plain";
                 const textHtml = "text/html";
 
-                if (captured?.html !== undefined) {
-                    data = decodeHTML(captured.html);
-                    if (data === undefined) text = captured.text;
-                } else if (captured?.text !== undefined) {
-                    text = captured.text;
-                } else if (navigator.clipboard.read !== undefined) {
-                    const clipboardContent = await navigator.clipboard.read();
+                // Fork addition: which copy this window last made, read when
+                // the clipboard is, so a copy made while this paste waits for
+                // admission cannot vouch for what it took.
+                let expectedOperation: string | undefined;
+                // The host's own text copy, exactly, when the clipboard is it.
+                const fromClipboard = (html: string | undefined, plain: string | undefined) => {
+                    data = resolveTextCopy(html, plain)
+                        ?? (html === undefined ? undefined : decodeHTML(html));
+                    if (data === undefined) text = plain;
+                };
 
+                if (captured?.html !== undefined || captured?.text !== undefined) {
+                    expectedOperation = captured.operationId;
+                    data = captured.textCopy ?? (captured.html === undefined ? undefined : decodeHTML(captured.html));
+                    if (data === undefined) text = captured.text;
+                } else if (navigator.clipboard.read !== undefined) {
+                    expectedOperation = currentClipboardOperationId();
+                    const clipboardContent = await navigator.clipboard.read();
+                    let html: string | undefined;
+                    let plain: string | undefined;
                     for (const item of clipboardContent) {
-                        if (item.types.includes(textHtml)) {
-                            const htmlBlob = await item.getType(textHtml);
-                            const html = await htmlBlob.text();
-                            const decoded = decodeHTML(html);
-                            if (decoded !== undefined) {
-                                data = decoded;
-                                break;
-                            }
-                        }
-                        if (item.types.includes(textPlain)) {
+                        if (html === undefined && item.types.includes(textHtml)) {
                             // eslint-disable-next-line unicorn/no-await-expression-member
-                            text = await (await item.getType(textPlain)).text();
+                            html = await (await item.getType(textHtml)).text();
+                        }
+                        if (plain === undefined && item.types.includes(textPlain)) {
+                            // eslint-disable-next-line unicorn/no-await-expression-member
+                            plain = await (await item.getType(textPlain)).text();
                         }
                     }
+                    fromClipboard(html, plain);
                 } else if (navigator.clipboard.readText !== undefined) {
+                    expectedOperation = currentClipboardOperationId();
                     text = await navigator.clipboard.readText();
                 } else if (e !== undefined && e?.clipboardData !== null) {
-                    if (e.clipboardData.types.includes(textHtml)) {
-                        const html = e.clipboardData.getData(textHtml);
-                        data = decodeHTML(html);
-                    }
-                    if (data === undefined && e.clipboardData.types.includes(textPlain)) {
-                        text = e.clipboardData.getData(textPlain);
-                    }
+                    expectedOperation = currentClipboardOperationId();
+                    fromClipboard(
+                        e.clipboardData.types.includes(textHtml) ? e.clipboardData.getData(textHtml) : undefined,
+                        e.clipboardData.types.includes(textPlain) ? e.clipboardData.getData(textPlain) : undefined,
+                    );
                 } else {
                     return; // I didn't want to read that paste value anyway
                 }
@@ -4035,7 +4054,11 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                             if (newVal !== undefined) {
                                 const target = cellData.clipboardData;
                                 const copiedFrom = cutSources === undefined
-                                    ? verifiedCopyOrigin(dataItem, target?.source ?? destinationSource)
+                                    ? verifiedCopyOrigin(
+                                        dataItem,
+                                        target?.source ?? destinationSource,
+                                        expectedOperation,
+                                    )
                                     : undefined;
                                 editList.push({
                                     ...newVal,
@@ -4186,15 +4209,23 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             canvasRef.current?.contains(document.activeElement) === true
                 ? onPasteAdmissionRef.current?.(pasted)
                 : undefined;
-        let captured: { html?: string; text?: string } | undefined;
+        let captured: CapturedPaste | undefined;
         if (e?.clipboardData !== null && e?.clipboardData !== undefined) {
-            captured = {};
-            if (e.clipboardData.types.includes("text/html")) {
-                captured.html = e.clipboardData.getData("text/html");
-            }
-            if (e.clipboardData.types.includes("text/plain")) {
-                captured.text = e.clipboardData.getData("text/plain");
-            }
+            const html = e.clipboardData.types.includes("text/html")
+                ? e.clipboardData.getData("text/html")
+                : undefined;
+            const text = e.clipboardData.types.includes("text/plain")
+                ? e.clipboardData.getData("text/plain")
+                : undefined;
+            // The copy this clipboard is checked against is the one current
+            // now, not after admission: a later Copy must not vouch for it.
+            const textCopy = resolveTextCopy(html, text);
+            captured = {
+                ...(html === undefined ? {} : { html }),
+                ...(text === undefined ? {} : { text }),
+                operationId: currentClipboardOperationId(),
+                ...(textCopy === undefined ? {} : { textCopy }),
+            };
         }
         const queued = pasteTailRef.current
             .catch(() => undefined)

@@ -12,6 +12,7 @@ import {
     type Item,
 } from "../index.js";
 import type { CustomCell, EditListItem, SizedGridColumn } from "../internal/data-grid/data-grid-types.js";
+import { beginClipboardOperation } from "../data-editor/copy-paste.js";
 import type { DataEditorRef } from "../data-editor/data-editor.js";
 import { assert } from "../common/support.js";
 import { vi, type Mock, expect, describe, test, beforeEach, afterEach } from "vitest";
@@ -4044,6 +4045,74 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         await pasteHtml(html.replace(/data-tv-operation="[^"]*"/g, 'data-tv-operation="0000000000000000"'));
         expect(editSpy.mock.calls[0][0].every((item: EditListItem) => item.copiedFrom === undefined))
             .toBe(true);
+    });
+
+    test("a copy made while a paste waits for admission does not unvouch for it", async () => {
+        const source = "workbook-1/sheet-1/projection-1";
+        const cell = ([col, row]: Item): GridCell => ({
+            kind: GridCellKind.Text,
+            data: `${col}, ${row}`,
+            displayData: `${col}, ${row}`,
+            allowOverlay: true,
+            clipboardData: {
+                source,
+                location: [col, row] as const,
+                gridLocation: [col, row] as const,
+                rowIdentity: { kind: "source" as const, sourceRow: row },
+            },
+        });
+        const editSpy = vi.fn(() => true);
+        let admit!: () => void;
+        const admission = vi.fn(() => new Promise<void>((resolve) => {
+            admit = resolve;
+        }));
+        vi.useFakeTimers();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={cell}
+                onPaste={true}
+                onCellsEdited={editSpy}
+                onPasteAdmission={admission}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 2 + 16,
+        });
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/html")).toContain("data-tv-operation"));
+        sendClick(canvas, {
+            clientX: 300,
+            clientY: 36 + 32 * 3 + 16,
+        });
+        vi.useRealTimers();
+        // The event's clipboard data is taken now, before admission.
+        fireEvent.paste(window, {
+            clipboardData: {
+                types: ["text/html", "text/plain"],
+                getData: (type: string) => copied.get(type) ?? "",
+            },
+        });
+        await vi.waitFor(() => expect(admission).toHaveBeenCalledOnce());
+        // Another copy lands before the paste is admitted.
+        beginClipboardOperation();
+        admit();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
+            location: [1, 3],
+            copiedFrom: { cell: { sourceColumn: 1, rowIdentity: { kind: "source", sourceRow: 2 } } },
+        })], "paste");
     });
 
     test("plain text alone is an external paste, even when it matches a copy", async () => {

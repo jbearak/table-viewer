@@ -116,14 +116,21 @@ export function parse_cell_edit(input: string, syntax: EditSyntax): ParsedCellEd
 }
 
 /**
- * The editor spelling of a literal plain string: what to commit so that
- * {@link parse_cell_edit} gives back exactly `text`. A paste of the app's own
- * copy of a plain cell uses it, so `*draft*` stays two asterisks around a word
- * instead of becoming an italic run. Formula text is left alone, since the
- * parser does not read it as markup.
+ * A literal plain string as a committed edit: the app's own copy of a plain
+ * cell pastes as exactly its text, so `*draft*` stays two asterisks around a
+ * word rather than an italic run. Text that would read as a formula carries
+ * explicit plain runs, which every layer treats as text (see
+ * `xlsx_edit_writes_formula`), so a copied string `=1+1` stays a string.
  */
-export function literal_edit_text(text: string, syntax: EditSyntax): string {
-    return edit_display_text({ text }, syntax);
+export function literal_cell_edit(text: string, syntax: EditSyntax): ParsedCellEdit {
+    return syntax === 'markdown' && is_xlsx_formula_text(text)
+        ? { text, rich: rich_text_from_plain(text) }
+        : { text };
+}
+
+/** A committed edit's text, parsed as the editor does unless it is literal. */
+export function parse_committed_edit(input: string, syntax: EditSyntax, literal = false): ParsedCellEdit {
+    return literal ? literal_cell_edit(input, syntax) : parse_cell_edit(input, syntax);
 }
 
 /** A ParsedCellEdit as the format-neutral value pending-changes.ts compares. */

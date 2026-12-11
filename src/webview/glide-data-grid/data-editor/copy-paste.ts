@@ -61,7 +61,117 @@ let currentClipboardOperation: string | undefined;
 /** Start a copy or cut: the token its clipboard payload carries. */
 export function beginClipboardOperation(): string {
     currentClipboardOperation = globalThis.crypto.randomUUID();
+    currentTextCopy = undefined;
     return currentClipboardOperation;
+}
+
+/** The token of the latest copy or cut, as a paste reads it when it takes the clipboard. */
+export function currentClipboardOperationId(): string | undefined {
+    return currentClipboardOperation;
+}
+
+/** A copied row's worksheet identity, when it has one. */
+export interface TextCopyRow {
+    readonly displayRow: number;
+    readonly rowIdentity?:
+        | { readonly kind: "source"; readonly sourceRow: number }
+        | { readonly kind: "pending"; readonly pendingRowId: string };
+    /** The workbook row the identity stands at (`location[1]`). */
+    readonly locationRow?: number;
+}
+
+/** A copied column's worksheet identity, when it is a source column. */
+export interface TextCopyColumn {
+    readonly displayColumn: number;
+    readonly sourceColumn?: number;
+}
+
+/**
+ * The host's own text copy, held in memory: its exact cells, which of them
+ * are literal text, and where each came from. The clipboard carries only the
+ * text and this copy's token; a paste uses the record when both match.
+ */
+interface TextCopyRecord {
+    readonly operationId: string;
+    readonly source: string;
+    readonly text: string;
+    readonly rows: readonly TextCopyRow[];
+    readonly columns: readonly TextCopyColumn[];
+    /** Row-major cell values; a row shorter than `columns` (a header) is padded. */
+    readonly values: readonly (readonly string[])[];
+    /** Row-major: 1 where the cell's text is a literal value. */
+    readonly literal: Uint8Array;
+}
+
+let currentTextCopy: TextCopyRecord | undefined;
+
+const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n");
+
+/**
+ * Record a text copy as this window's latest copy, and give the HTML flavor
+ * to write beside `text`: a plain table of the cell texts, as other apps
+ * expect, whose only Table Viewer content is the copy's token.
+ */
+export function recordTextCopy(
+    text: string,
+    source: string,
+    values: readonly (readonly string[])[],
+    rows: readonly TextCopyRow[],
+    columns: readonly TextCopyColumn[],
+    literal: Uint8Array,
+): string {
+    const operationId = beginClipboardOperation();
+    currentTextCopy = {
+        operationId,
+        source,
+        text: normalizeLineEndings(text),
+        rows,
+        columns,
+        values,
+        literal,
+    };
+    const lines = [`<table data-tv-copy="${operationId}"><tbody>`];
+    for (const row of values) {
+        lines.push("<tr>", ...row.map(cell => `<td>${formatHtmlTextContent(cell)}</td>`), "</tr>");
+    }
+    lines.push("</tbody></table>");
+    return lines.join("");
+}
+
+/**
+ * The cells of the host's latest text copy, when this clipboard is that copy:
+ * its HTML names the copy's token and its plain text is the copied text.
+ * Anything else is undefined, and pastes as other text does.
+ */
+export function resolveTextCopy(html: string | undefined, text: string | undefined): CopyBuffer | undefined {
+    const record = currentTextCopy;
+    if (record === undefined || html === undefined || text === undefined) return undefined;
+    const token = /<table\b[^>]*\bdata-tv-copy="([A-Za-z0-9-]{16,128})"/.exec(html)?.[1];
+    if (token !== record.operationId || normalizeLineEndings(text) !== record.text) return undefined;
+    const width = record.columns.length;
+    return record.values.map((row, r) => row.map((value, c) => {
+        const { displayRow, rowIdentity, locationRow } = record.rows[r] ?? { displayRow: 0 };
+        const { displayColumn, sourceColumn } = record.columns[c] ?? { displayColumn: c };
+        const literal = record.literal[r * width + c] === 1;
+        return {
+            rawValue: value,
+            formatted: value,
+            format: "string" as const,
+            copyMark: { operationId: record.operationId, ...(literal ? { literal: true as const } : {}) },
+            ...(rowIdentity === undefined || locationRow === undefined || sourceColumn === undefined
+                ? {}
+                : {
+                    clipboardData: {
+                        source: record.source,
+                        location: [sourceColumn, locationRow] as const,
+                        gridLocation: [displayColumn, displayRow] as const,
+                        rowIdentity,
+                        action: "copy" as const,
+                        operationId: record.operationId,
+                    },
+                }),
+        };
+    }));
 }
 export type CopyBuffer = CellBuffer[][];
 export type CutSourceIdentity = CopyBuffer;
@@ -490,9 +600,13 @@ export function resolveCopyBufferValue(
 export function verifiedCopyOrigin(
     cell: CellBuffer,
     destinationSource: string | undefined,
+    /** The latest copy's token when the paste took the clipboard. */
+    expectedOperationId: string | undefined,
 ): PasteOrigin | undefined {
     const mark = cell.copyMark;
-    if (mark === undefined || mark.operationId !== currentClipboardOperation) return undefined;
+    if (mark === undefined || expectedOperationId === undefined || mark.operationId !== expectedOperationId) {
+        return undefined;
+    }
     const metadata = cell.clipboardData;
     const sameSheetCell = metadata !== undefined
         && metadata.action === "copy"
@@ -679,7 +793,7 @@ function renderedRowGroups(table: Element): Element[][] {
  * a new line, as a browser renders it. Whitespace between a list's items is
  * markup indentation and is not rendered.
  */
-function visibleCellText(cell: Element): string {
+function visibleCellText(cell: Element, explicitBreaks: ReadonlySet<Node>): string {
     if (cell.querySelector("li") === null) return cell.textContent ?? "";
     let text = "";
     // A list ends its line: text after it starts a new one.
@@ -688,6 +802,13 @@ function visibleCellText(cell: Element): string {
         if (text !== "" && !text.endsWith("\n")) text += "\n";
     };
     const walk = (node: Node): void => {
+        // A `<br>` is a line break of its own, never source whitespace.
+        if (explicitBreaks.has(node)) {
+            if (breakBeforeText) newLine();
+            breakBeforeText = false;
+            text += "\n";
+            return;
+        }
         if (node.nodeType === Node.TEXT_NODE) {
             const parent = node.parentNode?.nodeName;
             const data = (node as Text).data;
@@ -719,8 +840,11 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
     const isAppleNumbers = para?.children.length === 1 && para.children[0].nodeName === "FONT";
 
     const brs = clone.querySelectorAll("br");
+    const explicitBreaks = new Set<Node>();
     for (const br of brs) {
-        br.replaceWith("\n");
+        const lineBreak = clone.ownerDocument.createTextNode("\n");
+        explicitBreaks.add(lineBreak);
+        br.replaceWith(lineBreak);
     }
 
     const attributeValue = clone.getAttribute("gdg-raw-value");
@@ -765,7 +889,7 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
             ...withClipboardData,
         };
     }
-    let textContent = visibleCellText(clone);
+    let textContent = visibleCellText(clone, explicitBreaks);
     if (isAppleNumbers) {
         // replace any newline not preceded by a newline
         textContent = textContent.replace(/\n(?!\n)/g, "");

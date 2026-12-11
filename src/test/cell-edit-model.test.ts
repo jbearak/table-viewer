@@ -6,8 +6,9 @@ import {
     cell_effective_rich_text,
     cell_whole_style,
     edit_display_text,
-    literal_edit_text,
+    literal_cell_edit,
     parse_cell_edit,
+    parse_committed_edit,
 } from '../cell-edit-model';
 import {
     decode_stored_per_file_state,
@@ -105,23 +106,23 @@ describe('edit_display_text', () => {
     });
 });
 
-describe('literal_edit_text', () => {
+describe('literal_cell_edit', () => {
     it.each([
         'Budget *draft* v2',
         '**bold** and __under__',
         'a_b_c * x ~~y~~ `code` \\ back\\slash',
         '[link](https://example.com) <u>tag</u>',
-        '***',
-        '\\*escaped\\*',
-        'line one\nline *two*',
         '',
-    ])('parses back to the literal text %j', (text) => {
-        expect(parse_cell_edit(literal_edit_text(text, 'markdown'), 'markdown')).toEqual({ text });
+    ])('commits %j as exactly that text', (text) => {
+        expect(parse_committed_edit(text, 'markdown', true)).toEqual({ text });
     });
 
-    it('leaves formula text and plain syntax alone', () => {
-        expect(literal_edit_text('=E5*F5', 'markdown')).toBe('=E5*F5');
-        expect(literal_edit_text('*x*', 'plain')).toBe('*x*');
+    it('keeps formula-looking text a string with explicit plain runs', () => {
+        expect(literal_cell_edit('=1+1', 'markdown')).toEqual({ text: '=1+1', rich: { runs: [{ text: '=1+1' }] } });
+        // Plain syntax has no formulas to avoid.
+        expect(literal_cell_edit('=1+1', 'plain')).toEqual({ text: '=1+1' });
+        // Without the literal mark, the editor reads markup and formulas.
+        expect(parse_committed_edit('=1+1', 'markdown')).toEqual({ text: '=1+1' });
     });
 });
 

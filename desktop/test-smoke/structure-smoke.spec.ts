@@ -1200,7 +1200,7 @@ test('a workbook row copied with Copy and pasted onto itself is no edit', async 
     // The HTML flavor carries the copy's token: plain text alone pastes as
     // someone else's text.
     const copied_html = await app!.evaluate(({ clipboard }) => clipboard.readHTML());
-    expect(copied_html).toContain('data-tv-operation');
+    expect(copied_html).toContain('data-tv-copy');
 
     // Paste that copy back, as Cmd/Ctrl+V delivers it, carried on the event
     // so another run's copy cannot replace it first.

@@ -3,6 +3,9 @@ import { GridCellKind, type GridCell, BooleanIndeterminate } from "../index.js";
 import {
     beginClipboardOperation,
     copyBufferHtml,
+    currentClipboardOperationId,
+    recordTextCopy,
+    resolveTextCopy,
     verifiedCopyOrigin,
     cutSourceGridLocations,
     copyBufferContainsCut,
@@ -945,19 +948,19 @@ describe("verifiedCopyOrigin", () => {
     test("names the source cell on its own sheet and only literalness on another", () => {
         const operationId = beginClipboardOperation();
         const cell = copied(operationId, true);
-        expect(verifiedCopyOrigin(cell, "sheet-a")).toEqual({
+        expect(verifiedCopyOrigin(cell, "sheet-a", operationId)).toEqual({
             literal: true,
             cell: { sourceColumn: 3, rowIdentity: { kind: "source", sourceRow: 1 } },
         });
-        expect(verifiedCopyOrigin(cell, "sheet-b")).toEqual({ literal: true });
-        expect(verifiedCopyOrigin(copied(operationId, false), "sheet-b")).toBeUndefined();
+        expect(verifiedCopyOrigin(cell, "sheet-b", operationId)).toEqual({ literal: true });
+        expect(verifiedCopyOrigin(copied(operationId, false), "sheet-b", operationId)).toBeUndefined();
     });
 
     test("an older copy's payload, or text without a mark, is external", () => {
         const older = copied(beginClipboardOperation(), true);
-        beginClipboardOperation();
-        expect(verifiedCopyOrigin(older, "sheet-a")).toBeUndefined();
-        expect(verifiedCopyOrigin(makeCellBuffer("Budget *draft* v2"), "sheet-a")).toBeUndefined();
+        const current = beginClipboardOperation();
+        expect(verifiedCopyOrigin(older, "sheet-a", current)).toBeUndefined();
+        expect(verifiedCopyOrigin(makeCellBuffer("Budget *draft* v2"), "sheet-a", current)).toBeUndefined();
     });
 });
 
@@ -972,5 +975,57 @@ test("a cell with no clipboard identity can still mark its copied text literal",
     }]], [0], "copy", operationId).textHtml;
     const [[cell]] = decodeHTML(html)!;
     expect(cell.copyMark).toEqual({ operationId, literal: true });
-    expect(verifiedCopyOrigin(cell, "sheet-a")).toEqual({ literal: true });
+    expect(verifiedCopyOrigin(cell, "sheet-a", operationId)).toEqual({ literal: true });
+});
+
+describe("text copy record", () => {
+    const record = (values: string[][]) => {
+        const text = values.map(row => row.join("\t")).join("\n");
+        const html = recordTextCopy(
+            text,
+            "sheet-a",
+            values,
+            values.map((_, row) => ({
+                displayRow: row,
+                rowIdentity: { kind: "source" as const, sourceRow: row + 10 },
+                locationRow: row + 10,
+            })),
+            values[0].map((_, column) => ({ displayColumn: column, sourceColumn: column })),
+            Uint8Array.from(values.flat().map((_, index) => index % 2)),
+        );
+        return { text, html };
+    };
+
+    test("gives back the exact copied cells when the token and the text both match", () => {
+        // A bare CR and a leading quote survive: nothing is parsed from text.
+        const { text, html } = record([["=1+1", "a\rb"], ['"review', "Ready"]]);
+        expect(html).not.toContain("data-tv-raw");
+        const cells = resolveTextCopy(html, text.replace(/\n/g, "\r\n"))!;
+        expect(cells.map(row => row.map(cell => cell.rawValue))).toEqual([["=1+1", "a\rb"], ['"review', "Ready"]]);
+        const token = currentClipboardOperationId();
+        expect(cells[0][1].copyMark).toEqual({ operationId: token, literal: true });
+        expect(verifiedCopyOrigin(cells[1][0], "sheet-a", token)).toEqual({
+            cell: { sourceColumn: 0, rowIdentity: { kind: "source", sourceRow: 11 } },
+        });
+    });
+
+    test("is not used for other text, another token, or after another copy", () => {
+        const { text, html } = record([["6", "x"]]);
+        expect(resolveTextCopy(html, "6\ty")).toBeUndefined();
+        expect(resolveTextCopy(html.replace(/data-tv-copy="[^"]*"/, 'data-tv-copy="0000000000000000"'), text))
+            .toBeUndefined();
+        expect(resolveTextCopy(undefined, text)).toBeUndefined();
+        beginClipboardOperation();
+        expect(resolveTextCopy(html, text)).toBeUndefined();
+    });
+
+    test("writes an ordinary table for other apps", () => {
+        const { html } = record([["a <b>", "c"]]);
+        expect(decodeHTML(html)?.map(row => row.map(cell => cell.rawValue))).toEqual([["a <b>", "c"]]);
+    });
+});
+
+test("explicit line breaks after a list each count", () => {
+    const html = `<table><tr><td><ol><li>Wash</li><li>Dry</li></ol><br><br>Then store.</td></tr></table>`;
+    expect(decodeHTML(html)?.[0][0].rawValue).toBe("Wash\nDry\n\n\nThen store.");
 });

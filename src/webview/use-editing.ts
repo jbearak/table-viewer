@@ -47,6 +47,7 @@ import {
     dirty_value_edit_text,
     edit_display_text,
     parse_cell_edit,
+    parse_committed_edit,
     type EditableSourceCell,
     type EditSyntax,
     type ParsedCellEdit,
@@ -178,6 +179,8 @@ export interface CellValueEdit {
     readonly source_row: number;
     readonly source_col: number;
     readonly value: string;
+    /** `value` is literal text, not editor markup (the app's own copy of a plain cell). */
+    readonly literal?: true;
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
@@ -331,12 +334,14 @@ function plan_value_write(
     persisted_link: CellHyperlink | null,
     persisted_formatting_known: boolean,
     syntax: EditSyntax,
-    edit?: Pick<CellValueEdit, 'source_row' | 'source_col' | 'editOrder' | 'movedFrom'>,
+    edit?: Pick<CellValueEdit, 'source_row' | 'source_col' | 'editOrder' | 'movedFrom' | 'literal'>,
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
 ): PlannedOverlayWrite {
-    const parsed = typeof input === 'string' ? parse_cell_edit(input, syntax) : input;
+    const parsed = typeof input === 'string'
+        ? parse_committed_edit(input, syntax, edit?.literal === true)
+        : input;
     // A pending link change is its own dimension: a text revert must not
     // discard it, and a text commit must carry it forward.
     const link_dimension = before_entry?.link !== undefined
@@ -901,7 +906,7 @@ export function use_editing(
             const anchor = syntax === 'markdown' ? options?.anchor_formula : undefined;
             if (anchor !== undefined) {
                 for (const edit of edits) {
-                    const parsed = edit.parsed ?? parse_cell_edit(edit.value, syntax);
+                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal === true);
                     if (!xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs)) continue;
                     if (edit.openedValue !== undefined
                         && cell_edits_equal(parsed, parse_cell_edit(edit.openedValue, syntax))) continue;
@@ -923,7 +928,7 @@ export function use_editing(
                 label,
                 additional_history_changes,
                 (edit, before_entry, _before_overlay, persisted) => {
-                    const parsed = edit.parsed ?? parse_cell_edit(edit.value, syntax);
+                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal === true);
                     const formula_anchors = anchors_by_edit.get(edit);
                     const persisted_cell = 'persistedCell' in edit
                         ? edit.persistedCell

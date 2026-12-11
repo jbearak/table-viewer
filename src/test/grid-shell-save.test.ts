@@ -1782,11 +1782,16 @@ describe('GridShell paste of the text Copy wrote', () => {
         await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
         const item = write.mock.calls[0][0][0];
         expect(await item.items['text/plain'].text()).toBe('6\t"review\tReady');
-        // The module the shell loaded, which holds the current copy's token.
-        const { decodeHTML, verifiedCopyOrigin } = await import('../webview/glide-data-grid/data-editor/copy-paste');
-        const pasted = decodeHTML(await item.items['text/html'].text())!;
+        // The module the shell loaded, which holds the current copy's record.
+        const { currentClipboardOperationId, resolveTextCopy, verifiedCopyOrigin } =
+            await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const html = await item.items['text/html'].text();
+        // The clipboard carries the token, not the cells' provenance.
+        expect(html).not.toContain('data-tv-literal');
+        const token = currentClipboardOperationId();
+        const pasted = resolveTextCopy(html, await item.items['text/plain'].text())!;
         expect(pasted[0].map((cell) => cell.rawValue)).toEqual(['6', '"review', 'Ready']);
-        const origins = pasted[0].map((cell) => verifiedCopyOrigin(cell, 'Sheet1-source'));
+        const origins = pasted[0].map((cell) => verifiedCopyOrigin(cell, 'Sheet1-source', token));
         // Another worksheet learns only which values are literal text.
         expect(origins).toEqual([undefined, { literal: true }, { literal: true }]);
         const source = (grid_mock.props!.getCellContent as unknown as (
@@ -1795,7 +1800,7 @@ describe('GridShell paste of the text Copy wrote', () => {
         const items = pasted[0].map((cell, column) => ({
             location: [column, 0] as [number, number],
             value: { kind: 'text', data: String(cell.rawValue) },
-            copiedFrom: verifiedCopyOrigin(cell, source) as never,
+            copiedFrom: verifiedCopyOrigin(cell, source, token) as never,
         }));
         expect(items[0].copiedFrom).toEqual({
             cell: { sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 0 } },
@@ -1827,8 +1832,12 @@ describe('GridShell copy with headers', () => {
         );
         await act(async () => grid_actions_ref.current!.copy_sheet());
         await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
-        const { decodeHTML } = await import('../webview/glide-data-grid/data-editor/copy-paste');
-        const pasted = decodeHTML(await write.mock.calls[0][0][0].items['text/html'].text())!;
+        const { resolveTextCopy } = await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const item = write.mock.calls[0][0][0];
+        const pasted = resolveTextCopy(
+            await item.items['text/html'].text(),
+            await item.items['text/plain'].text(),
+        )!;
         expect(pasted.map((row) => row.map((cell) => [cell.rawValue, cell.copyMark?.literal]))).toEqual([
             [[expect.any(String), true], [expect.any(String), true]],
             [['Budget *draft* v2', true], ['6', undefined]],
@@ -1871,6 +1880,22 @@ describe('GridShell paste of a copied plain cell', () => {
         ) => { clipboardData?: { literal?: true } })([column, 0]).clipboardData;
         expect(metadata(0)).toMatchObject({ literal: true });
         expect(metadata(1)?.literal).toBeUndefined();
+    });
+
+    it('keeps a copied string that looks like a formula a string', async () => {
+        const { edit_session } = await render_sheet();
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{
+                location: [1, 0],
+                value: { kind: 'text', data: '=1+1' },
+                copiedFrom: { literal: true },
+            }], 'paste');
+        });
+        // Explicit plain runs: text to every layer, never a formula.
+        expect(edit_session!.get('0:1')).toMatchObject({
+            value: '=1+1',
+            valueRuns: { runs: [{ text: '=1+1' }] },
+        });
     });
 
     it('still reads other pasted text as the editor does', async () => {
