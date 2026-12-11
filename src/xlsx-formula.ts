@@ -1676,13 +1676,22 @@ export function retarget_moved_a1_formula(
     );
 }
 
-/** Resolve supported A1 qualifiers once against the workbook's sheet slots. */
+/**
+ * Resolve supported A1 qualifiers once against the workbook's sheet slots.
+ *
+ * A 3D reference such as `Sales:Orders!B2` reads the same cells on every
+ * worksheet from the first named to the last, in tab order. It is listed once
+ * for each of those worksheets, so a change on any of them reaches the
+ * formula. A span whose ends do not both name a worksheet here, or whose
+ * cells are not a plain A1 reference, is taken to cover every worksheet or
+ * every cell, since what it reads is unknown.
+ */
 export function workbook_a1_formula_references(
     formula: string,
     formula_sheet_index: number,
     sheet_names: readonly string[],
 ): WorkbookA1FormulaReference[] {
-    return a1_formula_references(formula).flatMap((reference) => {
+    const resolved = a1_formula_references(formula).flatMap((reference) => {
         const source_sheet_index = reference.sheetName === undefined
             ? formula_sheet_index
             : find_sheet_index(sheet_names, reference.sheetName);
@@ -1695,6 +1704,57 @@ export function workbook_a1_formula_references(
             lastColumn: reference.lastColumn,
         }];
     });
+    // Every 3D form has a `:` before a `!`; most formulas have neither.
+    const colon = formula.indexOf(':');
+    if (colon < 0 || formula.indexOf('!', colon) < 0) return resolved;
+    const seen = new Set(resolved.map((reference) => three_d_key(reference)));
+    for (const issue of formula_reference_tokens(formula).issues) {
+        if (issue.kind !== 'threeDimensional') continue;
+        for (const reference of three_d_references(formula, issue, sheet_names)) {
+            const key = three_d_key(reference);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            resolved.push(reference);
+        }
+    }
+    return resolved;
+}
+
+function three_d_key(reference: WorkbookA1FormulaReference): string {
+    return `${reference.sourceSheetIndex}:${reference.firstRow}:${reference.firstColumn}:`
+        + `${reference.lastRow}:${reference.lastColumn}`;
+}
+
+function three_d_references(
+    formula: string,
+    issue: FormulaReferenceIssue,
+    sheet_names: readonly string[],
+): WorkbookA1FormulaReference[] {
+    if (sheet_names.length === 0) return [];
+    // The cells follow the last `!` of the span: a sheet name may hold one
+    // when quoted, but the A1 text after it cannot.
+    const bang = formula.lastIndexOf('!', issue.end - 1);
+    const cells = bang >= issue.start ? a1_formula_reference_at(formula, bang + 1) : undefined;
+    const area = cells === undefined || cells.reference.sheetName !== undefined
+        ? { firstRow: 0, firstColumn: 0, lastRow: MAX_ROW - 1, lastColumn: MAX_COLUMN - 1 }
+        : {
+            firstRow: cells.reference.firstRow,
+            firstColumn: cells.reference.firstColumn,
+            lastRow: cells.reference.lastRow,
+            lastColumn: cells.reference.lastColumn,
+        };
+    const ends = issue.worksheets.length === 2
+        && issue.worksheets.every((name) => name !== undefined)
+        ? issue.worksheets.map((name) => find_sheet_index(sheet_names, name!))
+        : [-1];
+    const [first, last] = ends.some((index) => index < 0)
+        ? [0, sheet_names.length - 1]
+        : [Math.min(ends[0], ends[1]), Math.max(ends[0], ends[1])];
+    const references: WorkbookA1FormulaReference[] = [];
+    for (let sheet = first; sheet <= last; sheet += 1) {
+        references.push({ sourceSheetIndex: sheet, ...area });
+    }
+    return references;
 }
 
 /**

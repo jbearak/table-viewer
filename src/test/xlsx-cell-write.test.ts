@@ -2280,6 +2280,38 @@ describe('write_xlsx_cell_edits', () => {
         });
     });
 
+    it('reopens a 3D sum and its dependents as unknown when a worksheet in its span changes', async () => {
+        const raw = patched_basic([
+            [
+                '/xl/worksheets/sheet1.xml',
+                '<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>',
+                '<c r="B2"><v>30</v></c>'
+                    + '<c r="C2"><f>Inventory!C2*2</f><v>79.98</v></c>',
+            ],
+            [
+                '/xl/worksheets/sheet2.xml',
+                '<c r="C2"><v>100</v></c>',
+                '<c r="C2"><f>SUM(people:Inventory!B2)</f><v>39.99</v></c>',
+            ],
+        ]);
+        const parsed_source = (await parse_xlsx(raw)).data;
+
+        for (const options of [{}, { formulaDependencies: parsed_source.sheets }]) {
+            const out = write_xlsx_workbook_cell_edits(raw, [
+                { sheetIndex: 0, edits: [{ row: 1, col: 1, value: '40' }] },
+            ], options);
+            const { data } = await parse_xlsx(out);
+            expect(data.sheets[1].rows[1][2]).toMatchObject({
+                formula: '=SUM(people:Inventory!B2)',
+                formulaResultPending: true,
+            });
+            expect(data.sheets[0].rows[1][2]).toMatchObject({
+                formula: '=Inventory!C2*2',
+                formulaResultPending: true,
+            });
+        }
+    });
+
     it('reopens recursive cross-sheet formula dependents as unknown', async () => {
         const raw = patched_basic([
             [

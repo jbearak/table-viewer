@@ -281,6 +281,37 @@ describe('workbook_a1_formula_references', () => {
     });
 });
 
+describe('workbook_a1_formula_references across 3D spans', () => {
+    const sheets = ['Sales', 'Rates', 'Orders', 'Totals'];
+    const read = (formula: string) => workbook_a1_formula_references(formula, 3, sheets)
+        .map(({ sourceSheetIndex, firstRow, firstColumn, lastRow, lastColumn }) =>
+            [sourceSheetIndex, firstRow, firstColumn, lastRow, lastColumn]);
+
+    it('lists the cells once for each worksheet in the span, in tab order', () => {
+        expect(read('=SUM(Sales:Orders!B2)')).toEqual([
+            [0, 1, 1, 1, 1], [1, 1, 1, 1, 1], [2, 1, 1, 1, 1],
+        ]);
+        // Reversed ends, a quoted span and a range read the same worksheets.
+        expect(read("=SUM('Orders:Rates'!B2:C3)")).toEqual([
+            [1, 1, 1, 2, 2], [2, 1, 1, 2, 2],
+        ]);
+        expect(read('=SUM(Sales:Rates!B:B)+C3')).toEqual([
+            [3, 2, 2, 2, 2], [0, 0, 1, 1_048_575, 1], [1, 0, 1, 1_048_575, 1],
+        ]);
+    });
+
+    it('covers every worksheet when an end of the span is not one of them', () => {
+        expect(read('=SUM(Sales:Missing!B2)').map(([sheet]) => sheet)).toEqual([0, 1, 2, 3]);
+    });
+
+    it('leaves formulas without a span as they were', () => {
+        expect(read('=Sales!A1:B2+Rates!C3')).toEqual([
+            [0, 0, 0, 1, 1], [1, 2, 2, 2, 2],
+        ]);
+        expect(read('="Sales:Orders!B2"')).toEqual([]);
+    });
+});
+
 describe('sheet-name matching', () => {
     const names = ['Data', 'Ｄata', 'Da\u200bta', '\ufb00', 'Straße', 'F'];
 
