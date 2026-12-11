@@ -84,6 +84,7 @@ import {
 } from './formula-calculation';
 import { is_xlsx_formula_edit, type XlsxCellEdit } from './xlsx-cell-write';
 import { retarget_renamed_structured_formula } from './xlsx-formula';
+import { header_name_key } from './sheet-name-key';
 import { pending_formula_cells_referencing_provisional_rows } from './pending-formula-rebase';
 import {
     base_validation_save_rejection,
@@ -1900,22 +1901,26 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         // A saved name another column gave up in this save and that a
         // column takes again: Save rewrites `[@Old]` in the formulas it
         // writes to the renamed column, so a new formula naming it may mean
-        // either column. Those formulas are refused below.
-        const vacated = new Map<string, number>();
+        // either column. Those formulas are refused below. Names compare by
+        // the key structured references match on.
+        const vacated = new Map<string, number[]>();
         for (const column of changed_columns) {
-            const saved_key = normalized_column_name(source_names[column] ?? '');
-            if (saved_key !== '' && saved_key !== normalized_column_name(final_names[column] ?? '')) {
-                vacated.set(saved_key, column);
-            }
+            const saved_key = header_name_key(source_names[column] ?? '');
+            if (saved_key === '' || saved_key === header_name_key(final_names[column] ?? '')) continue;
+            vacated.set(saved_key, [...(vacated.get(saved_key) ?? []), column]);
         }
-        const reuse = (normalized: string, taker?: number): void => {
-            const column = vacated.get(normalized);
-            if (column === undefined || column === taker) return;
-            let names = reused_column_names.get(worksheet.sheetIndex);
-            if (names === undefined) reused_column_names.set(worksheet.sheetIndex, names = new Set());
-            names.add(source_names[column]!);
+        const reuse = (name: string, taker?: number): void => {
+            for (const column of vacated.get(header_name_key(committed_column_name(name))) ?? []) {
+                if (column === taker) continue;
+                let names = reused_column_names.get(worksheet.sheetIndex);
+                if (names === undefined) reused_column_names.set(worksheet.sheetIndex, names = new Set());
+                names.add(source_names[column]!);
+            }
         };
-        for (const normalized of pending_names) reuse(normalized);
+        for (const column of (worksheet.structure === undefined ? [] : worksheet.structural.pendingColumns ?? [])) {
+            reuse(column.header);
+        }
+        for (const column of changed_columns) reuse(final_names[column]!, column);
         for (const column of changed_columns) {
             const normalized = normalized_column_name(final_names[column]);
             if (normalized === '') continue;
@@ -1924,7 +1929,6 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             if (deleted !== undefined) {
                 throw new Error(`A deleted column on this sheet is named ${source_names[deleted]}. Restore it or choose another name.`);
             }
-            reuse(normalized, column);
             if (pending_names.includes(normalized) || final_names.some((name, candidate) => (
                 candidate !== column
                 && !removed.has(candidate)

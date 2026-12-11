@@ -10,11 +10,11 @@ import { FileParquetDataSource } from '../data-source/file-parquet-source';
 import { ParquetDataSource } from '../data-source/parquet-source';
 import { CompareDataSource } from '../diff-compare/compare-session';
 
-// hyparquet_default stores `unique` PLAIN, so its footer bounds the text a
-// scan holds, and `word` in a dictionary, whose rows share their strings.
+// hyparquet_default stores `unique` PLAIN and `word` in a dictionary, whose
+// rows share their strings, so `word`'s stored bytes are far fewer.
 const FIXTURE = path.join(__dirname, 'fixtures', 'parquet', 'hyparquet_default.parquet');
-/** Under what `unique` holds, over what `word`'s dictionary would. */
-const SMALL_LIMIT = 4_096;
+/** Under `unique`'s figure (29,982), over `word`'s (11,832). */
+const SMALL_LIMIT = 20_000;
 const REFUSAL = /^This column holds too much text to sort or filter \(over .+\)\.$/;
 
 function column_of(source: DataSource, name: string): number {
@@ -73,11 +73,13 @@ describe('column scan byte limit', () => {
             }
         });
 
-        it(`does not refuse a ${kind} dictionary-encoded text column`, async () => {
+        it(`counts a ${kind} dictionary-encoded text column by its stored bytes, so a small one passes`, async () => {
             const source = await open();
             try {
                 const word = column_of(source, 'word');
-                expect(source.column_scan_bytes?.(0, word)).toBeUndefined();
+                const bytes = source.column_scan_bytes?.(0, word);
+                expect(bytes).toBeGreaterThan(source.meta().sheets[0].rowCount * 16);
+                expect(bytes).toBeLessThan(SMALL_LIMIT);
                 const analysis = await analyze(source, word, SMALL_LIMIT);
                 expect(analysis.values).toHaveLength(source.meta().sheets[0].rowCount);
             } finally {
