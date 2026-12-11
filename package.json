@@ -304,7 +304,7 @@
     "@types/vscode": "^1.125.0",
     "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^3.9.2",
+    "@vscode/vsce": "^4.1.1",
     "dta-parser-1.1": "npm:@jbearak/dta-parser@1.1.0",
     "electron": "43.8.13",
     "electron-builder": "^26.18.0",
