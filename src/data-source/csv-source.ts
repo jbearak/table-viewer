@@ -354,7 +354,7 @@ export class CsvDataSource implements DataSource {
  * avoiding string accumulation and cell creation for unrequested fields keeps
  * transform materialization proportional to selected columns rather than sheet
  * width. Requested order and duplicates are preserved. */
-function split_csv_selected_columns(
+export function split_csv_selected_columns(
     text: string,
     delimiter: string,
     column_indices: readonly number[],
@@ -369,24 +369,36 @@ function split_csv_selected_columns(
 
     const rows: string[][] = [];
     let selected = new Array<string>(column_indices.length).fill('');
-    let field = '';
+    // A requested field is built from slices of `text`, joined once, not a
+    // character at a time (see split_csv_rows_with in line-index.ts).
+    let parts: string[] = [];
+    // Start of the pending plain run: text[run, index) belongs to the field.
+    let run = 0;
     let field_index = 0;
     let requested = requested_positions.get(0);
     let in_quotes = false;
     let field_start = true;
     let row_dirty = false;
 
-    const end_field = () => {
+    const take = (end: number) => {
+        if (requested && end > run) parts.push(text.slice(run, end));
+    };
+    const end_field = (end: number) => {
         if (requested) {
+            take(end);
+            // A lone slice would keep the whole decoded fragment alive for as
+            // long as a transform holds this one value, so it is copied: V8
+            // flattens the concatenation into a new string before slicing it.
+            const field = parts.length === 1 ? (` ${parts[0]}`).slice(1) : parts.join('');
             for (const position of requested) selected[position] = field;
+            parts = [];
         }
-        field = '';
         field_index += 1;
         requested = requested_positions.get(field_index);
         field_start = true;
     };
-    const end_row = () => {
-        end_field();
+    const end_row = (end: number) => {
+        end_field(end);
         rows.push(selected);
         selected = new Array<string>(column_indices.length).fill('');
         field_index = 0;
@@ -399,39 +411,43 @@ function split_csv_selected_columns(
         if (in_quotes) {
             if (character === '"') {
                 if (index + 1 < text.length && text[index + 1] === '"') {
-                    if (requested) field += '"';
+                    take(index + 1);
+                    run = index + 2;
                     index += 1;
                     continue;
                 }
+                take(index);
+                run = index + 1;
                 in_quotes = false;
-                continue;
             }
-            if (requested) field += character;
             continue;
         }
         if (character === '"' && field_start) {
+            take(index);
+            run = index + 1;
             in_quotes = true;
             field_start = false;
             row_dirty = true;
             continue;
         }
         if (character === delimiter) {
-            end_field();
+            end_field(index);
+            run = index + 1;
             row_dirty = true;
             continue;
         }
         if (character === '\n' || character === '\r') {
+            end_row(index);
             if (character === '\r' && index + 1 < text.length && text[index + 1] === '\n') {
                 index += 1;
             }
-            end_row();
+            run = index + 1;
             continue;
         }
-        if (requested) field += character;
         field_start = false;
         row_dirty = true;
     }
-    if (row_dirty) end_row();
+    if (row_dirty) end_row(text.length);
     return rows;
 }
 
