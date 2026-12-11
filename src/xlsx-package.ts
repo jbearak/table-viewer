@@ -586,10 +586,14 @@ function worksheet_note_rows(zip: ZipPackage, sheet_path: string): ReadonlySet<n
     if (rels_bytes === null) return rows;
     const rels_xml = utf8_text(rels_bytes);
     // A relationships part that doesn't parse could hide a notes part.
+    // Every relationship must parse, with its own Id: one dropped or
+    // overwritten could be the notes part's.
     const document = scan_relationships_document(rels_xml);
+    const relationships = parse_relationships(rels_xml);
     if (document === undefined
-        || document.relationships.length !== start_tags(rels_xml, 'Relationship')) unreadable();
-    for (const relationship of parse_relationships(rels_xml).values()) {
+        || document.relationships.length !== start_tags(rels_xml, 'Relationship')
+        || relationships.size !== document.relationships.length) unreadable();
+    for (const relationship of relationships.values()) {
         if (relationship.external) continue;
         const threaded = relationship.type === THREADED_COMMENT_RELATIONSHIP;
         if (!threaded && !relationship.type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) continue;

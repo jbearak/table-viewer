@@ -237,6 +237,18 @@ describe('saved appended rows', () => {
                     comments.replace('/></Relationships>', '></Relationships>'),
                     { '/xl/comments1.xml': notes('A3') },
                 ),
+                // A relationship that doesn't parse, or a later one reusing its Id.
+                with_sheet_parts(basic, comments.replace('Id="rId1"', 'Id=rId1'), {
+                    '/xl/comments1.xml': notes('A3'),
+                }),
+                with_sheet_parts(
+                    basic,
+                    comments.replace(
+                        '</Relationships>',
+                        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/" TargetMode="External"/></Relationships>',
+                    ),
+                    { '/xl/comments1.xml': notes('A3') },
+                ),
                 with_sheet_parts(basic, comments, {
                     '/xl/comments1.xml': notes('A2', 'A3').replace('</commentList>', ''),
                 }),
