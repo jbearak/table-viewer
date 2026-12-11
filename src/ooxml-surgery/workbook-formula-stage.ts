@@ -259,6 +259,11 @@ interface Splice {
     readonly text: string;
 }
 
+/** Whether `formula` (without `=`) has a reference that moves with its cell. */
+function has_relative_reference(formula: string): boolean {
+    return wrap_translate_formula(`=${formula}`, 1, 1) !== `=${formula}`;
+}
+
 /** Whether the cell at the lowest row and lowest column of `cells` is one of them. */
 function rule_corner_covered(cells: readonly RuleCellRange[]): boolean {
     if (cells.length === 0) return true;
@@ -664,15 +669,15 @@ class Stage {
             // A construct the tokenizer cannot adjust is relative to the rule's
             // top-left like any reference, so the rule may keep its text only
             // while every covered cell, and so its top-left, stays put.
+            const kept = untouched && relative_rule_cells_unchanged(this.split, rule, now);
             const issues = relative_rule_issues(rule);
             if (issues.length > 0) {
-                if (untouched && relative_rule_cells_unchanged(this.split, rule, now)) return;
+                if (kept) return;
                 this.refuse('unrenderable-formula', index, location, issues[0]);
                 return;
             }
-            if (!(untouched && relative_rule_cells_unchanged(this.split, rule, now))
-                && rule.formulas.some((formula) => wrap_translate_formula(`=${formula}`, 1, 1) !== `=${formula}`)
-                && (!rule_corner_covered(rule.cells) || groups.some((group) => !rule_corner_covered(group.cells)))) {
+            if (!kept && [{ cells: rule.cells, formulas: rule.formulas }, ...groups].some((group) =>
+                !rule_corner_covered(group.cells) && group.formulas.some(has_relative_reference))) {
                 this.refuse('rule-anchor', index, location);
                 return;
             }

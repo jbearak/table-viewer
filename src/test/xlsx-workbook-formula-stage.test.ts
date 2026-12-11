@@ -720,6 +720,8 @@ describe('workbook formula stage: conditional formatting and data validation', (
         // A corner the rule covers, or a formula with no relative reference, is fine.
         expect(run('B2 D4 B7', 'B2=1').refusals).toEqual([]);
         expect(run('B3 D4 B7', '$B$1=1').refusals).toEqual([]);
+        // Nor is one whose only relative reference the change turns into #REF!.
+        expect(run('B3 D4 B7', 'B$3=1').refusals).toEqual([]);
     });
 
     it('splits on an insertion between the covered cells and the cells they name', () => {
