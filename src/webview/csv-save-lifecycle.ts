@@ -1,7 +1,7 @@
 import {
     dirty_entries_equal,
     dirty_entry_observed_base,
-    dirty_entry_value_changed,
+    dirty_entry_writes_value,
     dirty_entry_with_observed_file_base,
     is_strict_wire_dirty_entry,
     is_wire_save_correlation,
@@ -118,7 +118,7 @@ function strict_dirty_maps_equal_and_agree(
             || !dirty_entries_equal(left_entry, right_entry)
         ) return false;
 
-        if (dirty_entry_value_changed(left_entry)) {
+        if (dirty_entry_writes_value(left_entry)) {
             expected_edit_count += 1;
             if (
                 !Object.prototype.hasOwnProperty.call(edits, key)

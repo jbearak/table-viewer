@@ -192,7 +192,7 @@ import {
     type ExcelHeaderChange,
     dirty_entries_equal,
     dirty_entry_link_changed,
-    dirty_entry_value_changed,
+    dirty_entry_writes_value,
     is_wire_save_correlation,
     sanitized_wire_dirty_entry,
     sanitized_wire_save_maps,
@@ -9828,7 +9828,7 @@ export function attach_viewer(
                                         edits: Object.fromEntries(Object.entries(
                                             validation.dirtyEdits,
                                         ).flatMap(([key, entry]) => (
-                                            dirty_entry_value_changed(entry)
+                                            dirty_entry_writes_value(entry)
                                                 ? [[key, entry.value] as const]
                                                 : []
                                         ))),

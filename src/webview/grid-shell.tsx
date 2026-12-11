@@ -8799,8 +8799,8 @@ export function GridShell({
 
     const retained_rows = sheet_meta.sourceRowCount - pending_rows.tailRemovals.length;
     const moved_links = useMemo(() => replay_grid_links(
-        store, cell_moves ?? [], sheet_index, retained_rows, get_cell_for_source_ref.current,
-    ), [store, cell_moves, sheet_index, retained_rows]);
+        store, cell_moves ?? [], sheet_index, retained_rows, get_cell_for_source_ref.current, sheet_meta.hyperlinkRanges,
+    ), [store, cell_moves, sheet_index, retained_rows, version, sheet_meta.hyperlinkRanges]);
 
     /** The cell's *effective* hyperlink at display coordinates: a pending link
      *  edit if one exists, otherwise the loaded cell's own link. Everything
@@ -10391,7 +10391,7 @@ export function GridShell({
 
             if (cut_sources.length > 0 && explicit_gesture_order !== undefined) {
                 capture_cut_links(
-                    store, explicit_gesture_order, cut_sources, moved_links, retained_rows, get_cell_for_source_ref.current,
+                    store, explicit_gesture_order, cut_sources, moved_links, retained_rows, get_cell_for_source_ref.current, sheet_meta.hyperlinkRanges,
                 );
             }
             const envelope_refusal_before = envelope_refusal_sequence_ref.current;
@@ -10671,6 +10671,7 @@ export function GridShell({
             can_capture_edits,
             live_pending_row_by_id,
             moved_links,
+            sheet_meta.hyperlinkRanges,
             retained_rows,
             commit_edits_result,
             commit_formula_fields,

@@ -24,6 +24,8 @@ describe('links moved in the grid', () => {
     it('distinguishes a new row replacing a removed one from an unloaded source in an older draft', () => {
         const store = {};
         expect(replay_grid_links(store, [next], 0, 1, () => ({ hyperlink: link })).get('2:0')).toBeNull();
+        capture_cut_links(store, 2, [{ row: 1, col: 0 }], new Map(), 3, () => undefined);
+        expect(replay_grid_links(store, [next], 0, 3, () => ({ hyperlink: link })).get('2:0')).toEqual(link);
         const unknown = replay_grid_links(store, [next], 0, 3, () => undefined).get('2:0');
         expect(unknown).toBe('unknown');
         expect(visible_link(undefined, unknown, link)).toBeUndefined();

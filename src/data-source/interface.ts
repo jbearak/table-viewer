@@ -1,5 +1,6 @@
 import type { MergeRange } from '../types';
-import type { RichCellFields } from '../cell-content';
+import type { LinkRectangle } from '../cut-link-replay';
+import type { CellHyperlink, RichCellFields } from '../cell-content';
 import type { XlsxCellFormatFields } from '../spreadsheet-format';
 
 /** Deferred lossless identity for a source value whose display-safe raw text is
@@ -156,7 +157,13 @@ export interface ColumnDetails {
     statistics?: string;
 }
 
+export interface WorksheetHyperlinkRange extends LinkRectangle {
+    readonly link: CellHyperlink;
+}
+
 export interface SheetMeta {
+    /** Physical ranges used to resolve cut sources without expanding links into blank cells. */
+    hyperlinkRanges?: readonly WorksheetHyperlinkRange[];
     name: string;
     /** Stable format-neutral worksheet identity when the source exposes one. */
     worksheetId?: string;

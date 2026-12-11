@@ -87,7 +87,7 @@ export interface LinkRectangle {
     readonly lastColumn: number;
 }
 
-function covers(rect: LinkRectangle, row: number, column: number): boolean {
+export function covers(rect: LinkRectangle, row: number, column: number): boolean {
     return row >= rect.firstRow && row <= rect.lastRow
         && column >= rect.firstColumn && column <= rect.lastColumn;
 }

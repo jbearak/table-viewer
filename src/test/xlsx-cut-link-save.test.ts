@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import CFB from 'cfb';
 import { build_fixture_xlsx, cell, row, type FixtureRelationship } from './helpers/xlsx-structure-fixture';
 import { write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
+import { build_source_from_buffer } from '../data-source/from-buffer';
+import { capture_cut_links, replay_grid_links } from '../webview/cut-links';
 import { parse_xlsx } from '../parse-xlsx';
 import type { XlsxCellEdit } from '../xlsx-cell-write';
 import type { XlsxHyperlinkEdit } from '../xlsx-hyperlink-write';
@@ -201,6 +203,13 @@ describe('a cut moves its cell\'s hyperlink at Save', () => {
         expect((await reopened(saved)).C3).toEqual({ text: '', link: { kind: 'external', target: 'https://x.test/' } });
     });
 
+    it.each(['$A$2', 'A$2', '$a2'])('moves the absolute link %s', async ref => {
+        const bytes = workbook({ A2: 'a' }, `<hyperlink ref="${ref}" location="Sheet2!A1"/>`);
+        const saved = save(bytes, cut_edits({ A2: 'a' }, [{ from: 'A2', to: 'B2', order: 1 }]));
+        expect(hyperlinks(saved)).toEqual(['<hyperlink ref="B2" location="Sheet2!A1"/>']);
+        expect((await reopened(bytes)).A2.link).toEqual((await reopened(saved)).B2.link);
+    });
+
     it('moves a prefixed Strict link whose ref is lowercase', async () => {
         const strict = 'http://purl.oclc.org/ooxml/spreadsheetml/main';
         const base = build_fixture_xlsx({ sheets: [{ name: 'S', body: '<sheetData/>' }] });
@@ -215,6 +224,26 @@ describe('a cut moves its cell\'s hyperlink at Save', () => {
         const bytes = new Uint8Array(written as Uint8Array);
         const saved = save(bytes, cut_edits({ B2: 'v' }, [{ from: 'B2', to: 'C3', order: 1 }]));
         expect(hyperlinks(saved)).toEqual(['<x:hyperlink ref=\'C3\' location="S!A1"/>']);
+    });
+
+    it('projects a ranged link onto the cut destination before Save without expanding it', async () => {
+        const bytes = workbook({ A1: 'Label', A2: 'site', B2: 'other' },
+            '<hyperlink ref="$A$1:$A$1048576" r:id="rId1" tooltip="Visit"/>',
+            [external('rId1', 'https://example.org/')]);
+        const source = await build_source_from_buffer(bytes, 'links.xlsx', { excelHeaderOverrides: { S: 'on' } });
+        const sheet = source.meta().sheets[0];
+        expect(sheet.sourceRowCount).toBe(2);
+        expect(sheet.hyperlinkRanges).toHaveLength(1);
+        const store = {};
+        const read = () => source.read_rows(0, 0, 1).rows[0][0];
+        capture_cut_links(store, 1, [{ row: 1, col: 0 }], new Map(), 2, read, sheet.hyperlinkRanges);
+        const moves = [{ sheetIndex: 0, order: 1, sourceRow: 1, sourceColumn: 0,
+            destinationRow: 1, destinationColumn: 1 }];
+        const preview = replay_grid_links(store, moves, 0, 2, () => undefined);
+        expect(preview.get('1:1')).toEqual({ kind: 'external', target: 'https://example.org/', tooltip: 'Visit' });
+        expect(preview.get('1:0')).toBeNull();
+        const saved = save(bytes, cut_edits({ A2: 'site' }, [{ from: 'A2', to: 'B2', order: 1 }]));
+        expect((await reopened(saved)).B2.link).toEqual(preview.get('1:1'));
     });
 
     it('splits a ranged link around an interior cut, keeping its relationship', () => {

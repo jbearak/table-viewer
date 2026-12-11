@@ -2952,6 +2952,13 @@ export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     return changed_from_original;
 }
 
+/** The save payload includes ordered writes even when the text is unchanged.
+ * A cut of an empty linked cell still needs its move replayed and settled. */
+export function dirty_entry_writes_value(entry: CsvDirtyEntry): boolean {
+    return entry.movedFrom !== undefined || entry.valueEditOrder !== undefined
+        || dirty_entry_value_changed(entry);
+}
+
 /** Whether the entry carries a link write.
  *
  * Presence is authoritative. Usually the written link differs from its original
@@ -3638,8 +3645,7 @@ export function save_maps_agree(
     for (const key in dirty_edits) {
         if (!Object.prototype.hasOwnProperty.call(dirty_edits, key)) continue;
         const entry = dirty_edits[key];
-        if (dirty_entry_value_changed(entry) || entry.movedFrom !== undefined
-            || entry.valueEditOrder !== undefined) {
+        if (dirty_entry_writes_value(entry)) {
             expected_edit_count += 1;
             if (
                 !Object.prototype.hasOwnProperty.call(edits, key)

@@ -1,14 +1,20 @@
 import { cell_key } from '../cell-key';
 import type { CellHyperlink } from '../cell-content';
-import { replay_cell_links } from '../cut-link-replay';
+import type { SheetMeta } from '../data-source/interface';
+import { covers, replay_cell_links } from '../cut-link-replay';
 import type { XlsxFormulaCellMove } from '../xlsx-formula';
 
 export type CutLink = CellHyperlink | null | 'unknown';
 type ReadCell = (row: number, column: number) => { readonly hyperlink?: CellHyperlink } | null | undefined;
 
-function loaded_link(read: ReadCell, row: number, column: number): CutLink {
+function loaded_link(read: ReadCell, row: number, column: number, ranges: SheetMeta['hyperlinkRanges'] = []): CutLink {
     const cell = read(row, column);
-    return cell === undefined ? 'unknown' : cell?.hyperlink ?? null;
+    if (cell?.hyperlink) return cell.hyperlink;
+    for (let i = ranges.length - 1; i >= 0; i--) {
+        const range = ranges[i];
+        if (covers(range, row, column)) return range.link;
+    }
+    return cell === undefined ? 'unknown' : null;
 }
 
 // The edit store survives sheet switches. Keep these display hints out of drafts
@@ -22,12 +28,15 @@ export function capture_cut_links(
     replayed: ReadonlyMap<string, CutLink>,
     retained_rows: number,
     read: ReadCell,
+    ranges?: SheetMeta['hyperlinkRanges'],
 ): void {
     const links = new Map<string, CutLink>();
     for (const { row, col } of sources) {
         const key = cell_key(row, col);
         const prior = replayed.get(key);
-        links.set(key, prior !== undefined ? prior : row >= retained_rows ? null : loaded_link(read, row, col));
+        const link = prior !== undefined ? prior : row >= retained_rows ? null : loaded_link(read, row, col, ranges);
+        // Leave an unloaded source uncaptured so a later page can supply it.
+        if (link !== 'unknown') links.set(key, link);
     }
     let gestures = captures.get(store);
     if (gestures === undefined) captures.set(store, gestures = new Map());
@@ -41,6 +50,7 @@ export function replay_grid_links(
     sheet: number,
     retained_rows: number,
     read: ReadCell,
+    ranges?: SheetMeta['hyperlinkRanges'],
 ): ReadonlyMap<string, CutLink> {
     const gestures = captures.get(store);
     return replay_cell_links<CellHyperlink>(
@@ -48,7 +58,7 @@ export function replay_grid_links(
             ...move,
             link: gestures?.get(move.order ?? 0)?.get(cell_key(move.sourceRow, move.sourceColumn)),
         })),
-        (row, column) => row >= retained_rows ? null : loaded_link(read, row, column),
+        (row, column) => row >= retained_rows ? null : loaded_link(read, row, column, ranges),
     );
 }
 

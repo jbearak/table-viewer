@@ -330,7 +330,9 @@ function scan_located_hyperlink_elements(
         // Excel reads `c1` as `C1`. Folded here, in the scan both the reader
         // and the writer use, so a lowercase link shows on its cell and an
         // edit replaces it instead of adding a second `<hyperlink>` beside it.
-        const ref = get_attr(open, 'ref')?.replace(/[a-z]+/g, (letters) => letters.toUpperCase());
+        const ref = get_attr(open, 'ref')?.replace(/[a-z]+/g, (letters) => letters.toUpperCase())
+            .replace(/^\$?([A-Z]{1,3})\$?(\d+)(?=:|$)/, '$1$2')
+            .replace(/:\$?([A-Z]{1,3})\$?(\d+)$/, ':$1$2');
         if (!ref) continue;
         const bindings = element_scope(xml, child, section_scope);
         found.push({
@@ -817,7 +819,7 @@ export interface WorksheetLinkReplay {
 }
 
 /** An `A1` or `A1:C3` ref as one rectangle, or null. */
-function parse_link_ref(ref: string): LinkRectangle | null {
+export function parse_link_ref(ref: string): LinkRectangle | null {
     const match = /^([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?$/.exec(ref.trim());
     if (match === null) return null;
     const column = (letters: string): number => {

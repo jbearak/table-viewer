@@ -1,3 +1,4 @@
+import { collect_save_payload } from '../webview/csv-save-model';
 import { describe, expect, it } from 'vitest';
 import { own_pending_structural_changes } from '../pending-changes';
 import type {
@@ -273,6 +274,23 @@ describe('CSV save lifecycle projection', () => {
         }, local);
         expect(reduce_csv_save_projection(proposed, malformed_failure).operation)
             .toBeUndefined();
+    });
+
+    it.each(['same', ''])('releases Save when a cut leaves the destination text as %j', value => {
+        const payload = collect_save_payload(new Map([
+            ['0:0', { value: '', base: value, valueEditOrder: 1 }],
+            ['0:1', { value, base: value, movedFrom: { row: 0, col: 0, order: 1 } }],
+        ]));
+        if (payload.status !== 'ready') throw new Error('expected ready');
+        const local = operation('cut', 'session', [{
+            sheetIndex: 0, edits: payload.edits, dirtyEdits: payload.dirtyEdits,
+        }]);
+        const canonical = structuredClone(local);
+        expect(csv_save_operations_equal(local, canonical)).toBe(true);
+        const proposed = propose_csv_save({ authoritative: { revision: 0, state: 'idle' } }, local);
+        expect(reduce_csv_save_projection(proposed, {
+            revision: 1, state: 'succeeded', operation: canonical,
+        }).operation).toBeUndefined();
     });
 
     it('settles a canonical success against malformed optional local metadata', () => {

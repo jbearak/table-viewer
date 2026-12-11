@@ -94,7 +94,9 @@ import {
     namespaced_relationship_id,
     opening_attributes,
     scan_worksheet_hyperlinks,
+    parse_link_ref,
 } from './xlsx-hyperlink-write';
+import type { WorksheetHyperlinkRange } from './data-source/interface';
 import { MergeIndex } from './webview/merge-index';
 import { sheet_name_key } from './sheet-name-key';
 import { charge_shared_formula_expansion } from './shared-formula-budget';
@@ -1191,9 +1193,9 @@ function parse_worksheet_core(
         }
     }
 
-    // Attach hyperlinks. Excel's model is one link per cell; refs that are
-    // ranges are skipped (deferred), and a link on a cell with no data entry
-    // synthesizes a blank cell so the link still renders and extends the grid.
+    // Keep ranges sparse for cut replay. Only a single-cell link synthesizes
+    // a blank cell when it has no data entry.
+    const hyperlinkRanges: WorksheetHyperlinkRange[] = [];
     // Markup-aware on both levels: a `<hyperlink>` inside a comment or CDATA
     // is not a link the sheet declares, and neither is a whole `<hyperlinks>`
     // section that is itself commented out. Attaching one would show the user
@@ -1203,7 +1205,7 @@ function parse_worksheet_core(
     for (const scanned_link of scan_worksheet_hyperlinks(xml)) {
             const ref = scanned_link.ref;
             const cell_ref = parse_cell_ref(ref);
-            if (!cell_ref) continue; // range ref or malformed — skipped in v1
+            const range = cell_ref ? null : parse_link_ref(ref);
             const tooltip = scanned_link.tooltip ?? undefined;
             let hyperlink: CellHyperlink;
             const r_id = scanned_link.r_id;
@@ -1222,6 +1224,10 @@ function parse_worksheet_core(
                 const location = scanned_link.location;
                 if (!location) continue;
                 hyperlink = { kind: 'internal', location, ...(tooltip !== undefined ? { tooltip } : {}) };
+            }
+            if (!cell_ref) {
+                if (range) hyperlinkRanges.push({ ...range, link: hyperlink });
+                continue;
             }
             const { row, col } = cell_ref;
             const key = `${row}:${col}`;
@@ -1312,6 +1318,7 @@ function parse_worksheet_core(
         cells,
         merged_cells,
         merges: normalized_merges,
+        hyperlinkRanges,
         formula_dependencies,
         three_d_formula_dependencies,
         structured_formula_names,

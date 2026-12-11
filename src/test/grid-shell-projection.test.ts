@@ -9153,6 +9153,31 @@ describe('GridShell cut hyperlinks', () => {
         return { store, painted };
     }
 
+    it('shows the moved link when a restored draft’s source page arrives', async () => {
+        const initial = props({
+            editing_session_held: true, csv_editable: true, edit_syntax: 'markdown',
+            edit_session_id: 'draft', edit_session: create_edit_session_store({ session_id: 'draft' }, {
+                '0:2': { value: 'site', base: 'plain', movedFrom: { row: 0, col: 0, order: 1 } },
+            }),
+            cell_moves: [{ sheetIndex: 0, sourceRow: 0, sourceColumn: 0,
+                destinationRow: 0, destinationColumn: 2, order: 1 }],
+        });
+        grid_mock.unloaded_source_rows.add(0);
+        grid_mock.get_row.mockImplementation(row => [
+            { raw: 'site', formatted: 'site', bold: false, italic: false, hyperlink: row === 0 ? link : undefined },
+            null,
+            { raw: 'plain', formatted: 'plain', bold: false, italic: false },
+        ] as any);
+        const GridShell = await render_grid(initial);
+        const painted = () => (grid_mock.props!.getCellContent as
+            (cell: [number, number]) => { data: { hyperlink?: typeof link } })([1, 0]).data.hyperlink;
+        expect(painted()).toBeUndefined();
+        grid_mock.unloaded_source_rows.delete(0);
+        grid_mock.loader_version++;
+        await act(async () => root!.render(React.createElement(GridShell, { ...initial })));
+        expect(painted()).toEqual(link);
+    });
+
     it('paints the original link on the destination and allows its removal before Save', async () => {
         const { store, painted } = await cut();
         expect(store.get('0:2')?.link).toBeUndefined();
