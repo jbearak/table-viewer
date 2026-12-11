@@ -19414,7 +19414,9 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
     async function undo_formula_overwrite_after_save(options: {
         readonly cut: boolean;
         readonly editSyntax: 'plain' | 'markdown';
+        readonly formula?: string;
     }) {
+        const formula = options.formula ?? '=Rates!A1*2';
         const { post_message } = await render_app();
         const meta = make_meta(['Sheet1', 'Rates'], false);
         await dispatch_host_message(initial_snapshot_message(meta, {
@@ -19422,8 +19424,8 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         }));
         await acquire_editing_session(post_message, 'saved-edit-session');
         const props = grid_shell_mock.latest_props as unknown as GridShellProps;
-        props.edit_session!.commit('saved-edit-session', '0:0', { value: '99', base: '=Rates!A1*2' });
-        record_cell_edit(props.history_store!, '99', '=Rates!A1*2');
+        props.edit_session!.commit('saved-edit-session', '0:0', { value: '99', base: formula });
+        record_cell_edit(props.history_store!, '99', formula);
         const operation: CsvSaveOperation = {
             editSessionId: 'saved-edit-session',
             saveRequestId: 'save-1',
@@ -19432,7 +19434,7 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
                     sheetIndex: 0,
                     sheetName: 'Sheet1',
                     edits: { '0:0': '99' },
-                    dirtyEdits: { '0:0': { value: '99', base: '=Rates!A1*2' } },
+                    dirtyEdits: { '0:0': { value: '99', base: formula } },
                 },
                 ...(options.cut ? [{
                     sheetIndex: 1,
@@ -19473,6 +19475,16 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
 
     it('undoes back to an overwritten formula after a save that moved nothing', async () => {
         const post_message = await undo_formula_overwrite_after_save({ cut: false, editSyntax: 'markdown' });
+        await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
+        expect(sent(post_message, 'showWarning')).toBeUndefined();
+    });
+
+    it('undoes back to a formula that the cut in the same save did not touch', async () => {
+        const post_message = await undo_formula_overwrite_after_save({
+            cut: true,
+            editSyntax: 'markdown',
+            formula: '=1+1',
+        });
         await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
         expect(sent(post_message, 'showWarning')).toBeUndefined();
     });

@@ -384,6 +384,23 @@ describe('pending-row history planning', () => {
             });
         });
 
+        it('still undoes back to a formula the save\'s rewrite leaves alone', () => {
+            const history = rekey_saved_appended_row_history(recorded(), [{
+                ...saved(true)[0],
+                rewriteFormula: (text: string) => text,
+            }]);
+            expect(history.undoStack).toHaveLength(3);
+            expect(history.barrier).toBeUndefined();
+        });
+
+        it('refuses a formula the save\'s rewrite cannot place', () => {
+            const history = rekey_saved_appended_row_history(recorded(), [{
+                ...saved(true)[0],
+                rewriteFormula: () => undefined,
+            }]);
+            expect(history.undoStack).toEqual([]);
+        });
+
         it('still undoes back to the formula when the save rewrote none', () => {
             const history = rekey_saved_appended_row_history(recorded(), saved(false));
             const top = history.undoStack.at(-1);

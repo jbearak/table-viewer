@@ -1011,6 +1011,8 @@ export interface SavedHistoryRowAssignment {
      * formulas that read them (see `SavedCellContent.rewroteFormulas`).
      */
     readonly rewroteFormulas?: true;
+    /** See `SavedCellContent.rewriteFormula`. */
+    readonly rewriteFormula?: (formula: string) => string | undefined;
 }
 
 function pending_cell_value(cell: PendingRowCell | undefined): HistoryValue {
@@ -1850,6 +1852,7 @@ export function rekey_saved_appended_row_history(
             return row !== undefined && delta_restores_formula_over(
                 delta,
                 pending_cell_value(row.savedRow.cells[delta.sourceColumn]),
+                row.rewriteFormula,
             );
         },
     );

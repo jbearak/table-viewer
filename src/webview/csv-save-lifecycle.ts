@@ -29,11 +29,19 @@ import {
     pending_changes_carry_layout,
     own_pending_structural_changes,
     type PendingStructuralChanges,
+    type RowIdentity,
     pending_rows,
 } from '../pending-changes';
 
 export { save_lifecycle_correlation } from '../types';
 import { is_plain_record } from '../plain-record';
+import { committed_column_name } from '../column-name';
+import {
+    compile_a1_formula_move_retargeter,
+    retarget_renamed_structured_formula,
+    type StructuredFormulaColumnRename,
+    type XlsxFormulaCellMove,
+} from '../xlsx-formula';
 import { parse_cell_key } from '../cell-key';
 import { history_value } from './history-cell-state-model';
 import type { SavedHistoryCell } from './history-stack-model';
@@ -452,8 +460,11 @@ export function saved_history_cells(
     worksheet: CsvSaveWorksheetOperation,
     target: WorksheetTarget,
     retained: SheetPendingEditCells | undefined,
-    rewroteFormulas = false,
+    rewroteFormulas: boolean | SaveFormulaRewrite = false,
 ): SavedHistoryCell[] {
+    const rewrite = typeof rewroteFormulas === 'function'
+        ? (formula: string) => rewroteFormulas(formula, target.sheetIndex)
+        : undefined;
     if (!is_plain_record(worksheet.dirtyEdits)) return [];
     const cells: SavedHistoryCell[] = [];
     for (const [key, owned] of Object.entries(worksheet.dirtyEdits)) {
@@ -469,7 +480,8 @@ export function saved_history_cells(
             ...(owned.link === undefined
                 ? {}
                 : { hyperlink: { value: owned.link, base: owned.baseLink ?? null } }),
-            ...(rewroteFormulas ? { rewroteFormulas: true as const } : {}),
+            ...(rewroteFormulas === false ? {} : { rewroteFormulas: true as const }),
+            ...(rewrite === undefined ? {} : { rewriteFormula: rewrite }),
         });
     }
     return cells;
@@ -513,25 +525,127 @@ export function saved_worksheet_rewrites_formulas(
 }
 
 /**
- * Whether a save rewrote formula text anywhere in the workbook: whether any
- * worksheet it wrote does (`saved_worksheet_rewrites_formulas`), since a cut
- * on one worksheet retargets formulas on every other. `sheets` resolves each
- * worksheet's Header Row; only an .xlsx save rewrites formulas at all.
+ * What a save's formula rewrites make of a formula on the worksheet at
+ * `sheetIndex`: the text the save would have left in the file in place of
+ * `formula`, written before the save. `undefined` when it cannot say, and the
+ * formula must then be taken as rewritten.
  */
-export function save_operation_rewrites_formulas(
+export type SaveFormulaRewrite = (formula: string, sheetIndex: number) => string | undefined;
+
+/** A worksheet as the save's formula rewrites read it. */
+export interface SavedFormulaSheet extends WorksheetIdentity {
+    readonly excelFirstRowHeader?: SavedHeaderRow;
+    readonly columnNames?: readonly string[];
+}
+
+/**
+ * The formula rewrite a save made, or `undefined` when it rewrote none (see
+ * `saved_worksheet_rewrites_formulas`; a cut on one worksheet retargets
+ * formulas on every other). Only an .xlsx save rewrites formulas at all.
+ *
+ * It applies the save's cell moves and then its column renames, with the
+ * writer's own retargeters. Where the operation alone cannot place a move
+ * (one into or out of an added row) or name a renamed column, it says it
+ * cannot tell. A rename is checked against every name the column may have
+ * had, and an unqualified `[Name]` counts even where an Excel table would
+ * keep it, so it errs towards "rewritten".
+ */
+export function save_operation_formula_rewrite(
     operation: CsvSaveOperation,
-    sheets: readonly (WorksheetIdentity & { readonly excelFirstRowHeader?: SavedHeaderRow })[],
+    sheets: readonly SavedFormulaSheet[],
     xlsx: boolean,
-): boolean {
-    if (!xlsx) return false;
+): SaveFormulaRewrite | undefined {
+    if (!xlsx) return undefined;
     const sheet_index_for = worksheet_target_lookup(sheets);
-    return save_operation_worksheets(operation).some((worksheet) => {
+    const worksheets = save_operation_worksheets(operation).map((worksheet) => {
         const sheet_index = sheet_index_for(worksheet);
-        return saved_worksheet_rewrites_formulas(
-            worksheet,
-            sheet_index === undefined ? undefined : sheets[sheet_index]?.excelFirstRowHeader,
-        );
+        return { worksheet, sheet_index, sheet: sheet_index === undefined ? undefined : sheets[sheet_index] };
     });
+    if (!worksheets.some(({ worksheet, sheet }) =>
+        saved_worksheet_rewrites_formulas(worksheet, sheet?.excelFirstRowHeader))) return undefined;
+
+    let known = true;
+    const moves: XlsxFormulaCellMove[] = [];
+    const renames: StructuredFormulaColumnRename[] = [];
+    const source_row = (identity: RowIdentity | undefined, fallback: number): number | undefined =>
+        identity === undefined ? fallback : identity.kind === 'source' ? identity.sourceRow : undefined;
+    for (const { worksheet, sheet_index, sheet } of worksheets) {
+        if (sheet_index === undefined) {
+            known = false;
+            continue;
+        }
+        if (worksheet.structuralChanges !== undefined && pending_rows(worksheet.structuralChanges)
+            .some((row) => Object.values(row.cells).some((cell) => cell.movedFrom !== undefined))) {
+            known = false;
+        }
+        for (const [key, entry] of Object.entries(is_plain_record(worksheet.dirtyEdits) ? worksheet.dirtyEdits : {})) {
+            const moved = is_plain_record(entry) ? entry.movedFrom : undefined;
+            if (moved === undefined) continue;
+            const destination = parse_cell_key(key);
+            const from = source_row(moved.rowIdentity, moved.row);
+            if (destination === undefined || from === undefined) {
+                known = false;
+                continue;
+            }
+            for (const previous of moved.previous ?? []) {
+                const previous_from = source_row(previous.sourceRowIdentity, previous.sourceRow);
+                const previous_to = source_row(previous.destinationRowIdentity, previous.destinationRow);
+                if (previous_from === undefined || previous_to === undefined) {
+                    known = false;
+                    continue;
+                }
+                moves.push({
+                    order: previous.order,
+                    sheetIndex: sheet_index,
+                    sourceRow: previous_from,
+                    sourceColumn: previous.sourceCol,
+                    destinationRow: previous_to,
+                    destinationColumn: previous.destinationCol,
+                });
+            }
+            moves.push({
+                order: moved.order ?? 0,
+                sheetIndex: sheet_index,
+                sourceRow: from,
+                sourceColumn: moved.col,
+                destinationRow: destination.sourceRow,
+                destinationColumn: destination.sourceColumn,
+            });
+        }
+        const header = sheet?.excelFirstRowHeader;
+        if (header?.active !== true || !is_plain_record(worksheet.edits)) continue;
+        for (const [key, value] of Object.entries(worksheet.edits)) {
+            const cell = parse_cell_key(key);
+            if (cell === undefined || cell.sourceRow !== (header.sourceRow ?? 0)) continue;
+            const new_name = committed_column_name(value);
+            const entry = is_plain_record(worksheet.dirtyEdits) ? worksheet.dirtyEdits[key] : undefined;
+            // The names the column may have had: the header cell's text before
+            // the edit, and the name the window last read for it.
+            const old_names = new Set([
+                committed_column_name(typeof entry?.base === 'string' ? entry.base : ''),
+                committed_column_name(sheet?.columnNames?.[cell.sourceColumn] ?? ''),
+            ].filter((name) => name !== '' && name !== new_name));
+            if (old_names.size === 0) known = false;
+            for (const old_name of old_names) {
+                renames.push({ sheetIndex: sheet_index, oldName: old_name, newName: new_name });
+            }
+        }
+    }
+    if (!known) return () => undefined;
+    const sheet_names = sheets.map((sheet) => sheet.name);
+    const retarget_moves = compile_a1_formula_move_retargeter(sheet_names, moves);
+    return (formula, sheetIndex) => {
+        try {
+            return retarget_renamed_structured_formula(
+                retarget_moves(formula, sheetIndex),
+                sheetIndex,
+                sheet_names,
+                renames,
+            );
+        } catch {
+            return undefined;
+        }
+    };
 }
 
 export function remove_operation_owned_pending_structural_changes(

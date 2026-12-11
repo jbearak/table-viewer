@@ -241,7 +241,7 @@ import {
     save_lifecycle_correlation,
     save_operation_worksheets,
     saved_history_cells,
-    save_operation_rewrites_formulas,
+    save_operation_formula_rewrite,
     terminal_csv_save_settles_operation,
     type CsvSaveProjection,
 } from './csv-save-lifecycle';
@@ -4690,11 +4690,13 @@ export function App(): React.JSX.Element {
                 resolved.push([sheet_index, worksheet]);
             }
             const saved_cells: SavedHistoryCell[] = [];
-            const rewrote_formulas = disposition === 'tombstone' && save_operation_rewrites_formulas(
-                operation,
-                meta_ref.current?.sheets ?? [],
-                edit_syntax_is_xlsx(edit_syntax_ref.current),
-            );
+            const formula_rewrite = disposition === 'tombstone'
+                ? save_operation_formula_rewrite(
+                    operation,
+                    meta_ref.current?.sheets ?? [],
+                    edit_syntax_is_xlsx(edit_syntax_ref.current),
+                )
+                : undefined;
             for (const [sheet_index, worksheet] of resolved) {
                 const entries = edit_session_registry_ref.current!
                     .for_sheet(sheet_index).snapshot();
@@ -4713,7 +4715,7 @@ export function App(): React.JSX.Element {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated, rewrote_formulas)) saved_cells.push(cell);
+                    }, hydrated, formula_rewrite ?? false)) saved_cells.push(cell);
                 }
                 if (disposition === 'tombstone' && worksheet.structuralChanges) {
                     const structural_store = edit_session_registry_ref.current!
@@ -4903,7 +4905,7 @@ export function App(): React.JSX.Element {
         const operation_worksheets = save_operation_worksheets(operation);
         // Rows the save wrote alongside a cut or a column rename; see
         // `hydrate_and_install`, which marks the cells it wrote the same way.
-        const rewrote_formulas = save_operation_rewrites_formulas(
+        const formula_rewrite = save_operation_formula_rewrite(
             operation,
             sheets,
             edit_syntax_is_xlsx(edit_syntax_ref.current),
@@ -4953,7 +4955,10 @@ export function App(): React.JSX.Element {
                         ? {}
                         : { highlights: row.highlights }),
                 },
-                ...(rewrote_formulas ? { rewroteFormulas: true as const } : {}),
+                ...(formula_rewrite === undefined ? {} : {
+                    rewroteFormulas: true as const,
+                    rewriteFormula: (formula: string) => formula_rewrite(formula, sheet_index),
+                }),
             }];
         });
         history_store_ref.current!.rekey_saved_rows(saved_history_rows);

@@ -738,6 +738,12 @@ export interface SavedCellContent {
      * against the file as it was, so it no longer means what it meant.
      */
     readonly rewroteFormulas?: true;
+    /**
+     * What that rewrite makes of a formula written on this cell before the
+     * save, or `undefined` when it cannot say. Absent, every formula counts as
+     * rewritten. A formula the rewrite leaves alone means what it meant.
+     */
+    readonly rewriteFormula?: (formula: string) => string | undefined;
 }
 
 /**
@@ -812,21 +818,29 @@ export function rebase_restores_rewritten_formula(
     if (!overlay_is_plain_content(delta.beforeOverlay) || !overlay_is_plain_content(delta.afterOverlay)) {
         return false;
     }
-    return delta_restores_formula_over(delta, saved.value);
+    return delta_restores_formula_over(delta, saved.value, saved.rewriteFormula);
 }
 
 /**
- * Whether either side of `delta` shows formula text other than `saved`: the
- * text a replay of that side would write back over the saved file. Rich text
- * that starts with `=` is not a formula.
+ * Whether either side of `delta` shows formula text other than `saved` that
+ * `rewrite` would change: text a replay of that side would write back over the
+ * saved file, though the save rewrote it. Without `rewrite`, any formula
+ * counts. Rich text that starts with `=` is not a formula.
  */
 export function delta_restores_formula_over(
     delta: CellHistoryDelta,
     saved: HistoryValue,
+    rewrite?: (formula: string) => string | undefined,
 ): boolean {
-    const restores_formula = (value: HistoryValue): boolean =>
-        !history_values_equal(value, saved)
-        && xlsx_edit_writes_formula(value.text, value.runs?.runs.length ? value.runs.runs : undefined);
+    const restores_formula = (value: HistoryValue): boolean => {
+        if (history_values_equal(value, saved)) return false;
+        if (!xlsx_edit_writes_formula(value.text, value.runs?.runs.length ? value.runs.runs : undefined)) {
+            return false;
+        }
+        if (rewrite === undefined) return true;
+        const rewritten = rewrite(value.text);
+        return rewritten === undefined || rewritten !== value.text;
+    };
     return restores_formula(recorded_value_content(delta, 'undo'))
         || restores_formula(recorded_value_content(delta, 'redo'));
 }

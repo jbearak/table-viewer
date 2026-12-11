@@ -17,7 +17,9 @@ import {
 import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
 import {
     saved_history_cells,
+    save_operation_formula_rewrite,
     saved_worksheet_rewrites_formulas,
+    type SavedFormulaSheet,
     type SavedHeaderRow,
 } from '../webview/csv-save-lifecycle';
 import {
@@ -179,9 +181,20 @@ function worksheet(initial: Record<string, string>) {
             }
             overlay.clear();
             const operation: CsvSaveWorksheetOperation = { ...SHEET, edits, dirtyEdits: dirty };
-            const rewrites = [{ operation, header: options.header }, ...(options.alongside ?? [])]
-                .some((worksheet) => saved_worksheet_rewrites_formulas(worksheet.operation, worksheet.header));
-            history.rebase_saved_cells(saved_history_cells(operation, SHEET, undefined, rewrites));
+            const written = [{ operation, header: options.header }, ...(options.alongside ?? [])];
+            const sheets: SavedFormulaSheet[] = [];
+            for (const { operation: worksheet, header } of written) {
+                sheets[worksheet.sheetIndex] = {
+                    name: worksheet.sheetName ?? `Sheet${worksheet.sheetIndex + 1}`,
+                    ...(header === undefined ? {} : { excelFirstRowHeader: header }),
+                };
+            }
+            const rewrite = save_operation_formula_rewrite(
+                { editSessionId: 'session', saveRequestId: 'save', worksheets: written.map((w) => w.operation) },
+                sheets,
+                true,
+            );
+            history.rebase_saved_cells(saved_history_cells(operation, SHEET, undefined, rewrite ?? false));
         },
         undo: () => replay('undo'),
         redo: () => replay('redo'),
@@ -432,6 +445,53 @@ describe('undo after a save that rewrote formulas', () => {
         expect(sheet.undo()).toBe('done');
         expect(sheet.shows('1:2')).toBe(FORMULA);
         expect(sheet.entry('1:2')).toMatchObject({ value: FORMULA, base: '99' });
+    });
+
+    it('still brings back a formula the cut did not touch', () => {
+        for (const formula of ['=1+1', '=Rates!B3*2', '=SUM(Rates!C1:C9)']) {
+            const sheet = worksheet({ '1:2': formula });
+            sheet.edit('1:2', '99');
+            sheet.save({ alongside: [cut_on_rates()] });
+
+            expect(sheet.undo()).toBe('done');
+            expect(sheet.shows('1:2')).toBe(formula);
+        }
+    });
+
+    it('still brings back a formula that names another column than the renamed one', () => {
+        const sheet = worksheet({ '1:2': '=SUM(Rates![Other])' });
+        sheet.edit('1:2', '99');
+        sheet.save({ alongside: [rename_on_rates()] });
+
+        expect(sheet.undo()).toBe('done');
+        expect(sheet.shows('1:2')).toBe('=SUM(Rates![Other])');
+    });
+
+    it('refuses any formula when a cut it cannot place came with the save', () => {
+        // A cut into an added row: the window cannot tell where it landed.
+        const sheet = worksheet({ '1:2': '=1+1' });
+        sheet.edit('1:2', '99');
+        sheet.save({
+            alongside: [{
+                operation: {
+                    ...RATES,
+                    edits: {},
+                    dirtyEdits: {},
+                    structuralChanges: {
+                        ...EMPTY_PENDING_STRUCTURAL_CHANGES,
+                        formatTemplates: [{ id: 'template-1', format: { kind: 'none' } }],
+                        appendedRows: [{
+                            id: 'row-1',
+                            cells: { 1: { value: '10', movedFrom: { row: 1, col: 1, order: 1 } } },
+                            formatTemplateId: 'template-1',
+                            createdOrder: 1,
+                        }],
+                    },
+                },
+            }],
+        });
+
+        expect(sheet.undo()).toBe('blocked');
     });
 
     it('still brings back plain text a save with a cut overwrote', () => {
