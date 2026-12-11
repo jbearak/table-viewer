@@ -369,8 +369,10 @@ function with_row(
         uses.delete(template_id);
         working.templates.delete(template_id);
     };
+    // Released after the new row is counted, so a row replaced in place keeps
+    // its template where it is.
+    const replaced_template = current_index >= 0 ? rows[current_index].formatTemplateId : undefined;
     if (current_index >= 0) {
-        release(rows[current_index].formatTemplateId);
         rows.splice(current_index, 1);
         working.row_ids.delete(pending_row_id);
     }
@@ -386,6 +388,7 @@ function with_row(
         working.row_ids.add(row.id);
         uses.set(row.formatTemplateId, (uses.get(row.formatTemplateId) ?? 0) + 1);
     }
+    if (replaced_template !== undefined) release(replaced_template);
     for (const template of templates) {
         if (uses.has(template.id)) working.templates.set(template.id, template);
     }

@@ -605,6 +605,15 @@ describe('pending-row history planning', () => {
         if (result.kind !== 'plan') throw new Error(`Expected a plan, got ${result.kind}`);
         expect(result.plans[0].next.formatTemplates.map((template) => template.id))
             .toEqual(['second', 'first']);
+
+        const edited = { ...a, cells: { 0: { value: 'x', valueEditOrder: 4 } } };
+        const in_place = plan_pending_row_history_replay({
+            label: 'Edit cell',
+            changes: [change('a', a, edited, 0, 0)],
+        }, 'redo', () => current);
+        if (in_place.kind !== 'plan') throw new Error(`Expected a plan, got ${in_place.kind}`);
+        expect(in_place.plans[0].next.formatTemplates.map((template) => template.id))
+            .toEqual(['first', 'second']);
     });
 
     it('replays one row changed twice in one gesture', () => {
