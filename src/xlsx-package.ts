@@ -529,6 +529,21 @@ export function capture_xlsx_append_row_formats(
     sheet_index: number,
     requests: readonly XlsxAppendRowFormatRequest[],
 ): XlsxPendingRowFormat[] {
+    const format_at = xlsx_append_row_format_reader(raw, sheet_index, requests);
+    return requests.map((_request, index) => format_at(index));
+}
+
+/**
+ * The batch capture, one request at a time: the package is opened and the
+ * worksheet scanned up front, and each request's own checks run only when it
+ * is read, so a caller comparing rows in order sees the first row's error or
+ * mismatch first, as it did with one capture per row.
+ */
+export function xlsx_append_row_format_reader(
+    raw: Uint8Array,
+    sheet_index: number,
+    requests: readonly XlsxAppendRowFormatRequest[],
+): (index: number) => XlsxPendingRowFormat {
     if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
         throw new Error('Invalid worksheet append format request');
     }
@@ -564,7 +579,9 @@ export function capture_xlsx_append_row_formats(
         if (anchor_row !== undefined) templateSourceRow = anchor_row;
         return templateSourceRow;
     });
-    if (requests.length === 0) return [];
+    if (requests.length === 0) {
+        return () => { throw new Error('Invalid worksheet append format request'); };
+    }
 
     let zip: ZipPackage;
     try {
@@ -591,7 +608,6 @@ export function capture_xlsx_append_row_formats(
         : scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
             capture_cell: (row) => wanted_rows.has(row),
             on_cell: (row, col, cell) => {
-                if (!wanted_rows.has(row)) return;
                 let cells = row_cells.get(row);
                 if (cells === undefined) {
                     cells = [];
@@ -621,8 +637,27 @@ export function capture_xlsx_append_row_formats(
         return parsed_styles;
     };
     let append_style_tables: ReturnType<typeof parse_append_style_tables> | undefined;
+    // Fingerprints by the styles they cover: every captured row of a sheet
+    // usually shares them, and hashing them per column per row dominated a
+    // large batch.
+    const fingerprints = new Map<string, string>();
+    const fingerprint = (
+        tables: ReturnType<typeof parse_append_style_tables>,
+        cell_styles: readonly (number | null)[],
+        row_style: number | undefined,
+    ): string => {
+        const key = `${row_style ?? ''}|${cell_styles.map((style) => style ?? '').join(',')}`;
+        let value = fingerprints.get(key);
+        if (value === undefined) {
+            value = append_style_dependency_fingerprint(tables, cell_styles, row_style);
+            fingerprints.set(key, value);
+        }
+        return value;
+    };
 
-    return requests.map((request, index) => {
+    return (index) => {
+        const request = requests[index];
+        if (request === undefined) throw new Error('Invalid worksheet append format request');
         const { column_count, viewer_row_height } = request;
         const templateSourceRow = template_rows[index];
         const cellStyleIndexes: Array<number | null> = Array(column_count).fill(null);
@@ -733,13 +768,9 @@ export function capture_xlsx_append_row_formats(
                 };
             })();
         const style_tables = append_style_tables ??= parse_append_style_tables(styles_text);
-        const styleFingerprint = append_style_dependency_fingerprint(
-            style_tables,
-            cellStyleIndexes,
-            rowStyleIndex,
-        );
+        const styleFingerprint = fingerprint(style_tables, cellStyleIndexes, rowStyleIndex);
         const cellStyleFingerprints = cellStyleIndexes.map((style) =>
-            append_style_dependency_fingerprint(style_tables, [style], rowStyleIndex));
+            fingerprint(style_tables, [style], rowStyleIndex));
         return Object.freeze({
             kind: 'xlsx',
             templateSourceRow,
@@ -763,7 +794,7 @@ export function capture_xlsx_append_row_formats(
             ...(nativeRowHeight === undefined ? {} : { nativeRowHeight }),
             ...(viewer_row_height === undefined ? {} : { viewerRowHeight: viewer_row_height }),
         });
-    });
+    };
 }
 
 /**

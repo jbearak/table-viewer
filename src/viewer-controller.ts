@@ -128,7 +128,7 @@ import {
 } from './structural-editing-capability';
 import {
     persisted_saved_row_snapshot,
-    physical_row_formats,
+    physical_row_format_reader,
     saved_pending_row_fingerprint,
     saved_row_snapshot_fingerprint,
     first_changed_saved_row,
@@ -13404,23 +13404,21 @@ export function attach_viewer(
                         rows.push(assignment.sourceRow);
                         rows_by_sheet.set(assignment.sheetIndex, rows);
                     }
-                    const formats_by_sheet = new Map<number, Map<number, PendingRowFormat>>();
+                    const readers = new Map<number, (index: number) => PendingRowFormat>();
                     for (const [sheet_index, rows] of rows_by_sheet) {
-                        const formats = physical_row_formats(
+                        readers.set(sheet_index, physical_row_format_reader(
                             persisted_source,
                             sheet_index,
                             rows,
                             saved_bytes,
-                        );
-                        formats_by_sheet.set(
-                            sheet_index,
-                            new Map(rows.map((row, index) => [row, formats[index]])),
-                        );
+                        ));
                     }
+                    const read_counts = new Map<number, number>();
                     const appendedRows = save_receipt.appendedRows.map((assignment) => {
-                        const physical_format = formats_by_sheet
-                            .get(assignment.sheetIndex)!
-                            .get(assignment.sourceRow)!;
+                        // Rows were listed per sheet in this same order.
+                        const read_index = read_counts.get(assignment.sheetIndex) ?? 0;
+                        read_counts.set(assignment.sheetIndex, read_index + 1);
+                        const physical_format = readers.get(assignment.sheetIndex)!(read_index);
                         const inherited_viewer_height = assignment.savedRow?.format.kind === 'xlsx'
                             ? assignment.savedRow.format.viewerRowHeight
                             : undefined;

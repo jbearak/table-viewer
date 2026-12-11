@@ -12,7 +12,7 @@ import type {
     PendingRowFormat,
     SavedAppendedRowSnapshot,
 } from './pending-changes';
-import { capture_xlsx_append_row_formats } from './xlsx-package';
+import { xlsx_append_row_format_reader } from './xlsx-package';
 
 function content_digest(bytes: Uint8Array): string {
     return createHash('sha256').update(bytes).digest('hex');
@@ -206,26 +206,27 @@ export function physical_row_format(
     source_row: number,
     xlsx_bytes: Uint8Array | undefined,
 ): PendingRowFormat {
-    return physical_row_formats(source, sheet_index, [source_row], xlsx_bytes)[0];
+    return physical_row_format_reader(source, sheet_index, [source_row], xlsx_bytes)(0);
 }
 
 /**
  * {@link physical_row_format} for several rows of one worksheet, reading the
- * package once. A save or Undo can cover every row of a large paste.
+ * package once. A save or Undo can cover every row of a large paste. Each
+ * row's own checks run when that row is read, in the caller's order.
  */
-export function physical_row_formats(
+export function physical_row_format_reader(
     source: DataSource,
     sheet_index: number,
     source_rows: readonly number[],
     xlsx_bytes: Uint8Array | undefined,
-): PendingRowFormat[] {
-    if (xlsx_bytes === undefined) return source_rows.map(() => ({ kind: 'none' }));
+): (index: number) => PendingRowFormat {
+    if (xlsx_bytes === undefined) return () => ({ kind: 'none' });
     const sheet = source.meta().sheets[sheet_index];
     if (!sheet) throw new Error('A saved appended row lost its worksheet.');
     const header_source_row = sheet.excelFirstRowHeader?.active === true
         ? sheet.excelFirstRowHeader.sourceRow
         : undefined;
-    return capture_xlsx_append_row_formats(
+    return xlsx_append_row_format_reader(
         xlsx_bytes,
         sheet_index,
         source_rows.map((source_row) => ({
@@ -271,14 +272,17 @@ export function first_changed_saved_row(
     if (saved.length === 0) return -1;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const formats = physical_row_formats(
+    const format_at = physical_row_format_reader(
         source,
         sheet_index,
         saved.map((entry) => entry.sourceRow),
         xlsx_bytes,
     );
-    return saved.findIndex((entry, index) => saved_row_physical_fingerprint({
-        cells: source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow),
-        format: formats[index],
-    }) !== saved_row_physical_fingerprint(entry.savedRow));
+    return saved.findIndex((entry, index) => {
+        const format = format_at(index);
+        return saved_row_physical_fingerprint({
+            cells: source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow),
+            format,
+        }) !== saved_row_physical_fingerprint(entry.savedRow);
+    });
 }

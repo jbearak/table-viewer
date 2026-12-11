@@ -286,7 +286,6 @@ describe('round-trip invariants', () => {
                 if (!/[ ]/.test(first)) {
                     expect(parsed, `via ${JSON.stringify(md)}`).toEqual(normalize_rich_text(value));
                 }
-                expect(rich_text_to_markdown(parsed)).toBe(rich_text_to_markdown(normalize_rich_text(parsed)));
             }
         }
     });

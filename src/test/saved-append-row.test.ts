@@ -113,5 +113,17 @@ describe('saved appended rows', () => {
             ? { ...entry, savedRow: { ...entry.savedRow, format: { kind: 'none' as const } } }
             : entry);
         expect(first_changed_saved_row(source, 0, changed, bytes)).toBe(1);
+
+        // A later row that can't be read doesn't hide an earlier change: the
+        // rows are still compared in order.
+        const zip = ZipPackage.open(bytes);
+        const sheet = Buffer.from(zip.read('/xl/worksheets/sheet1.xml')!).toString('utf8');
+        zip.replace('/xl/worksheets/sheet1.xml', Buffer.from(
+            sheet.replace('<row r="3" ', '<row r="3" ht="-1" '),
+            'utf8',
+        ));
+        const broken = zip.write();
+        expect(() => first_changed_saved_row(source, 0, saved, broken)).toThrow(/invalid height/);
+        expect(first_changed_saved_row(source, 0, changed, broken)).toBe(1);
     });
 });
