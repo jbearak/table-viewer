@@ -1573,11 +1573,15 @@ export interface WorksheetCellValueSource {
     readonly ph: string | null;
     readonly formula: boolean;
     /**
-     * The `<c>` opening tag's `t`, `vm`, `cm` and `ph` attributes, and every
-     * namespace binding in scope at it (worksheet, sheetData, row, cell), as
-     * written: what the moved element needs besides its own `r` and `s`.
+     * The `<c>` opening tag's `t`, `vm`, `cm` and `ph` attributes, as written:
+     * what the moved element needs besides its own `r` and `s`.
      */
     readonly attributes: string;
+    /**
+     * Every namespace binding in scope at the cell (worksheet, sheetData, row,
+     * cell), keyed `xmlns` or `xmlns:p`, valued as written.
+     */
+    readonly bindings: ReadonlyMap<string, string>;
     /** Raw inner XML of the whole `<c>` element. */
     readonly inner: string;
     /** The raw `<v>` element, or null. */
@@ -1595,6 +1599,73 @@ function carried_attributes(tag: string, into: Map<string, string>, only_namespa
         if (only_namespaces && !match[1].startsWith('xmlns')) continue;
         into.set(match[1], `${match[1]}=${match[2]}`);
     }
+}
+
+/** The opening tag of the document's root element, skipping the prolog. */
+function root_open_tag(xml: Uint8Array, before: number): string {
+    let at = xml.indexOf(0x3c);
+    while (at >= 0 && at < before) {
+        if (xml[at + 1] === 0x3f) {
+            const close = index_of_bytes(xml, '?>', at + 2);
+            if (close < 0) return '';
+            at = xml.indexOf(0x3c, close + 2);
+        } else if (xml[at + 1] === 0x21) {
+            const comment = xml[at + 2] === 0x2d && xml[at + 3] === 0x2d;
+            const close = comment ? index_of_bytes(xml, '-->', at + 4) : xml.indexOf(0x3e, at + 2);
+            if (close < 0) return '';
+            at = xml.indexOf(0x3c, close + 1);
+        } else {
+            // Quote-aware: a `>` may sit inside an attribute value.
+            let quote = 0;
+            for (let i = at + 1; i < before; i += 1) {
+                const byte = xml[i];
+                if (quote !== 0) {
+                    if (byte === quote) quote = 0;
+                } else if (byte === 0x22 || byte === 0x27) {
+                    quote = byte;
+                } else if (byte === 0x3e) {
+                    return utf8_text(xml, at, i + 1);
+                }
+            }
+            return '';
+        }
+    }
+    return '';
+}
+
+/** The namespace bindings the worksheet root and its sheetData declare. */
+function sheet_scope_bindings(xml: Uint8Array, sheet_data: Span): Map<string, string> {
+    const bindings = new Map<string, string>();
+    carried_attributes(root_open_tag(xml, sheet_data.start), bindings, true);
+    carried_attributes(utf8_text(xml, sheet_data.start, sheet_data.inner_start), bindings, true);
+    return bindings;
+}
+
+/**
+ * The namespace bindings in scope inside each requested row (worksheet,
+ * sheetData, row), for rows that exist; any other row has the sheet's own.
+ */
+export function worksheet_row_scopes(
+    source: Uint8Array | string,
+    rows: Iterable<number>,
+): { readonly sheet: ReadonlyMap<string, string>; readonly rows: ReadonlyMap<number, ReadonlyMap<string, string>> } {
+    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
+    const sheet_data = scan_worksheet_structure(xml).sheet_data;
+    const scopes = new Map<number, Map<string, string>>();
+    if (!sheet_data) return { sheet: new Map(), rows: scopes };
+    const sheet = sheet_scope_bindings(xml, sheet_data);
+    const wanted = new Set(rows);
+    if (wanted.size === 0) return { sheet, rows: scopes };
+    const spans = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end);
+    for (const row of wanted) {
+        const list = spans.get(row);
+        if (list === undefined || list.length === 0) continue;
+        const scope = new Map(sheet);
+        // New cells go into the last element claiming the row.
+        carried_attributes(opening_tag_text(xml, list[list.length - 1]), scope, true);
+        scopes.set(row, scope);
+    }
+    return { sheet, rows: scopes };
 }
 
 /** Each requested cell's {@link WorksheetCellValueSource}, keyed `row:col`. */
@@ -1615,30 +1686,19 @@ export function worksheet_cell_value_sources(
         capture_cell: (row, col) => wanted.has(`${row}:${col}`),
         on_cell: (row, col, cell) => { cells.push({ row, col, cell }); },
     });
-    // Every namespace binding in scope at a cell: the worksheet root's, then
-    // sheetData's, then its row's and its own. Emitted together on the moved
-    // cell, they make it and its payload mean what they meant at the source,
-    // whatever the destination row binds.
-    const root_start = xml.indexOf(0x3c, xml[0] === 0xef ? 3 : 0);
-    let root_tag = '';
-    for (let at = root_start; at >= 0 && at < sheet_data.start; at = xml.indexOf(0x3c, at + 1)) {
-        const next = xml[at + 1];
-        if (next === 0x3f || next === 0x21) continue;
-        root_tag = utf8_text(xml, at, xml.indexOf(0x3e, at) + 1);
-        break;
-    }
-    const inherited = new Map<string, string>();
-    carried_attributes(root_tag, inherited, true);
-    carried_attributes(utf8_text(xml, sheet_data.start, sheet_data.inner_start), inherited, true);
+    const inherited = sheet_scope_bindings(xml, sheet_data);
     for (const { row, col, cell } of cells) {
         const open = opening_tag_text(xml, cell);
-        const attributes = new Map<string, string>(inherited);
+        const bindings = new Map<string, string>(inherited);
         for (const span of rows.get(row) ?? []) {
             if (span.start <= cell.start && cell.end <= span.end) {
-                carried_attributes(opening_tag_text(xml, span), attributes, true);
+                carried_attributes(opening_tag_text(xml, span), bindings, true);
             }
         }
-        carried_attributes(open, attributes, false);
+        carried_attributes(open, bindings, true);
+        const own = new Map<string, string>();
+        carried_attributes(open, own, false);
+        for (const key of [...own.keys()]) if (key.startsWith('xmlns')) own.delete(key);
         const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
         const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
         found.set(`${row}:${col}`, {
@@ -1650,7 +1710,8 @@ export function worksheet_cell_value_sources(
             cm: get_attr(open, 'cm'),
             ph: get_attr(open, 'ph'),
             formula: find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
-            attributes: [...attributes.values()].map((attribute) => ` ${attribute}`).join(''),
+            attributes: [...own.values()].map((attribute) => ` ${attribute}`).join(''),
+            bindings,
             inner: text(cell.inner_start, cell.inner_end),
             cached: v === null ? null : text(v.start, v.end),
         });

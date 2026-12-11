@@ -9932,8 +9932,8 @@ export function GridShell({
                 if (identity?.kind === 'pending') {
                     const cell = stored_pending_rows(pending_before)
                         .find((row) => row.id === identity.pendingRowId)?.cells[source.col];
-                    const content = cell?.movedFrom?.content;
-                    origin = cell === undefined || content === undefined || content === null ? undefined : {
+                    const content = cell?.movedFrom?.content ?? null;
+                    origin = cell === undefined ? undefined : {
                         content,
                         ...(xlsx_edit_writes_formula(cell.value, cell.valueRuns?.runs) ? {} : {
                             parsed: {
@@ -10239,8 +10239,8 @@ export function GridShell({
                                     row_identity: movedFromRowIdentity,
                                 }),
                                 // No origin: the moved value isn't a stored one (null, not a
-                                    // pre-`content` move, which Save would try to recover).
-                                    content: origin?.content ?? null,
+                                // pre-`content` move, which Save would try to recover).
+                                content: origin?.content ?? null,
                             },
                             ...(origin?.parsed === undefined ? {} : { parsed: origin.parsed }),
                         };

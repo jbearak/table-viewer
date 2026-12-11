@@ -1771,13 +1771,17 @@ describe('GridShell edit order and move provenance', () => {
                 { location: [0, 0], value: { kind: 'text', data: '' } },
                 {
                     location: [1, 0],
-                    value: { kind: 'text', data: '**base**' },
+                    // What the grid's copy writes for the cell: its plain text.
+                    value: { kind: 'text', data: 'base' },
                     movedFrom: [0, 0],
                 },
             ], 'paste');
         });
 
-        expect(store.snapshot().get('0:1')?.movedFrom?.content).toBeNull();
+        const moved = store.snapshot().get('0:1');
+        expect(moved?.movedFrom?.content).toBeNull();
+        // The pending bold moves with it.
+        expect(moved?.valueRuns).toEqual({ runs: [{ text: 'base', style: { bold: true } }] });
     });
 
     it('orders an explicit same-formula paste after a move but ignores an unchanged edit close', async () => {

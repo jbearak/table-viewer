@@ -11,6 +11,7 @@ import {
     type ExcelTablePlacement,
     worksheet_content_cells,
     worksheet_cell_value_sources,
+    worksheet_row_scopes,
     type WorksheetCellValueSource,
     type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
@@ -1556,6 +1557,7 @@ export function write_xlsx_workbook_cell_edits(
             // its text.
             const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
+            const carried: Array<{ edit: XlsxCellEdit; source: WorksheetCellValueSource }> = [];
             for (const edit of worksheet?.edits ?? []) {
                 const from = origin_of(edit);
                 if (from === undefined) continue;
@@ -1581,14 +1583,31 @@ export function write_xlsx_workbook_cell_edits(
                 const typed = edit.value.trim().toLowerCase();
                 const matches = lines(text) === lines(edit.value)
                     || (!string && edit.movedFrom?.content !== undefined)
-                    || (!string && text.trim() !== '' && Number(text) === Number(edit.value.trim()))
+                    || (!string && NUMERIC_LITERAL.test(text.trim()) && NUMERIC_LITERAL.test(edit.value.trim())
+                        && Number(text) === Number(edit.value.trim()))
                     || (source.type === 'b' && (text.trim() === '1' ? typed === 'true' : typed === 'false'));
                 if (!matches) continue;
-                // Written with the source cell's own name and the declarations
-                // its row and cell made, so it means what it meant there.
+                carried.push({ edit, source });
+            }
+            // Written with the source cell's own name. Bindings it or its
+            // payload use are declared on it only where the destination's
+            // scope binds them differently, which in a file Excel, openpyxl or
+            // XlsxWriter wrote is never.
+            const scopes = carried.length === 0
+                ? undefined
+                : worksheet_row_scopes(worksheet_scan_input(content), carried.map(({ edit }) => edit.row));
+            for (const { edit, source } of carried) {
+                const scope = scopes?.rows.get(edit.row) ?? scopes?.sheet ?? new Map<string, string>();
+                const markup = `<${source.name}>${source.inner}`;
+                const declared = [...source.bindings].filter(([key, binding]) => {
+                    if (scope.get(key) === binding) return false;
+                    if (key === 'xmlns') return /<(?![!?/])[A-Za-z_][\w.-]*[\s/>]/.test(markup);
+                    const prefix = key.slice('xmlns:'.length).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    return new RegExp(`[<\\s/]${prefix}:`).test(markup);
+                }).map(([, binding]) => ` ${binding}`).join('');
                 carried_by_cell.set(`${edit.row}:${edit.col}`, {
                     name: source.name,
-                    attributes: source.attributes,
+                    attributes: `${declared}${source.attributes}`,
                     inner: source.inner,
                 });
             }
@@ -2196,6 +2215,8 @@ function parse_a1_area(ref: string): { first_row: number; last_row: number; firs
         last_col: Math.max(...cols),
     };
 }
+
+const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 /** The text of a `<si>` or `<is>` item, as the reader shows it. */
 function string_item_text(inner: string): string {

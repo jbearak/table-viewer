@@ -281,14 +281,17 @@ export function cut_move_origin(
     moved: { readonly source_row: number; readonly source_col: number; readonly row_identity?: RowIdentity },
     get_cell: ((row: number, col: number) => EditableSourceCell | null | undefined) | undefined,
     syntax: EditSyntax,
-): { content: { row: number; col: number }; parsed?: ParsedCellEdit } | undefined {
+): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit } | undefined {
     if (moved.row_identity !== undefined && moved.row_identity.kind !== 'source') return undefined;
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
     if (source !== undefined && dirty_entry_value_dimension_present(source)) {
-        const content = source.movedFrom?.content;
-        if (content === undefined || content === null) return undefined;
+        // A pending value moves as the grid holds it, runs included; it is a
+        // stored value only while an earlier cut's record says so.
+        const content = source.movedFrom?.content ?? null;
         // A formula moves as the text the clipboard holds, as any cut does.
-        if (xlsx_edit_writes_formula(source.value, source.valueRuns?.runs)) return { content };
+        if (xlsx_edit_writes_formula(source.value, source.valueRuns?.runs)) {
+            return content === null ? undefined : { content };
+        }
         return {
             content,
             parsed: { text: source.value, ...(source.valueRuns === undefined ? {} : { rich: source.valueRuns }) },

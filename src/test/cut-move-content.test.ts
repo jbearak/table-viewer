@@ -43,10 +43,12 @@ describe('cut_move_origin', () => {
         expect(cut_move_origin(new Map([['1:1', forwarded]]), from(1), get_cell, 'markdown'))
             .toEqual({ content: { row: 9, col: 9 }, parsed: { text: 'Approved Rejected' } });
         const typed: DirtyEntry = { value: 'typed', base: 'Approved Rejected' };
-        expect(cut_move_origin(new Map([['1:1', typed]]), from(1), get_cell, 'markdown')).toBeUndefined();
+        // A pending value moves as the grid holds it, but isn't a stored one.
+        expect(cut_move_origin(new Map([['1:1', typed]]), from(1), get_cell, 'markdown'))
+            .toEqual({ content: null, parsed: { text: 'typed' } });
         const written_after_cut: DirtyEntry = { ...forwarded, movedFrom: { row: 9, col: 9, order: 1, content: null } };
         expect(cut_move_origin(new Map([['1:1', written_after_cut]]), from(1), get_cell, 'markdown'))
-            .toBeUndefined();
+            .toEqual({ content: null, parsed: { text: 'Approved Rejected' } });
         // A source in a Pending Row was never saved.
         expect(cut_move_origin(new Map(), {
             ...from(1), row_identity: { kind: 'pending', pendingRowId: 'p1' },
