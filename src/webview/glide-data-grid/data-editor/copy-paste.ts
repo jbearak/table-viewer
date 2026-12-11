@@ -583,6 +583,29 @@ function renderedRowGroups(table: Element): Element[][] {
     return groups;
 }
 
+/**
+ * A cell's text as it reads: `textContent`, except that each list item starts
+ * a new line, as a browser renders it. Whitespace between a list's items is
+ * markup indentation and is not rendered.
+ */
+function visibleCellText(cell: Element): string {
+    if (cell.querySelector("li") === null) return cell.textContent ?? "";
+    let text = "";
+    const walk = (node: Node): void => {
+        if (node.nodeType === Node.TEXT_NODE) {
+            const parent = node.parentNode?.nodeName;
+            const data = (node as Text).data;
+            if ((parent === "OL" || parent === "UL") && data.trim() === "") return;
+            text += data;
+            return;
+        }
+        if (node.nodeName === "LI" && text !== "" && !text.endsWith("\n")) text += "\n";
+        for (let child = node.firstChild; child !== null; child = child.nextSibling) walk(child);
+    };
+    walk(cell);
+    return text;
+}
+
 function decodeCell(el: HTMLTableCellElement): CellBuffer {
     // be careful not to use innerText here as its behavior is not well defined for non DOM attached nodes
     const clone: HTMLTableCellElement = el.cloneNode(true) as HTMLTableCellElement;
@@ -602,7 +625,10 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
     const formatValue = (clone.getAttribute("gdg-format") ?? "string") as any; // fix me at some point
     const clipboardData = decodedClipboardData(clone);
     const withClipboardData = clipboardData === undefined ? {} : { clipboardData };
-    if (clone.querySelector("a") !== null) {
+    // Glide's own copy marks a link cell `gdg-format="url"` and a list cell's
+    // items with `gdg-raw-value`. Ordinary HTML uses links and lists as text,
+    // so only those markers make them a URL or a value array.
+    if (formatValue === "url" && clone.querySelector("a") !== null) {
         return {
             // raw value is the href
             rawValue: clone.querySelector("a")?.getAttribute("href") ?? "",
@@ -611,7 +637,10 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
             ...withClipboardData,
         };
     }
-    if (clone.querySelector("ol") !== null) {
+    if (
+        clone.querySelector("ol") !== null
+        && (formatValue === "string-array" || clone.querySelector("li[gdg-raw-value]") !== null)
+    ) {
         const rawValues = [...clone.querySelectorAll("li")];
         return {
             rawValue: rawValues.map(x => x.getAttribute("gdg-raw-value") ?? ""),
@@ -630,7 +659,7 @@ function decodeCell(el: HTMLTableCellElement): CellBuffer {
             ...withClipboardData,
         };
     }
-    let textContent = clone.textContent ?? "";
+    let textContent = visibleCellText(clone);
     if (isAppleNumbers) {
         // replace any newline not preceded by a newline
         textContent = textContent.replace(/\n(?!\n)/g, "");

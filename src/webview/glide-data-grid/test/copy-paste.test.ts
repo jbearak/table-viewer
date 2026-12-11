@@ -710,6 +710,31 @@ describe("decodeHTML table structure", () => {
     const texts = (decoded: ReturnType<typeof decodeHTML>) =>
         decoded?.map(row => row.map(cell => cell.rawValue));
 
+    test("ordinary HTML keeps a cell's visible list and link text", () => {
+        const html = `<table>
+            <tr>
+                <td><ol>
+                    <li>Wash</li>
+                    <li>Dry</li>
+                </ol></td>
+                <td>Ready</td>
+            </tr>
+            <tr>
+                <td>Hold until <a href="https://example.com/approval">approval</a> arrives.</td>
+                <td>Pending</td>
+            </tr>
+            <tr>
+                <td>Steps:<ul><li>Cut<ul><li>Fold</li></ul></li><li>Pack</li></ul></td>
+                <td></td>
+            </tr>
+        </table>`;
+        expect(decodeHTML(html)).toEqual([
+            [makeCellBuffer("Wash\nDry"), makeCellBuffer("Ready")],
+            [makeCellBuffer("Hold until approval arrives."), makeCellBuffer("Pending")],
+            [makeCellBuffer("Steps:\nCut\nFold\nPack"), blank],
+        ]);
+    });
+
     test("keeps header and footer rows in rendered order", () => {
         const html = `<table>
             <tfoot><tr><td>Total</td><td>3</td></tr></tfoot>
