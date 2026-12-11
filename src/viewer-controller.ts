@@ -2583,6 +2583,8 @@ export function build_csv_source(
 
 type CsvTextEncoder = Pick<TextEncoder, 'encode'>;
 
+const UTF8_BOM_BYTES = new Uint8Array([0xef, 0xbb, 0xbf]);
+
 function concatenate_csv_chunks(chunks: readonly Uint8Array[]): Uint8Array {
     if (chunks.length === 0) return new Uint8Array();
     if (chunks.length === 1) return chunks[0];
@@ -2632,6 +2634,30 @@ export function plan_csv_save(
         throw new Error(
             'Cannot save this file: it contains NUL bytes, as UTF-16 text does, and '
             + 'Table Viewer saves only UTF-8. The file was left unchanged.',
+        );
+    }
+    // ISO-2022-JP and its kin are seven-bit, so they pass both checks above,
+    // but their double-byte characters use ASCII bytes, `"` and `,` among
+    // them, and the writer would quote or split those, corrupting text in rows
+    // nobody edited. They switch character sets with ESC sequences, which a
+    // UTF-8 table doesn't hold, so refuse any ESC.
+    if (src instanceof CsvDataSource && src.file_bytes().indexOf(0x1b) !== -1) {
+        throw new Error(
+            'Cannot save this file: it contains ESC bytes, as ISO-2022-JP text does, and '
+            + 'Table Viewer saves only UTF-8. The file was left unchanged.',
+        );
+    }
+    // Untouched rows are written back from their parsed text with standard
+    // quoting, so a quote outside it would be respelled: `"Hello" she said`
+    // loses its quotes, and in a semicolon-separated file (read here with
+    // commas) a quoted `"Lyon; FR"` is wrapped into its neighbours' field,
+    // merging columns for every program that reads it with semicolons.
+    if (src instanceof CsvDataSource && src.hasIrregularQuote) {
+        throw new Error(
+            'Cannot save this file: it has quote marks outside standard CSV quoting '
+            + '(text after a closing quote, or a quoted field after a semicolon or another '
+            + 'separator), and saving would rewrite rows you didn\'t edit. A file '
+            + 'separated by semicolons often looks like this. The file was left unchanged.',
         );
     }
     // A field whose opening quote never closes runs to the end of the file.
@@ -2753,6 +2779,13 @@ export function plan_csv_save(
             : { recordIsBlankLine: (row: number) => src.record_is_blank_line!(row) }),
     });
     const chunks: Uint8Array[] = [];
+    // The source strips a UTF-8 byte-order mark before parsing; keep it, since
+    // Excel reads a CSV without one in the local ANSI code page.
+    const source_bytes = src instanceof CsvDataSource ? src.file_bytes() : undefined;
+    if (
+        source_bytes !== undefined && source_bytes.length >= 3
+        && source_bytes[0] === 0xef && source_bytes[1] === 0xbb && source_bytes[2] === 0xbf
+    ) chunks.push(UTF8_BOM_BYTES.slice());
     let pending_prefix = serializer.headerPrefix;
 
     // Serialize one contiguous stretch of source rows, harvesting the bases
@@ -2923,11 +2956,17 @@ export function plan_csv_save(
     // producer in a separate scope so it retains only the final bytes, never the
     // chunk array or source windows used to assemble them.
     const bytes = concatenate_csv_chunks(chunks);
-    // The source holds no NUL (checked above), so one here came from an edit.
-    // Writing it would make the file refuse every later save.
+    // The source holds no NUL or ESC (checked above), so one here came from an
+    // edit. Writing it would make the file refuse every later save.
     if (src instanceof CsvDataSource && bytes.indexOf(0) !== -1) {
         throw new Error(
             'Cannot save this file: an edited cell contains a NUL character, which a '
+            + 'text table can\'t hold. Remove it and save again. The file was left unchanged.',
+        );
+    }
+    if (src instanceof CsvDataSource && bytes.indexOf(0x1b) !== -1) {
+        throw new Error(
+            'Cannot save this file: an edited cell contains an ESC character, which a '
             + 'text table can\'t hold. Remove it and save again. The file was left unchanged.',
         );
     }

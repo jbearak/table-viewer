@@ -4,6 +4,10 @@ const QUOTE = 0x22;  // "
 const LF = 0x0a;     // \n
 const CR = 0x0d;     // \r
 const COMMA = 0x2c;  // ,
+/** Separators other delimited files use (a tab only matters in a CSV: a
+ *  quote after the delimiter itself starts a field). A comma is left out:
+ *  JSON in a TSV field (`{"a":1,"b":2}`) holds `,"` without being a CSV. */
+const FOREIGN_SEPARATORS = new Set([0x3b /* ; */, 0x7c /* | */, 0x09 /* tab */]);
 
 export interface LineIndex {
     rowCount: number;
@@ -26,6 +30,18 @@ export interface LineIndex {
      * writes after it, or close the field, changing bytes nobody edited.
      */
     endsInsideQuotedField: boolean;
+    /**
+     * True when some `"` sits outside RFC 4180 quoting in a way a save would
+     * change for other readers: a closing quote followed by more text before
+     * the delimiter or line end (`"Hello" she said`), or a quote right after
+     * another file type's separator inside an unquoted field (`a;"b; c";d`
+     * read with commas). A save writes fields back with standard quoting, so
+     * rows nobody edited would change: `"Hello" she said` loses its quotes,
+     * and a semicolon-separated file has its fields merged. A quote after
+     * other text (`12" ruler`) is respelled `"12"" ruler"`, which CSV readers
+     * read the same, so it doesn't count.
+     */
+    hasIrregularQuote: boolean;
 }
 
 /**
@@ -72,8 +88,15 @@ export function build_line_index(
     // True when the next byte begins a fresh field (buffer start, post-delimiter,
     // or post-row-boundary) — only then can a `"` open a quoted field.
     let field_start = true;
+    // A quoted field just closed: only a delimiter or a line end may follow.
+    let after_close = false;
+    let irregular_quote = false;
     for (let i = 0; i < buf.length; i++) {
         const b = buf[i];
+        if (after_close) {
+            after_close = false;
+            if (b !== delimiter && b !== LF && b !== CR) irregular_quote = true;
+        }
         if (in_quotes) {
             if (b === QUOTE) {
                 if (i + 1 < buf.length && buf[i + 1] === QUOTE) {
@@ -81,6 +104,7 @@ export function build_line_index(
                     continue;
                 }
                 in_quotes = false; // closing quote
+                after_close = true;
             }
             continue;
         }
@@ -89,6 +113,9 @@ export function build_line_index(
             field_start = false;
             continue;
         }
+        // A quote opening a field under another separator: `a;"b; c";d` read
+        // with commas. A quote after other text (`12" ruler`) is left alone.
+        if (b === QUOTE && FOREIGN_SEPARATORS.has(buf[i - 1])) irregular_quote = true;
         if (b === delimiter) {
             fields++;
             field_start = true;
@@ -134,6 +161,7 @@ export function build_line_index(
         endOffsetOf: (r) => (r + 1 < row_count ? arr[retained(r + 1, arr.length)] : buf.length),
         fieldCountOf: (r) => counts[retained(r, counts.length)],
         endsInsideQuotedField: in_quotes,
+        hasIrregularQuote: irregular_quote,
     };
 }
 
