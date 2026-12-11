@@ -60,6 +60,7 @@ import {
     iter_elements_markup,
 } from './ooxml-xml';
 import { font_to_style, parse_xlsx_string_item } from './xlsx-rich-text';
+import { xlsx_runs_require_inline_string } from './xlsx-cell-value';
 import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
@@ -1558,12 +1559,27 @@ export function write_xlsx_workbook_cell_edits(
             const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
             const carried: Array<{ edit: XlsxCellEdit; source: WorksheetCellValueSource }> = [];
+            const legacy_formatted = (worksheet?.edits ?? []).filter((edit) =>
+                edit.movedFrom !== undefined && edit.movedFrom.content === undefined && edit.runs !== undefined);
+            const destinations = legacy_formatted.length === 0
+                ? new Map<string, WorksheetCellValueSource>()
+                : worksheet_cell_value_sources(worksheet_scan_input(content), legacy_formatted);
+            let style_context: StyleWriteContext | undefined;
             for (const edit of worksheet?.edits ?? []) {
                 const from = origin_of(edit);
                 if (from === undefined) continue;
                 // A move from before the record existed carried plain text, so
-                // runs on it are formatting the user added since: theirs to keep.
-                if (edit.movedFrom?.content === undefined && edit.runs !== undefined) continue;
+                // runs that format it beyond the destination cell's own font
+                // were added since: the user's to keep. Plain runs (a paste over
+                // rich text leaves them) add nothing, so the stored value moves.
+                if (edit.movedFrom?.content === undefined && edit.runs !== undefined) {
+                    const destination = destinations.get(`${edit.row}:${edit.col}`);
+                    style_context ??= read_style_write_context(zip);
+                    if (xlsx_runs_require_inline_string(
+                        edit.runs,
+                        style_context.cell_font_style(destination?.style ?? 0),
+                    )) continue;
+                }
                 const source = stored.get(`${from.row}:${from.col}`);
                 if (source === undefined) continue;
                 // A formula moves through the formula path: its text is

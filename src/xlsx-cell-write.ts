@@ -1568,6 +1568,8 @@ export interface WorksheetCellValueSource {
     readonly name: string;
     /** The cell's `t`, or null. */
     readonly type: string | null;
+    /** The cell's `s` style index, or null. */
+    readonly style: number | null;
     readonly vm: string | null;
     readonly cm: string | null;
     readonly ph: string | null;
@@ -1728,6 +1730,7 @@ export function worksheet_cell_value_sources(
             value_text: v === null ? null : decode_xml(text(v.inner_start, v.inner_end)),
             name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
             type: get_attr(open, 't'),
+            style: /^\d+$/.test(get_attr(open, 's') ?? '') ? Number(get_attr(open, 's')) : null,
             vm: get_attr(open, 'vm'),
             cm: get_attr(open, 'cm'),
             ph: get_attr(open, 'ph'),

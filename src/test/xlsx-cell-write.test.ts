@@ -2872,6 +2872,21 @@ describe('write_xlsx_cell_edits', () => {
         expect(saved).toMatch(/<c r="E6"[^>]*t="inlineStr"><is><r><rPr>.*<b\/><\/rPr><t xml:space="preserve">Alice<\/t><\/r><\/is><\/c>/);
     });
 
+    it('carries a legacy move whose runs add no formatting', () => {
+        // Pasted over rich text, the legacy cut picked up explicit plain runs.
+        const stored = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr"><is><t>123</t></is></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(stored, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: '123', runs: [{ text: '123' }], movedFrom: { row: 2, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        // Still the string, not the number 123.
+        expect(saved).toMatch(/<c r="E6"[^>]* t="inlineStr"><is><t>123<\/t><\/is><\/c>/);
+    });
+
     it('never matches a legacy destination typed as 000 to a stored zero', () => {
         const zero = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" cm="1"><v>0</v></c>']]);
         const saved = part(write_xlsx_workbook_cell_edits(zero, [{
