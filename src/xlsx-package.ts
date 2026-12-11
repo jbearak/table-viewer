@@ -1497,13 +1497,17 @@ export function write_xlsx_workbook_cell_edits(
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             );
             // Pasted back onto its own cell, the rewrite still drops the
-            // metadata, so that is refused too.
+            // metadata, so that is refused too. A cell an earlier cut pasted
+            // over no longer holds the picture.
             for (const move of sheet_moves) {
                 if (!pictured.has(`${move.sourceRow}:${move.sourceColumn}`)) continue;
+                if (sheet_moves.some((earlier) => (earlier.order ?? 0) < (move.order ?? 0)
+                    && earlier.destinationRow === move.sourceRow
+                    && earlier.destinationColumn === move.sourceColumn)) continue;
                 throw new Error(
                     `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
                     + ` on "${parts[sheet_index]?.name ?? 'this sheet'}" holds a picture or other cell content`
-                    + ' Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
+                    + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
                 );
             }
         }

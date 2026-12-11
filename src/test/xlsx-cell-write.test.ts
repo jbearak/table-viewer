@@ -2592,6 +2592,15 @@ describe('write_xlsx_cell_edits', () => {
         // A cut from another cell still saves, and leaves the picture alone.
         const other = write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 0 }));
         expect(part(other, '/xl/worksheets/sheet1.xml')!.toString('utf8')).toContain('<c r="B2" t="e" vm="1">');
+        // Once an earlier cut has pasted over the picture, cutting that cell on is fine.
+        expect(() => write_xlsx_workbook_cell_edits(pictured, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 1, col: 1, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 1 } },
+                { row: 2, col: 1, value: 'Ada', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 2 } },
+            ],
+        }])).not.toThrow();
     });
 
     it('applies chained moves in order and respects explicit formula edit order', async () => {
