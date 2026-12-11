@@ -2623,6 +2623,17 @@ export function plan_csv_save(
             + 'every character Table Viewer could not read. The file was left unchanged.',
         );
     }
+    // UTF-16 text without a byte-order mark passes that check when it is
+    // mostly ASCII: each NUL high byte is valid UTF-8. Its fields carry those
+    // NULs, so an edit that changes a field's length leaves every later
+    // character misaligned for a UTF-16 reader, and the rows after the edit
+    // read as one garbled record. UTF-8 tables don't hold NULs, so refuse any.
+    if (src instanceof CsvDataSource && src.file_bytes().indexOf(0) !== -1) {
+        throw new Error(
+            'Cannot save this file: it contains NUL bytes, as UTF-16 text does, and '
+            + 'Table Viewer saves only UTF-8. The file was left unchanged.',
+        );
+    }
     // A field whose opening quote never closes runs to the end of the file.
     // The header line and untouched rows are written back from their parsed
     // text, so a save would either copy the open quote through, swallowing
