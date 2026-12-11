@@ -355,9 +355,9 @@ export interface HistoryBarrier {
      * `action-too-large`: the gesture could not be recorded. `structural-save`:
      * a save wrote a row or column layout change, after which every recorded
      * source coordinate in the workbook may name different content.
-     * `formula-rewrite-save`: a save moved cells or renamed a column, and the
-     * writer retargeted formulas across the workbook that recorded actions
-     * still hold as they were written before it.
+     * `formula-rewrite-save`: a save moved cells, and the writer retargeted
+     * formulas across the workbook that recorded actions still hold as they
+     * were written before it.
      */
     readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save';
     /**
@@ -2837,7 +2837,7 @@ function with_stacks(
 
 /** What Undo says when it reaches the `formula-rewrite-save` barrier. */
 export const FORMULA_REWRITE_SAVE_BARRIER_MESSAGE =
-    "Can't undo past a save that moved cells or renamed columns.";
+    "Can't undo past a save that moved cells.";
 
 /** What Undo says when it reaches the `structural-save` barrier. */
 export const STRUCTURAL_SAVE_BARRIER_MESSAGE =

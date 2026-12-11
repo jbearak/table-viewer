@@ -105,6 +105,8 @@ export interface SheetData {
     columnCount: number;
     rowCount: number;
     formulaDependencies?: PackedFormulaDependencies;
+    /** 3D-reference records the formula graph keeps only where they fit the caps. */
+    optionalFormulaDependencies?: PackedFormulaDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     formulaCells?: PackedFormulaCells;
     pendingFormulaCells?: PackedPendingFormulaCells;

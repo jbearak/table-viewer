@@ -58,6 +58,7 @@ export interface ExcelHeaderPlanningSheet {
     readonly merges: readonly Readonly<MergeRange>[];
     readonly hasFormatting: boolean;
     readonly formulaDependencies?: PackedFormulaDependencies;
+    readonly optionalFormulaDependencies?: PackedFormulaDependencies;
     readonly structuredFormulaReferences?: PackedStructuredFormulaReferences;
     readonly formulaCells?: SheetMeta['formulaCells'];
     readonly pendingFormulaCells?: PackedPendingFormulaCells;
@@ -268,6 +269,7 @@ export class ExcelHeaderDataSource implements DataSource {
                     ),
                     hasFormatting: sheet.physical.hasFormatting,
                     formulaDependencies: sheet.physical.formulaDependencies,
+                    optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
                     structuredFormulaReferences: sheet.physical.structuredFormulaReferences,
                     formulaCells: sheet.physical.formulaCells,
                     pendingFormulaCells: sheet.physical.pendingFormulaCells,
@@ -602,6 +604,7 @@ function project_sheet(
         merges: sheet.physical.merges,
         hasFormatting: sheet.physical.hasFormatting,
         formulaDependencies: sheet.physical.formulaDependencies,
+        optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
         structuredFormulaReferences: sheet.physical.structuredFormulaReferences,
         formulaCells: sheet.physical.formulaCells,
         pendingFormulaCells: sheet.physical.pendingFormulaCells,
@@ -663,6 +666,9 @@ export function project_excel_header_sheet(
         hasFormatting: sheet.hasFormatting,
         ...(sheet.formulaDependencies?.length
             ? { formulaDependencies: sheet.formulaDependencies }
+            : {}),
+        ...(sheet.optionalFormulaDependencies?.length
+            ? { optionalFormulaDependencies: sheet.optionalFormulaDependencies }
             : {}),
         ...(sheet.structuredFormulaReferences?.references.length
             ? { structuredFormulaReferences: sheet.structuredFormulaReferences }

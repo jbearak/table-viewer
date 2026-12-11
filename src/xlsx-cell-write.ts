@@ -68,10 +68,7 @@ import {
     shared_formula_expansion,
 } from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
-import {
-    admit_3d_formula_dependencies,
-    collect_3d_formula_dependencies,
-} from './three-d-formula-dependencies';
+import { collect_3d_formula_dependencies } from './three-d-formula-dependencies';
 
 export { iso_to_serial } from './xlsx-cell-value';
 
@@ -1537,7 +1534,7 @@ interface WorksheetFormulaCell {
 
 interface WorksheetFormulaState {
     readonly dependencies: number[];
-    /** 3D records, for `admit_3d_formula_dependencies`. */
+    /** 3D records: the sheet's optional dependencies. */
     readonly threeD: number[];
     readonly formulas: readonly WorksheetFormulaCell[];
 }
@@ -1962,22 +1959,9 @@ function worksheet_formula_state(
     return { dependencies, threeD: three_d, formulas };
 }
 
-/** One sheet's dependencies, read on their own, with its 3D records admitted. */
-function own_sheet_formula_dependencies(
-    xml: Uint8Array,
-    sheet_data: Span,
-    sheet_name: string | undefined,
-): number[] {
-    const budget = create_workbook_budget();
-    const state = worksheet_formula_state(xml, sheet_data, sheet_name, 0, [sheet_name ?? ''], budget);
-    admit_3d_formula_dependencies(budget, [state]);
-    return state.dependencies;
-}
-
 /**
  * Read workbook-resolved dependencies without materializing worksheet cells.
- * The 3D records come apart, for `admit_3d_formula_dependencies` once every
- * sheet is read.
+ * The 3D records come apart, as the sheet's optional dependencies.
  */
 export function worksheet_formula_dependencies(
     xml: Uint8Array,
@@ -2347,13 +2331,14 @@ function apply_cell_edits_bytes(
         if (unplanned) assert_writable_sheet_data(xml, structure);
         const prepare = (): FormulaCacheRewrite => {
             const direct_invalidated_formula_keys = unplanned
-                ? new Set(compile_workbook_formula_graph([{
-                    formulaDependencies: own_sheet_formula_dependencies(
-                        xml,
-                        sheet_data,
-                        options.sheet_name,
-                    ),
-                }]).invalidatedBy(edits.map((edit) => ({
+                ? new Set(compile_workbook_formula_graph([((state) => ({
+                    formulaDependencies: state.dependencies,
+                    optionalFormulaDependencies: state.threeD,
+                }))(worksheet_formula_state(
+                    xml,
+                    sheet_data,
+                    options.sheet_name,
+                ))]).invalidatedBy(edits.map((edit) => ({
                     sheetIndex: 0,
                     row: edit.row,
                     column: edit.col,

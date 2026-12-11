@@ -8,7 +8,7 @@ import {
     write_xlsx_cell_edits,
     write_xlsx_workbook_cell_edits,
 } from '../xlsx-package';
-import { parse_xlsx, worksheet_part_paths } from '../parse-xlsx';
+import { parse_xlsx, parse_xlsx_streaming, worksheet_part_paths } from '../parse-xlsx';
 import {
     apply_cell_edits,
     apply_utf8_splices,
@@ -25,7 +25,6 @@ import { format_xlsx_edit_preview } from '../spreadsheet-format';
 import { classify_xlsx_cell_value } from '../xlsx-cell-value';
 import { ZipPackage } from '../zip-package';
 import { plan_workbook_formula_recalculation } from '../formula-dependencies';
-import { MAX_WORKBOOK_FORMULA_RANGES } from '../spreadsheet-safety';
 
 const FORMATTED = 'src/test/fixtures/formatted.xlsx';
 const EMPTY = 'src/test/fixtures/empty-sheet.xlsx';
@@ -2313,36 +2312,19 @@ describe('write_xlsx_cell_edits', () => {
         }
     });
 
-    it('opens a workbook whose 3D records would pass the range cap, without them', async () => {
-        // Formulas holding ranges up to `ranges` short of the cap, then a 3D
-        // range over both worksheets, which costs two more.
-        const workbook = (ranges: number) => {
-            const per_formula = 900;
-            const text = (count: number) => `SUM(${Array.from(
-                { length: count },
-                (_, index) => `A1:A${index + 2}`,
-            ).join(',')})`;
-            const counts: number[] = [];
-            for (let left = MAX_WORKBOOK_FORMULA_RANGES - ranges; left > 0; left -= per_formula) {
-                counts.push(Math.min(per_formula, left));
-            }
-            const cells = counts.map((count, index) =>
-                `<c r="${col_index_to_letter(index + 3)}2"><f>${text(count)}</f><v>0</v></c>`).join('');
-            return patched_basic([
-                ['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>',
-                    `<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>${cells}`],
-                ['/xl/worksheets/sheet2.xml', '<c r="C2"><v>100</v></c>',
-                    '<c r="C2"><f>SUM(People:Inventory!A1:B2)</f><v>100</v></c>'],
-            ]);
-        };
-        const three_d = (sheet: { readonly formulaDependencies?: readonly number[] }) =>
-            sheet.formulaDependencies ?? [];
-
-        const fits = (await parse_xlsx(workbook(2))).data.sheets[1];
-        expect(three_d(fits)).toEqual([1, 2, 0, 0, 0, 1, 1, 1, 2, 1, 0, 0, 1, 1]);
-
-        const over = (await parse_xlsx(workbook(1))).data.sheets[1];
-        expect(three_d(over)).toEqual([]);
+    it('reads a 3D range as optional dependencies on every worksheet in its span', async () => {
+        const raw = patched_basic([
+            ['/xl/worksheets/sheet2.xml', '<c r="C2"><v>100</v></c>',
+                '<c r="C2"><f>SUM(People:Inventory!A1:B2)</f><v>100</v></c>'],
+        ]);
+        const [streamed, parsed] = await Promise.all([
+            parse_xlsx_streaming(raw),
+            parse_xlsx(raw),
+        ]);
+        for (const sheet of [streamed.sheets[1], parsed.data.sheets[1]]) {
+            expect(sheet.optionalFormulaDependencies).toEqual([1, 2, 0, 0, 0, 1, 1, 1, 2, 1, 0, 0, 1, 1]);
+            expect(sheet.formulaDependencies ?? []).toEqual([]);
+        }
     });
 
     it('reopens recursive cross-sheet formula dependents as unknown', async () => {

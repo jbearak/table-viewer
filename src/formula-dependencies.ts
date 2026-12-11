@@ -592,6 +592,13 @@ function validate_formula_cells(packed: readonly number[]): number {
 
 interface FormulaDependencySheet {
     readonly formulaDependencies?: PackedFormulaDependencies;
+    /**
+     * Records read through 3D references, in the same layout, one formula's
+     * records together. The graph keeps each formula's records only while
+     * they fit the caps after every ordinary record, so they never refuse a
+     * workbook; Save's limit check leaves them out for the same reason.
+     */
+    readonly optionalFormulaDependencies?: PackedFormulaDependencies;
     readonly structuredFormulaReferences?: PackedStructuredFormulaReferences;
     readonly formulaCells?: readonly number[];
     readonly sourceRowCount?: number;
@@ -695,6 +702,7 @@ export function compile_workbook_formula_graph(
     const exact_by_sheet = sheets.map(() => [] as number[]);
     const ranges_by_sheet = sheets.map(() => [] as number[]);
     let range_count = 0;
+    let reference_count = 0;
     let formula_cell_count = 0;
     const header_index: HeaderColumnIndex = [];
 
@@ -730,41 +738,79 @@ export function compile_workbook_formula_graph(
         if (dependencies.length % DEPENDENCY_STRIDE !== 0) {
             throw new Error('Malformed packed formula dependencies');
         }
+        reference_count += dependencies.length / DEPENDENCY_STRIDE;
         for (let offset = 0; offset < dependencies.length; offset += DEPENDENCY_STRIDE) {
-            const formula_row = dependencies[offset];
-            const formula_column = dependencies[offset + 1];
-            const source_sheet = dependencies[offset + 2];
-            const first_row = dependencies[offset + 3];
-            const first_column = dependencies[offset + 4];
-            const last_row = dependencies[offset + 5];
-            const last_column = dependencies[offset + 6];
-            if (
-                !valid_coordinate(formula_row, formula_column)
-                || !Number.isSafeInteger(source_sheet)
-                || source_sheet < 0
-                || source_sheet >= sheets.length
-                || !valid_coordinate(first_row, first_column)
-                || !valid_coordinate(last_row, last_column)
-                || first_row > last_row
-                || first_column > last_column
-            ) throw new Error('Malformed packed formula dependency record');
-            const ordinal = formula_ordinal(formula_sheet, formula_row, formula_column);
-            if (first_row === last_row && first_column === last_column) {
-                exact_by_sheet[source_sheet].push(first_row, first_column, ordinal);
-            } else {
-                range_count += 1;
-                if (range_count > MAX_WORKBOOK_FORMULA_RANGES) {
-                    throw new Error(
-                        'Workbook has too many formula ranges to index safely '
-                        + `(max ${MAX_WORKBOOK_FORMULA_RANGES.toLocaleString()})`,
-                    );
-                }
-                ranges_by_sheet[source_sheet].push(
-                    first_row, first_column, last_row, last_column, ordinal,
-                );
-            }
+            add_dependency(formula_sheet, dependencies, offset);
         }
     });
+    sheets.forEach((sheet, formula_sheet) => {
+        const optional = sheet.optionalFormulaDependencies ?? [];
+        if (optional.length % DEPENDENCY_STRIDE !== 0) {
+            throw new Error('Malformed packed formula dependencies');
+        }
+        let offset = 0;
+        while (offset < optional.length) {
+            let end = offset;
+            let references = 0;
+            let ranges = 0;
+            while (
+                end < optional.length
+                && optional[end] === optional[offset]
+                && optional[end + 1] === optional[offset + 1]
+            ) {
+                references += 1;
+                if (optional[end + 3] !== optional[end + 5] || optional[end + 4] !== optional[end + 6]) {
+                    ranges += 1;
+                }
+                end += DEPENDENCY_STRIDE;
+            }
+            if (
+                reference_count + references <= MAX_WORKBOOK_FORMULA_REFERENCES
+                && range_count + ranges <= MAX_WORKBOOK_FORMULA_RANGES
+            ) {
+                reference_count += references;
+                for (let record = offset; record < end; record += DEPENDENCY_STRIDE) {
+                    add_dependency(formula_sheet, optional, record);
+                }
+            }
+            offset = end;
+        }
+    });
+
+    function add_dependency(formula_sheet: number, dependencies: ArrayLike<number>, offset: number): void {
+        const formula_row = dependencies[offset];
+        const formula_column = dependencies[offset + 1];
+        const source_sheet = dependencies[offset + 2];
+        const first_row = dependencies[offset + 3];
+        const first_column = dependencies[offset + 4];
+        const last_row = dependencies[offset + 5];
+        const last_column = dependencies[offset + 6];
+        if (
+            !valid_coordinate(formula_row, formula_column)
+            || !Number.isSafeInteger(source_sheet)
+            || source_sheet < 0
+            || source_sheet >= sheets.length
+            || !valid_coordinate(first_row, first_column)
+            || !valid_coordinate(last_row, last_column)
+            || first_row > last_row
+            || first_column > last_column
+        ) throw new Error('Malformed packed formula dependency record');
+        const ordinal = formula_ordinal(formula_sheet, formula_row, formula_column);
+        if (first_row === last_row && first_column === last_column) {
+            exact_by_sheet[source_sheet].push(first_row, first_column, ordinal);
+        } else {
+            range_count += 1;
+            if (range_count > MAX_WORKBOOK_FORMULA_RANGES) {
+                throw new Error(
+                    'Workbook has too many formula ranges to index safely '
+                    + `(max ${MAX_WORKBOOK_FORMULA_RANGES.toLocaleString()})`,
+                );
+            }
+            ranges_by_sheet[source_sheet].push(
+                first_row, first_column, last_row, last_column, ordinal,
+            );
+        }
+    }
 
     const sources = sheets.map((_, sheet_index): CompiledSourceSheet => {
         const exact = exact_by_sheet[sheet_index];

@@ -2361,7 +2361,8 @@ function verify_xlsx_structural_save(
 function prospective_formula_sheet(
     sheet: SheetMeta,
     coordinates: WorksheetCoordinateMap,
-): Pick<SheetMeta, 'name' | 'formulaCells' | 'formulaDependencies' | 'structuredFormulaReferences'> {
+): Pick<SheetMeta, 'name' | 'formulaCells' | 'formulaDependencies' | 'optionalFormulaDependencies'
+    | 'structuredFormulaReferences'> {
     const map_strided = (packed: readonly number[] | undefined, stride: number): number[] | undefined => {
         if (packed === undefined) return undefined;
         const out: number[] = [];
@@ -2388,6 +2389,12 @@ function prospective_formula_sheet(
         ...(sheet.formulaDependencies === undefined
             ? {}
             : { formulaDependencies: map_strided(sheet.formulaDependencies, FORMULA_DEPENDENCY_STRIDE)! }),
+        ...(sheet.optionalFormulaDependencies === undefined ? {} : {
+            optionalFormulaDependencies: map_strided(
+                sheet.optionalFormulaDependencies,
+                FORMULA_DEPENDENCY_STRIDE,
+            )!,
+        }),
         ...(structured === undefined ? {} : {
             structuredFormulaReferences: {
                 names: structured.names,

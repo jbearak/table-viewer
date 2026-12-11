@@ -14,7 +14,7 @@ import {
     type CsvSaveWorksheetOperation,
     type WorksheetTarget,
 } from '../types';
-import { saved_history_cells, saved_worksheet_rewrites_formulas } from '../webview/csv-save-lifecycle';
+import { saved_history_cells, saved_worksheet_moves_cells } from '../webview/csv-save-lifecycle';
 import {
     absent_overlay,
     build_cell_history_delta,
@@ -628,19 +628,19 @@ describe('saved_history_cells', () => {
     });
 });
 
-describe('saved_worksheet_rewrites_formulas', () => {
+describe('saved_worksheet_moves_cells', () => {
     const sheet = { sheetIndex: 0, sheetName: 'Sheet1' };
 
-    it('is false for a save of plain edits', () => {
-        expect(saved_worksheet_rewrites_formulas({
+    it('is false for a save of plain edits, a column rename included', () => {
+        expect(saved_worksheet_moves_cells({
             ...sheet,
-            edits: { '1:0': 'x' },
-            dirtyEdits: { '1:0': make_dirty_entry('x', 'y') },
-        }, { active: true, sourceRow: 0 })).toBe(false);
+            edits: { '1:0': 'x', '0:1': 'Budget' },
+            dirtyEdits: { '1:0': make_dirty_entry('x', 'y'), '0:1': make_dirty_entry('Budget', 'Amount') },
+        })).toBe(false);
     });
 
     it('is true for a cut the save moves', () => {
-        expect(saved_worksheet_rewrites_formulas({
+        expect(saved_worksheet_moves_cells({
             ...sheet,
             edits: { '1:0': '', '3:0': '10' },
             dirtyEdits: {
@@ -649,18 +649,6 @@ describe('saved_worksheet_rewrites_formulas', () => {
                     movedFrom: { row: 1, col: 0, order: 1 },
                 }),
             },
-        }, undefined)).toBe(true);
-    });
-
-    it('is true for a column name written on an active Header Row, and only there', () => {
-        const save = {
-            ...sheet,
-            edits: { '2:1': 'Budget' },
-            dirtyEdits: { '2:1': make_dirty_entry('Budget', 'Amount') },
-        };
-        expect(saved_worksheet_rewrites_formulas(save, { active: true, sourceRow: 2 })).toBe(true);
-        expect(saved_worksheet_rewrites_formulas(save, { active: false, sourceRow: 2 })).toBe(false);
-        expect(saved_worksheet_rewrites_formulas(save, { active: true, sourceRow: 0 })).toBe(false);
-        expect(saved_worksheet_rewrites_formulas(save, undefined)).toBe(false);
+        })).toBe(true);
     });
 });

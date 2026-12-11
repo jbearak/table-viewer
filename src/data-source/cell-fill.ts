@@ -108,6 +108,7 @@ export interface StreamingSheet {
     columnCount: number;
     merges: MergeRange[];
     formulaDependencies?: PackedFormulaDependencies;
+    optionalFormulaDependencies?: PackedFormulaDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     formulaCells?: PackedFormulaCells;
     pendingFormulaCells?: PackedPendingFormulaCells;
@@ -276,6 +277,7 @@ export function make_streaming_sheet(
     structuredFormulaReferences?: PackedStructuredFormulaReferences,
     formulaCells?: PackedFormulaCells,
     pendingFormulaCells?: PackedPendingFormulaCells,
+    optionalFormulaDependencies?: PackedFormulaDependencies,
 ): StreamingSheet {
     let pending: WorkingSet | null = working;
     return {
@@ -285,6 +287,7 @@ export function make_streaming_sheet(
         columnCount: working.col_count,
         merges,
         ...(formulaDependencies?.length ? { formulaDependencies } : {}),
+        ...(optionalFormulaDependencies?.length ? { optionalFormulaDependencies } : {}),
         ...(structuredFormulaReferences?.references.length
             ? { structuredFormulaReferences }
             : {}),

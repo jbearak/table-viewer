@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { admit_3d_formula_dependencies } from './three-d-formula-dependencies';
 import {
     apply_utf8_splices,
     col_index_to_letter,
@@ -1692,8 +1691,10 @@ export function write_xlsx_workbook_cell_edits(
                     sheet_names,
                     formula_budget,
                 ));
-                admit_3d_formula_dependencies(formula_budget, read);
-                return read.map(({ dependencies }) => ({ formulaDependencies: dependencies }));
+                return read.map(({ dependencies, threeD }) => ({
+                    formulaDependencies: dependencies,
+                    optionalFormulaDependencies: threeD,
+                }));
             })();
         const formula_impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(
             active.flatMap(({ sheetIndex, edits }) => edits.map((edit) => ({

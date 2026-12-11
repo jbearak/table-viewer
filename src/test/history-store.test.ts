@@ -616,6 +616,6 @@ describe('create_history_store, body starts', () => {
         expect(store.snapshot().undoStack).toEqual([]);
         expect(store.snapshot().redoStack).toEqual([]);
         expect(history_refusal_warning('blocked', 'undo', 'Save', 'formula-rewrite-save'))
-            .toBe("Can't undo past a save that moved cells or renamed columns.");
+            .toBe("Can't undo past a save that moved cells.");
     });
 });

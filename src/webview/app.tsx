@@ -241,7 +241,7 @@ import {
     save_lifecycle_correlation,
     save_operation_worksheets,
     saved_history_cells,
-    saved_worksheet_rewrites_formulas,
+    saved_worksheet_moves_cells,
     terminal_csv_save_settles_operation,
     type CsvSaveProjection,
 } from './csv-save-lifecycle';
@@ -4721,18 +4721,15 @@ export function App(): React.JSX.Element {
             // Without that, undo finds no overlay where it recorded one and
             // refuses.
             history_store_ref.current!.rebase_saved_cells(saved_cells);
-            // An .xlsx save that moved cells or renamed a column retargeted
-            // formulas across the workbook, so any recorded formula may be
-            // text from before it: Undo and Redo stop at this save, as after a
-            // structural one. Only an .xlsx edits with markup syntax, and only
-            // an .xlsx save rewrites formula text.
+            // An .xlsx save that moved cells retargeted formulas across the
+            // workbook, so any recorded formula may be text from before it:
+            // Undo and Redo stop at this save, as after a structural one.
+            // Only an .xlsx edits with markup syntax, and only an .xlsx save
+            // rewrites formula text.
             if (
                 disposition === 'tombstone'
                 && edit_syntax_ref.current === 'markdown'
-                && resolved.some(([sheet_index, worksheet]) => saved_worksheet_rewrites_formulas(
-                    worksheet,
-                    meta_ref.current?.sheets[sheet_index]?.excelFirstRowHeader,
-                ))
+                && resolved.some(([, worksheet]) => saved_worksheet_moves_cells(worksheet))
             ) history_store_ref.current!.install_formula_rewrite_save_barrier();
         };
         if (incoming.state === 'active') {

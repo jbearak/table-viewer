@@ -19463,7 +19463,7 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         const post_message = await undo_formula_overwrite_after_save({ cut: true, editSyntax: 'markdown' });
         await vi.waitUntil(() => sent(post_message, 'showWarning') !== undefined);
         expect(sent(post_message, 'showWarning').message).toBe(
-            "Can't undo past a save that moved cells or renamed columns.",
+            "Can't undo past a save that moved cells.",
         );
         expect(sent(post_message, 'requestEditSession')).toBeUndefined();
         expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();

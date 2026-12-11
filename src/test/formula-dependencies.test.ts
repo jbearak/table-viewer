@@ -329,6 +329,43 @@ describe('compile_workbook_formula_graph', () => {
         ])).toThrow('Workbook has too many formula ranges to index safely');
     });
 
+    it('keeps optional 3D records only where they fit after every ordinary one', () => {
+        // Ordinary ranges one short of the cap, read by formulas in column C.
+        const ordinary: number[] = [];
+        for (let index = 0; index < MAX_WORKBOOK_FORMULA_RANGES - 1; index += 1) {
+            ordinary.push(index % 1_000, 2, 0, 0, 0, 0, 1);
+        }
+        // Two 3D formulas in column D: one costs two ranges and cannot fit;
+        // the next costs one exact cell on each of two sheets and can.
+        const optional = [
+            0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6,
+            1, 3, 0, 9, 9, 9, 9, 1, 3, 1, 9, 9, 9, 9,
+        ];
+        const graph = compile_workbook_formula_graph([
+            { formulaDependencies: ordinary, optionalFormulaDependencies: optional },
+            {},
+        ]);
+        const touched = (sheetIndex: number, row: number, column: number) =>
+            [...graph.invalidatedBy([{ sheetIndex, row, column }]).forSheet(0).keys()];
+        expect(touched(1, 5, 5)).toEqual([]);
+        expect(touched(1, 9, 9)).toEqual(['1:3']);
+        expect(touched(0, 9, 9)).toEqual(['1:3']);
+    });
+
+    it('leaves optional 3D records out of the limit a save must fit', () => {
+        // Optional records at the range cap, as a workbook with 3D sums can
+        // open with; a typed range formula still saves, and reopening drops
+        // optional records to make room for it.
+        const optional: number[] = [];
+        for (let index = 0; index < MAX_WORKBOOK_FORMULA_RANGES; index += 1) {
+            optional.push(index % 1_000, 2, 0, 0, 0, 0, 1);
+        }
+        expect(() => assert_safe_workbook_formula_edits(
+            [{ name: 'Sheet1', optionalFormulaDependencies: optional } as never],
+            [{ sheetIndex: 0, values: { '5:5': '=SUM(B1:B2)' } }],
+        )).not.toThrow();
+    });
+
     it('rejects unsorted or duplicate packed formula coordinates', () => {
         expect(() => compile_workbook_formula_graph([{
             formulaCells: [1, 0, 0, 0],

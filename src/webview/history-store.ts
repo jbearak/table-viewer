@@ -158,9 +158,9 @@ export interface HistoryStore {
     install_structural_save_barrier(): void;
     /**
      * Install the same workbook-wide barrier, as `formula-rewrite-save`, after
-     * an .xlsx save that moved cells or renamed a column. The writer rewrote
-     * formulas across the workbook, so any recorded formula, in a cell or a
-     * row, may be text the save changed.
+     * an .xlsx save that moved cells. The writer rewrote formulas across the
+     * workbook, so any recorded formula, in a cell or a row, may be text the
+     * save changed.
      */
     install_formula_rewrite_save_barrier(): void;
 }

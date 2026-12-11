@@ -471,37 +471,24 @@ export function saved_history_cells(
     return cells;
 }
 
-/** A worksheet's Header Row, as the save reads its column names. */
-export interface SavedHeaderRow {
-    readonly active: boolean;
-    readonly sourceRow?: number;
-}
-
 /**
- * Whether saving this worksheet rewrites formula text beyond the cells it
- * writes: a cut moves its cells, and the writer retargets every formula in
- * the workbook that read the source; a column name written on an active
- * Header Row renames the column, and the writer retargets the structured
- * references that named it.
+ * Whether saving this worksheet moves cells with a cut. The writer then
+ * retargets every formula in the workbook that read a moved cell, so formula
+ * text recorded before the save may no longer say what the file does.
  *
  * A layout change rewrites formulas too, but such a save installs the
- * `structural-save` barrier on its own.
+ * `structural-save` barrier on its own. A Header Row rename rewrites
+ * structured references, but Undo of a saved rename puts the name back and
+ * the next save retargets them again, so it keeps its history.
  */
-export function saved_worksheet_rewrites_formulas(
-    worksheet: CsvSaveWorksheetOperation,
-    header: SavedHeaderRow | undefined,
-): boolean {
+export function saved_worksheet_moves_cells(worksheet: CsvSaveWorksheetOperation): boolean {
     const moved = (cell: unknown): boolean =>
         is_plain_record(cell) && cell.movedFrom !== undefined;
     if (is_plain_record(worksheet.dirtyEdits) && Object.values(worksheet.dirtyEdits).some(moved)) {
         return true;
     }
-    if (worksheet.structuralChanges !== undefined && pending_rows(worksheet.structuralChanges)
-        .some((row) => Object.values(row.cells).some(moved))) return true;
-    if (header?.active !== true || !is_plain_record(worksheet.edits)) return false;
-    const header_row = header.sourceRow ?? 0;
-    return Object.keys(worksheet.edits)
-        .some((key) => parse_cell_key(key)?.sourceRow === header_row);
+    return worksheet.structuralChanges !== undefined && pending_rows(worksheet.structuralChanges)
+        .some((row) => Object.values(row.cells).some(moved));
 }
 
 export function remove_operation_owned_pending_structural_changes(

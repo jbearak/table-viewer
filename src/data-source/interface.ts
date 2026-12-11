@@ -177,6 +177,12 @@ export interface SheetMeta {
     hasFormatting: boolean;
     /** Workbook-resolved A1 references used to invalidate cached formula results. */
     formulaDependencies?: PackedFormulaDependencies;
+    /**
+     * Records read through 3D references, in the same layout. The formula
+     * graph keeps each formula's only while they fit its caps, after every
+     * ordinary record, so they never refuse a workbook or a save.
+     */
+    optionalFormulaDependencies?: PackedFormulaDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     /** Every formula coordinate, including formulas with no references. */
     formulaCells?: PackedFormulaCells;
