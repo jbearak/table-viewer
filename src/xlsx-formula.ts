@@ -134,8 +134,11 @@ function translated_axis(
         : `${absolute}${render(translated)}`;
 }
 
+/** A character inside a name: letters with any combining marks (a decomposed
+ *  `Coût2024`), digits, `_`, `.`, and the `\` a name may start with
+ *  (`\FY2024`), so a cell-like tail of a name is never read as a cell. */
 function identifier_character(char: string | undefined): boolean {
-    return char !== undefined && /[\p{L}\p{N}_.]/u.test(char);
+    return char !== undefined && /[\p{L}\p{M}\p{N}_.\\]/u.test(char);
 }
 
 export interface A1FormulaReference {

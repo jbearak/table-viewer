@@ -143,6 +143,12 @@ describe('translate_a1_formula', () => {
         expect(translate_a1_formula('A1:B2', 1, 2)).toBe('C2:D3');
     });
 
+    it('keeps names that end like a cell, after a backslash or a combining mark', () => {
+        expect(translate_a1_formula('\\FY2024+A2', 1, 0)).toBe('\\FY2024+A3');
+        const decomposed = 'Cou\u0302t2024';
+        expect(translate_a1_formula(`${decomposed}+A2`, 1, 0)).toBe(`${decomposed}+A3`);
+    });
+
     it('moves relative whole-column and whole-row references', () => {
         expect(translate_a1_formula(
             'SUM(A:C)+SUM($D:F)+SUM(2:4)+SUM($5:7)',
