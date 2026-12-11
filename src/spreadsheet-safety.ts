@@ -32,6 +32,13 @@ export const MAX_CSV_ROWS = 1_000_000;
  * single page of rows exhaust the host's heap.
  */
 export const MAX_CSV_COLUMNS = 16_384;
+/**
+ * Longest single CSV/TSV field the viewer opens, in bytes. The grid holds a
+ * field's whole text in one cell, which cost the window about 65 bytes per
+ * character: a quote that never closes, swallowing the rest of a 170 MB
+ * file, stalled it for minutes. Excel's own cell limit is 32,767 characters.
+ */
+export const MAX_CSV_FIELD_BYTES = 8 * MEBIBYTE;
 
 /**
  * The append row ceiling for a delimited source.
