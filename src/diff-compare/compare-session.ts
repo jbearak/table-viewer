@@ -842,6 +842,28 @@ export class CompareDataSource implements DataSource {
         );
     }
 
+    /** The scan size of the side whose rows fill the column: the original's for
+     * a deleted sheet, else the modified side's. On a matched sheet the original
+     * adds only its deleted rows, which its whole-column figure would overstate,
+     * so that figure is a floor of what the scan holds, never more. */
+    column_scan_bytes(sheet_index: number, column_index: number): number | undefined {
+        const contributions = this.filter_metadata_contributions(sheet_index, column_index);
+        if (this.deleted_original_index(sheet_index) !== undefined) {
+            return contributions.original === undefined
+                ? undefined
+                : this.original.column_scan_bytes?.(
+                    contributions.original.sheetIndex,
+                    column_index,
+                );
+        }
+        return contributions.modified === undefined
+            ? undefined
+            : this.modified.column_scan_bytes?.(
+                contributions.modified.sheetIndex,
+                column_index,
+            );
+    }
+
     async column_filter_metadata_async(
         sheet_index: number,
         column_index: number,

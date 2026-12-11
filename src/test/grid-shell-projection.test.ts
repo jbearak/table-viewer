@@ -3993,6 +3993,47 @@ describe('GridShell column projection', () => {
         expect(button('Rename').disabled).toBe(true);
     });
 
+    it('refuses a name another column gave up in an unsaved rename, but lets a column take its own back', async () => {
+        grid_mock.source_row_for_display = (row) => row + 1;
+        await render_grid(props({
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            initial_edits: {
+                '0:0': { value: 'Renamed A', base: 'A name' },
+                '0:2': { value: 'Pending C', base: 'C name' },
+            },
+            sheet_meta: {
+                ...props().sheet_meta,
+                sourceRowCount: 2,
+                columnNames: ['A name', 'B name', 'C name'],
+                columnHeaderEditTexts: ['A name', 'B name', 'C name'],
+                columnHeaderEditable: [true, true, true],
+                excelFirstRowHeader: {
+                    mode: 'on', detected: true, active: true, available: true, sourceRow: 0,
+                },
+            },
+        }));
+        const on_header_context_menu = grid_mock.props!.onHeaderContextMenu as
+            (column: number, event: Record<string, unknown>) => void;
+        await act(async () => on_header_context_menu(1, {
+            preventDefault: vi.fn(),
+            bounds: { x: 100, y: 0, width: 100, height: 36 },
+            localEventX: 20,
+            localEventY: 10,
+        }));
+        await act(async () => button('Rename column…').click());
+        const input = document.querySelector('#rename-column-name') as HTMLInputElement;
+        expect(input.value).toBe('Pending C');
+        await act(async () => set_input_value(input, 'a NAME'));
+        expect(document.body.textContent).toContain(
+            'Another column on this sheet was named A name until an unsaved rename. Save first, or choose another name.');
+        expect(button('Rename').disabled).toBe(true);
+        await act(async () => set_input_value(input, 'C name'));
+        expect(document.body.textContent).not.toContain('until an unsaved rename');
+        expect(button('Rename').disabled).toBe(false);
+    });
+
     it('says why a Rename column opened before App paused edits is refused', async () => {
         grid_mock.source_row_for_display = (row) => row + 1;
         const store = create_edit_session_store({ session_id: 'session' });

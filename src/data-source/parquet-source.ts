@@ -785,6 +785,23 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         return bytes;
     }
 
+    /**
+     * An estimate, from the footer, of what a scan of every row of a text
+     * column keeps, which column analysis holds as one string a row: per
+     * row, plus every chunk's uncompressed bytes counted two bytes each.
+     * Every value a chunk stores is decoded at least once, whatever its
+     * encoding, so this covers a chunk that starts with a dictionary and
+     * falls back to PLAIN pages. A dictionary or DELTA_BYTE_ARRAY chunk may
+     * decode to more than its bytes; that excess is not counted. Undefined
+     * for other columns: a binary value is kept only as a short preview.
+     */
+    column_scan_bytes(sheet_index: number, column_index: number): number | undefined {
+        if (sheet_index !== 0) return undefined;
+        const plan = this.plans[column_index];
+        if (plan?.cell !== 'text') return undefined;
+        return plan.chunk_bytes.reduce((sum, bytes) => sum + bytes, plan.row_bytes * this.nobs);
+    }
+
     /** The row group holding `row`. */
     private group_of(row: number): number {
         const groups = this.group_starts;

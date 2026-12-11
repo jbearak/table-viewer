@@ -187,7 +187,7 @@ import { parse_http_external_url } from '../external-url';
 import type { CellHyperlink } from '../cell-content';
 import { HyperlinkDialog, type HyperlinkDialogHandle } from './hyperlink-dialog';
 import { RenameColumnDialog } from './rename-column-dialog';
-import { committed_column_name } from '../column-name';
+import { committed_column_name, vacated_column_names } from '../column-name';
 import {
     CELL_TOOLTIP_SHOW_DELAY_MS,
     cell_tooltip_content,
@@ -3475,6 +3475,13 @@ export function GridShell({
         sheet_meta.columnNames,
         sheet_meta.excelFirstRowHeader?.active,
     ]);
+    /** Saved Header Row names other columns gave up in unsaved renames. */
+    const header_vacated_names = (except?: number): string[] =>
+        sheet_meta.excelFirstRowHeader?.active === true
+            && sheet_meta.columnNames !== undefined
+            && effective_column_names !== undefined
+            ? vacated_column_names(sheet_meta.columnNames, effective_column_names, except)
+            : [];
     const [pending_column_width_drafts, set_pending_column_width_drafts] =
         useState<ReadonlyMap<string, number>>(() => new Map());
     /**
@@ -13830,6 +13837,7 @@ export function GridShell({
                     initial={rename_column.initial}
                     column_names={effective_column_names ?? []}
                     source_column={rename_column.sourceColumn}
+                    vacated_names={header_vacated_names(rename_column.sourceColumn)}
                     on_commit={apply_column_rename}
                     on_cancel={() => {
                         set_rename_column(null);
@@ -13843,6 +13851,7 @@ export function GridShell({
                     column_names={rename_pending_column.names}
                     source_column={rename_pending_column.self}
                     removed_names={rename_pending_column.removed}
+                    vacated_names={header_vacated_names()}
                     on_commit={apply_pending_column_rename}
                     on_cancel={() => {
                         set_rename_pending_column(null);

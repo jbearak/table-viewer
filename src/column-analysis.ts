@@ -17,6 +17,14 @@ const SCAN_ROWS_PER_CHECKPOINT = 128;
 const ARRAY_OVERHEAD_BYTES = 64;
 const OBJECT_OVERHEAD_BYTES = 64;
 const REFERENCE_BYTES = 8;
+/**
+ * What the strings a column scan keeps may hold, as the source counts them
+ * (two bytes a character, as JavaScript holds text): 2 GiB, or 1 GiB of
+ * text. A source that knows a column's size before reading it (Parquet, by
+ * its footer) is refused past this rather than decoded, so a small,
+ * well-compressed file cannot make a sort or filter hold gigabytes.
+ */
+export const COLUMN_SCAN_BYTE_LIMIT = 2 * 1024 * 1024 * 1024;
 
 export interface ColumnAnalysisDistinctEntry {
     readonly value: string | null;
@@ -196,6 +204,16 @@ function estimate_analysis_bytes(
     return bytes;
 }
 
+function column_too_large_error(limit: number): Error {
+    const gib = limit / 2 / 1024 / 1024 / 1024;
+    const size = gib >= 1
+        ? `${Number(gib.toFixed(2))} GiB`
+        : `${Math.floor(limit / 2)} characters`;
+    return new Error(
+        `This column holds too much text to sort or filter (over ${size}).`,
+    );
+}
+
 function abort_error(): Error {
     const error = new Error('Column analysis was cancelled.');
     error.name = 'AbortError';
@@ -226,6 +244,8 @@ export async function acquire_column_analysis(
      *  values a view choice or a Reapply sorts and filters by. An analysis built from them describes
      *  no saved column, so it neither comes from the cache nor goes into it. */
     overrides?: ReadonlyMap<number, RawCell | null>,
+    /** The cap on `column_scan_bytes`; tests pass a small one. */
+    scan_byte_limit: number = COLUMN_SCAN_BYTE_LIMIT,
 ): Promise<ColumnAnalysis> {
     if (overrides !== undefined && overrides.size > 0) cache = undefined;
     const cached = cache?.get(
@@ -240,6 +260,12 @@ export async function acquire_column_analysis(
             || cached.filterIdentityComplete
         )
     ) return cached;
+
+    // Overrides replace cells after they are read, so they do not shrink the scan.
+    const scan_bytes = source.column_scan_bytes?.(sheet_index, column_index);
+    if (scan_bytes !== undefined && scan_bytes > scan_byte_limit) {
+        throw column_too_large_error(scan_byte_limit);
+    }
 
     await cancellation_checkpoint(is_cancelled);
     const values = new Array<string | null | undefined>(row_count);

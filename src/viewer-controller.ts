@@ -83,6 +83,8 @@ import {
     type FormulaCalculationResult,
 } from './formula-calculation';
 import { is_xlsx_formula_edit, type XlsxCellEdit } from './xlsx-cell-write';
+import { retarget_renamed_structured_formula } from './xlsx-formula';
+import { header_name_key } from './sheet-name-key';
 import { pending_formula_cells_referencing_provisional_rows } from './pending-formula-rebase';
 import {
     base_validation_save_rejection,
@@ -93,7 +95,7 @@ import { get_raw_cell_text } from './cell-display';
 import { cell_key, parse_cell_key } from './cell-key';
 import type { CellHyperlink, RichText, RichTextRun } from './cell-content';
 import { xlsx_edit_writes_formula } from './xlsx-cell-value';
-import { committed_column_name, normalized_column_name, renames_structured_references } from './column-name';
+import { committed_column_name, normalized_column_name, renames_structured_references, reused_column_name_formula_message } from './column-name';
 import type { XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type {
     AuthorityFileStateStore,
@@ -1868,6 +1870,8 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         writesFormula: boolean;
         runs?: XlsxCellEdit['runs'];
     }> = [];
+    /** Saved names, by worksheet, that one column gave up and another takes in this save. */
+    const reused_column_names = new Map<number, Set<string>>();
     for (const worksheet of planned) {
         const sheet = src.meta().sheets[worksheet.sheetIndex];
         if (sheet?.excelFirstRowHeader?.active !== true || !sheet.columnNames) continue;
@@ -1894,6 +1898,29 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         const removed = new Set(worksheet.structure?.layout.columnLayout.removedSourceColumns ?? []);
         const pending_names = (worksheet.structure === undefined ? [] : worksheet.structural.pendingColumns ?? [])
             .map((column) => normalized_column_name(column.header));
+        // A saved name another column gave up in this save and that a
+        // column takes again: Save rewrites `[@Old]` in the formulas it
+        // writes to the renamed column, so a new formula naming it may mean
+        // either column. Those formulas are refused below. Names compare by
+        // the key structured references match on.
+        const vacated = new Map<string, number[]>();
+        for (const column of changed_columns) {
+            const saved_key = header_name_key(source_names[column] ?? '');
+            if (saved_key === '' || saved_key === header_name_key(final_names[column] ?? '')) continue;
+            vacated.set(saved_key, [...(vacated.get(saved_key) ?? []), column]);
+        }
+        const reuse = (name: string, taker?: number): void => {
+            for (const column of vacated.get(header_name_key(committed_column_name(name))) ?? []) {
+                if (column === taker) continue;
+                let names = reused_column_names.get(worksheet.sheetIndex);
+                if (names === undefined) reused_column_names.set(worksheet.sheetIndex, names = new Set());
+                names.add(source_names[column]!);
+            }
+        };
+        for (const column of (worksheet.structure === undefined ? [] : worksheet.structural.pendingColumns ?? [])) {
+            reuse(column.header);
+        }
+        for (const column of changed_columns) reuse(final_names[column]!, column);
         for (const column of changed_columns) {
             const normalized = normalized_column_name(final_names[column]);
             if (normalized === '') continue;
@@ -1931,6 +1958,23 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             }];
         });
     });
+    const reused_renames = structured_column_renames.filter((rename) =>
+        reused_column_names.get(rename.sheetIndex)?.has(rename.oldName) === true);
+    if (reused_renames.length > 0) {
+        const sheet_names = src.meta().sheets.map((sheet) => sheet.name);
+        for (const worksheet of planned) {
+            for (const edit of worksheet.edits) {
+                if (!is_xlsx_formula_edit(edit)) continue;
+                const rename = reused_renames.find((candidate) => retarget_renamed_structured_formula(
+                    edit.value,
+                    worksheet.sheetIndex,
+                    sheet_names,
+                    [candidate],
+                ) !== edit.value);
+                if (rename !== undefined) throw new Error(reused_column_name_formula_message(rename.oldName));
+            }
+        }
+    }
     let too_many_calculation_edits = false;
     calculation_scan: for (const sheet of planned) {
         for (const edit of sheet.edits) {
