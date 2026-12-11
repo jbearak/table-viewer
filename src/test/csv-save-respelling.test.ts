@@ -67,6 +67,18 @@ describe('saving a delimited file with quotes outside standard quoting', () => {
             .toBe('id,size\n2,"12"" ruler"\n');
         expect(text_of(await attempt(encoder.encode('id\tjson\n1\t{"a":1,"b":2}\n'), '/tmp/r.tsv', { '0:0': '2' })))
             .toBe('id\tjson\n2\t"{""a"":1,""b"":2}"\n');
+        // JSON whose values end in a separator: the quote after it closes a
+        // JSON string rather than opening a semicolon-separated field.
+        for (const json of ['{"text":"done;"}', '{"a":"x;","b":"y|"}', '["a;","b"]']) {
+            const source = await build_csv_source(encoder.encode(`id\tjson\n1\t${json}\n`), '/tmp/r.tsv');
+            expect(source.hasIrregularQuote, json).toBe(false);
+        }
+    });
+
+    it('refuses a quoted semicolon field with escaped quotes or at the end of the file', async () => {
+        for (const csv of ['id\nA;"say ""hi""";b\n', 'id\nA;"x; y"']) {
+            expect((await build_csv_source(encoder.encode(csv), '/tmp/r.csv')).hasIrregularQuote, csv).toBe(true);
+        }
     });
 
     it('saves a typed quote after a semicolon, and saves again after reopening', async () => {

@@ -1520,6 +1520,8 @@ export function write_xlsx_workbook_cell_edits(
             const noted = new Set(worksheet_note_cells(zip, part.path).map((cell) => `${cell.row}:${cell.col}`));
             if (noted.size === 0) continue;
             for (const move of sheet_moves) {
+                // Pasted back where it was cut from, the note stays with its cell.
+                if (move.sourceRow === move.destinationRow && move.sourceColumn === move.destinationColumn) continue;
                 if (!noted.has(`${move.sourceRow}:${move.sourceColumn}`)) continue;
                 throw new Error(
                     `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`

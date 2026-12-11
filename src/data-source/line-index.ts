@@ -33,9 +33,9 @@ export interface LineIndex {
     /**
      * True when some `"` sits outside RFC 4180 quoting in a way a save would
      * change for other readers: a closing quote followed by more text before
-     * the delimiter or line end (`"Hello" she said`), or a quote right after
-     * another file type's separator inside an unquoted field (`a;"b; c";d`
-     * read with commas). A save writes fields back with standard quoting, so
+     * the delimiter or line end (`"Hello" she said`), or a whole quoted
+     * field under another file type's separator inside an unquoted field
+     * (`a;"b; c";d` read with commas). A save writes fields back with standard quoting, so
      * rows nobody edited would change: `"Hello" she said` loses its quotes,
      * and a semicolon-separated file has its fields merged. A quote after
      * other text (`12" ruler`) is respelled `"12"" ruler"`, which CSV readers
@@ -91,6 +91,9 @@ export function build_line_index(
     // A quoted field just closed: only a delimiter or a line end may follow.
     let after_close = false;
     let irregular_quote = false;
+    // The other file type's separator byte when a quote right after it may
+    // open a quoted field under that separator; -1 otherwise.
+    let foreign_separator = -1;
     for (let i = 0; i < buf.length; i++) {
         const b = buf[i];
         if (after_close) {
@@ -111,11 +114,32 @@ export function build_line_index(
         if (b === QUOTE && field_start) {
             in_quotes = true;
             field_start = false;
+            foreign_separator = -1;
             continue;
         }
-        // A quote opening a field under another separator: `a;"b; c";d` read
-        // with commas. A quote after other text (`12" ruler`) is left alone.
-        if (b === QUOTE && FOREIGN_SEPARATORS.has(buf[i - 1])) irregular_quote = true;
+        // A whole quoted field under another separator, inside an unquoted
+        // field: `a;"b; c";d` read with commas. It must open right after the
+        // separator and close right before it or the line end, so JSON in a
+        // TSV field (`{"a":"x;","b":1}`) and a quote after other text
+        // (`12" ruler`) are left alone.
+        if (b === QUOTE && foreign_separator !== -1) {
+            if (i + 1 < buf.length && buf[i + 1] === QUOTE) {
+                i++; // an escaped quote inside the candidate field
+            } else {
+                const next = buf[i + 1];
+                if (next === undefined || next === foreign_separator || next === LF || next === CR) {
+                    irregular_quote = true;
+                }
+                foreign_separator = -1;
+            }
+            field_start = false;
+            continue;
+        }
+        if (b === QUOTE && FOREIGN_SEPARATORS.has(buf[i - 1])) {
+            foreign_separator = buf[i - 1];
+            field_start = false;
+            continue;
+        }
         if (b === delimiter) {
             fields++;
             field_start = true;
@@ -135,6 +159,7 @@ export function build_line_index(
             }
             i = next - 1;
             field_start = true;
+            foreign_separator = -1;
             continue;
         }
         field_start = false;

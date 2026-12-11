@@ -2562,6 +2562,11 @@ describe('write_xlsx_cell_edits', () => {
             .toThrow(/B2 on "People" has a note/);
         // A note elsewhere, or on the destination, doesn't stop the cut.
         expect(() => write_xlsx_workbook_cell_edits(noted(['A2', 'B3', 'AB2']), cut)).not.toThrow();
+        // Nor does pasting the cut back onto its own noted cell.
+        expect(() => write_xlsx_workbook_cell_edits(noted(['B2']), [{
+            sheetIndex: 0,
+            edits: [{ row: 1, col: 1, value: '30', movedFrom: { row: 1, col: 1 } }],
+        }])).not.toThrow();
     });
 
     it('applies chained moves in order and respects explicit formula edit order', async () => {
