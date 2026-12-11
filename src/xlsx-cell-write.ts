@@ -1592,12 +1592,22 @@ export interface WorksheetCellValueSource {
     readonly value_text: string | null;
 }
 
-const CARRIED_ATTRIBUTE = /\s(t|vm|cm|ph|xmlns(?::[^\s=]+)?)\s*=\s*("[^"]*"|'[^']*')/g;
+const CARRIED_ATTRIBUTE = /^(?:t|vm|cm|ph|xmlns(?::.+)?)$/;
 
+/**
+ * Copy an opening tag's `t`, `vm`, `cm`, `ph` and namespace declarations (or
+ * only the declarations) into `into`, as written. Attributes are read in
+ * order, so text inside another attribute's quoted value is never taken
+ * for one.
+ */
 function carried_attributes(tag: string, into: Map<string, string>, only_namespaces: boolean): void {
-    for (const match of tag.matchAll(CARRIED_ATTRIBUTE)) {
-        if (only_namespaces && !match[1].startsWith('xmlns')) continue;
-        into.set(match[1], `${match[1]}=${match[2]}`);
+    const attribute = /\s+([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*')/y;
+    attribute.lastIndex = /^<[^\s/>]*/.exec(tag)?.[0].length ?? 0;
+    for (let match = attribute.exec(tag); match !== null; match = attribute.exec(tag)) {
+        const name = match[1];
+        if (!CARRIED_ATTRIBUTE.test(name)) continue;
+        if (only_namespaces && !name.startsWith('xmlns')) continue;
+        into.set(name, `${name}=${match[2]}`);
     }
 }
 
@@ -1642,30 +1652,42 @@ function sheet_scope_bindings(xml: Uint8Array, sheet_data: Span): Map<string, st
 }
 
 /**
- * The namespace bindings in scope inside each requested row (worksheet,
- * sheetData, row), for rows that exist; any other row has the sheet's own.
+ * The namespace bindings in scope where the writer puts each requested cell
+ * (worksheet, sheetData, row), keyed `row:col`: the row element that holds
+ * the cell now, else the last one claiming its row, which is where a new cell
+ * goes. A cell in no existing row has the sheet's own.
  */
-export function worksheet_row_scopes(
+export function worksheet_cell_scopes(
     source: Uint8Array | string,
-    rows: Iterable<number>,
-): { readonly sheet: ReadonlyMap<string, string>; readonly rows: ReadonlyMap<number, ReadonlyMap<string, string>> } {
+    cells: Iterable<{ readonly row: number; readonly col: number }>,
+): { readonly sheet: ReadonlyMap<string, string>; readonly cells: ReadonlyMap<string, ReadonlyMap<string, string>> } {
     const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
     const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    const scopes = new Map<number, Map<string, string>>();
-    if (!sheet_data) return { sheet: new Map(), rows: scopes };
+    const scopes = new Map<string, Map<string, string>>();
+    if (!sheet_data) return { sheet: new Map(), cells: scopes };
     const sheet = sheet_scope_bindings(xml, sheet_data);
-    const wanted = new Set(rows);
-    if (wanted.size === 0) return { sheet, rows: scopes };
-    const spans = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end);
-    for (const row of wanted) {
+    const wanted = new Set<string>();
+    for (const { row, col } of cells) {
+        wanted.add(`${row}:${col}`);
+    }
+    if (wanted.size === 0) return { sheet, cells: scopes };
+    const existing = new Map<string, Span>();
+    const spans = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        capture_cell: (row, col) => wanted.has(`${row}:${col}`),
+        on_cell: (row, col, cell) => { existing.set(`${row}:${col}`, cell); },
+    });
+    for (const key of wanted) {
+        const row = Number(key.slice(0, key.indexOf(':')));
         const list = spans.get(row);
         if (list === undefined || list.length === 0) continue;
+        const cell = existing.get(key);
+        const owner = (cell === undefined ? undefined
+            : list.find((span) => span.start <= cell.start && cell.end <= span.end)) ?? list[list.length - 1];
         const scope = new Map(sheet);
-        // New cells go into the last element claiming the row.
-        carried_attributes(opening_tag_text(xml, list[list.length - 1]), scope, true);
-        scopes.set(row, scope);
+        carried_attributes(opening_tag_text(xml, owner), scope, true);
+        scopes.set(key, scope);
     }
-    return { sheet, rows: scopes };
+    return { sheet, cells: scopes };
 }
 
 /** Each requested cell's {@link WorksheetCellValueSource}, keyed `row:col`. */

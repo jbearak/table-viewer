@@ -4,6 +4,8 @@ import { rich_text_from_plain } from '../cell-content';
 import { move_provenance_equal, sanitized_wire_dirty_entry } from '../types';
 import { own_pending_row_cells } from '../pending-changes';
 import type { EditableSourceCell } from '../cell-edit-model';
+import { build_source_from_buffer } from '../data-source/from-buffer';
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 
 const cells: Record<string, EditableSourceCell> = {
     '1:1': { raw: 'Approved Rejected', richText: { runs: [{ text: 'Approved', style: { strikethrough: true } }, { text: ' Rejected' }] } },
@@ -53,6 +55,25 @@ describe('cut_move_origin', () => {
         expect(cut_move_origin(new Map(), {
             ...from(1), row_identity: { kind: 'pending', pendingRowId: 'p1' },
         }, get_cell, 'markdown')).toBeUndefined();
+    });
+});
+
+describe('cut_move_origin on cells as the row loader gives them', () => {
+    it('moves a bold number as the clipboard reads it, and bold text with its runs', async () => {
+        // Style 1 is bold. The loader hands the number over as text '30'.
+        const source = await build_source_from_buffer(build_fixture_xlsx({
+            sheets: [{
+                name: 'Sheet1',
+                body: '<sheetData><row r="1"><c r="A1" s="1"><v>30</v></c>'
+                    + '<c r="B1" s="1" t="inlineStr"><is><t>x</t></is></c></row></sheetData>',
+            }],
+        }), 'bold.xlsx');
+        const row = source.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[];
+        const loaded = (_row: number, col: number): EditableSourceCell | undefined => row[col];
+        expect(cut_move_origin(new Map(), { source_row: 0, source_col: 0 }, loaded, 'markdown'))
+            .toEqual({ content: { row: 0, col: 0 } });
+        expect(cut_move_origin(new Map(), { source_row: 0, source_col: 1 }, loaded, 'markdown')?.parsed)
+            .toMatchObject({ text: 'x', rich: { runs: [{ text: 'x', style: { bold: true } }] } });
     });
 });
 

@@ -303,7 +303,10 @@ export function cut_move_origin(
     const cell = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
     // Only text moves as the grid holds it. A number, date or boolean keeps
     // the clipboard's reading, and the destination's font, as before.
-    if (cell == null || cell.formula !== undefined || typeof cell.raw !== 'string') return { content };
+    // The row loader gives every value as text, with its stored kind beside it.
+    const kind = (cell as { readonly rawType?: string } | null | undefined)?.rawType;
+    if (cell == null || cell.formula !== undefined
+        || (kind !== undefined ? kind !== 'string' : typeof cell.raw !== 'string')) return { content };
     const base = cell_edit_base(cell);
     return {
         content,

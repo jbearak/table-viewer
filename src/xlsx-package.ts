@@ -11,7 +11,7 @@ import {
     type ExcelTablePlacement,
     worksheet_content_cells,
     worksheet_cell_value_sources,
-    worksheet_row_scopes,
+    worksheet_cell_scopes,
     type WorksheetCellValueSource,
     type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
@@ -1584,6 +1584,8 @@ export function write_xlsx_workbook_cell_edits(
                 const matches = lines(text) === lines(edit.value)
                     || (!string && edit.movedFrom?.content !== undefined)
                     || (!string && NUMERIC_LITERAL.test(text.trim()) && NUMERIC_LITERAL.test(edit.value.trim())
+                        // `000` is text the writer keeps as typed, not the number 0.
+                        && !/^[+-]?0\d/.test(edit.value.trim())
                         && Number(text) === Number(edit.value.trim()))
                     || (source.type === 'b' && (text.trim() === '1' ? typed === 'true' : typed === 'false'));
                 if (!matches) continue;
@@ -1595,9 +1597,9 @@ export function write_xlsx_workbook_cell_edits(
             // XlsxWriter wrote is never.
             const scopes = carried.length === 0
                 ? undefined
-                : worksheet_row_scopes(worksheet_scan_input(content), carried.map(({ edit }) => edit.row));
+                : worksheet_cell_scopes(worksheet_scan_input(content), carried.map(({ edit }) => edit));
             for (const { edit, source } of carried) {
-                const scope = scopes?.rows.get(edit.row) ?? scopes?.sheet ?? new Map<string, string>();
+                const scope = scopes?.cells.get(`${edit.row}:${edit.col}`) ?? scopes?.sheet ?? new Map<string, string>();
                 const markup = `<${source.name}>${source.inner}`;
                 const declared = [...source.bindings].filter(([key, binding]) => {
                     if (scope.get(key) === binding) return false;
