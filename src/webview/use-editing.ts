@@ -295,7 +295,9 @@ export function cut_move_origin(
     }
     const content = { row: moved.source_row, col: moved.source_col };
     const cell = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
-    if (cell == null || cell.formula !== undefined) return { content };
+    // Only text moves as the grid holds it. A number, date or boolean keeps
+    // the clipboard's reading, and the destination's font, as before.
+    if (cell == null || cell.formula !== undefined || typeof cell.raw !== 'string') return { content };
     const base = cell_edit_base(cell);
     return {
         content,

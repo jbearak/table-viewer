@@ -1741,6 +1741,8 @@ describe('GridShell edit order and move provenance', () => {
             row: 0,
             col: 0,
             order: source?.valueEditOrder,
+            // The source held its saved value, so Save moves that stored value.
+            content: { row: 0, col: 0 },
         });
     });
 

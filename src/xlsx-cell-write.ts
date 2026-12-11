@@ -1598,15 +1598,6 @@ function carried_attributes(tag: string, into: Map<string, string>, only_namespa
     }
 }
 
-/** The namespace prefix of the worksheet's `<sheetData>` (and so of the cells the writer emits), or ''. */
-export function worksheet_cell_prefix(source: Uint8Array | string): string {
-    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
-    const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    if (!sheet_data) return '';
-    const name = /^<([^\s/>]+)/.exec(utf8_text(xml, sheet_data.start, sheet_data.inner_start))?.[1] ?? '';
-    return name.includes(':') ? name.slice(0, name.indexOf(':')) : '';
-}
-
 /** Each requested cell's {@link WorksheetCellValueSource}, keyed `row:col`. */
 export function worksheet_cell_value_sources(
     source: Uint8Array | string,

@@ -10,7 +10,6 @@ import {
     type CellArea,
     type ExcelTablePlacement,
     worksheet_content_cells,
-    worksheet_cell_prefix,
     worksheet_cell_value_sources,
     type WorksheetCellValueSource,
     type XlsxCarriedCellContent,
@@ -59,7 +58,7 @@ import {
     iter_elements,
     iter_elements_markup,
 } from './ooxml-xml';
-import { font_to_style } from './xlsx-rich-text';
+import { font_to_style, parse_xlsx_string_item } from './xlsx-rich-text';
 import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
@@ -1484,6 +1483,7 @@ export function write_xlsx_workbook_cell_edits(
             }
         }
         const content_sources = new Set<string>();
+        const blank_sources = new Set<string>();
         const moves_by_sheet = new Map<number, XlsxFormulaCellMove[]>();
         for (const move of moves) {
             const sheet_moves = moves_by_sheet.get(move.sheetIndex) ?? [];
@@ -1501,6 +1501,29 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             )) content_sources.add(`${sheet_index}:${key}`);
+            // A stored empty string reads as blank, so the grid never clears
+            // it when the cell is cut: the save clears it.
+            const stored = worksheet_cell_value_sources(
+                worksheet_scan_input(content),
+                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+            );
+            const shared_blank = new Set<number>();
+            for (const source of stored.values()) {
+                if (source.type === 's' && !source.formula) {
+                    const index = /<v>\s*(\d+)\s*<\/v>/.exec(source.inner)?.[1];
+                    if (index !== undefined) shared_blank.add(Number(index));
+                }
+            }
+            const blank_items = shared_blank.size === 0 ? new Set<number>() : blank_shared_string_items(zip, shared_blank);
+            for (const [key, source] of stored) {
+                if (source.formula || source.vm !== null) continue;
+                const inline = source.type === 'inlineStr' ? /<is\b[^>]*>([\s\S]*)<\/is>/.exec(source.inner)?.[1] : undefined;
+                const index = source.type === 's' ? /<v>\s*(\d+)\s*<\/v>/.exec(source.inner)?.[1] : undefined;
+                const blank = inline !== undefined
+                    ? string_item_text(inline) === ''
+                    : index !== undefined && blank_items.has(Number(index));
+                if (blank) blank_sources.add(`${sheet_index}:${key}`);
+            }
             // A cut carries the stored value, which a rewrite from the grid's
             // text would lose: a string's runs and phonetic reading, a picture
             // placed in the cell (`vm`), cell metadata (`cm`). The edit names
@@ -1513,7 +1536,6 @@ export function write_xlsx_workbook_cell_edits(
                 ? new Map<string, WorksheetCellValueSource>()
                 : worksheet_cell_value_sources(worksheet_scan_input(content), contents);
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
-            const cell_prefix = worksheet_cell_prefix(content);
             for (const edit of worksheet?.edits ?? []) {
                 const from = edit.movedFrom?.content;
                 if (from === undefined) continue;
@@ -1529,9 +1551,9 @@ export function write_xlsx_workbook_cell_edits(
                 if (!metadata && source.type !== 's' && source.type !== 'inlineStr') continue;
                 // The grid planned a formula's calculation before Save.
                 if (edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
-                // A declaration rebinding the cell's own prefix would move the
-                // element out of SpreadsheetML.
-                if (new RegExp(`\\sxmlns${cell_prefix === '' ? '' : `:${cell_prefix}`}\\s*=`).test(source.attributes)) continue;
+                // Declarations the source's row or cell made come along. The
+                // worksheet scan has already refused cells outside SpreadsheetML,
+                // so none of them can rebind the cell's own name.
                 carried_by_cell.set(`${edit.row}:${edit.col}`, { attributes: source.attributes, inner: source.inner });
             }
             if (carried_by_cell.size > 0) {
@@ -1559,6 +1581,17 @@ export function write_xlsx_workbook_cell_edits(
             const source_edit = edits_by_address.get(source_key);
             const source_rewritten_after_move = source_edit?.valueEditOrder !== undefined
                 && source_edit.valueEditOrder > (move.order ?? 0);
+            if (!destination_in_operation && !source_rewritten_after_move && source_edit === undefined
+                && blank_sources.has(source_key)) {
+                const cleared = { row: move.sourceRow, col: move.sourceColumn, value: '' };
+                const sheet = active.find((entry) => entry.sheetIndex === move.sheetIndex);
+                active = sheet === undefined
+                    ? [...active, { sheetIndex: move.sheetIndex, edits: [cleared] }]
+                        .sort((left, right) => left.sheetIndex - right.sheetIndex)
+                    : active.map((entry) => entry === sheet ? { ...entry, edits: [...entry.edits, cleared] } : entry);
+                edits_by_address.set(source_key, cleared);
+                continue;
+            }
             if (!destination_in_operation && !source_rewritten_after_move && (
                 source_edit === undefined ? content_sources.has(source_key) : source_edit.value !== ''
             )) {
@@ -2126,6 +2159,25 @@ function parse_a1_area(ref: string): { first_row: number; last_row: number; firs
         first_col: Math.min(...cols),
         last_col: Math.max(...cols),
     };
+}
+
+/** The text of a `<si>` or `<is>` item, as the reader shows it. */
+function string_item_text(inner: string): string {
+    const parsed = parse_xlsx_string_item(inner);
+    return typeof parsed === 'string' ? parsed : parsed.text;
+}
+
+/** Which of `items` (0-based shared string indices) read as empty text. */
+function blank_shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): Set<number> {
+    const found = new Set<number>();
+    const xml = read_part_text(zip, '/xl/sharedStrings.xml');
+    if (xml === null) return found;
+    let index = 0;
+    iter_elements(xml, 'si', (_open, inner) => {
+        if (items.has(index) && string_item_text(inner) === '') found.add(index);
+        index += 1;
+    });
+    return found;
 }
 
 /**

@@ -2697,6 +2697,32 @@ describe('write_xlsx_cell_edits', () => {
         );
     });
 
+    it('clears a cut source holding an empty string, which the grid shows blank', () => {
+        const blank = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr"><is><t></t></is></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(blank, [{
+            sheetIndex: 0,
+            edits: [{ row: 5, col: 4, value: '', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } }],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).not.toMatch(/<c r="A3"[^>]*>\s*<is>/);
+        expect(saved).toMatch(/<c r="E6"[^>]* t="inlineStr"><is><t><\/t><\/is><\/c>/);
+    });
+
+    it('carries a stored value whose row redeclares the worksheet namespace', () => {
+        const redeclared = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr" ph="1" xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            + '<is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(redeclared, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Bob', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toContain('<rPh sb="0" eb="3"><t>ボブ</t></rPh>');
+        expect(saved).toMatch(/<c r="E6"[^>]*ph="1"/);
+    });
+
     it('refuses a cut whose source cell has a link', () => {
         const linked = patched_basic([[
             '/xl/worksheets/sheet1.xml',
