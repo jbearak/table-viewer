@@ -16,6 +16,7 @@ import {
     type SavedTailRemovalCommit,
 } from '../webview/history-stack-model';
 import type { PendingTailRemoval } from '../pending-changes';
+import { history_refusal_warning } from '../webview/history-command-model';
 import { create_history_store } from '../webview/history-store';
 import { create_edit_session_store } from '../webview/edit-session-store';
 import { commit_staged_transaction, type StagedMutation } from '../webview/staged-mutation';
@@ -605,6 +606,16 @@ describe('create_history_store, body starts', () => {
     it('has no barrier a Header Row change installs', () => {
         const store = create_history_store();
         expect(Object.keys(store).filter((name) => name.includes('barrier')))
-            .toEqual(['install_structural_save_barrier']);
+            .toEqual(['install_structural_save_barrier', 'install_formula_rewrite_save_barrier']);
+    });
+
+    it('stops Undo and Redo at a save that rewrote formulas, with its own message', () => {
+        const store = create_history_store();
+        store.install_formula_rewrite_save_barrier();
+        expect(store.snapshot().barrier).toEqual({ reason: 'formula-rewrite-save', label: 'Save' });
+        expect(store.snapshot().undoStack).toEqual([]);
+        expect(store.snapshot().redoStack).toEqual([]);
+        expect(history_refusal_warning('blocked', 'undo', 'Save', 'formula-rewrite-save'))
+            .toBe("Can't undo past a save that moved cells or renamed columns.");
     });
 });

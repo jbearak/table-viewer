@@ -241,7 +241,7 @@ import {
     save_lifecycle_correlation,
     save_operation_worksheets,
     saved_history_cells,
-    save_operation_formula_rewrite,
+    saved_worksheet_rewrites_formulas,
     terminal_csv_save_settles_operation,
     type CsvSaveProjection,
 } from './csv-save-lifecycle';
@@ -702,15 +702,6 @@ interface WidthWriteSheet {
     readonly auto_fit_change?: AutoFitChange;
     /** The Pending Column widths the caller has just replaced: see `PendingWidthSheet`. */
     readonly pending_column_widths_before?: Readonly<Record<string, number | undefined>>;
-}
-
-/**
- * Whether the open document is an .xlsx workbook. The window is told no file
- * type, but only an .xlsx edits cell text as inline markup, so the host's edit
- * syntax answers it.
- */
-function edit_syntax_is_xlsx(syntax: 'plain' | 'markdown'): boolean {
-    return syntax === 'markdown';
 }
 
 /** Whether an action is a column-width or row-height step. */
@@ -4690,13 +4681,6 @@ export function App(): React.JSX.Element {
                 resolved.push([sheet_index, worksheet]);
             }
             const saved_cells: SavedHistoryCell[] = [];
-            const formula_rewrite = disposition === 'tombstone'
-                ? save_operation_formula_rewrite(
-                    operation,
-                    meta_ref.current?.sheets ?? [],
-                    edit_syntax_is_xlsx(edit_syntax_ref.current),
-                )
-                : undefined;
             for (const [sheet_index, worksheet] of resolved) {
                 const entries = edit_session_registry_ref.current!
                     .for_sheet(sheet_index).snapshot();
@@ -4715,7 +4699,7 @@ export function App(): React.JSX.Element {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated, formula_rewrite ?? false)) saved_cells.push(cell);
+                    }, hydrated)) saved_cells.push(cell);
                 }
                 if (disposition === 'tombstone' && worksheet.structuralChanges) {
                     const structural_store = edit_session_registry_ref.current!
@@ -4737,6 +4721,19 @@ export function App(): React.JSX.Element {
             // Without that, undo finds no overlay where it recorded one and
             // refuses.
             history_store_ref.current!.rebase_saved_cells(saved_cells);
+            // An .xlsx save that moved cells or renamed a column retargeted
+            // formulas across the workbook, so any recorded formula may be
+            // text from before it: Undo and Redo stop at this save, as after a
+            // structural one. Only an .xlsx edits with markup syntax, and only
+            // an .xlsx save rewrites formula text.
+            if (
+                disposition === 'tombstone'
+                && edit_syntax_ref.current === 'markdown'
+                && resolved.some(([sheet_index, worksheet]) => saved_worksheet_rewrites_formulas(
+                    worksheet,
+                    meta_ref.current?.sheets[sheet_index]?.excelFirstRowHeader,
+                ))
+            ) history_store_ref.current!.install_formula_rewrite_save_barrier();
         };
         if (incoming.state === 'active') {
             if (
@@ -4903,13 +4900,6 @@ export function App(): React.JSX.Element {
             return true;
         }
         const operation_worksheets = save_operation_worksheets(operation);
-        // Rows the save wrote alongside a cut or a column rename; see
-        // `hydrate_and_install`, which marks the cells it wrote the same way.
-        const formula_rewrite = save_operation_formula_rewrite(
-            operation,
-            sheets,
-            edit_syntax_is_xlsx(edit_syntax_ref.current),
-        );
         const saved_history_rows = receipt.appendedRows.flatMap((assignment) => {
             const sheet_index = worksheet_target_index(sheets, assignment);
             if (sheet_index === undefined) return [];
@@ -4955,10 +4945,6 @@ export function App(): React.JSX.Element {
                         ? {}
                         : { highlights: row.highlights }),
                 },
-                ...(formula_rewrite === undefined ? {} : {
-                    rewroteFormulas: true as const,
-                    rewriteFormula: (formula: string) => formula_rewrite(formula, sheet_index),
-                }),
             }];
         });
         history_store_ref.current!.rekey_saved_rows(saved_history_rows);

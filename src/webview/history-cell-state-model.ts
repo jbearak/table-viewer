@@ -49,7 +49,6 @@ import {
     type RowIdentity,
 } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
-import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import {
     dirty_entry_value_dimension_present,
     make_dirty_entry,
@@ -732,18 +731,6 @@ export interface SavedCellContent {
         readonly value: CellHyperlink | null;
         readonly base: CellHyperlink | null;
     };
-    /**
-     * The same save also moved cells or renamed a column, and rewrote the
-     * formulas that read them. Formula text recorded before it was written
-     * against the file as it was, so it no longer means what it meant.
-     */
-    readonly rewroteFormulas?: true;
-    /**
-     * What that rewrite makes of a formula written on this cell before the
-     * save, or `undefined` when it cannot say. Absent, every formula counts as
-     * rewritten. A formula the rewrite leaves alone means what it meant.
-     */
-    readonly rewriteFormula?: (formula: string) => string | undefined;
 }
 
 /**
@@ -798,51 +785,6 @@ export function rebase_saved_cell_delta(
             ? saved.hyperlink.value
             : link_in_overlay(before) ? after_link : before_link,
     });
-}
-
-/**
- * Whether rebasing `delta` over `saved` would turn formula text recorded before
- * the save into an edit against the file after it, when the save rewrote
- * formulas (see {@link SavedCellContent.rewroteFormulas}).
- *
- * A side showing what the save wrote is not restored and does not count, nor
- * does rich text that starts with `=`, which is not a formula. A delta the
- * rebase leaves exactly as recorded does not count either: its replay is
- * refused already.
- */
-export function rebase_restores_rewritten_formula(
-    delta: CellHistoryDelta,
-    saved: SavedCellContent,
-): boolean {
-    if (saved.rewroteFormulas !== true || saved.value === undefined) return false;
-    if (!overlay_is_plain_content(delta.beforeOverlay) || !overlay_is_plain_content(delta.afterOverlay)) {
-        return false;
-    }
-    return delta_restores_formula_over(delta, saved.value, saved.rewriteFormula);
-}
-
-/**
- * Whether either side of `delta` shows formula text other than `saved` that
- * `rewrite` would change: text a replay of that side would write back over the
- * saved file, though the save rewrote it. Without `rewrite`, any formula
- * counts. Rich text that starts with `=` is not a formula.
- */
-export function delta_restores_formula_over(
-    delta: CellHistoryDelta,
-    saved: HistoryValue,
-    rewrite?: (formula: string) => string | undefined,
-): boolean {
-    const restores_formula = (value: HistoryValue): boolean => {
-        if (history_values_equal(value, saved)) return false;
-        if (!xlsx_edit_writes_formula(value.text, value.runs?.runs.length ? value.runs.runs : undefined)) {
-            return false;
-        }
-        if (rewrite === undefined) return true;
-        const rewritten = rewrite(value.text);
-        return rewritten === undefined || rewritten !== value.text;
-    };
-    return restores_formula(recorded_value_content(delta, 'undo'))
-        || restores_formula(recorded_value_content(delta, 'redo'));
 }
 
 function value_in_overlay(state: CellOverlayState): boolean {

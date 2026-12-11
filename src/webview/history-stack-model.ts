@@ -44,8 +44,6 @@ import {
     history_value,
     history_values_equal,
     hyperlink_only_overlay,
-    delta_restores_formula_over,
-    rebase_restores_rewritten_formula,
     rebase_saved_cell_delta,
     value_only_overlay,
     type HistoryActionOwner,
@@ -357,9 +355,9 @@ export interface HistoryBarrier {
      * `action-too-large`: the gesture could not be recorded. `structural-save`:
      * a save wrote a row or column layout change, after which every recorded
      * source coordinate in the workbook may name different content.
-     * `formula-rewrite-save`: a save moved cells or renamed a column and
-     * rewrote the formulas that read them, and an older action would have
-     * brought back formula text written before that rewrite.
+     * `formula-rewrite-save`: a save moved cells or renamed a column, and the
+     * writer retargeted formulas across the workbook that recorded actions
+     * still hold as they were written before it.
      */
     readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save';
     /**
@@ -1006,13 +1004,6 @@ export interface SavedHistoryRowAssignment {
     readonly sourceRow: number;
     readonly savedFingerprint: string;
     readonly savedRow: SavedAppendedRowSnapshot;
-    /**
-     * The same save also moved cells or renamed a column, and rewrote the
-     * formulas that read them (see `SavedCellContent.rewroteFormulas`).
-     */
-    readonly rewroteFormulas?: true;
-    /** See `SavedCellContent.rewriteFormula`. */
-    readonly rewriteFormula?: (formula: string) => string | undefined;
 }
 
 function pending_cell_value(cell: PendingRowCell | undefined): HistoryValue {
@@ -1837,31 +1828,7 @@ export function rekey_saved_appended_row_history(
     if (redoStack === undefined) {
         return refused(state, 'Save appended rows', bounds.hardMaxBytes).state;
     }
-    // A row the save wrote alongside a cut or a column rename: its cells'
-    // history now reads as edits over the saved row, and a side holding
-    // formula text from before the rewrite would bring that text back.
-    const rewritten = saved.filter((row) => row.rewroteFormulas === true);
-    if (rewritten.length === 0) {
-        return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
-    }
-    const reachable = reachable_past_rewritten_formulas(
-        { ...state, undoStack, redoStack },
-        (delta) => {
-            const row = rewritten.find((candidate) => candidate.sourceRow === delta.sourceRow
-                && worksheet_target_matches(delta.worksheet, candidate.worksheet));
-            return row !== undefined && delta_restores_formula_over(
-                delta,
-                pending_cell_value(row.savedRow.cells[delta.sourceColumn]),
-                row.rewriteFormula,
-            );
-        },
-    );
-    return bound_rekeyed_history({
-        ...state,
-        undoStack: reachable.undoStack,
-        redoStack: reachable.redoStack,
-        ...(reachable.barrier ? { barrier: FORMULA_REWRITE_SAVE_BARRIER } : {}),
-    }, bounds);
+    return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
 }
 
 /** One source cell a save wrote, and the content it left there. */
@@ -1880,11 +1847,6 @@ export interface SavedHistoryCell extends SavedCellContent {
  * every other change, and every entry that names no saved cell, exactly as it
  * was. Entry identity and move counts remain intact, as they do when saved
  * rows are rekeyed.
- *
- * The exception is a save that rewrote formulas (a cut, or a column rename): an
- * entry that would bring back formula text from before it is discarded with
- * every entry behind it, and Undo stops at a `formula-rewrite-save` barrier.
- * See `rebase_restores_rewritten_formula`.
  */
 export function rebase_saved_cell_history(
     state: HistoryStackState,
@@ -1905,19 +1867,7 @@ export function rebase_saved_cell_history(
         by_cell.get(`${delta.sourceRow}:${delta.sourceColumn}`)
             ?.find((cell) => worksheet_target_matches(delta.worksheet, cell.worksheet));
 
-    // An action that would bring back formula text the save rewrote cannot be
-    // rebased faithfully, and leaving it as recorded is not enough: a later
-    // save of the same cell would rebase it then, with nothing left to say
-    // the text is stale.
-    const reachable = reachable_past_rewritten_formulas(state, (delta) => {
-        const cell = saved_for(delta);
-        return cell !== undefined && rebase_restores_rewritten_formula(delta, cell);
-    });
-    const undo_reachable = reachable.undoStack;
-    const redo_reachable = reachable.redoStack;
-    const cut_undo = reachable.barrier;
-
-    let changed = cut_undo || redo_reachable.length < state.redoStack.length;
+    let changed = false;
     const rebase_stack = (
         entries: readonly HistoryEntry[],
     ): readonly HistoryEntry[] | undefined => {
@@ -1960,50 +1910,12 @@ export function rebase_saved_cell_history(
         }
         return rebased;
     };
-    const undoStack = rebase_stack(undo_reachable);
+    const undoStack = rebase_stack(state.undoStack);
     if (undoStack === undefined) return refused(state, 'Save', bounds.hardMaxBytes).state;
-    const redoStack = rebase_stack(redo_reachable);
+    const redoStack = rebase_stack(state.redoStack);
     if (redoStack === undefined) return refused(state, 'Save', bounds.hardMaxBytes).state;
     if (!changed) return state;
-    return bound_rekeyed_history({
-        ...state,
-        undoStack,
-        redoStack,
-        ...(cut_undo ? { barrier: FORMULA_REWRITE_SAVE_BARRIER } : {}),
-    }, bounds);
-}
-
-const FORMULA_REWRITE_SAVE_BARRIER: HistoryBarrier = { reason: 'formula-rewrite-save', label: 'Save' };
-
-/**
- * The entries of both stacks a save that rewrote formulas leaves reachable.
- * An entry with a cell change `restores` names would write formula text from
- * before that rewrite back over the saved file; it goes with everything it
- * stands in front of: the older undos, and the redos after it. `barrier` says
- * whether the undo stack lost any, so Undo stops at a `formula-rewrite-save`
- * barrier there.
- */
-function reachable_past_rewritten_formulas(
-    state: HistoryStackState,
-    restores: (delta: CellHistoryDelta) => boolean,
-): {
-    readonly undoStack: readonly HistoryEntry[];
-    readonly redoStack: readonly HistoryEntry[];
-    readonly barrier: boolean;
-} {
-    const reachable = (entries: readonly HistoryEntry[]): readonly HistoryEntry[] => {
-        for (let index = entries.length - 1; index >= 0; index -= 1) {
-            if (entries[index].action.changes.some((change) =>
-                change.kind === 'cell' && restores(change.delta))) return entries.slice(index + 1);
-        }
-        return entries;
-    };
-    const undoStack = reachable(state.undoStack);
-    return {
-        undoStack,
-        redoStack: reachable(state.redoStack),
-        barrier: undoStack.length < state.undoStack.length,
-    };
+    return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
 }
 
 export interface SavedTailRemovalCommit {
@@ -2925,8 +2837,7 @@ function with_stacks(
 
 /** What Undo says when it reaches the `formula-rewrite-save` barrier. */
 export const FORMULA_REWRITE_SAVE_BARRIER_MESSAGE =
-    "Can't undo past a save that moved cells or renamed columns: "
-    + 'formulas from before it no longer match the file.';
+    "Can't undo past a save that moved cells or renamed columns.";
 
 /** What Undo says when it reaches the `structural-save` barrier. */
 export const STRUCTURAL_SAVE_BARRIER_MESSAGE =
@@ -2939,11 +2850,14 @@ export const STRUCTURAL_SAVE_BARRIER_MESSAGE =
  * structural changes is out of scope (design "History"). The epoch advances,
  * so a replay in flight across the save cannot be readmitted.
  */
-export function install_structural_save_barrier(state: HistoryStackState): HistoryStackState {
+export function install_structural_save_barrier(
+    state: HistoryStackState,
+    reason: 'structural-save' | 'formula-rewrite-save' = 'structural-save',
+): HistoryStackState {
     return {
         undoStack: [],
         redoStack: [],
-        barrier: { reason: 'structural-save', label: 'Save' },
+        barrier: { reason, label: 'Save' },
         epoch: state.epoch + 1,
     };
 }
