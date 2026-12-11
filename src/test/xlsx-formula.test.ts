@@ -169,6 +169,7 @@ describe('translate_a1_formula', () => {
         expect(translate_a1_formula('SUM(Q1:Q4!B2)', 1, 0)).toBe('SUM(Q1:Q4!B3)');
         expect(translate_a1_formula('[1]Q1!A2', 1, 0)).toBe('[1]Q1!A3');
         expect(translate_a1_formula('Q1!A1:Q1!B2', 1, 0)).toBe('Q1!A2:Q1!B3');
+        expect(translate_a1_formula('AB!A:AB!B2', 0, 1)).toBe('AB!A:AB!C2');
         expect(translate_a1_formula('IFERROR(A1,#REF!)+#DIV/0!', 1, 0)).toBe('IFERROR(A2,#REF!)+#DIV/0!');
     });
 });

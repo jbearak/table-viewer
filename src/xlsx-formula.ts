@@ -1923,6 +1923,7 @@ export function translate_a1_formula(
             column_range
             && !identifier_character(formula[index + column_range[0].length])
             && formula[index + column_range[0].length] !== '$'
+            && formula[index + column_range[0].length] !== '!'
         ) {
             const first = column_index(column_range[2]);
             const last = column_index(column_range[4]);
@@ -1946,6 +1947,7 @@ export function translate_a1_formula(
             row_range
             && !identifier_character(formula[index + row_range[0].length])
             && formula[index + row_range[0].length] !== '$'
+            && formula[index + row_range[0].length] !== '!'
         ) {
             const first = Number(row_range[2]);
             const last = Number(row_range[4]);
@@ -1978,6 +1980,7 @@ export function translate_a1_formula(
             || identifier_character(next)
             || next === '('
             || next === '$'
+            || next === '!'
         ) {
             out += char;
             index += 1;
