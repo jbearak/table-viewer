@@ -139,6 +139,13 @@ export type WorkbookFormulaRefusalCode =
     | 'unshare-limit'
     /** A conditional-formatting or data-validation rule would split into too many rules. */
     | 'rule-split-limit'
+    /**
+     * A rule with relative references over separate areas whose top-left
+     * corner (lowest row, lowest column) is not one of its cells, before or
+     * after the change. Readers disagree on which cell such a formula is
+     * relative to, so rewriting it could change what each cell tests.
+     */
+    | 'rule-anchor'
     /** A rendered formula would be longer than Excel allows. */
     | 'formula-too-long'
     /** A color-scale, data-bar, or icon-set threshold formula the layouts would change. */
@@ -225,6 +232,8 @@ function refusal_message(
                 + `${MAX_XLSX_FORMULA_CHARACTERS.toLocaleString('en-US')}-character limit.`;
         case 'rule-split-limit':
             return `${lead}they would split ${location_text(location)} into more than ${MAX_RULE_SPLIT} rules.`;
+        case 'rule-anchor':
+            return `${lead}${location_text(location)} covers separate areas, and Table Viewer can't tell which cell its formula is relative to.`;
         case 'conditional-formatting-threshold':
             return `${lead}${location_text(location)} has a threshold formula Table Viewer can't adjust.`;
         case 'conditional-formatting-priority':
@@ -248,6 +257,24 @@ interface Splice {
     readonly start: number;
     readonly end: number;
     readonly text: string;
+}
+
+/** Whether `formula` (without `=`) has a reference that moves with its cell. */
+function has_relative_reference(formula: string): boolean {
+    return wrap_translate_formula(`=${formula}`, 1, 1) !== `=${formula}`;
+}
+
+/** Whether the cell at the lowest row and lowest column of `cells` is one of them. */
+function rule_corner_covered(cells: readonly RuleCellRange[]): boolean {
+    if (cells.length === 0) return true;
+    let top = Infinity;
+    let left = Infinity;
+    for (const range of cells) {
+        top = Math.min(top, range.firstRow);
+        left = Math.min(left, range.firstColumn);
+    }
+    return cells.some((range) => range.firstRow <= top && top <= range.lastRow
+        && range.firstColumn <= left && left <= range.lastColumn);
 }
 
 function local_name(qname: string): string {
@@ -642,10 +669,16 @@ class Stage {
             // A construct the tokenizer cannot adjust is relative to the rule's
             // top-left like any reference, so the rule may keep its text only
             // while every covered cell, and so its top-left, stays put.
+            const kept = untouched && relative_rule_cells_unchanged(this.split, rule, now);
             const issues = relative_rule_issues(rule);
             if (issues.length > 0) {
-                if (untouched && relative_rule_cells_unchanged(this.split, rule, now)) return;
+                if (kept) return;
                 this.refuse('unrenderable-formula', index, location, issues[0]);
+                return;
+            }
+            if (!kept && [{ cells: rule.cells, formulas: rule.formulas }, ...groups].some((group) =>
+                !rule_corner_covered(group.cells) && group.formulas.some(has_relative_reference))) {
+                this.refuse('rule-anchor', index, location);
                 return;
             }
             if (untouched) return;

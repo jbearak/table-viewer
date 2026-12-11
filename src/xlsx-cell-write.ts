@@ -1536,6 +1536,30 @@ export function worksheet_content_cells(
     return found;
 }
 
+/**
+ * Which requested cells carry value metadata (`vm`), such as a picture placed
+ * in the cell. The value is only a stand-in like `#VALUE!`; the picture lives
+ * in the metadata the attribute points at.
+ */
+export function worksheet_value_metadata_cells(
+    source: Uint8Array | string,
+    coordinates: Iterable<{ readonly row: number; readonly col: number }>,
+): Set<string> {
+    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
+    const wanted = new Set<string>();
+    for (const { row, col } of coordinates) wanted.add(`${row}:${col}`);
+    const found = new Set<string>();
+    const sheet_data = scan_worksheet_structure(xml).sheet_data;
+    if (!sheet_data || wanted.size === 0) return found;
+    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        capture_cell: (row, col) => wanted.has(`${row}:${col}`),
+        on_cell: (row, col, cell) => {
+            if (get_attr(opening_tag_text(xml, cell), 'vm') !== null) found.add(`${row}:${col}`);
+        },
+    });
+    return found;
+}
+
 /** One pending splice: replace `[start, end)` with `text`. */
 interface Splice { start: number; end: number; text: string }
 

@@ -10,6 +10,7 @@ import {
     type CellArea,
     type ExcelTablePlacement,
     worksheet_content_cells,
+    worksheet_value_metadata_cells,
     writable_worksheet_sheet_data,
     type XlsxCellEdit,
 } from './xlsx-cell-write';
@@ -1489,6 +1490,30 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             )) content_sources.add(`${sheet_index}:${key}`);
+            // A picture placed in a cell is value metadata the writer can't
+            // move: the cut would leave a bare `#VALUE!` and lose the picture.
+            const pictured = worksheet_value_metadata_cells(
+                worksheet_scan_input(content),
+                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+            );
+            // Pasted back onto its own cell, the rewrite still drops the
+            // metadata, so that is refused too. A cell an earlier cut pasted
+            // over no longer holds the picture.
+            const first_paste = new Map<string, number>();
+            for (const move of sheet_moves) {
+                const key = `${move.destinationRow}:${move.destinationColumn}`;
+                first_paste.set(key, Math.min(first_paste.get(key) ?? Infinity, move.order ?? 0));
+            }
+            for (const move of sheet_moves) {
+                const key = `${move.sourceRow}:${move.sourceColumn}`;
+                if (!pictured.has(key)) continue;
+                if ((first_paste.get(key) ?? Infinity) < (move.order ?? 0)) continue;
+                throw new Error(
+                    `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
+                    + ` on "${parts[sheet_index]?.name ?? 'this sheet'}" holds a picture or other cell content`
+                    + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
+                );
+            }
         }
         const destinations_by_operation = new Set(moves.map((move) =>
             `${move.order ?? 0}:${move.sheetIndex}:${move.destinationRow}:${move.destinationColumn}`));
