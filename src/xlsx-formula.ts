@@ -1860,43 +1860,19 @@ export function translate_a1_formula(
     if (row_delta === 0 && column_delta === 0) return formula;
     let out = '';
     let index = 0;
-    let quote: '"' | "'" | null = null;
-    let bracket_depth = 0;
 
     while (index < formula.length) {
         const char = formula[index];
-        if (quote !== null) {
-            out += char;
-            if (char === quote) {
-                if (formula[index + 1] === quote) {
-                    out += quote;
-                    index += 2;
-                    continue;
-                }
-                quote = null;
-            }
-            index += 1;
+        // Strings, quoted sheet names and bracketed spans are copied whole.
+        // Inside brackets an apostrophe escapes the next character (as in
+        // `Table1[Order '#]`), so it must not open a quoted name there.
+        const span_end = opaque_span_end_at(formula, index);
+        if (span_end !== undefined) {
+            out += formula.slice(index, span_end);
+            index = span_end;
             continue;
         }
-        if (char === '"' || char === "'") {
-            quote = char;
-            out += char;
-            index += 1;
-            continue;
-        }
-        if (char === '[') {
-            bracket_depth += 1;
-            out += char;
-            index += 1;
-            continue;
-        }
-        if (char === ']' && bracket_depth > 0) {
-            bracket_depth -= 1;
-            out += char;
-            index += 1;
-            continue;
-        }
-        if (bracket_depth > 0 || identifier_character(formula[index - 1])) {
+        if (identifier_character(formula[index - 1])) {
             out += char;
             index += 1;
             continue;

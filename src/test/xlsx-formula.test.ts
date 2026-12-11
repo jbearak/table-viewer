@@ -172,6 +172,15 @@ describe('translate_a1_formula', () => {
         expect(translate_a1_formula('AB!A:AB!B2', 0, 1)).toBe('AB!A:AB!C2');
         expect(translate_a1_formula('IFERROR(A1,#REF!)+#DIV/0!', 1, 0)).toBe('IFERROR(A2,#REF!)+#DIV/0!');
     });
+
+    it("reads an apostrophe inside a table column name as an escape, not a quote", () => {
+        expect(translate_a1_formula("COUNTIF(OrdersTable[Order '#],A2)", 1, 0))
+            .toBe("COUNTIF(OrdersTable[Order '#],A3)");
+        expect(translate_a1_formula("SUM(T[[#This Row],[Price ']x]])+B2", 1, 0))
+            .toBe("SUM(T[[#This Row],[Price ']x]])+B3");
+        expect(translate_a1_formula("T[It''s]+A1", 1, 0)).toBe("T[It''s]+A2");
+        expect(translate_a1_formula("'It''s A1'!B2+C3", 1, 0)).toBe("'It''s A1'!B3+C4");
+    });
 });
 
 describe('local_a1_formula_references', () => {
