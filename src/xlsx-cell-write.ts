@@ -1730,7 +1730,8 @@ export function worksheet_cell_value_sources(
             value_text: v === null ? null : decode_xml(text(v.inner_start, v.inner_end)),
             name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
             type: get_attr(open, 't'),
-            style: /^\d+$/.test(get_attr(open, 's') ?? '') ? Number(get_attr(open, 's')) : null,
+            // Read as the writer reads it when it keeps the cell's style.
+            style: existing_style(open),
             vm: get_attr(open, 'vm'),
             cm: get_attr(open, 'cm'),
             ph: get_attr(open, 'ph'),

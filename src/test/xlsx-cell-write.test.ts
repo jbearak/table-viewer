@@ -2902,6 +2902,21 @@ describe('write_xlsx_cell_edits', () => {
         expect(saved).toMatch(/<c r="B1" s="1" t="inlineStr"><is><r><rPr>/);
     });
 
+    it('reads a legacy destination\'s style the way the writer does', () => {
+        // `s="+1"` is style 1 (bold) to the writer; bold runs there add nothing,
+        // so the stored string moves, and stays a string.
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Sheet1', body: '<sheetData><row r="1">'
+            + '<c r="A1" t="inlineStr"><is><t>123</t></is></c><c r="B1" s="+1"/></row></sheetData>' }] });
+        const saved = part(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '123', runs: [{ text: '123', style: { bold: true } }], movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<c r="B1" s="1" t="inlineStr"><is><t>123<\/t><\/is><\/c>/);
+    });
+
     it('never matches a legacy destination typed as 000 to a stored zero', () => {
         const zero = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" cm="1"><v>0</v></c>']]);
         const saved = part(write_xlsx_workbook_cell_edits(zero, [{
