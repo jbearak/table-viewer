@@ -3430,8 +3430,10 @@ export function GridShell({
                 const runs = saved_dirty_ref.current[key]?.valueRuns;
                 // A saved formula is persisted as its source, whatever font
                 // the cell has; anything else is the saved text and its runs.
-                const formula = edit_syntax === 'markdown'
-                    && xlsx_edit_writes_formula(saved, runs?.runs);
+                const formula = edit_syntax === 'markdown' && xlsx_edit_writes_formula(
+                    saved,
+                    runs && runs.runs.length > 0 ? runs.runs : undefined,
+                );
                 return {
                     ...cell,
                     raw: saved,
