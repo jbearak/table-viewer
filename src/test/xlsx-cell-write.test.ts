@@ -2493,6 +2493,37 @@ describe('write_xlsx_cell_edits', () => {
         });
     });
 
+    it('refuses a cut that would leave a defined name on the emptied cell', () => {
+        const with_names = (names: string) => patched_basic([
+            ['/xl/workbook.xml', '</sheets>', `</sheets><definedNames>${names}</definedNames>`],
+        ]);
+        const cut = [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: 'Name', movedFrom: { row: 0, col: 0 } },
+            ],
+        }];
+        for (const names of [
+            '<definedName name="RateInput">People!$A$1</definedName>',
+            '<definedName name="Here" localSheetId="0">$A$1</definedName>',
+            '<definedName name="Pair">People!$A$1:$A$1</definedName>',
+        ]) {
+            expect(() => write_xlsx_workbook_cell_edits(with_names(names), cut), names)
+                .toThrow(/defined name ".*" refers to cells it moves/);
+        }
+        // Names elsewhere, a range the cut only partly covers, and a name
+        // scoped to another sheet don't stop the cut.
+        for (const names of [
+            '<definedName name="Other">Inventory!$A$1</definedName>',
+            '<definedName name="Column">People!$A$1:$A$5</definedName>',
+            '<definedName name="There" localSheetId="1">$A$1</definedName>',
+            '<definedName name="Constant">0.25</definedName>',
+        ]) {
+            expect(() => write_xlsx_workbook_cell_edits(with_names(names), cut), names).not.toThrow();
+        }
+    });
+
     it('applies chained moves in order and respects explicit formula edit order', async () => {
         const raw = patched_basic([[
             '/xl/worksheets/sheet1.xml',

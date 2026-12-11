@@ -20,6 +20,7 @@ import {
 import type { FormulaCalculationResult } from './formula-calculation';
 import {
     compile_a1_formula_move_retargeter,
+    find_sheet_index,
     retarget_renamed_structured_formula,
     type StructuredFormulaColumnRename,
     type XlsxFormulaCellMove,
@@ -63,7 +64,7 @@ import {
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
 import { parse_relationships, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
-import { resolve_target, xml_byte_encoding } from './xlsx-structural-support';
+import { defined_names, resolve_target, xml_byte_encoding } from './xlsx-structural-support';
 import { remove_hyperlink_relationships, type XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { PendingRowId } from './pending-changes';
@@ -1498,6 +1499,23 @@ export function write_xlsx_workbook_cell_edits(
             }
         }
         const retarget_formula = compile_a1_formula_move_retargeter(sheet_names, moves);
+        // Excel moves a defined name with the cells it names, but this save
+        // only retargets cell formulas, and the calculator reads names as they
+        // are. Refuse rather than leave the name on the emptied cell.
+        const workbook_text = read_part_bytes(zip, '/xl/workbook.xml');
+        const workbook_sheets = workbook_text === null ? [] : parse_workbook_xml(utf8_text(workbook_text)).sheets;
+        for (const name of defined_names(zip)) {
+            if (name.text === '') continue;
+            const local = name.localSheetId !== null && /^\d+$/.test(name.localSheetId)
+                ? workbook_sheets[Number(name.localSheetId)]?.name
+                : undefined;
+            const scope = local === undefined ? -1 : find_sheet_index(sheet_names, local);
+            if (retarget_formula(`=${name.text}`, scope) === `=${name.text}`) continue;
+            throw new Error(
+                `Can't save this cut: the defined name "${name.name}" refers to cells it moves, `
+                + 'and Table Viewer can\'t move a defined name. Undo the cut, or move the cells in Excel.',
+            );
+        }
         active = active.map((worksheet) => ({
             ...worksheet,
             edits: worksheet.edits.map((edit) => {

@@ -1498,9 +1498,12 @@ interface DefinedName {
     readonly targets: FormulaTargets;
     /** Byte offset of the `<definedName>` element in `xl/workbook.xml`. */
     readonly start: number;
+    /** `localSheetId` as written: a position in `<sheets>`, or null for a workbook-wide name. */
+    readonly localSheetId: string | null;
 }
 
-function defined_names(zip: ZipPackage): DefinedName[] {
+/** The workbook's own defined names, as the structural scan reads them. */
+export function defined_names(zip: ZipPackage): DefinedName[] {
     const raw = read_bytes(zip, 'xl/workbook.xml');
     if (raw === null) return [];
     // Only the workbook's own `<definedNames>` child: a section inside an
@@ -1512,10 +1515,18 @@ function defined_names(zip: ZipPackage): DefinedName[] {
         : direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames');
     if (section === undefined) return [];
     return children_named(raw, section.element, 'definedName').flatMap((child) => {
-        const name = get_attr(opening_tag_text(raw, child.element), 'name');
+        const open = opening_tag_text(raw, child.element);
+        const name = get_attr(open, 'name');
         if (name === null) return [];
         const text = element_text(raw, child.element);
-        return [{ name, key: sheet_name_key(name), text, targets: formula_targets(text), start: child.element.start }];
+        return [{
+            name,
+            key: sheet_name_key(name),
+            text,
+            targets: formula_targets(text),
+            start: child.element.start,
+            localSheetId: get_attr(open, 'localSheetId'),
+        }];
     });
 }
 

@@ -1902,6 +1902,19 @@ export function translate_a1_formula(
             continue;
         }
 
+        // An unquoted worksheet name that looks like a cell (`Q1!A2`,
+        // `FY2024!B3`, `Q1:Q4!B2`) names a sheet, which never moves.
+        const sheet_end = unquoted_3d_prefix_at(formula, index)?.end
+            ?? (() => {
+                const prefix = sheet_prefix_at(formula, index).prefix;
+                return prefix === undefined ? undefined : index + prefix.length;
+            })();
+        if (sheet_end !== undefined) {
+            out += formula.slice(index, sheet_end);
+            index = sheet_end;
+            continue;
+        }
+
         const column_range = formula.slice(index).match(
             /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})/,
         );
