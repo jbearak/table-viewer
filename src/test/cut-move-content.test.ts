@@ -51,6 +51,12 @@ describe('cut_move_origin', () => {
         const written_after_cut: DirtyEntry = { ...forwarded, movedFrom: { row: 9, col: 9, order: 1, content: null } };
         expect(cut_move_origin(new Map([['1:1', written_after_cut]]), from(1), get_cell, 'markdown'))
             .toEqual({ content: null, parsed: { text: 'Approved Rejected' } });
+        // A blank pending value moves nothing; one an earlier cut left still does.
+        const blank: DirtyEntry = { value: '', base: 'Approved Rejected' };
+        expect(cut_move_origin(new Map([['1:1', blank]]), from(1), get_cell, 'markdown')).toBeUndefined();
+        const blank_moved: DirtyEntry = { ...blank, movedFrom: { row: 9, col: 9, order: 1, content: { row: 9, col: 9 } } };
+        expect(cut_move_origin(new Map([['1:1', blank_moved]]), from(1), get_cell, 'markdown'))
+            .toEqual({ content: { row: 9, col: 9 }, parsed: { text: '' } });
         // A source in a Pending Row was never saved.
         expect(cut_move_origin(new Map(), {
             ...from(1), row_identity: { kind: 'pending', pendingRowId: 'p1' },

@@ -49,6 +49,8 @@ export type EditSyntax = 'plain' | 'markdown';
 export interface EditableSourceCell {
     /** Scalar cells stringify — the editor and the dirty map are text-typed. */
     readonly raw: string | number | boolean | null;
+    /** The stored kind, where the row loader gives it (`raw` is then text). */
+    readonly rawType?: string;
     /** Effective XLSX formula, including the leading `=` shown in the editor. */
     readonly formula?: string;
     readonly bold?: boolean;

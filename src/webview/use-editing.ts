@@ -304,7 +304,7 @@ export function cut_move_origin(
     // Only text moves as the grid holds it. A number, date or boolean keeps
     // the clipboard's reading, and the destination's font, as before.
     // The row loader gives every value as text, with its stored kind beside it.
-    const kind = (cell as { readonly rawType?: string } | null | undefined)?.rawType;
+    const kind = cell?.rawType;
     if (cell == null || cell.formula !== undefined
         || (kind !== undefined ? kind !== 'string' : typeof cell.raw !== 'string')) return { content };
     const base = cell_edit_base(cell);
