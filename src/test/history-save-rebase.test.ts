@@ -14,7 +14,7 @@ import {
     type CsvSaveWorksheetOperation,
     type WorksheetTarget,
 } from '../types';
-import { saved_history_cells } from '../webview/csv-save-lifecycle';
+import { saved_history_cells, saved_worksheet_moves_cells } from '../webview/csv-save-lifecycle';
 import {
     absent_overlay,
     build_cell_history_delta,
@@ -625,5 +625,30 @@ describe('saved_history_cells', () => {
             SHEET,
             undefined,
         )).toEqual([]);
+    });
+});
+
+describe('saved_worksheet_moves_cells', () => {
+    const sheet = { sheetIndex: 0, sheetName: 'Sheet1' };
+
+    it('is false for a save of plain edits, a column rename included', () => {
+        expect(saved_worksheet_moves_cells({
+            ...sheet,
+            edits: { '1:0': 'x', '0:1': 'Budget' },
+            dirtyEdits: { '1:0': make_dirty_entry('x', 'y'), '0:1': make_dirty_entry('Budget', 'Amount') },
+        })).toBe(false);
+    });
+
+    it('is true for a cut the save moves', () => {
+        expect(saved_worksheet_moves_cells({
+            ...sheet,
+            edits: { '1:0': '', '3:0': '10' },
+            dirtyEdits: {
+                '1:0': make_dirty_entry('', '10'),
+                '3:0': make_dirty_entry('10', '', undefined, undefined, undefined, undefined, {
+                    movedFrom: { row: 1, col: 0, order: 1 },
+                }),
+            },
+        })).toBe(true);
     });
 });

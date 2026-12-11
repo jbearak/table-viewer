@@ -304,12 +304,19 @@ function escaped_structured_column_name(name: string): string {
     return name.replace(/[\[\]#'@]/g, (char) => `'${char}`);
 }
 
-/** Rewrite references to columns renamed through an active Header Row. */
+/**
+ * Rewrite references to columns renamed through an active Header Row.
+ *
+ * With `unqualified: false`, a reference without a sheet name keeps its
+ * column: in a cell inside an Excel table, Excel reads `[Amount]` as the
+ * table's own column, not the Header Row's.
+ */
 export function retarget_renamed_structured_formula(
     formula: string,
     formula_sheet_index: number,
     sheet_names: readonly string[],
     renames: readonly StructuredFormulaColumnRename[],
+    { unqualified = true }: { readonly unqualified?: boolean } = {},
 ): string {
     if (renames.length === 0) return formula;
     const rename_keys = renames.map((rename) => header_name_key(rename.oldName));
@@ -372,8 +379,10 @@ export function retarget_renamed_structured_formula(
             ? formula_sheet_index
             : find_sheet_index(sheet_names, ref.sheetName);
         const column_key = header_name_key(ref.columnName);
-        const rename = renames.find((candidate, position) => candidate.sheetIndex === source_sheet
-            && rename_keys[position] === column_key);
+        const rename = (unqualified || ref.sheetName !== undefined)
+            ? renames.find((candidate, position) => candidate.sheetIndex === source_sheet
+                && rename_keys[position] === column_key)
+            : undefined;
         if (!rename) {
             out += formula.slice(index, index + parsed.length);
             index += parsed.length;
@@ -1272,10 +1281,16 @@ function unquoted_3d_prefix_at(
     formula: string,
     offset: number,
 ): { readonly first: string; readonly last: string; readonly end: number } | undefined {
-    if (!/[A-Za-z_\\]/.test(formula[offset] ?? '')) return undefined;
-    let index = offset + 1;
-    while (index < formula.length && (identifier_character(formula[index]) || formula[index] === '\\')) {
-        index += 1;
+    // Unquoted names start with any letter, as in `sheet_prefix_at`:
+    // `Übersicht:Abschluss!B2`.
+    const first = formula.codePointAt(offset);
+    if (first === undefined || !/[\p{L}_\\]/u.test(String.fromCodePoint(first))) return undefined;
+    let index = offset + String.fromCodePoint(first).length;
+    while (index < formula.length) {
+        const code_point = formula.codePointAt(index)!;
+        const char = String.fromCodePoint(code_point);
+        if (char !== '\\' && !identifier_character(char)) break;
+        index += char.length;
     }
     if (formula[index] !== ':') return undefined;
     const last = sheet_qualifier_at(formula, index + 1);
@@ -1695,6 +1710,90 @@ export function workbook_a1_formula_references(
             lastColumn: reference.lastColumn,
         }];
     });
+}
+
+/**
+ * The cells a formula reads through 3D references, which
+ * {@link workbook_a1_formula_references} leaves out.
+ *
+ * `Sales:Orders!B2` reads the same cells on every worksheet from the first
+ * named to the last, in tab order, so it is listed once for each of them. A
+ * span whose ends do not both name a worksheet here, or whose cells are not a
+ * plain A1 reference, covers every worksheet or every cell, since what it
+ * reads is unknown. Areas `workbook_a1_formula_references` already lists for
+ * the formula are left out.
+ */
+export function workbook_3d_formula_references(
+    formula: string,
+    formula_sheet_index: number,
+    sheet_names: readonly string[],
+): WorkbookA1FormulaReference[] {
+    // Every 3D form has a `:` before a `!`; most formulas have neither.
+    const colon = formula.indexOf(':');
+    if (colon < 0 || formula.indexOf('!', colon) < 0) return [];
+    const issues = formula_reference_tokens(formula).issues.flatMap((issue) => {
+        if (issue.kind === 'threeDimensional') return [issue];
+        // `S1:Orders!B2` lexes as a range from cell S1, but Excel reads it as
+        // a span from the worksheet named S1.
+        const [own, first, last] = issue.worksheets;
+        return issue.kind === 'mixedSheets' && issue.worksheets.length === 3
+            && own === undefined && first !== undefined && last !== undefined
+            ? [{ ...issue, worksheets: [first, last] }]
+            : [];
+    });
+    if (issues.length === 0) return [];
+    const seen = new Set(workbook_a1_formula_references(formula, formula_sheet_index, sheet_names)
+        .map((reference) => three_d_key(reference)));
+    const resolved: WorkbookA1FormulaReference[] = [];
+    for (const issue of issues) {
+        for (const reference of three_d_references(formula, issue, sheet_names)) {
+            const key = three_d_key(reference);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            resolved.push(reference);
+        }
+    }
+    return resolved;
+}
+
+function three_d_key(reference: WorkbookA1FormulaReference): string {
+    return `${reference.sourceSheetIndex}:${reference.firstRow}:${reference.firstColumn}:`
+        + `${reference.lastRow}:${reference.lastColumn}`;
+}
+
+function three_d_references(
+    formula: string,
+    issue: FormulaReferenceIssue,
+    sheet_names: readonly string[],
+): WorkbookA1FormulaReference[] {
+    if (sheet_names.length === 0) return [];
+    // The cells follow the last `!` of the span: a sheet name may hold one
+    // when quoted, but the A1 text after it cannot.
+    const bang = formula.lastIndexOf('!', issue.end - 1);
+    const cells = bang >= issue.start ? a1_formula_reference_at(formula, bang + 1) : undefined;
+    // Cells the A1 token does not cover to the end of the span, such as
+    // `A1 : B2`, are unknown.
+    const area = cells === undefined || bang + 1 + cells.length !== issue.end
+        || cells.reference.sheetName !== undefined
+        ? { firstRow: 0, firstColumn: 0, lastRow: MAX_ROW - 1, lastColumn: MAX_COLUMN - 1 }
+        : {
+            firstRow: cells.reference.firstRow,
+            firstColumn: cells.reference.firstColumn,
+            lastRow: cells.reference.lastRow,
+            lastColumn: cells.reference.lastColumn,
+        };
+    const ends = issue.worksheets.length === 2
+        && issue.worksheets.every((name) => name !== undefined)
+        ? issue.worksheets.map((name) => find_sheet_index(sheet_names, name!))
+        : [-1];
+    const [first, last] = ends.some((index) => index < 0)
+        ? [0, sheet_names.length - 1]
+        : [Math.min(ends[0], ends[1]), Math.max(ends[0], ends[1])];
+    const references: WorkbookA1FormulaReference[] = [];
+    for (let sheet = first; sheet <= last; sheet += 1) {
+        references.push({ sourceSheetIndex: sheet, ...area });
+    }
+    return references;
 }
 
 /**

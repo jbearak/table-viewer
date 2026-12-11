@@ -156,6 +156,13 @@ export interface HistoryStore {
      * inserted, deleted, or moved rows or columns. History before it is gone.
      */
     install_structural_save_barrier(): void;
+    /**
+     * Install the same workbook-wide barrier, as `formula-rewrite-save`, after
+     * an .xlsx save that moved cells. The writer rewrote formulas across the
+     * workbook, so any recorded formula, in a cell or a row, may be text the
+     * save changed.
+     */
+    install_formula_rewrite_save_barrier(): void;
 }
 
 export interface HistoryStoreOptions {
@@ -269,6 +276,11 @@ export function create_history_store(
 
         install_structural_save_barrier: () => {
             state = install_structural_save_barrier(state);
+            notify();
+        },
+
+        install_formula_rewrite_save_barrier: () => {
+            state = install_structural_save_barrier(state, 'formula-rewrite-save');
             notify();
         },
 

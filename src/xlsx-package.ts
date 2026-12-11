@@ -7,6 +7,8 @@ import {
     worksheet_formula_move_edits,
     worksheet_structured_formula_rename_edits,
     is_xlsx_formula_edit,
+    type CellArea,
+    type ExcelTablePlacement,
     worksheet_content_cells,
     writable_worksheet_sheet_data,
     type XlsxCellEdit,
@@ -1218,6 +1220,8 @@ export interface XlsxWorkbookWriteOptions {
     /** Topology parsed from the verified source, in current worksheet order. */
     readonly formulaDependencies?: readonly {
         readonly formulaDependencies?: PackedFormulaDependencies;
+        /** A sheet's 3D-reference records; without them a 3D sum's cache is kept. */
+        readonly optionalFormulaDependencies?: PackedFormulaDependencies;
     }[];
     /** Opaque cache plan precomputed for this exact edit set. */
     readonly formulaWritePlan?: XlsxFormulaWritePlan;
@@ -1540,17 +1544,66 @@ export function write_xlsx_workbook_cell_edits(
     }
     const structured_renames = options?.structuredColumnRenames ?? [];
     if (structured_renames.length > 0) {
+        // Inside an Excel table, Excel reads `[Amount]` as the table's own
+        // column, so a rename of the Header Row's Amount leaves it alone. A
+        // sheet's tables are read only once some formula on it depends on
+        // them. Coordinates are original ones on any sheet with a table: the
+        // structural stage refuses to restructure such a sheet.
+        const placements = new Map<number, (area: CellArea) => ExcelTablePlacement>();
+        const table_placement = (sheet_index: number): (area: CellArea) => ExcelTablePlacement => {
+            const known = placements.get(sheet_index);
+            if (known !== undefined) return known;
+            let tables: readonly ExcelTableRectangle[] | undefined;
+            const placement = (area: CellArea): ExcelTablePlacement => {
+                tables ??= read_worksheet_excel_tables(
+                    zip,
+                    parts[sheet_index].path,
+                    read_worksheet_bytes(sheet_index, 'Could not read a worksheet to rename a column'),
+                    () => {
+                        throw new Error(
+                            `Cannot rename this column: worksheet "${sheet_names[sheet_index]}" contains an Excel table `
+                            + 'Table Viewer cannot read, so it cannot tell which formulas belong to the table.',
+                        );
+                    },
+                );
+                for (const table of tables) {
+                    if (area.first_row > table.last_row || area.last_row < table.first_row
+                        || area.first_col > table.last_col || area.last_col < table.first_col) continue;
+                    const inside = area.first_row >= table.first_row && area.last_row <= table.last_row
+                        && area.first_col >= table.first_col && area.last_col <= table.last_col;
+                    return { kind: inside ? 'inside' : 'straddles', table: excel_table_name(table.open) };
+                }
+                return { kind: 'outside' };
+            };
+            placements.set(sheet_index, placement);
+            return placement;
+        };
         active = active.map((worksheet) => ({
             ...worksheet,
-            edits: worksheet.edits.map((edit) => !is_xlsx_formula_edit(edit) ? edit : ({
-                ...edit,
-                value: retarget_renamed_structured_formula(
+            edits: worksheet.edits.map((edit) => {
+                if (!is_xlsx_formula_edit(edit)) return edit;
+                const rewritten = retarget_renamed_structured_formula(
                     edit.value,
                     worksheet.sheetIndex,
                     sheet_names,
                     structured_renames,
-                ),
-            })),
+                );
+                if (rewritten === edit.value) return edit;
+                const qualified_only = retarget_renamed_structured_formula(
+                    edit.value,
+                    worksheet.sheetIndex,
+                    sheet_names,
+                    structured_renames,
+                    { unqualified: false },
+                );
+                const inside = qualified_only !== rewritten && table_placement(worksheet.sheetIndex)({
+                    first_row: edit.row,
+                    last_row: edit.row,
+                    first_col: edit.col,
+                    last_col: edit.col,
+                }).kind !== 'outside';
+                return { ...edit, value: inside ? qualified_only : rewritten };
+            }),
         }));
         const formula_budget = create_workbook_budget();
         const active_by_index = new Map(active.map((entry) => [entry.sheetIndex, entry]));
@@ -1570,6 +1623,7 @@ export function write_xlsx_workbook_cell_edits(
                 structured_renames,
                 excluded,
                 formula_budget,
+                table_placement(sheet_index),
             );
             if (derived.length === 0) continue;
             active_by_index.set(sheet_index, {
@@ -1629,20 +1683,21 @@ export function write_xlsx_workbook_cell_edits(
             ? parts.map(() => ({}))
             : options?.formulaDependencies?.length === parts.length
             ? options.formulaDependencies
-            : parts.map((part, sheet_index) => {
-                const content = read_worksheet_bytes(
-                    sheet_index,
-                    'Could not read a worksheet to save',
-                );
-                return {
-                    formulaDependencies: worksheet_formula_dependencies(
-                        worksheet_scan_input(content),
+            : (() => {
+                const read = parts.map((_part, sheet_index) => worksheet_formula_dependencies(
+                    worksheet_scan_input(read_worksheet_bytes(
                         sheet_index,
-                        sheet_names,
-                        formula_budget,
-                    ),
-                };
-            });
+                        'Could not read a worksheet to save',
+                    )),
+                    sheet_index,
+                    sheet_names,
+                    formula_budget,
+                ));
+                return read.map(({ dependencies, threeD }) => ({
+                    formulaDependencies: dependencies,
+                    optionalFormulaDependencies: threeD,
+                }));
+            })();
         const formula_impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(
             active.flatMap(({ sheetIndex, edits }) => edits.map((edit) => ({
                 sheetIndex,
@@ -1871,38 +1926,43 @@ const TABLE_RELATIONSHIP_TYPES: ReadonlySet<string> = new Set([
     'http://purl.oclc.org/ooxml/officeDocument/relationships/table',
 ]);
 
+/** One Excel table's rectangle on its worksheet, 0-based and inclusive. */
+interface ExcelTableRectangle {
+    /** The table part's opening `<table>` tag, for its name. */
+    readonly open: string;
+    readonly first_row: number;
+    readonly last_row: number;
+    readonly first_col: number;
+    readonly last_col: number;
+    readonly header_rows: number;
+    /** The `ref`'s first row as written, where its header rows start. */
+    readonly written_first_row: number;
+}
+
+/** A table's display name from its opening `<table>` tag, or ''. */
+function excel_table_name(open: string): string {
+    return get_xml_attr(open, 'displayName') ?? get_xml_attr(open, 'name') ?? '';
+}
+
 /**
- * Refuse a cell edit that lands in an Excel table's header row.
- *
- * A header cell's text is also the table column's name in the table part, so
- * writing the cell alone left `tableColumn name="births"` over a cell reading
- * `deaths`, which Excel repairs on open. Edits elsewhere, appended rows
- * included, are untouched.
+ * Every Excel table on one worksheet, calling `unreadable` (which throws)
+ * when any of them cannot be read.
  *
  * Once the sheet mentions `tablePart` anywhere, every table relationship of
- * the sheet is checked, whether or not a direct `<tableParts>` names it: one
+ * the sheet is read, whether or not a direct `<tableParts>` names it: one
  * inside `mc:AlternateContent` still makes a table. Each `<tablePart>`, direct
  * or nested, is also followed, its `r:id` matched by namespace rather than by
  * spelling. A table that cannot be read, or a `<tablePart>` that cannot be
- * followed, refuses the edit, since its header row is then unknown.
- *
- * Edits are in original coordinates, as the table parts are. That is safe
- * because the structural scan refuses to restructure a sheet with tables.
+ * followed, is unreadable, since where that table sits is then unknown.
  */
-function assert_no_table_header_edits(
+function read_worksheet_excel_tables(
     zip: ZipPackage,
     sheet_path: string,
     xml: Uint8Array,
-    edits: readonly XlsxCellEdit[],
-): void {
-    const unreadable = (): never => {
-        throw new Error(
-            'Cannot edit this worksheet: it contains an Excel table Table Viewer cannot read, '
-            + 'so it cannot tell which cells are table headers.',
-        );
-    };
+    unreadable: () => never,
+): ExcelTableRectangle[] {
     // A table shows only where some `<tablePart>` names it, at any depth.
-    if (index_of_bytes(xml, 'tablePart') === -1) return;
+    if (index_of_bytes(xml, 'tablePart') === -1) return [];
     // The package finds `SHEET1.XML.RELS` as this sheet's relationships part:
     // OPC part names compare without ASCII case.
     const relationships = parse_relationships(read_part_text(zip, `/${rels_path_for_part(sheet_path)}`) ?? '');
@@ -1962,8 +2022,7 @@ function assert_no_table_header_edits(
         if (relationship.external) unreadable();
         table_names.add(zip.find_part_name(resolve_target(sheet_path, relationship.target)) ?? unreadable());
     }
-    interface Header { readonly open: string; readonly first_row: number; readonly last_row: number; readonly first_col: number; readonly last_col: number }
-    const headers: Header[] = [];
+    const tables: ExcelTableRectangle[] = [];
     for (const table_name of table_names) {
         const table = read_part_bytes(zip, `/${table_name}`);
         const table_root = table === null ? null : find_first_element_by_local_name(table, 'table');
@@ -1972,24 +2031,57 @@ function assert_no_table_header_edits(
         const ref = get_xml_attr(open, 'ref')?.trim().match(TABLE_REF_RE);
         const header_rows_text = get_xml_attr(open, 'headerRowCount') ?? '1';
         if (!ref || !/^\d+$/.test(header_rows_text)) unreadable();
-        const header_rows = Number(header_rows_text);
-        if (header_rows === 0) continue;
-        const first_row = Number(ref![2]) - 1;
-        headers.push({
+        const [first_row, last_row] = [Number(ref![2]) - 1, Number(ref![4]) - 1];
+        const [first_col, last_col] = [column_number(ref![1]), column_number(ref![3])];
+        tables.push({
             open,
-            first_row,
-            last_row: first_row + header_rows - 1,
-            first_col: column_number(ref![1]),
-            last_col: column_number(ref![3]),
+            first_row: Math.min(first_row, last_row),
+            last_row: Math.max(first_row, last_row),
+            first_col: Math.min(first_col, last_col),
+            last_col: Math.max(first_col, last_col),
+            header_rows: Number(header_rows_text),
+            written_first_row: first_row,
         });
     }
+    return tables;
+}
+
+/**
+ * Refuse a cell edit that lands in an Excel table's header row.
+ *
+ * A header cell's text is also the table column's name in the table part, so
+ * writing the cell alone left `tableColumn name="births"` over a cell reading
+ * `deaths`, which Excel repairs on open. Edits elsewhere, appended rows
+ * included, are untouched. A table that cannot be read refuses the edit,
+ * since its header row is then unknown.
+ *
+ * Edits are in original coordinates, as the table parts are. That is safe
+ * because the structural scan refuses to restructure a sheet with tables.
+ */
+function assert_no_table_header_edits(
+    zip: ZipPackage,
+    sheet_path: string,
+    xml: Uint8Array,
+    edits: readonly XlsxCellEdit[],
+): void {
+    // The header rows start at the `ref`'s first row as written.
+    const headers = read_worksheet_excel_tables(zip, sheet_path, xml, () => {
+        throw new Error(
+            'Cannot edit this worksheet: it contains an Excel table Table Viewer cannot read, '
+            + 'so it cannot tell which cells are table headers.',
+        );
+    }).filter(({ header_rows }) => header_rows > 0).map((table) => ({
+        ...table,
+        first_row: table.written_first_row,
+        last_row: table.written_first_row + table.header_rows - 1,
+    }));
     const hit = first_header_hit(headers, edits);
     if (hit === undefined) return;
     const header = headers[hit];
     // Only now, for the one table refused, find the first edit in its header.
     const edit = edits.find(({ row, col }) => row >= header.first_row && row <= header.last_row
         && col >= header.first_col && col <= header.last_col)!;
-    const name = get_xml_attr(header.open, 'displayName') ?? get_xml_attr(header.open, 'name') ?? '';
+    const name = excel_table_name(header.open);
     throw new Error(
         `Cannot edit ${col_index_to_letter(edit.col)}${edit.row + 1}: it is a header of the `
         + `Excel table ${name === '' ? '' : `"${name}" `}and also names a table column. `

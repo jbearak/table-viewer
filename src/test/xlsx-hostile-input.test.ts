@@ -930,3 +930,94 @@ describe('Excel table header cells', () => {
         expect(() => edit(unbound, 1, 1, '7')).toThrow(/cannot tell which cells are table headers/);
     });
 });
+
+describe('Header Row renames beside an Excel table', () => {
+    // Rates has a Header Row (B1 = Amount) and, below it, the Excel table
+    // SalesDetail at A5:C7 with its own Amount column. Inside the table,
+    // `[Amount]` names the table's column, so renaming the Header Row column
+    // must leave it alone.
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const f = (ref: string, formula: string, shared?: { si: number; ref?: string }): string =>
+        cell(ref, { f: formula, ...(shared === undefined ? {} : { shared }) });
+    const follower = (ref: string, si: number): string => `<c r="${ref}"><f t="shared" si="${si}"/></c>`;
+    const rates_rows = (cells: { c4?: string; c6?: string; c7?: string } = {}): string => '<sheetData>'
+        + `<row r="1">${cell('A1', 'Team')}${cell('B1', 'Amount')}${cell('C1', 'Twice')}</row>`
+        + `<row r="2">${cell('A2', 'North')}${cell('B2', 3)}${f('C2', 'SUM([Amount])')}</row>`
+        + `<row r="4">${cells.c4 ?? ''}</row>`
+        + `<row r="5">${cell('A5', 'Team')}${cell('B5', 'Amount')}${cell('C5', 'Twice')}</row>`
+        + `<row r="6">${cell('A6', 'East')}${cell('B6', 4)}${cells.c6 ?? f('C6', 'SUM([Amount])')}${f('D6', 'SUM([Amount])')}</row>`
+        + `<row r="7">${cell('A7', 'West')}${cell('B7', 6)}${cells.c7 ?? f('C7', '[@Amount]*2+SUM(Rates![Amount])')}</row>`
+        + '</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts>';
+    const rates = (options: { rows?: string; header_rows?: string; rels?: boolean } = {}): Uint8Array => with_parts(build_fixture_xlsx({ sheets: [
+        { name: 'Rates', body: options.rows ?? rates_rows() },
+        { name: 'Other', body: '<sheetData><row r="1">'
+            + `${f('A1', 'SUM(Rates![Amount])')}${f('B1', 'SUM(SalesDetail[Amount])')}</row></sheetData>` },
+    ] }), {
+        '/xl/tables/table1.xml': `<?xml version="1.0" encoding="UTF-8"?><table xmlns="${MAIN}" id="1" name="SalesDetail" displayName="SalesDetail" ref="A5:C7"`
+            + `${options.header_rows === undefined ? '' : ` headerRowCount="${options.header_rows}"`}><tableColumns count="3">`
+            + '<tableColumn id="1" name="Team"/><tableColumn id="2" name="Amount"/><tableColumn id="3" name="Twice"/></tableColumns></table>',
+        '/xl/worksheets/_rels/sheet1.xml.rels': options.rels === false ? null
+            : `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+            + `<Relationship Id="rId1" Type="${R}/table" Target="../tables/table1.xml"/></Relationships>`,
+    });
+    const rename = (raw: Uint8Array, edits: XlsxWorksheetCellEdits['edits'] = []): Uint8Array => write_xlsx_workbook_cell_edits(raw, [{
+        sheetIndex: 0,
+        edits: [{ row: 0, col: 1, value: 'Budget', force_text: true }, ...edits],
+    }], { structuredColumnRenames: [{ sheetIndex: 0, oldName: 'Amount', newName: 'Budget' }] });
+    const formulas = (raw: Uint8Array, sheet = 1): string[] => [
+        ...(part_text(raw, `/xl/worksheets/sheet${sheet}.xml`) ?? '').matchAll(/<c r="([A-Z]+\d+)"[^>]*><f[^>]*>([^<]*)<\/f>/g),
+    ].map(([, ref, text]) => `${ref} ${text}`);
+
+    it('leaves the table\'s own column references alone and renames the rest', () => {
+        const out = rename(rates());
+        expect(formulas(out)).toEqual([
+            'C2 SUM([Budget])',
+            'C6 SUM([Amount])',
+            'D6 SUM([Budget])',
+            // A sheet-qualified reference names the Header Row column even in a table cell.
+            'C7 [@Amount]*2+SUM(Rates![Budget])',
+        ]);
+        // A table-qualified reference on another sheet names the table, not the Header Row.
+        expect(formulas(out, 2)).toEqual(['A1 SUM(Rates![Budget])', 'B1 SUM(SalesDetail[Amount])']);
+        expect(part_text(out, '/xl/tables/table1.xml')).toContain('<tableColumn id="2" name="Amount"/>');
+    });
+
+    it('keeps a formula typed into a table cell on the table\'s column', () => {
+        const out = rename(rates(), [
+            { row: 5, col: 2, value: '=MAX([Amount])' },
+            { row: 1, col: 2, value: '=MAX([Amount])' },
+        ]);
+        expect(formulas(out)).toContain('C6 MAX([Amount])');
+        expect(formulas(out)).toContain('C2 MAX([Budget])');
+    });
+
+    it('treats every row of a table without a header row as the table', () => {
+        expect(formulas(rename(rates({ header_rows: '0' })))).toContain('C6 SUM([Amount])');
+    });
+
+    it('keeps a shared formula inside the table and refuses one that reaches into it', () => {
+        const inside = rename(rates({ rows: rates_rows({
+            c6: f('C6', 'SUM([Amount])', { si: 0, ref: 'C6:C7' }),
+            c7: follower('C7', 0),
+        }) }));
+        expect(part_text(inside, '/xl/worksheets/sheet1.xml')).toMatch(/<c r="C6"><f t="shared"[^>]*>SUM\(\[Amount\]\)<\/f>/);
+        expect(() => rename(rates({ rows: rates_rows({
+            c4: f('C4', 'SUM([Amount])', { si: 0, ref: 'C4:C6' }),
+            c6: follower('C6', 0),
+        }) }))).toThrow(/C4.*Excel table "SalesDetail"/);
+    });
+
+    it('refuses a rename whose formulas sit on a sheet with a table it cannot read', () => {
+        const raw = rates({ rels: false });
+        // No edit lands on Rates, so only the rename reads its table.
+        const rename_only = (old_name: string): Uint8Array => write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 1,
+            edits: [{ row: 3, col: 0, value: 'note' }],
+        }], { structuredColumnRenames: [{ sheetIndex: 0, oldName: old_name, newName: 'Renamed' }] });
+        expect(() => rename_only('Amount')).toThrow(
+            /worksheet "Rates" contains an Excel table Table Viewer cannot read, so it cannot tell which formulas belong to the table/,
+        );
+        // No formula names Team, so the unreadable table does not matter.
+        expect(() => rename_only('Team')).not.toThrow();
+    });
+});

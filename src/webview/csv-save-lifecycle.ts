@@ -471,6 +471,26 @@ export function saved_history_cells(
     return cells;
 }
 
+/**
+ * Whether saving this worksheet moves cells with a cut. The writer then
+ * retargets every formula in the workbook that read a moved cell, so formula
+ * text recorded before the save may no longer say what the file does.
+ *
+ * A layout change rewrites formulas too, but such a save installs the
+ * `structural-save` barrier on its own. A Header Row rename rewrites
+ * structured references, but Undo of a saved rename puts the name back and
+ * the next save retargets them again, so it keeps its history.
+ */
+export function saved_worksheet_moves_cells(worksheet: CsvSaveWorksheetOperation): boolean {
+    const moved = (cell: unknown): boolean =>
+        is_plain_record(cell) && cell.movedFrom !== undefined;
+    if (is_plain_record(worksheet.dirtyEdits) && Object.values(worksheet.dirtyEdits).some(moved)) {
+        return true;
+    }
+    return worksheet.structuralChanges !== undefined && pending_rows(worksheet.structuralChanges)
+        .some((row) => Object.values(row.cells).some(moved));
+}
+
 export function remove_operation_owned_pending_structural_changes(
     pending_changes: PendingStructuralChanges | WorksheetPendingEdits | undefined,
     worksheet: CsvSaveWorksheetOperation,

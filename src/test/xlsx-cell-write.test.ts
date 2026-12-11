@@ -8,7 +8,7 @@ import {
     write_xlsx_cell_edits,
     write_xlsx_workbook_cell_edits,
 } from '../xlsx-package';
-import { parse_xlsx, worksheet_part_paths } from '../parse-xlsx';
+import { parse_xlsx, parse_xlsx_streaming, worksheet_part_paths } from '../parse-xlsx';
 import {
     apply_cell_edits,
     apply_utf8_splices,
@@ -2278,6 +2278,53 @@ describe('write_xlsx_cell_edits', () => {
             formula: '=B1*3',
             formulaResultPending: true,
         });
+    });
+
+    it('reopens a 3D sum and its dependents as unknown when a worksheet in its span changes', async () => {
+        const raw = patched_basic([
+            [
+                '/xl/worksheets/sheet1.xml',
+                '<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>',
+                '<c r="B2"><v>30</v></c>'
+                    + '<c r="C2"><f>Inventory!C2*2</f><v>79.98</v></c>',
+            ],
+            [
+                '/xl/worksheets/sheet2.xml',
+                '<c r="C2"><v>100</v></c>',
+                '<c r="C2"><f>SUM(people:Inventory!B2)</f><v>39.99</v></c>',
+            ],
+        ]);
+        const parsed_source = (await parse_xlsx(raw)).data;
+
+        for (const options of [{}, { formulaDependencies: parsed_source.sheets }]) {
+            const out = write_xlsx_workbook_cell_edits(raw, [
+                { sheetIndex: 0, edits: [{ row: 1, col: 1, value: '40' }] },
+            ], options);
+            const { data } = await parse_xlsx(out);
+            expect(data.sheets[1].rows[1][2]).toMatchObject({
+                formula: '=SUM(people:Inventory!B2)',
+                formulaResultPending: true,
+            });
+            expect(data.sheets[0].rows[1][2]).toMatchObject({
+                formula: '=Inventory!C2*2',
+                formulaResultPending: true,
+            });
+        }
+    });
+
+    it('reads a 3D range as optional dependencies on every worksheet in its span', async () => {
+        const raw = patched_basic([
+            ['/xl/worksheets/sheet2.xml', '<c r="C2"><v>100</v></c>',
+                '<c r="C2"><f>SUM(People:Inventory!A1:B2)</f><v>100</v></c>'],
+        ]);
+        const [streamed, parsed] = await Promise.all([
+            parse_xlsx_streaming(raw),
+            parse_xlsx(raw),
+        ]);
+        for (const sheet of [streamed.sheets[1], parsed.data.sheets[1]]) {
+            expect(sheet.optionalFormulaDependencies).toEqual([1, 2, 0, 0, 0, 1, 1, 1, 2, 1, 0, 0, 1, 1]);
+            expect(sheet.formulaDependencies ?? []).toEqual([]);
+        }
     });
 
     it('reopens recursive cross-sheet formula dependents as unknown', async () => {

@@ -10,6 +10,7 @@ import {
     structured_formula_reference_at,
     structured_formula_references,
     translate_a1_formula,
+    workbook_3d_formula_references,
     workbook_a1_formula_references,
 } from '../xlsx-formula';
 
@@ -278,6 +279,58 @@ describe('workbook_a1_formula_references', () => {
                 lastColumn: 2,
             },
         ]);
+    });
+});
+
+describe('workbook_3d_formula_references', () => {
+    const sheets = ['Sales', 'Rates', 'Orders', 'Totals'];
+    const read = (formula: string) => [
+        ...workbook_a1_formula_references(formula, 3, sheets),
+        ...workbook_3d_formula_references(formula, 3, sheets),
+    ]
+        .map(({ sourceSheetIndex, firstRow, firstColumn, lastRow, lastColumn }) =>
+            [sourceSheetIndex, firstRow, firstColumn, lastRow, lastColumn]);
+
+    it('lists the cells once for each worksheet in the span, in tab order', () => {
+        expect(read('=SUM(Sales:Orders!B2)')).toEqual([
+            [0, 1, 1, 1, 1], [1, 1, 1, 1, 1], [2, 1, 1, 1, 1],
+        ]);
+        // Reversed ends, a quoted span and a range read the same worksheets.
+        expect(read("=SUM('Orders:Rates'!B2:C3)")).toEqual([
+            [1, 1, 1, 2, 2], [2, 1, 1, 2, 2],
+        ]);
+        expect(read('=SUM(Sales:Rates!B:B)+C3')).toEqual([
+            [3, 2, 2, 2, 2], [0, 0, 1, 1_048_575, 1], [1, 0, 1, 1_048_575, 1],
+        ]);
+    });
+
+    it('reads a span whose first worksheet is named like a cell', () => {
+        const named = ['S1', 'Rates', 'Orders', 'Totals'];
+        expect(workbook_3d_formula_references('=SUM(S1:Orders!B2)', 3, named)
+            .map(({ sourceSheetIndex, firstRow, firstColumn }) => [sourceSheetIndex, firstRow, firstColumn]))
+            .toEqual([[0, 1, 1], [1, 1, 1], [2, 1, 1]]);
+    });
+
+    it('reads a span between worksheets named with letters outside ASCII', () => {
+        const named = ['Übersicht', 'Mitte', 'Abschluss', '売上'];
+        expect(workbook_3d_formula_references('=SUM(Übersicht:Abschluss!B2)', 3, named)
+            .map(({ sourceSheetIndex }) => sourceSheetIndex)).toEqual([0, 1, 2]);
+    });
+
+    it('covers every cell when the A1 text does not reach the end of the span', () => {
+        expect(read('=SUM(Sales:Orders!A1 : B2)').filter(([sheet]) => sheet === 1))
+            .toContainEqual([1, 0, 0, 1_048_575, 16_383]);
+    });
+
+    it('covers every worksheet when an end of the span is not one of them', () => {
+        expect(read('=SUM(Sales:Missing!B2)').map(([sheet]) => sheet)).toEqual([0, 1, 2, 3]);
+    });
+
+    it('leaves formulas without a span as they were', () => {
+        expect(read('=Sales!A1:B2+Rates!C3')).toEqual([
+            [0, 0, 0, 1, 1], [1, 2, 2, 2, 2],
+        ]);
+        expect(read('="Sales:Orders!B2"')).toEqual([]);
     });
 });
 

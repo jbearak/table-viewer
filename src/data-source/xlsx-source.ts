@@ -35,6 +35,7 @@ interface SheetEntry {
     merges: MergeRange[];
     hasFormatting: boolean;
     formulaDependencies?: PackedFormulaDependencies;
+    optionalFormulaDependencies?: PackedFormulaDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     formulaCells?: PackedFormulaCells;
     pendingFormulaCells?: PackedPendingFormulaCells;
@@ -73,6 +74,9 @@ export class XlsxDataSource implements DataSource {
                 hasFormatting: s.hasFormatting,
                 ...(s.formulaDependencies?.length
                     ? { formulaDependencies: s.formulaDependencies }
+                    : {}),
+                ...(s.optionalFormulaDependencies?.length
+                    ? { optionalFormulaDependencies: s.optionalFormulaDependencies }
                     : {}),
                 ...(s.structuredFormulaReferences?.references.length
                     ? { structuredFormulaReferences: s.structuredFormulaReferences }
@@ -113,6 +117,9 @@ export class XlsxDataSource implements DataSource {
                 hasFormatting: has_formatting,
                 ...(s.formulaDependencies?.length
                     ? { formulaDependencies: s.formulaDependencies }
+                    : {}),
+                ...(s.optionalFormulaDependencies?.length
+                    ? { optionalFormulaDependencies: s.optionalFormulaDependencies }
                     : {}),
                 ...(s.structuredFormulaReferences?.references.length
                     ? { structuredFormulaReferences: s.structuredFormulaReferences }

@@ -355,8 +355,11 @@ export interface HistoryBarrier {
      * `action-too-large`: the gesture could not be recorded. `structural-save`:
      * a save wrote a row or column layout change, after which every recorded
      * source coordinate in the workbook may name different content.
+     * `formula-rewrite-save`: a save moved cells, and the writer retargeted
+     * formulas across the workbook that recorded actions still hold as they
+     * were written before it.
      */
-    readonly reason: 'action-too-large' | 'structural-save';
+    readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save';
     /**
      * The gesture that forced it, for the message. Truncated to
      * `MAX_BARRIER_LABEL_LENGTH`: a label can be built from data, and retaining an
@@ -2832,6 +2835,10 @@ function with_stacks(
         : { ...state, undoStack: to, redoStack: from };
 }
 
+/** What Undo says when it reaches the `formula-rewrite-save` barrier. */
+export const FORMULA_REWRITE_SAVE_BARRIER_MESSAGE =
+    "Can't undo past a save that moved cells.";
+
 /** What Undo says when it reaches the `structural-save` barrier. */
 export const STRUCTURAL_SAVE_BARRIER_MESSAGE =
     "Can't undo past a save that inserted, deleted, or moved rows or columns.";
@@ -2843,11 +2850,14 @@ export const STRUCTURAL_SAVE_BARRIER_MESSAGE =
  * structural changes is out of scope (design "History"). The epoch advances,
  * so a replay in flight across the save cannot be readmitted.
  */
-export function install_structural_save_barrier(state: HistoryStackState): HistoryStackState {
+export function install_structural_save_barrier(
+    state: HistoryStackState,
+    reason: 'structural-save' | 'formula-rewrite-save' = 'structural-save',
+): HistoryStackState {
     return {
         undoStack: [],
         redoStack: [],
-        barrier: { reason: 'structural-save', label: 'Save' },
+        barrier: { reason, label: 'Save' },
         epoch: state.epoch + 1,
     };
 }

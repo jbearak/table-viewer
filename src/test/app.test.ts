@@ -19405,6 +19405,82 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         expect(sent(post_message, 'showWarning')).toBeUndefined();
     });
 
+    /**
+     * Overwrite Sheet1!A1's formula `=Rates!A1*2` with 99 and save it, in the
+     * same save as a cut on Rates that moves A1 to A3 when `cut` is set. Then
+     * press Undo.
+     */
+    async function undo_formula_overwrite_after_save(options: {
+        readonly cut: boolean;
+        readonly editSyntax: 'plain' | 'markdown';
+    }) {
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sheet1', 'Rates'], false);
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: options.editSyntax },
+        }));
+        await acquire_editing_session(post_message, 'saved-edit-session');
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        props.edit_session!.commit('saved-edit-session', '0:0', { value: '99', base: '=Rates!A1*2' });
+        record_cell_edit(props.history_store!, '99', '=Rates!A1*2');
+        const operation: CsvSaveOperation = {
+            editSessionId: 'saved-edit-session',
+            saveRequestId: 'save-1',
+            worksheets: [
+                {
+                    sheetIndex: 0,
+                    sheetName: 'Sheet1',
+                    edits: { '0:0': '99' },
+                    dirtyEdits: { '0:0': { value: '99', base: '=Rates!A1*2' } },
+                },
+                ...(options.cut ? [{
+                    sheetIndex: 1,
+                    sheetName: 'Rates',
+                    edits: { '0:0': '', '2:0': '10' },
+                    dirtyEdits: {
+                        '0:0': { value: '', base: '10' },
+                        '2:0': { value: '10', base: '', movedFrom: { row: 0, col: 0, order: 1 } },
+                    },
+                }] : []),
+            ],
+        };
+        await dispatch_host_message({
+            type: 'saveOperationStarted',
+            lifecycle: { revision: 1, state: 'active', operation },
+        });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 2, state: 'succeeded', operation },
+        });
+        expect(props.edit_session!.size()).toBe(0);
+        post_message.mockClear();
+        await undo_via_menu();
+        return post_message;
+    }
+
+    it('stops Undo at a save whose cut on another worksheet rewrote formulas', async () => {
+        const post_message = await undo_formula_overwrite_after_save({ cut: true, editSyntax: 'markdown' });
+        await vi.waitUntil(() => sent(post_message, 'showWarning') !== undefined);
+        expect(sent(post_message, 'showWarning').message).toBe(
+            "Can't undo past a save that moved cells.",
+        );
+        expect(sent(post_message, 'requestEditSession')).toBeUndefined();
+        expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();
+    });
+
+    it('undoes back to an overwritten formula after a save that moved nothing', async () => {
+        const post_message = await undo_formula_overwrite_after_save({ cut: false, editSyntax: 'markdown' });
+        await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
+        expect(sent(post_message, 'showWarning')).toBeUndefined();
+    });
+
+    it('undoes back to formula-like text in a file whose saves rewrite no formulas', async () => {
+        const post_message = await undo_formula_overwrite_after_save({ cut: true, editSyntax: 'plain' });
+        await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
+        expect(sent(post_message, 'showWarning')).toBeUndefined();
+    });
+
     it('asks for an Undo\'s session only once a restore this window asked for has installed', async () => {
         // After a Save the window may reconcile the view it holds with the rules
         // the file keeps, by asking the host to install them. While that runs
