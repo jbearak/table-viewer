@@ -44,6 +44,7 @@ import {
     history_value,
     history_values_equal,
     hyperlink_only_overlay,
+    rebase_restores_rewritten_formula,
     rebase_saved_cell_delta,
     value_only_overlay,
     type HistoryActionOwner,
@@ -355,8 +356,11 @@ export interface HistoryBarrier {
      * `action-too-large`: the gesture could not be recorded. `structural-save`:
      * a save wrote a row or column layout change, after which every recorded
      * source coordinate in the workbook may name different content.
+     * `formula-rewrite-save`: a save moved cells or renamed a column and
+     * rewrote the formulas that read them, and an older action would have
+     * brought back formula text written before that rewrite.
      */
-    readonly reason: 'action-too-large' | 'structural-save';
+    readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save';
     /**
      * The gesture that forced it, for the message. Truncated to
      * `MAX_BARRIER_LABEL_LENGTH`: a label can be built from data, and retaining an
@@ -1844,6 +1848,11 @@ export interface SavedHistoryCell extends SavedCellContent {
  * every other change, and every entry that names no saved cell, exactly as it
  * was. Entry identity and move counts remain intact, as they do when saved
  * rows are rekeyed.
+ *
+ * The exception is a save that rewrote formulas (a cut, or a column rename): an
+ * entry that would bring back formula text from before it is discarded with
+ * every entry behind it, and Undo stops at a `formula-rewrite-save` barrier.
+ * See `rebase_restores_rewritten_formula`.
  */
 export function rebase_saved_cell_history(
     state: HistoryStackState,
@@ -1864,7 +1873,28 @@ export function rebase_saved_cell_history(
         by_cell.get(`${delta.sourceRow}:${delta.sourceColumn}`)
             ?.find((cell) => worksheet_target_matches(delta.worksheet, cell.worksheet));
 
-    let changed = false;
+    // An action that would bring back formula text the save rewrote cannot be
+    // rebased faithfully, and leaving it as recorded is not enough: a later
+    // save of the same cell would rebase it then, with nothing left to say
+    // the text is stale. It goes, with everything it stands in front of: the
+    // older undos, and the redos after it.
+    const restores_rewritten_formula = (entry: HistoryEntry): boolean =>
+        entry.action.changes.some((change) => {
+            if (change.kind !== 'cell') return false;
+            const cell = saved_for(change.delta);
+            return cell !== undefined && rebase_restores_rewritten_formula(change.delta, cell);
+        });
+    const reachable = (entries: readonly HistoryEntry[]): readonly HistoryEntry[] => {
+        for (let index = entries.length - 1; index >= 0; index -= 1) {
+            if (restores_rewritten_formula(entries[index])) return entries.slice(index + 1);
+        }
+        return entries;
+    };
+    const undo_reachable = reachable(state.undoStack);
+    const redo_reachable = reachable(state.redoStack);
+    const cut_undo = undo_reachable.length < state.undoStack.length;
+
+    let changed = cut_undo || redo_reachable.length < state.redoStack.length;
     const rebase_stack = (
         entries: readonly HistoryEntry[],
     ): readonly HistoryEntry[] | undefined => {
@@ -1907,12 +1937,17 @@ export function rebase_saved_cell_history(
         }
         return rebased;
     };
-    const undoStack = rebase_stack(state.undoStack);
+    const undoStack = rebase_stack(undo_reachable);
     if (undoStack === undefined) return refused(state, 'Save', bounds.hardMaxBytes).state;
-    const redoStack = rebase_stack(state.redoStack);
+    const redoStack = rebase_stack(redo_reachable);
     if (redoStack === undefined) return refused(state, 'Save', bounds.hardMaxBytes).state;
     if (!changed) return state;
-    return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
+    return bound_rekeyed_history({
+        ...state,
+        undoStack,
+        redoStack,
+        ...(cut_undo ? { barrier: { reason: 'formula-rewrite-save', label: 'Save' } } : {}),
+    }, bounds);
 }
 
 export interface SavedTailRemovalCommit {
@@ -2831,6 +2866,11 @@ function with_stacks(
         ? { ...state, undoStack: from, redoStack: to }
         : { ...state, undoStack: to, redoStack: from };
 }
+
+/** What Undo says when it reaches the `formula-rewrite-save` barrier. */
+export const FORMULA_REWRITE_SAVE_BARRIER_MESSAGE =
+    "Can't undo past a save that moved cells or renamed columns: "
+    + 'formulas from before it no longer match the file.';
 
 /** What Undo says when it reaches the `structural-save` barrier. */
 export const STRUCTURAL_SAVE_BARRIER_MESSAGE =

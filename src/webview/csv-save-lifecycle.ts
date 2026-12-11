@@ -450,6 +450,7 @@ export function saved_history_cells(
     worksheet: CsvSaveWorksheetOperation,
     target: WorksheetTarget,
     retained: SheetPendingEditCells | undefined,
+    rewroteFormulas = false,
 ): SavedHistoryCell[] {
     if (!is_plain_record(worksheet.dirtyEdits)) return [];
     const cells: SavedHistoryCell[] = [];
@@ -466,9 +467,47 @@ export function saved_history_cells(
             ...(owned.link === undefined
                 ? {}
                 : { hyperlink: { value: owned.link, base: owned.baseLink ?? null } }),
+            ...(rewroteFormulas ? { rewroteFormulas: true as const } : {}),
         });
     }
     return cells;
+}
+
+/** A worksheet's Header Row, as the save's formula rewrites read it. */
+export interface SavedHeaderRow {
+    readonly active: boolean;
+    readonly sourceRow?: number;
+}
+
+/**
+ * Whether saving this worksheet rewrites formula text elsewhere in the
+ * workbook, beyond the cells it writes: a cut moves its cells, and the writer
+ * retargets every formula that read the source to read the destination; a
+ * column name written on an active Header Row renames the column, and the
+ * writer retargets the structured references that named it.
+ *
+ * A layout change (rows or columns inserted, deleted, or moved) rewrites
+ * formulas too, but such a save installs the `structural-save` barrier and
+ * history keeps nothing to rebase.
+ *
+ * `header` is the worksheet's Header Row; the header cells are the ones the
+ * host writes as column names.
+ */
+export function saved_worksheet_rewrites_formulas(
+    worksheet: CsvSaveWorksheetOperation,
+    header: SavedHeaderRow | undefined,
+): boolean {
+    const moved = (cell: unknown): boolean =>
+        is_plain_record(cell) && cell.movedFrom !== undefined;
+    if (is_plain_record(worksheet.dirtyEdits) && Object.values(worksheet.dirtyEdits).some(moved)) {
+        return true;
+    }
+    if (worksheet.structuralChanges !== undefined && pending_rows(worksheet.structuralChanges)
+        .some((row) => Object.values(row.cells).some(moved))) return true;
+    if (header?.active !== true || !is_plain_record(worksheet.edits)) return false;
+    const header_row = header.sourceRow ?? 0;
+    return Object.keys(worksheet.edits)
+        .some((key) => parse_cell_key(key)?.sourceRow === header_row);
 }
 
 export function remove_operation_owned_pending_structural_changes(

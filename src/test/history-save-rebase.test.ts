@@ -8,13 +8,18 @@
 import { describe, expect, it } from 'vitest';
 
 import { cell_key } from '../cell-key';
-import type { CellHyperlink } from '../cell-content';
+import type { CellHyperlink, RichText } from '../cell-content';
 import {
     make_dirty_entry,
     type CsvSaveWorksheetOperation,
     type WorksheetTarget,
 } from '../types';
-import { saved_history_cells } from '../webview/csv-save-lifecycle';
+import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
+import {
+    saved_history_cells,
+    saved_worksheet_rewrites_formulas,
+    type SavedHeaderRow,
+} from '../webview/csv-save-lifecycle';
 import {
     absent_overlay,
     build_cell_history_delta,
@@ -22,6 +27,7 @@ import {
     history_value,
     hyperlink_only_overlay,
     overlay_state_from_dirty_entry,
+    rebase_restores_rewritten_formula,
     rebase_saved_cell_delta,
     value_only_overlay,
     type CellHistoryDelta,
@@ -29,6 +35,7 @@ import {
     type HistoryDirection,
     type HistoryDirtyEntry,
 } from '../webview/history-cell-state-model';
+import { history_refusal_warning } from '../webview/history-command-model';
 import { plan_history_replay } from '../webview/history-replay-model';
 import {
     peek_history,
@@ -85,8 +92,11 @@ function worksheet(initial: Record<string, string>) {
         history.stage_record({ label, changes: [{ kind: 'cell', delta }] }).commit();
     };
 
-    const replay = (direction: HistoryDirection): 'done' | 'nothing' | 'conflict' | 'unavailable' | 'base-pending' => {
+    const replay = (
+        direction: HistoryDirection,
+    ): 'done' | 'nothing' | 'blocked' | 'conflict' | 'unavailable' | 'base-pending' => {
         const peek = peek_history(history.snapshot(), direction);
+        if (peek.kind === 'blocked') return 'blocked';
         if (peek.kind !== 'available') return 'nothing';
         const plan = plan_history_replay(peek.entry.action, direction, (_sheet, row, column) => {
             const key = cell_key(row, column);
@@ -143,8 +153,18 @@ function worksheet(initial: Record<string, string>) {
         discard(key: string) {
             record(key, undefined, 'Discard');
         },
-        /** Write every overlay into the file, the way a successful save settles. */
-        save() {
+        /**
+         * Write every overlay into the file, the way a successful save settles.
+         * `header` is this worksheet's Header Row; `alongside` are the other
+         * worksheets the same save wrote, each with its own.
+         */
+        save(options: {
+            readonly header?: SavedHeaderRow;
+            readonly alongside?: readonly {
+                readonly operation: CsvSaveWorksheetOperation;
+                readonly header?: SavedHeaderRow;
+            }[];
+        } = {}) {
             const edits: Record<string, string> = {};
             const dirty: Record<string, HistoryDirtyEntry> = {};
             for (const [key, entry] of overlay) {
@@ -159,7 +179,9 @@ function worksheet(initial: Record<string, string>) {
             }
             overlay.clear();
             const operation: CsvSaveWorksheetOperation = { ...SHEET, edits, dirtyEdits: dirty };
-            history.rebase_saved_cells(saved_history_cells(operation, SHEET, undefined));
+            const rewrites = [{ operation, header: options.header }, ...(options.alongside ?? [])]
+                .some((worksheet) => saved_worksheet_rewrites_formulas(worksheet.operation, worksheet.header));
+            history.rebase_saved_cells(saved_history_cells(operation, SHEET, undefined, rewrites));
         },
         undo: () => replay('undo'),
         redo: () => replay('redo'),
@@ -347,6 +369,123 @@ describe('undo after a save', () => {
     });
 });
 
+describe('undo after a save that rewrote formulas', () => {
+    // Orders!C2 reads Rates!B2. A cut on Rates moves B2 to B4 in the same save,
+    // and the save rewrites every formula that read B2, but history recorded
+    // C2's formula as text written against the file before that move.
+    const FORMULA = '=Rates!B2*2';
+    const RATES: WorksheetTarget = { sheetIndex: 1, sheetName: 'Rates' };
+    const cut_on_rates = (): { operation: CsvSaveWorksheetOperation } => ({
+        operation: {
+            ...RATES,
+            edits: { '1:1': '', '3:1': '10' },
+            dirtyEdits: {
+                '1:1': make_dirty_entry('', '10'),
+                '3:1': make_dirty_entry('10', '', undefined, undefined, undefined, undefined, {
+                    movedFrom: { row: 1, col: 1, order: 1 },
+                }),
+            },
+        },
+    });
+    const rename_on_rates = (): {
+        operation: CsvSaveWorksheetOperation;
+        header: SavedHeaderRow;
+    } => ({
+        operation: {
+            ...RATES,
+            edits: { '0:1': 'Budget' },
+            dirtyEdits: { '0:1': make_dirty_entry('Budget', 'Amount') },
+        },
+        header: { active: true, sourceRow: 0 },
+    });
+
+    it('refuses to bring back a formula a cut on another worksheet moved the target of', () => {
+        const sheet = worksheet({ '1:2': FORMULA });
+        sheet.edit('1:2', '99');
+        sheet.save({ alongside: [cut_on_rates()] });
+
+        expect(sheet.undo()).toBe('blocked');
+        const barrier = sheet.history.snapshot().barrier;
+        expect(barrier?.reason).toBe('formula-rewrite-save');
+        expect(history_refusal_warning('blocked', 'undo', barrier?.label, barrier?.reason)).toBe(
+            "Can't undo past a save that moved cells or renamed columns: "
+            + 'formulas from before it no longer match the file.',
+        );
+        expect(sheet.shows('1:2')).toBe('99');
+        expect(sheet.unsaved()).toBe(false);
+    });
+
+    it('refuses to bring back a formula a column rename in the same save rewrote', () => {
+        const sheet = worksheet({ '1:2': '=SUM(Rates![Amount])' });
+        sheet.edit('1:2', '99');
+        sheet.save({ alongside: [rename_on_rates()] });
+
+        expect(sheet.undo()).toBe('blocked');
+        expect(sheet.shows('1:2')).toBe('99');
+    });
+
+    it('still brings back an overwritten formula after a save that moved nothing', () => {
+        const sheet = worksheet({ '1:2': FORMULA });
+        sheet.edit('1:2', '99');
+        sheet.save();
+
+        expect(sheet.undo()).toBe('done');
+        expect(sheet.shows('1:2')).toBe(FORMULA);
+        expect(sheet.entry('1:2')).toMatchObject({ value: FORMULA, base: '99' });
+    });
+
+    it('still brings back plain text a save with a cut overwrote', () => {
+        const sheet = worksheet({ '1:2': 'Note' });
+        sheet.edit('1:2', '99');
+        sheet.save({ alongside: [cut_on_rates()] });
+
+        expect(sheet.undo()).toBe('done');
+        expect(sheet.shows('1:2')).toBe('Note');
+    });
+
+    it('keeps refusing after a later plain save of the same cell', () => {
+        const sheet = worksheet({ '1:2': FORMULA });
+        sheet.edit('1:2', '99');
+        sheet.save({ alongside: [cut_on_rates()] });
+        sheet.edit('1:2', '100');
+        sheet.save();
+
+        expect(sheet.undo()).toBe('done');
+        expect(sheet.shows('1:2')).toBe('99');
+        expect(sheet.undo()).toBe('blocked');
+        expect(sheet.shows('1:2')).toBe('99');
+    });
+
+    it('keeps the changes made after the refused one, and drops the ones beneath it', () => {
+        const sheet = worksheet({ '0:0': 'Alice', '1:2': FORMULA, '2:0': 'Bob' });
+        sheet.edit('0:0', 'Older');
+        sheet.edit('1:2', '99');
+        sheet.edit('2:0', 'Newer');
+        sheet.save({ alongside: [cut_on_rates()] });
+
+        expect(sheet.undo()).toBe('done');
+        expect(sheet.shows('2:0')).toBe('Bob');
+        expect(sheet.undo()).toBe('blocked');
+        expect(sheet.shows('0:0')).toBe('Older');
+        // What it undid can still be redone.
+        expect(sheet.redo()).toBe('done');
+        expect(sheet.shows('2:0')).toBe('Newer');
+    });
+
+    it('drops a redo that would bring back a formula the save rewrote', () => {
+        const sheet = worksheet({ '1:2': '5' });
+        sheet.edit('1:2', '6');
+        sheet.edit('1:2', FORMULA);
+        sheet.undo();
+        sheet.save({ alongside: [cut_on_rates()] });
+
+        expect(sheet.redo()).toBe('nothing');
+        expect(sheet.shows('1:2')).toBe('6');
+        expect(sheet.undo()).toBe('done');
+        expect(sheet.shows('1:2')).toBe('5');
+    });
+});
+
 function delta_of(before: CellOverlayState, after: CellOverlayState, persisted = 'A'): CellHistoryDelta {
     const delta = build_cell_history_delta({
         worksheet: SHEET,
@@ -482,6 +621,61 @@ describe('rebase_saved_cell_delta', () => {
             value_only_overlay(history_value('C'), history_value(''), true),
         );
         expect(rebase_saved_cell_delta(pending, { value: history_value('C') })).toBe(pending);
+    });
+});
+
+describe('rebase_restores_rewritten_formula', () => {
+    const overwrite = delta_of(
+        absent_overlay(),
+        value_only_overlay(history_value('99'), history_value('=B2')),
+        '=B2',
+    );
+
+    it('names a formula side the rebase would restore over a save that rewrote formulas', () => {
+        expect(rebase_restores_rewritten_formula(overwrite, {
+            value: history_value('99'),
+            rewroteFormulas: true,
+        })).toBe(true);
+    });
+
+    it('lets the same formula through a save that rewrote none', () => {
+        expect(rebase_restores_rewritten_formula(overwrite, { value: history_value('99') })).toBe(false);
+    });
+
+    it('does not count a formula side that is what the save wrote', () => {
+        const typed = delta_of(
+            absent_overlay(),
+            value_only_overlay(history_value('=B2'), history_value('5')),
+            '5',
+        );
+        expect(rebase_restores_rewritten_formula(typed, {
+            value: history_value('=B2'),
+            rewroteFormulas: true,
+        })).toBe(false);
+    });
+
+    it('does not count styled text that starts with an equals sign', () => {
+        const runs: RichText = { runs: [{ text: '=B2', style: { bold: true } }] };
+        const styled = build_cell_history_delta({
+            worksheet: SHEET,
+            sourceRow: 0,
+            sourceColumn: 0,
+            before: absent_overlay(),
+            after: value_only_overlay(history_value('99'), history_value('=B2', runs)),
+            persistedValue: history_value('=B2', runs),
+            persistedHyperlink: null,
+        })!;
+        expect(rebase_restores_rewritten_formula(styled, {
+            value: history_value('99'),
+            rewroteFormulas: true,
+        })).toBe(false);
+    });
+
+    it('does not count a save that wrote only a link', () => {
+        expect(rebase_restores_rewritten_formula(overwrite, {
+            hyperlink: { value: LINK, base: null },
+            rewroteFormulas: true,
+        })).toBe(false);
     });
 });
 
@@ -625,5 +819,78 @@ describe('saved_history_cells', () => {
             SHEET,
             undefined,
         )).toEqual([]);
+    });
+
+    it('marks every cell of a save that rewrote formulas', () => {
+        expect(saved_history_cells(
+            operation({ '2:1': 'B' }, { '2:1': make_dirty_entry('B', 'A') }),
+            SHEET,
+            undefined,
+            true,
+        )).toEqual([{
+            worksheet: SHEET,
+            sourceRow: 2,
+            sourceColumn: 1,
+            value: history_value('B'),
+            rewroteFormulas: true,
+        }]);
+    });
+});
+
+describe('saved_worksheet_rewrites_formulas', () => {
+    const operation = (
+        edits: Record<string, string>,
+        dirty: CsvSaveWorksheetOperation['dirtyEdits'],
+        extra: Partial<CsvSaveWorksheetOperation> = {},
+    ): CsvSaveWorksheetOperation => ({ ...SHEET, edits, dirtyEdits: dirty, ...extra });
+    const HEADER: SavedHeaderRow = { active: true, sourceRow: 2 };
+
+    it('is false for a save of plain edits', () => {
+        expect(saved_worksheet_rewrites_formulas(
+            operation({ '3:1': 'B' }, { '3:1': make_dirty_entry('B', 'A') }),
+            HEADER,
+        )).toBe(false);
+    });
+
+    it('is true for a cut the save moves', () => {
+        expect(saved_worksheet_rewrites_formulas(
+            operation({ '3:1': 'B' }, {
+                '3:1': make_dirty_entry('B', '', undefined, undefined, undefined, undefined, {
+                    movedFrom: { row: 4, col: 1, order: 1 },
+                }),
+            }),
+            undefined,
+        )).toBe(true);
+    });
+
+    it('is true for a cut into an added row', () => {
+        expect(saved_worksheet_rewrites_formulas(
+            operation({}, {}, {
+                structuralChanges: {
+                    ...EMPTY_PENDING_STRUCTURAL_CHANGES,
+                    appendedRows: [{
+                        id: 'row-1',
+                        cells: { 1: { value: 'B', movedFrom: { row: 4, col: 1, order: 1 } } },
+                        formatTemplateId: 'template-1',
+                        createdOrder: 1,
+                    }],
+                },
+            }),
+            undefined,
+        )).toBe(true);
+    });
+
+    it('is true for a column name written on an active Header Row', () => {
+        expect(saved_worksheet_rewrites_formulas(
+            operation({ '2:1': 'Budget' }, { '2:1': make_dirty_entry('Budget', 'Amount') }),
+            HEADER,
+        )).toBe(true);
+    });
+
+    it('is false for the same row when the Header Row is off or elsewhere', () => {
+        const save = operation({ '2:1': 'Budget' }, { '2:1': make_dirty_entry('Budget', 'Amount') });
+        expect(saved_worksheet_rewrites_formulas(save, { active: false, sourceRow: 2 })).toBe(false);
+        expect(saved_worksheet_rewrites_formulas(save, { active: true, sourceRow: 0 })).toBe(false);
+        expect(saved_worksheet_rewrites_formulas(save, undefined)).toBe(false);
     });
 });

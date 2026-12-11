@@ -241,6 +241,7 @@ import {
     save_lifecycle_correlation,
     save_operation_worksheets,
     saved_history_cells,
+    saved_worksheet_rewrites_formulas,
     terminal_csv_save_settles_operation,
     type CsvSaveProjection,
 } from './csv-save-lifecycle';
@@ -4680,6 +4681,14 @@ export function App(): React.JSX.Element {
                 resolved.push([sheet_index, worksheet]);
             }
             const saved_cells: SavedHistoryCell[] = [];
+            // Across the whole save: a cut on one worksheet rewrites formulas on
+            // every other. Only an .xlsx save rewrites formula text at all.
+            const rewrote_formulas = disposition === 'tombstone'
+                && edit_syntax_ref.current === 'markdown'
+                && resolved.some(([sheet_index, worksheet]) => saved_worksheet_rewrites_formulas(
+                    worksheet,
+                    meta_ref.current?.sheets[sheet_index]?.excelFirstRowHeader,
+                ));
             for (const [sheet_index, worksheet] of resolved) {
                 const entries = edit_session_registry_ref.current!
                     .for_sheet(sheet_index).snapshot();
@@ -4698,7 +4707,7 @@ export function App(): React.JSX.Element {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated)) saved_cells.push(cell);
+                    }, hydrated, rewrote_formulas)) saved_cells.push(cell);
                 }
                 if (disposition === 'tombstone' && worksheet.structuralChanges) {
                     const structural_store = edit_session_registry_ref.current!
