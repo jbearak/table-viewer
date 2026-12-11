@@ -1022,6 +1022,14 @@ export function history_replay_proposal_digest(
                         move.sourceRowIdentity ?? null,
                         move.destinationRowIdentity ?? null,
                     ]),
+                    // Appended only when present, so entries without it
+                    // keep the digest they had before it existed.
+                    ...(write.entry.movedFrom.content === undefined ? [] : [
+                        write.entry.movedFrom.content === null ? null : [
+                            write.entry.movedFrom.content.row,
+                            write.entry.movedFrom.content.col,
+                        ],
+                    ]),
                 ],
                 write.entry.valueEditOrder ?? null,
                 write.entry.formulaReferenceBases ?? null,

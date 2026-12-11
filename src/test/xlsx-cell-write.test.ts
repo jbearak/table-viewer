@@ -1,3 +1,4 @@
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import CFB from 'cfb';
@@ -2569,79 +2570,432 @@ describe('write_xlsx_cell_edits', () => {
         }])).not.toThrow();
     });
 
-    it('refuses a cut whose source cell holds a picture placed in the cell', () => {
+    it('moves a picture placed in a cell with a cut', () => {
         const pictured = patched_basic([[
             '/xl/worksheets/sheet1.xml',
             '<c r="B2"><v>30</v></c>',
-            '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>',
+            '<c r="B2" t="e" vm="1" cm="2"><v>#VALUE!</v></c>',
         ]]);
-        const cut = (from: { row: number; col: number }) => [{
-            sheetIndex: 0,
-            edits: [
-                { row: from.row, col: from.col, value: '' },
-                { row: 2, col: 1, value: '#VALUE!', movedFrom: from },
-            ],
-        }];
-        expect(() => write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 1 })))
-            .toThrow(/B2 on "People" holds a picture/);
-        // Rewriting the cell would drop the picture even when pasted back onto it.
-        expect(() => write_xlsx_workbook_cell_edits(pictured, [{
-            sheetIndex: 0,
-            edits: [{ row: 1, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } }],
-        }])).toThrow(/B2 on "People" holds a picture/);
-        // A cut from another cell still saves, and leaves the picture alone.
-        const other = write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 0 }));
-        expect(part(other, '/xl/worksheets/sheet1.xml')!.toString('utf8')).toContain('<c r="B2" t="e" vm="1">');
-        // Once an earlier cut has pasted over the picture, cutting that cell on is fine.
-        expect(() => write_xlsx_workbook_cell_edits(pictured, [{
-            sheetIndex: 0,
-            edits: [
-                { row: 1, col: 0, value: '' },
-                { row: 1, col: 1, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 1 } },
-                { row: 2, col: 1, value: 'Ada', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 2 } },
-            ],
-        }])).not.toThrow();
+        const sheet = (edits: XlsxCellEdit[], raw = pictured): string => part(
+            write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits }]),
+            '/xl/worksheets/sheet1.xml',
+        )!.toString('utf8');
+        const cell = (xml: string, ref: string): string =>
+            new RegExp(`<c r="${ref}"(?:\\s[^>]*)?(?:/>|>.*?</c>)`).exec(xml)?.[0] ?? '';
+        const B2 = { row: 1, col: 1 };
+        // B2 -> B3: the destination holds the picture, the source is empty.
+        const moved = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 1, value: '#VALUE!', movedFrom: { ...B2, content: B2 } },
+        ]);
+        expect(cell(moved, 'B3')).toMatch(/^<c r="B3"[^>]* t="e" vm="1" cm="2"><v>#VALUE!<\/v><\/c>$/);
+        expect(cell(moved, 'B2')).not.toContain('vm=');
+        expect(moved.match(/vm="1"/g)).toHaveLength(1);
+        // Pasted back onto its own cell, the picture stays.
+        expect(cell(sheet([
+            { row: 1, col: 1, value: '#VALUE!', movedFrom: { ...B2, content: B2 } },
+        ]), 'B2')).toContain('t="e" vm="1" cm="2"><v>#VALUE!</v>');
+        // Chained B2 -> C3 -> D4: the grid hands the chain's origin along.
+        const chained = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 2, value: '', valueEditOrder: 2, movedFrom: { ...B2, order: 1 } },
+            { row: 3, col: 3, value: '#VALUE!', valueEditOrder: 2,
+                movedFrom: { row: 2, col: 2, order: 2, content: B2 } },
+        ]);
+        expect(cell(chained, 'D4')).toContain('t="e" vm="1" cm="2"><v>#VALUE!</v>');
+        expect(chained.match(/vm="1"/g)).toHaveLength(1);
+        // Without the record (changed after the cut, or an older draft), the
+        // destination is written as its text.
+        expect(sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 1, value: 'gone', movedFrom: B2 },
+        ])).not.toContain('vm=');
+        // Content a caller supplies is ignored: only the file's is carried.
+        expect(cell(sheet([{
+            row: 4, col: 4, value: 'x',
+            carried: { name: 'c', attributes: ' t="e" vm="9"', inner: '<v>#N/A</v>' },
+        }]), 'E5')).not.toContain('vm=');
+        // A formula whose result is a picture moves as a formula: Excel
+        // recalculates it, picture included.
+        const image = patched_basic([[
+            '/xl/worksheets/sheet1.xml',
+            '<c r="B2"><v>30</v></c>',
+            '<c r="B2" t="e" vm="1"><f>IMAGE(A2)</f><v>#VALUE!</v></c>',
+        ]]);
+        const formula = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 1, value: '=IMAGE(A2)', movedFrom: { ...B2, content: B2 } },
+        ], image);
+        expect(cell(formula, 'B3')).toMatch(/<f>IMAGE\(A2\)<\/f>/);
+        expect(formula).not.toContain('vm=');
     });
 
-    it('refuses a cut whose source text has formatted runs or a phonetic reading', () => {
+    it('moves a number carrying metadata, whatever its format shows', () => {
+        const numbered = patched_basic([[
+            '/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" vm="2"><v>1.5</v></c>',
+        ]]);
+        const saved = (moved: XlsxCellEdit['movedFrom'], value: string): string => part(
+            write_xlsx_workbook_cell_edits(numbered, [{ sheetIndex: 0, edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value, movedFrom: moved },
+            ] }]),
+            '/xl/worksheets/sheet1.xml',
+        )!.toString('utf8');
+        // The grid shows 1.50; the cut's record is enough.
+        expect(saved({ row: 1, col: 1, content: { row: 1, col: 1 } }, '1.50')).toMatch(/<c r="B3"[^>]* vm="2"><v>1.5<\/v>/);
+        // A move from an older draft matches as a number.
+        expect(saved({ row: 1, col: 1 }, '1.50')).toMatch(/<c r="B3"[^>]* vm="2"><v>1.5<\/v>/);
+        expect(saved({ row: 1, col: 1 }, '7')).not.toContain('vm=');
+        expect(saved({ row: 1, col: 1, content: null }, '1.50')).not.toContain('vm=');
+    });
+
+    it('moves formatted text and phonetic readings with a cut', () => {
         // A2 is shared string 4 ("Alice"); A3 becomes an inline string with a reading.
         const formatted = patched_basic([
             ['/xl/sharedStrings.xml', '<si><t>Alice</t></si>',
                 '<si><r><rPr><strike/></rPr><t>Ali</t></r><r><t>ce</t></r></si>'],
             ['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
-                '<c r="A3" t="inlineStr"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>'],
+                '<c r="A3" t="inlineStr" ph="1"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh>'
+                + '<phoneticPr fontId="1"/></is></c>'],
         ]);
-        const cut = (row: number, value: string) => [{
+        const sheet = (edits: XlsxCellEdit[], raw = formatted): Buffer => write_xlsx_workbook_cell_edits(
+            raw, [{ sheetIndex: 0, edits }],
+        ) as Buffer;
+        const xml = (bytes: Uint8Array): string => part(bytes, '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        const cell = (bytes: Uint8Array, ref: string): string =>
+            new RegExp(`<c r="${ref}"(?:\\s[^>]*)?(?:/>|>.*?</c>)`).exec(xml(bytes))?.[0] ?? '';
+        const cut = (row: number, value: string, content = true): XlsxCellEdit[] => [
+            { row, col: 0, value: '' },
+            { row: 5, col: 4, value, movedFrom: { row, col: 0, ...(content ? { content: { row, col: 0 } } : {}) } },
+        ];
+        // The shared string moves by index, runs and all; the table is untouched.
+        const shared = sheet(cut(1, 'Alice'));
+        expect(cell(shared, 'E6')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        expect(cell(shared, 'A2')).not.toContain('<v>');
+        expect(part(shared, '/xl/sharedStrings.xml')).toEqual(part(formatted, '/xl/sharedStrings.xml'));
+        // The inline string moves verbatim, reading and its display flag included.
+        const inline = sheet(cut(2, 'Bob'));
+        expect(cell(inline, 'E6')).toMatch(
+            / t="inlineStr" ph="1"><is><t>Bob<\/t><rPh sb="0" eb="3"><t>ボブ<\/t><\/rPh><phoneticPr fontId="1"\/><\/is><\/c>$/,
+        );
+        expect(cell(inline, 'A3')).not.toContain('ボブ');
+        // The grid's runs don't matter: the stored string is written.
+        expect(cell(sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 5, col: 4, value: 'Alice', runs: [{ text: 'Ali', style: { bold: true } }, { text: 'ce' }],
+                movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+        ]), 'E6')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        // A Header Row name is written as the name the rename checks used.
+        expect(cell(sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 5, col: 4, value: 'Alice', force_text: true,
+                movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+        ]), 'E6')).toContain('<t xml:space="preserve">Alice</t>');
+        // Pasted back onto its own cell, nothing is lost.
+        expect(cell(sheet([{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } }]), 'A2'))
+            .toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        // A move from a draft saved before the record existed carries the
+        // source's stored value while the text is still what it shows...
+        expect(cell(sheet(cut(1, 'Alice', false)), 'E6')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        // ...and is written as its text once it isn't.
+        expect(cell(sheet(cut(1, 'Alicia', false)), 'E6')).toContain('<t xml:space="preserve">Alicia</t>');
+        // Written over after the cut (`content: null`): its text, even when equal.
+        expect(cell(sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 5, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: null } },
+        ]), 'E6')).toContain('<t xml:space="preserve">Alice</t>');
+        // A source changed since the cut (its text no longer the moved text) isn't carried.
+        expect(cell(sheet(cut(1, 'Bob')), 'E6')).not.toContain('<v>4</v>');
+        // A block cut moving A2:A3 down one row: the grid names each cell's origin.
+        const block = sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 2, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0, order: 1, content: { row: 1, col: 0 } } },
+            { row: 3, col: 0, value: 'Bob', movedFrom: { row: 2, col: 0, order: 1, content: { row: 2, col: 0 } } },
+        ]);
+        expect(cell(block, 'A3')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        expect(cell(block, 'A4')).toContain('<rPh sb="0" eb="3"><t>ボブ</t></rPh>');
+        // Numbers keep the writer's own reading of the text.
+        expect(cell(sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 5, col: 4, value: '30', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },
+        ]), 'E6')).toMatch(/><v>30<\/v><\/c>$/);
+        // Namespace declarations the source's row or cell made come along.
+        const scoped = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr" xmlns:q="urn:q"><is q:k="1"><t>Bob</t></is></c>']]);
+        expect(cell(sheet(cut(2, 'Bob'), scoped), 'E6')).toMatch(
+            / xmlns:q="urn:q" t="inlineStr"><is q:k="1"><t>Bob<\/t><\/is><\/c>$/,
+        );
+    });
+
+    it('clears a cut source holding an empty string, which the grid shows blank', () => {
+        const blank = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr"><is><t></t></is></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(blank, [{
+            sheetIndex: 0,
+            edits: [{ row: 5, col: 4, value: '', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } }],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).not.toMatch(/<c r="A3"[^>]*>\s*<is>/);
+        expect(saved).toMatch(/<c r="E6"[^>]* t="inlineStr"><is><t><\/t><\/is><\/c>/);
+    });
+
+    it('clears cut sources that read as blank: an empty string or only metadata', () => {
+        for (const stored of ['<c r="A3" t="inlineStr"><is/></c>', '<c r="A3" cm="1"/>']) {
+            const blank = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>', stored]]);
+            const saved = part(write_xlsx_workbook_cell_edits(blank, [{
+                sheetIndex: 0,
+                edits: [{ row: 5, col: 4, value: '', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } }],
+            }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+            expect(saved).toMatch(/<c r="A3"\/>|<c r="A3"><\/c>/);
+        }
+    });
+
+    it('writes a moved cell under its own name, so a prefixed source keeps its namespace', () => {
+        const prefixed = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<x:c xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" r="A3" t="s"><x:v>4</x:v></x:c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(prefixed, [{
             sheetIndex: 0,
             edits: [
-                { row, col: 0, value: '' },
-                { row: 5, col: 4, value, movedFrom: { row, col: 0 } },
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Alice', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } },
             ],
-        }];
-        expect(() => write_xlsx_workbook_cell_edits(formatted, cut(1, 'Alice')))
-            .toThrow(/A2 on "People" holds text with formatting or a phonetic reading/);
-        expect(() => write_xlsx_workbook_cell_edits(formatted, cut(2, 'Bob')))
-            .toThrow(/A3 on "People" holds text with formatting or a phonetic reading/);
-        // Rewriting the cell writes the text plain even when pasted back onto it.
-        expect(() => write_xlsx_workbook_cell_edits(formatted, [{
-            sheetIndex: 0,
-            edits: [{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0 } }],
-        }])).toThrow(/A2 on "People" holds text with formatting/);
-        // Plain text moves as before, from the same sheet and string table.
-        const plain = patched_basic([
-            ['/xl/sharedStrings.xml', '<si><t>Alice</t></si>',
-                '<si><r><rPr><strike/></rPr><t>Ali</t></r><r><t>ce</t></r></si>'],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<x:c r="E6"[^>]* xmlns:x="http:\/\/schemas.openxmlformats.org\/spreadsheetml\/2006\/main" t="s"><x:v>4<\/x:v><\/x:c>/);
+    });
+
+    it('binds a moved cell as at its source, whatever the destination row binds', () => {
+        const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+        const rebound = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<worksheet ', `<worksheet xmlns:x="${main}" `],
+            ['/xl/worksheets/sheet1.xml', '<c r="A2" t="s"><v>4</v></c>', '<x:c r="A2" t="s"><x:v>4</x:v></x:c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns:x="urn:vendor" r="3"'],
         ]);
-        expect(() => write_xlsx_workbook_cell_edits(plain, cut(2, 'Bob'))).not.toThrow();
-        // Once an earlier cut has pasted over the formatted text, cutting that cell on is fine.
-        expect(() => write_xlsx_workbook_cell_edits(formatted, [{
+        const saved = part(write_xlsx_workbook_cell_edits(rebound, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 2, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        const moved = /<x:c r="E3"[^>]*>.*?<\/x:c>/.exec(saved)?.[0] ?? '';
+        expect(moved).toContain(` xmlns:x="${main}"`);
+        expect(moved).toContain(' t="s"><x:v>4</x:v></x:c>');
+    });
+
+    it('declares no namespaces on a moved cell from an ordinary workbook', () => {
+        // basic.xlsx was written by Excel: every binding is the same at source
+        // and destination, so the moved cell carries none.
+        const formatted = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr" ph="1"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(formatted, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 1, col: 0, value: '' },
+                { row: 1, col: 4, value: 'Bob', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } },
+                { row: 9, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<c r="E2" t="inlineStr" ph="1"><is>/);
+        expect(saved).toMatch(/<c r="E10" t="s"><v>4<\/v><\/c>/);
+    });
+
+    it('finds the worksheet root past a comment that looks like a tag', () => {
+        const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+        const rebound = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<worksheet ', `<!-- <demo xmlns:x="urn:vendor"> --><worksheet xmlns:x="${main}" `],
+            ['/xl/worksheets/sheet1.xml', '<c r="A2" t="s"><v>4</v></c>', '<x:c r="A2" t="s"><x:v>4</x:v></x:c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns:x="urn:vendor" r="3"'],
+        ]);
+        const saved = part(write_xlsx_workbook_cell_edits(rebound, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 2, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toContain(`<x:c r="E3" xmlns:x="${main}" t="s"><x:v>4</x:v></x:c>`);
+    });
+
+    it('never matches a cleared legacy destination to a stored zero', () => {
+        const zero = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" cm="1"><v>0</v></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(zero, [{
             sheetIndex: 0,
             edits: [
                 { row: 1, col: 1, value: '' },
-                { row: 1, col: 0, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
-                { row: 5, col: 4, value: '30', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 2 } },
+                { row: 2, col: 1, value: '', movedFrom: { row: 1, col: 1 } },
             ],
-        }])).not.toThrow();
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).not.toContain('cm="1"');
+    });
+
+    it('reads namespace declarations attribute by attribute, and from the row holding the cell', () => {
+        const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+        const tricky = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<worksheet ', `<worksheet xmlns:x="${main}" `],
+            // A declaration-shaped string inside another attribute's value.
+            ['/xl/worksheets/sheet1.xml', '<c r="A2" t="s"><v>4</v></c>',
+                `<x:c r="A2" t="s" note=" xmlns:x='urn:wrong'"><x:v>4</x:v></x:c>`],
+        ]);
+        const saved = part(write_xlsx_workbook_cell_edits(tricky, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 2, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).not.toContain('urn:wrong\' t=');
+        expect(saved).toMatch(/<x:c r="E3" t="s"><x:v>4<\/x:v><\/x:c>/);
+        // Two row elements claim row 3; the destination cell lives in the
+        // first, which binds x to a vendor namespace.
+        const doubled = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<worksheet ', `<worksheet xmlns:x="${main}" `],
+            ['/xl/worksheets/sheet1.xml', '<c r="A2" t="s"><v>4</v></c>', '<x:c r="A2" t="s"><x:v>4</x:v></x:c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns:x="urn:vendor" r="3"><c r="E3"><v>1</v></c></row><row r="3"'],
+        ]);
+        const moved = part(write_xlsx_workbook_cell_edits(doubled, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 2, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(moved).toContain(`<x:c r="E3" xmlns:x="${main}" t="s"><x:v>4</x:v></x:c>`);
+    });
+
+    it('keeps formatting the user added to a legacy move', () => {
+        // A draft from before the record: Alice cut to E6, then bolded there.
+        const saved = part(write_xlsx_workbook_cell_edits(readFileSync('src/test/fixtures/basic.xlsx'), [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Alice', runs: [{ text: 'Alice', style: { bold: true } }],
+                    movedFrom: { row: 1, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<c r="E6"[^>]*t="inlineStr"><is><r><rPr>.*<b\/><\/rPr><t xml:space="preserve">Alice<\/t><\/r><\/is><\/c>/);
+    });
+
+    it('carries a legacy move whose runs add no formatting', () => {
+        // Pasted over rich text, the legacy cut picked up explicit plain runs.
+        const stored = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr"><is><t>123</t></is></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(stored, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: '123', runs: [{ text: '123' }], movedFrom: { row: 2, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        // Still the string, not the number 123.
+        expect(saved).toMatch(/<c r="E6"[^>]* t="inlineStr"><is><t>123<\/t><\/is><\/c>/);
+    });
+
+    it('keeps plain runs a legacy move was given on a bold cell, which unbold it', () => {
+        // Style 1 is bold: plain runs there are formatting the user chose.
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Sheet1', body: '<sheetData><row r="1">'
+            + '<c r="A1" t="inlineStr"><is><t>123</t></is></c><c r="B1" s="1"/></row></sheetData>' }] });
+        const saved = part(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '123', runs: [{ text: '123' }], movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<c r="B1" s="1" t="inlineStr"><is><r><rPr>/);
+    });
+
+    it('reads a legacy destination\'s style the way the writer does', () => {
+        // `s="+1"` is style 1 (bold) to the writer; bold runs there add nothing,
+        // so the stored string moves, and stays a string.
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Sheet1', body: '<sheetData><row r="1">'
+            + '<c r="A1" t="inlineStr"><is><t>123</t></is></c><c r="B1" s="+1"/></row></sheetData>' }] });
+        const saved = part(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '123', runs: [{ text: '123', style: { bold: true } }], movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<c r="B1" s="1" t="inlineStr"><is><t>123<\/t><\/is><\/c>/);
+    });
+
+    it('never matches a legacy destination typed as 000 to a stored zero', () => {
+        const zero = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" cm="1"><v>0</v></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(zero, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '000', movedFrom: { row: 1, col: 1 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).not.toContain('cm="1"');
+    });
+
+    it('reads the live inline string and a boolean the way the grid shows them', () => {
+        const commented = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr" ph="1"><!-- <is><t>x</t></is> --><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>']]);
+        const inline = part(write_xlsx_workbook_cell_edits(commented, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Bob', movedFrom: { row: 2, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(inline).toMatch(/<c r="E6"[^>]*><!-- .*--><is><t>Bob<\/t><rPh/);
+        const flagged = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="b" cm="1"><v>1</v></c>']]);
+        const bool = part(write_xlsx_workbook_cell_edits(flagged, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'TRUE', movedFrom: { row: 2, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(bool).toMatch(/<c r="E6"[^>]* t="b" cm="1"><v>1<\/v><\/c>/);
+    });
+
+    it('carries a stored value whose row redeclares the worksheet namespace', () => {
+        const redeclared = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr" ph="1" xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            + '<is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>']]);
+        const saved = part(write_xlsx_workbook_cell_edits(redeclared, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Bob', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toContain('<rPh sb="0" eb="3"><t>ボブ</t></rPh>');
+        expect(saved).toMatch(/<c r="E6"[^>]*ph="1"/);
+    });
+
+    it('never clears a picture into a destination row in another namespace', () => {
+        // Rebinding the cells' (default) namespace on the destination row: the
+        // worksheet scan refuses the save, so nothing is cleared or written.
+        const rebound = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns="urn:vendor" r="3"'],
+        ]);
+        expect(() => write_xlsx_workbook_cell_edits(rebound, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },
+            ],
+        }])).toThrow(/different XML namespace/);
+        // A row declaring some other prefix leaves the cells in SpreadsheetML.
+        const other = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns:x="urn:vendor" r="3"'],
+        ]);
+        const saved = part(write_xlsx_workbook_cell_edits(other, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<row xmlns:x="urn:vendor" r="3"[^>]*>.*<c r="B3"[^>]* t="e" vm="1"><v>#VALUE!<\/v><\/c>/);
     });
 
     it('refuses a cut whose source cell has a link', () => {

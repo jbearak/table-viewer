@@ -1,0 +1,100 @@
+import { describe, expect, it } from 'vitest';
+import { cut_move_origin, without_move_content, type DirtyEntry } from '../webview/use-editing';
+import { rich_text_from_plain } from '../cell-content';
+import { move_provenance_equal, sanitized_wire_dirty_entry } from '../types';
+import { own_pending_row_cells } from '../pending-changes';
+import type { EditableSourceCell } from '../cell-edit-model';
+import { build_source_from_buffer } from '../data-source/from-buffer';
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
+
+const cells: Record<string, EditableSourceCell> = {
+    '1:1': { raw: 'Approved Rejected', richText: { runs: [{ text: 'Approved', style: { strikethrough: true } }, { text: ' Rejected' }] } },
+    '1:2': { raw: 'Budget *draft* v2' },
+    '1:3': { raw: '=1+1' },
+    '1:4': { raw: 42, bold: true },
+    '1:5': { raw: 3, formula: '=1+2' },
+};
+const get_cell = (row: number, col: number): EditableSourceCell | undefined => cells[`${row}:${col}`];
+const from = (col: number) => ({ source_row: 1, source_col: col });
+
+describe('cut_move_origin', () => {
+    it('names a clean source and moves its value as the grid holds it', () => {
+        expect(cut_move_origin(new Map(), from(1), get_cell, 'markdown')).toEqual({
+            content: { row: 1, col: 1 },
+            parsed: { text: 'Approved Rejected', rich: cells['1:1'].richText },
+        });
+        // Literal Markdown characters stay literal.
+        expect(cut_move_origin(new Map(), from(2), get_cell, 'markdown')?.parsed)
+            .toEqual({ text: 'Budget *draft* v2' });
+        // A stored string that reads like a formula stays text.
+        expect(cut_move_origin(new Map(), from(3), get_cell, 'markdown')?.parsed)
+            .toEqual({ text: '=1+1', rich: rich_text_from_plain('=1+1') });
+    });
+
+    it('keeps the clipboard reading for numbers and formulas', () => {
+        expect(cut_move_origin(new Map(), from(4), get_cell, 'markdown')).toEqual({ content: { row: 1, col: 4 } });
+        expect(cut_move_origin(new Map(), from(5), get_cell, 'markdown')).toEqual({ content: { row: 1, col: 5 } });
+        expect(cut_move_origin(new Map(), from(1), get_cell, 'plain')).toEqual({ content: { row: 1, col: 1 } });
+    });
+
+    it('forwards an earlier cut\'s record, and names nothing once the source was written', () => {
+        const forwarded: DirtyEntry = {
+            value: 'Approved Rejected', base: 'x',
+            movedFrom: { row: 9, col: 9, order: 1, content: { row: 9, col: 9 } },
+        };
+        expect(cut_move_origin(new Map([['1:1', forwarded]]), from(1), get_cell, 'markdown'))
+            .toEqual({ content: { row: 9, col: 9 }, parsed: { text: 'Approved Rejected' } });
+        const typed: DirtyEntry = { value: 'typed', base: 'Approved Rejected' };
+        // A pending value moves as the grid holds it, but isn't a stored one.
+        expect(cut_move_origin(new Map([['1:1', typed]]), from(1), get_cell, 'markdown'))
+            .toEqual({ content: null, parsed: { text: 'typed' } });
+        const written_after_cut: DirtyEntry = { ...forwarded, movedFrom: { row: 9, col: 9, order: 1, content: null } };
+        expect(cut_move_origin(new Map([['1:1', written_after_cut]]), from(1), get_cell, 'markdown'))
+            .toEqual({ content: null, parsed: { text: 'Approved Rejected' } });
+        // A blank pending value moves nothing; one an earlier cut left still does.
+        const blank: DirtyEntry = { value: '', base: 'Approved Rejected' };
+        expect(cut_move_origin(new Map([['1:1', blank]]), from(1), get_cell, 'markdown')).toBeUndefined();
+        const blank_moved: DirtyEntry = { ...blank, movedFrom: { row: 9, col: 9, order: 1, content: { row: 9, col: 9 } } };
+        expect(cut_move_origin(new Map([['1:1', blank_moved]]), from(1), get_cell, 'markdown'))
+            .toEqual({ content: { row: 9, col: 9 }, parsed: { text: '' } });
+        // A source in a Pending Row was never saved.
+        expect(cut_move_origin(new Map(), {
+            ...from(1), row_identity: { kind: 'pending', pendingRowId: 'p1' },
+        }, get_cell, 'markdown')).toBeUndefined();
+    });
+});
+
+describe('cut_move_origin on cells as the row loader gives them', () => {
+    it('moves a bold number as the clipboard reads it, and bold text with its runs', async () => {
+        // Style 1 is bold. The loader hands the number over as text '30'.
+        const source = await build_source_from_buffer(build_fixture_xlsx({
+            sheets: [{
+                name: 'Sheet1',
+                body: '<sheetData><row r="1"><c r="A1" s="1"><v>30</v></c>'
+                    + '<c r="B1" s="1" t="inlineStr"><is><t>x</t></is></c></row></sheetData>',
+            }],
+        }), 'bold.xlsx');
+        const row = source.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[];
+        const loaded = (_row: number, col: number): EditableSourceCell | undefined => row[col];
+        expect(cut_move_origin(new Map(), { source_row: 0, source_col: 0 }, loaded, 'markdown'))
+            .toEqual({ content: { row: 0, col: 0 } });
+        expect(cut_move_origin(new Map(), { source_row: 0, source_col: 1 }, loaded, 'markdown')?.parsed)
+            .toMatchObject({ text: 'x', rich: { runs: [{ text: 'x', style: { bold: true } }] } });
+    });
+});
+
+describe('movedFrom.content persistence', () => {
+    const moved = { row: 1, col: 1, order: 3, content: { row: 1, col: 1 } };
+
+    it('survives the wire and draft validators and counts in move equality', () => {
+        expect(sanitized_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: moved })?.movedFrom).toEqual(moved);
+        expect(own_pending_row_cells({ 0: { value: 'a', movedFrom: moved } })[0].movedFrom).toEqual(moved);
+        expect(move_provenance_equal(moved, without_move_content(moved))).toBe(false);
+        expect(without_move_content(moved)).toEqual({ row: 1, col: 1, order: 3, content: null });
+        // Null (written over) survives validation and differs from absent (a legacy move).
+        const cleared = without_move_content(moved);
+        expect(sanitized_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: cleared })?.movedFrom).toEqual(cleared);
+        expect(own_pending_row_cells({ 0: { value: 'a', movedFrom: cleared } })[0].movedFrom).toEqual(cleared);
+        expect(move_provenance_equal(cleared, { row: 1, col: 1, order: 3 })).toBe(false);
+    });
+});

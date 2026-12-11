@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { rich_text_from_plain } from '../cell-content';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { describe, it, expect, afterEach } from 'vitest';
@@ -338,7 +339,8 @@ describe('pending edits affected by file changes', () => {
             base: 'a',
             formattingKnown: true,
             observedBase: { value: 'current file' },
-            movedFrom: { row: 4, col: 3, order: 7 },
+            // Typed over: no longer the value the cut moved.
+            movedFrom: { row: 4, col: 3, order: 7, content: null },
             valueEditOrder: 7,
         });
     });
@@ -924,6 +926,55 @@ describe('use_editing — markdown syntax', () => {
         });
 
         expect(hook_result!.dirty_cells.has('0:0')).toBe(false);
+    });
+
+    it('keeps a cut\'s stored-value record until anything else writes the cell', async () => {
+        const move_rows: (CellData | null)[][] = [[cell('old'), cell('Bob')]];
+        await render_markdown(move_rows);
+        const cut = (): void => {
+            hook_result!.commit_edits([{
+                source_row: 0,
+                source_col: 0,
+                value: 'Bob',
+                editOrder: 7,
+                movedFrom: { source_row: 0, source_col: 1, content: { row: 0, col: 1 } },
+            }], 'Paste');
+        };
+        await act(async () => { cut(); });
+        expect(hook_result!.dirty_cells.get('0:0')?.movedFrom)
+            .toEqual({ row: 0, col: 1, order: 7, content: { row: 0, col: 1 } });
+        // Typing the same text still replaces what the cut moved: the grid's
+        // text can't show a phonetic reading or superscript.
+        await act(async () => { hook_result!.commit_edit(0, 0, 'Bob'); });
+        expect(hook_result!.dirty_cells.get('0:0')?.movedFrom).toEqual({ row: 0, col: 1, order: 7, content: null });
+        // So does any other text; the move itself stays for formula retargeting.
+        await act(async () => { cut(); });
+        await act(async () => { hook_result!.commit_edit(0, 0, 'Alice'); });
+        expect(hook_result!.dirty_cells.get('0:0')).toMatchObject({
+            value: 'Alice',
+            movedFrom: { row: 0, col: 1, order: 7 },
+        });
+        expect(hook_result!.dirty_cells.get('0:0')?.movedFrom?.content).toBeNull();
+    });
+
+    it('keeps a cut\'s own value and kind on a cell that shows the same text', async () => {
+        const move_rows: (CellData | null)[][] = [[cell('=1+1'), cell('=1+1')]];
+        await render_markdown(move_rows);
+        await act(async () => {
+            hook_result!.commit_edits([{
+                source_row: 0,
+                source_col: 0,
+                value: '=1+1',
+                parsed: { text: '=1+1', rich: rich_text_from_plain('=1+1') },
+                editOrder: 7,
+                movedFrom: { source_row: 0, source_col: 1, content: { row: 0, col: 1 } },
+            }], 'Paste');
+        });
+        const entry = hook_result!.dirty_cells.get('0:0');
+        expect(entry?.value).toBe('=1+1');
+        // Explicit plain runs: the moved string stays text, never a formula.
+        expect(entry?.valueRuns).toEqual(rich_text_from_plain('=1+1'));
+        expect(entry?.movedFrom?.content).toEqual({ row: 0, col: 1 });
     });
 
     it('records known plain formatting for an equal-value cut destination', async () => {

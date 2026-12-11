@@ -10,8 +10,10 @@ import {
     type CellArea,
     type ExcelTablePlacement,
     worksheet_content_cells,
-    worksheet_rich_string_cells,
-    worksheet_value_metadata_cells,
+    worksheet_cell_value_sources,
+    worksheet_cell_scopes,
+    type WorksheetCellValueSource,
+    type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
     type XlsxCellEdit,
 } from './xlsx-cell-write';
@@ -57,7 +59,8 @@ import {
     iter_elements,
     iter_elements_markup,
 } from './ooxml-xml';
-import { font_to_style } from './xlsx-rich-text';
+import { font_to_style, parse_xlsx_string_item } from './xlsx-rich-text';
+import { xlsx_runs_require_inline_string } from './xlsx-cell-value';
 import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
@@ -1265,7 +1268,10 @@ export function write_xlsx_workbook_cell_edits(
             || (link_edits?.length ?? 0) > 0
             || (row_changes?.removeRows.length ?? 0) > 0
             || (row_changes?.appendRows.length ?? 0) > 0,
-    );
+    ).map((worksheet) => worksheet.edits.some((edit) => edit.carried !== undefined)
+        // Carried content is read from the file below, never taken from a caller.
+        ? { ...worksheet, edits: worksheet.edits.map(({ carried: _carried, ...edit }) => edit) }
+        : worksheet);
     const structure = options?.structure;
     if (active.length === 0 && structure === undefined) return raw;
     if (structure !== undefined && (options?.formulaWritePlan || options?.formulaDependencies)) {
@@ -1479,6 +1485,7 @@ export function write_xlsx_workbook_cell_edits(
             }
         }
         const content_sources = new Set<string>();
+        const blank_sources = new Set<string>();
         const moves_by_sheet = new Map<number, XlsxFormulaCellMove[]>();
         for (const move of moves) {
             const sheet_moves = moves_by_sheet.get(move.sheetIndex) ?? [];
@@ -1496,42 +1503,144 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             )) content_sources.add(`${sheet_index}:${key}`);
-            // A picture placed in a cell is value metadata the writer can't
-            // move: the cut would leave a bare `#VALUE!` and lose the picture.
-            const pictured = worksheet_value_metadata_cells(
+            // What the file stores at every move source, and at the saved cell
+            // each moved value came from. A move recorded before
+            // `movedFrom.content` existed has no record; its value came from its
+            // own source, so that is read (a chain's origin can't be known).
+            const worksheet = active.find((entry) => entry.sheetIndex === sheet_index);
+            const origin_of = (edit: XlsxCellEdit): { row: number; col: number } | undefined => {
+                if (edit.movedFrom === undefined || edit.movedFrom.content === null) return undefined;
+                return edit.movedFrom.content ?? { row: edit.movedFrom.row, col: edit.movedFrom.col };
+            };
+            const stored = worksheet_cell_value_sources(
                 worksheet_scan_input(content),
-                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+                [
+                    ...sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+                    ...(worksheet?.edits ?? []).flatMap((edit) => {
+                        const origin = origin_of(edit);
+                        return origin === undefined ? [] : [origin];
+                    }),
+                ],
             );
-            // Pasted back onto its own cell, the rewrite still drops the
-            // metadata, so that is refused too. A cell an earlier cut pasted
-            // over no longer holds the picture.
-            const first_paste = new Map<string, number>();
-            for (const move of sheet_moves) {
-                const key = `${move.destinationRow}:${move.destinationColumn}`;
-                first_paste.set(key, Math.min(first_paste.get(key) ?? Infinity, move.order ?? 0));
+            const shared_index = (source: WorksheetCellValueSource): number | undefined => {
+                if (source.type !== 's' || source.value_text === null) return undefined;
+                return /^\s*\d+\s*$/.test(source.value_text) ? Number(source.value_text) : undefined;
+            };
+            const shared_wanted = new Set<number>();
+            for (const source of stored.values()) {
+                const index = shared_index(source);
+                if (index !== undefined) shared_wanted.add(index);
             }
-            // Formatted runs and phonetic readings are lost the same way: the
-            // writer writes the text plain, wherever it lands.
-            const rich = worksheet_rich_string_cells(
-                worksheet_scan_input(content),
-                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
-            );
-            const formatted = new Set(rich.inline);
-            if (rich.shared.size > 0) {
-                const rich_items = rich_shared_string_items(zip, new Set(rich.shared.values()));
-                for (const [key, item] of rich.shared) if (rich_items.has(item)) formatted.add(key);
-            }
+            const shared_texts = shared_wanted.size === 0
+                ? new Map<number, string>()
+                : shared_string_texts(zip, shared_wanted);
+            // The text the grid shows for a stored value, or null for a formula.
+            const shown = (source: WorksheetCellValueSource): string | null => {
+                if (source.formula) return null;
+                if (source.type === 'inlineStr') return source.inline === null ? '' : string_item_text(source.inline);
+                const index = shared_index(source);
+                if (index !== undefined) return shared_texts.get(index) ?? null;
+                return source.value_text ?? '';
+            };
+            // A stored value that reads as blank (an empty string, a cell with
+            // only metadata) is never cleared by the grid when it is cut, since
+            // the cell already shows nothing: the save clears it.
             for (const move of sheet_moves) {
                 const key = `${move.sourceRow}:${move.sourceColumn}`;
-                if (!pictured.has(key) && !formatted.has(key)) continue;
-                if ((first_paste.get(key) ?? Infinity) < (move.order ?? 0)) continue;
-                const cell = `${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
-                    + ` on "${parts[sheet_index]?.name ?? 'this sheet'}"`;
-                throw new Error(pictured.has(key)
-                    ? `Can't save this cut: ${cell} holds a picture or other cell content`
-                        + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.'
-                    : `Can't save this cut: ${cell} holds text with formatting or a phonetic reading`
-                        + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.');
+                const source = stored.get(key);
+                if (source !== undefined && shown(source) === '') blank_sources.add(`${sheet_index}:${key}`);
+            }
+            // A cut carries the stored value, which a rewrite from the grid's
+            // text would lose: a string's runs and phonetic reading, a picture
+            // placed in the cell (`vm`), cell metadata (`cm`). Only while the
+            // moved text is still what that cell shows: an edit made after the
+            // cut (`content: null`), or a source changed since, is written as
+            // its text.
+            const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
+            const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
+            const carried: Array<{ edit: XlsxCellEdit; source: WorksheetCellValueSource }> = [];
+            const legacy_formatted = (worksheet?.edits ?? []).filter((edit) =>
+                edit.movedFrom !== undefined && edit.movedFrom.content === undefined && edit.runs !== undefined);
+            const destinations = legacy_formatted.length === 0
+                ? new Map<string, WorksheetCellValueSource>()
+                : worksheet_cell_value_sources(worksheet_scan_input(content), legacy_formatted);
+            let style_context: StyleWriteContext | undefined;
+            for (const edit of worksheet?.edits ?? []) {
+                const from = origin_of(edit);
+                if (from === undefined) continue;
+                // A move from before the record existed carried plain text, so
+                // runs that format it beyond the destination cell's own font
+                // were added since: the user's to keep. Plain runs (a paste over
+                // rich text leaves them) add nothing, so the stored value moves.
+                if (edit.movedFrom?.content === undefined && edit.runs !== undefined) {
+                    const destination = destinations.get(`${edit.row}:${edit.col}`);
+                    style_context ??= read_style_write_context(zip);
+                    if (xlsx_runs_require_inline_string(
+                        edit.runs,
+                        style_context.cell_font_style(destination?.style ?? 0),
+                    )) continue;
+                }
+                const source = stored.get(`${from.row}:${from.col}`);
+                if (source === undefined) continue;
+                // A formula moves through the formula path: its text is
+                // retargeted and Excel recalculates its result, picture included.
+                if (source.formula) continue;
+                const metadata = source.vm !== null || source.cm !== null || source.ph !== null;
+                // Numbers, dates and booleans keep the writer's own reading:
+                // the destination's style decides how they show. A Header Row
+                // name is written as the name the rename checks used.
+                if (!metadata && source.type !== 's' && source.type !== 'inlineStr') continue;
+                // The grid planned a formula's calculation before Save.
+                if (edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
+                const text = shown(source);
+                if (text === null) continue;
+                const string = source.type === 's' || source.type === 'inlineStr';
+                // A number, date or error with metadata reads in the grid as its
+                // format shows it, not as the stored `<v>`: with the cut's own
+                // record, the record is enough. A move recorded before the
+                // record existed must still match, as a number when it is one.
+                const typed = edit.value.trim().toLowerCase();
+                const matches = lines(text) === lines(edit.value)
+                    || (!string && edit.movedFrom?.content !== undefined)
+                    || (!string && NUMERIC_LITERAL.test(text.trim()) && NUMERIC_LITERAL.test(edit.value.trim())
+                        // `000` is text the writer keeps as typed, not the number 0.
+                        && !/^[+-]?0\d/.test(edit.value.trim())
+                        && Number(text) === Number(edit.value.trim()))
+                    || (source.type === 'b' && (text.trim() === '1' ? typed === 'true' : typed === 'false'));
+                if (!matches) continue;
+                carried.push({ edit, source });
+            }
+            // Written with the source cell's own name. Bindings it or its
+            // payload use are declared on it only where the destination's
+            // scope binds them differently, which in a file Excel, openpyxl or
+            // XlsxWriter wrote is never.
+            const scopes = carried.length === 0
+                ? undefined
+                : worksheet_cell_scopes(worksheet_scan_input(content), carried.map(({ edit }) => edit));
+            for (const { edit, source } of carried) {
+                const scope = scopes?.cells.get(`${edit.row}:${edit.col}`) ?? scopes?.sheet ?? new Map<string, string>();
+                const markup = `<${source.name}>${source.inner}`;
+                const declared = [...source.bindings].filter(([key, binding]) => {
+                    if (scope.get(key) === binding) return false;
+                    if (key === 'xmlns') return /<(?![!?/])[A-Za-z_][\w.-]*[\s/>]/.test(markup);
+                    const prefix = key.slice('xmlns:'.length).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    return new RegExp(`[<\\s/]${prefix}:`).test(markup);
+                }).map(([, binding]) => ` ${binding}`).join('');
+                carried_by_cell.set(`${edit.row}:${edit.col}`, {
+                    name: source.name,
+                    attributes: `${declared}${source.attributes}`,
+                    inner: source.inner,
+                });
+            }
+            if (carried_by_cell.size > 0) {
+                active = active.map((entry) => entry.sheetIndex !== sheet_index ? entry : {
+                    ...entry,
+                    edits: entry.edits.map((edit) => {
+                        const carried = carried_by_cell.get(`${edit.row}:${edit.col}`);
+                        // Carried content is the stored value: never a formula, date or number.
+                        return carried === undefined ? edit : { ...edit, carried, force_text: true, runs: undefined };
+                    }),
+                });
             }
         }
         const destinations_by_operation = new Set(moves.map((move) =>
@@ -1548,6 +1657,17 @@ export function write_xlsx_workbook_cell_edits(
             const source_edit = edits_by_address.get(source_key);
             const source_rewritten_after_move = source_edit?.valueEditOrder !== undefined
                 && source_edit.valueEditOrder > (move.order ?? 0);
+            if (!destination_in_operation && !source_rewritten_after_move && source_edit === undefined
+                && blank_sources.has(source_key)) {
+                const cleared = { row: move.sourceRow, col: move.sourceColumn, value: '' };
+                const sheet = active.find((entry) => entry.sheetIndex === move.sheetIndex);
+                active = sheet === undefined
+                    ? [...active, { sheetIndex: move.sheetIndex, edits: [cleared] }]
+                        .sort((left, right) => left.sheetIndex - right.sheetIndex)
+                    : active.map((entry) => entry === sheet ? { ...entry, edits: [...entry.edits, cleared] } : entry);
+                edits_by_address.set(source_key, cleared);
+                continue;
+            }
             if (!destination_in_operation && !source_rewritten_after_move && (
                 source_edit === undefined ? content_sources.has(source_key) : source_edit.value !== ''
             )) {
@@ -2117,17 +2237,22 @@ function parse_a1_area(ref: string): { first_row: number; last_row: number; firs
     };
 }
 
-/**
- * Which of `items` (0-based shared string indices) hold formatted runs or a
- * phonetic reading. Reads the part the reader reads.
- */
-function rich_shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): Set<number> {
-    const found = new Set<number>();
+const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/** The text of a `<si>` or `<is>` item, as the reader shows it. */
+function string_item_text(inner: string): string {
+    const parsed = parse_xlsx_string_item(inner);
+    return typeof parsed === 'string' ? parsed : parsed.text;
+}
+
+/** The text of each of `items` (0-based shared string indices), as the reader shows it. */
+function shared_string_texts(zip: ZipPackage, items: ReadonlySet<number>): Map<number, string> {
+    const found = new Map<number, string>();
     const xml = read_part_text(zip, '/xl/sharedStrings.xml');
     if (xml === null) return found;
     let index = 0;
     iter_elements(xml, 'si', (_open, inner) => {
-        if (items.has(index) && /<(?:r|rPh)[\s>/]/.test(inner)) found.add(index);
+        if (items.has(index)) found.set(index, string_item_text(inner));
         index += 1;
     });
     return found;

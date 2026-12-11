@@ -2156,6 +2156,12 @@ export interface CsvDirtyEntry {
         readonly order: number;
         readonly rowIdentity?: RowIdentity;
         readonly previous?: readonly CellMoveIntent[];
+        /**
+         * The saved source-row cell whose stored value this value still is:
+         * set by a cut, cleared by any later change to the value. `.xlsx`
+         * Save writes that stored value, runs, reading and picture included.
+         */
+        readonly content?: { readonly row: number; readonly col: number } | null;
     };
     /** Order of the last explicit value edit to this cell. */
     readonly valueEditOrder?: number;
@@ -2401,11 +2407,26 @@ function is_valid_move_provenance(
         && is_valid_value_edit_order(value.order)
         && (value.rowIdentity === undefined
             || sanitized_move_row_identity(value.rowIdentity) !== undefined)
+        && (value.content === undefined || value.content === null
+            || sanitized_move_content(value.content) !== undefined)
         && (
             value.previous === undefined
             || Array.isArray(value.previous)
                 && value.previous.every((move) => sanitized_cell_move_intent(move) !== undefined)
         );
+}
+
+/** A move's `content` cell, validated, or undefined. */
+export function sanitized_move_content(
+    value: unknown,
+): { readonly row: number; readonly col: number } | undefined {
+    if (!is_plain_record(value)
+        || Object.keys(value).some((key) => key !== 'row' && key !== 'col')
+        || !Number.isSafeInteger(value.row) || (value.row as number) < 0 || (value.row as number) >= 1_048_576
+        || !Number.isSafeInteger(value.col) || (value.col as number) < 0 || (value.col as number) >= 16_384) {
+        return undefined;
+    }
+    return { row: value.row as number, col: value.col as number };
 }
 
 function is_valid_value_edit_order(value: unknown): value is number {
@@ -2417,7 +2438,11 @@ export function move_provenance_equal(
     right: CsvDirtyEntry['movedFrom'],
 ): boolean {
     if (left?.row !== right?.row || left?.col !== right?.col || left?.order !== right?.order
-        || JSON.stringify(left?.rowIdentity) !== JSON.stringify(right?.rowIdentity)) return false;
+        || JSON.stringify(left?.rowIdentity) !== JSON.stringify(right?.rowIdentity)
+        || (left?.content === null) !== (right?.content === null)
+        || (left?.content === undefined) !== (right?.content === undefined)
+        || left?.content?.row !== right?.content?.row
+        || left?.content?.col !== right?.content?.col) return false;
     const left_previous = left?.previous ?? [];
     const right_previous = right?.previous ?? [];
     return left_previous.length === right_previous.length && left_previous.every((move, index) => {
@@ -2642,6 +2667,8 @@ export function sanitized_dirty_entry(entry: {
         && (entry.movedFrom.rowIdentity === undefined
             || sanitized_move_row_identity(entry.movedFrom.rowIdentity) !== undefined)
         && previous_moves.every((move) => move !== undefined)
+        && (entry.movedFrom.content === undefined || entry.movedFrom.content === null
+            || sanitized_move_content(entry.movedFrom.content) !== undefined)
         ? {
             row: entry.movedFrom.row as number,
             col: entry.movedFrom.col as number,
@@ -2650,6 +2677,11 @@ export function sanitized_dirty_entry(entry: {
                 rowIdentity: sanitized_move_row_identity(entry.movedFrom.rowIdentity)!,
             }),
             ...(previous_moves.length === 0 ? {} : { previous: previous_moves as CellMoveIntent[] }),
+            ...(entry.movedFrom.content === undefined ? {} : {
+                content: entry.movedFrom.content === null
+                    ? null
+                    : sanitized_move_content(entry.movedFrom.content)!,
+            }),
         }
         : undefined;
     const value_edit_order = is_valid_value_edit_order(entry.valueEditOrder)

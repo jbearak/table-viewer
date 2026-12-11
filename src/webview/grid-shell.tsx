@@ -201,7 +201,9 @@ import { header_tooltip_size, header_tooltip_text } from './header-tooltip';
 import { browserIsOSX } from './glide-data-grid/common/browser-detect.js';
 import { count_lines, editor_cell_text, has_line_break } from './line-breaks';
 import {
+    cut_move_origin,
     use_editing,
+    without_move_content,
     type CellValueEdit,
     type DirtyEntry,
     type HistoryCaptureOptions,
@@ -9913,6 +9915,51 @@ export function GridShell({
 
             const edits: CellValueEdit[] = [];
             const pending_before = pending_store.snapshot();
+            const dirty_before = store.snapshot();
+            // What a cut moves, read before the gesture lands so a block cut
+            // moves every cell at once: the saved cell whose stored value it is,
+            // and that value as the grid holds it (see `cut_move_origin`). Only
+            // while the source still holds what was cut: if it changed between
+            // Cut and Paste, the clipboard's text is what moves.
+            const moved_origin = (
+                identity: RowIdentity | undefined,
+                source: { row: number; col: number } | undefined,
+                text: string,
+            ): ReturnType<typeof cut_move_origin> => {
+                // Only a workbook stores more than its text.
+                if (source === undefined || edit_syntax !== 'markdown') return undefined;
+                let origin: ReturnType<typeof cut_move_origin>;
+                if (identity?.kind === 'pending') {
+                    const cell = stored_pending_rows(pending_before)
+                        .find((row) => row.id === identity.pendingRowId)?.cells[source.col];
+                    const content = cell?.movedFrom?.content ?? null;
+                    // A blank pending cell moves nothing.
+                    origin = cell === undefined
+                        || (content === null && cell.value === '' && cell.valueRuns === undefined) ? undefined : {
+                        content,
+                        ...(xlsx_edit_writes_formula(cell.value, cell.valueRuns?.runs) ? {} : {
+                            parsed: {
+                                text: cell.value,
+                                ...(cell.valueRuns === undefined ? {} : { rich: cell.valueRuns }),
+                            },
+                        }),
+                    };
+                } else {
+                    origin = cut_move_origin(
+                        dirty_before,
+                        {
+                            source_row: source.row,
+                            source_col: source.col,
+                            ...(identity === undefined ? {} : { row_identity: identity }),
+                        },
+                        get_cell_for_source_ref.current,
+                        edit_syntax,
+                    );
+                }
+                const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
+                if (origin?.parsed !== undefined && lines(origin.parsed.text) !== lines(text)) return undefined;
+                return origin;
+            };
             const pending_cell_edits: Array<{
                 pendingRowId: string;
                 sourceColumn: number;
@@ -10011,7 +10058,6 @@ export function GridShell({
                         : value.kind === GridCellKind.Custom && is_rich_text_cell(value)
                             ? value.data.edit_value ?? ''
                             : '';
-                    const parsed = parse_cell_edit(text, edit_syntax);
                     const existing = pending_row.cells[source_column];
                     pending_gesture_order ??= issue_value_edit_order();
                     const moved_source = movedFrom === undefined
@@ -10036,6 +10082,8 @@ export function GridShell({
                                     col: movedFrom[0],
                                 };
                             })();
+                    const origin = moved_origin(movedFromRowIdentity, moved_source, text);
+                    const parsed = origin?.parsed ?? parse_cell_edit(text, edit_syntax);
                     const formula_fields = commit_formula_fields(
                         parsed.text,
                         xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs),
@@ -10048,6 +10096,8 @@ export function GridShell({
                         && parsed.rich === undefined
                         && existing?.link == null
                         && existing?.movedFrom === undefined
+                        // A stored value that shows as blank still moves.
+                        && origin === undefined
                         ? undefined
                         : {
                             value: parsed.text,
@@ -10058,12 +10108,16 @@ export function GridShell({
                             ...(moved_source === undefined
                                 ? existing?.movedFrom === undefined
                                     ? {}
-                                    : { movedFrom: existing.movedFrom }
+                                    // Written over: no longer the cut's stored value.
+                                    : { movedFrom: without_move_content(existing.movedFrom) }
                                 : {
                                 movedFrom: {
                                     row: moved_source.row,
                                     col: moved_source.col,
                                     order: pending_gesture_order,
+                                    // No origin: the moved value isn't a stored one (null, not a
+                                    // pre-`content` move, which Save would try to recover).
+                                    content: origin?.content ?? null,
                                     ...(movedFromRowIdentity === undefined ? {} : {
                                         rowIdentity: movedFromRowIdentity,
                                     }),
@@ -10158,29 +10212,41 @@ export function GridShell({
                             ? {}
                             : { editOrder: explicit_gesture_order }
                     ),
-                    ...(movedFrom === undefined ? {} : {
-                        movedFrom: {
-                            source_row: movedFromRowIdentity === undefined
-                                ? movedFrom[1]
-                                : movedFromRowIdentity.kind === 'source'
-                                    ? movedFromRowIdentity.sourceRow
-                                    : (() => {
-                                        const display = pending_projection
-                                            .display_row_for_identity(movedFromRowIdentity);
-                                        const projected = display === undefined
-                                            ? undefined
-                                            : pending_projection.row_at(display);
-                                        return projected?.kind === 'pending'
-                                            || projected?.kind === 'replacement'
-                                            ? projected.intendedPhysicalRow
-                                            : movedFrom[1];
-                                    })(),
-                            source_col: movedFrom[0],
-                            ...(movedFromRowIdentity === undefined ? {} : {
-                                row_identity: movedFromRowIdentity,
-                            }),
-                        },
-                    }),
+                    ...(movedFrom === undefined ? {} : (() => {
+                        const moved_source_row = movedFromRowIdentity === undefined
+                            ? movedFrom[1]
+                            : movedFromRowIdentity.kind === 'source'
+                                ? movedFromRowIdentity.sourceRow
+                                : (() => {
+                                    const display = pending_projection
+                                        .display_row_for_identity(movedFromRowIdentity);
+                                    const projected = display === undefined
+                                        ? undefined
+                                        : pending_projection.row_at(display);
+                                    return projected?.kind === 'pending'
+                                        || projected?.kind === 'replacement'
+                                        ? projected.intendedPhysicalRow
+                                        : movedFrom[1];
+                                })();
+                        const origin = moved_origin(
+                            movedFromRowIdentity,
+                            { row: moved_source_row, col: movedFrom[0] },
+                            text,
+                        );
+                        return {
+                            movedFrom: {
+                                source_row: moved_source_row,
+                                source_col: movedFrom[0],
+                                ...(movedFromRowIdentity === undefined ? {} : {
+                                    row_identity: movedFromRowIdentity,
+                                }),
+                                // No origin: the moved value isn't a stored one (null, not a
+                                // pre-`content` move, which Save would try to recover).
+                                content: origin?.content ?? null,
+                            },
+                            ...(origin?.parsed === undefined ? {} : { parsed: origin.parsed }),
+                        };
+                    })()),
                 });
 
                 // Auto-grow the row to fit hard line breaks (Shift+Alt+Enter),

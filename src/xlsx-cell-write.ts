@@ -128,6 +128,11 @@ export interface XlsxCellEdit {
         readonly row: number;
         readonly col: number;
         readonly order?: number;
+        /**
+         * The saved cell whose stored value this cell's value still is: set
+         * by the cut, cleared by any later change to the value.
+         */
+        readonly content?: { readonly row: number; readonly col: number } | null;
         readonly previous?: readonly {
             readonly sourceRow: number;
             readonly sourceCol: number;
@@ -137,6 +142,23 @@ export interface XlsxCellEdit {
         }[];
     };
     readonly valueEditOrder?: number;
+    /**
+     * The cut's source cell as the file holds it, written in place of the
+     * value: a string item with its runs and phonetic reading, or a picture
+     * placed in the cell (`vm`), metadata and all. The destination keeps its
+     * own style. Set only by the package writer, from `movedFrom.content`.
+     */
+    readonly carried?: XlsxCarriedCellContent;
+}
+
+/** A cell's value as the file holds it, for a cut to carry. */
+export interface XlsxCarriedCellContent {
+    /** The source `<c>` element's qualified name. */
+    readonly name: string;
+    /** Pre-rendered attributes besides `r` and `s`, from the source cell. */
+    readonly attributes: string;
+    /** The source `<c>` element's inner XML, from the same worksheet part. */
+    readonly inner: string;
 }
 
 /** Strings written to the workbook go inline, so the writer never needs the shared string table. */
@@ -309,6 +331,10 @@ function build_cell_xml(
             ? ''
             : `<${q('v')}>${encode_xml(formula_result)}</${q('v')}>`;
         return `<${q('c')} r="${ref}"${style_attr}><${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
+    }
+    if (edit.carried !== undefined) {
+        const { name, attributes, inner } = edit.carried;
+        return `<${name} r="${ref}"${style_attr}${attributes}>${inner}</${name}>`;
     }
     // A rich edit whose runs still carry styling beyond the cell's own font is
     // written as a rich inline string — checked ahead of the scalar paths
@@ -1536,65 +1562,187 @@ export function worksheet_content_cells(
     return found;
 }
 
+/** A requested cell as the file holds it, for a cut to carry. */
+export interface WorksheetCellValueSource {
+    /** The `<c>` element's qualified name, as written. */
+    readonly name: string;
+    /** The cell's `t`, or null. */
+    readonly type: string | null;
+    /** The cell's `s` style index, or null. */
+    readonly style: number | null;
+    readonly vm: string | null;
+    readonly cm: string | null;
+    readonly ph: string | null;
+    readonly formula: boolean;
+    /**
+     * The `<c>` opening tag's `t`, `vm`, `cm` and `ph` attributes, as written:
+     * what the moved element needs besides its own `r` and `s`.
+     */
+    readonly attributes: string;
+    /**
+     * Every namespace binding in scope at the cell (worksheet, sheetData, row,
+     * cell), keyed `xmlns` or `xmlns:p`, valued as written.
+     */
+    readonly bindings: ReadonlyMap<string, string>;
+    /** Raw inner XML of the whole `<c>` element. */
+    readonly inner: string;
+    /** The raw `<v>` element, or null. */
+    readonly cached: string | null;
+    /** The live `<is>` element's inner XML ('' when self-closing), or null. */
+    readonly inline: string | null;
+    /** The live `<v>` element's decoded text, or null. */
+    readonly value_text: string | null;
+}
+
+const CARRIED_ATTRIBUTE = /^(?:t|vm|cm|ph|xmlns(?::.+)?)$/;
+
 /**
- * Which requested cells carry value metadata (`vm`), such as a picture placed
- * in the cell. The value is only a stand-in like `#VALUE!`; the picture lives
- * in the metadata the attribute points at.
+ * Copy an opening tag's `t`, `vm`, `cm`, `ph` and namespace declarations (or
+ * only the declarations) into `into`, as written. Attributes are read in
+ * order, so text inside another attribute's quoted value is never taken
+ * for one.
  */
-export function worksheet_value_metadata_cells(
-    source: Uint8Array | string,
-    coordinates: Iterable<{ readonly row: number; readonly col: number }>,
-): Set<string> {
-    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
-    const wanted = new Set<string>();
-    for (const { row, col } of coordinates) wanted.add(`${row}:${col}`);
-    const found = new Set<string>();
-    const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    if (!sheet_data || wanted.size === 0) return found;
-    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-        capture_cell: (row, col) => wanted.has(`${row}:${col}`),
-        on_cell: (row, col, cell) => {
-            if (get_attr(opening_tag_text(xml, cell), 'vm') !== null) found.add(`${row}:${col}`);
-        },
-    });
-    return found;
+function carried_attributes(tag: string, into: Map<string, string>, only_namespaces: boolean): void {
+    const attribute = /\s+([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*')/y;
+    attribute.lastIndex = /^<[^\s/>]*/.exec(tag)?.[0].length ?? 0;
+    for (let match = attribute.exec(tag); match !== null; match = attribute.exec(tag)) {
+        const name = match[1];
+        if (!CARRIED_ATTRIBUTE.test(name)) continue;
+        if (only_namespaces && !name.startsWith('xmlns')) continue;
+        into.set(name, `${name}=${match[2]}`);
+    }
+}
+
+/** The opening tag of the document's root element, skipping the prolog. */
+function root_open_tag(xml: Uint8Array, before: number): string {
+    let at = xml.indexOf(0x3c);
+    while (at >= 0 && at < before) {
+        if (xml[at + 1] === 0x3f) {
+            const close = index_of_bytes(xml, '?>', at + 2);
+            if (close < 0) return '';
+            at = xml.indexOf(0x3c, close + 2);
+        } else if (xml[at + 1] === 0x21) {
+            const comment = xml[at + 2] === 0x2d && xml[at + 3] === 0x2d;
+            const close = comment ? index_of_bytes(xml, '-->', at + 4) : xml.indexOf(0x3e, at + 2);
+            if (close < 0) return '';
+            at = xml.indexOf(0x3c, close + 1);
+        } else {
+            // Quote-aware: a `>` may sit inside an attribute value.
+            let quote = 0;
+            for (let i = at + 1; i < before; i += 1) {
+                const byte = xml[i];
+                if (quote !== 0) {
+                    if (byte === quote) quote = 0;
+                } else if (byte === 0x22 || byte === 0x27) {
+                    quote = byte;
+                } else if (byte === 0x3e) {
+                    return utf8_text(xml, at, i + 1);
+                }
+            }
+            return '';
+        }
+    }
+    return '';
+}
+
+/** The namespace bindings the worksheet root and its sheetData declare. */
+function sheet_scope_bindings(xml: Uint8Array, sheet_data: Span): Map<string, string> {
+    const bindings = new Map<string, string>();
+    carried_attributes(root_open_tag(xml, sheet_data.start), bindings, true);
+    carried_attributes(utf8_text(xml, sheet_data.start, sheet_data.inner_start), bindings, true);
+    return bindings;
 }
 
 /**
- * Which requested cells hold text with formatted runs (`<r>`) or a phonetic
- * reading (`<rPh>`), which the writer can't carry: it writes a cell's text
- * plain. Inline strings are answered here; a shared string's index is
- * returned for the caller to look up in the shared strings part.
+ * The namespace bindings in scope where the writer puts each requested cell
+ * (worksheet, sheetData, row), keyed `row:col`: the row element that holds
+ * the cell now, else the last one claiming its row, which is where a new cell
+ * goes. A cell in no existing row has the sheet's own.
  */
-export function worksheet_rich_string_cells(
+export function worksheet_cell_scopes(
+    source: Uint8Array | string,
+    cells: Iterable<{ readonly row: number; readonly col: number }>,
+): { readonly sheet: ReadonlyMap<string, string>; readonly cells: ReadonlyMap<string, ReadonlyMap<string, string>> } {
+    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
+    const sheet_data = scan_worksheet_structure(xml).sheet_data;
+    const scopes = new Map<string, Map<string, string>>();
+    if (!sheet_data) return { sheet: new Map(), cells: scopes };
+    const sheet = sheet_scope_bindings(xml, sheet_data);
+    const wanted = new Set<string>();
+    for (const { row, col } of cells) {
+        wanted.add(`${row}:${col}`);
+    }
+    if (wanted.size === 0) return { sheet, cells: scopes };
+    const existing = new Map<string, Span>();
+    const spans = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        capture_cell: (row, col) => wanted.has(`${row}:${col}`),
+        on_cell: (row, col, cell) => { existing.set(`${row}:${col}`, cell); },
+    });
+    for (const key of wanted) {
+        const row = Number(key.slice(0, key.indexOf(':')));
+        const list = spans.get(row);
+        if (list === undefined || list.length === 0) continue;
+        const cell = existing.get(key);
+        const owner = (cell === undefined ? undefined
+            : list.find((span) => span.start <= cell.start && cell.end <= span.end)) ?? list[list.length - 1];
+        const scope = new Map(sheet);
+        carried_attributes(opening_tag_text(xml, owner), scope, true);
+        scopes.set(key, scope);
+    }
+    return { sheet, cells: scopes };
+}
+
+/** Each requested cell's {@link WorksheetCellValueSource}, keyed `row:col`. */
+export function worksheet_cell_value_sources(
     source: Uint8Array | string,
     coordinates: Iterable<{ readonly row: number; readonly col: number }>,
-): { readonly inline: Set<string>; readonly shared: Map<string, number> } {
+): Map<string, WorksheetCellValueSource> {
     const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
     const wanted = new Set<string>();
     for (const { row, col } of coordinates) wanted.add(`${row}:${col}`);
-    const inline = new Set<string>();
-    const shared = new Map<string, number>();
+    const found = new Map<string, WorksheetCellValueSource>();
     const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    if (!sheet_data || wanted.size === 0) return { inline, shared };
-    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+    if (!sheet_data || wanted.size === 0) return found;
+    const text = (start: number, end: number): string =>
+        Buffer.from(xml.subarray(start, end)).toString('utf8');
+    const cells: Array<{ row: number; col: number; cell: Span }> = [];
+    const rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         capture_cell: (row, col) => wanted.has(`${row}:${col}`),
-        on_cell: (row, col, cell) => {
-            const key = `${row}:${col}`;
-            const type = get_attr(opening_tag_text(xml, cell), 't');
-            if (type === 'inlineStr') {
-                const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
-                if (is !== null && (find_first_element(xml, 'r', is.inner_start, is.inner_end) !== null
-                    || find_first_element(xml, 'rPh', is.inner_start, is.inner_end) !== null)) inline.add(key);
-            } else if (type === 's') {
-                const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
-                if (v === null) return;
-                const text = decode_xml(Buffer.from(xml.subarray(v.inner_start, v.inner_end)).toString('utf8')).trim();
-                if (/^\d+$/.test(text)) shared.set(key, Number(text));
-            }
-        },
+        on_cell: (row, col, cell) => { cells.push({ row, col, cell }); },
     });
-    return { inline, shared };
+    const inherited = sheet_scope_bindings(xml, sheet_data);
+    for (const { row, col, cell } of cells) {
+        const open = opening_tag_text(xml, cell);
+        const bindings = new Map<string, string>(inherited);
+        for (const span of rows.get(row) ?? []) {
+            if (span.start <= cell.start && cell.end <= span.end) {
+                carried_attributes(opening_tag_text(xml, span), bindings, true);
+            }
+        }
+        carried_attributes(open, bindings, true);
+        const own = new Map<string, string>();
+        carried_attributes(open, own, false);
+        for (const key of [...own.keys()]) if (key.startsWith('xmlns')) own.delete(key);
+        const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+        const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
+        found.set(`${row}:${col}`, {
+            inline: is === null ? null : text(is.inner_start, is.inner_end),
+            value_text: v === null ? null : decode_xml(text(v.inner_start, v.inner_end)),
+            name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
+            type: get_attr(open, 't'),
+            // Read as the writer reads it when it keeps the cell's style.
+            style: existing_style(open),
+            vm: get_attr(open, 'vm'),
+            cm: get_attr(open, 'cm'),
+            ph: get_attr(open, 'ph'),
+            formula: find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+            attributes: [...own.values()].map((attribute) => ` ${attribute}`).join(''),
+            bindings,
+            inner: text(cell.inner_start, cell.inner_end),
+            cached: v === null ? null : text(v.start, v.end),
+        });
+    }
+    return found;
 }
 
 /** One pending splice: replace `[start, end)` with `text`. */
