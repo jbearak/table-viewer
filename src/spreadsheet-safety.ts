@@ -69,6 +69,13 @@ export interface WorkbookBudget {
     collected_3d_references: number;
     /** The ranges among `collected_3d_references`. */
     collected_3d_ranges: number;
+    /**
+     * Structured references among the charged totals. The formula graph keeps
+     * one only while its sheet's Header Row is on, so pruning 3D records
+     * leaves room for none of them.
+     */
+    structured_references: number;
+    structured_ranges: number;
 }
 
 export class FileSizeLimitExceededError extends Error {
@@ -92,6 +99,8 @@ export function create_workbook_budget(): WorkbookBudget {
         total_merged_cells: 0,
         collected_3d_references: 0,
         collected_3d_ranges: 0,
+        structured_references: 0,
+        structured_ranges: 0,
     };
 }
 

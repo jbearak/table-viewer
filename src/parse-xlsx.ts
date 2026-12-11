@@ -1121,7 +1121,11 @@ function parse_worksheet_core(
                                 structured_formula_name_indices.set(reference.columnName, name_index);
                             }
                             assert_safe_formula_references(budget, 1);
-                            if (!reference.intersection) assert_safe_formula_ranges(budget, 1);
+                            budget.structured_references += 1;
+                            if (!reference.intersection) {
+                                assert_safe_formula_ranges(budget, 1);
+                                budget.structured_ranges += 1;
+                            }
                             packed_structured_formula_references.push(
                                 row,
                                 col,
