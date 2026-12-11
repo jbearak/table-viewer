@@ -1,8 +1,8 @@
 // Saving a CSV/TSV writes untouched rows back from their parsed text, so a
 // file whose bytes don't survive that round trip is refused rather than
-// silently rewritten: quotes outside standard quoting (often a file separated
-// by semicolons), and seven-bit ISO-2022-JP text. A UTF-8 byte-order mark is
-// kept.
+// silently rewritten: text after a closing quote, an Excel `sep=` line naming
+// another separator, and seven-bit ISO-2022-JP text. A UTF-8 byte-order mark
+// is kept.
 import { describe, expect, it } from 'vitest';
 import { build_csv_source, plan_csv_save, type SavePlanInput } from '../viewer-controller';
 
@@ -32,62 +32,63 @@ const text_of = (result: { written: Uint8Array } | { refused: string }): string 
     return decoder.decode(result.written);
 };
 
-const QUOTES_REFUSED = { refused: expect.stringContaining('quote marks outside standard CSV quoting') };
+const QUOTES_REFUSED = { refused: expect.stringContaining('a field has text after its closing quote') };
 
-describe('saving a delimited file with quotes outside standard quoting', () => {
-    it('refuses a semicolon-separated CSV with quoted fields', async () => {
-        // Read with commas, `"Smith; John";Paris;1` has text after its closing
-        // quote and `Doe, Jane;"Lyon; FR";2` a quote after a semicolon; both
-        // would be respelled, merging fields for semicolon readers.
-        const csv = 'name;city;qty\n"Smith; John";Paris;1\nDoe, Jane;"Lyon; FR";2\nplain;Nice;3\n';
-        expect(await attempt(encoder.encode(csv), '/tmp/r.csv', { '2:0': 'plain;Nice;4' }))
-            .toEqual(QUOTES_REFUSED);
-    });
-
-    it('refuses a quote after a semicolon alone, as in a `sep=;` export', async () => {
-        const csv = 'sep=;\nAccount;Note\nA;Reviewed\nB;"Agreed; send to payroll"\n';
-        expect(await attempt(encoder.encode(csv), '/tmp/r.csv', { '1:0': 'A;Approved' }))
-            .toEqual(QUOTES_REFUSED);
-    });
-
-    it('refuses text after a closing quote in a TSV', async () => {
+describe('saving a delimited file with text after a closing quote', () => {
+    it('refuses a TSV whose field starts with a quoted word', async () => {
+        // Read as `Hello she said`; a save would drop the quotes from row 0.
         const tsv = 'id\ttext\n1\t"Hello" she said\n2\tplain\n';
         expect(await attempt(encoder.encode(tsv), '/tmp/r.tsv', { '1:1': 'edited' }))
             .toEqual(QUOTES_REFUSED);
     });
 
-    it('sees an irregular quote past the displayed row limit', async () => {
-        const csv = `id\n${'1\n'.repeat(5)}a;"b"\n`;
+    it('refuses a semicolon-separated CSV whose first field is quoted', async () => {
+        const csv = 'name;city;qty\n"Smith; John";Paris;1\nplain;Nice;3\n';
+        expect(await attempt(encoder.encode(csv), '/tmp/r.csv', { '1:0': 'plain;Nice;4' }))
+            .toEqual(QUOTES_REFUSED);
+    });
+
+    it('sees it past the displayed row limit', async () => {
+        const csv = `id\n${'1\n'.repeat(5)}"a"b\n`;
         const source = await build_csv_source(encoder.encode(csv), '/tmp/r.csv', 2);
-        expect(source.hasIrregularQuote).toBe(true);
+        expect(source.textAfterClosingQuote).toBe(true);
     });
 
     it('still saves a quote after other text, and JSON in a TSV field', async () => {
         expect(text_of(await attempt(encoder.encode('id,size\n1,12" ruler\n'), '/tmp/r.csv', { '0:0': '2' })))
             .toBe('id,size\n2,"12"" ruler"\n');
-        expect(text_of(await attempt(encoder.encode('id\tjson\n1\t{"a":1,"b":2}\n'), '/tmp/r.tsv', { '0:0': '2' })))
-            .toBe('id\tjson\n2\t"{""a"":1,""b"":2}"\n');
-        // JSON whose values end in a separator: the quote after it closes a
-        // JSON string rather than opening a semicolon-separated field.
-        for (const json of ['{"text":"done;"}', '{"a":"x;","b":"y|"}', '["a;","b"]']) {
-            const source = await build_csv_source(encoder.encode(`id\tjson\n1\t${json}\n`), '/tmp/r.tsv');
-            expect(source.hasIrregularQuote, json).toBe(false);
+        for (const json of ['{"a":1,"b":2}', '{"text":"done;"}', '["a;",";b"]']) {
+            expect(text_of(await attempt(encoder.encode(`id\tjson\n1\t${json}\n`), '/tmp/r.tsv', { '0:0': '2' })), json)
+                .toBe(`id\tjson\n2\t"${json.replace(/"/g, '""')}"\n`);
         }
     });
 
-    it('refuses a quoted semicolon field with escaped quotes or at the end of the file', async () => {
-        for (const csv of ['id\nA;"say ""hi""";b\n', 'id\nA;"x; y"']) {
-            expect((await build_csv_source(encoder.encode(csv), '/tmp/r.csv')).hasIrregularQuote, csv).toBe(true);
-        }
-    });
-
-    it('saves a typed quote after a semicolon, and saves again after reopening', async () => {
-        const first = await attempt(encoder.encode('id,note\n1,x\n'), '/tmp/r.csv', { '0:1': 'a;"b"' });
-        expect(text_of(first)).toBe('id,note\n1,"a;""b"""\n');
+    it('saves a typed quoted word, and saves again after reopening', async () => {
+        const first = await attempt(encoder.encode('id,note\n1,x\n'), '/tmp/r.csv', { '0:1': '"Hello" she said' });
+        expect(text_of(first)).toBe('id,note\n1,"""Hello"" she said"\n');
         const reopened = (first as { written: Uint8Array }).written;
-        expect((await build_csv_source(reopened, '/tmp/r.csv')).hasIrregularQuote).toBe(false);
+        expect((await build_csv_source(reopened, '/tmp/r.csv')).textAfterClosingQuote).toBe(false);
         expect(text_of(await attempt(reopened, '/tmp/r.csv', { '0:0': '2' })))
-            .toBe('id,note\n2,"a;""b"""\n');
+            .toBe('id,note\n2,"""Hello"" she said"\n');
+    });
+});
+
+describe('saving a delimited file whose first line declares another separator', () => {
+    it('refuses an Excel `sep=;` CSV, with or without a byte-order mark', async () => {
+        const csv = 'sep=;\nAccount;Note\nA;Reviewed\nB;"Agreed; send to payroll"\n';
+        for (const bytes of [encoder.encode(csv), Uint8Array.from([0xef, 0xbb, 0xbf, ...encoder.encode(csv)])]) {
+            expect(await attempt(bytes, '/tmp/r.csv', { '1:0': 'A;Approved' }))
+                .toEqual({ refused: expect.stringContaining('its first line says it is separated by ";"') });
+        }
+        expect(await attempt(encoder.encode('sep=,\r\na,b\r\n1,2\r\n'), '/tmp/r.tsv', { '0:0': 'x' }))
+            .toEqual({ refused: expect.stringContaining('separated by ","') });
+    });
+
+    it('still saves a file whose `sep=` line names its own delimiter', async () => {
+        expect(text_of(await attempt(encoder.encode('sep=,\na,b\n1,2\n'), '/tmp/r.csv', { '1:0': '3' })))
+            .toBe('sep=,\na,b\n3,2\n');
+        expect(text_of(await attempt(encoder.encode('sep=\t\na\tb\n1\t2\n'), '/tmp/r.tsv', { '1:0': '3' })))
+            .toBe('sep=\t\na\tb\n3\t2\n');
     });
 });
 

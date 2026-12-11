@@ -2585,6 +2585,13 @@ type CsvTextEncoder = Pick<TextEncoder, 'encode'>;
 
 const UTF8_BOM_BYTES = new Uint8Array([0xef, 0xbb, 0xbf]);
 
+/** The separator an Excel `sep=X` first line declares, after any UTF-8 BOM. */
+function declared_csv_separator(bytes: Uint8Array): string | undefined {
+    const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+    const head = Buffer.from(bytes.subarray(start, start + 8)).toString('latin1');
+    return /^sep=([^\r\n])(?:\r|\n|$)/i.exec(head)?.[1];
+}
+
 function concatenate_csv_chunks(chunks: readonly Uint8Array[]): Uint8Array {
     if (chunks.length === 0) return new Uint8Array();
     if (chunks.length === 1) return chunks[0];
@@ -2647,18 +2654,27 @@ export function plan_csv_save(
             + 'Table Viewer saves only UTF-8. The file was left unchanged.',
         );
     }
-    // Untouched rows are written back from their parsed text with standard
-    // quoting, so a quote outside it would be respelled: `"Hello" she said`
-    // loses its quotes, and in a semicolon-separated file (read here with
-    // commas) a quoted `"Lyon; FR"` is wrapped into its neighbours' field,
-    // merging columns for every program that reads it with semicolons.
-    if (src instanceof CsvDataSource && src.hasIrregularQuote) {
+    // A closing quote followed by more text (`"Hello" she said`) is read as
+    // one field without its quotes, and untouched rows are written back from
+    // that parsed text, so the save would drop the quotes from rows nobody
+    // edited.
+    if (src instanceof CsvDataSource && src.textAfterClosingQuote) {
         throw new Error(
-            'Cannot save this file: it has quote marks outside standard CSV quoting '
-            + '(text after a closing quote, or a quoted field after a semicolon or another '
-            + 'separator), and saving would rewrite rows you didn\'t edit. A file '
-            + 'separated by semicolons often looks like this. The file was left unchanged.',
+            'Cannot save this file: a field has text after its closing quote, and saving '
+            + 'would rewrite rows you didn\'t edit. The file was left unchanged.',
         );
+    }
+    // Excel's `sep=;` first line names the separator. Saving re-quotes every
+    // record for the delimiter Table Viewer chose, which wraps a quoted
+    // `"a; b"` into its neighbours' field and merges columns for Excel.
+    if (src instanceof CsvDataSource) {
+        const declared = declared_csv_separator(src.file_bytes());
+        if (declared !== undefined && declared !== get_delimiter(input.file_path)) {
+            throw new Error(
+                `Cannot save this file: its first line says it is separated by "${declared}", `
+                + 'and Table Viewer would rewrite it with a different separator. The file was left unchanged.',
+            );
+        }
     }
     // A field whose opening quote never closes runs to the end of the file.
     // The header line and untouched rows are written back from their parsed

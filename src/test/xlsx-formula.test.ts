@@ -147,6 +147,9 @@ describe('translate_a1_formula', () => {
         expect(translate_a1_formula('\\FY2024+A2', 1, 0)).toBe('\\FY2024+A3');
         const decomposed = 'Cou\u0302t2024';
         expect(translate_a1_formula(`${decomposed}+A2`, 1, 0)).toBe(`${decomposed}+A3`);
+        // A combining mark outside the BMP is one character, not two halves.
+        const astral = 'Cost\u{1D185}T2024';
+        expect(translate_a1_formula(`${astral}+A2`, 1, 0)).toBe(`${astral}+A3`);
     });
 
     it('moves relative whole-column and whole-row references', () => {

@@ -4,10 +4,6 @@ const QUOTE = 0x22;  // "
 const LF = 0x0a;     // \n
 const CR = 0x0d;     // \r
 const COMMA = 0x2c;  // ,
-/** Separators other delimited files use (a tab only matters in a CSV: a
- *  quote after the delimiter itself starts a field). A comma is left out:
- *  JSON in a TSV field (`{"a":1,"b":2}`) holds `,"` without being a CSV. */
-const FOREIGN_SEPARATORS = new Set([0x3b /* ; */, 0x7c /* | */, 0x09 /* tab */]);
 
 export interface LineIndex {
     rowCount: number;
@@ -31,17 +27,12 @@ export interface LineIndex {
      */
     endsInsideQuotedField: boolean;
     /**
-     * True when some `"` sits outside RFC 4180 quoting in a way a save would
-     * change for other readers: a closing quote followed by more text before
-     * the delimiter or line end (`"Hello" she said`), or a whole quoted
-     * field under another file type's separator inside an unquoted field
-     * (`a;"b; c";d` read with commas). A save writes fields back with standard quoting, so
-     * rows nobody edited would change: `"Hello" she said` loses its quotes,
-     * and a semicolon-separated file has its fields merged. A quote after
-     * other text (`12" ruler`) is respelled `"12"" ruler"`, which CSV readers
-     * read the same, so it doesn't count.
+     * True when a quoted field's closing quote is followed by more text before
+     * the delimiter or line end (`"Hello" she said`). The parsers read that as
+     * one field without its quotes (`Hello she said`), and a save writes the
+     * field back that way, changing a row nobody edited.
      */
-    hasIrregularQuote: boolean;
+    textAfterClosingQuote: boolean;
 }
 
 /**
@@ -90,15 +81,12 @@ export function build_line_index(
     let field_start = true;
     // A quoted field just closed: only a delimiter or a line end may follow.
     let after_close = false;
-    let irregular_quote = false;
-    // The other file type's separator byte when a quote right after it may
-    // open a quoted field under that separator; -1 otherwise.
-    let foreign_separator = -1;
+    let text_after_close = false;
     for (let i = 0; i < buf.length; i++) {
         const b = buf[i];
         if (after_close) {
             after_close = false;
-            if (b !== delimiter && b !== LF && b !== CR) irregular_quote = true;
+            if (b !== delimiter && b !== LF && b !== CR) text_after_close = true;
         }
         if (in_quotes) {
             if (b === QUOTE) {
@@ -113,30 +101,6 @@ export function build_line_index(
         }
         if (b === QUOTE && field_start) {
             in_quotes = true;
-            field_start = false;
-            foreign_separator = -1;
-            continue;
-        }
-        // A whole quoted field under another separator, inside an unquoted
-        // field: `a;"b; c";d` read with commas. It must open right after the
-        // separator and close right before it or the line end, so JSON in a
-        // TSV field (`{"a":"x;","b":1}`) and a quote after other text
-        // (`12" ruler`) are left alone.
-        if (b === QUOTE && foreign_separator !== -1) {
-            if (i + 1 < buf.length && buf[i + 1] === QUOTE) {
-                i++; // an escaped quote inside the candidate field
-            } else {
-                const next = buf[i + 1];
-                if (next === undefined || next === foreign_separator || next === LF || next === CR) {
-                    irregular_quote = true;
-                }
-                foreign_separator = -1;
-            }
-            field_start = false;
-            continue;
-        }
-        if (b === QUOTE && FOREIGN_SEPARATORS.has(buf[i - 1])) {
-            foreign_separator = buf[i - 1];
             field_start = false;
             continue;
         }
@@ -159,7 +123,6 @@ export function build_line_index(
             }
             i = next - 1;
             field_start = true;
-            foreign_separator = -1;
             continue;
         }
         field_start = false;
@@ -186,7 +149,7 @@ export function build_line_index(
         endOffsetOf: (r) => (r + 1 < row_count ? arr[retained(r + 1, arr.length)] : buf.length),
         fieldCountOf: (r) => counts[retained(r, counts.length)],
         endsInsideQuotedField: in_quotes,
-        hasIrregularQuote: irregular_quote,
+        textAfterClosingQuote: text_after_close,
     };
 }
 

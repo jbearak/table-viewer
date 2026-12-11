@@ -141,6 +141,24 @@ function identifier_character(char: string | undefined): boolean {
     return char !== undefined && /[\p{L}\p{M}\p{N}_.\\]/u.test(char);
 }
 
+/** The whole character ending just before `index`, so a mark outside the
+ *  BMP (U+1D185) is tested as one character, not a lone surrogate. */
+function code_point_before(text: string, index: number): string | undefined {
+    if (index <= 0) return undefined;
+    const low = text.charCodeAt(index - 1);
+    const start = index >= 2 && low >= 0xdc00 && low <= 0xdfff
+        && text.charCodeAt(index - 2) >= 0xd800 && text.charCodeAt(index - 2) <= 0xdbff
+        ? index - 2
+        : index - 1;
+    return text.slice(start, index);
+}
+
+/** The whole character starting at `index`. */
+function code_point_at(text: string, index: number): string | undefined {
+    const code_point = text.codePointAt(index);
+    return code_point === undefined ? undefined : String.fromCodePoint(code_point);
+}
+
 export interface A1FormulaReference {
     /** Absent for an unqualified reference to the formula's own worksheet. */
     readonly sheetName?: string;
@@ -1875,7 +1893,7 @@ export function translate_a1_formula(
             index = span_end;
             continue;
         }
-        if (identifier_character(formula[index - 1])) {
+        if (identifier_character(code_point_before(formula, index))) {
             out += char;
             index += 1;
             continue;
@@ -1949,7 +1967,7 @@ export function translate_a1_formula(
             index += 1;
             continue;
         }
-        const next = formula[index + match[0].length];
+        const next = code_point_at(formula, index + match[0].length);
         const source_column = column_index(match[2]);
         const source_row = Number(match[4]);
         if (
