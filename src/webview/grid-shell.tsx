@@ -9933,7 +9933,9 @@ export function GridShell({
                     const cell = stored_pending_rows(pending_before)
                         .find((row) => row.id === identity.pendingRowId)?.cells[source.col];
                     const content = cell?.movedFrom?.content ?? null;
-                    origin = cell === undefined ? undefined : {
+                    // A blank pending cell moves nothing.
+                    origin = cell === undefined
+                        || (content === null && cell.value === '' && cell.valueRuns === undefined) ? undefined : {
                         content,
                         ...(xlsx_edit_writes_formula(cell.value, cell.valueRuns?.runs) ? {} : {
                             parsed: {

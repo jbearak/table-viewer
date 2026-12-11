@@ -288,6 +288,8 @@ export function cut_move_origin(
         // A pending value moves as the grid holds it, runs included; it is a
         // stored value only while an earlier cut's record says so.
         const content = source.movedFrom?.content ?? null;
+        // A blank pending value moves nothing.
+        if (content === null && source.value === '' && source.valueRuns === undefined) return undefined;
         // A formula moves as the text the clipboard holds, as any cut does.
         if (xlsx_edit_writes_formula(source.value, source.valueRuns?.runs)) {
             return content === null ? undefined : { content };
