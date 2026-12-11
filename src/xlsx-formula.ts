@@ -49,6 +49,57 @@ export function is_xlsx_formula_text(value: string): boolean {
     return value.startsWith('=') && value.length > 1;
 }
 
+/**
+ * Whether a formula body (without its `=`) has every string, quoted sheet
+ * name, and bracket closed, and every `(` and `{` closed in order. Excel
+ * can't load an `<f>` that fails this: it offers to repair the file and drops
+ * the formula. This is only a lexical check, so it passes text that a full
+ * parser would reject (`1 +* 2`), but it never rejects a formula Excel wrote.
+ */
+export function formula_delimiters_balanced(body: string): boolean {
+    const open: string[] = [];
+    let index = 0;
+    while (index < body.length) {
+        const char = body[index]!;
+        if (char === '"' || char === "'") {
+            let end = index + 1;
+            for (;;) {
+                if (end >= body.length) return false;
+                if (body[end] !== char) end += 1;
+                else if (body[end + 1] === char) end += 2;
+                else break;
+            }
+            index = end + 1;
+            continue;
+        }
+        if (char === '[') {
+            // Brackets nest inside structured references (`Table1[[#Data],[A]]`),
+            // and `'` escapes the next bracket character inside them.
+            let depth = 0;
+            let end = index;
+            for (;;) {
+                if (end >= body.length) return false;
+                const current = body[end]!;
+                if (current === "'" && end + 1 < body.length && /[\[\]#'@]/.test(body[end + 1]!)) {
+                    end += 2;
+                    continue;
+                }
+                if (current === '[') depth += 1;
+                else if (current === ']' && --depth === 0) break;
+                end += 1;
+            }
+            index = end + 1;
+            continue;
+        }
+        if (char === '(' || char === '{') open.push(char);
+        else if (char === ')' && open.pop() !== '(') return false;
+        else if (char === '}' && open.pop() !== '{') return false;
+        else if (char === ']') return false;
+        index += 1;
+    }
+    return open.length === 0;
+}
+
 function column_index(letters: string): number {
     let index = 0;
     for (const char of letters.toUpperCase()) {
@@ -1851,6 +1902,20 @@ export function translate_a1_formula(
             continue;
         }
 
+        // An unquoted worksheet name that looks like a cell (`Q1!A2`,
+        // `FY2024!B3`, `Q1:Q4!B2`) names a sheet, which never moves. Right
+        // after a `!` it is a cell, as in `Q1!A1:Q1!B2`.
+        const sheet_end = formula[index - 1] === '!' ? undefined : unquoted_3d_prefix_at(formula, index)?.end
+            ?? (() => {
+                const prefix = sheet_prefix_at(formula, index).prefix;
+                return prefix === undefined ? undefined : index + prefix.length;
+            })();
+        if (sheet_end !== undefined) {
+            out += formula.slice(index, sheet_end);
+            index = sheet_end;
+            continue;
+        }
+
         const column_range = formula.slice(index).match(
             /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})/,
         );
@@ -1858,6 +1923,7 @@ export function translate_a1_formula(
             column_range
             && !identifier_character(formula[index + column_range[0].length])
             && formula[index + column_range[0].length] !== '$'
+            && formula[index + column_range[0].length] !== '!'
         ) {
             const first = column_index(column_range[2]);
             const last = column_index(column_range[4]);
@@ -1881,6 +1947,7 @@ export function translate_a1_formula(
             row_range
             && !identifier_character(formula[index + row_range[0].length])
             && formula[index + row_range[0].length] !== '$'
+            && formula[index + row_range[0].length] !== '!'
         ) {
             const first = Number(row_range[2]);
             const last = Number(row_range[4]);
@@ -1913,6 +1980,7 @@ export function translate_a1_formula(
             || identifier_character(next)
             || next === '('
             || next === '$'
+            || next === '!'
         ) {
             out += char;
             index += 1;

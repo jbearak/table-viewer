@@ -595,6 +595,44 @@ describe('parts not encoded as UTF-8', () => {
         expect(write).toThrow(/xl\/worksheets\/sheet1\.xml is not valid UTF-8/);
     });
 
+    it('checks a cut against defined names as a row insert in the same save shifts them', () => {
+        // `Here` names A2. A row inserted above it moves the name to A3,
+        // and cut coordinates are post-insert ones.
+        const raw = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData>${ROWS}</sheetData>` }],
+            definedNames: '<definedName name="Here">S!$A$2</definedName>',
+        });
+        const inserted = insert_rows(source_row_layout(1, 1), { kind: 'source', sourceRow: 1 } as never, 'before', ['p1' as never]);
+        if (!inserted.ok) throw new Error('layout');
+        const write = (source_row: number): Uint8Array => write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: source_row, col: 0, value: '' },
+                { row: source_row, col: 2, value: '2', movedFrom: { row: source_row, col: 0 } },
+            ],
+        }], {
+            structure: {
+                anchors: [{
+                    target: { sheetIndex: 0, sheetName: 'S' } as never,
+                    name: 'S',
+                    bodyStart: 1,
+                    sourceRowCount: 2,
+                    sourceColumnCount: 2,
+                    changes: { appendedRows: [], tailRemovals: [], rowLayout: inserted.layout } as never,
+                }],
+                worksheets: [{
+                    sheetIndex: 0,
+                    layout: { bodyStart: 1, rowLayout: inserted.layout, columnLayout: source_column_layout(2) },
+                    insertedRowFormats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
+                    appendedRowFormats: [],
+                    insertedColumnFormats: new Map(),
+                }],
+            },
+        });
+        expect(part_text(write(1), '/xl/workbook.xml')).toContain('<definedName name="Here">S!$A$3</definedName>');
+        expect(() => write(2)).toThrow(/defined name "Here" refers to cells it moves/);
+    });
+
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {
         const raw = build_fixture_xlsx({
             sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],

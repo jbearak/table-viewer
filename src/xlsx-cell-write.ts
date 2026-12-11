@@ -39,6 +39,7 @@ import {
     a1_formula_reference_at,
     is_xlsx_formula_text,
     compile_a1_formula_move_retargeter,
+    formula_delimiters_balanced,
     retarget_renamed_structured_formula,
     translate_a1_formula,
     workbook_a1_formula_references,
@@ -303,6 +304,7 @@ function build_cell_xml(
     const style_attr = xf_index !== null && xf_index !== 0 ? ` s="${xf_index}"` : '';
     if (is_xlsx_formula_edit(edit)) {
         assert_safe_xlsx_formula_text(value);
+        assert_formula_delimiters_balanced(value, ref);
         const cached = formula_result === undefined
             ? ''
             : `<${q('v')}>${encode_xml(formula_result)}</${q('v')}>`;
@@ -387,12 +389,27 @@ function existing_date_serial(
         : undefined;
 }
 
+/**
+ * Refuse a formula with an unclosed string, quoted sheet name, bracket or
+ * parenthesis. Excel can't load it: it offers to repair the file and drops
+ * the formula.
+ */
+function assert_formula_delimiters_balanced(value: string, ref: string): void {
+    if (formula_delimiters_balanced(value.slice(1))) return;
+    throw new Error(
+        `The formula in ${ref} has an unmatched parenthesis, brace, bracket or quote, so Excel couldn't open the saved file. `
+        + 'Fix or clear the formula, then save again.',
+    );
+}
+
 function build_grouped_formula_cell_xml(
     xml: Uint8Array,
     cell: Span,
     value: string,
+    ref: string,
 ): string {
     assert_safe_xlsx_formula_text(value);
+    assert_formula_delimiters_balanced(value, ref);
     const formula = find_first_element(xml, 'f', cell.inner_start, cell.inner_end);
     if (!formula || formula.inner_start === formula.end) {
         throw new Error('Grouped formula cell has no formula source to replace');
@@ -2506,7 +2523,7 @@ function apply_cell_edits_bytes(
                     start: cell_span.start,
                     end: cell_span.end,
                     text: preserves_group
-                        ? build_grouped_formula_cell_xml(xml, cell_span, e.value)
+                        ? build_grouped_formula_cell_xml(xml, cell_span, e.value, cell_reference(e.row, e.col))
                         : build_cell_xml(
                         e.row,
                         e.col,
