@@ -1100,6 +1100,9 @@ test.each([
     ["a space ending a line", "one \ntwo", "one&nbsp;\ntwo"],
     ["trailing padding of even length", "x  ", "x&nbsp;&nbsp;"],
     ["trailing padding of odd length", "x   ", "x&nbsp; &nbsp;"],
+    ["a space ending a line before CRLF", "a \r\nb", "a&nbsp;&#13;\nb"],
+    ["a space starting a line after CRLF", "a\r\n b", "a&#13;\n&nbsp;b"],
+    ["a space starting a line after a bare CR", "a\r b", "a&#13;&nbsp;b"],
 ])("%s is kept for importers that ignore CSS", (_case, text, markup) => {
     const html = getCopyBufferContents([[{
         kind: GridCellKind.Text,

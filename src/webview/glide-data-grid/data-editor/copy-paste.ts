@@ -458,9 +458,9 @@ function formatHtmlTextContent(text: string): string {
         .replace(/\t/g, "    ")
         .replace(/ {2,}/g, run => alternateSpaces(run.length))
         // A space starting or ending the cell or a line in it, which
-        // importers would otherwise drop.
-        .replace(/(^|\n) /g, "$1&nbsp;")
-        .replace(/ (?=\n|$)/g, "&nbsp;");
+        // importers would otherwise drop. A CR is already `&#13;` here.
+        .replace(/(^|\n|&#13;) /g, "$1&nbsp;")
+        .replace(/ (?=\n|&#13;|$)/g, "&nbsp;");
 }
 
 // The HTML parser rewrites a literal CR (alone or before LF) to LF in both
