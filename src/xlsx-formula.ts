@@ -304,12 +304,19 @@ function escaped_structured_column_name(name: string): string {
     return name.replace(/[\[\]#'@]/g, (char) => `'${char}`);
 }
 
-/** Rewrite references to columns renamed through an active Header Row. */
+/**
+ * Rewrite references to columns renamed through an active Header Row.
+ *
+ * With `unqualified: false`, a reference without a sheet name keeps its
+ * column: in a cell inside an Excel table, Excel reads `[Amount]` as the
+ * table's own column, not the Header Row's.
+ */
 export function retarget_renamed_structured_formula(
     formula: string,
     formula_sheet_index: number,
     sheet_names: readonly string[],
     renames: readonly StructuredFormulaColumnRename[],
+    { unqualified = true }: { readonly unqualified?: boolean } = {},
 ): string {
     if (renames.length === 0) return formula;
     const rename_keys = renames.map((rename) => header_name_key(rename.oldName));
@@ -372,8 +379,10 @@ export function retarget_renamed_structured_formula(
             ? formula_sheet_index
             : find_sheet_index(sheet_names, ref.sheetName);
         const column_key = header_name_key(ref.columnName);
-        const rename = renames.find((candidate, position) => candidate.sheetIndex === source_sheet
-            && rename_keys[position] === column_key);
+        const rename = (unqualified || ref.sheetName !== undefined)
+            ? renames.find((candidate, position) => candidate.sheetIndex === source_sheet
+                && rename_keys[position] === column_key)
+            : undefined;
         if (!rename) {
             out += formula.slice(index, index + parsed.length);
             index += parsed.length;

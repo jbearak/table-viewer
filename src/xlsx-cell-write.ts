@@ -36,6 +36,7 @@ import {
     compile_workbook_formula_graph,
 } from './formula-dependencies';
 import {
+    a1_formula_reference_at,
     is_xlsx_formula_text,
     compile_a1_formula_move_retargeter,
     retarget_renamed_structured_formula,
@@ -2045,7 +2046,28 @@ export function worksheet_formula_move_edits(
     return edits;
 }
 
-/** Materialize formula edits caused by Header Row column renames. */
+/** Where a cell range sits against a worksheet's Excel tables. */
+export type ExcelTablePlacement =
+    | { readonly kind: 'outside' }
+    | { readonly kind: 'inside' | 'straddles'; readonly table: string };
+
+/** 0-based inclusive cell rectangle. */
+export interface CellArea {
+    readonly first_row: number;
+    readonly last_row: number;
+    readonly first_col: number;
+    readonly last_col: number;
+}
+
+/**
+ * Materialize formula edits caused by Header Row column renames.
+ *
+ * `table_placement` says where a formula sits against the sheet's Excel
+ * tables; it is asked only about a formula whose rewrite depends on it. A
+ * formula inside a table keeps its unqualified references, which Excel reads
+ * as the table's own columns. A shared or array group that lies partly in a
+ * table cannot keep them for some cells and not others, so it refuses.
+ */
 export function worksheet_structured_formula_rename_edits(
     xml: Uint8Array,
     sheet_index: number,
@@ -2053,6 +2075,7 @@ export function worksheet_structured_formula_rename_edits(
     renames: readonly StructuredFormulaColumnRename[],
     excluded: ReadonlySet<string>,
     formula_budget: WorkbookBudget = create_workbook_budget(),
+    table_placement: (area: CellArea) => ExcelTablePlacement = () => ({ kind: 'outside' }),
 ): XlsxCellEdit[] {
     const sheet_data = scan_worksheet_structure(xml).sheet_data;
     if (!sheet_data || renames.length === 0) return [];
@@ -2093,7 +2116,7 @@ export function worksheet_structured_formula_rename_edits(
             effective = `=${formula.text}`;
         }
         if (effective === undefined) continue;
-        const rewritten = retarget_renamed_structured_formula(
+        let rewritten = retarget_renamed_structured_formula(
             effective,
             sheet_index,
             sheet_names,
@@ -2103,6 +2126,37 @@ export function worksheet_structured_formula_rename_edits(
         // Rewriting the shared master updates every follower without detaching
         // them into copies of the translated formula.
         if (formula.type === 'shared' && formula.reference === null) continue;
+        const qualified_only = retarget_renamed_structured_formula(
+            effective,
+            sheet_index,
+            sheet_names,
+            renames,
+            { unqualified: false },
+        );
+        if (qualified_only !== rewritten) {
+            // A group master speaks for every cell of its group.
+            const group = formula.reference === null
+                ? undefined
+                : a1_formula_reference_at(formula.reference, 0);
+            const area: CellArea = group !== undefined && group.length === formula.reference!.length
+                ? {
+                    first_row: group.reference.firstRow,
+                    last_row: group.reference.lastRow,
+                    first_col: group.reference.firstColumn,
+                    last_col: group.reference.lastColumn,
+                }
+                : { first_row: formula.row, last_row: formula.row, first_col: formula.col, last_col: formula.col };
+            const placement = table_placement(area);
+            if (placement.kind === 'straddles') {
+                throw new Error(
+                    `Cannot rename this column: the formula in ${cell_reference(formula.row, formula.col)} `
+                    + `is shared with cells inside and outside the Excel table "${placement.table}", `
+                    + 'where a column reference names the table\'s own column. Edit the formula in Excel first.',
+                );
+            }
+            if (placement.kind === 'inside') rewritten = qualified_only;
+            if (rewritten === effective) continue;
+        }
         if (formula.type === 'dataTable') {
             throw grouped_formula_error(formula.row, formula.col, 'dataTable');
         }
