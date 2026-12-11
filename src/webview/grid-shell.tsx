@@ -3432,6 +3432,10 @@ export function GridShell({
                     raw: saved,
                     richText: saved_dirty_ref.current[key]?.valueRuns,
                     formula: undefined,
+                    // The link stays as loaded. The observation reads a link
+                    // only for an entry with a pending link change, and until
+                    // the reload the loaded link is that entry's own base link,
+                    // so no link change is observed in the meantime.
                 };
             },
             [version],
@@ -4236,7 +4240,6 @@ export function GridShell({
             save_operation_ref.current = operation;
             saved_edits_ref.current = worksheet ? { ...worksheet.edits } : {};
             saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
-        saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
             if (worksheet) replace_dirty(worksheet.dirtyEdits);
             save_in_flight_ref.current = true;
             set_save_in_flight(true);

@@ -366,6 +366,11 @@ export function terminal_csv_save_settles_operation(
  * Whether a reload's file side shows what a save wrote. Compared as the reader
  * shows a cell: plain runs (which keep a formula-looking string text) read back
  * as no runs, so they are the same file side.
+ *
+ * Known limit: the reader can't tell a literal string `=1+1` from a formula
+ * `=1+1` by text alone, so if another program wrote that formula into the
+ * cell between the write and its success, the observation still settles the
+ * saved literal.
  */
 function observed_shows_saved_side(
     observed: CsvObservedFileBase,
