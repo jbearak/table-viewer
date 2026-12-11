@@ -1521,9 +1521,8 @@ export function write_xlsx_workbook_cell_edits(
                 ],
             );
             const shared_index = (source: WorksheetCellValueSource): number | undefined => {
-                if (source.type !== 's' || source.cached === null) return undefined;
-                const text = /^<[^>]*>([\s\S]*)<\/[^>]*>$/.exec(source.cached)?.[1];
-                return text !== undefined && /^\s*\d+\s*$/.test(text) ? Number(text) : undefined;
+                if (source.type !== 's' || source.value_text === null) return undefined;
+                return /^\s*\d+\s*$/.test(source.value_text) ? Number(source.value_text) : undefined;
             };
             const shared_wanted = new Set<number>();
             for (const source of stored.values()) {
@@ -1536,15 +1535,10 @@ export function write_xlsx_workbook_cell_edits(
             // The text the grid shows for a stored value, or null for a formula.
             const shown = (source: WorksheetCellValueSource): string | null => {
                 if (source.formula) return null;
-                if (source.type === 'inlineStr') {
-                    const is = /<(?:[\w.-]+:)?is\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?is\s*>)/.exec(source.inner);
-                    return is === null ? '' : string_item_text(is[1] ?? '');
-                }
+                if (source.type === 'inlineStr') return source.inline === null ? '' : string_item_text(source.inline);
                 const index = shared_index(source);
                 if (index !== undefined) return shared_texts.get(index) ?? null;
-                if (source.cached === null) return '';
-                const raw = /^<[^>]*?(?:\/>|>([\s\S]*)<\/[^>]*>)$/.exec(source.cached)?.[1] ?? '';
-                return decode_xml(raw);
+                return source.value_text ?? '';
             };
             // A stored value that reads as blank (an empty string, a cell with
             // only metadata) is never cleared by the grid when it is cut, since
@@ -1584,9 +1578,11 @@ export function write_xlsx_workbook_cell_edits(
                 // format shows it, not as the stored `<v>`: with the cut's own
                 // record, the record is enough. A move recorded before the
                 // record existed must still match, as a number when it is one.
+                const typed = edit.value.trim().toLowerCase();
                 const matches = lines(text) === lines(edit.value)
                     || (!string && edit.movedFrom?.content !== undefined)
-                    || (!string && text.trim() !== '' && Number(text) === Number(edit.value.trim()));
+                    || (!string && text.trim() !== '' && Number(text) === Number(edit.value.trim()))
+                    || (source.type === 'b' && (text.trim() === '1' ? typed === 'true' : typed === 'false'));
                 if (!matches) continue;
                 // Written with the source cell's own name and the declarations
                 // its row and cell made, so it means what it meant there.

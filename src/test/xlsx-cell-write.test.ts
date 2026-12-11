@@ -2758,7 +2758,47 @@ describe('write_xlsx_cell_edits', () => {
                 { row: 5, col: 4, value: 'Alice', movedFrom: { row: 2, col: 0, content: { row: 2, col: 0 } } },
             ],
         }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
-        expect(saved).toMatch(/<x:c r="E6" xmlns:x="http:\/\/schemas.openxmlformats.org\/spreadsheetml\/2006\/main" t="s"><x:v>4<\/x:v><\/x:c>/);
+        expect(saved).toMatch(/<x:c r="E6"[^>]* xmlns:x="http:\/\/schemas.openxmlformats.org\/spreadsheetml\/2006\/main" t="s"><x:v>4<\/x:v><\/x:c>/);
+    });
+
+    it('binds a moved cell as at its source, whatever the destination row binds', () => {
+        const main = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+        const rebound = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<worksheet ', `<worksheet xmlns:x="${main}" `],
+            ['/xl/worksheets/sheet1.xml', '<c r="A2" t="s"><v>4</v></c>', '<x:c r="A2" t="s"><x:v>4</x:v></x:c>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3"', '<row xmlns:x="urn:vendor" r="3"'],
+        ]);
+        const saved = part(write_xlsx_workbook_cell_edits(rebound, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 0, value: '' },
+                { row: 2, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(new RegExp(`<x:c r="E3"[^>]* xmlns:x="${main.replace(/[./]/g, '\\$&')}"[^>]* t="s"><x:v>4</x:v></x:c>`));
+    });
+
+    it('reads the live inline string and a boolean the way the grid shows them', () => {
+        const commented = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr" ph="1"><!-- <is><t>x</t></is> --><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>']]);
+        const inline = part(write_xlsx_workbook_cell_edits(commented, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'Bob', movedFrom: { row: 2, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(inline).toMatch(/<c r="E6"[^>]*><!-- .*--><is><t>Bob<\/t><rPh/);
+        const flagged = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="b" cm="1"><v>1</v></c>']]);
+        const bool = part(write_xlsx_workbook_cell_edits(flagged, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 2, col: 0, value: '' },
+                { row: 5, col: 4, value: 'TRUE', movedFrom: { row: 2, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(bool).toMatch(/<c r="E6"[^>]* t="b" cm="1"><v>1<\/v><\/c>/);
     });
 
     it('carries a stored value whose row redeclares the worksheet namespace', () => {
