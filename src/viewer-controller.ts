@@ -1479,6 +1479,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 col: moved.col,
                 order: moved.order,
                 ...(previous === undefined ? {} : { previous }),
+                ...(moved.content === undefined ? {} : { content: moved.content }),
             };
         };
         const templates = new Map(structural.formatTemplates.map(

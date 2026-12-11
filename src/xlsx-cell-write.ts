@@ -128,6 +128,11 @@ export interface XlsxCellEdit {
         readonly row: number;
         readonly col: number;
         readonly order?: number;
+        /**
+         * The saved cell whose stored value this cell's value still is: set
+         * by the cut, cleared by any later change to the value.
+         */
+        readonly content?: { readonly row: number; readonly col: number };
         readonly previous?: readonly {
             readonly sourceRow: number;
             readonly sourceCol: number;
@@ -138,23 +143,23 @@ export interface XlsxCellEdit {
     };
     readonly valueEditOrder?: number;
     /**
-     * The cut's source cell as the file holds it, written verbatim in place of
-     * `value`: a string item with formatted runs or a phonetic reading, or a
-     * picture placed in the cell (`vm`). The destination keeps its own style.
-     * Set by the package writer, only when `value` is still that cell's text.
+     * The cut's source cell as the file holds it, written in place of the
+     * value: a string item with its runs and phonetic reading, or a picture
+     * placed in the cell (`vm`), metadata and all. The destination keeps its
+     * own style. Set only by the package writer, from `movedFrom.content`.
      */
     readonly carried?: XlsxCarriedCellContent;
 }
 
 /** A cell's value as the file holds it, for a cut to carry. */
 export interface XlsxCarriedCellContent {
-    /** `s`, `inlineStr`, `e`, `str`, `n` or `b`. */
-    readonly type: string | null;
-    /** Digits only. */
-    readonly vm: string | null;
-    /** Digits only. */
-    readonly cm: string | null;
-    /** The source `<c>` element's inner XML, from the same worksheet part. */
+    /** Pre-rendered attributes besides `r` and `s`, from the source cell. */
+    readonly attributes: string;
+    /**
+     * The source `<c>` element's inner XML, from the same worksheet part, for
+     * a value. For a formula, the source's raw cached `<v>` element (or '');
+     * the formula itself is the edit's retargeted text.
+     */
     readonly inner: string;
 }
 
@@ -327,15 +332,16 @@ function build_cell_xml(
         const cached = formula_result === undefined
             ? ''
             : `<${q('v')}>${encode_xml(formula_result)}</${q('v')}>`;
+        if (edit.carried !== undefined) {
+            // A cut keeps the cell's metadata and result: its references are
+            // retargeted to the same cells, so the result still holds.
+            return `<${q('c')} r="${ref}"${style_attr}${edit.carried.attributes}>`
+                + `<${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${edit.carried.inner}</${q('c')}>`;
+        }
         return `<${q('c')} r="${ref}"${style_attr}><${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
     }
     if (edit.carried !== undefined) {
-        const { type, vm, cm, inner } = edit.carried;
-        return `<${q('c')} r="${ref}"${style_attr}`
-            + (type === null ? '' : ` t="${type}"`)
-            + (vm === null ? '' : ` vm="${vm}"`)
-            + (cm === null ? '' : ` cm="${cm}"`)
-            + `>${inner}</${q('c')}>`;
+        return `<${q('c')} r="${ref}"${style_attr}${edit.carried.attributes}>${edit.carried.inner}</${q('c')}>`;
     }
     // A rich edit whose runs still carry styling beyond the cell's own font is
     // written as a rich inline string — checked ahead of the scalar paths
@@ -1563,25 +1569,42 @@ export function worksheet_content_cells(
     return found;
 }
 
-/**
- * What a requested cell holds that a plain rewrite of its value would lose:
- * value metadata (`vm`, such as a picture placed in the cell), cell metadata
- * (`cm`), and the raw string item. A cut carries these to its destination.
- */
+/** A requested cell as the file holds it, for a cut to carry. */
 export interface WorksheetCellValueSource {
     /** The cell's `t`, or null. */
     readonly type: string | null;
     readonly vm: string | null;
     readonly cm: string | null;
+    readonly ph: string | null;
     readonly formula: boolean;
-    /** The `<c>` opening tag declares a namespace of its own. */
-    readonly declares_namespace: boolean;
-    /** Raw inner XML of `<is>` for an inline string, else null. */
-    readonly inline: string | null;
-    /** Decoded, trimmed `<v>` text, else null. */
-    readonly value: string | null;
+    /**
+     * The `<c>` opening tag's `t`, `vm`, `cm` and `ph` attributes, and every
+     * namespace declaration on it or on its `<row>`, as written: what the
+     * moved element needs besides its own `r` and `s`.
+     */
+    readonly attributes: string;
     /** Raw inner XML of the whole `<c>` element. */
     readonly inner: string;
+    /** The raw `<v>` element, or null. */
+    readonly cached: string | null;
+}
+
+const CARRIED_ATTRIBUTE = /\s(t|vm|cm|ph|xmlns(?::[^\s=]+)?)\s*=\s*("[^"]*"|'[^']*')/g;
+
+function carried_attributes(tag: string, into: Map<string, string>, only_namespaces: boolean): void {
+    for (const match of tag.matchAll(CARRIED_ATTRIBUTE)) {
+        if (only_namespaces && !match[1].startsWith('xmlns')) continue;
+        into.set(match[1], `${match[1]}=${match[2]}`);
+    }
+}
+
+/** The namespace prefix of the worksheet's `<sheetData>` (and so of the cells the writer emits), or ''. */
+export function worksheet_cell_prefix(source: Uint8Array | string): string {
+    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
+    const sheet_data = scan_worksheet_structure(xml).sheet_data;
+    if (!sheet_data) return '';
+    const name = /^<([^\s/>]+)/.exec(utf8_text(xml, sheet_data.start, sheet_data.inner_start))?.[1] ?? '';
+    return name.includes(':') ? name.slice(0, name.indexOf(':')) : '';
 }
 
 /** Each requested cell's {@link WorksheetCellValueSource}, keyed `row:col`. */
@@ -1597,24 +1620,32 @@ export function worksheet_cell_value_sources(
     if (!sheet_data || wanted.size === 0) return found;
     const text = (start: number, end: number): string =>
         Buffer.from(xml.subarray(start, end)).toString('utf8');
-    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+    const cells: Array<{ row: number; col: number; cell: Span }> = [];
+    const rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         capture_cell: (row, col) => wanted.has(`${row}:${col}`),
-        on_cell: (row, col, cell) => {
-            const open = opening_tag_text(xml, cell);
-            const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
-            const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
-            found.set(`${row}:${col}`, {
-                type: get_attr(open, 't'),
-                vm: get_attr(open, 'vm'),
-                cm: get_attr(open, 'cm'),
-                formula: find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
-                declares_namespace: /\sxmlns(?::[^\s=]+)?\s*=/.test(open),
-                inline: is === null ? null : text(is.inner_start, is.inner_end),
-                value: v === null ? null : decode_xml(text(v.inner_start, v.inner_end)).trim(),
-                inner: text(cell.inner_start, cell.inner_end),
-            });
-        },
+        on_cell: (row, col, cell) => { cells.push({ row, col, cell }); },
     });
+    for (const { row, col, cell } of cells) {
+        const open = opening_tag_text(xml, cell);
+        const attributes = new Map<string, string>();
+        for (const span of rows.get(row) ?? []) {
+            if (span.start <= cell.start && cell.end <= span.end) {
+                carried_attributes(opening_tag_text(xml, span), attributes, true);
+            }
+        }
+        carried_attributes(open, attributes, false);
+        const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+        found.set(`${row}:${col}`, {
+            type: get_attr(open, 't'),
+            vm: get_attr(open, 'vm'),
+            cm: get_attr(open, 'cm'),
+            ph: get_attr(open, 'ph'),
+            formula: find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+            attributes: [...attributes.values()].map((attribute) => ` ${attribute}`).join(''),
+            inner: text(cell.inner_start, cell.inner_end),
+            cached: v === null ? null : text(v.start, v.end),
+        });
+    }
     return found;
 }
 

@@ -4008,7 +4008,28 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                 cellData.clipboardData,
                                 pendingClipboardOperationIdRef.current,
                             );
-                            const newVal = pasteToCell(cellData, index, rawValue, dataItem.formatted);
+                            let newVal = pasteToCell(cellData, index, rawValue, dataItem.formatted);
+                            // Fork addition: renderers report pasting a cell's own
+                            // text as no change, but a cut still moves onto it — onto
+                            // itself, or onto a cell that happens to read the same.
+                            if (
+                                newVal === undefined
+                                && cutSources !== undefined
+                                && !isInnerOnlyCell(cellData)
+                                && isReadWriteCell(cellData)
+                                && cellData.readonly !== true
+                                && getCellRenderer(cellData) !== undefined
+                            ) {
+                                const pasted = typeof rawValue === "object"
+                                    ? rawValue?.join("\n") ?? ""
+                                    : rawValue?.toString() ?? "";
+                                const current = cellData.kind === GridCellKind.Text
+                                    ? cellData.data
+                                    : cellData.kind === GridCellKind.Custom
+                                        ? (cellData.data as { edit_value?: unknown } | undefined)?.edit_value
+                                        : undefined;
+                                if (current === pasted) newVal = { location: index, value: cellData };
+                            }
                             if (newVal !== undefined) {
                                 const target = cellData.clipboardData;
                                 editList.push({

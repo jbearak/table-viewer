@@ -1166,6 +1166,9 @@ function copy_overlay(
                             }),
                         })),
                     }),
+                    ...(value.movedFrom.content === undefined ? {} : {
+                        content: { ...value.movedFrom.content },
+                    }),
                 },
             }),
             ...(value.valueEditOrder === undefined ? {} : { valueEditOrder: value.valueEditOrder }),

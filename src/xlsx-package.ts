@@ -10,7 +10,9 @@ import {
     type CellArea,
     type ExcelTablePlacement,
     worksheet_content_cells,
+    worksheet_cell_prefix,
     worksheet_cell_value_sources,
+    type WorksheetCellValueSource,
     type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
     type XlsxCellEdit,
@@ -57,7 +59,7 @@ import {
     iter_elements,
     iter_elements_markup,
 } from './ooxml-xml';
-import { font_to_style, parse_xlsx_string_item } from './xlsx-rich-text';
+import { font_to_style } from './xlsx-rich-text';
 import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
@@ -1265,7 +1267,10 @@ export function write_xlsx_workbook_cell_edits(
             || (link_edits?.length ?? 0) > 0
             || (row_changes?.removeRows.length ?? 0) > 0
             || (row_changes?.appendRows.length ?? 0) > 0,
-    );
+    ).map((worksheet) => worksheet.edits.some((edit) => edit.carried !== undefined)
+        // Carried content is read from the file below, never taken from a caller.
+        ? { ...worksheet, edits: worksheet.edits.map(({ carried: _carried, ...edit }) => edit) }
+        : worksheet);
     const structure = options?.structure;
     if (active.length === 0 && structure === undefined) return raw;
     if (structure !== undefined && (options?.formulaWritePlan || options?.formulaDependencies)) {
@@ -1496,97 +1501,46 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             )) content_sources.add(`${sheet_index}:${key}`);
-            // A cut carries what a plain rewrite of the value would lose: a
-            // string's formatted runs and phonetic reading, and a picture
-            // placed in the cell (`vm`). The content a move carries is what
-            // the latest earlier move into its source delivered, else the
-            // source cell as saved. Strictly earlier: one order is one block
-            // paste, whose cells all move at once.
-            const into = new Map<string, XlsxFormulaCellMove[]>();
-            for (const move of sheet_moves) {
-                const key = `${move.destinationRow}:${move.destinationColumn}`;
-                into.set(key, [...(into.get(key) ?? []), move]);
-            }
-            const origin_of = (row: number, col: number, order: number): string => {
-                for (;;) {
-                    let latest: XlsxFormulaCellMove | undefined;
-                    for (const move of into.get(`${row}:${col}`) ?? []) {
-                        if ((move.order ?? 0) >= order) continue;
-                        if (latest === undefined || (move.order ?? 0) > (latest.order ?? 0)) latest = move;
-                    }
-                    if (latest === undefined) return `${row}:${col}`;
-                    ({ sourceRow: row, sourceColumn: col } = latest);
-                    order = latest.order ?? 0;
-                }
-            };
-            const sources = worksheet_cell_value_sources(
-                worksheet_scan_input(content),
-                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
-            );
-            const shared_items = new Set<number>();
-            for (const source of sources.values()) {
-                if (source.type === 's' && source.value !== null && /^\d+$/.test(source.value)) {
-                    shared_items.add(Number(source.value));
-                }
-            }
-            const shared = shared_items.size === 0 ? new Map<number, string>() : shared_string_items(zip, shared_items);
+            // A cut carries the stored value, which a rewrite from the grid's
+            // text would lose: a string's runs and phonetic reading, a picture
+            // placed in the cell (`vm`), cell metadata (`cm`). The edit names
+            // the saved cell its value still is (`movedFrom.content`); an edit
+            // made after the cut clears that, and the value is written as typed.
             const worksheet = active.find((entry) => entry.sheetIndex === sheet_index);
+            const contents = (worksheet?.edits ?? []).flatMap((edit) =>
+                edit.movedFrom?.content === undefined ? [] : [edit.movedFrom.content]);
+            const sources = contents.length === 0
+                ? new Map<string, WorksheetCellValueSource>()
+                : worksheet_cell_value_sources(worksheet_scan_input(content), contents);
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
+            const cell_prefix = worksheet_cell_prefix(content);
             for (const edit of worksheet?.edits ?? []) {
-                if (edit.movedFrom === undefined) continue;
-                const origin_key = origin_of(edit.movedFrom.row, edit.movedFrom.col, edit.movedFrom.order ?? 0);
-                const source = sources.get(origin_key);
+                const from = edit.movedFrom?.content;
+                if (from === undefined) continue;
+                const source = sources.get(`${from.row}:${from.col}`);
                 if (source === undefined) continue;
-                const [origin_row, origin_col] = origin_key.split(':').map(Number);
-                const cell = `${a1_column_letters(origin_col + 1)}${origin_row + 1}`
-                    + ` on "${parts[sheet_index]?.name ?? 'this sheet'}"`;
-                if (is_xlsx_formula_edit(edit)) {
-                    // A formula whose result is a picture (`=IMAGE(…)`) is
-                    // written through the formula path, which can't carry it.
-                    if (source.formula && source.vm !== null) {
-                        throw new Error(
-                            `Can't save this cut: ${cell} holds a formula whose result is a picture,`
-                            + ' which Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
-                        );
-                    }
-                    continue;
-                }
+                // A formula moves through the formula path: its text is
+                // retargeted and Excel recalculates its result, picture included.
                 if (source.formula) continue;
-                const item = source.type === 'inlineStr'
-                    ? source.inline
-                    : source.type === 's' && source.value !== null && /^\d+$/.test(source.value)
-                        ? shared.get(Number(source.value)) ?? null
-                        : null;
-                const rich = item !== null && /<(?:r|rPh)[\s>/]/.test(item);
-                if (!rich && source.vm === null) continue;
-                const parsed = item === null ? null : parse_xlsx_string_item(item);
-                const text = parsed === null
-                    ? source.value
-                    : typeof parsed === 'string' ? parsed : parsed.text;
-                // Retyped after the cut: an ordinary edit, written as typed.
-                if (text !== edit.value) continue;
-                if (source.declares_namespace
-                    || (source.vm !== null && !/^\d+$/.test(source.vm))
-                    || (source.cm !== null && !/^\d+$/.test(source.cm))
-                    || (source.type !== null && !/^(?:s|inlineStr|e|str|n|b)$/.test(source.type))) {
-                    throw new Error(
-                        `Can't save this cut: ${cell} holds content Table Viewer can't read well enough to move.`
-                        + ' Undo the cut, or move the cells in Excel.',
-                    );
-                }
-                carried_by_cell.set(`${edit.row}:${edit.col}`, {
-                    type: source.type,
-                    vm: source.vm,
-                    cm: source.cm,
-                    inner: source.inner,
-                });
+                const metadata = source.vm !== null || source.cm !== null || source.ph !== null;
+                // Numbers, dates and booleans keep the writer's own reading:
+                // the destination's style decides how they show. A Header Row
+                // name is written as the name the rename checks used.
+                if (!metadata && source.type !== 's' && source.type !== 'inlineStr') continue;
+                // The grid planned a formula's calculation before Save.
+                if (edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
+                // A declaration rebinding the cell's own prefix would move the
+                // element out of SpreadsheetML.
+                if (new RegExp(`\\sxmlns${cell_prefix === '' ? '' : `:${cell_prefix}`}\\s*=`).test(source.attributes)) continue;
+                carried_by_cell.set(`${edit.row}:${edit.col}`, { attributes: source.attributes, inner: source.inner });
             }
             if (carried_by_cell.size > 0) {
                 active = active.map((entry) => entry.sheetIndex !== sheet_index ? entry : {
                     ...entry,
                     edits: entry.edits.map((edit) => {
                         const carried = carried_by_cell.get(`${edit.row}:${edit.col}`);
-                        return carried === undefined ? edit : { ...edit, carried };
+                        // Carried content is the stored value: never a formula, date or number.
+                        return carried === undefined ? edit : { ...edit, carried, force_text: true, runs: undefined };
                     }),
                 });
             }
@@ -2172,22 +2126,6 @@ function parse_a1_area(ref: string): { first_row: number; last_row: number; firs
         first_col: Math.min(...cols),
         last_col: Math.max(...cols),
     };
-}
-
-/**
- * The inner XML of each of `items` (0-based shared string indices), read the
- * way the reader reads the part.
- */
-function shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): Map<number, string> {
-    const found = new Map<number, string>();
-    const xml = read_part_text(zip, '/xl/sharedStrings.xml');
-    if (xml === null) return found;
-    let index = 0;
-    iter_elements(xml, 'si', (_open, inner) => {
-        if (items.has(index)) found.set(index, inner);
-        index += 1;
-    });
-    return found;
 }
 
 /**

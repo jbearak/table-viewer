@@ -2573,62 +2573,60 @@ describe('write_xlsx_cell_edits', () => {
         const pictured = patched_basic([[
             '/xl/worksheets/sheet1.xml',
             '<c r="B2"><v>30</v></c>',
-            '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>',
+            '<c r="B2" t="e" vm="1" cm="2"><v>#VALUE!</v></c>',
         ]]);
-        const sheet = (edits: XlsxCellEdit[]): string => part(
-            write_xlsx_workbook_cell_edits(pictured, [{ sheetIndex: 0, edits }]),
+        const sheet = (edits: XlsxCellEdit[], raw = pictured): string => part(
+            write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits }]),
             '/xl/worksheets/sheet1.xml',
         )!.toString('utf8');
         const cell = (xml: string, ref: string): string =>
             new RegExp(`<c r="${ref}"(?:\\s[^>]*)?(?:/>|>.*?</c>)`).exec(xml)?.[0] ?? '';
+        const B2 = { row: 1, col: 1 };
         // B2 -> B3: the destination holds the picture, the source is empty.
         const moved = sheet([
             { row: 1, col: 1, value: '' },
-            { row: 2, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } },
+            { row: 2, col: 1, value: '#VALUE!', movedFrom: { ...B2, content: B2 } },
         ]);
-        expect(cell(moved, 'B3')).toMatch(/^<c r="B3"[^>]* t="e" vm="1"><v>#VALUE!<\/v><\/c>$/);
+        expect(cell(moved, 'B3')).toMatch(/^<c r="B3"[^>]* t="e" vm="1" cm="2"><v>#VALUE!<\/v><\/c>$/);
         expect(cell(moved, 'B2')).not.toContain('vm=');
         expect(moved.match(/vm="1"/g)).toHaveLength(1);
         // Pasted back onto its own cell, the picture stays.
         expect(cell(sheet([
-            { row: 1, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } },
-        ]), 'B2')).toContain('t="e" vm="1"><v>#VALUE!</v>');
-        // Chained B2 -> C3 -> D4 carries the picture to D4.
+            { row: 1, col: 1, value: '#VALUE!', movedFrom: { ...B2, content: B2 } },
+        ]), 'B2')).toContain('t="e" vm="1" cm="2"><v>#VALUE!</v>');
+        // Chained B2 -> C3 -> D4: the grid hands the chain's origin along.
         const chained = sheet([
             { row: 1, col: 1, value: '' },
-            { row: 2, col: 2, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
-            { row: 3, col: 3, value: '#VALUE!', valueEditOrder: 2, movedFrom: { row: 2, col: 2, order: 2 } },
+            { row: 2, col: 2, value: '', valueEditOrder: 2, movedFrom: { ...B2, order: 1 } },
+            { row: 3, col: 3, value: '#VALUE!', valueEditOrder: 2,
+                movedFrom: { row: 2, col: 2, order: 2, content: B2 } },
         ]);
-        expect(cell(chained, 'D4')).toContain('t="e" vm="1"><v>#VALUE!</v>');
+        expect(cell(chained, 'D4')).toContain('t="e" vm="1" cm="2"><v>#VALUE!</v>');
         expect(chained.match(/vm="1"/g)).toHaveLength(1);
-        // Once an earlier cut has pasted over the picture, cutting that cell on
-        // moves what was pasted, not the picture.
-        const over = sheet([
-            { row: 1, col: 0, value: '' },
-            { row: 1, col: 1, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 1 } },
-            { row: 2, col: 1, value: 'Ada', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 2 } },
-        ]);
-        expect(over).not.toContain('vm=');
-        expect(cell(over, 'B3')).toContain('Ada');
-        // Retyped after the cut, the destination is an ordinary edit.
-        const retyped = sheet([
+        // Without the record (changed after the cut, or an older draft), the
+        // destination is written as its text.
+        expect(sheet([
             { row: 1, col: 1, value: '' },
-            { row: 2, col: 1, value: 'gone', movedFrom: { row: 1, col: 1 } },
-        ]);
-        expect(retyped).not.toContain('vm=');
-        // A formula whose result is a picture still can't move.
+            { row: 2, col: 1, value: 'gone', movedFrom: B2 },
+        ])).not.toContain('vm=');
+        // Content a caller supplies is ignored: only the file's is carried.
+        expect(cell(sheet([{
+            row: 4, col: 4, value: 'x',
+            carried: { attributes: ' t="e" vm="9"', inner: '<v>#N/A</v>' },
+        }]), 'E5')).not.toContain('vm=');
+        // A formula whose result is a picture moves as a formula: Excel
+        // recalculates it, picture included.
         const image = patched_basic([[
             '/xl/worksheets/sheet1.xml',
             '<c r="B2"><v>30</v></c>',
-            '<c r="B2" t="e" vm="1"><f>IMAGE("https://example.com/a.png")</f><v>#VALUE!</v></c>',
+            '<c r="B2" t="e" vm="1"><f>IMAGE(A2)</f><v>#VALUE!</v></c>',
         ]]);
-        expect(() => write_xlsx_workbook_cell_edits(image, [{
-            sheetIndex: 0,
-            edits: [
-                { row: 1, col: 1, value: '' },
-                { row: 2, col: 1, value: '=IMAGE("https://example.com/a.png")', movedFrom: { row: 1, col: 1 } },
-            ],
-        }])).toThrow(/B2 on "People" holds a formula whose result is a picture/);
+        const formula = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 1, value: '=IMAGE(A2)', movedFrom: { ...B2, content: B2 } },
+        ], image);
+        expect(cell(formula, 'B3')).toMatch(/<f>IMAGE\(A2\)<\/f>/);
+        expect(formula).not.toContain('vm=');
     });
 
     it('moves formatted text and phonetic readings with a cut', () => {
@@ -2637,51 +2635,66 @@ describe('write_xlsx_cell_edits', () => {
             ['/xl/sharedStrings.xml', '<si><t>Alice</t></si>',
                 '<si><r><rPr><strike/></rPr><t>Ali</t></r><r><t>ce</t></r></si>'],
             ['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
-                '<c r="A3" t="inlineStr"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh>'
+                '<c r="A3" t="inlineStr" ph="1"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh>'
                 + '<phoneticPr fontId="1"/></is></c>'],
         ]);
-        const sheet = (edits: XlsxCellEdit[]): string => part(
-            write_xlsx_workbook_cell_edits(formatted, [{ sheetIndex: 0, edits }]),
-            '/xl/worksheets/sheet1.xml',
-        )!.toString('utf8');
-        const cell = (xml: string, ref: string): string =>
-            new RegExp(`<c r="${ref}"(?:\\s[^>]*)?(?:/>|>.*?</c>)`).exec(xml)?.[0] ?? '';
-        const cut = (row: number, value: string): XlsxCellEdit[] => [
+        const sheet = (edits: XlsxCellEdit[], raw = formatted): Buffer => write_xlsx_workbook_cell_edits(
+            raw, [{ sheetIndex: 0, edits }],
+        ) as Buffer;
+        const xml = (bytes: Uint8Array): string => part(bytes, '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        const cell = (bytes: Uint8Array, ref: string): string =>
+            new RegExp(`<c r="${ref}"(?:\\s[^>]*)?(?:/>|>.*?</c>)`).exec(xml(bytes))?.[0] ?? '';
+        const cut = (row: number, value: string, content = true): XlsxCellEdit[] => [
             { row, col: 0, value: '' },
-            { row: 5, col: 4, value, movedFrom: { row, col: 0 } },
+            { row: 5, col: 4, value, movedFrom: { row, col: 0, ...(content ? { content: { row, col: 0 } } : {}) } },
         ];
-        // The shared string moves by index, runs and all.
+        // The shared string moves by index, runs and all; the table is untouched.
         const shared = sheet(cut(1, 'Alice'));
         expect(cell(shared, 'E6')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
         expect(cell(shared, 'A2')).not.toContain('<v>');
-        // The inline string moves verbatim, reading included.
+        expect(part(shared, '/xl/sharedStrings.xml')).toEqual(part(formatted, '/xl/sharedStrings.xml'));
+        // The inline string moves verbatim, reading and its display flag included.
         const inline = sheet(cut(2, 'Bob'));
-        expect(cell(inline, 'E6')).toContain(
-            't="inlineStr"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh><phoneticPr fontId="1"/></is>',
+        expect(cell(inline, 'E6')).toMatch(
+            / t="inlineStr" ph="1"><is><t>Bob<\/t><rPh sb="0" eb="3"><t>ボブ<\/t><\/rPh><phoneticPr fontId="1"\/><\/is><\/c>$/,
         );
         expect(cell(inline, 'A3')).not.toContain('ボブ');
+        // The grid's runs don't matter: the stored string is written.
+        expect(cell(sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 5, col: 4, value: 'Alice', runs: [{ text: 'Ali', style: { bold: true } }, { text: 'ce' }],
+                movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+        ]), 'E6')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        // A Header Row name is written as the name the rename checks used.
+        expect(cell(sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 5, col: 4, value: 'Alice', force_text: true,
+                movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
+        ]), 'E6')).toContain('<t xml:space="preserve">Alice</t>');
         // Pasted back onto its own cell, nothing is lost.
-        expect(cell(sheet([{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0 } }]), 'A2'))
+        expect(cell(sheet([{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } }]), 'A2'))
             .toMatch(/ t="s"><v>4<\/v><\/c>$/);
-        // Retyped after the cut, the destination is an ordinary edit.
-        expect(cell(sheet(cut(1, 'Alicia')), 'E6')).toContain('<t xml:space="preserve">Alicia</t>');
-        // Once an earlier cut has pasted over the formatted text, cutting that
-        // cell on moves what was pasted.
-        const over = sheet([
-            { row: 1, col: 1, value: '' },
-            { row: 1, col: 0, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
-            { row: 5, col: 4, value: '30', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 2 } },
-        ]);
-        expect(cell(over, 'E6')).toContain('<v>30</v>');
-        // A block cut moving A2:A3 down one row moves both at once: A3 gets
-        // A2's string, A4 gets A3's.
+        // Without the record, the destination is written as its text.
+        expect(cell(sheet(cut(1, 'Alicia', false)), 'E6')).toContain('<t xml:space="preserve">Alicia</t>');
+        // A block cut moving A2:A3 down one row: the grid names each cell's origin.
         const block = sheet([
             { row: 1, col: 0, value: '' },
-            { row: 2, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0, order: 1 } },
-            { row: 3, col: 0, value: 'Bob', movedFrom: { row: 2, col: 0, order: 1 } },
+            { row: 2, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0, order: 1, content: { row: 1, col: 0 } } },
+            { row: 3, col: 0, value: 'Bob', movedFrom: { row: 2, col: 0, order: 1, content: { row: 2, col: 0 } } },
         ]);
         expect(cell(block, 'A3')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
         expect(cell(block, 'A4')).toContain('<rPh sb="0" eb="3"><t>ボブ</t></rPh>');
+        // Numbers keep the writer's own reading of the text.
+        expect(cell(sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 5, col: 4, value: '30', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },
+        ]), 'E6')).toMatch(/><v>30<\/v><\/c>$/);
+        // Namespace declarations the source's row or cell made come along.
+        const scoped = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
+            '<c r="A3" t="inlineStr" xmlns:q="urn:q"><is q:k="1"><t>Bob</t></is></c>']]);
+        expect(cell(sheet(cut(2, 'Bob'), scoped), 'E6')).toMatch(
+            / t="inlineStr" xmlns:q="urn:q"><is q:k="1"><t>Bob<\/t><\/is><\/c>$/,
+        );
     });
 
     it('refuses a cut whose source cell has a link', () => {
