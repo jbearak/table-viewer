@@ -819,8 +819,9 @@ describe('DtaDataSource', () => {
         expect([...sorted.indices!]).toEqual([0, 2, 1, 3]);
     });
 
-    // dta-parser 1.0 keeps the last table of a repeated name, as pandas does.
-    it('uses the last value-label table when a name repeats', async () => {
+    // dta-parser 4.0.2 keeps the first table of a repeated name, as its R
+    // reader does (1.0 to 4.0.1 kept the last, as pandas does).
+    it('uses the first value-label table when a name repeats', async () => {
         const source = await DtaDataSource.create(build_dta_fixture(4, false, {
             valueLabelNames: { amount: 'absent_lbl' },
             extraValueLabelTables: [
@@ -828,7 +829,7 @@ describe('DtaDataSource', () => {
                 { name: 'status_lbl', entries: [{ value: 1, label: 'Wrong duplicate' }] },
             ],
         }));
-        expect(source.column_filter_metadata(0, 0)?.valueLabel?.('1')).toBe('Wrong duplicate');
+        expect(source.column_filter_metadata(0, 0)?.valueLabel?.('1')).toBe('Zulu');
         expect(source.column_filter_metadata(0, 3)?.valueLabel?.('.a')).toBe('Refused');
         expect(source.column_filter_metadata(0, 1)).toBeUndefined();
     });
@@ -1454,8 +1455,9 @@ describe('DtaDataSource', () => {
         expect(source.column_filter_metadata(0, 0)?.valueLabel?.('1')).toBe('');
     });
 
-    // dta-parser 1.0 reads label text without a NUL up to the end of the block.
-    it('reads value-label text without a NUL up to the end of the block', async () => {
+    // dta-parser 4.0.2 rejects label text without a NUL (1.0 to 4.0.1 read
+    // it up to the end of the block).
+    it('rejects value-label text without a NUL', async () => {
         const corrupt = build_dta_fixture(4, false, {
             statusLabels: [{ value: 1, label: 'Only' }],
         });
@@ -1467,7 +1469,7 @@ describe('DtaDataSource', () => {
         corrupt[text_start + text_length - 1] = 'X'.charCodeAt(0);
         const source = await DtaDataSource.create(corrupt);
 
-        expect(source.column_filter_metadata(0, 0)?.valueLabel?.('1')).toBe('OnlyX');
+        expect(thrown_code(() => source.column_filter_metadata(0, 0))).toBe('DTA_CORRUPT');
     });
 
     it('requires an exact modern value-label payload length', async () => {
