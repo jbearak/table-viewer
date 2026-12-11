@@ -2569,6 +2569,29 @@ describe('write_xlsx_cell_edits', () => {
         }])).not.toThrow();
     });
 
+    it('refuses a cut whose source cell holds a picture placed in the cell', () => {
+        const pictured = patched_basic([[
+            '/xl/worksheets/sheet1.xml',
+            '<c r="B2"><v>30</v></c>',
+            '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>',
+        ]]);
+        const cut = (from: { row: number; col: number }) => [{
+            sheetIndex: 0,
+            edits: [
+                { row: from.row, col: from.col, value: '' },
+                { row: 2, col: 1, value: '#VALUE!', movedFrom: from },
+            ],
+        }];
+        expect(() => write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 1 })))
+            .toThrow(/B2 on "People" holds a picture/);
+        // A cut from another cell, or pasting back onto the same cell, still saves.
+        expect(() => write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 0 }))).not.toThrow();
+        expect(() => write_xlsx_workbook_cell_edits(pictured, [{
+            sheetIndex: 0,
+            edits: [{ row: 1, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } }],
+        }])).not.toThrow();
+    });
+
     it('applies chained moves in order and respects explicit formula edit order', async () => {
         const raw = patched_basic([[
             '/xl/worksheets/sheet1.xml',

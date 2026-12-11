@@ -10,6 +10,7 @@ import {
     type CellArea,
     type ExcelTablePlacement,
     worksheet_content_cells,
+    worksheet_value_metadata_cells,
     writable_worksheet_sheet_data,
     type XlsxCellEdit,
 } from './xlsx-cell-write';
@@ -1489,6 +1490,21 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             )) content_sources.add(`${sheet_index}:${key}`);
+            // A picture placed in a cell is value metadata the writer can't
+            // move: the cut would leave a bare `#VALUE!` and lose the picture.
+            const pictured = worksheet_value_metadata_cells(
+                worksheet_scan_input(content),
+                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
+            );
+            for (const move of sheet_moves) {
+                if (move.sourceRow === move.destinationRow && move.sourceColumn === move.destinationColumn) continue;
+                if (!pictured.has(`${move.sourceRow}:${move.sourceColumn}`)) continue;
+                throw new Error(
+                    `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
+                    + ` on "${parts[sheet_index]?.name ?? 'this sheet'}" holds a picture or other cell content`
+                    + ' Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
+                );
+            }
         }
         const destinations_by_operation = new Set(moves.map((move) =>
             `${move.order ?? 0}:${move.sheetIndex}:${move.destinationRow}:${move.destinationColumn}`));
