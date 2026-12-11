@@ -2474,8 +2474,11 @@ describe('write_xlsx_cell_edits', () => {
         } finally {
             read_spy.mockRestore();
         }
+        // Each worksheet once, plus the moved sheet's relationships, read
+        // for notes on the cut cells.
         expect(worksheet_reads).toEqual([
             '/xl/worksheets/sheet1.xml',
+            '/xl/worksheets/_rels/sheet1.xml.rels',
             '/xl/worksheets/sheet2.xml',
         ]);
         const { data } = await parse_xlsx(out);
@@ -2522,6 +2525,43 @@ describe('write_xlsx_cell_edits', () => {
         ]) {
             expect(() => write_xlsx_workbook_cell_edits(with_names(names), cut), names).not.toThrow();
         }
+    });
+
+    it('refuses a cut whose source cell has a note', () => {
+        const noted = (refs: string[], threaded = false): Uint8Array => {
+            const zip = ZipPackage.open(patched_basic([]));
+            const enc = new TextEncoder();
+            const type = threaded
+                ? 'http://schemas.microsoft.com/office/2017/10/relationships/threadedComment'
+                : 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments';
+            zip.add('/xl/worksheets/_rels/sheet1.xml.rels', enc.encode(
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + `<Relationship Id="rId1" Type="${type}" Target="../notes1.xml"/></Relationships>`,
+            ));
+            zip.add('/xl/notes1.xml', enc.encode(threaded
+                ? '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
+                    + refs.map((ref, index) => `<threadedComment ref="${ref}" id="{0000000${index}}"><text>Approved</text></threadedComment>`).join('')
+                    + '</ThreadedComments>'
+                : '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    + '<authors><author>Maria</author></authors><commentList>'
+                    + refs.map((ref) => `<comment ref="${ref}" authorId="0"><text><r><t>Approved</t></r></text></comment>`).join('')
+                    + '</commentList></comments>'));
+            return zip.write();
+        };
+        const cut = [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '30', movedFrom: { row: 1, col: 1 } },
+            ],
+        }];
+        expect(() => write_xlsx_workbook_cell_edits(noted(['B2']), cut))
+            .toThrow(/B2 on "People" has a note/);
+        expect(() => write_xlsx_workbook_cell_edits(noted(['$B$2'], true), cut))
+            .toThrow(/B2 on "People" has a note/);
+        // A note elsewhere, or on the destination, doesn't stop the cut.
+        expect(() => write_xlsx_workbook_cell_edits(noted(['A2', 'B3', 'AB2']), cut)).not.toThrow();
     });
 
     it('applies chained moves in order and respects explicit formula edit order', async () => {
