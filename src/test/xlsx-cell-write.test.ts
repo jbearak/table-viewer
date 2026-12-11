@@ -1,3 +1,4 @@
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import CFB from 'cfb';
@@ -2885,6 +2886,20 @@ describe('write_xlsx_cell_edits', () => {
         }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
         // Still the string, not the number 123.
         expect(saved).toMatch(/<c r="E6"[^>]* t="inlineStr"><is><t>123<\/t><\/is><\/c>/);
+    });
+
+    it('keeps plain runs a legacy move was given on a bold cell, which unbold it', () => {
+        // Style 1 is bold: plain runs there are formatting the user chose.
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Sheet1', body: '<sheetData><row r="1">'
+            + '<c r="A1" t="inlineStr"><is><t>123</t></is></c><c r="B1" s="1"/></row></sheetData>' }] });
+        const saved = part(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '123', runs: [{ text: '123' }], movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        expect(saved).toMatch(/<c r="B1" s="1" t="inlineStr"><is><r><rPr>/);
     });
 
     it('never matches a legacy destination typed as 000 to a stored zero', () => {
