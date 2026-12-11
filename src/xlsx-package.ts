@@ -1499,11 +1499,15 @@ export function write_xlsx_workbook_cell_edits(
             // Pasted back onto its own cell, the rewrite still drops the
             // metadata, so that is refused too. A cell an earlier cut pasted
             // over no longer holds the picture.
+            const first_paste = new Map<string, number>();
             for (const move of sheet_moves) {
-                if (!pictured.has(`${move.sourceRow}:${move.sourceColumn}`)) continue;
-                if (sheet_moves.some((earlier) => (earlier.order ?? 0) < (move.order ?? 0)
-                    && earlier.destinationRow === move.sourceRow
-                    && earlier.destinationColumn === move.sourceColumn)) continue;
+                const key = `${move.destinationRow}:${move.destinationColumn}`;
+                first_paste.set(key, Math.min(first_paste.get(key) ?? Infinity, move.order ?? 0));
+            }
+            for (const move of sheet_moves) {
+                const key = `${move.sourceRow}:${move.sourceColumn}`;
+                if (!pictured.has(key)) continue;
+                if ((first_paste.get(key) ?? Infinity) < (move.order ?? 0)) continue;
                 throw new Error(
                     `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
                     + ` on "${parts[sheet_index]?.name ?? 'this sheet'}" holds a picture or other cell content`
