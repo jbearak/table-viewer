@@ -12,7 +12,7 @@ import type {
     PendingRowFormat,
     SavedAppendedRowSnapshot,
 } from './pending-changes';
-import { capture_xlsx_append_row_format } from './xlsx-package';
+import { capture_xlsx_append_row_formats } from './xlsx-package';
 
 function content_digest(bytes: Uint8Array): string {
     return createHash('sha256').update(bytes).digest('hex');
@@ -206,17 +206,33 @@ export function physical_row_format(
     source_row: number,
     xlsx_bytes: Uint8Array | undefined,
 ): PendingRowFormat {
-    if (xlsx_bytes === undefined) return { kind: 'none' };
+    return physical_row_formats(source, sheet_index, [source_row], xlsx_bytes)[0];
+}
+
+/**
+ * {@link physical_row_format} for several rows of one worksheet, reading the
+ * package once. A save or Undo can cover every row of a large paste.
+ */
+export function physical_row_formats(
+    source: DataSource,
+    sheet_index: number,
+    source_rows: readonly number[],
+    xlsx_bytes: Uint8Array | undefined,
+): PendingRowFormat[] {
+    if (xlsx_bytes === undefined) return source_rows.map(() => ({ kind: 'none' }));
     const sheet = source.meta().sheets[sheet_index];
     if (!sheet) throw new Error('A saved appended row lost its worksheet.');
-    return capture_xlsx_append_row_format(
+    const header_source_row = sheet.excelFirstRowHeader?.active === true
+        ? sheet.excelFirstRowHeader.sourceRow
+        : undefined;
+    return capture_xlsx_append_row_formats(
         xlsx_bytes,
         sheet_index,
-        source_row + 1,
-        sheet.columnCount,
-        sheet.excelFirstRowHeader?.active === true
-            ? sheet.excelFirstRowHeader.sourceRow
-            : undefined,
+        source_rows.map((source_row) => ({
+            source_row_count: source_row + 1,
+            column_count: sheet.columnCount,
+            ...(header_source_row === undefined ? {} : { header_source_row }),
+        })),
     );
 }
 
@@ -236,12 +252,33 @@ export function saved_row_unchanged(
     },
     xlsx_bytes: Uint8Array | undefined,
 ): boolean {
+    return first_changed_saved_row(source, sheet_index, [saved], xlsx_bytes) === -1;
+}
+
+/**
+ * {@link saved_row_unchanged} for every row of `saved`, reading the package
+ * once: the index of the first row that changed, or -1 when none did.
+ */
+export function first_changed_saved_row(
+    source: DataSource,
+    sheet_index: number,
+    saved: readonly {
+        readonly sourceRow: number;
+        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>;
+    }[],
+    xlsx_bytes: Uint8Array | undefined,
+): number {
+    if (saved.length === 0) return -1;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const format = physical_row_format(source, sheet_index, saved.sourceRow, xlsx_bytes);
-    const current = saved_row_physical_fingerprint({
-        cells: source_row_cells_for_fingerprint(source, sheet_index, saved.sourceRow),
-        format,
-    });
-    return current === saved_row_physical_fingerprint(saved.savedRow);
+    const formats = physical_row_formats(
+        source,
+        sheet_index,
+        saved.map((entry) => entry.sourceRow),
+        xlsx_bytes,
+    );
+    return saved.findIndex((entry, index) => saved_row_physical_fingerprint({
+        cells: source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow),
+        format: formats[index],
+    }) !== saved_row_physical_fingerprint(entry.savedRow));
 }

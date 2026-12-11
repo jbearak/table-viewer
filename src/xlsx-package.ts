@@ -500,24 +500,71 @@ export function capture_xlsx_append_row_format(
     viewer_row_height?: number,
     anchor_row?: number | null,
 ): XlsxPendingRowFormat {
-    if (
-        !Number.isSafeInteger(sheet_index)
-        || sheet_index < 0
-        || !Number.isSafeInteger(source_row_count)
-        || source_row_count < 0
-        || source_row_count > 1_048_576
-        || !Number.isSafeInteger(column_count)
-        || column_count <= 0
-        || column_count > 256
-    ) throw new Error('Invalid worksheet append format request');
-    if (
-        anchor_row !== undefined
-        && anchor_row !== null
-        && (!Number.isSafeInteger(anchor_row)
-            || anchor_row < 0
-            || anchor_row >= source_row_count
-            || anchor_row === header_source_row)
-    ) throw new Error('Invalid worksheet insert format row');
+    return capture_xlsx_append_row_formats(raw, sheet_index, [{
+        source_row_count,
+        column_count,
+        ...(header_source_row === undefined ? {} : { header_source_row }),
+        ...(viewer_row_height === undefined ? {} : { viewer_row_height }),
+        ...(anchor_row === undefined ? {} : { anchor_row }),
+    }])[0];
+}
+
+/** One {@link capture_xlsx_append_row_format} request, for the batch form. */
+export interface XlsxAppendRowFormatRequest {
+    readonly source_row_count: number;
+    readonly column_count: number;
+    readonly header_source_row?: number;
+    readonly viewer_row_height?: number;
+    readonly anchor_row?: number | null;
+}
+
+/**
+ * {@link capture_xlsx_append_row_format} for several rows of one worksheet,
+ * opening the package and scanning the worksheet once for all of them. A save
+ * that appends many rows captures each one's format: one scan per row made it
+ * rows × worksheet size.
+ */
+export function capture_xlsx_append_row_formats(
+    raw: Uint8Array,
+    sheet_index: number,
+    requests: readonly XlsxAppendRowFormatRequest[],
+): XlsxPendingRowFormat[] {
+    if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
+        throw new Error('Invalid worksheet append format request');
+    }
+    const template_rows = requests.map((request) => {
+        const {
+            source_row_count,
+            column_count,
+            header_source_row,
+            anchor_row,
+        } = request;
+        if (
+            !Number.isSafeInteger(source_row_count)
+            || source_row_count < 0
+            || source_row_count > 1_048_576
+            || !Number.isSafeInteger(column_count)
+            || column_count <= 0
+            || column_count > 256
+        ) throw new Error('Invalid worksheet append format request');
+        if (
+            anchor_row !== undefined
+            && anchor_row !== null
+            && (!Number.isSafeInteger(anchor_row)
+                || anchor_row < 0
+                || anchor_row >= source_row_count
+                || anchor_row === header_source_row)
+        ) throw new Error('Invalid worksheet insert format row');
+        let templateSourceRow: number | null = source_row_count === 0
+            ? null
+            : source_row_count - 1;
+        if (templateSourceRow === header_source_row) {
+            templateSourceRow = templateSourceRow === 0 ? null : templateSourceRow - 1;
+        }
+        if (anchor_row !== undefined) templateSourceRow = anchor_row;
+        return templateSourceRow;
+    });
+    if (requests.length === 0) return [];
 
     let zip: ZipPackage;
     try {
@@ -533,157 +580,189 @@ export function capture_xlsx_append_row_format(
     const sheet_data = writable_worksheet_sheet_data(xml).element;
 
     const styles = read_part_bytes(zip, '/xl/styles.xml') ?? new Uint8Array();
-    let templateSourceRow: number | null = source_row_count === 0
-        ? null
-        : source_row_count - 1;
-    if (templateSourceRow === header_source_row) {
-        templateSourceRow = templateSourceRow === 0 ? null : templateSourceRow - 1;
-    }
-    if (anchor_row !== undefined) templateSourceRow = anchor_row;
-    const cellStyleIndexes: Array<number | null> = Array(column_count).fill(null);
-    let nativeRowHeight: number | undefined;
-    let rowStyleIndex: number | undefined;
-    let thickTop: true | undefined;
-    let thickBottom: true | undefined;
-    let phonetic: true | undefined;
 
-    if (templateSourceRow !== null) {
-        const seen_columns = new Set<number>();
-        const rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-            capture_cell: (row) => row === templateSourceRow,
+    // One scan for every template row: each row's cells in document order,
+    // with their raw `s` attribute.
+    const wanted_rows = new Set<number>();
+    for (const row of template_rows) if (row !== null) wanted_rows.add(row);
+    const row_cells = new Map<number, { col: number; raw_style: string | null }[]>();
+    const rows: ReturnType<typeof scan_rows> = wanted_rows.size === 0
+        ? new Map()
+        : scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+            capture_cell: (row) => wanted_rows.has(row),
             on_cell: (row, col, cell) => {
-                if (row !== templateSourceRow || col >= column_count) return;
+                if (!wanted_rows.has(row)) return;
+                let cells = row_cells.get(row);
+                if (cells === undefined) {
+                    cells = [];
+                    row_cells.set(row, cells);
+                }
+                cells.push({
+                    col,
+                    raw_style: get_tag_attr(xml, cell.start, cell.inner_start, 's'),
+                });
+            },
+        });
+
+    const styles_text = styles.length === 0 ? null : Buffer.from(styles).toString('utf8');
+    let parsed_styles: {
+        readonly fonts: ReturnType<typeof parse_styles>['fonts'];
+        readonly xfs: ReturnType<typeof parse_styles>['xfs'];
+        readonly resolve: ReturnType<typeof create_number_format_resolver>;
+    } | undefined;
+    const styles_parsed = () => {
+        if (parsed_styles !== undefined) return parsed_styles;
+        const { fonts, xfs, format_map } = parse_styles(styles_text!);
+        parsed_styles = {
+            fonts,
+            xfs,
+            resolve: create_number_format_resolver(xfs, format_map, read_datemode(zip)),
+        };
+        return parsed_styles;
+    };
+    let append_style_tables: ReturnType<typeof parse_append_style_tables> | undefined;
+
+    return requests.map((request, index) => {
+        const { column_count, viewer_row_height } = request;
+        const templateSourceRow = template_rows[index];
+        const cellStyleIndexes: Array<number | null> = Array(column_count).fill(null);
+        let nativeRowHeight: number | undefined;
+        let rowStyleIndex: number | undefined;
+        let thickTop: true | undefined;
+        let thickBottom: true | undefined;
+        let phonetic: true | undefined;
+
+        if (templateSourceRow !== null) {
+            const seen_columns = new Set<number>();
+            for (const { col, raw_style } of row_cells.get(templateSourceRow) ?? []) {
+                if (col >= column_count) continue;
                 if (seen_columns.has(col)) {
                     throw new Error('The append format row contains duplicate cells');
                 }
                 seen_columns.add(col);
-                const raw_style = get_tag_attr(xml, cell.start, cell.inner_start, 's');
-                if (raw_style === null) return;
+                if (raw_style === null) continue;
                 const style = parse_append_style_index(
                     raw_style,
                     'The append format row contains an invalid style',
                 );
                 cellStyleIndexes[col] = style;
-            },
-        });
-        const owners = rows.get(templateSourceRow);
-        if (owners && owners.length > 1) {
-            throw new Error('The append format row is ambiguous');
-        }
-        const owner = owners?.[0];
-        if (owner) {
-            const boolean_attribute = (name: string): boolean => {
-                const raw = get_tag_attr(xml, owner.start, owner.inner_start, name);
-                if (raw === null || raw === '0' || raw === 'false') return false;
-                if (raw === '1' || raw === 'true') return true;
-                throw new Error(`The append format row has an invalid ${name} flag`);
-            };
-            const raw_height = get_tag_attr(xml, owner.start, owner.inner_start, 'ht');
-            if (raw_height !== null) {
-                const parsed = Number(raw_height);
-                if (!Number.isFinite(parsed) || parsed <= 0) {
-                    throw new Error('The append format row has an invalid height');
+            }
+            const owners = rows.get(templateSourceRow);
+            if (owners && owners.length > 1) {
+                throw new Error('The append format row is ambiguous');
+            }
+            const owner = owners?.[0];
+            if (owner) {
+                const boolean_attribute = (name: string): boolean => {
+                    const raw = get_tag_attr(xml, owner.start, owner.inner_start, name);
+                    if (raw === null || raw === '0' || raw === 'false') return false;
+                    if (raw === '1' || raw === 'true') return true;
+                    throw new Error(`The append format row has an invalid ${name} flag`);
+                };
+                const raw_height = get_tag_attr(xml, owner.start, owner.inner_start, 'ht');
+                if (raw_height !== null) {
+                    const parsed = Number(raw_height);
+                    if (!Number.isFinite(parsed) || parsed <= 0) {
+                        throw new Error('The append format row has an invalid height');
+                    }
+                    nativeRowHeight = parsed;
                 }
-                nativeRowHeight = parsed;
+                const custom_format = boolean_attribute('customFormat');
+                const raw_row_style = get_tag_attr(xml, owner.start, owner.inner_start, 's');
+                if (raw_row_style !== null) {
+                    const parsed = parse_append_style_index(
+                        raw_row_style,
+                        'The append format row contains an invalid row style',
+                    );
+                    if (custom_format) rowStyleIndex = parsed;
+                } else if (custom_format) {
+                    rowStyleIndex = 0;
+                }
+                if (boolean_attribute('thickTop')) thickTop = true;
+                if (boolean_attribute('thickBot')) thickBottom = true;
+                if (boolean_attribute('ph')) phonetic = true;
             }
-            const custom_format = boolean_attribute('customFormat');
-            const raw_row_style = get_tag_attr(xml, owner.start, owner.inner_start, 's');
-            if (raw_row_style !== null) {
-                const parsed = parse_append_style_index(
-                    raw_row_style,
-                    'The append format row contains an invalid row style',
-                );
-                if (custom_format) rowStyleIndex = parsed;
-            } else if (custom_format) {
-                rowStyleIndex = 0;
-            }
-            if (boolean_attribute('thickTop')) thickTop = true;
-            if (boolean_attribute('thickBot')) thickBottom = true;
-            if (boolean_attribute('ph')) phonetic = true;
         }
-    }
-
-    const styles_text = styles.length === 0 ? null : Buffer.from(styles).toString('utf8');
-    const { cellNumberFormats, cellFontStyles, rowNumberFormat, rowFontStyle } = styles_text === null
-        ? (() => {
-            if (
-                cellStyleIndexes.some((style) => style !== null && style !== 0)
-                || (rowStyleIndex !== undefined && rowStyleIndex !== 0)
-            ) {
-                throw new Error('The append format row references a missing cell style');
-            }
-            return {
-                cellNumberFormats: cellStyleIndexes.map(() => null),
-                cellFontStyles: cellStyleIndexes.map(() => ({
-                    bold: false,
-                    italic: false,
-                })),
-                rowNumberFormat: rowStyleIndex === undefined ? undefined : null,
-                rowFontStyle: rowStyleIndex === undefined ? undefined : {
-                    bold: false,
-                    italic: false,
-                },
-            };
-        })()
-        : (() => {
-            const { fonts, xfs, format_map } = parse_styles(styles_text);
-            if (
-                cellStyleIndexes.some((style) => style !== null && style >= xfs.length)
-                || (rowStyleIndex !== undefined && rowStyleIndex >= xfs.length)
-            ) {
-                throw new Error('The append format row references a missing cell style');
-            }
-            const resolve = create_number_format_resolver(xfs, format_map, read_datemode(zip));
-            const row_font = rowStyleIndex === undefined
-                ? undefined
-                : get_style(rowStyleIndex, xfs, fonts);
-            return {
-                cellNumberFormats: cellStyleIndexes.map(
-                    (style) => resolve(style ?? rowStyleIndex ?? 0) ?? null,
-                ),
-                cellFontStyles: cellStyleIndexes.map((style) => {
-                    const font = get_style(style ?? rowStyleIndex ?? 0, xfs, fonts);
-                    return { bold: font.bold, italic: font.italic };
-                }),
-                rowNumberFormat: rowStyleIndex === undefined
+        const { cellNumberFormats, cellFontStyles, rowNumberFormat, rowFontStyle } = styles_text === null
+            ? (() => {
+                if (
+                    cellStyleIndexes.some((style) => style !== null && style !== 0)
+                    || (rowStyleIndex !== undefined && rowStyleIndex !== 0)
+                ) {
+                    throw new Error('The append format row references a missing cell style');
+                }
+                return {
+                    cellNumberFormats: cellStyleIndexes.map(() => null),
+                    cellFontStyles: cellStyleIndexes.map(() => ({
+                        bold: false,
+                        italic: false,
+                    })),
+                    rowNumberFormat: rowStyleIndex === undefined ? undefined : null,
+                    rowFontStyle: rowStyleIndex === undefined ? undefined : {
+                        bold: false,
+                        italic: false,
+                    },
+                };
+            })()
+            : (() => {
+                const { fonts, xfs, resolve } = styles_parsed();
+                if (
+                    cellStyleIndexes.some((style) => style !== null && style >= xfs.length)
+                    || (rowStyleIndex !== undefined && rowStyleIndex >= xfs.length)
+                ) {
+                    throw new Error('The append format row references a missing cell style');
+                }
+                const row_font = rowStyleIndex === undefined
                     ? undefined
-                    : resolve(rowStyleIndex) ?? null,
-                rowFontStyle: row_font === undefined ? undefined : {
-                    bold: row_font.bold,
-                    italic: row_font.italic,
-                },
-            };
-        })();
-    const append_style_tables = parse_append_style_tables(styles_text);
-    const styleFingerprint = append_style_dependency_fingerprint(
-        append_style_tables,
-        cellStyleIndexes,
-        rowStyleIndex,
-    );
-    const cellStyleFingerprints = cellStyleIndexes.map((style) =>
-        append_style_dependency_fingerprint(append_style_tables, [style], rowStyleIndex));
-    return Object.freeze({
-        kind: 'xlsx',
-        templateSourceRow,
-        styleFingerprint,
-        cellStyleIndexes: Object.freeze(cellStyleIndexes),
-        cellStyleFingerprints: Object.freeze(cellStyleFingerprints),
-        cellNumberFormats: Object.freeze(cellNumberFormats),
-        cellFontStyles: Object.freeze(cellFontStyles.map((entry) => Object.freeze(entry))),
-        ...(rowStyleIndex === undefined ? {} : { rowStyleIndex }),
-        ...(rowNumberFormat === undefined ? {} : {
-            rowNumberFormat: rowNumberFormat === null
-                ? null
-                : Object.freeze(rowNumberFormat),
-        }),
-        ...(rowFontStyle === undefined ? {} : {
-            rowFontStyle: Object.freeze(rowFontStyle),
-        }),
-        ...(thickTop === undefined ? {} : { thickTop }),
-        ...(thickBottom === undefined ? {} : { thickBottom }),
-        ...(phonetic === undefined ? {} : { phonetic }),
-        ...(nativeRowHeight === undefined ? {} : { nativeRowHeight }),
-        ...(viewer_row_height === undefined ? {} : { viewerRowHeight: viewer_row_height }),
+                    : get_style(rowStyleIndex, xfs, fonts);
+                return {
+                    cellNumberFormats: cellStyleIndexes.map(
+                        (style) => resolve(style ?? rowStyleIndex ?? 0) ?? null,
+                    ),
+                    cellFontStyles: cellStyleIndexes.map((style) => {
+                        const font = get_style(style ?? rowStyleIndex ?? 0, xfs, fonts);
+                        return { bold: font.bold, italic: font.italic };
+                    }),
+                    rowNumberFormat: rowStyleIndex === undefined
+                        ? undefined
+                        : resolve(rowStyleIndex) ?? null,
+                    rowFontStyle: row_font === undefined ? undefined : {
+                        bold: row_font.bold,
+                        italic: row_font.italic,
+                    },
+                };
+            })();
+        const style_tables = append_style_tables ??= parse_append_style_tables(styles_text);
+        const styleFingerprint = append_style_dependency_fingerprint(
+            style_tables,
+            cellStyleIndexes,
+            rowStyleIndex,
+        );
+        const cellStyleFingerprints = cellStyleIndexes.map((style) =>
+            append_style_dependency_fingerprint(style_tables, [style], rowStyleIndex));
+        return Object.freeze({
+            kind: 'xlsx',
+            templateSourceRow,
+            styleFingerprint,
+            cellStyleIndexes: Object.freeze(cellStyleIndexes),
+            cellStyleFingerprints: Object.freeze(cellStyleFingerprints),
+            cellNumberFormats: Object.freeze(cellNumberFormats),
+            cellFontStyles: Object.freeze(cellFontStyles.map((entry) => Object.freeze(entry))),
+            ...(rowStyleIndex === undefined ? {} : { rowStyleIndex }),
+            ...(rowNumberFormat === undefined ? {} : {
+                rowNumberFormat: rowNumberFormat === null
+                    ? null
+                    : Object.freeze(rowNumberFormat),
+            }),
+            ...(rowFontStyle === undefined ? {} : {
+                rowFontStyle: Object.freeze(rowFontStyle),
+            }),
+            ...(thickTop === undefined ? {} : { thickTop }),
+            ...(thickBottom === undefined ? {} : { thickBottom }),
+            ...(phonetic === undefined ? {} : { phonetic }),
+            ...(nativeRowHeight === undefined ? {} : { nativeRowHeight }),
+            ...(viewer_row_height === undefined ? {} : { viewerRowHeight: viewer_row_height }),
+        });
     });
 }
 
