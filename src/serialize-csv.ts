@@ -8,6 +8,9 @@ export interface CsvSerializationOptions {
     readonly originalColumnCounts?: readonly number[];
     readonly lineEnding?: '\r\n' | '\r' | '\n';
     readonly headerLine?: string;
+    /** Whether untouched data row `row` was an empty line in the source (see
+     *  `DataSource.record_is_blank_line`). Absent: every such row was. */
+    readonly recordIsBlankLine?: (row: number) => boolean;
 }
 
 export interface PreparedCsvSerializer {
@@ -35,6 +38,7 @@ export function prepare_csv_serializer(
         originalColumnCounts: original_column_counts,
         lineEnding: line_ending = '\n',
         headerLine: header_line,
+        recordIsBlankLine: record_is_blank_line,
     } = options;
 
     // Retain only one numeric maximum per edited row. The edit record already
@@ -61,13 +65,19 @@ export function prepare_csv_serializer(
         if (max_edit_column !== undefined && max_edit_column >= col_count) {
             col_count = max_edit_column + 1;
         }
+        let edited = false;
         for (let c = 0; c < col_count; c++) {
             const key = `${r}:${c}`;
-            const value = edits && Object.prototype.hasOwnProperty.call(edits, key)
-                ? edits[key]
-                : get_raw_cell_text(row[c]?.raw ?? null);
+            const has_edit = edits !== undefined && Object.prototype.hasOwnProperty.call(edits, key);
+            if (has_edit) edited = true;
+            const value = has_edit ? edits[key] : get_raw_cell_text(row[c]?.raw ?? null);
             fields.push(quote_field(value, delimiter));
         }
+        if (
+            fields.length === 1
+            && fields[0] === ''
+            && (edited || (record_is_blank_line !== undefined && !record_is_blank_line(r)))
+        ) return QUOTED_EMPTY_FIELD;
         return fields.join(delimiter);
     };
 
@@ -132,6 +142,13 @@ export function serialize_csv(
     return serializer.headerPrefix + serializer.serialize_rows(rows, 0);
 }
 
+/**
+ * A record of one empty field, quoted. Written as an empty line instead,
+ * Python's csv module and pandas skip it, so the record would be lost; their
+ * own writers emit `""` for it. An empty line the source already had is kept.
+ */
+const QUOTED_EMPTY_FIELD = '""';
+
 function quote_field(value: string, delimiter: string): string {
     if (
         value.includes(delimiter) ||
@@ -144,12 +161,20 @@ function quote_field(value: string, delimiter: string): string {
     return value;
 }
 
-/** Serialize one explicit full-width appended record, including its terminator. */
+/**
+ * Serialize one explicit full-width record, including its terminator. A
+ * record of one empty field is written `""` unless `keep_blank_line` says the
+ * source spelled it as an empty line.
+ */
 export function serialize_delimited_values(
     values: readonly string[],
     delimiter: ',' | '\t',
     line_ending: '\r\n' | '\r' | '\n' = '\n',
+    keep_blank_line = false,
 ): string {
+    if (values.length === 1 && values[0] === '' && !keep_blank_line) {
+        return QUOTED_EMPTY_FIELD + line_ending;
+    }
     return values.map((value) => quote_field(value, delimiter)).join(delimiter)
         + line_ending;
 }

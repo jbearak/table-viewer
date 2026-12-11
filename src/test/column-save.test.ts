@@ -256,3 +256,21 @@ describe('plan_csv_save on a file that is not UTF-8', () => {
         expect(output).not.toContain('bob');
     });
 });
+
+describe('plan_csv_save with a column layout and records of one empty field', () => {
+    it('quotes records left with one empty field and keeps empty lines', async () => {
+        const { output } = await plan('h,k\n,x\n\na,1\nb,2\n', '/tmp/c.csv', (bytes) => changes(
+            bytes, 4, 2,
+            layout([s(0), s(1)], [1]),
+        ), { '3:0': '' });
+        expect(output).toBe('h\n""\n\na\n""\n');
+    });
+
+    it('quotes a header left with one empty field', async () => {
+        const { output } = await plan('name,\nAlice,1\n', '/tmp/c.csv', (bytes) => changes(
+            bytes, 1, 2,
+            layout([s(0), s(1)], [0]),
+        ));
+        expect(output).toBe('""\n1\n');
+    });
+});

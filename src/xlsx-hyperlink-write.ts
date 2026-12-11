@@ -54,6 +54,14 @@ export interface XlsxHyperlinkEdit {
     readonly col: number;
     /** The link to write, or null to clear the cell's link. */
     readonly link: CellHyperlink | null;
+    /**
+     * The edit leaves an internal link's location as the cell already had it
+     * (a tooltip-only change). Keep the location the worksheet now holds at
+     * this cell instead of `link.location`: a row or column change in the
+     * same save has already adjusted it, and `link.location` still names the
+     * cells from before that change.
+     */
+    readonly keepLocation?: boolean;
 }
 
 /** The two texts a worksheet's hyperlink edits change. `rels_xml` is null when
@@ -649,9 +657,14 @@ export function apply_hyperlink_edits(
     const displaced_r_ids = new Set<string>();
     /** `display` of the element an edit replaces, so it survives the rebuild. */
     const displaced_display = new Map<string, string>();
+    /** Internal `location` of the element an edit replaces, for `keepLocation`. */
+    const displaced_location = new Map<string, string>();
     for (const link of current) {
         if (by_ref.has(link.ref)) {
             if (link.r_id) displaced_r_ids.add(link.r_id);
+            else if (link.location !== null && link.location !== '') {
+                displaced_location.set(link.ref, link.location);
+            }
             if (link.display !== null && link.display !== '') {
                 displaced_display.set(link.ref, link.display);
             }
@@ -671,8 +684,11 @@ export function apply_hyperlink_edits(
         if (edit.link.kind === 'internal') {
             const tooltip = edit.link.tooltip !== undefined
                 ? ` tooltip="${encode_xml_attr(edit.link.tooltip)}"` : '';
+            const location = edit.keepLocation === true
+                ? displaced_location.get(ref) ?? edit.link.location
+                : edit.link.location;
             added.push(
-                `<${hyperlink_name} ref="${ref}" location="${encode_xml_attr(edit.link.location)}"`
+                `<${hyperlink_name} ref="${ref}" location="${encode_xml_attr(location)}"`
                 + `${display}${tooltip}/>`,
             );
         } else {
@@ -705,6 +721,14 @@ export function apply_hyperlink_edits(
 
     // Splice the worksheet once, even when adding both a section and `xmlns:r`.
     const elements = [...kept, ...added];
+    // The reader refuses a sheet with more links than this, so writing one
+    // would save a workbook that can't be reopened.
+    const link_limit = WORKSHEET_CHILD_LIMITS.get('hyperlink')!;
+    if (elements.length > link_limit) {
+        throw new Error(
+            `Can't save: this worksheet would have more than ${link_limit.toLocaleString('en-US')} links.`,
+        );
+    }
     const sheet_splices: Array<{ start: number; end: number; text: string }> = [];
     if (elements.length === 0) {
         if (section) sheet_splices.push({

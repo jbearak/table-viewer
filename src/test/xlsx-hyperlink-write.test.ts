@@ -591,3 +591,44 @@ describe('apply_hyperlink_edits', () => {
         expect(out.sheet_xml.indexOf('<hyperlinks>')).toBeLessThan(out.sheet_xml.indexOf('<pageMargins'));
     });
 });
+
+describe('apply_hyperlink_edits link count and kept locations', () => {
+    const LIMIT = 65_530;
+    const full_sheet = (): string => {
+        const links: string[] = [];
+        for (let index = 0; index < LIMIT; index += 1) {
+            links.push(`<hyperlink ref="A${index + 2}" location="S!A1"/>`);
+        }
+        return sheet(`<sheetData/><hyperlinks>${links.join('')}</hyperlinks>`);
+    };
+
+    it('refuses an edit that would write more links than the reader opens', () => {
+        expect(() => apply_hyperlink_edits(full_sheet(), null, [
+            { row: 0, col: 0, link: internal('S!A2') },
+        ])).toThrow(/more than 65,530 links/);
+    });
+
+    it('still replaces and removes links on a sheet at the limit', () => {
+        const replaced = apply_hyperlink_edits(full_sheet(), null, [
+            { row: 1, col: 0, link: internal('S!B1') },
+        ]);
+        expect(scan_worksheet_hyperlinks(replaced.sheet_xml)).toHaveLength(LIMIT);
+        const removed = apply_hyperlink_edits(full_sheet(), null, [{ row: 1, col: 0, link: null }]);
+        expect(scan_worksheet_hyperlinks(removed.sheet_xml)).toHaveLength(LIMIT - 1);
+    });
+
+    it('keeps the location the sheet holds for a keepLocation edit', () => {
+        const xml = sheet('<sheetData/><hyperlinks><hyperlink ref="A1" location="\'R&amp;D\'!A2" tooltip="Old"/></hyperlinks>');
+        const out = apply_hyperlink_edits(xml, null, [
+            { row: 0, col: 0, link: internal("'R&D'!A3", 'New'), keepLocation: true },
+        ]);
+        expect(out.sheet_xml).toContain('<hyperlink ref="A1" location="\'R&amp;D\'!A2" tooltip="New"/>');
+    });
+
+    it('writes the edit location for keepLocation when the sheet has no internal link there', () => {
+        const out = apply_hyperlink_edits(sheet('<sheetData/>'), null, [
+            { row: 0, col: 0, link: internal('S!A3', 'New'), keepLocation: true },
+        ]);
+        expect(out.sheet_xml).toContain('<hyperlink ref="A1" location="S!A3" tooltip="New"/>');
+    });
+});
