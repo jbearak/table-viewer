@@ -13,6 +13,10 @@ import {
  *
  * Syntax: `**bold**`, `*italic*`, `<u>underline</u>`, `~~strike~~`, backslash
  * escapes. Nothing else — headings, links, code spans etc. are literal text.
+ * A run of backslashes is an escape only when it ends at `*`, `~`, `<` or `>`
+ * (then, as in CommonMark, each `\\` is one backslash and an odd one escapes
+ * that character). Any other backslash is literal, so a typed `C:\Reports` or
+ * `\\server\share` is saved as typed.
  * Unmatched delimiters stay literal. Round-trip invariant:
  * `markdown_to_rich_text(rich_text_to_markdown(x))` equals `normalize_rich_text(x)`,
  * EXCEPT that whitespace at a style boundary loses the styles that change
@@ -22,12 +26,33 @@ import {
  * is the one visible loss, accepted for v1.
  */
 
-/** Characters the serializer escapes so literal text survives the round trip. */
-const ESCAPED = new Set(['\\', '*', '~', '<', '>']);
+/** Characters a backslash escapes. The serializer escapes each literal one
+ *  so it can't read as markup. */
+const ESCAPABLE = new Set(['*', '~', '<', '>']);
 
-function escape_literal(text: string): string {
+/**
+ * Escape literal text. A run of backslashes is doubled only where the parser
+ * would read it as an escape: before an escapable character (which is itself
+ * escaped), or at the end of `text` when markup follows. Elsewhere it is
+ * written as is.
+ */
+function escape_literal(text: string, before_markup: boolean): string {
     let out = '';
-    for (const ch of text) out += ESCAPED.has(ch) ? '\\' + ch : ch;
+    let i = 0;
+    while (i < text.length) {
+        const ch = text[i];
+        if (ch === '\\') {
+            let n = 1;
+            while (text[i + n] === '\\') n++;
+            const next = text[i + n];
+            const doubled = next === undefined ? before_markup : ESCAPABLE.has(next);
+            out += '\\'.repeat(doubled ? 2 * n : n);
+            i += n;
+            continue;
+        }
+        out += ESCAPABLE.has(ch) ? '\\' + ch : ch;
+        i += 1;
+    }
     return out;
 }
 
@@ -44,25 +69,33 @@ const CLOSE: Record<StyleKey, string> = {
 export function rich_text_to_markdown(value: RichText): string {
     const runs = normalize_rich_text(value).runs;
     let out = '';
+    // Literal text not yet escaped: how a trailing backslash is escaped depends
+    // on whether markup comes next, so text is escaped when it is flushed.
+    let pending = '';
+    const flush = (before_markup: boolean): void => {
+        out += escape_literal(pending, before_markup);
+        pending = '';
+    };
     // Currently-open styles, in STYLE_ORDER. Between runs we close down to the
     // common prefix and reopen, so output nesting is always canonical.
     const open: StyleKey[] = [];
     const wanted = (run: RichTextRun): StyleKey[] =>
         STYLE_ORDER.filter((key) => run.style?.[key]);
-    // Closers may not follow whitespace: peel trailing whitespace off `out`,
-    // emit the closers, then re-append it. Safe because whitespace is never
-    // part of an escape sequence or delimiter.
+    // Closers may not follow whitespace: peel trailing whitespace off the
+    // pending text, emit the closers, then re-append it. Markup always flushes
+    // the pending text first, so any trailing whitespace is in `pending`.
     const close_to = (target_len: number): void => {
         if (open.length <= target_len) return;
         // A backward scan, not /[ \t\n\r]+$/: that regex retries from every
         // character of a long whitespace run, once per closed style.
-        let trail_start = out.length;
-        while (trail_start > 0 && ' \t\n\r'.includes(out[trail_start - 1])) trail_start -= 1;
-        const trail = out.slice(trail_start);
-        if (trail) out = out.slice(0, out.length - trail.length);
+        let trail_start = pending.length;
+        while (trail_start > 0 && ' \t\n\r'.includes(pending[trail_start - 1])) trail_start -= 1;
+        const trail = pending.slice(trail_start);
+        pending = pending.slice(0, trail_start);
+        flush(true);
         for (let i = open.length - 1; i >= target_len; i--) out += CLOSE[open[i]];
         open.length = target_len;
-        out += trail;
+        pending = trail;
     };
     for (const run of runs) {
         const target = wanted(run);
@@ -79,19 +112,21 @@ export function rich_text_to_markdown(value: RichText): string {
             // loss).
             const lead = text.match(/^[ \t\n\r]+/)?.[0] ?? '';
             if (lead) {
-                out += lead;
+                pending += lead;
                 text = text.slice(lead.length);
             }
             if (text !== '') {
+                flush(true);
                 for (let i = common; i < target.length; i++) {
                     out += OPEN[target[i]];
                     open.push(target[i]);
                 }
             }
         }
-        out += escape_literal(text);
+        pending += text;
     }
     close_to(0);
+    flush(false);
     return out;
 }
 
@@ -142,9 +177,20 @@ function tokenize(markdown: string): Token[] {
     let i = 0;
     while (i < markdown.length) {
         const ch = markdown[i];
-        if (ch === '\\' && i + 1 < markdown.length) {
-            literal += markdown[i + 1];
-            i += 2;
+        if (ch === '\\') {
+            let n = 1;
+            while (markdown[i + n] === '\\') n++;
+            const next = markdown[i + n];
+            if (next !== undefined && ESCAPABLE.has(next)) {
+                literal += '\\'.repeat(n >> 1);
+                if (n % 2 === 1) {
+                    literal += next;
+                    n += 1;
+                }
+            } else {
+                literal += '\\'.repeat(n);
+            }
+            i += n;
         } else if (ch === '*') {
             let n = 1;
             while (markdown[i + n] === '*') n++;
