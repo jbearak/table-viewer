@@ -2776,7 +2776,9 @@ describe('write_xlsx_cell_edits', () => {
                 { row: 2, col: 4, value: 'Alice', movedFrom: { row: 1, col: 0, content: { row: 1, col: 0 } } },
             ],
         }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
-        expect(saved).toMatch(new RegExp(`<x:c r="E3"[^>]* xmlns:x="${main.replace(/[./]/g, '\\$&')}"[^>]* t="s"><x:v>4</x:v></x:c>`));
+        const moved = /<x:c r="E3"[^>]*>.*?<\/x:c>/.exec(saved)?.[0] ?? '';
+        expect(moved).toContain(` xmlns:x="${main}"`);
+        expect(moved).toContain(' t="s"><x:v>4</x:v></x:c>');
     });
 
     it('declares no namespaces on a moved cell from an ordinary workbook', () => {
