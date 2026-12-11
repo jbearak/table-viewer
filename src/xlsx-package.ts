@@ -64,7 +64,7 @@ import {
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
 import { parse_relationships, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
-import { defined_names, resolve_target, xml_byte_encoding } from './xlsx-structural-support';
+import { resolve_target, workbook_defined_names, xml_byte_encoding } from './xlsx-structural-support';
 import { remove_hyperlink_relationships, type XlsxHyperlinkEdit } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { PendingRowId } from './pending-changes';
@@ -1502,9 +1502,13 @@ export function write_xlsx_workbook_cell_edits(
         // Excel moves a defined name with the cells it names, but this save
         // only retargets cell formulas, and the calculator reads names as they
         // are. Refuse rather than leave the name on the emptied cell.
-        const workbook_text = read_part_bytes(zip, '/xl/workbook.xml');
-        const workbook_sheets = workbook_text === null ? [] : parse_workbook_xml(utf8_text(workbook_text)).sheets;
-        for (const name of defined_names(zip)) {
+        // A structural stage in the same save has already shifted the names,
+        // and the moves are in its coordinates.
+        const workbook_xml = workbook_override !== undefined
+            ? Buffer.from(workbook_override, 'utf8')
+            : read_part_bytes(zip, '/xl/workbook.xml');
+        const workbook_sheets = workbook_xml === null ? [] : parse_workbook_xml(utf8_text(workbook_xml)).sheets;
+        for (const name of workbook_xml === null ? [] : workbook_defined_names(workbook_xml)) {
             if (name.text === '') continue;
             const local = name.localSheetId !== null && /^\d+$/.test(name.localSheetId)
                 ? workbook_sheets[Number(name.localSheetId)]?.name

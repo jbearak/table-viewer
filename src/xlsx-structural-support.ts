@@ -1502,10 +1502,13 @@ interface DefinedName {
     readonly localSheetId: string | null;
 }
 
-/** The workbook's own defined names, as the structural scan reads them. */
-export function defined_names(zip: ZipPackage): DefinedName[] {
+function defined_names(zip: ZipPackage): DefinedName[] {
     const raw = read_bytes(zip, 'xl/workbook.xml');
-    if (raw === null) return [];
+    return raw === null ? [] : workbook_defined_names(raw);
+}
+
+/** The defined names in workbook XML, as the structural scan reads them. */
+export function workbook_defined_names(raw: Uint8Array): DefinedName[] {
     // Only the workbook's own `<definedNames>` child: a section inside an
     // extension or alternate content is not one the writer renders, so the
     // backstop reads it instead.
