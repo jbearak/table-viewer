@@ -785,6 +785,21 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         return bytes;
     }
 
+    /**
+     * The footer's bound on what a scan of every row of a text column
+     * decodes, which column analysis keeps as one string a row. Undefined for
+     * other columns (a binary value is kept only as a short preview), and
+     * when a chunk may decode a stored value more than once: a dictionary's
+     * rows share their decoded strings, and a DELTA_BYTE_ARRAY chunk's size
+     * is not bounded by the footer.
+     */
+    column_scan_bytes(sheet_index: number, column_index: number): number | undefined {
+        if (sheet_index !== 0) return undefined;
+        if (this.plans[column_index]?.cell !== 'text') return undefined;
+        const bytes = this.bound(column_index, 0, this.nobs);
+        return Number.isFinite(bytes) ? bytes : undefined;
+    }
+
     /** The row group holding `row`. */
     private group_of(row: number): number {
         const groups = this.group_starts;

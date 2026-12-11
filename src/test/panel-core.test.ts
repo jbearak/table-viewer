@@ -2835,6 +2835,53 @@ describe('ViewerPanelCore', () => {
         expect(core.has_transform_work).toBe(false);
     });
 
+    it('refuses a sort, a saved sort, and a filter popover on a column too large to scan, as a message', async () => {
+        class OversizedColumnSource extends StubSource {
+            column_scan_bytes(): number {
+                return 64 * 1024 ** 3;
+            }
+        }
+        const { panel, posted } = make_panel();
+        const source = new OversizedColumnSource(5);
+        const core = new ViewerPanelCore(panel, source);
+        const state: SheetTransformState = {
+            sort: [{ colIndex: 0, direction: 'asc' }],
+            filters: [],
+            schema: '["Sheet1",2,null]',
+        };
+        for (const intent of ['user', 'restore'] as const) {
+            await core.handle_message({
+                type: 'setTransform',
+                sheetIndex: 0,
+                requestId: `oversized-${intent}`,
+                generation: core.generation,
+                sourceGeneration: core.source_generation,
+                intent,
+                state,
+            });
+            expect(posted).toContainEqual(expect.objectContaining({
+                type: 'transformRefused',
+                requestId: `oversized-${intent}`,
+                reason: 'This column holds too much text to sort or filter (over 1 GiB).',
+                terminal: true,
+            }));
+        }
+        await core.handle_message({
+            type: 'requestFilterHistogram', sheetIndex: 0, columnIndex: 0,
+            requestId: 'oversized-histogram', generation: core.generation,
+            sourceGeneration: core.source_generation,
+        });
+        expect(posted).toContainEqual(expect.objectContaining({
+            type: 'filterHistogram',
+            requestId: 'oversized-histogram',
+            error: 'This column holds too much text to sort or filter (over 1 GiB).',
+        }));
+        await expect(core.prepare_transform_reconciliation([state], () => false))
+            .rejects.toThrow('This column holds too much text to sort or filter (over 1 GiB).');
+        expect(source.read_rows_calls).toBe(0);
+        expect(core.has_transform_work).toBe(false);
+    });
+
     it('prepares ready reconciliation without mutating the installed view', async () => {
         const { panel } = make_panel();
         const core = new ViewerPanelCore(panel, new StubSource(5));
