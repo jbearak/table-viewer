@@ -119,12 +119,15 @@ describe('VS Code file system port', () => {
         await expect(vscode_file_system_port.read_file(uri)).resolves.toEqual(new Uint8Array([65]));
     });
 
-    it('leaves the file type of other schemes to their provider', async () => {
-        vscode_mock.__setStatImplementation(async () => ({ type: vscode_mock.FileType.Unknown, size: 1, mtime: 1 }));
+    it('leaves other schemes to their provider, without an extra stat before reading', async () => {
+        const provider_stat = vi.fn(async () => ({ type: vscode_mock.FileType.Unknown, size: 1, mtime: 1 }));
+        vscode_mock.__setStatImplementation(provider_stat);
         vscode_mock.__setReadFileImplementation(async () => new Uint8Array([65]));
         const uri = vscode_mock.Uri.from({ scheme: 'git', path: '/repo/data.csv' });
 
         await expect(vscode_file_system_port.read_file(uri)).resolves.toEqual(new Uint8Array([65]));
+        expect(provider_stat).not.toHaveBeenCalled();
+        await expect(vscode_file_system_port.stat(uri)).resolves.toEqual({ size: 1, mtime: 1 });
     });
 });
 

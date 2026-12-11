@@ -2923,6 +2923,14 @@ export function plan_csv_save(
     // producer in a separate scope so it retains only the final bytes, never the
     // chunk array or source windows used to assemble them.
     const bytes = concatenate_csv_chunks(chunks);
+    // The source holds no NUL (checked above), so one here came from an edit.
+    // Writing it would make the file refuse every later save.
+    if (src instanceof CsvDataSource && bytes.indexOf(0) !== -1) {
+        throw new Error(
+            'Cannot save this file: an edited cell contains a NUL character, which a '
+            + 'text table can\'t hold. Remove it and save again. The file was left unchanged.',
+        );
+    }
     return {
         observed_bases: [observed_bases],
         produce: fixed_csv_bytes_producer(bytes),

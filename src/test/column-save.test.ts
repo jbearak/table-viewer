@@ -264,6 +264,18 @@ describe('plan_csv_save on a file that is not UTF-8', () => {
         expect(() => plan_csv_save(input)).toThrow('contains NUL bytes');
     });
 
+    it('refuses an edit that would write a NUL into the file', async () => {
+        const bytes = encoder.encode('name\nbob\n');
+        const file_path = '/tmp/nul.csv';
+        const source = await build_csv_source(bytes, file_path);
+        const input: SavePlanInput = {
+            source,
+            file_path,
+            worksheets: [{ sheet_index: 0, edits: { '0:0': 'b\u0000b' }, wanted_bases: new Set(['0:0']) }],
+        };
+        expect(() => plan_csv_save(input)).toThrow('contains a NUL character');
+    });
+
     it('still saves UTF-8 with a byte-order mark', async () => {
         const { output } = await plan('\ufeffname\ncafé\nbob\n', '/tmp/bom.csv', undefined, { '1:0': 'rob' });
         expect(output).toContain('café');

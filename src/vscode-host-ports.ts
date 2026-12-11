@@ -65,7 +65,7 @@ export const vscode_file_system_port: FileSystemPort = {
     },
     async read_file(resource) {
         const uri = to_vscode_uri(resource);
-        await stat_regular_file(uri);
+        if (uri.scheme === 'file') await stat_regular_file(uri);
         return vscode.workspace.fs.readFile(uri);
     },
     async write_file(resource, content) {
