@@ -341,6 +341,36 @@ describe('a cut of literal text stays literal in the grid and the saved file', (
         await expect_saved_empty(viewer.file.bytes, 'A1', 0, 0);
     });
 
+    // A stored string that reads like a number moves as the string it is:
+    // Save carries the stored cell rather than classifying the text.
+    it.each([['leading zeros', '00123'], ['padded digits', ' 123 ']])(
+        'from a stored XLSX string cell that reads like a number: %s',
+        async (_kind, text) => {
+            const bytes = build_fixture_xlsx({
+                sheets: [{
+                    name: 'Data',
+                    body: `<sheetData>${row(1, [cell('A1', { s: 0 }), cell('B1', { s: 1 })])}</sheetData>`,
+                }],
+                sharedStrings: [text, 'Old'],
+            });
+            const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+            const source = await build_source_from_buffer(bytes, 'cut.xlsx');
+            const store = create_edit_session_store({ session_id: SESSION });
+            await render_grid(source.read_rows(0, 0, 1).rows, 2, { edit_session: store });
+
+            await cut_cell([0, 0], [1, 0], text);
+            const payload = collect_save_payload(store.snapshot());
+            if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+            const saved = await viewer.save([{ sheetIndex: 0, cells: payload.dirtyEdits as never }]);
+            expect(saved).toMatchObject({ success: true });
+
+            await expect_saved_text(viewer.file.bytes, 'B1', 0, 1, text);
+            // A string cell, not a number: a shared or inline string type.
+            expect(cell_xml(viewer.file.bytes, 'B1')).toMatch(/\st="(?:s|inlineStr)"/);
+            await expect_saved_empty(viewer.file.bytes, 'A1', 0, 0);
+        },
+    );
+
     it.each(TEXTS)('from a Pending Row cell: %s', async (_kind, text) => {
         const bytes = build_fixture_xlsx({
             sheets: [{

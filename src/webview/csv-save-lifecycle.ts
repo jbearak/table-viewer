@@ -13,6 +13,7 @@ import {
     worksheet_target_key,
     worksheet_target_matches,
     type CsvDirtyMap,
+    type CsvObservedFileBase,
     type CsvSaveLifecycle,
     type CsvSaveOperation,
     type MalformedCsvSaveLifecycle,
@@ -32,6 +33,7 @@ import {
 
 export { save_lifecycle_correlation } from '../types';
 import { is_plain_record } from '../plain-record';
+import { cell_edits_equal } from '../cell-edit-model';
 import { parse_cell_key } from '../cell-key';
 import { history_value } from './history-cell-state-model';
 import type { SavedHistoryCell } from './history-stack-model';
@@ -360,6 +362,29 @@ export function terminal_csv_save_settles_operation(
         && csv_save_operations_equal(lifecycle.operation, operation);
 }
 
+/**
+ * Whether a reload's file side shows what a save wrote. Compared as the reader
+ * shows a cell: plain runs (which keep a formula-looking string text) read back
+ * as no runs, so they are the same file side.
+ *
+ * Known limit: the reader can't tell a literal string `=1+1` from a formula
+ * `=1+1` by text alone, so if another program wrote that formula into the
+ * cell between the write and its success, the observation still settles the
+ * saved literal.
+ */
+function observed_shows_saved_side(
+    observed: CsvObservedFileBase,
+    saved: CsvObservedFileBase,
+): boolean {
+    const content = (side: CsvObservedFileBase) => ({
+        text: side.value,
+        ...(side.runs === undefined ? {} : { rich: side.runs }),
+    });
+    const link_only = (side: CsvObservedFileBase) => make_observed_file_base(side.value, undefined, side.link);
+    return cell_edits_equal(content(observed), content(saved))
+        && observed_file_bases_equal(link_only(observed), link_only(saved));
+}
+
 export function remove_operation_owned_pending_edits(
     pending_edits: CsvDirtyMap | undefined,
     worksheet: CsvSaveWorksheetOperation,
@@ -409,10 +434,7 @@ export function remove_operation_owned_pending_edits(
                 wrote_value ? owned.valueRuns : before_save.runs,
                 owned.link === undefined ? undefined : owned.link,
             );
-            return observed_file_bases_equal(
-                valid_pending.observedBase,
-                saved_file_side,
-            );
+            return observed_shows_saved_side(valid_pending.observedBase, saved_file_side);
         })();
         const matches = owned !== undefined && (typeof pending === 'string'
             ? pending === owned.value

@@ -41,6 +41,7 @@ import {
     type CellHighlightColor,
     type CellHighlightMutation,
     type CellHighlightSelection,
+    type CsvDirtyEntry,
     type CsvDirtyMap,
     type CsvObservedFileBase,
     type CsvSaveLifecycle,
@@ -3239,6 +3240,10 @@ export function GridShell({
     const saved_edits_ref = useRef<Record<string, string>>(
         restored_worksheet ? { ...restored_worksheet.edits } : {},
     );
+    // The same save's entries: the runs it writes are part of that persisted side.
+    const saved_dirty_ref = useRef<Readonly<Record<string, CsvDirtyEntry>>>(
+        restored_worksheet ? { ...restored_worksheet.dirtyEdits } : {},
+    );
     const save_operation_ref = useRef<CsvSaveOperation | undefined>(
         restored_save_operation,
     );
@@ -3412,9 +3417,35 @@ export function GridShell({
         // Same identity discipline as get_cell_raw: rebinds with `version` so
         // freshly-loaded pages refresh markdown edit text and bases.
         get_cell: useCallback(
-            (source_row: number, col: number) =>
-                get_cell_for_source_ref.current(source_row, col),
-            [version],
+            (source_row: number, col: number) => {
+                const cell = get_cell_for_source_ref.current(source_row, col);
+                // Until the reload, an in-flight save's value is the persisted
+                // side (see get_cell_raw), and its runs are part of that side.
+                // The loaded page still holds the cell as it was before the
+                // save, so without them a reload observed before the save's
+                // success records unformatted text the save never wrote.
+                const key = `${source_row}:${col}`;
+                const saved = saved_edits_ref.current[key];
+                if (cell == null || saved === undefined) return cell;
+                const runs = saved_dirty_ref.current[key]?.valueRuns;
+                // A saved formula is persisted as its source, whatever font
+                // the cell has; anything else is the saved text and its runs.
+                const formula = edit_syntax === 'markdown' && xlsx_edit_writes_formula(
+                    saved,
+                    runs && runs.runs.length > 0 ? runs.runs : undefined,
+                );
+                return {
+                    ...cell,
+                    raw: saved,
+                    richText: formula ? undefined : runs,
+                    formula: formula ? saved : undefined,
+                    // The link stays as loaded. The observation reads a link
+                    // only for an entry with a pending link change, and until
+                    // the reload the loaded link is that entry's own base link,
+                    // so no link change is observed in the meantime.
+                };
+            },
+            [version, edit_syntax],
         ),
     });
     const cut_validation_key = useMemo(() => Object.freeze({
@@ -4198,6 +4229,7 @@ export function GridShell({
         }
         save_operation_ref.current = save_operation;
         saved_edits_ref.current = worksheet ? { ...worksheet.edits } : {};
+        saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
         save_in_flight_ref.current = true;
         set_save_in_flight(true);
     }, [edit_session_id, save_operation, worksheet_payload]);
@@ -4214,6 +4246,7 @@ export function GridShell({
             const worksheet = worksheet_payload(operation);
             save_operation_ref.current = operation;
             saved_edits_ref.current = worksheet ? { ...worksheet.edits } : {};
+            saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
             if (worksheet) replace_dirty(worksheet.dirtyEdits);
             save_in_flight_ref.current = true;
             set_save_in_flight(true);
@@ -4246,6 +4279,7 @@ export function GridShell({
         // subscribers observe that recovery.
         save_operation_ref.current = undefined;
         saved_edits_ref.current = {};
+        saved_dirty_ref.current = {};
         save_in_flight_ref.current = false;
         set_save_in_flight(false);
         replace_dirty(restore);
@@ -8177,6 +8211,7 @@ export function GridShell({
         };
         save_operation_ref.current = operation;
         saved_edits_ref.current = worksheet ? { ...worksheet.edits } : {};
+        saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
         save_in_flight_ref.current = true;
         set_save_in_flight(true);
         set_live_uncommitted(false);
