@@ -309,11 +309,10 @@ export interface DataSource {
         sheet_index: number,
         column_index: number,
     ): ColumnFilterMetadata | undefined;
-    /** Bytes the text a scan of every row of the column retains will hold, when
-     * the source can tell before reading (Parquet, from its footer). Undefined
-     * when it cannot: a value stored once may stand for many rows, or the
-     * column's cells are not text. Column analysis refuses a scan past its cap
-     * rather than decoding it. */
+    /** An estimate, from what the source knows before reading (Parquet: its
+     * footer), of the bytes the text a scan of every row of the column keeps.
+     * Undefined when the source has no such figure. Column analysis refuses a
+     * scan past its cap rather than decoding it. */
     column_scan_bytes?(sheet_index: number, column_index: number): number | undefined;
     /** Cancellable metadata path for sources that lazily scan a backing section. */
     column_filter_metadata_async?(
