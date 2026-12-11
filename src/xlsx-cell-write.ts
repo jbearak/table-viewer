@@ -137,6 +137,25 @@ export interface XlsxCellEdit {
         }[];
     };
     readonly valueEditOrder?: number;
+    /**
+     * The cut's source cell as the file holds it, written verbatim in place of
+     * `value`: a string item with formatted runs or a phonetic reading, or a
+     * picture placed in the cell (`vm`). The destination keeps its own style.
+     * Set by the package writer, only when `value` is still that cell's text.
+     */
+    readonly carried?: XlsxCarriedCellContent;
+}
+
+/** A cell's value as the file holds it, for a cut to carry. */
+export interface XlsxCarriedCellContent {
+    /** `s`, `inlineStr`, `e`, `str`, `n` or `b`. */
+    readonly type: string | null;
+    /** Digits only. */
+    readonly vm: string | null;
+    /** Digits only. */
+    readonly cm: string | null;
+    /** The source `<c>` element's inner XML, from the same worksheet part. */
+    readonly inner: string;
 }
 
 /** Strings written to the workbook go inline, so the writer never needs the shared string table. */
@@ -309,6 +328,14 @@ function build_cell_xml(
             ? ''
             : `<${q('v')}>${encode_xml(formula_result)}</${q('v')}>`;
         return `<${q('c')} r="${ref}"${style_attr}><${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
+    }
+    if (edit.carried !== undefined) {
+        const { type, vm, cm, inner } = edit.carried;
+        return `<${q('c')} r="${ref}"${style_attr}`
+            + (type === null ? '' : ` t="${type}"`)
+            + (vm === null ? '' : ` vm="${vm}"`)
+            + (cm === null ? '' : ` cm="${cm}"`)
+            + `>${inner}</${q('c')}>`;
     }
     // A rich edit whose runs still carry styling beyond the cell's own font is
     // written as a rich inline string — checked ahead of the scalar paths
@@ -1537,64 +1564,58 @@ export function worksheet_content_cells(
 }
 
 /**
- * Which requested cells carry value metadata (`vm`), such as a picture placed
- * in the cell. The value is only a stand-in like `#VALUE!`; the picture lives
- * in the metadata the attribute points at.
+ * What a requested cell holds that a plain rewrite of its value would lose:
+ * value metadata (`vm`, such as a picture placed in the cell), cell metadata
+ * (`cm`), and the raw string item. A cut carries these to its destination.
  */
-export function worksheet_value_metadata_cells(
+export interface WorksheetCellValueSource {
+    /** The cell's `t`, or null. */
+    readonly type: string | null;
+    readonly vm: string | null;
+    readonly cm: string | null;
+    readonly formula: boolean;
+    /** The `<c>` opening tag declares a namespace of its own. */
+    readonly declares_namespace: boolean;
+    /** Raw inner XML of `<is>` for an inline string, else null. */
+    readonly inline: string | null;
+    /** Decoded, trimmed `<v>` text, else null. */
+    readonly value: string | null;
+    /** Raw inner XML of the whole `<c>` element. */
+    readonly inner: string;
+}
+
+/** Each requested cell's {@link WorksheetCellValueSource}, keyed `row:col`. */
+export function worksheet_cell_value_sources(
     source: Uint8Array | string,
     coordinates: Iterable<{ readonly row: number; readonly col: number }>,
-): Set<string> {
+): Map<string, WorksheetCellValueSource> {
     const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
     const wanted = new Set<string>();
     for (const { row, col } of coordinates) wanted.add(`${row}:${col}`);
-    const found = new Set<string>();
+    const found = new Map<string, WorksheetCellValueSource>();
     const sheet_data = scan_worksheet_structure(xml).sheet_data;
     if (!sheet_data || wanted.size === 0) return found;
+    const text = (start: number, end: number): string =>
+        Buffer.from(xml.subarray(start, end)).toString('utf8');
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         capture_cell: (row, col) => wanted.has(`${row}:${col}`),
         on_cell: (row, col, cell) => {
-            if (get_attr(opening_tag_text(xml, cell), 'vm') !== null) found.add(`${row}:${col}`);
+            const open = opening_tag_text(xml, cell);
+            const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
+            const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+            found.set(`${row}:${col}`, {
+                type: get_attr(open, 't'),
+                vm: get_attr(open, 'vm'),
+                cm: get_attr(open, 'cm'),
+                formula: find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+                declares_namespace: /\sxmlns(?::[^\s=]+)?\s*=/.test(open),
+                inline: is === null ? null : text(is.inner_start, is.inner_end),
+                value: v === null ? null : decode_xml(text(v.inner_start, v.inner_end)).trim(),
+                inner: text(cell.inner_start, cell.inner_end),
+            });
         },
     });
     return found;
-}
-
-/**
- * Which requested cells hold text with formatted runs (`<r>`) or a phonetic
- * reading (`<rPh>`), which the writer can't carry: it writes a cell's text
- * plain. Inline strings are answered here; a shared string's index is
- * returned for the caller to look up in the shared strings part.
- */
-export function worksheet_rich_string_cells(
-    source: Uint8Array | string,
-    coordinates: Iterable<{ readonly row: number; readonly col: number }>,
-): { readonly inline: Set<string>; readonly shared: Map<string, number> } {
-    const xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
-    const wanted = new Set<string>();
-    for (const { row, col } of coordinates) wanted.add(`${row}:${col}`);
-    const inline = new Set<string>();
-    const shared = new Map<string, number>();
-    const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    if (!sheet_data || wanted.size === 0) return { inline, shared };
-    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-        capture_cell: (row, col) => wanted.has(`${row}:${col}`),
-        on_cell: (row, col, cell) => {
-            const key = `${row}:${col}`;
-            const type = get_attr(opening_tag_text(xml, cell), 't');
-            if (type === 'inlineStr') {
-                const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
-                if (is !== null && (find_first_element(xml, 'r', is.inner_start, is.inner_end) !== null
-                    || find_first_element(xml, 'rPh', is.inner_start, is.inner_end) !== null)) inline.add(key);
-            } else if (type === 's') {
-                const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
-                if (v === null) return;
-                const text = decode_xml(Buffer.from(xml.subarray(v.inner_start, v.inner_end)).toString('utf8')).trim();
-                if (/^\d+$/.test(text)) shared.set(key, Number(text));
-            }
-        },
-    });
-    return { inline, shared };
 }
 
 /** One pending splice: replace `[start, end)` with `text`. */

@@ -10,8 +10,8 @@ import {
     type CellArea,
     type ExcelTablePlacement,
     worksheet_content_cells,
-    worksheet_rich_string_cells,
-    worksheet_value_metadata_cells,
+    worksheet_cell_value_sources,
+    type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
     type XlsxCellEdit,
 } from './xlsx-cell-write';
@@ -57,7 +57,7 @@ import {
     iter_elements,
     iter_elements_markup,
 } from './ooxml-xml';
-import { font_to_style } from './xlsx-rich-text';
+import { font_to_style, parse_xlsx_string_item } from './xlsx-rich-text';
 import type { CellTextStyle } from './cell-content';
 import {
     parse_styles,
@@ -1496,42 +1496,99 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             )) content_sources.add(`${sheet_index}:${key}`);
-            // A picture placed in a cell is value metadata the writer can't
-            // move: the cut would leave a bare `#VALUE!` and lose the picture.
-            const pictured = worksheet_value_metadata_cells(
-                worksheet_scan_input(content),
-                sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
-            );
-            // Pasted back onto its own cell, the rewrite still drops the
-            // metadata, so that is refused too. A cell an earlier cut pasted
-            // over no longer holds the picture.
-            const first_paste = new Map<string, number>();
+            // A cut carries what a plain rewrite of the value would lose: a
+            // string's formatted runs and phonetic reading, and a picture
+            // placed in the cell (`vm`). The content a move carries is what
+            // the latest earlier move into its source delivered, else the
+            // source cell as saved. Strictly earlier: one order is one block
+            // paste, whose cells all move at once.
+            const into = new Map<string, XlsxFormulaCellMove[]>();
             for (const move of sheet_moves) {
                 const key = `${move.destinationRow}:${move.destinationColumn}`;
-                first_paste.set(key, Math.min(first_paste.get(key) ?? Infinity, move.order ?? 0));
+                into.set(key, [...(into.get(key) ?? []), move]);
             }
-            // Formatted runs and phonetic readings are lost the same way: the
-            // writer writes the text plain, wherever it lands.
-            const rich = worksheet_rich_string_cells(
+            const origin_of = (row: number, col: number, order: number): string => {
+                for (;;) {
+                    let latest: XlsxFormulaCellMove | undefined;
+                    for (const move of into.get(`${row}:${col}`) ?? []) {
+                        if ((move.order ?? 0) >= order) continue;
+                        if (latest === undefined || (move.order ?? 0) > (latest.order ?? 0)) latest = move;
+                    }
+                    if (latest === undefined) return `${row}:${col}`;
+                    ({ sourceRow: row, sourceColumn: col } = latest);
+                    order = latest.order ?? 0;
+                }
+            };
+            const sources = worksheet_cell_value_sources(
                 worksheet_scan_input(content),
                 sheet_moves.map((move) => ({ row: move.sourceRow, col: move.sourceColumn })),
             );
-            const formatted = new Set(rich.inline);
-            if (rich.shared.size > 0) {
-                const rich_items = rich_shared_string_items(zip, new Set(rich.shared.values()));
-                for (const [key, item] of rich.shared) if (rich_items.has(item)) formatted.add(key);
+            const shared_items = new Set<number>();
+            for (const source of sources.values()) {
+                if (source.type === 's' && source.value !== null && /^\d+$/.test(source.value)) {
+                    shared_items.add(Number(source.value));
+                }
             }
-            for (const move of sheet_moves) {
-                const key = `${move.sourceRow}:${move.sourceColumn}`;
-                if (!pictured.has(key) && !formatted.has(key)) continue;
-                if ((first_paste.get(key) ?? Infinity) < (move.order ?? 0)) continue;
-                const cell = `${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
+            const shared = shared_items.size === 0 ? new Map<number, string>() : shared_string_items(zip, shared_items);
+            const worksheet = active.find((entry) => entry.sheetIndex === sheet_index);
+            const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
+            for (const edit of worksheet?.edits ?? []) {
+                if (edit.movedFrom === undefined) continue;
+                const origin_key = origin_of(edit.movedFrom.row, edit.movedFrom.col, edit.movedFrom.order ?? 0);
+                const source = sources.get(origin_key);
+                if (source === undefined) continue;
+                const [origin_row, origin_col] = origin_key.split(':').map(Number);
+                const cell = `${a1_column_letters(origin_col + 1)}${origin_row + 1}`
                     + ` on "${parts[sheet_index]?.name ?? 'this sheet'}"`;
-                throw new Error(pictured.has(key)
-                    ? `Can't save this cut: ${cell} holds a picture or other cell content`
-                        + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.'
-                    : `Can't save this cut: ${cell} holds text with formatting or a phonetic reading`
-                        + ' that Table Viewer can\'t move. Undo the cut, or move the cells in Excel.');
+                if (is_xlsx_formula_edit(edit)) {
+                    // A formula whose result is a picture (`=IMAGE(…)`) is
+                    // written through the formula path, which can't carry it.
+                    if (source.formula && source.vm !== null) {
+                        throw new Error(
+                            `Can't save this cut: ${cell} holds a formula whose result is a picture,`
+                            + ' which Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
+                        );
+                    }
+                    continue;
+                }
+                if (source.formula) continue;
+                const item = source.type === 'inlineStr'
+                    ? source.inline
+                    : source.type === 's' && source.value !== null && /^\d+$/.test(source.value)
+                        ? shared.get(Number(source.value)) ?? null
+                        : null;
+                const rich = item !== null && /<(?:r|rPh)[\s>/]/.test(item);
+                if (!rich && source.vm === null) continue;
+                const parsed = item === null ? null : parse_xlsx_string_item(item);
+                const text = parsed === null
+                    ? source.value
+                    : typeof parsed === 'string' ? parsed : parsed.text;
+                // Retyped after the cut: an ordinary edit, written as typed.
+                if (text !== edit.value) continue;
+                if (source.declares_namespace
+                    || (source.vm !== null && !/^\d+$/.test(source.vm))
+                    || (source.cm !== null && !/^\d+$/.test(source.cm))
+                    || (source.type !== null && !/^(?:s|inlineStr|e|str|n|b)$/.test(source.type))) {
+                    throw new Error(
+                        `Can't save this cut: ${cell} holds content Table Viewer can't read well enough to move.`
+                        + ' Undo the cut, or move the cells in Excel.',
+                    );
+                }
+                carried_by_cell.set(`${edit.row}:${edit.col}`, {
+                    type: source.type,
+                    vm: source.vm,
+                    cm: source.cm,
+                    inner: source.inner,
+                });
+            }
+            if (carried_by_cell.size > 0) {
+                active = active.map((entry) => entry.sheetIndex !== sheet_index ? entry : {
+                    ...entry,
+                    edits: entry.edits.map((edit) => {
+                        const carried = carried_by_cell.get(`${edit.row}:${edit.col}`);
+                        return carried === undefined ? edit : { ...edit, carried };
+                    }),
+                });
             }
         }
         const destinations_by_operation = new Set(moves.map((move) =>
@@ -2118,16 +2175,16 @@ function parse_a1_area(ref: string): { first_row: number; last_row: number; firs
 }
 
 /**
- * Which of `items` (0-based shared string indices) hold formatted runs or a
- * phonetic reading. Reads the part the reader reads.
+ * The inner XML of each of `items` (0-based shared string indices), read the
+ * way the reader reads the part.
  */
-function rich_shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): Set<number> {
-    const found = new Set<number>();
+function shared_string_items(zip: ZipPackage, items: ReadonlySet<number>): Map<number, string> {
+    const found = new Map<number, string>();
     const xml = read_part_text(zip, '/xl/sharedStrings.xml');
     if (xml === null) return found;
     let index = 0;
     iter_elements(xml, 'si', (_open, inner) => {
-        if (items.has(index) && /<(?:r|rPh)[\s>/]/.test(inner)) found.add(index);
+        if (items.has(index)) found.set(index, inner);
         index += 1;
     });
     return found;

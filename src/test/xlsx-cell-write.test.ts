@@ -2569,79 +2569,119 @@ describe('write_xlsx_cell_edits', () => {
         }])).not.toThrow();
     });
 
-    it('refuses a cut whose source cell holds a picture placed in the cell', () => {
+    it('moves a picture placed in a cell with a cut', () => {
         const pictured = patched_basic([[
             '/xl/worksheets/sheet1.xml',
             '<c r="B2"><v>30</v></c>',
             '<c r="B2" t="e" vm="1"><v>#VALUE!</v></c>',
         ]]);
-        const cut = (from: { row: number; col: number }) => [{
+        const sheet = (edits: XlsxCellEdit[]): string => part(
+            write_xlsx_workbook_cell_edits(pictured, [{ sheetIndex: 0, edits }]),
+            '/xl/worksheets/sheet1.xml',
+        )!.toString('utf8');
+        const cell = (xml: string, ref: string): string =>
+            new RegExp(`<c r="${ref}"(?:\\s[^>]*)?(?:/>|>.*?</c>)`).exec(xml)?.[0] ?? '';
+        // B2 -> B3: the destination holds the picture, the source is empty.
+        const moved = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } },
+        ]);
+        expect(cell(moved, 'B3')).toMatch(/^<c r="B3"[^>]* t="e" vm="1"><v>#VALUE!<\/v><\/c>$/);
+        expect(cell(moved, 'B2')).not.toContain('vm=');
+        expect(moved.match(/vm="1"/g)).toHaveLength(1);
+        // Pasted back onto its own cell, the picture stays.
+        expect(cell(sheet([
+            { row: 1, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } },
+        ]), 'B2')).toContain('t="e" vm="1"><v>#VALUE!</v>');
+        // Chained B2 -> C3 -> D4 carries the picture to D4.
+        const chained = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 2, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
+            { row: 3, col: 3, value: '#VALUE!', valueEditOrder: 2, movedFrom: { row: 2, col: 2, order: 2 } },
+        ]);
+        expect(cell(chained, 'D4')).toContain('t="e" vm="1"><v>#VALUE!</v>');
+        expect(chained.match(/vm="1"/g)).toHaveLength(1);
+        // Once an earlier cut has pasted over the picture, cutting that cell on
+        // moves what was pasted, not the picture.
+        const over = sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 1, col: 1, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 1 } },
+            { row: 2, col: 1, value: 'Ada', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 2 } },
+        ]);
+        expect(over).not.toContain('vm=');
+        expect(cell(over, 'B3')).toContain('Ada');
+        // Retyped after the cut, the destination is an ordinary edit.
+        const retyped = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 2, col: 1, value: 'gone', movedFrom: { row: 1, col: 1 } },
+        ]);
+        expect(retyped).not.toContain('vm=');
+        // A formula whose result is a picture still can't move.
+        const image = patched_basic([[
+            '/xl/worksheets/sheet1.xml',
+            '<c r="B2"><v>30</v></c>',
+            '<c r="B2" t="e" vm="1"><f>IMAGE("https://example.com/a.png")</f><v>#VALUE!</v></c>',
+        ]]);
+        expect(() => write_xlsx_workbook_cell_edits(image, [{
             sheetIndex: 0,
             edits: [
-                { row: from.row, col: from.col, value: '' },
-                { row: 2, col: 1, value: '#VALUE!', movedFrom: from },
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '=IMAGE("https://example.com/a.png")', movedFrom: { row: 1, col: 1 } },
             ],
-        }];
-        expect(() => write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 1 })))
-            .toThrow(/B2 on "People" holds a picture/);
-        // Rewriting the cell would drop the picture even when pasted back onto it.
-        expect(() => write_xlsx_workbook_cell_edits(pictured, [{
-            sheetIndex: 0,
-            edits: [{ row: 1, col: 1, value: '#VALUE!', movedFrom: { row: 1, col: 1 } }],
-        }])).toThrow(/B2 on "People" holds a picture/);
-        // A cut from another cell still saves, and leaves the picture alone.
-        const other = write_xlsx_workbook_cell_edits(pictured, cut({ row: 1, col: 0 }));
-        expect(part(other, '/xl/worksheets/sheet1.xml')!.toString('utf8')).toContain('<c r="B2" t="e" vm="1">');
-        // Once an earlier cut has pasted over the picture, cutting that cell on is fine.
-        expect(() => write_xlsx_workbook_cell_edits(pictured, [{
-            sheetIndex: 0,
-            edits: [
-                { row: 1, col: 0, value: '' },
-                { row: 1, col: 1, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 1 } },
-                { row: 2, col: 1, value: 'Ada', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 2 } },
-            ],
-        }])).not.toThrow();
+        }])).toThrow(/B2 on "People" holds a formula whose result is a picture/);
     });
 
-    it('refuses a cut whose source text has formatted runs or a phonetic reading', () => {
+    it('moves formatted text and phonetic readings with a cut', () => {
         // A2 is shared string 4 ("Alice"); A3 becomes an inline string with a reading.
         const formatted = patched_basic([
             ['/xl/sharedStrings.xml', '<si><t>Alice</t></si>',
                 '<si><r><rPr><strike/></rPr><t>Ali</t></r><r><t>ce</t></r></si>'],
             ['/xl/worksheets/sheet1.xml', '<c r="A3" t="s"><v>5</v></c>',
-                '<c r="A3" t="inlineStr"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh></is></c>'],
+                '<c r="A3" t="inlineStr"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh>'
+                + '<phoneticPr fontId="1"/></is></c>'],
         ]);
-        const cut = (row: number, value: string) => [{
-            sheetIndex: 0,
-            edits: [
-                { row, col: 0, value: '' },
-                { row: 5, col: 4, value, movedFrom: { row, col: 0 } },
-            ],
-        }];
-        expect(() => write_xlsx_workbook_cell_edits(formatted, cut(1, 'Alice')))
-            .toThrow(/A2 on "People" holds text with formatting or a phonetic reading/);
-        expect(() => write_xlsx_workbook_cell_edits(formatted, cut(2, 'Bob')))
-            .toThrow(/A3 on "People" holds text with formatting or a phonetic reading/);
-        // Rewriting the cell writes the text plain even when pasted back onto it.
-        expect(() => write_xlsx_workbook_cell_edits(formatted, [{
-            sheetIndex: 0,
-            edits: [{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0 } }],
-        }])).toThrow(/A2 on "People" holds text with formatting/);
-        // Plain text moves as before, from the same sheet and string table.
-        const plain = patched_basic([
-            ['/xl/sharedStrings.xml', '<si><t>Alice</t></si>',
-                '<si><r><rPr><strike/></rPr><t>Ali</t></r><r><t>ce</t></r></si>'],
+        const sheet = (edits: XlsxCellEdit[]): string => part(
+            write_xlsx_workbook_cell_edits(formatted, [{ sheetIndex: 0, edits }]),
+            '/xl/worksheets/sheet1.xml',
+        )!.toString('utf8');
+        const cell = (xml: string, ref: string): string =>
+            new RegExp(`<c r="${ref}"(?:\\s[^>]*)?(?:/>|>.*?</c>)`).exec(xml)?.[0] ?? '';
+        const cut = (row: number, value: string): XlsxCellEdit[] => [
+            { row, col: 0, value: '' },
+            { row: 5, col: 4, value, movedFrom: { row, col: 0 } },
+        ];
+        // The shared string moves by index, runs and all.
+        const shared = sheet(cut(1, 'Alice'));
+        expect(cell(shared, 'E6')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        expect(cell(shared, 'A2')).not.toContain('<v>');
+        // The inline string moves verbatim, reading included.
+        const inline = sheet(cut(2, 'Bob'));
+        expect(cell(inline, 'E6')).toContain(
+            't="inlineStr"><is><t>Bob</t><rPh sb="0" eb="3"><t>ボブ</t></rPh><phoneticPr fontId="1"/></is>',
+        );
+        expect(cell(inline, 'A3')).not.toContain('ボブ');
+        // Pasted back onto its own cell, nothing is lost.
+        expect(cell(sheet([{ row: 1, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0 } }]), 'A2'))
+            .toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        // Retyped after the cut, the destination is an ordinary edit.
+        expect(cell(sheet(cut(1, 'Alicia')), 'E6')).toContain('<t xml:space="preserve">Alicia</t>');
+        // Once an earlier cut has pasted over the formatted text, cutting that
+        // cell on moves what was pasted.
+        const over = sheet([
+            { row: 1, col: 1, value: '' },
+            { row: 1, col: 0, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
+            { row: 5, col: 4, value: '30', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 2 } },
         ]);
-        expect(() => write_xlsx_workbook_cell_edits(plain, cut(2, 'Bob'))).not.toThrow();
-        // Once an earlier cut has pasted over the formatted text, cutting that cell on is fine.
-        expect(() => write_xlsx_workbook_cell_edits(formatted, [{
-            sheetIndex: 0,
-            edits: [
-                { row: 1, col: 1, value: '' },
-                { row: 1, col: 0, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
-                { row: 5, col: 4, value: '30', valueEditOrder: 2, movedFrom: { row: 1, col: 0, order: 2 } },
-            ],
-        }])).not.toThrow();
+        expect(cell(over, 'E6')).toContain('<v>30</v>');
+        // A block cut moving A2:A3 down one row moves both at once: A3 gets
+        // A2's string, A4 gets A3's.
+        const block = sheet([
+            { row: 1, col: 0, value: '' },
+            { row: 2, col: 0, value: 'Alice', movedFrom: { row: 1, col: 0, order: 1 } },
+            { row: 3, col: 0, value: 'Bob', movedFrom: { row: 2, col: 0, order: 1 } },
+        ]);
+        expect(cell(block, 'A3')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
+        expect(cell(block, 'A4')).toContain('<rPh sb="0" eb="3"><t>ボブ</t></rPh>');
     });
 
     it('refuses a cut whose source cell has a link', () => {
