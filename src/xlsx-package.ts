@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { RuleMoves } from './xlsx-rule-move';
+import { move_worksheet_rules } from './xlsx-rule-write';
 import {
     apply_utf8_splices,
     col_index_to_letter,
@@ -1875,7 +1877,7 @@ export function write_xlsx_workbook_cell_edits(
     // The structural stage: every later step reads the restructured and
     // rendered parts through `read_worksheet_bytes`, in prospective
     // coordinates, exactly as it reads an unchanged part.
-    const structural_parts = new Set<number>();
+    const prewritten_sheets = new Set<number>();
     const structural_invalidations: XlsxFormulaCacheAddress[] = [];
     const rels_overrides = new Map<string, string>();
     let workbook_override: string | undefined;
@@ -1934,7 +1936,7 @@ export function write_xlsx_workbook_cell_edits(
                     `/${part.part}`,
                 );
                 worksheet_bytes.set(index, Buffer.from(part.newText, 'utf8'));
-                structural_parts.add(index);
+                prewritten_sheets.add(index);
             } else if (part.part === 'xl/workbook.xml') {
                 workbook_override = part.newText;
             } else {
@@ -1943,14 +1945,14 @@ export function write_xlsx_workbook_cell_edits(
         }
         for (const [index, result] of restructured) {
             structure.onRestructured?.(index, result.coordinates);
-            if (!structural_parts.has(index)) {
+            if (!prewritten_sheets.has(index)) {
                 // The restructure rebuilt the part from decoded spans of it.
                 assert_rewritable_utf8(
                     read_worksheet_bytes(index, 'Could not read a worksheet to restructure'),
                     `/${parts[index].path}`,
                 );
                 worksheet_bytes.set(index, result.worksheet_xml);
-                structural_parts.add(index);
+                prewritten_sheets.add(index);
             }
             if (result.removed_relationship_ids.length === 0) continue;
             const rels_path = `/${rels_path_for_part(parts[index].path)}`;
@@ -2399,16 +2401,26 @@ export function write_xlsx_workbook_cell_edits(
                 };
             }),
         }));
+        let rule_moves: RuleMoves | undefined;
+        const get_rule_moves = () => rule_moves ??= new RuleMoves(sheet_names, moves);
         const formula_budget = create_workbook_budget();
         const active_by_index = new Map(active.map((entry) => [entry.sheetIndex, entry]));
         for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
             const content = read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save');
+            // A rule can read a cut on another worksheet, even on a sheet
+            // without cell edits. Feed subsequent splices the updated bytes.
+            const rewritten = move_worksheet_rules(content, sheet_index, get_rule_moves);
+            if (rewritten !== content) {
+                assert_rewritable_utf8(content, `/${parts[sheet_index].path}`);
+                worksheet_bytes.set(sheet_index, rewritten);
+                prewritten_sheets.add(sheet_index);
+            }
             const current = active_by_index.get(sheet_index);
             const excluded = new Set((current?.edits ?? []).map(
                 (edit) => `${edit.row}:${edit.col}`,
             ));
             const derived = worksheet_formula_move_edits(
-                worksheet_scan_input(content),
+                worksheet_scan_input(rewritten),
                 sheet_index,
                 sheet_names,
                 moves,
@@ -2775,7 +2787,7 @@ export function write_xlsx_workbook_cell_edits(
     for (const sheet_index of formula_invalidations_by_sheet.keys()) {
         touched_sheets.add(sheet_index);
     }
-    for (const sheet_index of structural_parts) touched_sheets.add(sheet_index);
+    for (const sheet_index of prewritten_sheets) touched_sheets.add(sheet_index);
 
     for (const sheetIndex of [...touched_sheets].sort((left, right) => left - right)) {
         const active_entry = active_by_sheet.get(sheetIndex);
@@ -2842,7 +2854,7 @@ export function write_xlsx_workbook_cell_edits(
         if (
             active_entry !== undefined
             || result.worksheet_xml !== sheet_xml
-            || structural_parts.has(sheetIndex)
+            || prewritten_sheets.has(sheetIndex)
         ) {
             replacements.push({ path, bytes: result.worksheet_xml });
         }

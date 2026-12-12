@@ -1,0 +1,356 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { parse_rule_sqref, rule_sqref_text, wrap_translate_formula } from '../formula-rule-split';
+import { type XlsxFormulaCellMove, retarget_moved_a1_formula } from '../xlsx-formula';
+import { RuleMoves } from '../xlsx-rule-move';
+import { move_worksheet_rules } from '../xlsx-rule-write';
+import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
+import { ZipPackage } from '../zip-package';
+import { insert_rows, source_column_layout, source_row_layout } from '../worksheet-layout';
+
+// XlsxWriter. Data has competing rules at A1:A3 and D4:D6, a 2010 data
+// bar and two consecutive priorities at J1:J3. Other contains only rules.
+const book = new Uint8Array(readFileSync('src/test/fixtures/cut-rules.xlsx'));
+const part = (raw: Uint8Array, path = 'worksheets/sheet1.xml') =>
+    Buffer.from(ZipPackage.open(raw).read('/xl/' + path)!).toString();
+const cut = (sourceRow: number, sourceColumn: number, destinationRow: number, destinationColumn: number,
+    order = 1, sheetIndex = 0): XlsxFormulaCellMove =>
+    ({ sourceRow, sourceColumn, destinationRow, destinationColumn, order, sheetIndex });
+const a1 = cut(0, 0, 3, 3);
+const b2 = cut(1, 1, 7, 5);
+const back = cut(7, 5, 1, 1, 2);
+const column = [a1, cut(1, 0, 4, 3), cut(2, 0, 5, 3)];
+const sheet = (body: string) => Buffer.from('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    + ' xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"'
+    + ' xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData/>' + body + '</worksheet>');
+const rewrite = (xml: Uint8Array, moves: XlsxFormulaCellMove[], index = 0) =>
+    Buffer.from(move_worksheet_rules(xml, index, () => new RuleMoves(['Data', 'Other'], moves))).toString();
+const save = (moves: XlsxFormulaCellMove[]) => write_xlsx_workbook_cell_edits(book, [{
+    sheetIndex: 0,
+    edits: moves.flatMap(({ sourceRow, sourceColumn, destinationRow, destinationColumn, order }) => [
+        { row: sourceRow, col: sourceColumn, value: '' },
+        { row: destinationRow, col: destinationColumn, value: sourceColumn === 0 ? String(sourceRow + 1) : '',
+            movedFrom: { row: sourceRow, col: sourceColumn, order } },
+    ]),
+}]);
+
+function groups(range: string, text: string, moves: XlsxFormulaCellMove[], worksheet = 0) {
+    const cells = parse_rule_sqref(range)!;
+    const result = new RuleMoves(['Data', 'Other'], moves).move({ worksheet, cells, formulas: [text] });
+    return (result ?? [{ cells, formulas: [text] }]).map(g => [rule_sqref_text(g.cells), g.formulas[0]]);
+}
+
+describe('cutting cells with validation and conditional formatting', () => {
+    it('replaces the destination, moves both data bars and updates a sheet with no other edits', () => {
+        const output = save(column);
+        const data = part(output), other = part(output, 'worksheets/sheet2.xml');
+        expect(data).not.toContain('sqref="A1:A3"');
+        expect(data).not.toContain('E4&lt;0');
+        expect(data).toContain('prompt="pick" sqref="D4:D6"><formula1>E4&gt;0');
+        expect(data).toContain('<dataValidations count="3">');
+        expect(data).toContain('sqref="D4:D6"><cfRule type="expression" priority="1" stopIfTrue="1"><formula>E4&gt;0');
+        expect(data).toContain('<xm:sqref>D4:D6</xm:sqref>');
+        expect(data).toContain('<cfvo type="formula" val="$D$4"/><cfvo type="formula" val="$D$6"/>');
+        expect(data).toContain('<formula1>$D$4:$D$6</formula1>');
+        expect(other).toContain('<formula1>Data!$D$4:$D$6</formula1>');
+        expect(other).toContain('<formula1>Data!$D$4</formula1><formula2>Data!$D$6</formula2>');
+        expect(other).toContain('<formula>Data!$D$4&gt;0</formula>');
+        expect(other).toContain('<formula1>Choices</formula1>');
+        expect(part(output, 'workbook.xml')).toContain('name="Choices">Data!$D$4:$D$6');
+        expect(part(output, 'styles.xml')).toEqual(part(book, 'styles.xml'));
+    });
+
+    it('keeps partial list sources and the destination remainder, rebasing at the new top left', () => {
+        const output = save([a1]);
+        expect(part(output)).toContain('sqref="D5:D6"><formula1>E5&lt;0');
+        expect(part(output)).toContain('sqref="A2:A3 D4"><formula1>B2&gt;0');
+        expect(part(output, 'worksheets/sheet2.xml')).toContain('Data!$A$1:$A$3');
+        expect(part(output, 'worksheets/sheet2.xml')).toContain('Data!$D$4</formula1><formula2>Data!$A$3');
+    });
+
+    it('keeps a single aggregate population when its expression sibling splits', () => {
+        const xml = part(save([b2]));
+        expect(xml.match(/<cfRule type="dataBar"/g)).toHaveLength(2);
+        expect(xml).toContain('sqref="A1:A3"><cfRule type="dataBar"');
+        expect(xml).toContain('<xm:sqref>A1:A3</xm:sqref>');
+        expect(xml).toContain('sqref="A2"><formula1>F8&gt;0');
+    });
+
+    it('splits a stationary rule where Excel leaves $B1 unchanged, ahead of the next overlapping priority', () => {
+        const xml = part(save([b2]));
+        const ranks = [...xml.matchAll(/<cfRule type="expression" priority="(\d+)"( stopIfTrue="1")?><formula>(.*?)<\/formula>/g)];
+        const neighbor = Number(ranks.find(m => m[3] === '1')![1]);
+        const split = ranks.filter(m => m[3].startsWith('$B') || m[3].startsWith('$F'));
+        expect(split).toHaveLength(2);
+        expect(split.every(m => Number(m[1]) < neighbor && m[2])).toBe(true);
+        expect(xml).toContain('$F8&gt;0');
+        expect(xml).toContain('$B1&gt;0');
+        const all = [...xml.matchAll(/ priority="(\d+)"/g)].map(m => m[1]);
+        expect(new Set(all).size).toBe(all.length);
+    });
+
+    it('uses a bounding corner that need not itself be covered', () => {
+        expect(groups('A1:A3', 'B1>0', [cut(0, 0, 0, 3)])).toEqual([['A2:A3 D1', 'B1>0']]);
+        expect(groups('A4:A10 H1:H3', 'B1', [cut(0, 7, 1, 7)])).toEqual([['A4:A10 H2:H3', 'B2']]);
+    });
+
+    it('moves a target only once when both ends move, including mixed axes', () => {
+        expect(groups('A1:A3', 'B1+$B1+B$1+$B$1', [...column, ...[0, 1, 2].map(r => cut(r, 1, r + 3, 4))]))
+            .toEqual([['D4:D6', 'E4+$E4+E$4+$E$4']]);
+        expect(groups('A1:A3', 'B1+$B1+B$1+$B$1', column)).toEqual([['D4:D6', 'E4+$B4+E$1+$B$1']]);
+    });
+
+    it('replays overlaps, swaps and chains one gesture at a time', () => {
+        expect(groups('A1:A3', 'A1', [0, 1, 2].map(r => cut(r, 0, r + 1, 0)))).toEqual([['A2:A4', 'A2']]);
+        expect(groups('A1', 'B1', [cut(0, 0, 0, 1), cut(0, 1, 0, 0)])).toEqual([['B1', 'A1']]);
+        expect(groups('A1', 'A1+$A$1', [cut(3, 3, 5, 7, 2), a1])).toEqual([['H6', 'H6+$H$6']]);
+        expect(groups('D4', '1', [a1, cut(3, 3, 0, 0, 2)])).toEqual([]);
+    });
+
+    it('uses previous gestures on the edit even when the intermediate destination was overwritten', () => {
+        const output = write_xlsx_workbook_cell_edits(book, [{ sheetIndex: 0, edits: [
+            { row: 0, col: 0, value: '' },
+            { row: 3, col: 3, value: '', valueEditOrder: 2, movedFrom: { row: 8, col: 8, order: 3,
+                previous: [{ sourceRow: 0, sourceCol: 0, destinationRow: 3, destinationCol: 3, order: 1 }] } },
+            { row: 5, col: 7, value: '1', movedFrom: { row: 3, col: 3, order: 2, content: { row: 0, col: 0 } } },
+        ] }]);
+        expect(part(output, 'worksheets/sheet2.xml')).toContain('Data!$H$6</formula1>');
+        expect(part(output)).toContain('sqref="A2:A3 H6"');
+    });
+
+    it('recognizes rectangular subsets of sparse gestures, never the holes', () => {
+        const sparse = [a1, cut(1, 0, 4, 3), cut(0, 2, 3, 5)];
+        expect(groups('J1', 'SUM(Data!$A$1 : Data!$A$2,Data!$A$1:$C$1)', sparse, 1))
+            .toEqual([['J1', 'SUM(Data!$D$4 : Data!$D$5,Data!$A$1:$C$1)']]);
+        expect(groups('J1', 'SUM(Data!A1:A2,Data!A1:C1)', sparse, 1))
+            .toEqual([['J1', 'SUM(Data!D4:D5,Data!A1:C1)']]);
+        expect(groups('J1', 'SUM(Data!$A$1:$A$2)', [a1, cut(1, 0, 4, 3, 2)], 1))
+            .toEqual([['J1', 'SUM(Data!$A$1:$A$2)']]);
+    });
+
+    it('leaves external, literal and structured text intact and wraps relative axes at the sheet edge', () => {
+        expect(groups('B2', 'A1+[1]Data!A1+Table1[A1]+"A1"', [cut(1, 1, 0, 0)]))
+            .toEqual([['A1', 'XFD1048576+[1]Data!A1+Table1[A1]+"A1"']]);
+    });
+
+    it('removes rule-free paste destinations and the last validation and x14 containers', () => {
+        const out = part(save([0, 1, 2].map(r => cut(r, 10, r, 0))));
+        expect(out).not.toContain('x14:');
+        expect(out).not.toContain('<extLst>');
+        const xml = sheet('<dataValidations count="1"><dataValidation sqref="D4"/></dataValidations>');
+        expect(rewrite(xml, [a1])).toBe(sheet('').toString());
+    });
+
+    it('uses post-insertion coordinates for both coverage and formula slots', () => {
+        const raw = new Uint8Array(readFileSync('src/test/fixtures/cut-rules-empty.xlsx'));
+        const inserted = insert_rows(source_row_layout(1, 9), { kind: 'source', sourceRow: 1 } as never, 'before', ['p1' as never]);
+        if (!inserted.ok) throw new Error('layout');
+        const output = write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [
+            { row: 3, col: 1, value: '' }, { row: 7, col: 1, value: 'v32', movedFrom: { row: 3, col: 1 } },
+        ] }], { structure: {
+            anchors: [{ name: 'Sheet1', target: { sheetIndex: 0, sheetName: 'Sheet1' } as never,
+                bodyStart: 1, sourceRowCount: 10, sourceColumnCount: 5,
+                changes: { appendedRows: [], tailRemovals: [], rowLayout: inserted.layout } as never }],
+            worksheets: [{ sheetIndex: 0, layout: { bodyStart: 1, rowLayout: inserted.layout, columnLayout: source_column_layout(5) },
+                appendedRowFormats: [], insertedRowFormats: new Map([['p1' as never, { cellStyleIndexes: Array(5).fill(null) }]]),
+                insertedColumnFormats: new Map() }],
+        } });
+        const xml = part(output);
+        const ranges = [...xml.matchAll(/<(?:conditionalFormatting|dataValidation) sqref="([^"]+)"/g)].map(m => m[1].split(' ').sort());
+        expect(ranges).toEqual([['B5:D6', 'B8', 'C4:D4'], ['B5:D6', 'B8', 'C4:D4']]);
+        expect(xml).toContain('<formula>B4="red"</formula>');
+    });
+});
+
+// XML-level cases include extension records and malformed variants for which
+// the fixture writers provide no API. The package tests above use real files.
+const id = '{D0638244-0585-43D6-A316-104C85FFC65B}';
+const extended = (body: string) => '<extLst><ext uri="test">' + body + '</ext></extLst>';
+const x14 = sheet(extended('<x14:conditionalFormattings><x14:conditionalFormatting>'
+    + `<x14:cfRule type="expression" priority="1" id="${id}"><xm:f>$B1&gt;0</xm:f></x14:cfRule>`
+    + '<xm:sqref>A1:A3</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings>'
+    + '<x14:dataValidations count="1"><x14:dataValidation type="list">'
+    + '<x14:formula1><xm:f>Data!$B1</xm:f></x14:formula1><xm:sqref>A1:A3</xm:sqref>'
+    + '</x14:dataValidation></x14:dataValidations>'));
+const cf = (range: string, formula: string, priority: number, pivot = false) =>
+    `<conditionalFormatting sqref="${range}"${pivot ? ' pivot="1"' : ''}>`
+    + `<cfRule type="expression" priority="${priority}"><formula>${formula}</formula></cfRule></conditionalFormatting>`;
+const dv = (range: string, formula: string) =>
+    `<dataValidation type="custom" sqref="${range}"><formula1>${formula}</formula1></dataValidation>`;
+
+describe('worksheet rule XML', () => {
+    it('assigns distinct x14 IDs on a split and rejoins with no extra IDs on a return trip', () => {
+        const split = rewrite(x14, [b2]);
+        const ids = [...split.matchAll(/ id="([^"]+)"/g)].map(m => m[1]);
+        expect(ids).toHaveLength(2);
+        expect(ids).toContain(id);
+        expect(new Set(ids).size).toBe(2);
+        expect(split).toContain('<xm:f>$F8&gt;0</xm:f>');
+        expect(split).toContain('<x14:dataValidations count="2">');
+        expect(split).toContain('<xm:f>Data!$F8</xm:f>');
+        expect(rewrite(x14, [b2, back])).toBe(x14.toString());
+        expect(rewrite(x14, [cut(9, 8, 11, 8)])).toBe(x14.toString());
+    });
+
+    it('leaves an x12ac:list with an embedded comma and its fallback byte-identical', () => {
+        const literal = '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+            + '<mc:Choice xmlns:x12ac="http://schemas.microsoft.com/office/spreadsheetml/2011/1/ac" Requires="x12ac">'
+            + '<x12ac:list>Smith, Jane_x0000_A1</x12ac:list></mc:Choice>'
+            + '<mc:Fallback><formula1>"Smith, Jane,A1"</formula1></mc:Fallback></mc:AlternateContent>';
+        const xml = sheet('<dataValidations count="1"><dataValidation type="list" sqref="A1">'
+            + literal + '</dataValidation></dataValidations>');
+        expect(rewrite(xml, [a1])).toBe(xml.toString().replace('sqref="A1"', 'sqref="D4"'));
+    });
+
+    it('reads escaped text, repeated qualifiers and CDATA but ignores foreign or commented records', () => {
+        const foreign = '<conditionalFormatting xmlns="urn:other" sqref="A1"><cfRule/></conditionalFormatting>';
+        const comment = '<!-- <dataValidations><dataValidation sqref="A1"/></dataValidations> -->';
+        const xml = sheet(foreign + comment + '<dataValidations count="1">'
+            + dv('J1', "SUM('Data'!$A$1 <!--hi-->: <![CDATA['Data'!$A$3]]>)&gt;0") + '</dataValidations>');
+        const out = rewrite(xml, column);
+        expect(out).toContain(foreign + comment);
+        expect(out).toContain("SUM('Data'!$D$4 : 'Data'!$D$6)&gt;0");
+        expect(rewrite(xml, [a1])).toBe(xml.toString());
+    });
+
+    it('keeps spill syntax when the dropdown anchor moves and ignores a disjoint cut', () => {
+        const xml = sheet('<dataValidations count="1">' + dv('D9', 'Data!$A$1#') + '</dataValidations>');
+        expect(rewrite(xml, [a1])).toContain('<formula1>Data!$D$4#</formula1>');
+        expect(rewrite(xml, [b2])).toBe(xml.toString());
+    });
+
+    it('keeps unrelated nested markup, but refuses to splice through it', () => {
+        const xml = sheet('<dataValidations count="1">' + dv('J1', '$A<x/>$1') + '</dataValidations>');
+        expect(rewrite(xml, [b2])).toBe(xml.toString());
+        expect(() => rewrite(xml, [a1])).toThrow(/formula markup/);
+    });
+
+    it('checks the final formula length and leaves unrelated long formulas as written', () => {
+        const long = 'A1&"' + 'a'.repeat(8187) + '"';
+        expect(() => groups('J1', long, [cut(0, 0, 999, 99)])).toThrow(/length limit/);
+        expect(groups('J1', long, [b2])).toEqual([['J1', long]]);
+    });
+
+    it('keeps a pinned pivot priority and refuses deleting, moving or splitting its linked rule', () => {
+        const pivot = sheet(cf('A1:A3', '$B1', 1, true));
+        for (const moves of [[b2], [a1], column, [0, 1, 2].map(r => cut(r, 4, r, 0))]) {
+            expect(() => rewrite(pivot, moves)).toThrow(/PivotTable-linked/);
+        }
+        expect(rewrite(pivot, [cut(9, 0, 9, 1)])).toBe(pivot.toString());
+        const free = sheet(cf('J1:J3', '$B1', 1) + cf('P1', '1', 2, true));
+        expect(rewrite(free, [b2])).toContain(cf('P1', '1', 2, true));
+        const pinned = sheet(cf('J1:J3', '$B1', 1) + cf('J1:J3', '1', 2, true));
+        expect(() => rewrite(pinned, [b2])).toThrow(/PivotTable-linked priority/);
+    });
+
+    it('refuses a split of an aggregate threshold, and moves a whole fixed one', () => {
+        const xml = sheet(extended('<x14:conditionalFormattings><x14:conditionalFormatting>'
+            + `<x14:cfRule type="dataBar" priority="1" id="${id}"><x14:dataBar>`
+            + '<x14:cfvo type="formula"><xm:f>$B1</xm:f></x14:cfvo></x14:dataBar></x14:cfRule>'
+            + '<xm:sqref>A1:A3</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings>'));
+        expect(() => rewrite(xml, [b2])).toThrow(/populations/);
+        expect(rewrite(Buffer.from(xml.toString().replace('$B1', '$B$2')), [b2])).toContain('<xm:f>$F$8</xm:f>');
+    });
+
+    it('refuses mismatched data bar companions only when affected', () => {
+        const raw = Buffer.from(part(book).replace(/<x14:id>.*?<\/x14:id>/, `<x14:id>${id}</x14:id>`));
+        expect(() => rewrite(raw, [a1])).toThrow(/extension records/);
+        expect(rewrite(raw, [cut(8, 9, 9, 9)])).toBe(raw.toString());
+    });
+
+    it('refuses ambiguous priorities only for a required split and ignores overwritten operands', () => {
+        const xml = sheet(cf('J1:J3', '$B1', 1) + cf('A1', '1', 1));
+        expect(() => rewrite(xml, [b2])).toThrow(/priorities/);
+        expect(rewrite(xml, [a1])).toContain('sqref="D4"');
+        expect(() => rewrite(sheet(cf('?', '1', 1)), [a1])).toThrow(/unreadable range/);
+        expect(() => rewrite(sheet(cf('C1', 'Data!A1:Other!B2', 1)), [a1])).toThrow(/formula reference/);
+        expect(rewrite(sheet(cf('D4', 'Data!A1:Other!B2', 1)), [a1])).toBe(sheet('').toString());
+    });
+
+    it('allows 65 distinct singleton splits plus the remainder, adjusting DV count only', () => {
+        const moves = Array.from({ length: 65 }, (_, i) => cut(i, 1, 100 + i * 2, 5));
+        const xml = sheet(cf('X1', '1', 1) + '<dataValidations count="1">' + dv('A1:A66', '$B1') + '</dataValidations>');
+        const out = rewrite(xml, moves);
+        expect(out).toContain('<dataValidations count="66">');
+        expect(out.match(/<dataValidation /g)).toHaveLength(66);
+        expect(out).toContain(cf('X1', '1', 1));
+        expect(out).toContain('sqref="A66"><formula1>$B66');
+    });
+
+    it.each([false, true])('skips 1,000 unsuccessful cycles for 2,000 dropdowns, later full move = %s', full => {
+        const moves = Array.from({ length: 1000 }, (_, i) => [
+            cut(0, 0, 0, 6, 2 * i), cut(0, 6, 0, 0, 2 * i + 1),
+        ]).flat();
+        if (full) for (let i = 0; i < 2001; i++) moves.push(cut(i, 0, i, 6, 2000));
+        const index = new RuleMoves(['Data', 'Other'], moves);
+        const xml = sheet('<dataValidations count="2000">' + Array.from({ length: 2000 }, (_, i) =>
+            `<dataValidation type="list" sqref="B${i + 1}"><formula1>Data!$A$1:$A$${i + 2}</formula1></dataValidation>`
+        ).join('') + '</dataValidations>');
+        const out = move_worksheet_rules(xml, 0, () => index);
+        expect(index.candidates).toBe(full ? 2000 : 0);
+        expect(index.operations).toBeLessThan(75_000);
+        if (full) expect(Buffer.from(out).toString().match(/Data!\$G\$1:\$G\$/g)).toHaveLength(2000);
+        else expect(out).toBe(xml);
+    });
+});
+
+it('matches a per-cell replay of small rectangular cuts, including wrap, swaps of ownership and overwrites', () => {
+    let seed = 847;
+    const draw = (n: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 16) % n;
+    };
+    const key = (row: number, col: number) => row * 10 + col;
+    const translate = (text: string, row: number, col: number) => wrap_translate_formula('=' + text, row, col).slice(1);
+    const operands = ['A1', '$B1', 'C$2', '$B$3', 'B1:C2', 'C$3:$B2', 'C3:B1'];
+    for (let trial = 0; trial < 100; trial++) {
+        const moves: XlsxFormulaCellMove[] = [];
+        const expected = new Map<number, string[]>();
+        for (let row = 1; row <= 4; row++) {
+            for (let col = 1; col <= 4; col++) {
+                expected.set(key(row, col), operands.map(text => translate(text, row - 1, col - 1)));
+            }
+        }
+        for (let order = 0; order < 4; order++) {
+            const height = draw(3) + 1, width = draw(3) + 1;
+            const sr = draw(5), sc = draw(5), dr = draw(5), dc = draw(5);
+            if (sr === dr && sc === dc) continue;
+            const gesture: XlsxFormulaCellMove[] = [];
+            const destinations = new Set<number>();
+            const sources = new Map<number, number>();
+            for (let r = 0; r < height; r++) {
+                for (let c = 0; c < width; c++) {
+                    gesture.push(cut(sr + r, sc + c, dr + r, dc + c, order));
+                    destinations.add(key(dr + r, dc + c));
+                    sources.set(key(sr + r, sc + c), key(dr + r, dc + c));
+                }
+            }
+            moves.push(...gesture);
+            const before = [...expected];
+            expected.clear();
+            for (const [address, texts] of before) {
+                if (!sources.has(address) && destinations.has(address)) continue;
+                const target = sources.get(address);
+                expected.set(target ?? address, texts.map(text => {
+                    const moved = retarget_moved_a1_formula(text, 0, ['Data'], gesture);
+                    return moved !== text || target === undefined ? moved : translate(text, dr - sr, dc - sc);
+                }));
+            }
+        }
+        const rule = { worksheet: 0, cells: parse_rule_sqref('B2:E5')!, formulas: operands };
+        const output = new RuleMoves(['Data'], moves).move(rule) ?? [rule];
+        const actual = new Map<number, string[]>();
+        for (const { cells, formulas } of output) {
+            const top = Math.min(...cells.map(c => c.firstRow)), left = Math.min(...cells.map(c => c.firstColumn));
+            for (const b of cells) {
+                for (let r = b.firstRow; r <= b.lastRow; r++) {
+                    for (let c = b.firstColumn; c <= b.lastColumn; c++) {
+                        expect(actual.has(key(r, c))).toBe(false);
+                        actual.set(key(r, c), formulas.map(text => translate(text, r - top, c - left)));
+                    }
+                }
+            }
+        }
+        expect(actual, 'trial ' + trial).toEqual(expected);
+    }
+});
