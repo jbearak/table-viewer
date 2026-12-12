@@ -2230,9 +2230,10 @@ function metadata_area_shift(
         };
         after = next.order;
     }
-    return current === bounds
-        ? undefined
-        : { rowDelta: current.firstRow - bounds.firstRow, columnDelta: current.firstColumn - bounds.firstColumn };
+    // Cut away and back again, or onto itself, the area is where it was.
+    const row_delta = current.firstRow - bounds.firstRow;
+    const column_delta = current.firstColumn - bounds.firstColumn;
+    return row_delta === 0 && column_delta === 0 ? undefined : { rowDelta: row_delta, columnDelta: column_delta };
 }
 
 /** Excel's limit on nested levels in one formula. */

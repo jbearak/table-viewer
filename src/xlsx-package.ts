@@ -1775,7 +1775,9 @@ export function write_xlsx_workbook_cell_edits(
                         + 'and Table Viewer can\'t read where the table keeps it. Undo the cut, or move the cells in Excel.',
                     );
                 }
-                const key = table.part.toLowerCase();
+                // The part's name as stored: parts the package tells apart are
+                // two tables, however their names compare.
+                const key = table.part;
                 if (table_rewrites.has(key)) {
                     // One part shown on two worksheets (Excel never writes
                     // this) must not read differently on each.

@@ -803,6 +803,14 @@ describe('retarget_moved_metadata_formula', () => {
         // it as a range) and in a name alike.
         expect(stranded('S!$A$1:T!$A$3')).toEqual({ out: 'S!$A$1:T!$A$3', reported: false });
         expect(stranded('S!B1')).toEqual({ out: 'S!B1', reported: false });
+        // Cut away and back, or onto itself: nothing moved, nothing stranded.
+        for (const moves of [[move([0, 0], [0, 1], 1), move([0, 1], [0, 0], 2)], [move([0, 0], [0, 0])]]) {
+            let back = false;
+            expect(retarget_moved_metadata_formula('S!A1', 0, compile_metadata_move_index(sheets, moves), 'absolute', {
+                onStranded: () => { back = true; },
+            })).toBe('S!A1');
+            expect(back).toBe(false);
+        }
         expect(stranded('[1]S!A1')).toEqual({ out: '[1]S!A1', reported: false });
         // A calculated column's row-relative reference is a pattern, not stranded.
         expect(stranded('A1*2', 'rows-absolute')).toEqual({ out: 'A1*2', reported: false });

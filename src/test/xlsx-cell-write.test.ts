@@ -3255,6 +3255,46 @@ describe('write_xlsx_cell_edits', () => {
             .toEqual(part(raw, '/xl/tables/table1.xml'));
     });
 
+    it('keeps two tables whose part names differ only in a non-ASCII letter\'s case apart', () => {
+        const file = CFB.read(readFileSync('src/test/fixtures/basic.xlsx'), { type: 'buffer' });
+        const replace = (path: string, from: string, to: string) => {
+            const entry = CFB.find(file, path)!;
+            const after = Buffer.from(entry.content as Uint8Array).toString('utf8').replace(from, to);
+            entry.content = Buffer.from(after, 'utf8');
+            entry.size = entry.content.length;
+        };
+        const table = (name: string, formula: string) => Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            + `id="${name === 'Upper' ? 1 : 2}" name="${name}" displayName="${name}" ref="A1:B3"><tableColumns count="2">`
+            + `<tableColumn id="1" name="Name"/><tableColumn id="2" name="Age"><calculatedColumnFormula>${formula}</calculatedColumnFormula></tableColumn>`
+            + '</tableColumns></table>');
+        for (const [sheet, part] of [['sheet1', 'É'], ['sheet2', 'é']]) {
+            replace(`/xl/worksheets/${sheet}.xml`, '</worksheet>', '<tableParts count="1"><tablePart r:id="rIdT"/></tableParts></worksheet>');
+            replace('/[Content_Types].xml', '</Types>', `<Override PartName="/xl/tables/${part}.xml" `
+                + 'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>');
+            CFB.utils.cfb_add(file, `/xl/worksheets/_rels/${sheet}.xml.rels`, Buffer.from(
+                '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + '<Relationship Id="rIdT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" '
+                + `Target="../tables/${part}.xml"/></Relationships>`));
+        }
+        const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true });
+        // CFB can't name a part `É.xml`; the package writer stores UTF-8 names.
+        const zip = ZipPackage.open(written instanceof Uint8Array ? written : new Uint8Array(written as ArrayBufferLike));
+        zip.add('/xl/tables/É.xml', table('Upper', '$F$1*2'));
+        zip.add('/xl/tables/é.xml', table('Lower', '$G$1*2'));
+        const raw = zip.write();
+        const part = (bytes: Uint8Array, path: string) => {
+            const stored = ZipPackage.open(bytes).read(path);
+            return stored === null ? null : Buffer.from(stored);
+        };
+        const out = write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [{ row: 0, col: 5, value: '' }, { row: 7, col: 7, value: '', movedFrom: { row: 0, col: 5 } }],
+        }]);
+        expect(part(out, '/xl/tables/É.xml')!.toString('utf8')).toContain('<calculatedColumnFormula>$H$8*2</calculatedColumnFormula>');
+        expect(part(out, '/xl/tables/é.xml')).toEqual(part(raw, '/xl/tables/é.xml'));
+    });
+
     it('applies chained moves in order and respects explicit formula edit order', async () => {
         const raw = patched_basic([[
             '/xl/worksheets/sheet1.xml',
