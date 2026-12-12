@@ -13,7 +13,8 @@
  * before.
  */
 
-import { layout_affected_sheets } from '../formula-layout-impact';
+import { sheet_name_key } from '../sheet-name-key';
+import { layout_affected_sheets, layout_edges } from '../formula-layout-impact';
 import { spill_formula } from '../xlsx-formula-cache';
 import {
     anchor_worksheet,
@@ -446,8 +447,10 @@ export function layout_affected_formula_cells(
     };
     // Both XLSX readers supply the writer's worksheet and name edges.
     // For dependency-only snapshots use the addresses they do carry.
-    const stored = sheets[0]?.formulaCache?.layoutEdges;
-    const edges = stored ?? [];
+    const stored = sheets[0]?.formulaCache?.layout;
+    const edges = stored ? layout_edges(stored, new Map(workbook.worksheets.map(
+        (sheet, index) => [sheet_name_key(sheet.name), index],
+    ))) : [];
     if (!stored) {
         const direct = new Set(changed);
         sheets.forEach((sheet, index) => {

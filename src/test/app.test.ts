@@ -8121,6 +8121,36 @@ describe('editing session save and release', () => {
         expect(request?.targets).toEqual([{ sheetIndex: 0, row: 0, column: 0 }]);
     });
 
+    it.each(['shadowed-cut', 'header-reset'])('masks the Calc follower after %s', async name => {
+        const meta = (await XlsxDataSource.create(readFileSync('src/test/fixtures/cache-groups/' + name + '.xlsx'))).meta();
+        const header = name === 'header-reset';
+        if (header) Object.assign(meta.sheets[0], {
+            excelFirstRowHeader: { mode: 'on', active: true, detected: false, available: true, sourceRow: 0 },
+            columnNames: ['Quantity', 'Price'],
+        });
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' },
+        }));
+        await acquire_editing_session(post_message, name);
+        const props = () => grid_shell_mock.latest_props as unknown as GridShellProps;
+        await act(async () => {
+            const session = props().edit_session!;
+            if (header) {
+                session.commit(name, '0:0', { value: 'Count', base: 'Quantity', valueEditOrder: 1 });
+            } else {
+                session.commit(name, '0:0', { value: '', base: '5', valueEditOrder: 1 });
+                session.commit(name, '0:1', {
+                    value: '5', base: '', valueEditOrder: 1,
+                    movedFrom: { row: 0, col: 0, order: 1, content: { row: 0, col: 0 } },
+                });
+            }
+        });
+        await click_sheet_tab('Calc');
+        expect(props().pending_formula_impact?.has(0, 3)).toBe(true);
+        expect(post_message.mock.calls.some(([m]) => m.type === 'requestFormulaCalculation')).toBe(false);
+    });
+
     it('preserves an unrelated array follower when cutting cells', async () => {
         const { write_xlsx_workbook_cell_edits } = await import('../xlsx-package');
         const raw = write_xlsx_workbook_cell_edits(readFileSync('src/test/fixtures/cache-groups/transpose.xlsx'),

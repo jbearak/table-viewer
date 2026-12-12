@@ -46,7 +46,7 @@ export interface FormulaCacheDependencies {
     /** Set on the first sheet only after all cross-sheet bindings finish. */
     groupsCovered?: true;
     /** Workbook layout dependencies. Stored once on the first worksheet. */
-    layoutEdges?: number[];
+    layout?: import('./formula-layout-impact').FormulaLayoutInputs;
     /** Attached once, to the first worksheet of a workbook with defined names. */
     names?: import('./xlsx-defined-names').DefinedNameGraph;
     /** Row/column pairs, including owners of 3D records that couldn't fit. */

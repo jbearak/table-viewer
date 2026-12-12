@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { calculate_workbook_formulas_bounded as calculate } from '../formula-calculation';
 import { compile_workbook_formula_graph as compile, plan_workbook_formula_recalculation as plan } from '../formula-dependencies';
+import { plan_formula_move } from '../formula-move-impact';
 import { apply_worksheet_edits } from '../ooxml-surgery/worksheet-edit';
 import { parse_xlsx } from '../parse-xlsx';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
@@ -256,6 +257,13 @@ describe('workbook and worksheet names', () => {
     });
 
     it.each([8, 65])('retains the cut fallback across %i array outputs', async depth => {
+        const source = (await XlsxDataSource.create(fixture('chain' + depth))).meta().sheets;
+        const preview = plan_formula_move(source, [
+            { sheetIndex: 0, row: 0, column: 0, value: '', writesFormula: false },
+            { sheetIndex: 0, row: 0, column: 1, value: '10', writesFormula: false },
+        ], [{ sheetIndex: 0, sourceRow: 0, sourceColumn: 0, destinationRow: 0, destinationColumn: 1 }]);
+        expect(preview.impact.forSheet(1).has(1, 0)).toBe(true);
+        expect(preview.impact.forSheet(1).has(1, 1)).toBe(depth > 64);
         const bytes = save(fixture('chain' + depth), [{ sheetIndex: 0, edits: [
             { row: 0, col: 0, value: '' }, { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
         ] }]);

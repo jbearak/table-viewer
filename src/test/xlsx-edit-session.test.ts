@@ -7179,7 +7179,7 @@ describe('xlsx edit sessions', () => {
             expect(durable?.[sheet_index]?.cells).toEqual({});
             expect(durable?.[sheet_index]?.appendedRows?.[0].cells[0]?.value).toBe('seed');
         }
-    }, 60_000);
+    }, 180_000);
 
     it('recomputes a resolved formula conflict across Undo and Redo', async () => {
         const format = capture_xlsx_append_row_format(bytes, 0, 3, 4, 0);

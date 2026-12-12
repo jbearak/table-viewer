@@ -1185,15 +1185,17 @@ export function compile_workbook_formula_graph(
     };
 }
 
-/** For a plain append or tail removal Save drops every formula cache.
- * A replacement can leave the count unchanged. A live layout, in
- * contrast, is handled by the structural writer's worksheet plan. */
-export function plan_workbook_suffix_change(
+/** Plain suffix changes and structured Header Row renames both drop
+ * every stored result. A replacement can leave the count unchanged.
+ * Live layouts have their own worksheet-wide plan. */
+export function plan_workbook_cache_reset(
     sheets: readonly { readonly sourceRowCount: number; readonly formulaCells?: readonly number[] }[],
     prospectiveRowCounts: readonly number[],
     removedRows: readonly { sheetIndex: number; row: number }[],
+    headerRename: boolean,
 ): WorkbookFormulaPlan | undefined {
-    if (!removedRows.length && !sheets.some((s, i) => prospectiveRowCounts[i] !== s.sourceRowCount)) return undefined;
+    if (!headerRename && !removedRows.length
+        && !sheets.some((s, i) => prospectiveRowCounts[i] !== s.sourceRowCount)) return undefined;
     return {
         sheetCount: sheets.length,
         impact: all_workbook_formula_cells_impact(sheets),

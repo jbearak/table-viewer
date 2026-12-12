@@ -1,54 +1,104 @@
 import { formula_targets } from './formula-targets';
 import { sheet_name_key } from './sheet-name-key';
 
-// A structural edit invalidates whole worksheets. Use the same rules
-// while reading the workbook for preview and when writing the final XML.
-// Nodes are worksheet indices followed by defined names (all scopes of
-// one spelling share a node). -1 denotes any layout change.
+/** Only name definitions and packed coordinates cross the snapshot boundary.
+ * A name's ID is the index of its first definition, across all scopes. */
+export interface FormulaLayoutInputs {
+    definitions: { key: string; text?: string; scope: number }[];
+    /** Direct worksheet edges. -1 denotes any layout change. */
+    sheets: number[];
+    /** Name ID, sheet, row, column. -1 denotes INDIRECT. */
+    readers: number[];
+}
+
+/** Collect only direct facts on open. Resolving definitions and following
+ * their aliases waits until a layout or cut actually needs them. */
 export class LayoutFormulaGraph {
     private readonly sheets = new Map<string, number>();
     private readonly names = new Map<string, number>();
-    private readonly readers = new Map<number, Set<number>>();
-    private readonly definitions: { id: number; text: string }[] = [];
+    private readonly direct = new Map<number, Set<number>>();
+    private single?: string;
+    readonly inputs: FormulaLayoutInputs = { definitions: [], sheets: [], readers: [] };
 
-    constructor(private readonly sheetNames: readonly string[]) {
+    constructor(sheetNames: readonly string[]) {
         sheetNames.forEach((name, index) => this.sheets.set(sheet_name_key(name), index));
     }
 
-    define(name: string, text: string | undefined): void {
+    define(name: string, text: string | undefined, scope = -1): void {
         const key = sheet_name_key(name);
-        const id = this.names.get(key) ?? this.sheetNames.length + this.names.size;
-        this.names.set(key, id);
-        if (text === undefined) this.link(-1, id);
-        else this.definitions.push({ id, text });
+        if (!this.names.has(key)) this.names.set(key, this.inputs.definitions.length);
+        this.single = this.names.size === 1 ? key : undefined;
+        this.inputs.definitions.push({ key, text, scope });
     }
 
-    private link(source: number | undefined, reader: number): void {
-        if (source === undefined || source === reader) return;
-        const readers = this.readers.get(source);
-        if (readers) readers.add(reader);
-        else this.readers.set(source, new Set([reader]));
+    /** A print area alone should not force a second parse of SUM(A1:B1).
+     * The reader can supply the identifiers it already scanned for names.
+     * Let the structural lexer decide ambiguous spellings and local bindings. */
+    private possible_name(text: string, uses?: readonly { key: string }[]): boolean {
+        if (!this.names.size) return false;
+        if (uses) return uses.some(use => this.names.has(use.key));
+        if (this.single && !/[^\x00-\x7f]/.test(text)) return text.toLowerCase().includes(this.single);
+        return true;
     }
 
-    formula(reader: number, text: string): void {
-        if (!text || (!this.names.size && !text.includes('!') && !/indirect/i.test(text))) return;
+    formula(reader: number, text: string, row = 0, column = 0, uses?: readonly { key: string }[]): void {
+        if (!text || (!text.includes('!') && !/indirect/i.test(text) && !this.possible_name(text, uses))) return;
         const targets = formula_targets(text);
-        if (targets.everySheet || targets.identifiers.has('indirect')
-            || (reader >= this.sheetNames.length && targets.unqualified)) {
-            this.link(-1, reader);
-            return;
+        const link = (source: number | undefined) => {
+            if (source === undefined || source === reader) return;
+            let readers = this.direct.get(source);
+            if (readers?.has(reader)) return;
+            if (!readers) this.direct.set(source, readers = new Set());
+            readers.add(reader);
+            this.inputs.sheets.push(source, reader);
+        };
+        if (targets.everySheet || targets.identifiers.has('indirect')) link(-1);
+        else for (const sheet of targets.sheets) link(this.sheets.get(sheet));
+        if (!this.names.size) return;
+        for (const key of targets.identifiers) {
+            const id = key === 'indirect' ? -1 : this.names.get(key);
+            if (id !== undefined) this.inputs.readers.push(id, reader, row, column);
         }
-        for (const sheet of targets.sheets) this.link(this.sheets.get(sheet), reader);
-        for (const key of targets.identifiers) this.link(this.names.get(key), reader);
     }
 
     edges(): number[] {
-        // All names are registered before resolving forward references.
-        for (const { id, text } of this.definitions) this.formula(id, text);
-        const packed: number[] = [];
-        for (const [source, readers] of this.readers) for (const reader of readers) packed.push(source, reader);
-        return packed;
+        return layout_edges(this.inputs, this.sheets);
     }
+}
+
+const compiled = new WeakMap<FormulaLayoutInputs, number[]>();
+
+/** The structural writer and preview use the same sheet/name closure. */
+export function layout_edges(inputs: FormulaLayoutInputs, sheets: ReadonlyMap<string, number>): number[] {
+    if (!inputs.definitions.length) return inputs.sheets;
+    const cached = compiled.get(inputs);
+    if (cached) return cached;
+    const edges = inputs.sheets.slice();
+    const names = new Map<string, number>();
+    const node = (id: number) => id === -1 ? -1 : sheets.size + id;
+    inputs.definitions.forEach(({ key }, i) => {
+        if (!names.has(key)) names.set(key, node(i));
+    });
+    for (const { key, text } of inputs.definitions) {
+        const id = names.get(key)!;
+        const targets = text === undefined ? undefined : formula_targets(text);
+        if (!targets || targets.everySheet || targets.unqualified || targets.identifiers.has('indirect')) {
+            edges.push(-1, id);
+            continue;
+        }
+        for (const sheet of targets.sheets) {
+            const source = sheets.get(sheet);
+            if (source !== undefined) edges.push(source, id);
+        }
+        for (const identifier of targets.identifiers) {
+            const source = names.get(identifier);
+            if (source !== undefined) edges.push(source, id);
+        }
+    }
+    const readers = inputs.readers;
+    for (let i = 0; i < readers.length; i += 4) edges.push(node(readers[i]), readers[i + 1]);
+    compiled.set(inputs, edges);
+    return edges;
 }
 
 export function layout_affected_sheets(changed: readonly number[], edges: readonly number[]): Set<number> {

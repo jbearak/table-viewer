@@ -119,9 +119,10 @@ import {
     compile_workbook_formula_graph,
     pending_workbook_formula_targets,
     plan_workbook_formula_recalculation,
-    plan_workbook_suffix_change,
+    plan_workbook_cache_reset,
     STRUCTURED_REFERENCE_STRIDE,
 } from '../formula-dependencies';
+import { plan_formula_move } from '../formula-move-impact';
 import { committed_column_name, renames_structured_references } from '../column-name';
 import {
     displayed_formula_result,
@@ -3704,12 +3705,13 @@ export function App(): React.JSX.Element {
         || has_formula_moves
         || formula_calculation_edits.length > 0;
     const layout_workbook = prospective_formula_state?.workbook;
-    const suffix_plan = useMemo(() => has_row_changes
+    const header_rename = structured_column_renames.length > 0;
+    const reset_plan = useMemo(() => (has_row_changes || header_rename)
         && !layout_workbook?.worksheets.some(sheet => sheet.rows.hasLiveChange || sheet.columns.hasLiveChange)
-        ? plan_workbook_suffix_change(meta?.sheets ?? [], prospective_formula_row_counts, removed_formula_rows)
+        ? plan_workbook_cache_reset(meta?.sheets ?? [], prospective_formula_row_counts, removed_formula_rows, header_rename)
         : undefined,
-    [has_row_changes, layout_workbook, meta?.sheets, prospective_formula_row_counts, removed_formula_rows]);
-    const uses_source_roots = has_formula_work && !suffix_plan && !has_formula_moves && prospective_formula_state === undefined;
+    [has_row_changes, header_rename, layout_workbook, meta?.sheets, prospective_formula_row_counts, removed_formula_rows]);
+    const uses_source_roots = has_formula_work && !reset_plan && !has_formula_moves && prospective_formula_state === undefined;
     // Changing a dirty cell's text can turn it into a spill, but most
     // keystrokes leave the dependency roots unchanged.
     const spill_roots = useMemo(() => formula_roots.filter(edit => edit.writesFormula && spill_formula(edit.value))
@@ -3764,7 +3766,7 @@ export function App(): React.JSX.Element {
         ? layout_affected_formula_cells(layout_workbook, prospective_formula_sheets)
         : [], [layout_workbook, prospective_formula_sheets]);
     const formula_calculation_plan = useMemo(() => {
-        if (suffix_plan) return suffix_plan;
+        if (reset_plan) return reset_plan;
         if (prospective_formula_state !== undefined) {
             // Seed at source coordinates. Only the calculation request
             // and its results use prospective addresses.
@@ -3789,19 +3791,8 @@ export function App(): React.JSX.Element {
             };
         }
         if (has_formula_moves && !too_many_formula_calculation_edits) {
-            // Use Save's plan on the source graph. A retargeted reference
-            // reads a cut source before the move and its destination after.
-            // Include intermediate addresses from chained cuts even if the
-            // final edit list no longer contains a write there.
-            const roots = formula_moves.flatMap(move => [
-                { sheetIndex: move.sheetIndex, row: move.sourceRow, column: move.sourceColumn },
-                { sheetIndex: move.sheetIndex, row: move.destinationRow, column: move.destinationColumn },
-            ]);
-            const plan = plan_workbook_formula_recalculation(prospective_formula_sheets, formula_calculation_edits, {
-                graph: workbook_formula_graph, links: formula_links.concat(roots),
-            });
-            // Numeric results from the old addresses cannot be reused.
-            return { ...plan, targets: [] };
+            return plan_formula_move(prospective_formula_sheets, formula_calculation_edits,
+                formula_moves, formula_links, workbook_formula_graph);
         }
         if (formula_links.length) {
             return {
@@ -3826,7 +3817,7 @@ export function App(): React.JSX.Element {
         );
     }, [
         dependency_formula_impact,
-        suffix_plan,
+        reset_plan,
         layout_cells,
         formula_links,
         formula_calculation_edits,

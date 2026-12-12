@@ -76,13 +76,14 @@ import {
     FORMULA_DEPENDENCY_STRIDE,
     STRUCTURED_REFERENCE_STRIDE,
     plan_workbook_formula_recalculation,
-    plan_workbook_suffix_change,
+    plan_workbook_cache_reset,
 } from './formula-dependencies';
 import {
     calculate_workbook_formulas_bounded,
     type FormulaCalculationRequest,
     type FormulaCalculationResult,
 } from './formula-calculation';
+import { formula_moves_for_edit, plan_formula_move } from './formula-move-impact';
 import { is_xlsx_formula_edit, type XlsxCellEdit } from './xlsx-cell-write';
 import { retarget_renamed_structured_formula } from './xlsx-formula';
 import { header_name_key } from './sheet-name-key';
@@ -2084,16 +2085,19 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         );
         const links = planned.flatMap(({ sheetIndex, link_edits }) =>
             link_edits.map(link => ({ sheetIndex, row: link.row, column: link.col })));
+        const moves = planned.flatMap(({ sheetIndex, edits }) =>
+            edits.flatMap(edit => formula_moves_for_edit(sheetIndex, edit)));
         const formula_plan = too_many_calculation_edits
-            || structured_column_renames.length > 0
             ? {
                 sheetCount: prospective_sheets.length,
                 impact: all_workbook_formula_cells_impact(prospective_sheets),
                 targets: [],
                 formulaLimitExceeded: false,
             }
-            : plan_workbook_suffix_change(sheets, prospective_row_counts, removed_rows)
-                ?? plan_workbook_formula_recalculation(prospective_sheets, calculation_edits, { links });
+            : plan_workbook_cache_reset(sheets, prospective_row_counts, removed_rows, structured_column_renames.length > 0)
+                ?? (moves.length
+                    ? plan_formula_move(prospective_sheets, calculation_edits, moves, links)
+                    : plan_workbook_formula_recalculation(prospective_sheets, calculation_edits, { links }));
         if (formula_plan.formulaLimitExceeded) {
             throw new Error('Workbook would contain too many formulas to save safely.');
         }
@@ -2107,14 +2111,11 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         // Results calculated here still describe the pre-move source graph, so
         // none are trustworthy; saving unknown caches is correct and lets the
         // next calculation use the rewritten formulas.
-        const contains_moves = planned.some((sheet) => sheet.edits.some(
-            (edit) => edit.movedFrom !== undefined,
-        ));
         // The stored display of a link-only cell can change during the write.
         // A calculation against the source display cannot supersede invalidation.
         const calculated_results = links.length > 0
             || too_many_calculation_edits
-            || contains_moves
+            || moves.length > 0
             || structured_column_renames.length > 0
             ? []
             : input.cached_formula_calculation?.(formula_request)

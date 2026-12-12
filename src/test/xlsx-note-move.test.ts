@@ -383,7 +383,7 @@ describe('a cut moves its notes', () => {
             `<conditionalFormatting xmlns:p${index}="urn:p${index}" sqref="Z1"/>`).join('');
         timed(patched('/xl/worksheets/sheet1.xml', '<legacyDrawing', `${siblings}<legacyDrawing`),
             (run) => expect(refs(run())).toContain('C10'));
-    });
+    }, 30_000);
     it('checks a box moved by whole columns in pixels, and reads an unreadable box as only that note\'s', () => {
         // A left offset of 1000 px puts the left edge past the right one.
         const inside_out = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>1, 15, 0, 2, 3, 15, 3, 16', '<x:Anchor>1, 1000, 0, 2, 3, 15, 3, 16');

@@ -44,6 +44,30 @@ const edit = (column: number, value: string, row = 0, sheet = 0) =>
     ({ ...address(column, row, sheet), value, writesFormula: value.startsWith('=') });
 const source = (name: string) => XlsxDataSource.create(fixture(name));
 
+it.each(['shadowed-cut', 'header-reset'])('clears the masked Calc follower on Save for %s', async name => {
+    const header = name === 'header-reset';
+    const raw = fixture(name);
+    const viewer = await open_xlsx(raw, header ? { state: { excelFirstRowHeaders: { Data: 'on' } } } : {});
+    const initial = (await XlsxDataSource.create(raw)).read_rows(1, 0, 1).rows[0];
+    expect(initial[3]?.raw).toBe(header ? '2' : '18');
+    expect(await viewer.save([{ sheetIndex: 0, cells: header ? {
+        '0:0': { value: 'Count', base: 'Quantity', valueEditOrder: 1 },
+    } : {
+        '0:0': { value: '', base: '5', valueEditOrder: 1 },
+        '0:1': { value: '5', base: '', valueEditOrder: 1, movedFrom: {
+            row: 0, col: 0, order: 1, content: { row: 0, col: 0 },
+        } },
+    } }])).toMatchObject({ success: true });
+    const bytes = viewer.file.bytes;
+    if (!header) {
+        expect(part_text(bytes, 'xl/workbook.xml')).toContain('Data!$B$1');
+        expect(part_text(bytes, 'xl/workbook.xml')).toContain('Calc!$A$1');
+    }
+    await check(bytes, { 1: { C1: null } });
+    expect(part_text(bytes, 'xl/worksheets/sheet2.xml')).not.toContain('<c r="D1"><v>');
+    expect((await XlsxDataSource.create(bytes)).read_rows(1, 0, 1).rows[0][3]?.raw).toBe('');
+});
+
 it('propagates fixed followers through names, points and cross-sheet ranges without writing 18', async () => {
     const data = await source('fixed');
     const edits = [edit(0, '8')];

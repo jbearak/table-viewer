@@ -1,17 +1,41 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as targets from '../formula-targets';
+import { defined_name_collector } from '../xlsx-defined-names';
 import { LayoutFormulaGraph, layout_affected_sheets } from '../formula-layout-impact';
-import { all_workbook_formula_cells_impact, plan_workbook_suffix_change } from '../formula-dependencies';
+import { all_workbook_formula_cells_impact, plan_workbook_cache_reset } from '../formula-dependencies';
 import { grid_formula_impact, tail_link_roots } from '../webview/formula-grid-impact';
 
 describe('grid output masks', () => {
     it('uses the same whole-workbook plan for a shorter tail or a replacement of equal length', () => {
         const sheets = [{ sourceRowCount: 3 }, { sourceRowCount: 1, formulaCells: [0, 1] }];
         const removed = [{ sheetIndex: 0, row: 2 }];
-        expect(plan_workbook_suffix_change(sheets, [3, 1], [])).toBeUndefined();
+        expect(plan_workbook_cache_reset(sheets, [3, 1], [], false)).toBeUndefined();
         for (const rows of [2, 3]) {
-            const plan = plan_workbook_suffix_change(sheets, [rows, 1], removed);
+            const plan = plan_workbook_cache_reset(sheets, [rows, 1], removed, false);
             expect(plan?.impact.forSheet(1).has(0, 1)).toBe(true);
             expect(plan?.targets).toEqual([]);
+        }
+    });
+
+    it('reuses the name scan on open and resolves the print area only on the first layout', () => {
+        const tabs = ['Data', 'Calc'];
+        const graph = new LayoutFormulaGraph(tabs);
+        const scan = vi.spyOn(targets, 'formula_targets');
+        try {
+            const names = defined_name_collector(Buffer.from('<workbook><definedNames>'
+                + '<definedName name="_xlnm.Print_Area">Data!$A$1:$C$20</definedName>'
+                + '<definedName name="Units">Data!$B$1</definedName></definedNames></workbook>'), tabs, tabs, graph);
+            names.collect('=SUM(A1:B1)', 0, 0, 2, {});
+            names.collect('=A1+B1', 0, 1, 2, {});
+            expect(scan).not.toHaveBeenCalled();
+            names.collect('=Units', 1, 0, 0, {});
+            expect(scan).not.toHaveBeenCalledWith('Data!$A$1:$C$20');
+            const edges = graph.edges();
+            expect(layout_affected_sheets([0], edges).has(1)).toBe(true);
+            expect(scan).toHaveBeenCalledWith('Data!$A$1:$C$20');
+            expect(graph.edges()).toBe(edges);
+        } finally {
+            scan.mockRestore();
         }
     });
 

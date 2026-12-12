@@ -981,7 +981,7 @@ function parse_worksheet_core(
                     } else if (text !== '') {
                         effective_formula = `=${text}`;
                     }
-                    if (effective_formula) layout?.formula(sheet_index, effective_formula);
+                    if (!names && effective_formula) layout?.formula(sheet_index, effective_formula);
                     if (type === 'shared') shared_text = translated_master ?? text;
                     collect_group(formula_cache, sheet_index, row, col, type, reference, effective_formula ?? '',
                         get_tag_attr(xml, cell_span.start, cell_span.inner_start, 'cm'),
@@ -1399,7 +1399,8 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
     const budget = create_workbook_budget();
 
     const sheet_names = present_entries.map(s => s.entry.name);
-    const layout = sheet_names.length > 1 ? new LayoutFormulaGraph(sheet_names) : undefined;
+    const layout = sheet_names.length > 1 || workbook_xml.includes('definedName')
+        ? new LayoutFormulaGraph(sheet_names) : undefined;
     const names = workbook_xml.includes('definedName')
         ? defined_name_collector(workbook_bytes, sheet_entries.map(s => s.name), sheet_names, layout)
         : undefined;
@@ -1487,7 +1488,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
     if (sheets.length) {
         const first = sheets[0].formulaCache ??= { onEdit: [], outputs: [] };
         first.groupsCovered = true;
-        if (layout) first.layoutEdges = layout.edges();
+        if (layout) first.layout = layout.inputs;
         if (names) first.names = names.graph;
     }
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
@@ -1573,7 +1574,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     if (sheets.length) {
         const first = sheets[0].formulaCache ??= { onEdit: [], outputs: [] };
         first.groupsCovered = true;
-        if (layout) first.layoutEdges = layout.edges();
+        if (layout) first.layout = layout.inputs;
         if (names) first.names = names.graph;
     }
     return { sheets, hasFormatting: has_formatting, warnings: [] };

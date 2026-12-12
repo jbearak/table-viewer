@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { output_walk_budget } from './formula-output-readers';
 import { group_context } from './xlsx-formula-groups';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { read_worksheet_excel_tables, column_number, type ExcelTableRectangle } from './xlsx-table-parts';
+import { LayoutFormulaGraph } from './formula-layout-impact';
+import { formula_moves_for_edit, moved_name_impact } from './formula-move-impact';
+import { read_worksheet_excel_tables, type ExcelTableRectangle } from './xlsx-table-parts';
 import { defined_name_collector } from './xlsx-defined-names';
 import { moved_chart_parts } from './xlsx-chart-move';
 import { RuleMoves } from './xlsx-rule-move';
@@ -11,7 +13,6 @@ import {
     apply_utf8_splices,
     col_index_to_letter,
     update_formula_cached_values,
-    worksheet_formula_cell_texts,
     worksheet_formula_dependencies,
     worksheet_formula_move_edits,
     worksheet_structured_formula_rename_edits,
@@ -84,7 +85,6 @@ import {
 import type { DateMode } from './spreadsheet-format';
 import { parse_relationships, rels_path_for_part, scan_relationships_document, type OoxmlRelationship } from './ooxml-relationships';
 import {
-    formula_targets,
     resolve_target,
     rewrite_excel_table_formulas,
     rewrite_workbook_defined_names,
@@ -2000,16 +2000,6 @@ export function write_xlsx_workbook_cell_edits(
         for (const edit of worksheet.edits) {
             if (edit.movedFrom === undefined) continue;
             const source = edit.movedFrom;
-            for (const previous of source.previous ?? []) {
-                moves.push({
-                    order: previous.order,
-                    sheetIndex: worksheet.sheetIndex,
-                    sourceRow: previous.sourceRow,
-                    sourceColumn: previous.sourceCol,
-                    destinationRow: previous.destinationRow,
-                    destinationColumn: previous.destinationCol,
-                });
-            }
             if (
                 !Number.isSafeInteger(source.row)
                 || source.row < 0
@@ -2039,14 +2029,7 @@ export function write_xlsx_workbook_cell_edits(
             }
             moved_sources.set(ordered_source_key, destination_key);
             moved_destinations.add(ordered_destination_key);
-            moves.push({
-                order: source.order ?? 0,
-                sheetIndex: worksheet.sheetIndex,
-                sourceRow: source.row,
-                sourceColumn: source.col,
-                destinationRow: edit.row,
-                destinationColumn: edit.col,
-            });
+            for (const move of formula_moves_for_edit(worksheet.sheetIndex, edit)) moves.push(move);
         }
     }
     const validated_sources = new Set<string>();
@@ -2766,63 +2749,14 @@ export function write_xlsx_workbook_cell_edits(
     // new graph describes the rewritten definitions. Keep the cut pass for
     // removed edges and for readers of the cells an array fills.
     if (changed_names.size > 0 && workbook_bytes !== undefined) {
-        // Names that read a changed name, closed over aliases by walking an
-        // index of which names each name reads.
-        const reading = new Set(changed_names);
-        const read_by = new Map<string, string[]>();
-        for (const { key, targets } of workbook_defined_names(workbook_bytes)) {
-            for (const identifier of targets.identifiers) {
-                const list = read_by.get(identifier) ?? [];
-                list.push(key);
-                read_by.set(identifier, list);
-            }
-        }
-        // A name using `INDIRECT` may read any name, so it reads a changed one.
-        for (const [identifier, keys] of read_by) {
-            if (identifier !== 'indirect') continue;
-            for (const key of keys) {
-                if (reading.has(key)) continue;
-                reading.add(key);
-                changed_names.add(key);
-            }
-        }
-        for (const queue = [...changed_names]; queue.length > 0;) {
-            for (const key of read_by.get(queue.pop()!) ?? []) {
-                if (reading.has(key)) continue;
-                reading.add(key);
-                queue.push(key);
-            }
-        }
-        // Each scan below reads every formula once, so each has its own budget.
-        const reader_budget = create_workbook_budget();
         const dependency_budget = create_workbook_budget();
-        type Address = { sheetIndex: number; row: number; column: number };
-        const readers: Address[] = [];
-        // Include already reached anchors: the first walk delegated group
-        // expansion here instead of clearing unrelated formulas.
-        for (const [sheetIndex, cells] of formula_invalidations_by_sheet) {
-            for (const { row, column } of cells) readers.push({ sheetIndex, row, column });
-        }
+        const layout = new LayoutFormulaGraph(sheet_names);
         const cut_names = defined_name_collector(workbook_bytes,
-            parse_workbook_xml(utf8_text(workbook_bytes)).sheets.map(sheet => sheet.name), sheet_names);
-        // Every array formula's output range, by its anchor: what reads one
-        // of those cells depends on the array, which the graph doesn't know.
-        const arrays = new Map<string, NonNullable<ReturnType<typeof parse_cell_area>>>();
-        // Every formula cell, for when the walk below runs out of budget.
-        const formula_cells: Address[] = [];
+            parse_workbook_xml(utf8_text(workbook_bytes)).sheets.map(sheet => sheet.name), sheet_names, layout);
         const tables = new TableDependencies(zip, parts, checked_tables);
         const groups = group_context(zip, workbook_bytes);
         const dependency_sheets = parts.map((_part, sheet_index) => {
             const xml = read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save');
-            for (const cell of worksheet_formula_cell_texts(worksheet_scan_input(xml), sheet_index, sheet_names, reader_budget)) {
-                formula_cells.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
-                const area = cell.arrayRef === undefined ? undefined : parse_cell_area(cell.arrayRef);
-                if (area !== undefined) arrays.set(`${sheet_index}:${cell.row}:${cell.col}`, area);
-                // `INDIRECT` can name a defined name in text, so it may read one.
-                const { identifiers } = formula_targets(cell.text);
-                if (!identifiers.has('indirect') && ![...identifiers].some((identifier) => reading.has(identifier))) continue;
-                readers.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
-            }
             return worksheet_formula_dependencies(
                 worksheet_scan_input(xml),
                 sheet_index,
@@ -2834,79 +2768,15 @@ export function write_xlsx_workbook_cell_edits(
         if (dependency_sheets.length) {
             (dependency_sheets[0].formulaCache ??= { onEdit: [], outputs: [] }).names = cut_names.graph;
         }
-        if (readers.length > 0) {
-            const graph = compile_workbook_formula_graph(dependency_sheets);
-            const invalidated = new Set<string>();
-            const found = new Map<number, Address[]>();
-            let seeded = 0;
-            // Each round walks the graph afresh, so the cells walked are
-            // budgeted, as are the array cells seeded; past either, every
-            // formula's cache is dropped instead.
-            let walked = 0;
-            let exhausted = false;
-
-            // An invalidated array formula invalidates the cells it fills, and
-            // so what reads them: repeat until no new array is reached. Each
-            // array's range is seeded once, within one budget for the Save.
-            const fills = (cells: readonly Address[]): Address[] => cells.flatMap((cell) => {
-                const area = arrays.get(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
-                if (area === undefined) return [];
-                arrays.delete(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
-                const size = (area.last_row - area.first_row + 1) * (area.last_col - area.first_col + 1);
-                // Past the budget, every cache is dropped instead (below).
-                if (seeded + size > MAX_ARRAY_SEED_CELLS) {
-                    exhausted = true;
-                    return [];
-                }
-                seeded += size;
-                const out: Address[] = [];
-                for (let row = area.first_row; row <= area.last_row; row += 1) {
-                    for (let column = area.first_col; column <= area.last_col; column += 1) {
-                        if (row !== cell.row || column !== cell.column) out.push({ sheetIndex: cell.sheetIndex, row, column });
-                    }
-                }
-                return out;
-            });
-            const record = (cell: Address): boolean => {
-                const key = `${cell.sheetIndex}:${cell.row}:${cell.column}`;
-                if (invalidated.has(key)) return false;
-                invalidated.add(key);
-                const sheet = found.get(cell.sheetIndex) ?? [];
-                sheet.push(cell);
-                found.set(cell.sheetIndex, sheet);
-                return true;
-            };
-            readers.forEach(record);
-            let rounds = 0;
-            for (let batch = [...readers, ...fills(readers)]; batch.length > 0 && !exhausted;) {
-                // Each round is a fresh walk: a long chain of arrays falls
-                // back to dropping every cache rather than walking it again
-                // and again.
-                if (++rounds > MAX_ARRAY_INVALIDATION_ROUNDS) {
-                    exhausted = true;
-                    break;
-                }
-                const impact = graph.invalidatedBy(batch, { dependenciesOnly: true, followsGroupOutputs: true, outputBudget });
-                walked += impact.size + batch.length;
-                if (walked > MAX_ARRAY_INVALIDATION_WALK) {
-                    exhausted = true;
-                    break;
-                }
-                const reached: Address[] = [];
-                for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
-                    for (const cell of impact.forSheet(sheet_index).cells()) {
-                        const address = { sheetIndex: sheet_index, row: cell.row, column: cell.column };
-                        if (record(address)) reached.push(address);
-                    }
-                }
-                batch = fills(reached);
-            }
-            if (exhausted) formula_cells.forEach(record);
-            for (const [sheet_index, cells] of found) {
-                const sheet = formula_invalidations_by_sheet.get(sheet_index) ?? [];
-                for (const cell of cells) sheet.push(cell);
-                formula_invalidations_by_sheet.set(sheet_index, sheet);
-            }
+        const initial: WorkbookCellAddress[] = [];
+        for (const [sheetIndex, cells] of formula_invalidations_by_sheet) {
+            for (const cell of cells) initial.push({ sheetIndex, ...cell });
+        }
+        const impact = moved_name_impact(layout.inputs, changed_names, initial, dependency_sheets,
+            compile_workbook_formula_graph(dependency_sheets), outputBudget);
+        for (let index = 0; index < parts.length; index++) {
+            const cells = [...impact.forSheet(index).cells()];
+            if (cells.length) formula_invalidations_by_sheet.set(index, cells);
         }
     }
     for (const invalidation of structural_invalidations) {
@@ -3055,30 +2925,6 @@ export function write_xlsx_workbook_cell_edits(
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
     return zip.write();
-}
-
-/** The most array-range cells one Save seeds as changed because their formula reads a moved name. */
-const MAX_ARRAY_SEED_CELLS = 1_048_576;
-
-/** How many cells the repeated walks through arrays may visit before every formula cache is dropped instead. */
-const MAX_ARRAY_INVALIDATION_WALK = 4 * 1_048_576;
-
-/** How many waves of arrays reaching arrays are followed before every formula cache is dropped instead. */
-const MAX_ARRAY_INVALIDATION_ROUNDS = 64;
-
-/** `A1:C3` (or `B2`) as 0-based bounds, or undefined. */
-function parse_cell_area(ref: string): { first_row: number; last_row: number; first_col: number; last_col: number } | undefined {
-    const match = ref.trim().match(/^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/);
-    if (!match) return undefined;
-    const rows = [Number(match[2]) - 1, Number(match[4] ?? match[2]) - 1];
-    const cols = [column_number(match[1]), column_number(match[3] ?? match[1])];
-    if (rows.some((row) => row < 0 || row >= 1_048_576) || cols.some((col) => col < 0 || col >= 16_384)) return undefined;
-    return {
-        first_row: Math.min(...rows),
-        last_row: Math.max(...rows),
-        first_col: Math.min(...cols),
-        last_col: Math.max(...cols),
-    };
 }
 
 /** A table's display name from its opening `<table>` tag, or ''. */
