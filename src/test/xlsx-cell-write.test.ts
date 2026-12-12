@@ -2637,7 +2637,7 @@ describe('write_xlsx_cell_edits', () => {
             + '<definedName name="Uses">Chain*2</definedName>');
     });
 
-    it('refuses a cut whose source cell has a note', () => {
+    it('moves a note with no drawing, and refuses a cut of a threaded comment', () => {
         const noted = (refs: string[], threaded = false): Uint8Array => {
             const zip = ZipPackage.open(patched_basic([]));
             const enc = new TextEncoder();
@@ -2666,10 +2666,11 @@ describe('write_xlsx_cell_edits', () => {
                 { row: 2, col: 1, value: '30', movedFrom: { row: 1, col: 1 } },
             ],
         }];
-        expect(() => write_xlsx_workbook_cell_edits(noted(['B2']), cut))
-            .toThrow(/B2 on "People" has a note/);
+        // A notes part with no VML drawing has only its ref to move.
+        expect(part(write_xlsx_workbook_cell_edits(noted(['B2']), cut), '/xl/notes1.xml')!.toString('utf8'))
+            .toContain('<comment ref="B3" authorId="0">');
         expect(() => write_xlsx_workbook_cell_edits(noted(['$B$2'], true), cut))
-            .toThrow(/B2 on "People" has a note/);
+            .toThrow(/note on B2 on "People" is a threaded comment/);
         // A note elsewhere, or on the destination, doesn't stop the cut.
         expect(() => write_xlsx_workbook_cell_edits(noted(['A2', 'B3', 'AB2']), cut)).not.toThrow();
         // Nor does pasting the cut back onto its own noted cell.
