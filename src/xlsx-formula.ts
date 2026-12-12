@@ -1674,7 +1674,6 @@ function shifted_reference_text(
     return out + formula.slice(written, token.end);
 }
 
-
 /**
  * The end of every range operand chained with `:` after a reference that
  * ends at `offset`, or `offset` when none follows.

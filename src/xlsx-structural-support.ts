@@ -1545,15 +1545,15 @@ export function workbook_defined_names(raw: Uint8Array): DefinedName[] {
  * CDATA kept, comments and processing instructions dropped), or undefined
  * when it has an element child: its text is then not one formula.
  */
-/** An element's character data: entities decoded, CDATA kept, markup dropped. */
-export function element_character_data(xml: Uint8Array, element: Span): string {
-    return element.inner_start === element.end ? '' : xml_character_data(xml, element.inner_start, element.inner_end);
-}
-
 export function element_formula_text(xml: Uint8Array, element: Span): string | undefined {
     if (element.inner_start === element.end) return '';
     if (direct_child_elements(xml, element).length > 0) return undefined;
     return xml_character_data(xml, element.inner_start, element.inner_end);
+}
+
+/** An element's character data: entities decoded, CDATA kept, markup dropped. */
+export function element_character_data(xml: Uint8Array, element: Span): string {
+    return element.inner_start === element.end ? '' : xml_character_data(xml, element.inner_start, element.inner_end);
 }
 
 /**
