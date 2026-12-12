@@ -12,7 +12,7 @@ import {
 
 // Measured 6–18 million index visits and other charged operations per
 // second. Allow a few seconds, including large linear replays.
-const MAX_RULE_MOVE_OPERATIONS = 20_000_000;
+const MAX_SOURCE_MOVE_OPERATIONS = 20_000_000;
 const ROWS = 1_048_576;
 const COLS = 16_384;
 const wrap = (n: number, size: number) => ((n % size) + size) % size;
@@ -278,7 +278,7 @@ export class RuleMoves {
 
     charge(amount = 1): void {
         this.operations += amount;
-        if (this.operations > MAX_RULE_MOVE_OPERATIONS) this.refuse('requires too much work to move safely');
+        if (this.operations > MAX_SOURCE_MOVE_OPERATIONS) this.refuse('requires too much work to move safely');
     }
 
     reserve(bytes: number): void {
@@ -329,7 +329,9 @@ export class RuleMoves {
         }
     }
 
-    private absolute(sheet: number, b: Box): Delta {
+    /** Follow a concrete area through whole, same-delta gestures. Chart
+     * sources use this path even when their spelling omits dollar signs. */
+    absolute(sheet: number, b: Box): Delta {
         const root = this.sources.get(sheet);
         if (!root) return still;
         const key = `${sheet}:${b.firstRow}:${b.firstColumn}:${b.lastRow}:${b.lastColumn}`;

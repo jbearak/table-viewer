@@ -1,0 +1,249 @@
+import { readFileSync } from 'node:fs';
+import { expect, it } from 'vitest';
+import { move_chart_sources } from '../xlsx-chart-move';
+import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
+import { RuleMoves } from '../xlsx-rule-move';
+import { ZipPackage } from '../zip-package';
+import type { XlsxFormulaCellMove } from '../xlsx-formula';
+
+// XlsxWriter 3.3.5. Sales Q1 has three columns, Dashboard an embedded
+// line chart and Scatter a chartsheet. Both charts have custom cell labels.
+const book = readFileSync('src/test/fixtures/cut-charts.xlsx');
+const chart1 = '/xl/charts/chart1.xml', chart2 = '/xl/charts/chart2.xml';
+const part = (raw: Uint8Array, path: string) => ZipPackage.open(raw).read_text(path)!;
+const cut = (sourceRow: number, sourceColumn: number, destinationRow: number, destinationColumn: number,
+    order = 1, sheetIndex = 0): XlsxFormulaCellMove =>
+    ({ sourceRow, sourceColumn, destinationRow, destinationColumn, order, sheetIndex });
+const data = [['Day', 'Revenue', 'Label'], ['1', '7', 'One'], ['2', '8', 'Two'], ['3', '9', 'Three']];
+const block = data.flatMap((row, r) => row.map((_, c) => cut(r, c, r + 5, c + 4)));
+const values = block.filter(m => m.sourceColumn === 1 && m.sourceRow > 0);
+const save = (moves: XlsxFormulaCellMove[], raw: Uint8Array = book) => write_xlsx_workbook_cell_edits(raw, [{
+    sheetIndex: 0,
+    edits: moves.flatMap(({ sourceRow, sourceColumn, destinationRow, destinationColumn, order }) => [
+        { row: sourceRow, col: sourceColumn, value: '' },
+        { row: destinationRow, col: destinationColumn, value: data[sourceRow][sourceColumn],
+            movedFrom: { row: sourceRow, col: sourceColumn, order } },
+    ]),
+}]);
+
+it('updates the embedded chart and scatter chartsheet, including titles, cell labels and both axes', () => {
+    const out = save(block);
+    for (const path of [chart1, chart2]) {
+        const before = part(book, path);
+        const after = part(out, path);
+        expect(after).toBe(before.replace(/\$([ABC])\$([1-4])/g, (_, c, r) =>
+            '$' + String.fromCharCode(c.charCodeAt(0) + 4) + '$' + (Number(r) + 5)));
+        expect(after).toContain("'Sales Q1'!$F$7:$F$9");
+        expect(after).toContain("'Sales Q1'!$G$8");
+    }
+    for (const path of ['/xl/drawings/drawing1.xml', '/xl/drawings/_rels/drawing2.xml.rels',
+        '/xl/chartsheets/sheet1.xml', '/xl/styles.xml']) expect(part(out, path)).toBe(part(book, path));
+});
+
+it('leaves the series bytes alone on first, interior, last and unrelated cuts', () => {
+    for (const move of values) {
+        const out = save([move]);
+        for (const path of [chart1, chart2]) expect(part(out, path)).toBe(part(book, path));
+    }
+    const out = save(values);
+    expect(part(out, chart1)).toBe(part(book, chart1).replace('$B$2:$B$4', '$F$7:$F$9'));
+});
+
+// The fixture writers lack ChartEx, c15 filtered-series extensions and
+// c15:datalabelsRange (XlsxWriter emits individual c:f labels instead).
+const c = 'http://schemas.openxmlformats.org/drawingml/2006/chart';
+const cx = 'http://schemas.microsoft.com/office/drawing/2014/chartex';
+const c15 = 'http://schemas.microsoft.com/office/drawing/2012/chart';
+const c16 = 'http://schemas.microsoft.com/office/drawing/2014/chart';
+const chart = (body: string) => Buffer.from(`<q:chartSpace xmlns:q="${c}" xmlns:x="${c15}" xmlns:y="${c16}"`
+    + ' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' + body + '</q:chartSpace>');
+const rewrite = (xml: Buffer, moves: XlsxFormulaCellMove[], hosts = [0]) =>
+    Buffer.from(move_chart_sources(xml, chart1, new Set(hosts), new RuleMoves(['Data', 'Other'], moves))).toString();
+const f = (text: string) => `<q:f>${text}</q:f>`;
+const a1 = cut(0, 0, 3, 3);
+
+it('moves unions, preserves spelling, and skips names, literals, tables, external books and foreign elements', () => {
+    const xml = chart(f("('Data'!$B4:Data!B$2, Data!B2,Other!B2)") + f('Choices') + f('Data!Names')
+        + f('Table1[Amount]') + f('[1]Data!$B$2:$B$4') + f("'[Book.xlsx]Data'!B2")
+        + f('"B2"') + '<!--<q:f>B2</q:f>--><q:f xmlns:q="urn:custom">B2</q:f>');
+    expect(rewrite(xml, values)).toBe(xml.toString().replace('$B4:Data!B$2, Data!B2', '$F9:Data!F$7, Data!F7'));
+});
+
+it('keeps full and visible filtered sources together, independently for each parent reference', () => {
+    const xml = chart('<q:numRef>' + f('Data!$B$2:$B$3') + '<q:extLst><q:ext uri="filter">'
+        + '<x:fullRef><x:sqref>Data!$B$2:$B$4</x:sqref></x:fullRef>'
+        + '<x:formulaRef><x:sqref>Data!$B$2:$B$3</x:sqref></x:formulaRef>'
+        + '<x:levelRef><x:sqref>Data!$B$3</x:sqref></x:levelRef></q:ext></q:extLst></q:numRef>'
+        + '<q:strRef>' + f('Data!$B$2:$B$3') + '</q:strRef>');
+    const partial = rewrite(xml, values.slice(0, 2));
+    expect(partial).toBe(xml.toString().replace('<q:strRef><q:f>Data!$B$2:$B$3', '<q:strRef><q:f>Data!$F$7:$F$8'));
+    expect(rewrite(xml, values)).toBe(xml.toString().replace(/\$B\$(\d)/g, (_, r) => '$F$' + (Number(r) + 5)));
+});
+
+it('follows c15 cell labels, filtered titles, hidden series, direct fullRef and alternate representations', () => {
+    const xml = chart('<mc:AlternateContent><mc:Choice Requires="x">'
+        + '<x:datalabelsRange><x:f>Data!A1</x:f></x:datalabelsRange>'
+        + '<x:filteredSeriesTitle><q:strRef>' + f('Data!A1') + '</q:strRef></x:filteredSeriesTitle>'
+        + '<x:filteredLineSeries><q:numRef>' + f('Data!A1') + '</q:numRef></x:filteredLineSeries>'
+        + '<y:fullRef>Data!A1</y:fullRef></mc:Choice><mc:Fallback>' + f('Data!A1') + '</mc:Fallback></mc:AlternateContent>');
+    expect(rewrite(xml, [a1])).toBe(xml.toString().replaceAll('A1', 'D4'));
+});
+
+it('replays sparse subsets, swaps, overlaps, chains, and a return trip', () => {
+    const xml = chart(f('A1:A2') + f('A1:C1') + f('A1'));
+    expect(rewrite(xml, [a1, cut(1, 0, 4, 3), cut(0, 2, 3, 5)])).toContain(f('D4:D5') + f('A1:C1') + f('D4'));
+    expect(rewrite(xml, [a1, cut(3, 3, 0, 0, 2)])).toBe(xml.toString());
+    expect(rewrite(xml, [cut(3, 3, 4, 7, 2), a1])).toContain(f('H5'));
+    expect(rewrite(chart(f('A1,B1')), [cut(0, 0, 0, 1), cut(0, 1, 0, 0)])).toContain(f('B1,A1'));
+    expect(rewrite(xml, [cut(0, 0, 1, 0), cut(1, 0, 2, 0)])).toContain(f('A2:A3') + f('A1:C1') + f('A2'));
+});
+
+// Start with XlsxWriter's package and edit just the unsupported features:
+// shared hosts, cyclic user-shape links, ChartEx and damaged XML/relations.
+const drawingRels = '/xl/drawings/_rels/drawing1.xml.rels';
+const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+function variant(changes: Record<string, string | Buffer>) {
+    const zip = ZipPackage.open(book);
+    for (const [path, text] of Object.entries(changes)) zip.add(path, Buffer.from(text));
+    return zip.write();
+}
+
+it('follows ChartEx relationships to nonstandard paths and splices dimensions and text without touching caches', () => {
+    const path = '/xl/extra/dim.xml';
+    const xml = `<chartSpace xmlns="${cx}"><chartData><data id="0"><numDim type="val">`
+        + `<f dir="col">'Sales Q1'!$B$2:$B$4</f><lvl><pt idx="0">7</pt></lvl></numDim></data></chartData>`
+        + `<chart><title><tx><txData><f>'Sales Q1'!$B$2</f><v>7</v></txData></tx></title></chart></chartSpace>`;
+    const raw = variant({
+        [drawingRels]: part(book, drawingRels).replace(rel + '/chart',
+            'http://schemas.microsoft.com/office/2014/relationships/chartEx').replace('../charts/chart1.xml', path),
+        [path]: xml,
+    });
+    const out = save(values, raw);
+    expect(part(out, path)).toBe(xml.replaceAll('$B$2', '$F$7').replace('$B$4', '$F$9'));
+    expect(part(out, chart1)).toBe(part(book, chart1));
+});
+
+it('resolves unqualified worksheet sources, refuses disagreeing hosts and accepts shared qualified charts', () => {
+    const local = chart(f('B2:B4'));
+    expect(rewrite(local, values, [0])).toContain(f('F7:F9'));
+    expect(rewrite(local, values, [1])).toBe(local.toString());
+    expect(rewrite(local, [...values, ...values.map(m => ({ ...m, sheetIndex: 1 }))], [0, 1])).toContain(f('F7:F9'));
+    expect(() => rewrite(local, values, [-1])).toThrow(/unambiguous worksheet/);
+    expect(rewrite(local, [a1], [-1])).toBe(local.toString());
+    const shared = {
+        '/xl/worksheets/_rels/sheet1.xml.rels': part(book, '/xl/worksheets/_rels/sheet2.xml.rels'),
+        '/xl/worksheets/sheet1.xml': part(book, '/xl/worksheets/sheet1.xml').replace('</worksheet>', '<drawing r:id="rId1"/></worksheet>'),
+    };
+    expect(() => save(values, variant({ ...shared, [chart1]: local }))).toThrow(/chart1.xml.*unambiguous worksheet/);
+    expect(part(save(values, variant(shared)), chart1)).toBe(part(save(values), chart1));
+});
+
+it('follows a chart user-shape drawing once through a cycle, folding case aliases and ignoring external targets', () => {
+    const path = '/xl/charts/extra.xml';
+    const withShapes = part(book, chart1).replace('</c:chartSpace>', '<c:userShapes r:id="rId1"/></c:chartSpace>');
+    expect(() => save(values, variant({ [chart1]: withShapes }))).toThrow(/user-shapes/);
+    const raw = variant({
+        [chart1]: withShapes,
+        '/xl/charts/_rels/chart1.xml.rels': part(book, drawingRels)
+            .replace(rel + '/chart"', rel + '/chartUserShapes"').replace('../charts/chart1.xml', '../drawings/shapes.xml'),
+        '/xl/drawings/shapes.xml': '<shapes/>',
+        '/xl/drawings/_rels/shapes.xml.rels': part(book, drawingRels).replace('chart1.xml', 'CHART1.XML')
+            .replace('</Relationships>', `<Relationship Id="a" Type="${rel}/chart" Target="..${path.slice(3)}"/>`
+                + `<Relationship Id="b" Type="${rel}/chart" TargetMode="External" Target="https://example.org/chart"/></Relationships>`),
+        [path]: chart(f("'Sales Q1'!B2:B4")),
+    });
+    const out = save(values, raw);
+    expect(part(out, path)).toContain(f("'Sales Q1'!F7:F9"));
+    expect(part(out, chart1)).toBe(withShapes.replace('$B$2:$B$4', '$F$7:$F$9'));
+});
+
+it('refuses unreadable sources, ambiguous full ranges and malformed XML, while preserving inactive text', () => {
+    const foreign = chart('<f xmlns="urn:foreign">Data!A1:</f>' + f('#REF!'));
+    expect(rewrite(foreign, [a1])).toBe(foreign.toString());
+    for (const invalid of [f('Data!A1:'), f("'Data!A1"), f('Data!A1:Other!B2'), f('A<x:bad/>1'), '<q:f/>',
+        '<q:numRef>' + f('A1') + '<x:fullRef>B1:B2</x:fullRef></q:numRef>', '<q:f>Data!A1']) {
+        expect(() => rewrite(chart(invalid), [a1])).toThrow(/chart1.xml/);
+    }
+    const long = chart(f('A1,' + 'N'.repeat(8189)));
+    expect(() => rewrite(long, [cut(0, 0, 1000, 100)])).toThrow(/length limit/);
+    expect(rewrite(long, values)).toBe(long.toString());
+});
+
+it('rejects broken chart links and only requires UTF-8 when the part changes', () => {
+    const rels = part(book, drawingRels);
+    for (const bad of [rels.replace('chart1.xml', 'absent.xml'), rels.replace('rId1', 'missing'),
+        rels.replace('</Relationships>', `<Relationship Id="rId1" Type="${rel}/image" Target="x"/></Relationships>`)]) {
+        expect(() => save(values, variant({ [drawingRels]: bad }))).toThrow(/chart|drawing/);
+    }
+    const utf16 = (text: string) => variant({ [chart1]: Buffer.from('\ufeff' + chart(f(text)), 'utf16le') });
+    expect(() => save(values, utf16("'Sales Q1'!B2:B4"))).toThrow(/UTF-8/);
+    const safe = utf16("'Sales Q1'!A2:A4");
+    expect(ZipPackage.open(save(values, safe)).read(chart1)).toEqual(ZipPackage.open(safe).read(chart1));
+});
+
+it.each([false, true])('skips 1,000 partial round trips for 1,000 series, later whole cut = %s', whole => {
+    const moves = Array.from({ length: 1000 }, (_, i) => [
+        cut(0, 0, 0, 6, 2 * i), cut(0, 6, 0, 0, 2 * i + 1),
+    ]).flat();
+    if (whole) for (let i = 0; i <= 1000; i++) moves.push(cut(i, 0, i, 6, 2000));
+    const xml = chart(Array.from({ length: 1000 }, (_, i) =>
+        '<q:ser><q:val><q:numRef>' + f(`Data!$A$1:$A$${i + 2}`) + '</q:numRef></q:val></q:ser>').join(''));
+    const index = new RuleMoves(['Data'], moves);
+    const out = move_chart_sources(xml, chart1, new Set([0]), index);
+    expect(index.operations).toBeLessThan(40_000);
+    expect(index.candidates).toBe(whole ? 1000 : 0);
+    if (whole) expect(Buffer.from(out).toString()).toBe(xml.toString().replaceAll('$A$', '$G$'));
+    else expect(out).toBe(xml);
+});
+
+it('preserves strict namespace aliases, comments, CDATA and entity-escaped sheet names outside changed slots', () => {
+    const xml = Buffer.from('<chartSpace xmlns="http://purl.oclc.org/ooxml/drawingml/chart">'
+        + '<f>\'A &amp; B\'!$A<!-- gap -->$1</f><f><![CDATA[Other!A1]]></f></chartSpace>');
+    const out = move_chart_sources(xml, chart1, new Set([0]), new RuleMoves(['A & B', 'Other'], [a1]));
+    expect(Buffer.from(out).toString()).toBe(xml.toString().replace('$A<!-- gap -->$1', '$D$4'));
+});
+
+it('agrees with a per-cell snapshot for 100 generated sparse gestures, chains and reversed ranges', () => {
+    let seed = 174;
+    const draw = (n: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed >>> 16) % n;
+    };
+    const address = (r: number, c: number) => '$' + String.fromCharCode(65 + c) + '$' + (r + 1);
+    for (let i = 0; i < 100; i++) {
+        let row = draw(4), col = draw(4);
+        const height = draw(2), width = draw(2);
+        const formula = () => address(row + height, col + width) + ':' + address(row, col);
+        const xml = chart(f(formula()));
+        const moves: XlsxFormulaCellMove[] = [];
+        for (let order = 0; order < 5; order++) {
+            const fromRow = draw(2) ? row : draw(4), fromCol = draw(2) ? col : draw(4);
+            const dr = draw(4) - fromRow, dc = draw(4) - fromCol;
+            if (!dr && !dc) continue;
+            const moved = new Set<string>();
+            for (let r = fromRow; r <= fromRow + 1; r++) {
+                for (let c = fromCol; c <= fromCol + 1; c++) {
+                    if (!draw(4)) continue;
+                    moved.add(address(r, c));
+                    moves.push(cut(r, c, r + dr, c + dc, order));
+                }
+            }
+            let whole = true;
+            for (let r = row; r <= row + height; r++) {
+                for (let c = col; c <= col + width; c++) whole &&= moved.has(address(r, c));
+            }
+            if (whole) { row += dr; col += dc; }
+        }
+        expect(rewrite(xml, moves)).toContain(f(formula()));
+    }
+});
+
+it('indexes 1,000 independent series against 1,000 disjoint gestures by source position', () => {
+    const moves = Array.from({ length: 1000 }, (_, i) => cut(2 * i, 0, 2 * i, 2, i));
+    const xml = chart(moves.map((_, i) => '<q:ser><q:val><q:numRef>' + f('A' + (2 * i + 2))
+        + '</q:numRef></q:val></q:ser>').join(''));
+    const index = new RuleMoves(['Data'], moves);
+    expect(move_chart_sources(xml, chart1, new Set([0]), index)).toBe(xml);
+    expect(index.operations).toBeLessThanOrEqual(2000);
+    expect(index.candidates).toBe(0);
+});
