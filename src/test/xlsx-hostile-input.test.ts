@@ -749,7 +749,8 @@ describe('parts not encoded as UTF-8', () => {
                 { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
                 { name: 'T', body: '<sheetData><row r="1">'
                     + '<c r="A1"><f t="array" ref="A1:XFD100">NamedTotal*1</f><v>10</v></c>'
-                    + `</row><row r="200">${cell('A200', { f: 'B50+1', v: 11 })}${cell('B200', { f: '1+1', v: 2 })}</row></sheetData>` },
+                    + `</row><row r="200">${cell('A200', { f: 'B50+1', v: 11 })}${cell('B200', { f: '1+1', v: 2 })}`
+                    + '<c r="C200"><f t="dataTable" ref="C200:C201" dt2D="0" dtr="0" r1="A1"/><v>5</v></c></row></sheetData>' },
             ],
             definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>',
         });
@@ -762,6 +763,7 @@ describe('parts not encoded as UTF-8', () => {
         }]), '/xl/worksheets/sheet2.xml')!;
         expect(t).toContain('<c r="A200"><f>B50+1</f></c>');
         expect(t).toContain('<c r="B200"><f>1+1</f></c>');
+        expect(t).not.toContain('<v>5</v>');
     });
 
     it('saves an unrelated cut in linear time past names nested beyond Excel\'s limit', () => {

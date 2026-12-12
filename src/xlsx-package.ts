@@ -2159,7 +2159,7 @@ export function write_xlsx_workbook_cell_edits(
             readers.forEach(record);
             for (let batch = [...readers, ...fills(readers)]; batch.length > 0 && !exhausted;) {
                 const impact = graph.invalidatedBy(batch);
-                walked += impact.size;
+                walked += impact.size + batch.length;
                 if (walked > MAX_ARRAY_INVALIDATION_WALK) {
                     exhausted = true;
                     break;

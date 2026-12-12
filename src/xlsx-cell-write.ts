@@ -2211,7 +2211,8 @@ export function worksheet_formula_dependencies(
 /**
  * Every formula cell of a worksheet with the formula text it computes: a
  * shared formula's followers get their master's text, which names the same
- * defined names. An array formula carries the range it fills.
+ * defined names. An array formula carries the range it fills; a formula
+ * with no text to read has ''.
  */
 export function worksheet_formula_cell_texts(
     xml: Uint8Array,
@@ -2239,10 +2240,11 @@ export function worksheet_formula_cell_texts(
         const text = formula.text !== ''
             ? formula.text
             : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
-        if (text === undefined) return [];
+        // A formula with no text of its own and no master (a data table, say)
+        // is still a formula cell, with a cache, so it is listed with ''.
         return formula.type === 'array' && formula.reference !== null
-            ? [{ row: formula.row, col: formula.col, text, arrayRef: formula.reference }]
-            : [{ row: formula.row, col: formula.col, text }];
+            ? [{ row: formula.row, col: formula.col, text: text ?? '', arrayRef: formula.reference }]
+            : [{ row: formula.row, col: formula.col, text: text ?? '' }];
     });
 }
 
