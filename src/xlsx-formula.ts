@@ -791,7 +791,7 @@ export interface FormulaReferenceLex {
  * function, so none of them counts a parenthesis, bracket, or colon inside
  * a span.
  */
-function opaque_span_end_at(formula: string, offset: number): number | undefined {
+export function opaque_span_end_at(formula: string, offset: number): number | undefined {
     const char = formula[offset];
     if (char === '"' || char === "'") {
         let index = offset + 1;

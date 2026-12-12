@@ -9,6 +9,7 @@ import {
     update_formula_cached_values,
     writable_worksheet_sheet_data,
     widen_dimension,
+    worksheet_formula_dependencies,
     type XlsxCellEdit,
 } from '../xlsx-cell-write';
 import {
@@ -16,6 +17,7 @@ import {
     cleared_display_texts,
 } from '../xlsx-hyperlink-write';
 import type { WorksheetEditRequest, WorksheetEditResult } from './types';
+import { compile_workbook_formula_graph } from '../formula-dependencies';
 import { is_xlsx_formula_text } from '../xlsx-formula';
 import { utf8_text } from '../ooxml-worksheet-scan';
 
@@ -184,13 +186,31 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
         : undefined;
     const source_formula_count = source_formulas?.count
         ?? (content_changed ? formula_count(request.worksheet_xml) : 0);
+    // Package saves already plan these roots across sheets. Standalone
+    // callers can also change values without supplying any cell edits.
+    let options = request.write_options;
+    if (options.formula_result_invalidations === undefined && (structurally_changed || hyperlink_edits.length)) {
+        const sheet = worksheet_formula_dependencies(structural_xml, 0, [options.sheet_name ?? '']);
+        const address = ({ row, col }: { row: number; col: number }) => ({ sheetIndex: 0, row, column: col });
+        const impact = compile_workbook_formula_graph([sheet]).invalidatedBy(cell_edits.map(address), {
+            contentChanged: true,
+            links: hyperlink_edits.map(address),
+            removedRows: [...removed_rows].map(row => ({ sheetIndex: 0, row })),
+        });
+        options = {
+            ...options,
+            is_date_style: options.is_date_style.bind(options),
+            formula_result_invalidations: [...impact.forSheet(0).cells()],
+            formula_result_updates: [],
+        };
+    }
     let worksheet_xml = cell_edits.length > 0
-        ? apply_cell_edits(structural_xml, cell_edits, request.write_options, source_formulas)
+        ? apply_cell_edits(structural_xml, cell_edits, options, source_formulas)
         : structural_xml;
-    const invalidations = request.write_options.formula_result_invalidations ?? [];
+    const invalidations = options.formula_result_invalidations ?? [];
     const structural_cache_targets = invalidations.length > 0
         ? invalidations
-        : request.write_options.formula_result_updates?.map(({ row, column }) => ({
+        : options.formula_result_updates?.map(({ row, column }) => ({
             row,
             column,
         })) ?? [];
@@ -198,7 +218,7 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
         worksheet_xml = update_formula_cached_values(
             worksheet_xml,
             structural_cache_targets,
-            request.write_options.formula_result_updates ?? [],
+            options.formula_result_updates ?? [],
         );
     }
 

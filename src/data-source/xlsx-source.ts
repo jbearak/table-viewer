@@ -38,6 +38,7 @@ interface SheetEntry {
     hasFormatting: boolean;
     formulaDependencies?: PackedFormulaDependencies;
     optionalFormulaDependencies?: PackedFormulaDependencies;
+    formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     formulaCells?: PackedFormulaCells;
     pendingFormulaCells?: PackedPendingFormulaCells;
@@ -78,6 +79,7 @@ export class XlsxDataSource implements DataSource {
                 ...(s.formulaDependencies?.length
                     ? { formulaDependencies: s.formulaDependencies }
                     : {}),
+                ...(s.formulaCache ? { formulaCache: s.formulaCache } : {}),
                 ...(s.optionalFormulaDependencies?.length
                     ? { optionalFormulaDependencies: s.optionalFormulaDependencies }
                     : {}),
@@ -122,6 +124,7 @@ export class XlsxDataSource implements DataSource {
                 ...(s.formulaDependencies?.length
                     ? { formulaDependencies: s.formulaDependencies }
                     : {}),
+                ...(s.formulaCache ? { formulaCache: s.formulaCache } : {}),
                 ...(s.optionalFormulaDependencies?.length
                     ? { optionalFormulaDependencies: s.optionalFormulaDependencies }
                     : {}),

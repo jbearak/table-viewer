@@ -2029,6 +2029,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
     } else if (
         too_many_calculation_edits
         || calculation_edits.length > 0
+        || planned.some(worksheet => worksheet.link_edits.length > 0)
         || planned.some((worksheet) =>
             worksheet.structural.tailRemovals.length > 0
             || appended_rows(worksheet.structural).length > 0)
@@ -2086,6 +2087,8 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         const has_structural_appends = planned.some(
             (worksheet) => appended_rows(worksheet.structural).length > 0,
         );
+        const links = planned.flatMap(({ sheetIndex, link_edits }) =>
+            link_edits.map(link => ({ sheetIndex, row: link.row, column: link.col })));
         const formula_plan = too_many_calculation_edits
             || structured_column_renames.length > 0
             || has_structural_removals
@@ -2096,7 +2099,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 targets: [],
                 formulaLimitExceeded: false,
             }
-            : plan_workbook_formula_recalculation(prospective_sheets, calculation_edits);
+            : plan_workbook_formula_recalculation(prospective_sheets, calculation_edits, { links });
         if (formula_plan.formulaLimitExceeded) {
             throw new Error('Workbook would contain too many formulas to save safely.');
         }
@@ -2113,7 +2116,10 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         const contains_moves = planned.some((sheet) => sheet.edits.some(
             (edit) => edit.movedFrom !== undefined,
         ));
-        const calculated_results = too_many_calculation_edits
+        // The stored display of a link-only cell can change during the write.
+        // A calculation against the source display cannot supersede invalidation.
+        const calculated_results = links.length > 0
+            || too_many_calculation_edits
             || contains_moves
             || structured_column_renames.length > 0
             ? []
@@ -2122,6 +2128,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         formula_write_plan = create_xlsx_formula_write_plan(
             formula_plan,
             calculated_results,
+            true,
         );
     }
     return {

@@ -41,17 +41,28 @@ export interface FormulaSheetImpact {
 }
 
 export interface WorkbookFormulaImpact {
+    /** Reached grouped outputs with no safe numeric replacements. */
+    readonly clearOnly?: boolean;
     readonly size: number;
     forSheet(sheetIndex: number): FormulaSheetImpact;
 }
 
+interface InvalidationOptions {
+    /** Layout or append changes need not have a point root. */
+    readonly contentChanged?: boolean;
+    readonly removedRows?: readonly { sheetIndex: number; row: number }[];
+    readonly links?: readonly WorkbookCellAddress[];
+    /** A reachability query, not an edit (e.g. the #REF! review). */
+    readonly dependenciesOnly?: boolean;
+}
+
 export interface WorkbookFormulaGraph {
-    invalidatedBy(changed: Iterable<WorkbookCellAddress>): WorkbookFormulaImpact;
+    invalidatedBy(changed: Iterable<WorkbookCellAddress>, options?: InvalidationOptions): WorkbookFormulaImpact;
     /**
      * `invalidatedBy`, yielding every few thousand cells, for a caller that
      * runs in slices (the host's Save warnings review).
      */
-    invalidatedBySteps(changed: Iterable<WorkbookCellAddress>): Generator<void, WorkbookFormulaImpact, void>;
+    invalidatedBySteps(changed: Iterable<WorkbookCellAddress>, options?: InvalidationOptions): Generator<void, WorkbookFormulaImpact, void>;
 }
 
 /** Cells visited between the yields of `invalidatedBySteps`. */
@@ -72,6 +83,7 @@ export interface WorkbookFormulaPlan {
 }
 
 export interface WorkbookFormulaPlanningOptions {
+    readonly links?: readonly WorkbookCellAddress[];
     readonly graph?: WorkbookFormulaGraph;
     readonly impact?: WorkbookFormulaImpact;
     readonly includePending?: boolean;
@@ -302,6 +314,7 @@ function impact_with_added_cells(
     if (added_size === 0) return base;
     const projections = new Map<number, FormulaSheetImpact>();
     return {
+        ...(base.clearOnly ? { clearOnly: true } : {}),
         size: base.size + added_size,
         forSheet(sheetIndex) {
             const projected = projections.get(sheetIndex);
@@ -365,7 +378,7 @@ interface CompiledSourceSheet {
     readonly rangeIndex: CompiledRangeIndex;
 }
 
-class IndexedRowIntervals {
+export class IndexedRowIntervals {
     private readonly ids: Uint32Array;
     private readonly block_tree_base: number;
     private readonly block_max: Int32Array;
@@ -406,32 +419,32 @@ class IndexedRowIntervals {
         accept: (range_id: number) => void,
     ): void {
         const limit = this.first_starting_after(row);
-        const complete_blocks = Math.floor(limit / RANGE_INDEX_BLOCK_SIZE);
-        while (true) {
-            const block = this.find_block(
-                block_max,
-                1,
-                0,
-                this.block_tree_base,
-                complete_blocks,
-                row,
-            );
-            if (block < 0) break;
-            this.visit_block(block, row, consumed, block_max, accept);
-        }
-        if (limit % RANGE_INDEX_BLOCK_SIZE !== 0) {
-            const block = complete_blocks;
-            const start = block * RANGE_INDEX_BLOCK_SIZE;
-            for (let position = start; position < limit; position += 1) {
-                const range_id = this.ids[position];
-                if (consumed[range_id]) continue;
-                const offset = range_id * RANGE_STRIDE;
-                if (this.ranges[offset + 2] < row) continue;
-                consumed[range_id] = 1;
-                accept(range_id);
+        if (limit > 0) this.visit_prefix(1, 0, this.block_tree_base, limit, row, consumed, block_max, accept);
+    }
+
+    // Visit the eligible prefix once. Repair each touched ancestor once on
+    // the way back, even when every block contains a matching interval.
+    private visit_prefix(
+        node: number, first: number, last: number, limit: number, row: number,
+        consumed: Uint8Array, block_max: Int32Array, accept: (range_id: number) => void,
+    ): void {
+        const start = first * RANGE_INDEX_BLOCK_SIZE;
+        if (start >= limit || block_max[node] < row) return;
+        if (last - first === 1) {
+            const end = Math.min(limit, start + RANGE_INDEX_BLOCK_SIZE);
+            for (let position = start; position < end; position += 1) {
+                const id = this.ids[position];
+                if (consumed[id] || this.ranges[id * RANGE_STRIDE + 2] < row) continue;
+                consumed[id] = 1;
+                accept(id);
             }
-            this.update_block(block, consumed, block_max);
+            block_max[node] = this.max_for_block(first, consumed);
+            return;
         }
+        const middle = (first + last) >>> 1;
+        this.visit_prefix(node * 2, first, middle, limit, row, consumed, block_max, accept);
+        this.visit_prefix(node * 2 + 1, middle, last, limit, row, consumed, block_max, accept);
+        block_max[node] = Math.max(block_max[node * 2], block_max[node * 2 + 1]);
     }
 
     private first_starting_after(row: number): number {
@@ -443,43 +456,6 @@ class IndexedRowIntervals {
             else high = middle;
         }
         return low;
-    }
-
-    private find_block(
-        block_max: Int32Array,
-        node: number,
-        first: number,
-        last: number,
-        limit: number,
-        row: number,
-    ): number {
-        if (first >= limit || block_max[node] < row) return -1;
-        if (last - first === 1) return first;
-        const middle = (first + last) >>> 1;
-        const left = this.find_block(block_max, node * 2, first, middle, limit, row);
-        return left >= 0
-            ? left
-            : this.find_block(block_max, node * 2 + 1, middle, last, limit, row);
-    }
-
-    private visit_block(
-        block: number,
-        row: number,
-        consumed: Uint8Array,
-        block_max: Int32Array,
-        accept: (range_id: number) => void,
-    ): void {
-        const first = block * RANGE_INDEX_BLOCK_SIZE;
-        const last = Math.min(first + RANGE_INDEX_BLOCK_SIZE, this.ids.length);
-        for (let position = first; position < last; position += 1) {
-            const range_id = this.ids[position];
-            if (consumed[range_id]) continue;
-            const offset = range_id * RANGE_STRIDE;
-            if (this.ranges[offset + 2] < row) continue;
-            consumed[range_id] = 1;
-            accept(range_id);
-        }
-        this.update_block(block, consumed, block_max);
     }
 
     private max_for_block(block: number, consumed: Uint8Array | undefined): number {
@@ -494,21 +470,6 @@ class IndexedRowIntervals {
         return max;
     }
 
-    private update_block(
-        block: number,
-        consumed: Uint8Array,
-        block_max: Int32Array,
-    ): void {
-        let node = this.block_tree_base + block;
-        block_max[node] = this.max_for_block(block, consumed);
-        while (node > 1) {
-            node >>>= 1;
-            block_max[node] = Math.max(
-                block_max[node * 2],
-                block_max[node * 2 + 1],
-            );
-        }
-    }
 }
 
 class CompiledRangeIndex {
@@ -590,7 +551,8 @@ function validate_formula_cells(packed: readonly number[]): number {
     return packed.length / 2;
 }
 
-interface FormulaDependencySheet {
+export interface FormulaDependencySheet {
+    readonly formulaCache?: import('./xlsx-formula-cache').FormulaCacheDependencies;
     readonly formulaDependencies?: PackedFormulaDependencies;
     /**
      * Records read through 3D references, in the same layout, one formula's
@@ -705,6 +667,9 @@ export function compile_workbook_formula_graph(
     let reference_count = 0;
     let formula_cell_count = 0;
     const header_index: HeaderColumnIndex = [];
+    const on_edit = new Set<number>();
+    const grouped = new Set<number>();
+    const all_cells = sheets.map(({ formulaCells }) => ({ formulaCells }));
 
     const formula_ordinal = (sheet: number, row: number, column: number): number => {
         let by_cell = formula_ordinals.get(sheet);
@@ -744,6 +709,15 @@ export function compile_workbook_formula_graph(
         }
     });
     sheets.forEach((sheet, formula_sheet) => {
+        const cache = sheet.formulaCache;
+        if (cache) {
+            for (let i = 0; i < cache.onEdit.length; i += 2) {
+                on_edit.add(formula_ordinal(formula_sheet, cache.onEdit[i], cache.onEdit[i + 1]));
+            }
+            for (const output of cache.outputs) {
+                grouped.add(formula_ordinal(formula_sheet, output.firstRow, output.firstColumn));
+            }
+        }
         const optional = sheet.optionalFormulaDependencies ?? [];
         if (optional.length % DEPENDENCY_STRIDE !== 0) {
             throw new Error('Malformed packed formula dependencies');
@@ -772,6 +746,9 @@ export function compile_workbook_formula_graph(
                 for (let record = offset; record < end; record += DEPENDENCY_STRIDE) {
                     add_dependency(formula_sheet, optional, record);
                 }
+            } else {
+                // A skipped optional batch must never leave a stale 3D result.
+                on_edit.add(formula_ordinal(formula_sheet, optional[offset], optional[offset + 1]));
             }
             offset = end;
         }
@@ -854,7 +831,7 @@ export function compile_workbook_formula_graph(
     exact_by_sheet.length = 0;
     ranges_by_sheet.length = 0;
 
-    function* invalidated_steps(changed: Iterable<WorkbookCellAddress>): Generator<void, WorkbookFormulaImpact, void> {
+    function* invalidated_steps(changed: Iterable<WorkbookCellAddress>, options?: InvalidationOptions): Generator<void, WorkbookFormulaImpact, void> {
         let since_yield = 0;
         const queued_by_sheet = new Map<number, Set<number>>();
         const queue: WorkbookCellAddress[] = [];
@@ -874,6 +851,18 @@ export function compile_workbook_formula_graph(
             return true;
         };
         for (const cell of changed) enqueue_cell(cell);
+        for (const cell of options?.links ?? []) enqueue_cell(cell);
+        const removed = new Map<number, { first: number; last: number }>();
+        for (const { sheetIndex, row } of options?.removedRows ?? []) {
+            const span = removed.get(sheetIndex);
+            if (span) {
+                span.first = Math.min(span.first, row);
+                span.last = Math.max(span.last, row);
+            } else removed.set(sheetIndex, { first: row, last: row });
+        }
+        const edited = !options?.dependenciesOnly && (queue.length > 0 || removed.size > 0 || options?.contentChanged);
+        const has_extra_seeds = edited && (on_edit.size > 0 || removed.size > 0 || !!options?.links?.length);
+        let reached_group = false;
 
         const visited = new Uint8Array(formula_sheets_array.length);
         const consumed_ranges = sources.map(
@@ -886,6 +875,7 @@ export function compile_workbook_formula_graph(
         const enqueue_formula = (ordinal: number): void => {
             if (visited[ordinal]) return;
             visited[ordinal] = 1;
+            if (has_extra_seeds && grouped.has(ordinal)) reached_group = true;
             affected_size += 1;
             const sheet = formula_sheets_array[ordinal];
             const row = formula_rows_array[ordinal];
@@ -920,6 +910,30 @@ export function compile_workbook_formula_graph(
                 enqueue_formula(source.exact[offset + 2]);
             }
         };
+        if (edited) {
+            for (const ordinal of on_edit) {
+                enqueue_formula(ordinal);
+                if (++since_yield >= CELLS_PER_INVALIDATION_STEP) { since_yield = 0; yield; }
+            }
+        }
+        // A suffix can be sparse and span every column. Check the compiled
+        // records once, including cross-sheet readers and admitted 3D edges.
+        for (const [sheet, span] of removed) {
+            const source = sources[sheet];
+            if (!source) continue;
+            for (let i = 0; i < source.exact.length; i += EXACT_STRIDE) {
+                if (source.exact[i] > span.last) break;
+                if (source.exact[i] >= span.first) enqueue_formula(source.exact[i + 2]);
+                if (++since_yield >= CELLS_PER_INVALIDATION_STEP) { since_yield = 0; yield; }
+            }
+            for (let i = 0; i < source.ranges.length; i += RANGE_STRIDE) {
+                if (source.ranges[i] <= span.last && source.ranges[i + 2] >= span.first) {
+                    consumed_ranges[sheet][i / RANGE_STRIDE] = 1;
+                    enqueue_formula(source.ranges[i + 4]);
+                }
+                if (++since_yield >= CELLS_PER_INVALIDATION_STEP) { since_yield = 0; yield; }
+            }
+        }
         let wave_start = 0;
         while (wave_start < queue.length) {
             // Close exact edges before touching ranges. Deep exact chains
@@ -963,6 +977,10 @@ export function compile_workbook_formula_graph(
             wave_start = wave_end;
         }
 
+        // The graph only knows the anchor. A reader of any follower can
+        // change too, so clear the entire workbook without replacing results.
+        if (reached_group) return { ...all_workbook_formula_cells_impact(all_cells), clearOnly: true };
+
         const empty: FormulaSheetImpact = {
             size: 0,
             has: () => false,
@@ -1001,8 +1019,8 @@ export function compile_workbook_formula_graph(
     }
 
     return {
-        invalidatedBy(changed) {
-            const steps = invalidated_steps(changed);
+        invalidatedBy(changed, options) {
+            const steps = invalidated_steps(changed, options);
             let step = steps.next();
             while (!step.done) step = steps.next();
             return step.value;
@@ -1024,12 +1042,16 @@ export function plan_workbook_formula_recalculation(
     options: WorkbookFormulaPlanningOptions = {},
 ): WorkbookFormulaPlan {
     const dependency_impact = options.impact
-        ?? (options.graph ?? compile_workbook_formula_graph(sheets)).invalidatedBy(edits);
+        ?? (options.graph ?? compile_workbook_formula_graph(sheets)).invalidatedBy(edits, { links: options.links });
     const targets = new Map<string, WorkbookCellAddress>();
+    const overwritten = new Set(edits.filter(edit => !edit.writesFormula)
+        .map(edit => `${edit.sheetIndex}:${edit.row}:${edit.column}`));
     const edited_formula_cells = new Map<number, Set<number>>();
     let target_limit_exceeded = false;
     sheets.forEach((sheet, sheetIndex) => {
+        if (dependency_impact.clearOnly) return;
         for (const { row, column } of dependency_impact.forSheet(sheetIndex).cells()) {
+            if (overwritten.has(`${sheetIndex}:${row}:${column}`)) continue;
             if (targets.size >= MAX_WORKBOOK_FORMULAS) {
                 target_limit_exceeded = true;
                 break;
@@ -1037,10 +1059,10 @@ export function plan_workbook_formula_recalculation(
             targets.set(`${sheetIndex}:${row}:${column}`, { sheetIndex, row, column });
         }
     });
-    if (options.includePending) {
+    if (options.includePending && !dependency_impact.clearOnly) {
         for (const target of pending_workbook_formula_targets(sheets)) {
             const key = `${target.sheetIndex}:${target.row}:${target.column}`;
-            if (targets.has(key)) continue;
+            if (targets.has(key) || overwritten.has(key)) continue;
             if (targets.size >= MAX_WORKBOOK_FORMULAS) {
                 target_limit_exceeded = true;
                 break;
@@ -1076,6 +1098,7 @@ export function plan_workbook_formula_recalculation(
             const edited = edited_formula_cells.get(edit.sheetIndex) ?? new Set<number>();
             edited.add(cell_number(edit.row, edit.column));
             edited_formula_cells.set(edit.sheetIndex, edited);
+            if (dependency_impact.clearOnly) continue;
             const key = `${edit.sheetIndex}:${edit.row}:${edit.column}`;
             if (targets.has(key)) continue;
             if (targets.size >= MAX_WORKBOOK_FORMULAS) {

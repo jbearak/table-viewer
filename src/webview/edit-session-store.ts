@@ -611,7 +611,7 @@ export function create_edit_session_store(
             const next = new Map(state.entries);
             next.delete(key);
             set_entries_recomputed(next, previous === undefined
-                ? { kind: 'none' }
+                ? { kind: 'none', key }
                 : { kind: 'entry', key, previous });
         },
         remove_keys: (session_id, keys) => {

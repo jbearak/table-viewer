@@ -59,6 +59,7 @@ export interface ExcelHeaderPlanningSheet {
     readonly hasFormatting: boolean;
     readonly formulaDependencies?: PackedFormulaDependencies;
     readonly optionalFormulaDependencies?: PackedFormulaDependencies;
+    readonly formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
     readonly structuredFormulaReferences?: PackedStructuredFormulaReferences;
     readonly hyperlinkRanges?: SheetMeta['hyperlinkRanges'];
     readonly formulaCells?: SheetMeta['formulaCells'];
@@ -270,6 +271,7 @@ export class ExcelHeaderDataSource implements DataSource {
                     ),
                     hasFormatting: sheet.physical.hasFormatting,
                     formulaDependencies: sheet.physical.formulaDependencies,
+                    formulaCache: sheet.physical.formulaCache,
                     optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
                     structuredFormulaReferences: sheet.physical.structuredFormulaReferences,
                     hyperlinkRanges: sheet.physical.hyperlinkRanges,
@@ -606,6 +608,7 @@ function project_sheet(
         merges: sheet.physical.merges,
         hasFormatting: sheet.physical.hasFormatting,
         formulaDependencies: sheet.physical.formulaDependencies,
+        formulaCache: sheet.physical.formulaCache,
         optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
         structuredFormulaReferences: sheet.physical.structuredFormulaReferences,
         hyperlinkRanges: sheet.physical.hyperlinkRanges,
@@ -671,6 +674,7 @@ export function project_excel_header_sheet(
         ...(sheet.formulaDependencies?.length
             ? { formulaDependencies: sheet.formulaDependencies }
             : {}),
+        ...(sheet.formulaCache ? { formulaCache: sheet.formulaCache } : {}),
         ...(sheet.optionalFormulaDependencies?.length
             ? { optionalFormulaDependencies: sheet.optionalFormulaDependencies }
             : {}),

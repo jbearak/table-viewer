@@ -1,3 +1,4 @@
+import { collect_formula_output, recalculates_on_edit, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { ZipPackage, ZipPackageError } from './zip-package';
 import {
     assert_safe_sheet_count,
@@ -88,6 +89,7 @@ import {
     too_many_children_message,
     utf8_text,
     worksheet_scan_input,
+    xml_character_data,
 } from './ooxml-worksheet-scan';
 import { worksheet_sheet_data_element } from './xlsx-cell-write';
 import {
@@ -654,6 +656,7 @@ interface WorksheetWorking extends WorkingSet {
     formula_dependencies: number[];
     /** Records read through 3D references; see `optionalFormulaDependencies`. */
     three_d_formula_dependencies: number[];
+    formula_cache: FormulaCacheDependencies;
     structured_formula_names: string[];
     structured_formula_references: number[];
     formula_cells: number[];
@@ -823,6 +826,7 @@ function parse_worksheet_core(
     const opaque_formula_cells = new Set<string>();
     const formula_dependencies: number[] = [];
     const three_d_formula_dependencies: number[] = [];
+    const formula_cache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
     const structured_formula_names: string[] = [];
     const structured_formula_name_indices = new Map<string, number>();
     const packed_structured_formula_references: number[] = [];
@@ -892,11 +896,7 @@ function parse_worksheet_core(
                     assert_safe_xlsx_formula_xml_bytes(
                         formula.inner_end - formula.inner_start,
                     );
-                    const text = decode_xml(utf8_text(
-                        xml,
-                        formula.inner_start,
-                        formula.inner_end,
-                    ));
+                    const text = xml_character_data(xml, formula.inner_start, formula.inner_end);
                     if (text !== '') {
                         assert_safe_xlsx_formula_text(text);
                         shared_formulas.set(shared_index, { row, col, text });
@@ -952,11 +952,7 @@ function parse_worksheet_core(
                     assert_safe_xlsx_formula_xml_bytes(
                         formula.inner_end - formula.inner_start,
                     );
-                    const text = decode_xml(utf8_text(
-                        xml,
-                        formula.inner_start,
-                        formula.inner_end,
-                    ));
+                    const text = xml_character_data(xml, formula.inner_start, formula.inner_end);
                     if (type === 'shared' && reference === null) {
                         const shared_index = get_tag_attr(
                             xml,
@@ -977,6 +973,7 @@ function parse_worksheet_core(
                     } else if (text !== '') {
                         effective_formula = `=${text}`;
                     }
+                    collect_formula_output(formula_cache, type, reference, row, col);
                     if (type === 'dataTable') {
                         formula_is_data_table = true;
                         opaque_formula_cells.add(`${row}:${col}`);
@@ -1100,6 +1097,7 @@ function parse_worksheet_core(
                                 reference.lastColumn,
                             );
                         }
+                        if (recalculates_on_edit(formula_text)) formula_cache.onEdit.push(row, col);
                         collect_3d_formula_dependencies(
                             budget,
                             formula_text,
@@ -1108,6 +1106,7 @@ function parse_worksheet_core(
                             sheet_index,
                             sheet_names,
                             three_d_formula_dependencies,
+                            formula_cache.onEdit,
                         );
                         for (const reference of structured_formula_references(formula_text)) {
                             const source_sheet_index = reference.sheetName === undefined
@@ -1321,6 +1320,7 @@ function parse_worksheet_core(
         hyperlinkRanges,
         formula_dependencies,
         three_d_formula_dependencies,
+        formula_cache,
         structured_formula_names,
         structured_formula_references: packed_structured_formula_references,
         formula_cells,
@@ -1462,6 +1462,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
             ...(working.formula_dependencies.length
                 ? { formulaDependencies: working.formula_dependencies }
                 : {}),
+            formulaCache: working.formula_cache,
             ...(working.three_d_formula_dependencies.length
                 ? { optionalFormulaDependencies: working.three_d_formula_dependencies }
                 : {}),
@@ -1480,8 +1481,12 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
         });
     }
 
-    prune_3d_formula_dependencies(budget, workings.map((working) => working.three_d_formula_dependencies));
+    prune_3d_formula_dependencies(budget, workings.map(w => w.three_d_formula_dependencies),
+        workings.map(w => w.formula_cache.onEdit));
     for (const sheet of sheets) {
+        if (sheet.formulaCache && !sheet.formulaCache.onEdit.length && !sheet.formulaCache.outputs.length) {
+            delete sheet.formulaCache;
+        }
         if (sheet.optionalFormulaDependencies?.length === 0) delete sheet.optionalFormulaDependencies;
     }
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
@@ -1503,6 +1508,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     // so each sheet's cells and merges are released once its store is filled.
     let has_formatting = false;
     const three_d: number[][] = [];
+    const on_edit: number[][] = [];
 
     const sheet_names = present_entries.map(({ entry }) => entry.name);
 
@@ -1528,7 +1534,8 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         );
         has_formatting ||= working_has_formatting([working]);
         three_d.push(working.three_d_formula_dependencies);
-        sheets.push(make_streaming_sheet(
+        on_edit.push(working.formula_cache.onEdit);
+        const sheet = make_streaming_sheet(
             entry.name,
             working,
             working.merges,
@@ -1541,11 +1548,16 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
             working.formula_cells,
             working.pending_formula_cells,
             working.three_d_formula_dependencies,
-        ));
+        );
+        sheet.formulaCache = working.formula_cache;
+        sheets.push(sheet);
     }
 
-    prune_3d_formula_dependencies(budget, three_d);
+    prune_3d_formula_dependencies(budget, three_d, on_edit);
     for (const sheet of sheets) {
+        if (sheet.formulaCache && !sheet.formulaCache.onEdit.length && !sheet.formulaCache.outputs.length) {
+            delete sheet.formulaCache;
+        }
         if (sheet.optionalFormulaDependencies?.length === 0) delete sheet.optionalFormulaDependencies;
     }
     return { sheets, hasFormatting: has_formatting, warnings: [] };

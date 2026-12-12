@@ -695,7 +695,7 @@ describe('edit session registry', () => {
         });
     });
 
-    it('advances rich value inputs but ignores hyperlink-only writes', () => {
+    it('keeps link roots separate from value inputs and removes them on undo', () => {
         const { registry } = make_session_ref('session');
         const store = registry.for_sheet(0);
         store.commit('session', '0:0', { value: 'changed', base: 'old' });
@@ -728,6 +728,10 @@ describe('edit session registry', () => {
         expect(after.coordinateRevision).toBe(after_runs.coordinateRevision);
         expect(after.calculationRevision).toBe(after_runs.calculationRevision);
         expect(after.edits).toEqual(after_runs.edits);
+        expect(after.links).toEqual([{ sheetIndex: 0, row: 2, column: 0 }]);
+        expect(after.linkRevision).toBeGreaterThan(after_runs.linkRevision);
+        store.remove('session', '2:0');
+        expect(registry.formula_projection().links).toEqual([]);
     });
 
     it('keeps a resolved equal-value formula projected across file observation', () => {

@@ -26,6 +26,7 @@ import {
     starts_with_bytes,
     too_many_children_message,
     utf8_text,
+    xml_character_data,
     type ScanRowsOptions,
     type QualifiedElementSpan,
     type Span,
@@ -69,6 +70,7 @@ import {
     shared_formula_expansion,
 } from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
+import { collect_formula_output, recalculates_on_edit, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { collect_3d_formula_dependencies } from './three-d-formula-dependencies';
 
 export { iso_to_serial } from './xlsx-cell-value';
@@ -1762,6 +1764,7 @@ interface WorksheetFormulaState {
     readonly dependencies: number[];
     /** 3D records: the sheet's optional dependencies. */
     readonly threeD: number[];
+    readonly formulaCache: FormulaCacheDependencies;
     readonly formulas: readonly WorksheetFormulaCell[];
 }
 
@@ -2224,11 +2227,7 @@ function worksheet_formula_state(
             if (!formula) return;
             assert_safe_formula_cells(formula_budget, 1);
             assert_safe_xlsx_formula_xml_bytes(formula.inner_end - formula.inner_start);
-            const text = decode_xml(utf8_text(
-                xml,
-                formula.inner_start,
-                formula.inner_end,
-            ));
+            const text = xml_character_data(xml, formula.inner_start, formula.inner_end);
             if (text !== '') assert_safe_xlsx_formula_text(text);
             const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
             formulas.push({
@@ -2273,7 +2272,9 @@ function worksheet_formula_state(
 
     const dependencies: number[] = [];
     const three_d: number[] = [];
+    const formulaCache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
     for (const formula of formulas) {
+        collect_formula_output(formulaCache, formula.type, formula.reference, formula.row, formula.col);
         let effective: string | undefined;
         if (formula.type === 'shared' && formula.reference === null) {
             const master = formula.sharedIndex === null
@@ -2314,6 +2315,7 @@ function worksheet_formula_state(
                     reference.lastColumn,
                 );
             }
+            if (recalculates_on_edit(formula_text)) formulaCache.onEdit.push(formula.row, formula.col);
             collect_3d_formula_dependencies(
                 formula_budget,
                 formula_text,
@@ -2322,58 +2324,38 @@ function worksheet_formula_state(
                 sheet_index,
                 sheet_names,
                 three_d,
+                formulaCache.onEdit,
             );
         }
     }
-    return { dependencies, threeD: three_d, formulas };
+    return { dependencies, threeD: three_d, formulas, formulaCache };
 }
 
-/**
- * Read workbook-resolved dependencies without materializing worksheet cells.
- * The 3D records come apart, as the sheet's optional dependencies.
- */
+/** The same graph inputs as the reader, without materializing worksheet values. */
 export function worksheet_formula_dependencies(
     xml: Uint8Array,
     sheet_index: number,
     sheet_names: readonly string[],
     formula_budget: WorkbookBudget = create_workbook_budget(),
-): { readonly dependencies: number[]; readonly threeD: number[] } {
-    const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    if (!sheet_data) return { dependencies: [], threeD: [] };
-    const { dependencies, threeD } = worksheet_formula_state(
-        xml,
-        sheet_data,
-        sheet_names[sheet_index],
-        sheet_index,
-        sheet_names,
-        formula_budget,
+    sheet_data = scan_worksheet_structure(xml).sheet_data,
+) {
+    if (!sheet_data) return {};
+    const state = worksheet_formula_state(
+        xml, sheet_data, sheet_names[sheet_index], sheet_index, sheet_names, formula_budget,
     );
-    return { dependencies, threeD };
-}
-
-/**
- * Formula text as an XML parser reads it, in one pass: a CDATA section's
- * content is kept and a comment dropped (an unclosed one to the end).
- */
-function formula_character_data(text: string): string {
-    let out = '';
-    let at = 0;
-    while (at < text.length) {
-        const cdata = text.indexOf('<![CDATA[', at);
-        const comment = text.indexOf('<!--', at);
-        const next = cdata === -1 ? comment : comment === -1 ? cdata : Math.min(cdata, comment);
-        if (next === -1) break;
-        out += text.slice(at, next);
-        if (next === cdata) {
-            const end = text.indexOf(']]>', next + 9);
-            out += text.slice(next + 9, end === -1 ? text.length : end);
-            at = end === -1 ? text.length : end + 3;
-        } else {
-            const end = text.indexOf('-->', next + 4);
-            at = end === -1 ? text.length : end + 3;
-        }
+    // Keep formulas without dependencies too. A grouped fallback needs all
+    // anchors, even on other sheets. The XML need not be in coordinate order.
+    const cells = new Set(state.formulas.map(cell => cell.row * 16_384 + cell.col));
+    const formulaCells: number[] = [];
+    for (const cell of [...cells].sort((a, b) => a - b)) {
+        formulaCells.push(Math.floor(cell / 16_384), cell % 16_384);
     }
-    return out + text.slice(Math.min(at, text.length));
+    return {
+        formulaDependencies: state.dependencies,
+        optionalFormulaDependencies: state.threeD,
+        formulaCache: state.formulaCache,
+        formulaCells,
+    };
 }
 
 /**
@@ -2405,10 +2387,9 @@ export function worksheet_formula_cell_texts(
         }
     }
     return formulas.flatMap((formula) => {
-        const stored = formula.text !== ''
+        const text = formula.text !== ''
             ? formula.text
             : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
-        const text = stored?.includes('<!') === true ? formula_character_data(stored) : stored;
         // A formula with no text of its own and no master (a data table, say)
         // is still a formula cell, with a cache, so it is listed with ''.
         // CDATA and comments are read as an XML parser reads them, so the
@@ -2768,14 +2749,9 @@ function apply_cell_edits_bytes(
         if (unplanned) assert_writable_sheet_data(xml, structure);
         const prepare = (): FormulaCacheRewrite => {
             const direct_invalidated_formula_keys = unplanned
-                ? new Set(compile_workbook_formula_graph([((state) => ({
-                    formulaDependencies: state.dependencies,
-                    optionalFormulaDependencies: state.threeD,
-                }))(worksheet_formula_state(
-                    xml,
-                    sheet_data,
-                    options.sheet_name,
-                ))]).invalidatedBy(edits.map((edit) => ({
+                ? new Set(compile_workbook_formula_graph([worksheet_formula_dependencies(
+                    xml, 0, [options.sheet_name ?? ''], create_workbook_budget(), sheet_data,
+                )]).invalidatedBy(edits.map((edit) => ({
                     sheetIndex: 0,
                     row: edit.row,
                     column: edit.col,
