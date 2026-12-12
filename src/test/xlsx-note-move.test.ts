@@ -114,11 +114,7 @@ describe('legacy note readers', () => {
         // Columns in pixels need the font; rows don't.
         expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 0, col: 3 })).toBe('font');
         expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 5, col: 0 })).not.toBe('font');
-        // Past columns as wide as its own it shifts exactly without the font;
-        // only its margin, in pixels, can't follow.
-        const plain = worksheet_layout(SHEET('<sheetData/>'))!;
-        expect(moved_note_box([1, 15, 0, 10, 3, 15, 4, 4], plain, undefined, { row: 0, col: 0 }, { row: 0, col: 5 }))
-            .toEqual({ values: [6, 15, 0, 10, 8, 15, 4, 4], dx: undefined, dy: 0 });
+        // A margin that would need the font can't follow without it.
         expect(moved_shape_style('margin-left:59.25pt;margin-top:1.5pt', undefined, 0)).toBeUndefined();
         expect(moved_shape_style('position:absolute;margin-top:1.5pt', undefined, 20)).toBe('position:absolute;margin-top:16.5pt');
         expect(anchor_text('1, 15, 0, 2, 3, 15, 3, 16', to_d1.values)).toMatch(/^\d+, \d+, \d+, \d+, \d+, \d+, \d+, \d+$/);
@@ -140,9 +136,10 @@ describe('legacy note readers', () => {
         expect(scan_vml_notes(vml(note('<x:Row>1</x:Row><x:Column>2</x:Column>')))).toEqual([
             expect.objectContaining({ row: 1, col: 2 }),
         ]);
-        // Missing Column, a bad Anchor, unpaired tags: unreadable.
+        // Missing Column, unpaired tags: unreadable. A bad Anchor makes only
+        // that note's box unmovable.
         expect(scan_vml_notes(vml(note('<x:Row>1</x:Row>')))).toBeUndefined();
-        expect(scan_vml_notes(vml(note('<x:Row>1</x:Row><x:Column>2</x:Column><x:Anchor>1, 2</x:Anchor>')))).toBeUndefined();
+        expect(scan_vml_notes(vml(note('<x:Row>1</x:Row><x:Column>2</x:Column><x:Anchor>1, 2</x:Anchor>')))![0].anchor!.valid).toBe(false);
         expect(scan_vml_notes(vml(`${note('<x:Row>1</x:Row><x:Column>2</x:Column>')}<v:shape>`))).toBeUndefined();
         // A shape or ClientData in another namespace is no note, and a fake
         // closing tag in a comment changes nothing.
@@ -366,5 +363,76 @@ describe('a cut moves its notes', () => {
             `<conditionalFormatting xmlns:p${index}="urn:p${index}" sqref="Z1"/>`).join('');
         timed(patched('/xl/worksheets/sheet1.xml', '<legacyDrawing', `${siblings}<legacyDrawing`),
             (run) => expect(refs(run())).toContain('C10'));
+    });
+    it('checks a box moved by whole columns in pixels, and reads a fractional box as only that note\'s', () => {
+        // A left offset of 1000 px puts the left edge past the right one.
+        const inside_out = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>1, 15, 0, 2, 3, 15, 3, 16', '<x:Anchor>1, 1000, 0, 2, 3, 15, 3, 16');
+        expect(() => save(cut([0, 0], [0, 8], 'x'), inside_out)).toThrow(/A1 on "Notes" is kept in a drawing/);
+        // XlsxWriter writes a fraction for a row of 20.5 px: only that box
+        // can't move.
+        const fraction = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>7, 15, 5, 10, 9, 15, 7, 11', '<x:Anchor>7, 15, 5, 10, 9, 15, 7, 3.5');
+        expect(refs(save(cut([0, 0], [0, 8], 'x'), fraction))).toContain('I1');
+        expect(() => save(cut([6, 6], [20, 6], 'x'), fraction)).toThrow(/G7 on "Notes" is kept in a drawing/);
+    });
+
+    it('lays columns out in the Normal style\'s font, from the styles part the workbook names', () => {
+        // Normal is the second cell style entry, in Arial 11 (8-pixel digits).
+        const arial = ZipPackage.open(raw);
+        arial.replace('/xl/styles.xml', Buffer.from(text(arial, '/xl/styles.xml')
+            .replace('<fonts count="2">', '<fonts count="3">')
+            .replace('</fonts>', '<font><sz val="11"/><name val="Arial"/></font></fonts>')
+            .replace('<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>',
+                '<cellStyleXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0"/></cellStyleXfs>')
+            .replace('<cellStyle name="Normal" xfId="0" builtinId="0"/>', '<cellStyle name="Normal" xfId="1" builtinId="0"/>')));
+        expect(shapes(save(cut([1, 1], [9, 2], 'hello'), arial.write()))[2])
+            .toMatchObject({ anchor: '3, 15, 8, 10, 5, 65, 12, 4', left: '161.25' });
+        // The styles part moved elsewhere, in Calibri 18: refused, not read
+        // as Calibri 11 from where it used to be.
+        const large = ZipPackage.open(new Uint8Array(readFileSync('src/test/fixtures/notes-large-font.xlsx')));
+        const moved = ZipPackage.open(raw);
+        moved.remove('/xl/styles.xml');
+        moved.add('/xl/custom/styles2.xml', large.read('/xl/styles.xml')!);
+        moved.replace('/xl/_rels/workbook.xml.rels', Buffer.from(text(moved, '/xl/_rels/workbook.xml.rels')
+            .replace('Target="styles.xml"', 'Target="custom/styles2.xml"')));
+        moved.replace('/[Content_Types].xml', Buffer.from(text(moved, '/[Content_Types].xml')
+            .replace('PartName="/xl/styles.xml"', 'PartName="/xl/custom/styles2.xml"')));
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), moved.write())).toThrow(/font, Calibri 18/);
+    });
+
+    it('moves margins in their own unit and refuses one it can\'t read', () => {
+        const margin = (value: string) => patched('/xl/drawings/vmlDrawing1.vml', 'margin-left:107.25pt', `margin-left:${value}`);
+        const left = (workbook: Uint8Array) =>
+            /margin-left:([^;]*)/.exec(text(save(cut([1, 1], [9, 2], 'hello'), workbook), '/xl/drawings/vmlDrawing1.vml')
+                .split('<v:shape ')[3])![1];
+        expect(left(margin('143px'))).toBe('207px');
+        expect(left(margin('107.25390625pt'))).toBe('155.25390625pt');
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), margin('NaNpt'))).toThrow(/B2 on "Notes" is kept in a drawing/);
+    });
+
+    it('moves the margins of an openpyxl note, which has no anchor', () => {
+        const workbook = new Uint8Array(readFileSync('src/test/fixtures/notes-openpyxl.xlsx'));
+        const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(workbook, [{ sheetIndex: 0, edits: cut([1, 1], [3, 2], 'v') }]));
+        const vml = text(saved, '/xl/drawings/commentsDrawing1.vml');
+        expect(vml).toContain('margin-left:107.25pt;margin-top:31.5pt');
+        expect(vml).toContain('<ns2:Row>3</ns2:Row><ns2:Column>2</ns2:Column>');
+        expect(text(saved, '/xl/comments/comment1.xml')).toContain('ref="C4"');
+    });
+
+    it('refuses on an external threaded-comment link, and reads many drawing links quickly', () => {
+        const external = patched('/xl/worksheets/_rels/sheet1.xml.rels', '</Relationships>',
+            '<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" '
+            + 'Target="https://example.invalid/t.xml" TargetMode="External"/></Relationships>');
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), external)).toThrow(/worksheet with threaded comments/);
+        const declarations = Array.from({ length: 3_500 }, (_, index) => ` xmlns:q${index}="urn:q${index}"`).join('');
+        const sheet = ZipPackage.open(raw);
+        const xml = text(sheet, '/xl/worksheets/sheet1.xml');
+        const drawing = /<legacyDrawing [^>]*\/>/.exec(xml)![0];
+        sheet.replace('/xl/worksheets/sheet1.xml', Buffer.from(xml
+            .replace('<worksheet ', `<worksheet${declarations} `)
+            .replace(drawing, drawing.repeat(3_500))));
+        const workbook = sheet.write();
+        const started = performance.now();
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), workbook)).toThrow(/B2 on "Notes" is kept in/);
+        expect(performance.now() - started).toBeLessThan(2_000);
     });
 });

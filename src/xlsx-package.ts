@@ -769,7 +769,7 @@ function moved_note_parts(
     // A threaded comment keeps a placeholder note in the notes part, tied to
     // it by an id however the cells say: until both can move together, no
     // note on such a worksheet moves.
-    if (internal.some(([, relationship]) => relationship.type === THREADED_COMMENT_RELATIONSHIP)) {
+    if ([...relationships.values()].some((relationship) => relationship.type === THREADED_COMMENT_RELATIONSHIP)) {
         refuse(first, 'is on a worksheet with threaded comments, and Table Viewer can\'t move notes there yet');
     }
     const comments = internal.filter(([, relationship]) => relationship.type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)
@@ -836,7 +836,17 @@ function moved_note_parts(
     let layout: SheetLayout | undefined;
     let font: ReturnType<typeof default_font_digit_width> | undefined;
     const sheet_layout = () => layout ??= worksheet_layout(sheet_xml) ?? unreadable(first, 'a worksheet');
-    const sheet_font = () => font ??= default_font_digit_width(read_part_bytes(zip, '/xl/styles.xml'));
+    const sheet_font = () => {
+        if (font !== undefined) return font;
+        // The styles part the workbook names; Excel's own place when it
+        // names none.
+        const workbook_rels = parse_relationships(read_part_text(zip, '/xl/_rels/workbook.xml.rels') ?? '');
+        const styles = [...workbook_rels.values()].filter((relationship) =>
+            !relationship.external && relationship.type.endsWith('/relationships/styles'));
+        if (styles.length > 1) return font = { font: 'an unreadable font' };
+        const path = styles.length === 0 ? '/xl/styles.xml' : `/${resolve_target('xl/workbook.xml', styles[0].target)}`;
+        return font = default_font_digit_width(read_part_bytes(zip, path));
+    };
     const comment_edits: { start: number; end: number; text: string }[] = [];
     const vml_edits: { start: number; end: number; text: string }[] = [];
     for (const [origin, destination] of moved) {
@@ -860,6 +870,19 @@ function moved_note_parts(
             // Excel places a hidden note's box when it shows it; a shown one
             // without a box can't be placed.
             if (note.visible) unreadable(origin, 'a drawing');
+            if (note.style === undefined) continue;
+            // Its margins (openpyxl writes them) move as far as its cell.
+            const rows = sheet_layout().geometry(sheet_font().digit_width ?? 7);
+            const columns = sheet_font().digit_width === undefined ? undefined : sheet_layout().geometry(sheet_font().digit_width!);
+            const dx = to.col === from.col ? 0 : columns === undefined ? undefined : columns.column_x(to.col) - columns.column_x(from.col);
+            const dy = rows.row_y(to.row) - rows.row_y(from.row);
+            const style = utf8_text(vml_bytes, note.style.start, note.style.end);
+            const moved_style = moved_shape_style(style, dx, dy);
+            if (moved_style === undefined && dx === undefined) {
+                refuse(origin, `can't be placed on ${a1(destination)}: Table Viewer doesn't know how wide columns are `
+                    + `in the workbook's font, ${sheet_font().font}`);
+            }
+            vml_edits.push({ ...note.style, text: moved_style ?? unreadable(origin, 'a drawing') });
             continue;
         }
         if (!note.anchor.valid) unreadable(origin, 'a drawing');

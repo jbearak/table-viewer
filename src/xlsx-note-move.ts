@@ -209,7 +209,9 @@ export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
  * tags don't pair or an id can't be read.
  */
 export function worksheet_legacy_drawing_ids(xml: Uint8Array): string[] | undefined {
-    const root = shallow_tree(xml, 2, { scope: (local) => local === 'legacyDrawing' });
+    // More than one drawing link refuses anyway: two scopes are enough.
+    let scoped = 0;
+    const root = shallow_tree(xml, 2, { scope: (local) => local === 'legacyDrawing' && (scoped += 1) <= 2 });
     if (root === undefined || root.local !== 'worksheet' || !SPREADSHEETML.has(root.namespace)) return undefined;
     const ids: string[] = [];
     for (const child of root.children) {
@@ -310,12 +312,14 @@ export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
             const start = anchors[0].tag_end + 1;
             const end = anchors[0].inner_end;
             const values = utf8_text(xml, start, end).split(',').map((part: string) => part.trim());
-            if (values.length !== 8 || values.some((value: string) => !/^\d{1,7}$/.test(value))) return undefined;
-            const numbers = values.map(Number);
+            // A value Excel never writes (a fraction, a sign, eight digits)
+            // makes only this note's box unmovable.
+            const readable = values.length === 8 && values.every((value: string) => /^\d{1,7}$/.test(value));
+            const numbers = readable ? values.map(Number) : [0, 0, 0, 0, 0, 0, 0, 0];
             const [left_col, left_off, top_row, top_off, right_col, right_off, bottom_row, bottom_off] = numbers;
             // A box inside the sheet, its right and bottom edges not before
             // its left and top: anything else Excel never writes.
-            const valid = right_col <= LAST_COLUMN && bottom_row <= LAST_ROW
+            const valid = readable && right_col <= LAST_COLUMN && bottom_row <= LAST_ROW
                 && (left_col < right_col || (left_col === right_col && left_off <= right_off))
                 && (top_row < bottom_row || (top_row === bottom_row && top_off <= bottom_off));
             anchor = { start, end, values: numbers, valid };
@@ -610,7 +614,12 @@ export function default_font_digit_width(styles: Uint8Array | null): { font: str
     if (root === undefined || root.local !== 'styleSheet' || !SPREADSHEETML.has(root.namespace)) return unknown;
     const child = (node: Node | undefined, local: string) =>
         node?.children.filter((item) => item.local === local && SPREADSHEETML.has(item.namespace)) ?? [];
-    const normal = child(child(root, 'cellStyleXfs')[0], 'xf')[0];
+    // The Normal style: the cell style with built-in id 0, naming its
+    // `cellStyleXfs` entry; the first entry when none says.
+    const normal_style = child(child(root, 'cellStyles')[0], 'cellStyle')
+        .find((style) => get_attr(open_tag(styles, style), 'builtinId') === '0');
+    const xf_id = normal_style === undefined ? 0 : Number(get_attr(open_tag(styles, normal_style), 'xfId') ?? 0);
+    const normal = Number.isInteger(xf_id) ? child(child(root, 'cellStyleXfs')[0], 'xf')[xf_id] : undefined;
     const font_id = normal === undefined ? 0 : Number(get_attr(open_tag(styles, normal), 'fontId') ?? 0);
     const font = Number.isInteger(font_id) ? child(child(root, 'fonts')[0], 'font')[font_id] : undefined;
     if (font === undefined) return unknown;
@@ -625,14 +634,10 @@ export function default_font_digit_width(styles: Uint8Array | null): { font: str
     return digit_width === undefined ? { font: label } : { font: label, digit_width };
 }
 
-/**
- * A box moved with its note, and how far its top-left corner moved in
- * pixels (`dx` undefined when it moved by whole columns in a font whose
- * column widths aren't known).
- */
+/** A box moved with its note, and how far its top-left corner moved in pixels. */
 export interface MovedNoteBox {
     readonly values: number[];
-    readonly dx: number | undefined;
+    readonly dx: number;
     readonly dy: number;
 }
 
@@ -658,7 +663,7 @@ export function moved_note_box(
     to: { readonly row: number; readonly col: number },
 ): MovedNoteBox | 'font' | undefined {
     const out = [...values];
-    let dx: number | undefined = 0;
+    let dx = 0;
     let dy = 0;
     const columns = to.col - from.col;
     const rows = to.row - from.row;
@@ -669,17 +674,16 @@ export function moved_note_box(
         const [left_col, left_off, right_col, right_off] = [values[0], values[1], values[4], values[5]];
         const same = left_col + columns >= 0 && right_col + columns <= LAST_COLUMN && right_col - left_col <= LAST_COLUMN
             && every_in(left_col, right_col, (col) => layout.column_key(col) === layout.column_key(col + columns));
+        // Whole columns or pixels, the box's margin and its validity are in
+        // pixels.
+        if (digit_width === undefined) return 'font';
+        const geometry = layout.geometry(digit_width);
+        const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
         if (same) {
-            // Exact in any font; only how far it went in pixels needs one.
             out[0] = left_col + columns;
             out[4] = right_col + columns;
-            dx = digit_width === undefined
-                ? undefined
-                : layout.geometry(digit_width).column_x(out[0]) - layout.geometry(digit_width).column_x(left_col);
+            dx = geometry.column_x(out[0]) - geometry.column_x(left_col);
         } else {
-            if (digit_width === undefined) return 'font';
-            const geometry = layout.geometry(digit_width);
-            const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
             const moved = pixel_move(
                 left_col, left_off, right_col, right_off, width_of,
                 (col) => geometry.column_x(col), (x) => { const at = geometry.column_at(x); return [at.col, at.offset]; },
@@ -710,12 +714,25 @@ export function moved_note_box(
         }
     }
     // Whatever path it took, the box must be one Excel can show.
-    const valid = out.every((value) => Number.isSafeInteger(value) && value >= 0)
+    const in_grid = out.every((value) => Number.isSafeInteger(value) && value >= 0)
         && out[4] <= LAST_COLUMN && out[6] <= LAST_ROW
         && (out[0] < out[4] || (out[0] === out[4] && out[1] <= out[5]))
         && (out[2] < out[6] || (out[2] === out[6] && out[3] <= out[7]))
-        && (dx === undefined || Number.isFinite(dx)) && Number.isFinite(dy);
-    return valid ? { values: out, dx, dy } : undefined;
+        && Number.isFinite(dx) && Number.isFinite(dy);
+    if (!in_grid) return undefined;
+    // In pixels, where the sizes are known: no offset past its shown cell,
+    // and the box not inside out. (A hidden cell's offset has no pixels: it
+    // stays as the source had it.)
+    const within = (offset: number, size: number) => size === 0 || offset <= size;
+    if (!within(out[3], row_height(out[2])) || !within(out[7], row_height(out[6]))
+        || rows_geometry.row_y(out[2]) + out[3] > rows_geometry.row_y(out[6]) + out[7]) return undefined;
+    if (digit_width !== undefined) {
+        const geometry = layout.geometry(digit_width);
+        const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
+        if (!within(out[1], width_of(out[0])) || !within(out[5], width_of(out[4]))
+            || geometry.column_x(out[0]) + out[1] > geometry.column_x(out[4]) + out[5]) return undefined;
+    }
+    return { values: out, dx, dy };
 }
 
 function every_in(first: number, last: number, test: (index: number) => boolean): boolean {
@@ -749,30 +766,35 @@ function pixel_move(
     return { values: [first, first_off, last, last_off], delta: placed - start };
 }
 
+/** Pixels in each unit a VML style may give a margin in. */
+const UNIT_PER_PIXEL = new Map([['pt', 0.75], ['px', 1], ['in', 1 / 96], ['cm', 2.54 / 96], ['mm', 25.4 / 96]]);
+
 /**
  * A Note shape's `style` with its `margin-left` and `margin-top` (the box's
- * top-left corner in points, which Excel writes alongside the `Anchor`)
- * moved by `dx` and `dy` pixels, so each keeps whatever convention its writer
- * used. Other units, and every other property, are left as written.
- * Undefined when a moved margin isn't a finite number.
+ * top-left corner, which Excel writes alongside the `Anchor`) moved by `dx`
+ * and `dy` pixels in whatever unit each is written, so each keeps its
+ * writer's convention. Every other property is left as written. Undefined
+ * when a margin that has to move can't be read as a number in a known unit,
+ * or `dx` is undefined (unknown) and there is a left margin to move.
  */
 export function moved_shape_style(style: string, dx: number | undefined, dy: number): string | undefined {
-    if (dx === undefined) {
-        if (/(?:^|;)\s*margin-left\s*:\s*-?[0-9.]+(?:e[+-]?\d+)?\s*pt/i.test(style)) return undefined;
-        dx = 0;
-    }
-    let finite = true;
-    const shift = (pattern: RegExp, pixels: number) => (text: string) => pixels === 0 ? text : text.replace(
-        pattern,
-        (_match, lead: string, name: string, value: string, unit: string) => {
-            const points = Number(value) + pixels * 0.75;
-            if (!Number.isFinite(points)) finite = false;
-            return `${lead}${name}${Number(points.toFixed(2))}${unit}`;
-        },
-    );
-    const moved = shift(/(^|;)(\s*margin-top\s*:\s*)(-?[0-9.]+(?:e[+-]?\d+)?)(\s*pt)/i, dy)(
-        shift(/(^|;)(\s*margin-left\s*:\s*)(-?[0-9.]+(?:e[+-]?\d+)?)(\s*pt)/i, dx)(style));
-    return finite ? moved : undefined;
+    let readable = true;
+    const moved = style.replace(/(^|;)(\s*)(margin-left|margin-top)(\s*:\s*)([^;]*)/gi, (
+        match, lead: string, space: string, name: string, colon: string, value: string,
+    ) => {
+        const pixels = name.toLowerCase() === 'margin-left' ? dx : dy;
+        if (pixels === 0) return match;
+        const parsed = /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(\s*)([a-z]*)(\s*)$/i.exec(value);
+        const unit = parsed === null ? undefined : UNIT_PER_PIXEL.get((parsed[3] || (Number(parsed[1]) === 0 ? 'px' : '')).toLowerCase());
+        if (pixels === undefined || parsed === null || unit === undefined) {
+            readable = false;
+            return match;
+        }
+        const next = Number(parsed[1]) + pixels * unit;
+        if (!Number.isFinite(next)) readable = false;
+        return `${lead}${space}${name}${colon}${Number(next.toFixed(10))}${parsed[2]}${parsed[3] || 'px'}${parsed[4]}`;
+    });
+    return readable ? moved : undefined;
 }
 
 /** `values` written back into an `Anchor`'s text, keeping its separators. */
