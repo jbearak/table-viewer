@@ -64,14 +64,6 @@ export class AreaIndex<T extends { box: Box; order: number; extent?: Box }> {
         this.last = Math.max(left.last, right.last);
     }
 
-    /** Whether a rectangle touches any entry, without materializing the matches. */
-    intersects(box: Box, consume: (units: number) => void): boolean {
-        consume(1);
-        if (box.firstRow > this.box.lastRow || box.lastRow < this.box.firstRow
-            || box.firstColumn > this.box.lastColumn || box.lastColumn < this.box.firstColumn) return false;
-        return this.entry !== undefined || this.children!.some(child => child.intersects(box, consume));
-    }
-
     *query(
         moves: RuleMoves, matches: (box: Box, extent: Box) => boolean, after = -Infinity, through = () => Infinity,
     ): Generator<T> {

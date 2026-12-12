@@ -1,4 +1,5 @@
 import { EXCEL_FUNCTIONS } from './excel-functions';
+import { bounds } from './xlsx-rule-index';
 import { a1_formula_reference_at, opaque_span_end_at, type A1FormulaReference } from './xlsx-formula';
 
 const RECALCULATE_ON_EDIT = new Set([
@@ -39,6 +40,8 @@ export interface FormulaCacheDependencies {
     readonly onEdit: number[];
     /** Array and what-if outputs, including the top-left anchor. */
     readonly outputs: A1FormulaReference[];
+    /** Accumulated during collection so unrelated reads need no index. */
+    outputBounds?: A1FormulaReference;
 }
 
 export function collect_formula_output(
@@ -52,5 +55,40 @@ export function collect_formula_output(
         // one-cell what-if table still has an opaque, textless anchor.
         if (type === 'array' && token.reference.lastRow === row && token.reference.lastColumn === column) return;
         cache.outputs.push(token.reference);
+        cache.outputBounds = cache.outputBounds ? bounds([cache.outputBounds, token.reference]) : token.reference;
     }
+}
+
+// The output list belongs to an immutable snapshot. Header projections
+// share its index, and releasing the snapshot releases the index.
+const output_indexes = new WeakMap<readonly A1FormulaReference[], A1FormulaReference[]>();
+
+function overlaps(a: A1FormulaReference, b: A1FormulaReference): boolean {
+    return a.firstRow <= b.lastRow && b.firstRow <= a.lastRow
+        && a.firstColumn <= b.lastColumn && b.firstColumn <= a.lastColumn;
+}
+
+/** Check for grouped outputs without ever expanding their cells. */
+export function reads_grouped_output(
+    cache: FormulaCacheDependencies, box: A1FormulaReference, consume: (units: number) => void,
+): boolean {
+    const { outputs, outputBounds } = cache;
+    const n = outputs.length;
+    if (!n || (outputBounds && !overlaps(box, outputBounds))) return false;
+    let tree = output_indexes.get(outputs);
+    if (!tree) {
+        // Leaves [n, 2n) follow worksheet order. Each parent bounds its
+        // two children. Charge all nodes before allocating or reading them.
+        consume(2 * n - 1);
+        tree = new Array<A1FormulaReference>(2 * n);
+        for (let i = 0; i < n; i++) tree[n + i] = outputs[i];
+        for (let i = n - 1; i > 0; i--) tree[i] = bounds([tree[i * 2], tree[i * 2 + 1]]);
+        output_indexes.set(outputs, tree);
+    }
+    const visit = (node: number): boolean => {
+        consume(1);
+        if (!overlaps(tree[node], box)) return false;
+        return node >= n || visit(node * 2) || visit(node * 2 + 1);
+    };
+    return visit(1);
 }

@@ -47,7 +47,7 @@ import {
     type ColumnLayout,
     type RowLayout,
 } from './worksheet-layout';
-import { AreaIndex } from './xlsx-rule-index';
+import { reads_grouped_output } from './xlsx-formula-cache';
 import { is_plain_record } from './plain-record';
 
 const MAX_RANGE_CELLS_PER_READ = 8_192;
@@ -61,12 +61,6 @@ const MAX_CALCULATED_FORMULA_LENGTH = 8_193;
 // removed and Excel recalculates them when the saved workbook opens.
 const MAX_SYNCHRONOUS_CALCULATION_WORK = 262_144;
 const CALCULATION_WORK_EXHAUSTED = Symbol('calculation-work-exhausted');
-
-// The list belongs to an immutable source snapshot. Header and layout
-// projections can share the index, and releasing the snapshot releases it.
-const output_indexes = new WeakMap<readonly A1FormulaReference[], AreaIndex<{
-    box: A1FormulaReference; order: number;
-}>>();
 
 export interface FormulaCalculationAddress {
     readonly sheetIndex: number;
@@ -585,16 +579,11 @@ export function* calculate_workbook_formula_steps(
     // and once cleared it must not turn into a zero on the next open. Test
     // ranges before clipping them to the sheet or skipping unpopulated rows.
     const reads_output = (sheet: number, box: A1FormulaReference): boolean => {
-        const boxes = sheets[sheet]?.formulaCache?.outputs;
-        if (!boxes?.length) return false;
+        const cache = sheets[sheet]?.formulaCache;
+        if (!cache?.outputs.length) return false;
         const layout = workbook?.worksheets[sheet];
         if (layout?.rows.hasLiveChange || layout?.columns.hasLiveChange) return true;
-        let index = output_indexes.get(boxes);
-        if (!index) {
-            index = new AreaIndex(boxes.map((box, order) => ({ box, order })));
-            output_indexes.set(boxes, index);
-        }
-        return index.intersects(box, consume_work);
+        return reads_grouped_output(cache, box, consume_work);
     };
     /**
      * Per sheet, the prospective rows a range aggregate must visit, ascending.
