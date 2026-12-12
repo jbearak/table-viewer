@@ -191,4 +191,70 @@ describe('a cut moves its notes', () => {
         // Those same files save when no note moves.
         expect(() => save(cut([2, 2], [9, 3], 'x'), doubled.write())).not.toThrow();
     });
+    it('lays the sheet out in the font its boxes were placed with', () => {
+        // XlsxWriter with Calibri 18 (an 11-pixel digit): columns 96 px, B
+        // 150 px. Its own note on C1 sits at 3, 15, 0, 2, 4, 47, 2, 12.
+        const large = new Uint8Array(readFileSync('src/test/fixtures/notes-large-font.xlsx'));
+        const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(large, [{ sheetIndex: 0, edits: cut([0, 0], [0, 2], 'x') }]));
+        const vml = text(saved, '/xl/drawings/vmlDrawing1.vml');
+        expect(/<x:Anchor>([^<]*)</.exec(vml)?.[1]).toBe('3, 15, 0, 2, 4, 47, 2, 12');
+        expect(/margin-left:([\d.]+)pt/.exec(vml)?.[1]).toBe('267.75');
+    });
+
+    it('ignores row and column markup outside where SpreadsheetML keeps it', () => {
+        const extended = ZipPackage.open(raw);
+        extended.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(extended, '/xl/worksheets/sheet1.xml').replace(
+            '</worksheet>',
+            '<extLst><ext uri="{x}"><example:row xmlns:example="urn:example" r="9" ht="300"/>'
+            + '<row r="9" ht="300"/></ext></extLst><!-- <row r="9" ht="300"/> --></worksheet>',
+        )));
+        expect(shapes(save(cut([1, 1], [9, 2], 'hello'), extended.write()))[2])
+            .toMatchObject({ anchor: '3, 15, 8, 10, 5, 60, 12, 4', top: '152.25' });
+    });
+
+    it('reads an unclosed <br> in a textbox, as Excel writes it', () => {
+        const br = ZipPackage.open(raw);
+        br.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(br, '/xl/drawings/vmlDrawing1.vml')
+            .replace('>Press</font>', '>Pr<br>ess</font>')));
+        const saved = save(cut([1, 1], [9, 2], 'hello'), br.write());
+        expect(shapes(saved)[2]).toMatchObject({ row: '9', col: '2' });
+        expect(text(saved, '/xl/drawings/vmlDrawing1.vml')).toContain('>Pr<br>ess</font>');
+    });
+
+    it('refuses a threaded comment\'s placeholder, a hidden drawing and a box it can\'t place', () => {
+        // The placeholder's `tc=` author ties it to a thread kept elsewhere.
+        const threaded = ZipPackage.open(raw);
+        threaded.replace('/xl/comments1.xml', Buffer.from(text(threaded, '/xl/comments1.xml')
+            .replace('<authors><author></author></authors>', '<authors><author></author><author>tc={0A1B}</author></authors>')
+            .replace('<comment ref="B2" authorId="0">', '<comment ref="B2" authorId="1">')));
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), threaded.write())).toThrow(/B2 on "Notes" is a threaded comment/);
+        // The drawing's link wrapped in markup compatibility.
+        const wrapped = ZipPackage.open(raw);
+        wrapped.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(wrapped, '/xl/worksheets/sheet1.xml').replace(
+            /<legacyDrawing r:id="(\w+)"\/>/,
+            '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+            + '<mc:Choice Requires="r"><legacyDrawing r:id="$1"/></mc:Choice>'
+            + '<mc:Fallback><legacyDrawing r:id="$1"/></mc:Fallback></mc:AlternateContent>',
+        )));
+        expect(text(wrapped, '/xl/worksheets/sheet1.xml')).toContain('mc:AlternateContent');
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), wrapped.write())).toThrow(/B2 on "Notes" is kept in a drawing/);
+        // A box whose right edge is left of its left one, or past the sheet.
+        for (const anchor of ['4, 15, 0, 10, 2, 15, 4, 4', '2, 15, 0, 10, 16384, 15, 4, 4', '2, 15, 0, 10, 4, 99999999, 4, 4']) {
+            const bad = ZipPackage.open(raw);
+            bad.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(bad, '/xl/drawings/vmlDrawing1.vml')
+                .replace('<x:Anchor>2, 15, 0, 10, 4, 15, 4, 4</x:Anchor>', `<x:Anchor>${anchor}</x:Anchor>`)));
+            expect(() => save(cut([1, 1], [9, 2], 'hello'), bad.write()), anchor).toThrow(/B2 on "Notes" is kept in a drawing/);
+        }
+    });
+
+    it('refuses many shapes for one note in linear time', () => {
+        const crowded = ZipPackage.open(raw);
+        const shape = '<v:shape><x:ClientData ObjectType="Note"><x:Row>1</x:Row><x:Column>1</x:Column></x:ClientData></v:shape>';
+        crowded.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(crowded, '/xl/drawings/vmlDrawing1.vml')
+            .replace('</xml>', `${shape.repeat(100_000)}</xml>`)));
+        const workbook = crowded.write();
+        const started = performance.now();
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), workbook)).toThrow(/kept in a drawing/);
+        expect(performance.now() - started).toBeLessThan(5_000);
+    });
 });

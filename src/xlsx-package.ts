@@ -93,11 +93,13 @@ import {
     moved_anchor,
     moved_shape_style,
     scan_comment_refs,
+    inferred_digit_width,
     scan_vml_notes,
-    worksheet_geometry,
+    style_left_points,
+    worksheet_geometry_reader,
     worksheet_legacy_drawing_ids,
 } from './xlsx-note-move';
-import type { CommentRef, SheetGeometry, VmlNote } from './xlsx-note-move';
+import type { SheetGeometry } from './xlsx-note-move';
 import type { PendingRowId } from './pending-changes';
 import type { PendingColumnId } from './worksheet-layout';
 import {
@@ -823,19 +825,54 @@ function moved_note_parts(
     const vml_bytes = vml_path === undefined ? undefined : read_part_bytes(zip, vml_path) ?? unreadable(first, 'a drawing');
     const refs = scan_comment_refs(comments_bytes) ?? unreadable(first, 'a notes part');
     const shapes = vml_bytes === undefined ? [] : scan_vml_notes(vml_bytes) ?? unreadable(first, 'a drawing');
-    const refs_at = new Map<string, CommentRef[]>();
-    for (const ref of refs) refs_at.set(key(ref.row, ref.col), [...refs_at.get(key(ref.row, ref.col)) ?? [], ref]);
-    const shapes_at = new Map<string, VmlNote[]>();
-    for (const shape of shapes) {
-        shapes_at.set(key(shape.row, shape.col), [...shapes_at.get(key(shape.row, shape.col)) ?? [], shape]);
+    // Any other VML drawing of the worksheet (one a markup-compatibility
+    // wrapper hides, or a header's pictures) must hold no note: a box there
+    // would stay behind.
+    for (const [id, relationship] of internal) {
+        if (!relationship.type.endsWith(VML_DRAWING_RELATIONSHIP_SUFFIX) || id === legacy_ids[0]) continue;
+        const bytes = read_part_bytes(zip, `/${resolve_target(part.path, relationship.target)}`);
+        if (bytes === null) continue;
+        const notes = scan_vml_notes(bytes);
+        if (notes === undefined || notes.length > 0) unreadable(first, 'a drawing');
     }
+    const group = <T extends { readonly row: number; readonly col: number }>(items: readonly T[]) => {
+        const out = new Map<string, T[]>();
+        for (const item of items) {
+            const list = out.get(key(item.row, item.col));
+            if (list === undefined) out.set(key(item.row, item.col), [item]);
+            else list.push(item);
+        }
+        return out;
+    };
+    const refs_at = group(refs);
+    const shapes_at = group(shapes);
+    // The sheet's pixel layout, for the default font the drawing's own boxes
+    // were placed with.
     let geometry: SheetGeometry | undefined;
+    const layout = () => {
+        if (geometry !== undefined) return geometry;
+        const reader = worksheet_geometry_reader(sheet_xml) ?? unreadable(first, 'a worksheet');
+        const samples = shapes.flatMap((shape) => {
+            if (shape.anchor?.valid !== true || shape.style === undefined || vml_bytes === undefined) return [];
+            const left_points = style_left_points(utf8_text(vml_bytes, shape.style.start, shape.style.end));
+            return left_points === undefined ? [] : [{ values: shape.anchor.values, left_points }];
+        });
+        // Boxes no font explains (a writer that placed them its own way)
+        // are moved as laid out for Calibri 11.
+        geometry = reader(inferred_digit_width(reader, samples) ?? 7);
+        return geometry;
+    };
     const comment_edits: { start: number; end: number; text: string }[] = [];
     const vml_edits: { start: number; end: number; text: string }[] = [];
     for (const [origin, destination] of moved) {
         const ref = refs_at.get(origin);
         const shape = shapes_at.get(origin);
         if (ref?.length !== 1) unreadable(origin, 'a notes part');
+        // Excel reads a note whose author is `tc={id}` as the placeholder of
+        // a threaded comment, wherever that comment's own record says it is.
+        if (ref![0].author?.startsWith('tc=')) {
+            refuse(origin, 'is a threaded comment, and Table Viewer can\'t move those yet');
+        }
         if (vml_bytes !== undefined && shape?.length !== 1) unreadable(origin, 'a drawing');
         // A box Excel no longer shows for any note, left on the cell, would
         // become this note's second box.
@@ -855,13 +892,13 @@ function moved_note_parts(
             if (note.visible) unreadable(origin, 'a drawing');
             continue;
         }
-        geometry ??= worksheet_geometry(sheet_xml);
-        const values = moved_anchor(note.anchor.values, geometry, from, to);
+        if (!note.anchor.valid) unreadable(origin, 'a drawing');
+        const values = moved_anchor(note.anchor.values, layout(), from, to);
         const original = utf8_text(vml_bytes, note.anchor.start, note.anchor.end);
         vml_edits.push({ start: note.anchor.start, end: note.anchor.end, text: anchor_text(original, values) });
         if (note.style !== undefined) {
             const style = utf8_text(vml_bytes, note.style.start, note.style.end);
-            vml_edits.push({ ...note.style, text: moved_shape_style(style, values, geometry) });
+            vml_edits.push({ ...note.style, text: moved_shape_style(style, values, layout()) });
         }
     }
     const splice = (bytes: Uint8Array, edits: { start: number; end: number; text: string }[]): Uint8Array => {

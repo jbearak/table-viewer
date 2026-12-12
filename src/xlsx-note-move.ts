@@ -42,16 +42,36 @@ interface Node {
     readonly scope: ReadonlyMap<string, string>;
 }
 
+interface TreeOptions {
+    /**
+     * Whether an element within `max_depth` becomes a node (its descendants
+     * then have no parent node and are dropped too). `tag` decodes its
+     * opening tag. All are kept by default.
+     */
+    readonly keep?: (local: string, namespace: string, depth: number, parent: Node | undefined, tag: () => string) => boolean;
+    /** Record each node's namespace scope (only `legacyDrawing` reading needs it). */
+    readonly scope?: boolean;
+    /**
+     * Read an unclosed `<br>` as empty, as HTML does: Excel writes one in a
+     * VML textbox.
+     */
+    readonly void_br?: boolean;
+}
+
 /**
  * The elements down to `max_depth` (the root is depth 1), every tag paired on
  * a stack so a nested element of the same name never ends its parent early.
  * Comments, CDATA and processing instructions are opaque; tag ends are found
  * quote-aware. Undefined when the tags don't pair.
  */
-function shallow_tree(xml: Uint8Array, max_depth: number): Node | undefined {
+function shallow_tree(xml: Uint8Array, max_depth: number, options: TreeOptions = {}): Node | undefined {
     const ranges = ignorable_ranges(xml, 0, xml.length);
     const stack: { name: string; node?: Node; prefixes: string[] }[] = [];
     const bindings = new Map<string, string[]>();
+    const unbind = (prefixes: readonly string[]) => {
+        for (const prefix of prefixes) bindings.get(prefix)!.pop();
+    };
+    const is_br = (name: string) => options.void_br === true && /^(?:[^:]+:)?br$/i.test(name);
     let root: Node | undefined;
     let position = 0;
     while (position < xml.length) {
@@ -65,9 +85,13 @@ function shallow_tree(xml: Uint8Array, max_depth: number): Node | undefined {
         if (first === 0x2f) {
             const tag_end = find_tag_end(xml, at + 2, xml.length);
             if (tag_end === -1) return undefined;
+            const name = utf8_text(xml, at + 2, tag_end).trim();
+            while (stack.length > 0 && stack[stack.length - 1].name !== name && is_br(stack[stack.length - 1].name)) {
+                unbind(stack.pop()!.prefixes);
+            }
             const frame = stack.pop();
-            if (frame === undefined || frame.name !== utf8_text(xml, at + 2, tag_end).trim()) return undefined;
-            for (const prefix of frame.prefixes) bindings.get(prefix)!.pop();
+            if (frame === undefined || frame.name !== name) return undefined;
+            unbind(frame.prefixes);
             if (frame.node !== undefined) frame.node.inner_end = at;
             position = tag_end + 1;
             continue;
@@ -81,43 +105,46 @@ function shallow_tree(xml: Uint8Array, max_depth: number): Node | undefined {
         const self_closing = is_self_closing(xml, at, tag_end);
         const depth = stack.length + 1;
         const prefixes: string[] = [];
-        if (depth <= max_depth) {
-            const declarations = namespace_declarations(utf8_text(xml, at, tag_end + 1));
-            const add = (prefix: string, uri: string) => {
-                const uris = bindings.get(prefix) ?? [];
-                uris.push(uri);
-                bindings.set(prefix, uris);
-                prefixes.push(prefix);
-            };
-            for (const [prefix, uri] of declarations) add(prefix, uri ?? '');
-        }
         let node: Node | undefined;
         if (depth <= max_depth) {
+            const tag = utf8_text(xml, at, tag_end + 1);
+            for (const [prefix, uri] of namespace_declarations(tag)) {
+                const uris = bindings.get(prefix) ?? [];
+                uris.push(uri ?? '');
+                bindings.set(prefix, uris);
+                prefixes.push(prefix);
+            }
             const colon = name.indexOf(':');
             const uris = bindings.get(colon === -1 ? '' : name.slice(0, colon));
-            node = {
-                local: colon === -1 ? name : name.slice(colon + 1),
-                namespace: uris === undefined || uris.length === 0 ? '' : uris[uris.length - 1],
-                start: at,
-                tag_end,
-                inner_end: tag_end + 1,
-                children: [],
-                scope: new Map([...bindings].flatMap(([prefix, uris]) =>
-                    uris.length === 0 ? [] : [[prefix, uris[uris.length - 1]] as [string, string]])),
-            };
+            const local = colon === -1 ? name : name.slice(colon + 1);
+            const namespace = uris === undefined || uris.length === 0 ? '' : uris[uris.length - 1];
             const parent = stack.length === 0 ? undefined : stack[stack.length - 1].node;
-            if (parent !== undefined) parent.children.push(node);
-            else if (stack.length === 0) {
-                if (root !== undefined) return undefined;
-                root = node;
+            const reachable = stack.length === 0 || parent !== undefined;
+            if (reachable && (options.keep?.(local, namespace, depth, parent, () => tag) ?? true)) {
+                node = {
+                    local,
+                    namespace,
+                    start: at,
+                    tag_end,
+                    inner_end: tag_end + 1,
+                    children: [],
+                    scope: options.scope !== true ? new Map() : new Map([...bindings].flatMap(([prefix, bound]) =>
+                        bound.length === 0 ? [] : [[prefix, bound[bound.length - 1]] as [string, string]])),
+                };
+                if (parent !== undefined) parent.children.push(node);
+                else {
+                    if (root !== undefined) return undefined;
+                    root = node;
+                }
             }
         }
         if (self_closing) {
-            for (const prefix of prefixes) bindings.get(prefix)!.pop();
+            unbind(prefixes);
             continue;
         }
         stack.push({ name, ...(node === undefined ? {} : { node }), prefixes });
     }
+    while (stack.length > 0 && is_br(stack[stack.length - 1].name)) stack.pop();
     return stack.length === 0 ? root : undefined;
 }
 
@@ -142,6 +169,8 @@ export interface CommentRef {
     /** The byte span of the `ref` attribute's value. */
     readonly value_start: number;
     readonly value_end: number;
+    /** The author its `authorId` names, when there is one. */
+    readonly author?: string;
 }
 
 /**
@@ -152,6 +181,14 @@ export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
     const root = shallow_tree(xml, 3);
     if (root === undefined || root.local !== 'comments' || !SPREADSHEETML.has(root.namespace)) return undefined;
     const out: CommentRef[] = [];
+    const authors: string[] = [];
+    for (const list of root.children) {
+        if (list.local !== 'authors' || !SPREADSHEETML.has(list.namespace)) continue;
+        for (const author of list.children) {
+            if (author.local !== 'author' || !SPREADSHEETML.has(author.namespace)) continue;
+            authors.push(decode_xml(utf8_text(xml, author.tag_end + 1, author.inner_end)));
+        }
+    }
     for (const list of root.children) {
         if (list.local !== 'commentList' || !SPREADSHEETML.has(list.namespace)) continue;
         for (const comment of list.children) {
@@ -162,7 +199,14 @@ export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
             if (value === undefined || cell === undefined) return undefined;
             const prefix = Buffer.byteLength(tag.slice(0, value.start), 'utf8');
             const length = Buffer.byteLength(tag.slice(value.start, value.end), 'utf8');
-            out.push({ ...cell, value_start: comment.start + prefix, value_end: comment.start + prefix + length });
+            const author_id = Number(get_attr(tag, 'authorId') ?? NaN);
+            const author = Number.isInteger(author_id) ? authors[author_id] : undefined;
+            out.push({
+                ...cell,
+                value_start: comment.start + prefix,
+                value_end: comment.start + prefix + length,
+                ...(author === undefined ? {} : { author }),
+            });
         }
     }
     return out;
@@ -175,7 +219,7 @@ export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
  * tags don't pair or an id can't be read.
  */
 export function worksheet_legacy_drawing_ids(xml: Uint8Array): string[] | undefined {
-    const root = shallow_tree(xml, 2);
+    const root = shallow_tree(xml, 2, { scope: true });
     if (root === undefined || root.local !== 'worksheet' || !SPREADSHEETML.has(root.namespace)) return undefined;
     const ids: string[] = [];
     for (const child of root.children) {
@@ -230,7 +274,13 @@ export interface VmlNote {
     readonly row_span: { readonly start: number; readonly end: number };
     readonly col_span: { readonly start: number; readonly end: number };
     /** The `Anchor` content's span and its eight integers, when present. */
-    readonly anchor?: { readonly start: number; readonly end: number; readonly values: readonly number[] };
+    readonly anchor?: {
+        readonly start: number;
+        readonly end: number;
+        readonly values: readonly number[];
+        /** Whether the box is one this module can move (see {@link scan_vml_notes}). */
+        readonly valid: boolean;
+    };
     /** Shown all the time (`x:Visible`), not only on hover. */
     readonly visible: boolean;
     /** The span of the shape's `style` attribute value, which repeats the box's place. */
@@ -244,7 +294,7 @@ export interface VmlNote {
  * Other shapes (buttons, the shape type, the layout) are skipped.
  */
 export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
-    const root = shallow_tree(xml, 4);
+    const root = shallow_tree(xml, 4, { void_br: true });
     if (root === undefined) return undefined;
     const out: VmlNote[] = [];
     for (const shape of root.children) {
@@ -270,8 +320,15 @@ export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
             const start = anchors[0].tag_end + 1;
             const end = anchors[0].inner_end;
             const values = utf8_text(xml, start, end).split(',').map((part: string) => part.trim());
-            if (values.length !== 8 || values.some((value: string) => !/^\d+$/.test(value))) return undefined;
-            anchor = { start, end, values: values.map(Number) };
+            if (values.length !== 8 || values.some((value: string) => !/^\d{1,7}$/.test(value))) return undefined;
+            const numbers = values.map(Number);
+            const [left_col, left_off, top_row, top_off, right_col, right_off, bottom_row, bottom_off] = numbers;
+            // A box inside the sheet, its right and bottom edges not before
+            // its left and top: anything else Excel never writes.
+            const valid = right_col <= LAST_COLUMN && bottom_row <= LAST_ROW
+                && (left_col < right_col || (left_col === right_col && left_off <= right_off))
+                && (top_row < bottom_row || (top_row === bottom_row && top_off <= bottom_off));
+            anchor = { start, end, values: numbers, valid };
         }
         const shape_tag = open_tag(xml, shape);
         const style_value = attribute_value_span(shape_tag, 'style');
@@ -316,93 +373,65 @@ function number_attr(tag: string, name: string, fallback: number): number {
     return value === null || value === undefined || value.trim() === '' ? fallback : Number(value);
 }
 
-function width_pixels(characters: number): number {
-    return Math.trunc(((256 * characters + Math.trunc(128 / MAX_DIGIT_WIDTH)) / 256) * MAX_DIGIT_WIDTH);
-}
-
-/** `name` as ASCII bytes, for comparing a tag's local name in place. */
-const ascii = (name: string) => Uint8Array.from(name, (char) => char.charCodeAt(0));
-const SHEET_FORMAT = ascii('sheetFormatPr');
-const COL = ascii('col');
-const ROW = ascii('row');
 
 /**
- * The opening tags the geometry reads: the first `<sheetFormatPr>`, every
- * `<col>` and every `<row>`, outside comments, CDATA and processing
- * instructions. Scans bytes and decodes only those tags, so a worksheet too
- * large to hold as one string still reads.
+ * The opening tags the geometry reads, where SpreadsheetML places them: the
+ * worksheet's `<sheetFormatPr>`, each `<cols>`' `<col>`, and each
+ * `<sheetData>` `<row>` with its own height or hidden. Undefined when the
+ * worksheet's tags don't pair.
  */
-function geometry_tags(xml: Uint8Array): { format?: string; cols: string[]; rows: string[] } {
-    const ranges = ignorable_ranges(xml, 0, xml.length);
+function geometry_tags(xml: Uint8Array): { format?: string; cols: string[]; rows: string[] } | undefined {
     const out: { format?: string; cols: string[]; rows: string[] } = { cols: [], rows: [] };
-    const is = (start: number, end: number, name: Uint8Array) => {
-        if (end - start !== name.length) return false;
-        for (let index = 0; index < name.length; index += 1) if (xml[start + index] !== name[index]) return false;
-        return true;
-    };
-    let position = 0;
-    while (position < xml.length) {
-        const at = indexOf_live(xml, '<', position, ranges, xml.length);
-        if (at === -1) break;
-        position = at + 1;
-        let name_end = at + 1;
-        let local = at + 1;
-        while (name_end < xml.length && !is_tag_boundary(xml[name_end])) {
-            if (xml[name_end] === 0x3a) local = name_end + 1;
-            name_end += 1;
-        }
-        const list = is(local, name_end, COL) ? out.cols
-            : is(local, name_end, ROW) ? out.rows
-                : out.format === undefined && is(local, name_end, SHEET_FORMAT) ? undefined
-                    : null;
-        if (list === null) continue;
-        const tag_end = find_tag_end(xml, name_end, xml.length);
-        if (tag_end === -1) break;
-        const tag = utf8_text(xml, at, tag_end + 1);
-        if (list === undefined) out.format = tag;
-        else list.push(tag);
-        position = tag_end + 1;
-    }
-    return out;
+    const root = shallow_tree(xml, 3, {
+        keep: (local, namespace, depth, parent, tag) => {
+            if (!SPREADSHEETML.has(namespace)) return false;
+            if (depth === 1) return local === 'worksheet';
+            if (depth === 2) {
+                if (local === 'sheetFormatPr' && out.format === undefined) out.format = tag();
+                return local === 'cols' || local === 'sheetData';
+            }
+            if (parent?.local === 'cols' && local === 'col') out.cols.push(tag());
+            else if (parent?.local === 'sheetData' && local === 'row') {
+                const text = tag();
+                if (/\s(?:ht|hidden)\s*=/.test(text)) out.rows.push(text);
+            }
+            return false;
+        },
+    });
+    return root === undefined ? undefined : out;
 }
 
 /**
  * The sheet's geometry from `<sheetFormatPr>`, `<cols>` and each `<row ht>`
- * (hidden columns and rows are zero wide). Sparse: work grows with the
- * number of `<col>` and custom-height `<row>` elements, not the sheet size.
+ * (hidden columns and rows are zero wide), for a default font whose widest
+ * digit is `digit_width` pixels (7 for Calibri 11). Undefined when the
+ * worksheet can't be read. Sparse: work grows with the number of `<col>` and
+ * custom-height `<row>` elements, not the sheet size.
  */
-export function worksheet_geometry(xml: Uint8Array): SheetGeometry {
+export function worksheet_geometry_reader(xml: Uint8Array): ((digit_width: number) => SheetGeometry) | undefined {
     const tags = geometry_tags(xml);
+    if (tags === undefined) return undefined;
     const format = tags.format ?? '';
     const default_width = number_attr(format, 'defaultColWidth', NaN);
     const base_width = number_attr(format, 'baseColWidth', 8);
-    const default_column = Number.isFinite(default_width) && default_width >= 0
-        ? width_pixels(default_width)
-        // Excel pads the base width in digits by five pixels and rounds up
-        // to a multiple of eight: 8 digits make the default 64 pixels.
-        : Number.isFinite(base_width) && base_width >= 0
-            ? Math.ceil((Math.trunc(base_width * MAX_DIGIT_WIDTH) + 5) / 8) * 8
-            : 64;
     const default_height_points = number_attr(format, 'defaultRowHeight', 15);
     const point_pixels = (points: number) => Math.round((points * 96) / 72);
     const default_row = Number.isFinite(default_height_points) && default_height_points >= 0
         ? point_pixels(default_height_points) : 20;
-
-    // Columns: one width per column, 16,384 of them at most.
-    const widths = new Float64Array(LAST_COLUMN + 1).fill(default_column);
-    for (const tag of tags.cols) {
+    const columns = tags.cols.flatMap((tag) => {
         const min = number_attr(tag, 'min', NaN);
         const max = number_attr(tag, 'max', NaN);
-        if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) continue;
-        const hidden = /^(1|true)$/.test(get_attr(tag, 'hidden') ?? '');
-        const width = number_attr(tag, 'width', NaN);
-        const pixels = hidden ? 0 : Number.isFinite(width) && width >= 0 ? width_pixels(width) : default_column;
-        widths.fill(pixels, min - 1, Math.min(max, LAST_COLUMN + 1));
-    }
-    const column_edges = new Float64Array(LAST_COLUMN + 2);
-    for (let col = 0; col <= LAST_COLUMN; col += 1) column_edges[col + 1] = column_edges[col] + widths[col];
+        if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) return [];
+        return [{
+            min,
+            max: Math.min(max, LAST_COLUMN + 1),
+            hidden: /^(1|true)$/.test(get_attr(tag, 'hidden') ?? ''),
+            width: number_attr(tag, 'width', NaN),
+        }];
+    });
 
-    // Rows: only those with their own height or hidden, sorted.
+    // Rows: only those with their own height or hidden, sorted. Row heights
+    // are in points, whatever the font.
     const custom: { row: number; height: number }[] = [];
     for (const tag of tags.rows) {
         const r = number_attr(tag, 'r', NaN);
@@ -432,33 +461,61 @@ export function worksheet_geometry(xml: Uint8Array): SheetGeometry {
     };
     const row_y = (row: number) => row * default_row + extra[before(row)];
     const height_of = (row: number) => row_y(row + 1) - row_y(row);
-    return {
-        column_x: (col) => column_edges[Math.max(0, Math.min(col, LAST_COLUMN + 1))],
-        row_y: (row) => row_y(Math.max(0, Math.min(row, LAST_ROW + 1))),
-        column_at: (x) => {
-            let low = 0;
-            for (let high = LAST_COLUMN; low < high;) {
-                const middle = (low + high + 1) >>> 1;
-                if (column_edges[middle] <= x) low = middle;
-                else high = middle - 1;
-            }
-            // A zero-width column holds no pixel: skip to the next with width.
-            while (low < LAST_COLUMN && widths[low] === 0) low += 1;
-            return { col: low, offset: Math.max(0, Math.min(x - column_edges[low], Math.max(0, widths[low] - 1))) };
-        },
-        row_at: (y) => {
-            let low = 0;
-            for (let high = LAST_ROW; low < high;) {
-                const middle = Math.floor((low + high + 1) / 2);
-                if (row_y(middle) <= y) low = middle;
-                else high = middle - 1;
-            }
-            while (low < LAST_ROW && height_of(low) === 0) low += 1;
-            return { row: low, offset: Math.max(0, Math.min(y - row_y(low), Math.max(0, height_of(low) - 1))) };
-        },
-        width: column_edges[LAST_COLUMN + 1],
-        height: row_y(LAST_ROW + 1),
+    const row_at = (y: number) => {
+        let low = 0;
+        for (let high = LAST_ROW; low < high;) {
+            const middle = Math.floor((low + high + 1) / 2);
+            if (row_y(middle) <= y) low = middle;
+            else high = middle - 1;
+        }
+        while (low < LAST_ROW && height_of(low) === 0) low += 1;
+        return { row: low, offset: Math.max(0, Math.min(y - row_y(low), Math.max(0, height_of(low) - 1))) };
     };
+
+    return (digit_width) => {
+        const width_pixels = (characters: number) =>
+            Math.trunc(((256 * characters + Math.trunc(128 / digit_width)) / 256) * digit_width);
+        const default_column = Number.isFinite(default_width) && default_width >= 0
+            ? width_pixels(default_width)
+            // Excel pads the base width in digits by five pixels and rounds
+            // up to a multiple of eight: 8 Calibri 11 digits make 64 pixels.
+            : Number.isFinite(base_width) && base_width >= 0
+                ? Math.ceil((Math.trunc(base_width * digit_width) + 5) / 8) * 8
+                : 64;
+        // Columns: one width per column, 16,384 of them at most.
+        const widths = new Float64Array(LAST_COLUMN + 1).fill(default_column);
+        for (const { min, max, hidden, width } of columns) {
+            const pixels = hidden ? 0 : Number.isFinite(width) && width >= 0 ? width_pixels(width) : default_column;
+            widths.fill(pixels, min - 1, max);
+        }
+        const column_edges = new Float64Array(LAST_COLUMN + 2);
+        for (let col = 0; col <= LAST_COLUMN; col += 1) column_edges[col + 1] = column_edges[col] + widths[col];
+        return {
+            column_x: (col) => column_edges[Math.max(0, Math.min(col, LAST_COLUMN + 1))],
+            row_y: (row) => row_y(Math.max(0, Math.min(row, LAST_ROW + 1))),
+            column_at: (x) => {
+                let low = 0;
+                for (let high = LAST_COLUMN; low < high;) {
+                    const middle = (low + high + 1) >>> 1;
+                    if (column_edges[middle] <= x) low = middle;
+                    else high = middle - 1;
+                }
+                // A zero-width column holds no pixel: skip to the next with width.
+                while (low < LAST_COLUMN && widths[low] === 0) low += 1;
+                return { col: low, offset: Math.max(0, Math.min(x - column_edges[low], Math.max(0, widths[low] - 1))) };
+            },
+            row_at,
+            width: column_edges[LAST_COLUMN + 1],
+            height: row_y(LAST_ROW + 1),
+        };
+    };
+}
+
+/** {@link worksheet_geometry_reader} for one digit width; throws when unreadable. */
+export function worksheet_geometry(xml: Uint8Array, digit_width = MAX_DIGIT_WIDTH): SheetGeometry {
+    const reader = worksheet_geometry_reader(xml);
+    if (reader === undefined) throw new Error('The worksheet could not be read');
+    return reader(digit_width);
 }
 
 /**
@@ -487,6 +544,31 @@ export function moved_anchor(
     const end_x = geometry.column_at(Math.max(0, x) + width);
     const end_y = geometry.row_at(Math.max(0, y) + height);
     return [start_x.col, start_x.offset, start_y.row, start_y.offset, end_x.col, end_x.offset, end_y.row, end_y.offset];
+}
+
+/**
+ * The default font's widest digit in pixels, read from where the drawing's
+ * own boxes sit: each box's `margin-left` in points and its `Anchor` name the
+ * same pixel only for the font Excel laid the sheet out with. 7 (Calibri 11)
+ * when it agrees with every box or no box says; undefined when no width does.
+ */
+export function inferred_digit_width(
+    geometry_for: (digit_width: number) => SheetGeometry,
+    samples: readonly { readonly values: readonly number[]; readonly left_points: number }[],
+): number | undefined {
+    if (samples.length === 0) return MAX_DIGIT_WIDTH;
+    for (const digit_width of [MAX_DIGIT_WIDTH, ...Array.from({ length: 63 }, (_, index) => index + 1)]) {
+        const geometry = geometry_for(digit_width);
+        if (samples.every(({ values, left_points }) =>
+            Math.abs(geometry.column_x(values[0]) + values[1] - (left_points * 4) / 3) < 0.5)) return digit_width;
+    }
+    return undefined;
+}
+
+/** A Note shape's `margin-left` in points, when its style gives one. */
+export function style_left_points(style: string): number | undefined {
+    const match = /(?:^|;)\s*margin-left\s*:\s*(-?[0-9.]+)\s*pt/i.exec(style);
+    return match === null ? undefined : Number(match[1]);
 }
 
 /**
