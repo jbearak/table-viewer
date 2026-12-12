@@ -763,6 +763,15 @@ describe('parts not encoded as UTF-8', () => {
         };
         time(400);
         expect(time(800)).toBeLessThan(250);
+        // Brackets don't count as nesting, nor hide it.
+        const bracketed = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` }],
+            definedNames: `<definedName name="Cols">${'T[a(b]+'.repeat(70)}S!$A$1</definedName>`,
+        });
+        expect(part_text(write_xlsx_workbook_cell_edits(bracketed, [{
+            sheetIndex: 0,
+            edits: [{ row: 0, col: 0, value: '' }, { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } }],
+        }]), '/xl/workbook.xml')).toContain(`${'T[a(b]+'.repeat(70)}S!$B$1`);
         // Past the limit, a name the cut would change is refused, as before.
         const deep = build_fixture_xlsx({
             sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` }],

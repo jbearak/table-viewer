@@ -2093,9 +2093,12 @@ export function write_xlsx_workbook_cell_edits(
         // Every array formula's output range, by its anchor: what reads one
         // of those cells depends on the array, which the graph doesn't know.
         const arrays = new Map<string, NonNullable<ReturnType<typeof parse_cell_area>>>();
+        // Every formula cell, for when the walk below runs out of budget.
+        const formula_cells: Address[] = [];
         const dependency_sheets = parts.map((_part, sheet_index) => {
             const xml = read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save');
             for (const cell of worksheet_formula_cell_texts(worksheet_scan_input(xml), sheet_index, sheet_names, reader_budget)) {
+                formula_cells.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
                 const area = cell.arrayRef === undefined ? undefined : parse_cell_area(cell.arrayRef);
                 if (area !== undefined) arrays.set(`${sheet_index}:${cell.row}:${cell.col}`, area);
                 // `INDIRECT` can name a defined name in text, so it may read one.
@@ -2114,8 +2117,12 @@ export function write_xlsx_workbook_cell_edits(
         if (readers.length > 0) {
             const graph = compile_workbook_formula_graph(dependency_sheets);
             const invalidated = new Set<string>();
-            const found: Address[] = [];
+            const found = new Map<number, Address[]>();
             let seeded = 0;
+            // Each round walks the graph afresh, so the cells walked are
+            // budgeted; past it, every formula's cache is dropped instead.
+            let walked = 0;
+            let exhausted = false;
             // An invalidated array formula invalidates the cells it fills, and
             // so what reads them: repeat until no new array is reached. Each
             // array's range is seeded once, within one budget for the Save.
@@ -2138,12 +2145,19 @@ export function write_xlsx_workbook_cell_edits(
                 const key = `${cell.sheetIndex}:${cell.row}:${cell.column}`;
                 if (invalidated.has(key)) return false;
                 invalidated.add(key);
-                found.push(cell);
+                const sheet = found.get(cell.sheetIndex) ?? [];
+                sheet.push(cell);
+                found.set(cell.sheetIndex, sheet);
                 return true;
             };
             readers.forEach(record);
             for (let batch = [...readers, ...fills(readers)]; batch.length > 0;) {
                 const impact = graph.invalidatedBy(batch);
+                walked += impact.size;
+                if (walked > MAX_ARRAY_INVALIDATION_WALK) {
+                    exhausted = true;
+                    break;
+                }
                 const reached: Address[] = [];
                 for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
                     for (const cell of impact.forSheet(sheet_index).cells()) {
@@ -2153,11 +2167,10 @@ export function write_xlsx_workbook_cell_edits(
                 }
                 batch = fills(reached);
             }
-            for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
-                const cells = found.filter((cell) => cell.sheetIndex === sheet_index);
-                if (cells.length === 0) continue;
+            if (exhausted) formula_cells.forEach(record);
+            for (const [sheet_index, cells] of found) {
                 const sheet = formula_invalidations_by_sheet.get(sheet_index) ?? [];
-                sheet.push(...cells);
+                for (const cell of cells) sheet.push(cell);
                 formula_invalidations_by_sheet.set(sheet_index, sheet);
             }
         }
@@ -2304,6 +2317,9 @@ export function write_xlsx_workbook_cell_edits(
 
 /** The most array-range cells one Save seeds as changed because their formula reads a moved name. */
 const MAX_ARRAY_SEED_CELLS = 1_048_576;
+
+/** How many cells the repeated walks through arrays may visit before every formula cache is dropped instead. */
+const MAX_ARRAY_INVALIDATION_WALK = 4 * 1_048_576;
 
 /** `A1:C3` (or `B2`) as 0-based bounds, or undefined. */
 function parse_cell_area(ref: string): { first_row: number; last_row: number; first_col: number; last_col: number } | undefined {

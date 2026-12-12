@@ -2238,12 +2238,13 @@ function metadata_area_shift(
 /** Excel's limit on nested levels in one formula. */
 const MAX_EXCEL_NESTING = 64;
 
-/** Whether parentheses outside strings and quoted names nest deeper than `limit`. */
+/** Whether parentheses outside strings, quoted names and brackets nest deeper than `limit`. */
 function parenthesis_depth_exceeds(formula: string, limit: number): boolean {
     let depth = 0;
     for (let index = 0; index < formula.length;) {
         const char = formula[index];
-        if (char === '"' || char === "'") {
+        // Strings, quoted names and bracketed spans, as the lexer skips them.
+        if (char === '"' || char === "'" || char === '[') {
             index = opaque_span_end_at(formula, index) ?? formula.length;
             continue;
         }
