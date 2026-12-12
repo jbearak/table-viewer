@@ -123,6 +123,11 @@ describe('legacy note readers', () => {
         const hidden = worksheet_layout(SHEET(
             '<cols><col min="4" max="4" hidden="1"/><col min="5" max="5" width="2.7109375" customWidth="1"/></cols><sheetData/>'))!;
         expect(moved_note_box([1, 40, 0, 2, 3, 15, 3, 16], hidden, 7, { row: 0, col: 0 }, { row: 0, col: 3 })).toBeUndefined();
+        // Moved down only, a right offset already past its column is left
+        // as written.
+        expect(moved_note_box([0, 15, 0, 10, 0, 90, 4, 4], worksheet_layout(SHEET('<sheetData/>'))!, 7, { row: 0, col: 0 }, { row: 3, col: 0 }))
+            .toEqual({ values: [0, 15, 3, 10, 0, 90, 7, 4], dx: 0, dy: 60 });
+        expect(moved_shape_style('margin-left:0.00000000001pt', 0.0000000001, 0)).toBe('margin-left:0.0000000001pt');
         // Margins move by the box's own shift, whatever convention they had.
         expect(moved_shape_style('position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:96pt', 64, 20))
             .toBe('position:absolute;margin-left:107.25pt;margin-top:16.5pt;width:96pt');
@@ -156,6 +161,8 @@ describe('legacy note readers', () => {
         // Sizes that aren't numbers within Excel's limits lay out nothing.
         expect(worksheet_layout(SHEET('<cols><col min="1" max="1" width="1e309"/></cols><sheetData/>'))).toBeUndefined();
         expect(worksheet_layout(SHEET('<sheetData><row r="1" ht="410"/></sheetData>'))).toBeUndefined();
+        expect(worksheet_layout(SHEET('<cols><col min="1" max="1" width=""/></cols><sheetData/>'))).toBeUndefined();
+        expect(worksheet_layout(SHEET('<cols><col min="1" max="1" width="0x10"/></cols><sheetData/>'))).toBeUndefined();
     });
 });
 

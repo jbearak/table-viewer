@@ -365,8 +365,9 @@ const MAX_DIGIT_WIDTH = 7;
 function number_attr(tag: string, name: string, fallback: number): number {
     const value = get_attr(tag, name);
     if (value === null || value === undefined) return fallback;
-    const number = value.trim() === '' ? NaN : Number(value);
-    // Present, it must be a number: `1e309` or `abc` lays out nothing.
+    // Present, it must be a decimal number: blank, `0x10`, `1e309` or `abc`
+    // lays out nothing.
+    const number = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?\s*$/i.test(value) ? Number(value) : NaN;
     if (!Number.isFinite(number)) throw new UnreadableNumber();
     return number;
 }
@@ -723,10 +724,11 @@ export function moved_note_box(
     // In pixels, where the sizes are known: no offset past its shown cell,
     // and the box not inside out. (A hidden cell's offset has no pixels: it
     // stays as the source had it.)
+    // Only a moved axis is checked: one left as written stays as written.
     const within = (offset: number, size: number) => size === 0 || offset <= size;
-    if (!within(out[3], row_height(out[2])) || !within(out[7], row_height(out[6]))
-        || rows_geometry.row_y(out[2]) + out[3] > rows_geometry.row_y(out[6]) + out[7]) return undefined;
-    if (digit_width !== undefined) {
+    if (rows !== 0 && (!within(out[3], row_height(out[2])) || !within(out[7], row_height(out[6]))
+        || rows_geometry.row_y(out[2]) + out[3] > rows_geometry.row_y(out[6]) + out[7])) return undefined;
+    if (columns !== 0 && digit_width !== undefined) {
         const geometry = layout.geometry(digit_width);
         const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
         if (!within(out[1], width_of(out[0])) || !within(out[5], width_of(out[4]))
@@ -792,7 +794,9 @@ export function moved_shape_style(style: string, dx: number | undefined, dy: num
         }
         const next = Number(parsed[1]) + pixels * unit;
         if (!Number.isFinite(next)) readable = false;
-        return `${lead}${space}${name}${colon}${Number(next.toFixed(10))}${parsed[2]}${parsed[3] || 'px'}${parsed[4]}`;
+        // Ten decimals, never an exponent: well past any unit's precision.
+        const digits = next.toFixed(10).replace(/\.?0+$/, '').replace(/^-0$/, '0');
+        return `${lead}${space}${name}${colon}${digits}${parsed[2]}${parsed[3] || 'px'}${parsed[4]}`;
     });
     return readable ? moved : undefined;
 }
