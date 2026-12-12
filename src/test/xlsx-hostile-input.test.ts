@@ -665,7 +665,7 @@ describe('parts not encoded as UTF-8', () => {
                 { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
                 { name: 'T', body: '<sheetData><row r="1">'
                     + `${cell('A1', { f: 'NamedTotal*2', v: 20 })}${cell('B1', { f: 'A1+1', v: 21 })}${cell('C1', { f: '1+1', v: 2 })}`
-                    + `${cell('D1', { f: 'Via', v: 10 })}</row></sheetData>` },
+                    + `${cell('D1', { f: 'Via', v: 10 })}${cell('E1', { f: 'INDIRECT("NamedTotal")', v: 10 })}</row></sheetData>` },
             ],
             definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>'
                 + '<definedName name="Via">NamedTotal</definedName>',
@@ -682,6 +682,7 @@ describe('parts not encoded as UTF-8', () => {
         expect(t).toContain('<c r="A1"><f>NamedTotal*2</f></c>');
         expect(t).toContain('<c r="B1"><f>A1+1</f></c>');
         expect(t).toContain('<c r="D1"><f>Via</f></c>');
+        expect(t).toContain('<c r="E1"><f>INDIRECT("NamedTotal")</f></c>');
         expect(t).toContain('<c r="C1"><f>1+1</f><v>2</v></c>');
     });
 

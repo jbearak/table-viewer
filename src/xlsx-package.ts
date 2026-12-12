@@ -1717,7 +1717,10 @@ export function write_xlsx_workbook_cell_edits(
         // adds next), with the cells they name. Each is a formula outside any
         // cell, so it is retargeted here; see `retarget_moved_metadata_formula`
         // for which of its references move.
-        const metadata_moves = compile_metadata_move_index(sheet_names, moves);
+        // Indexed (one entry per moved cell) only once some name or table
+        // formula is there to move.
+        let metadata_index: ReturnType<typeof compile_metadata_move_index> | undefined;
+        const metadata_moves = () => metadata_index ??= compile_metadata_move_index(sheet_names, moves);
         const assert_metadata_length = (text: string, what: string): void => {
             if (text.length <= MAX_XLSX_FORMULA_CHARACTERS) return;
             throw new Error(
@@ -1756,8 +1759,8 @@ export function write_xlsx_workbook_cell_edits(
                     // A totals row formula is its cell's formula: it moves
                     // exactly as that cell's copy of it does.
                     const next = kind === 'totals'
-                        ? metadata_moves.retargetCellFormula(text, sheet_index)
-                        : retarget_moved_metadata_formula(text, sheet_index, metadata_moves, 'rows-absolute', {
+                        ? retarget_formula(text, sheet_index)
+                        : retarget_moved_metadata_formula(text, sheet_index, metadata_moves(), 'rows-absolute', {
                             patternRows: data_rows,
                             onStranded: stranded,
                         });
@@ -1767,7 +1770,7 @@ export function write_xlsx_workbook_cell_edits(
                 // A formula the table keeps somewhere the rewrite doesn't read
                 // can't be moved; refuse only when it names a moved cell.
                 if (result.formulas !== table.formulas.length && table.formulas.some((formula) =>
-                    metadata_moves.retargetCellFormula(formula, sheet_index) !== formula)) {
+                    retarget_formula(formula, sheet_index) !== formula)) {
                     throw new Error(
                         `Can't save this cut: the formula of ${what} refers to cells it moves, `
                         + 'and Table Viewer can\'t read where the table keeps it. Undo the cut, or move the cells in Excel.',
@@ -1807,7 +1810,7 @@ export function write_xlsx_workbook_cell_edits(
                 ? workbook_sheets[Number(name.localSheetId)]?.name
                 : undefined;
             const scope = local === undefined ? -1 : find_sheet_index(sheet_names, local);
-            const next = retarget_moved_metadata_formula(name.text, scope, metadata_moves, 'absolute', {
+            const next = retarget_moved_metadata_formula(name.text, scope, metadata_moves(), 'absolute', {
                 onStranded: () => {
                     throw new Error(
                         `Can't save this cut: the defined name "${name.name}" refers to cells it moves through a relative `
@@ -2063,7 +2066,9 @@ export function write_xlsx_workbook_cell_edits(
         const dependency_sheets = parts.map((_part, sheet_index) => {
             const xml = read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save');
             for (const cell of worksheet_formula_cell_texts(worksheet_scan_input(xml), sheet_index, sheet_names, formula_budget)) {
-                if ([...formula_targets(cell.text).identifiers].some((identifier) => reading.has(identifier))) {
+                // `INDIRECT` can name a defined name in text, so it may read one.
+                const { identifiers } = formula_targets(cell.text);
+                if (identifiers.has('indirect') || [...identifiers].some((identifier) => reading.has(identifier))) {
                     readers.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
                 }
             }

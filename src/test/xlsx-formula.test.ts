@@ -820,6 +820,10 @@ describe('retarget_moved_metadata_formula', () => {
         for (const text of ['=[1]S!$A$1', '=[1]S!A1:B2', "='[Book.xlsx]S'!$A$1", '=Table1[Name]+[@Age]']) {
             expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(text);
         }
+        // Past a structured reference, a cell reference still moves.
+        for (const [text, moved] of [['=Table1[a]+A1', '=Table1[a]+H8'], ["=T[[#This Row],[x ']y]]+A1", "=T[[#This Row],[x ']y]]+H8"]]) {
+            expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(moved);
+        }
         // A range moves only when its whole area moved.
         const column = compile_metadata_move_index(sheets, [
             move([0, 0], [0, 3]), move([1, 0], [1, 3]), move([2, 0], [2, 3]),
