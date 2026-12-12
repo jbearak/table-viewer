@@ -167,6 +167,7 @@ describe('legacy note readers', () => {
         // Missing Column, unpaired tags: unreadable. A bad Anchor makes only
         // that note's box unmovable.
         expect(scan_vml_notes(vml(note('<x:Row>1</x:Row>')))).toBeUndefined();
+        expect(scan_vml_notes(vml(note('<x:Row><x:Bad>1</x:Bad></x:Row><x:Column>2</x:Column>')))).toBeUndefined();
         expect(scan_vml_notes(vml(note('<x:Row>1</x:Row><x:Column>2</x:Column><x:Anchor>1, 2</x:Anchor>')))![0].anchor!.valid).toBe(false);
         expect(scan_vml_notes(vml(`${note('<x:Row>1</x:Row><x:Column>2</x:Column>')}<v:shape>`))).toBeUndefined();
         // A shape or ClientData in another namespace is no note, and a fake

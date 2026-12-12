@@ -685,10 +685,10 @@ const VML_DRAWING_RELATIONSHIP_SUFFIX = '/relationships/vmlDrawing';
  */
 function worksheet_part_sources(
     zip: ZipPackage,
-    parts: readonly { readonly path: string; readonly name: string }[],
+    parts: readonly { readonly path: string }[],
 ) {
     const sources = new Map<string, string[]>();
-    const annotations: { name: string; comments: string[]; threads: string[] }[] = [];
+    const annotations: { comments: string[]; threads: string[] }[] = [];
     const indexed = new Set<string>();
     let has_threads = false;
     for (const part of parts) {
@@ -725,7 +725,7 @@ function worksheet_part_sources(
             else list.push(part.path);
         }
         if (threads.length) has_threads = true;
-        if (comments.length || threads.length) annotations.push({ name: part.name, comments, threads });
+        if (comments.length || threads.length) annotations.push({ comments, threads });
     }
     return { sources, annotations, has_threads };
 }
@@ -822,7 +822,7 @@ function annotation_reader<T>(zip: ZipPackage, scan: (bytes: Uint8Array) => T[] 
 
 /** Cache annotation scans for one Save. Only moving a tc= author needs
  * other worksheets' comment records. Plain notes only need their links. */
-function note_move_reader(zip: ZipPackage, parts: readonly { path: string; name: string }[]) {
+function note_move_reader(zip: ZipPackage, parts: readonly { path: string }[]) {
     const comments = annotation_reader(zip, scan_comment_refs);
     const threads = annotation_reader(zip, scan_threaded_comments);
     const drawings = annotation_reader(zip, (bytes) => scan_vml_notes(bytes, true));
@@ -860,7 +860,9 @@ function note_move_reader(zip: ZipPackage, parts: readonly { path: string; name:
             }
             const markers = new Set<string>();
             for (const path of sheet.comments) {
-                for (const ref of comments.required(path, sheet.name).records) {
+                const file = comments.read(path);
+                if (file instanceof Error) continue;
+                for (const ref of file.records) {
                     if (ref.thread) {
                         if (markers.has(ref.thread)) copies.add(ref.thread);
                         markers.add(ref.thread);
@@ -1016,10 +1018,10 @@ function moved_note_parts(
         const destination = path[path.length - 1];
         if (destination !== origin) moved.set(origin, destination);
     }
-    if (paths.size === 0) return [];
+    if (moved.size === 0) return [];
     const unreadable = (origin: string, what: string): never =>
         refuse(origin, `is kept in ${what} Table Viewer can't read`);
-    const first = (moved.size ? moved : paths).keys().next().value as string;
+    const first = moved.keys().next().value as string;
     // Excel draws each note's box from the worksheet's VML drawing; a notes
     // part with no drawing has only its refs to move.
     const legacy_ids = worksheet_legacy_drawing_ids(sheet_xml) ?? unreadable(first, 'a worksheet');
@@ -1045,7 +1047,8 @@ function moved_note_parts(
     }
     // An orphan box stays put. A box paired with a note travels with
     // that note, whose occupancy was already checked gesture by gesture.
-    for (const [origin, path] of paths) {
+    for (const origin of moved.keys()) {
+        const path = paths.get(origin)!;
         for (let hop = 1; hop < path.length; hop++) {
             const cell = path[hop];
             if (shapes_at.has(cell) && !refs_at.has(cell)) {
@@ -1053,7 +1056,6 @@ function moved_note_parts(
             }
         }
     }
-    if (moved.size === 0) return [];
     for (const origin of moved.keys()) {
         const problem = unresolved.get(origin);
         if (problem) refuse(origin, `can't move because ${problem}`);
@@ -1180,11 +1182,15 @@ function moved_note_parts(
     // One ordered pass per changed part, even for a block of many threads.
     for (const { path, bytes, records } of changed) {
         const edits = [];
-        for (const { parent, id, ref } of records) {
+        for (const { parent, id, ref, insert_ref_at } of records) {
             const root = parent ?? id;
             const target = root && destinations.get(root);
             if (!target) continue;
             const { origin, text } = target;
+            if (insert_ref_at !== undefined) {
+                edits.push({ start: insert_ref_at, end: insert_ref_at, text: ` ref="${text}"` });
+                continue;
+            }
             if (!ref) return refuse(origin, `has a threaded comment with an unreadable ref in ${path}`);
             if (utf8_text(bytes, ref.value_start, ref.value_end) !== text) {
                 edits.push({ start: ref.value_start, end: ref.value_end, text });

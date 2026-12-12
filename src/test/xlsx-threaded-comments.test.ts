@@ -264,7 +264,7 @@ describe('cut cells with threaded comments', () => {
             [`id="${guid(4)}"`, `id="${root}"`],
             [`id="${guid(4)}"`, 'id="bad"'],
             [`parentId="${root}"`, `parentId="${guid(4)}"`],
-            ["ref='B2'", ''],
+            ["ref='B2'", "ref=''"],
             ["ref='B2'", "ref='A1' ref='B2'"],
             ["ref='B2'", "ref='XFE1'"],
         ]) {
@@ -354,11 +354,24 @@ describe('cut cells with threaded comments', () => {
         expect(text(saved, THREADS)).toBe(text(zip, THREADS).replaceAll("ref='B2'", "ref='C10'"));
     });
 
+    it('inserts an omitted ref only when moving the primary, including on a self-closing member', () => {
+        const zip = fixture();
+        patch(zip, THREADS, " ref='B2'", '');
+        const empty = `<tc:threadedComment personId="${person}" id="${root}" />`;
+        patch(zip, THREADS, message(root, 'B2'), empty);
+        const saved = save(zip);
+        expect(text(saved, COMMENTS)).toContain('ref="C10" authorId="1"');
+        expect(text(saved, THREADS)).toBe(text(zip, THREADS)
+            .replace('00Z"><tc:text>', '00Z" ref="C10"><tc:text>')
+            .replace(empty, empty.replace(' />', ' ref="C10" />'))
+            .replaceAll("ref='B2'", "ref='C10'"));
+        expect(text(save(saved, cut(c10, [2, 4])), THREADS)).toBe(text(saved, THREADS).replaceAll('C10', 'E3'));
+    });
+
     it('moves a proven secondary with a schema-optional missing ref on its original thread', () => {
         const zip = fixture();
         copy_to_d5(zip);
         patch(zip, THREADS, " ref='B2'", '');
-        expect(() => save(zip)).toThrow(/ref/);
         const saved = save(zip, cut([4, 3], [0, 1]));
         expect(text(saved, COMMENTS)).toContain('ref="B1" authorId="1"');
         expect(text(saved, THREADS)).toBe(text(zip, THREADS));
@@ -388,18 +401,42 @@ describe('cut cells with threaded comments', () => {
         expect(text(saved, lower)).toBe(text(zip, lower));
     });
 
-    it('checks a stray VML box on the intermediate landing just like a separate save', () => {
+    const via_c10 = ([row, col]: Cell): XlsxCellEdit[] => [
+        cut()[0],
+        { row: 9, col: 2, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
+        { row, col, value: 'hello', valueEditOrder: 2, movedFrom: { row: 9, col: 2, order: 2 } },
+    ];
+
+    it('checks a stray VML box on an intermediate landing only when the note ends away', () => {
         const zip = fixture();
         patch(zip, VML, '<x:Row>4</x:Row><x:Column>3', '<x:Row>9</x:Row><x:Column>2');
         expect(() => save(zip)).toThrow(/would land on C10.*note box/);
-        const edits: XlsxCellEdit[] = [
-            cut()[0],
-            { row: 9, col: 2, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
-            { row: 9, col: 3, value: 'hello', valueEditOrder: 2, movedFrom: { row: 9, col: 2, order: 2 } },
-        ];
-        expect(() => save(zip, edits)).toThrow(/would land on C10.*note box/);
-        edits[2] = { ...edits[2], row: 1, col: 1 };
-        expect(() => save(zip, edits)).toThrow(/would land on C10.*note box/);
+        expect(() => save(zip, via_c10([9, 3]))).toThrow(/would land on C10.*note box/);
+        const back = save(zip, via_c10(b2));
+        for (const path of [COMMENTS, THREADS, VML]) expect(back.read(path)).toEqual(zip.read(path));
+        const mixed = save(zip, [...via_c10(b2), ...cut(g7, [2, 6])]);
+        const single = save(zip, cut(g7, [2, 6]));
+        for (const path of [COMMENTS, THREADS, VML]) expect(mixed.read(path)).toEqual(single.read(path));
+    });
+
+    it('skips an unreadable drawing when every moved note returns home', () => {
+        const zip = fixture();
+        zip.replace(VML, Buffer.from('<broken>'));
+        const saved = save(zip, via_c10(b2));
+        for (const path of [COMMENTS, THREADS, VML]) expect(saved.read(path)).toEqual(zip.read(path));
+        expect(() => save(zip)).toThrow(/a drawing/);
+    });
+
+    it('reads XML character data in VML coordinates and checks encoded intermediate landings', () => {
+        const zip = fixture();
+        const encoded = '<x:Row>&#52;</x:Row><x:Column>&#x33;</x:Column>';
+        patch(zip, VML, '<x:Row>4</x:Row><x:Column>3</x:Column>', encoded);
+        const back = save(zip, via_c10(b2));
+        for (const path of [COMMENTS, THREADS, VML]) expect(back.read(path)).toEqual(zip.read(path));
+        expect(text(save(zip), VML)).toContain(encoded);
+        expect(text(save(zip, cut([4, 3])), VML)).toContain('<x:Row>9</x:Row><x:Column>2</x:Column>');
+        patch(zip, VML, encoded, '<x:Row>&#57;</x:Row><x:Column>&#x32;</x:Column>');
+        expect(() => save(zip, via_c10([9, 3]))).toThrow(/would land on C10.*note box/);
     });
 
     it('updates only the effective margin per axis, once per hop', () => {
@@ -473,6 +510,15 @@ describe('cut cells with threaded comments', () => {
         const saved = save(zip);
         expect(text(saved, THREADS)).toContain("ref='C10'");
         expect(text(saved, '/xl/other.xml')).toBe('<broken>');
+    });
+
+    it('leaves an unrelated corrupt legacy comments part alone when moving a local pair', () => {
+        const zip = fixture();
+        another_placeholder(zip);
+        zip.replace('/xl/comments2.xml', Buffer.from('<broken>'));
+        const saved = save(zip);
+        expect(text(saved, THREADS)).toContain("ref='C10'");
+        expect(text(saved, '/xl/comments2.xml')).toBe('<broken>');
     });
 
     it('moves an unrelated legacy note without a usable author index', () => {

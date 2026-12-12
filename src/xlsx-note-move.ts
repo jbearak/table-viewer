@@ -224,6 +224,8 @@ export interface ThreadedComment {
     /** Undefined on roots, null for an unreadable parent. */
     readonly parent?: string | null;
     readonly ref?: RefSpan;
+    /** Byte offset after the last attribute, only when the optional ref is absent. */
+    readonly insert_ref_at?: number;
 }
 
 function ref_span(node: Node, tag: string): RefSpan | undefined {
@@ -296,7 +298,11 @@ export function scan_threaded_comments(xml: Uint8Array): ThreadedComment[] | und
             const value = decode_xml(tag.slice(span.start, span.end)).trim();
             return value.length === 38 && GUID.test(value) ? value.toUpperCase() : null;
         };
-        out.push({ id: guid(ids[0]) ?? undefined, parent: guid(parents[0]), ref: ref_span(node, tag) });
+        const last = attrs.at(-1);
+        const insert_ref_at = last && !attrs.some((attr) => attr.name === 'ref')
+            ? node.start + Buffer.byteLength(tag.slice(0, last.end + 1))
+            : undefined;
+        out.push({ id: guid(ids[0]) ?? undefined, parent: guid(parents[0]), ref: ref_span(node, tag), insert_ref_at });
     }
     return out.length === records.count ? out : undefined;
 }
@@ -398,7 +404,11 @@ export function scan_vml_notes(xml: Uint8Array, require_complete = false): VmlNo
         count: 0,
         matches: (tag: string) => get_attr(tag, 'ObjectType') === 'Note',
     };
-    const root = shallow_tree(xml, 4, { void_br: true, records: require_complete ? records : undefined });
+    const root = shallow_tree(xml, 5, {
+        void_br: true,
+        records: require_complete ? records : undefined,
+        keep: (_, __, depth, parent) => depth < 5 || parent?.local === 'Row' || parent?.local === 'Column',
+    });
     if (root === undefined) return undefined;
     const out: VmlNote[] = [];
     for (const shape of root.children) {
@@ -413,7 +423,8 @@ export function scan_vml_notes(xml: Uint8Array, require_complete = false): VmlNo
         const [rows, cols, anchors, visible] = [field('Row'), field('Column'), field('Anchor'), field('Visible')];
         if (rows.length !== 1 || cols.length !== 1) return undefined;
         const integer = (node: Node) => {
-            const text = utf8_text(xml, node.tag_end + 1, node.inner_end);
+            if (node.children.length) return undefined;
+            const text = xml_character_data(xml, node.tag_end + 1, node.inner_end);
             return /^\s*\d+\s*$/.test(text) ? Number(text) : undefined;
         };
         const row = integer(rows[0]);
