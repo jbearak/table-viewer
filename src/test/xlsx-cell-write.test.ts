@@ -3207,6 +3207,20 @@ describe('write_xlsx_cell_edits', () => {
         expect(() => write_xlsx_workbook_cell_edits(tabled(
             '<calculatedColumnFormula>$F$1<x/></calculatedColumnFormula>',
         ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
+        // Nor can a branch that follows a closed inner one, which a
+        // child-by-child scan pairs wrongly.
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            `<mc:AlternateContent ${mc}><mc:Fallback><mc:AlternateContent><mc:Fallback/></mc:AlternateContent>`
+            + '<calculatedColumnFormula>B2*2</calculatedColumnFormula></mc:Fallback></mc:AlternateContent>',
+        ), cut({ row: 1, col: 1 }, '30'))).toThrow(/can't read where the table keeps it/);
+        // Nested formula elements are read once, not once per level.
+        const nested = 4_000;
+        const started = performance.now();
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            `<mc:AlternateContent ${mc}><mc:Fallback>${'<totalsRowFormula>'.repeat(nested)}$F$1${'</totalsRowFormula>'.repeat(nested)}`
+            + '</mc:Fallback></mc:AlternateContent>',
+        ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
+        expect(performance.now() - started).toBeLessThan(2_000);
         // One there that the cut leaves alone doesn't stop it.
         expect(() => write_xlsx_workbook_cell_edits(tabled(
             `<mc:AlternateContent ${mc}><mc:Fallback><calculatedColumnFormula>$G$1</calculatedColumnFormula></mc:Fallback></mc:AlternateContent>`,

@@ -1545,6 +1545,11 @@ export function workbook_defined_names(raw: Uint8Array): DefinedName[] {
  * CDATA kept, comments and processing instructions dropped), or undefined
  * when it has an element child: its text is then not one formula.
  */
+/** An element's character data: entities decoded, CDATA kept, markup dropped. */
+export function element_character_data(xml: Uint8Array, element: Span): string {
+    return element.inner_start === element.end ? '' : xml_character_data(xml, element.inner_start, element.inner_end);
+}
+
 export function element_formula_text(xml: Uint8Array, element: Span): string | undefined {
     if (element.inner_start === element.end) return '';
     if (direct_child_elements(xml, element).length > 0) return undefined;
@@ -1591,50 +1596,80 @@ export function rewrite_workbook_defined_names(
 
 /**
  * Rewrite an Excel table part's calculated-column and totals-row formulas
- * (direct children of `tableColumns/tableColumn`) through `rewrite`. Returns
- * the new part, with every byte outside a changed formula as stored, or
- * undefined when none changed, and the text of every other formula element
- * in the part (under a compatibility branch, say), which it leaves alone.
+ * (children of `table/tableColumns/tableColumn`, by their actual ancestry)
+ * through `rewrite`. Returns the new part, with every byte outside a changed
+ * formula as stored, or undefined when none changed; the character data of
+ * every other formula element (under a compatibility branch, say, or holding
+ * markup), which it leaves alone; and whether the part's tags failed to
+ * pair, in which case nothing was rewritten.
+ *
+ * One pass pairs every tag with a stack, so no nesting can misplace a
+ * formula, and an element nested in a formula is part of that formula's
+ * text, not read again.
  */
 export function rewrite_excel_table_formulas(
     raw: Uint8Array,
     rewrite: (kind: 'calculated' | 'totals', text: string) => string,
-): { readonly bytes: Uint8Array | undefined; readonly skipped: readonly string[] } {
-    const root = find_first_element_by_local_name(raw, 'table');
-    if (root === null) return { bytes: undefined, skipped: [] };
-    const splices: { start: number; end: number; text: string }[] = [];
-    const handled = new Set<number>();
-    // Down the one path the schema allows, each level scanned once.
-    for (const columns of direct_child_elements(raw, root.element)) {
-        if (local_name(columns.name) !== 'tableColumns') continue;
-        for (const column of children_named(raw, columns.element, 'tableColumn')) {
-            for (const child of direct_child_elements(raw, column.element)) {
-                const local = local_name(child.name);
-                if (local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula') continue;
-                const text = element_formula_text(raw, child.element);
-                if (text === undefined) continue;
-                handled.add(child.element.start);
-                if (text.trim() === '') continue;
-                const next = rewrite(local === 'calculatedColumnFormula' ? 'calculated' : 'totals', text);
-                if (next === text) continue;
-                splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
-            }
-        }
-    }
-    // Every other live formula element, wherever it sits (a compatibility
-    // branch, say), found by a flat scan that no nesting can misdirect.
-    const skipped: string[] = [];
+): { readonly bytes: Uint8Array | undefined; readonly skipped: readonly string[]; readonly malformed: boolean } {
     const ranges = ignorable_ranges(raw, 0, raw.length);
-    for (const tag of start_tags(raw, 0, raw.length, ranges)) {
-        if (handled.has(tag.start)) continue;
-        const name = utf8_text(raw, tag.start + 1, tag.nameEnd);
+    const stack: string[] = [];
+    const locals: string[] = [];
+    let formula: { local: string; inner_start: number; depth: number; standard: boolean; markup: boolean } | undefined;
+    const splices: { start: number; end: number; text: string }[] = [];
+    const skipped: string[] = [];
+    const malformed = { bytes: undefined, skipped: [], malformed: true } as const;
+    let position = 0;
+    while (position < raw.length) {
+        const at = indexOf_live(raw, '<', position, ranges, raw.length);
+        if (at === -1) break;
+        const first = raw[at + 1];
+        if (first === 0x21 || first === 0x3f) { // `<!`, `<?`
+            position = at + 1;
+            continue;
+        }
+        if (first === 0x2f) { // `</`
+            const tag_end = find_tag_end(raw, at + 2, raw.length);
+            if (tag_end === -1) return malformed;
+            const name = utf8_text(raw, at + 2, tag_end).trim();
+            if (stack.pop() !== name) return malformed;
+            locals.pop();
+            if (formula !== undefined && stack.length === formula.depth) {
+                const text = xml_character_data(raw, formula.inner_start, at);
+                if (!formula.standard || formula.markup) {
+                    if (text.trim() !== '') skipped.push(text);
+                } else if (text.trim() !== '') {
+                    const next = rewrite(formula.local === 'calculatedColumnFormula' ? 'calculated' : 'totals', text);
+                    if (next !== text) splices.push({ start: formula.inner_start, end: at, text: encode_xml(next) });
+                }
+                formula = undefined;
+            }
+            position = tag_end + 1;
+            continue;
+        }
+        let name_end = at + 1;
+        while (name_end < raw.length && !is_tag_boundary(raw[name_end])) name_end += 1;
+        const tag_end = find_tag_end(raw, name_end, raw.length);
+        if (tag_end === -1) return malformed;
+        position = tag_end + 1;
+        if (formula !== undefined) formula.markup = true;
+        if (is_self_closing(raw, at, tag_end)) continue;
+        const name = utf8_text(raw, at + 1, name_end);
         const local = local_name(name);
-        if ((local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula')
-            || is_self_closing(raw, tag.start, tag.tagEnd)) continue;
-        const close = end_tag_after(raw, name, tag.tagEnd + 1, ranges, raw.length);
-        skipped.push(xml_character_data(raw, tag.tagEnd + 1, close === null ? raw.length : close[0]));
+        if (formula === undefined && (local === 'calculatedColumnFormula' || local === 'totalsRowFormula')) {
+            formula = {
+                local,
+                inner_start: tag_end + 1,
+                depth: stack.length,
+                standard: locals.length === 3 && locals[0] === 'table'
+                    && locals[1] === 'tableColumns' && locals[2] === 'tableColumn',
+                markup: false,
+            };
+        }
+        stack.push(name);
+        locals.push(local);
     }
-    return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), skipped };
+    if (stack.length > 0) return malformed;
+    return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), skipped, malformed: false };
 }
 
 let reference_texts_checked = 0;

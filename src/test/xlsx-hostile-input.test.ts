@@ -652,6 +652,10 @@ describe('parts not encoded as UTF-8', () => {
             .toContain('<definedName name="Here">S!$C$3</definedName>');
         expect(part_text(write('<definedName name="Here">S!$A$2&amp;"&amp;"</definedName>', 2), '/xl/workbook.xml'))
             .toContain('<definedName name="Here">S!$C$3&amp;"&amp;"</definedName>');
+        // A name holding markup can't be rewritten: the insert that would
+        // shift it is refused rather than leaving it on the new row.
+        expect(() => write('<definedName name="Here">S!$A$2<x/></definedName>', 1))
+            .toThrow(/Can't save these row and column changes/);
         // A byte that is not UTF-8 elsewhere in the workbook part refuses
         // the rewrite, even though the insert decoded the part first.
         expect(() => write(here, 2, '<!-- caf\xe9 -->')).toThrow(/xl\/workbook\.xml is not valid UTF-8/);

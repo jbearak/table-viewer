@@ -798,7 +798,8 @@ describe('retarget_moved_metadata_formula', () => {
         expect(stranded('S!$A1')).toEqual({ out: 'S!$A1', reported: true });
         // The lexer reads a spaced range as one range, which moves only whole.
         expect(stranded('S!$A$1 : $A$3')).toEqual({ out: 'S!$A$1 : $A$3', reported: false });
-        expect(stranded('S!$A$1:T!$A$3')).toEqual({ out: 'S!$A$1:T!$A$3', reported: true });
+        // A reference spanning sheets never follows a cut, in a cell or a name.
+        expect(stranded('S!$A$1:T!$A$3')).toEqual({ out: 'S!$A$1:T!$A$3', reported: false });
         expect(stranded('S!B1')).toEqual({ out: 'S!B1', reported: false });
         expect(stranded('[1]S!A1')).toEqual({ out: '[1]S!A1', reported: false });
         // A calculated column's row-relative reference is a pattern, not stranded.
@@ -830,6 +831,8 @@ describe('retarget_moved_metadata_formula', () => {
         const s1_s3 = [move([0, 18], [7, 7]), move([1, 18], [8, 7]), move([2, 18], [9, 7])].map((cut) => ({ ...cut, sheetIndex: 0 }));
         expect(retarget_moved_a1_formula('=SUM(S1:S3!A1)', 0, like_cells, s1_s3)).toBe('=SUM(S1:S3!A1)');
         expect(retarget_moved_a1_formula('=SUM(S1:S3)', 0, like_cells, s1_s3)).toBe('=SUM(H8:H10)');
+        // `S1:Sheet3!A1` may be 3D from a sheet named S1: left whole.
+        expect(retarget_moved_a1_formula('=SUM(S1:Sheet3!A1)', 0, ['S1', 'Sheet3'], [{ ...s1_s3[0] }])).toBe('=SUM(S1:Sheet3!A1)');
         // Past a structured reference, a cell reference still moves.
         for (const [text, moved] of [['=Table1[a]+A1', '=Table1[a]+H8'], ["=T[[#This Row],[x ']y]]+A1", "=T[[#This Row],[x ']y]]+H8"]]) {
             expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(moved);

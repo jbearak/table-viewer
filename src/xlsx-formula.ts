@@ -1676,8 +1676,8 @@ function shifted_reference_text(
 
 let lexed_ranges_cache: { formula: string; ranges: ReadonlyMap<number, FormulaReferenceToken | number> } | undefined;
 /**
- * A formula's range tokens by start, and the end of each 3D reference by
- * its start. A formula is retargeted once per gesture and is usually
+ * A formula's range tokens by start, and the end of each 3D or mixed-sheet
+ * reference by its start. A formula is retargeted once per gesture and is usually
  * unchanged by most of them, so the last one lexed is kept.
  */
 function lexed_ranges(formula: string): ReadonlyMap<number, FormulaReferenceToken | number> {
@@ -1685,7 +1685,11 @@ function lexed_ranges(formula: string): ReadonlyMap<number, FormulaReferenceToke
     const lex = formula_reference_tokens(formula);
     const ranges = new Map<number, FormulaReferenceToken | number>();
     for (const token of lex.references) if (token.kind !== 'cell') ranges.set(token.start, token);
-    for (const issue of lex.issues) if (issue.kind === 'threeDimensional') ranges.set(issue.start, issue.end);
+    // `S1:Sheet3!A1` may be a 3D reference from a sheet named S1, so it is
+    // left whole as well.
+    for (const issue of lex.issues) {
+        if (issue.kind === 'threeDimensional' || issue.kind === 'mixedSheets') ranges.set(issue.start, issue.end);
+    }
     lexed_ranges_cache = { formula, ranges };
     return ranges;
 }

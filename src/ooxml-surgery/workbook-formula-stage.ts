@@ -74,6 +74,7 @@ import { charge_shared_formula_expansion } from '../shared-formula-budget';
 import { create_workbook_budget, MAX_XLSX_FORMULA_CHARACTERS } from '../spreadsheet-safety';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
 import {
+    element_character_data,
     element_formula_text,
     formula_targets,
     type FormulaTargets,
@@ -881,11 +882,12 @@ class Stage {
             const open = opening_tag_text(xml, child.element);
             const name = get_attr(open, 'name') ?? '';
             // Character data only, as Save's other readers take it: comments
-            // dropped, CDATA kept. A name holding an element is left alone.
+            // dropped, CDATA kept. A name holding an element can't be
+            // rewritten, so the change is refused if it would move it.
             const content = element_formula_text(xml, child.element);
-            const text = content ?? '';
+            const text = content ?? element_character_data(xml, child.element);
             names.push({ name, text });
-            if (!this.any_live_change || text === '' || content === undefined) continue;
+            if (!this.any_live_change || text === '') continue;
             const local = get_attr(open, 'localSheetId');
             const local_name_text = local === null || !/^\d+$/.test(local) ? undefined : sheets[Number(local)]?.name;
             const local_index = local_name_text === undefined
@@ -911,6 +913,10 @@ class Stage {
                 continue;
             }
             if (result.text === `=${text}`) continue;
+            if (content === undefined) {
+                this.refuse('unrenderable-formula', local_index < 0 ? undefined : local_index, location);
+                continue;
+            }
             if (rendered_formula_too_long(result.text)) {
                 this.refuse('formula-too-long', local_index < 0 ? undefined : local_index, location);
                 continue;
