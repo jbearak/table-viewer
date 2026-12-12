@@ -132,11 +132,41 @@ interface PrioritySlot {
     later: Set<PrioritySlot>;
 }
 
-/** The ordinary stable order does not fit between the pivots. Only
- * overlapping, simultaneously active copies constrain one another. */
-function fitAroundPivots(moves: RuleMoves, slots: PrioritySlot[]): void {
-    const index = new AreaIndex(slots.flatMap(slot => slot.copies.flatMap(({ rule, index }) =>
+function priorityIndex(slots: PrioritySlot[]) {
+    return new AreaIndex(slots.flatMap(slot => slot.copies.flatMap(({ rule, index }) =>
         rule.groups[index].cells.map(box => ({ box, order: slot.rank, slot, rule })))));
+}
+
+/** Reserve the pivot ranks and keep ordinary copies in order. Only a
+ * copy passing an overlapping pivot requires the more general allocator. */
+function reservePivots(moves: RuleMoves, slots: PrioritySlot[], max: number): boolean {
+    const pinned = slots.filter(slot => slot.pinned);
+    const ranks = new Set(pinned.map(slot => slot.rank));
+    const index = priorityIndex(pinned);
+    let next = 1;
+    for (const slot of slots) {
+        if (slot.pinned) {
+            slot.assigned = slot.rank;
+            continue;
+        }
+        next = Math.max(next, slot.rank);
+        while (ranks.has(next)) next++;
+        if (next > max) return false;
+        slot.assigned = next++;
+        if (slot.assigned === slot.rank) continue;
+        for (const { rule, index: n } of slot.copies) {
+            for (const box of rule.groups[n].cells) {
+                for (const hit of index.query(moves, b => !!intersection(b, box), slot.rank, () => slot.assigned)) {
+                    if (activeTogether(rule, hit.rule)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+function fitAroundPivots(moves: RuleMoves, slots: PrioritySlot[]): void {
+    const index = priorityIndex(slots);
     // Propagate the nearest constraining pivot along overlap chains.
     for (const slot of slots) {
         for (const { rule, index: n } of slot.copies) {
@@ -222,7 +252,7 @@ function priorities(moves: RuleMoves, rules: Rule[]): void {
     for (const slot of slots) {
         slot.assigned = Math.max(previous + 1, slot.assigned);
         if (slot.pinned && slot.assigned !== slot.rank) {
-            fitAroundPivots(moves, slots);
+            if (!reservePivots(moves, slots, max)) fitAroundPivots(moves, slots);
             break;
         }
         previous = slot.assigned;

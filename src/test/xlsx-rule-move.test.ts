@@ -532,6 +532,47 @@ describe('work charged for fragmented worksheet rules', () => {
         return Buffer.from(output).toString();
     }
 
+    it('allows 16,000 cuts with one validation and one format per row but still bounds excessive work', () => {
+        const moves = Array.from({ length: 16_000 }, (_, i) => cut(i * 5 + 1, 1, i * 5 + 1, 5, i));
+        const xml = sheet(moves.map(({ sourceRow: r }, i) => cf(`A${r}:A${r + 2}`, '$B' + r, i + 1)).join('')
+            + '<dataValidations count="16000">' + moves.map(({ sourceRow: r }) =>
+                dv(`K${r}:K${r + 2}`, '$B' + r)).join('') + '</dataValidations>');
+        const out = run(xml, moves, 6_000_000);
+        expect(out.match(/<cfRule /g)).toHaveLength(32_000);
+        expect(out).toContain('<dataValidations count="32000">');
+        const index = new RuleMoves(['Data'], [b2]);
+        index.charge(20_000_000);
+        expect(() => index.charge()).toThrow(/too much work/);
+    });
+
+    it('skips column C between alternating sparse sources in B and D', () => {
+        const moves = Array.from({ length: 1200 }, (_, i) => cut(i, i % 2 ? 1 : 3, i, i % 2 ? 5 : 7));
+        const xml = sheet('<dataValidations count="1200">' + moves.map((_, i) =>
+            dv(`K${i + 1}:K${i + 1200}`, i % 2 ? 'C1' : '$C1')).join('') + '</dataValidations>');
+        expect(run(xml, moves, 10_000)).toBe(xml.toString());
+    });
+
+    it('skips 500 round trips touching only the first corner of 1,200 relative ranges', () => {
+        const moves = Array.from({ length: 1000 }, (_, i) => cut(0, i % 2 ? 25 : 1, 0, i % 2 ? 1 : 25, i));
+        const xml = sheet('<dataValidations count="1200">' + Array.from({ length: 1200 }, (_, i) =>
+            dv('K' + (i + 1), `COUNTIF(B1:B1200,K${i + 1})&gt;0`)).join('') + '</dataValidations>');
+        expect(run(xml, moves, 10_000)).toBe(xml.toString());
+        // A range can still fit across two rectangles in the same L-shaped cut.
+        expect(groups('K1', 'SUM(B1:B2)', [cut(0, 1, 0, 5), cut(0, 2, 0, 6), cut(1, 1, 1, 5)]))
+            .toEqual([['K1', 'SUM(F1:F2)']]);
+    });
+
+    it('reserves an unrelated pivot rank without comparing 1,100 overlapping formats to each other', () => {
+        const pivot = cf('J1', '1', 2, true);
+        const xml = sheet(cf('A1:A3', '$B1', 1) + pivot + Array.from({ length: 1100 }, (_, i) =>
+            cf('A1:A3', '$C1+' + i, i + 3)).join(''));
+        const out = run(xml, [b2], 20_000);
+        expect(out).toContain(pivot);
+        expect(out).toContain(cf('A2', '$F8', 3));
+        expect(out).toContain(cf('A1:A3', '$C1+0', 4));
+        expect(out.match(/<cfRule /g)).toHaveLength(1103);
+    });
+
     it('skips 1,200 dropdowns interleaved with 1,200 distinct cuts', () => {
         const xml = sheet('<dataValidations count="1200">' + Array.from({ length: 1200 }, (_, i) =>
             `<dataValidation type="list" sqref="A${2 * i + 2}"><formula1>"yes,no"</formula1></dataValidation>`

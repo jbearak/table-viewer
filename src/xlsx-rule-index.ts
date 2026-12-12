@@ -20,8 +20,11 @@ export function intersection(a: Box, b: Box): Box | undefined {
 
 /** Group nearby rectangles, keeping repeated visits to a cell in time order.
  * A query can tighten its upper bound as it finds earlier matching cuts. */
-export class AreaIndex<T extends { box: Box; order: number }> {
+export class AreaIndex<T extends { box: Box; order: number; extent?: Box }> {
     readonly box: Box;
+    // A sparse cut has several indexed rectangles but a single enclosing
+    // extent. A range may span more than one rectangle of that cut.
+    private readonly extent: Box;
     readonly first: number;
     readonly last: number;
     private readonly entry?: T;
@@ -32,6 +35,7 @@ export class AreaIndex<T extends { box: Box; order: number }> {
         if (entries.length === 1) {
             this.entry = entries[0];
             this.box = this.entry.box;
+            this.extent = this.entry.extent ?? this.box;
             this.first = this.last = this.entry.order;
             return;
         }
@@ -53,16 +57,18 @@ export class AreaIndex<T extends { box: Box; order: number }> {
         while (hi < entries.length && same(entries[hi].box)) hi++;
         if (lo || hi < entries.length) mid = lo >= entries.length - hi ? lo : hi;
         const left = new AreaIndex(entries.slice(0, mid)), right = new AreaIndex(entries.slice(mid));
+        this.extent = left.extent === left.box && right.extent === right.box
+            ? this.box : bounds([left.extent, right.extent]);
         this.children = left.first <= right.first ? [left, right] : [right, left];
         this.first = Math.min(left.first, right.first);
         this.last = Math.max(left.last, right.last);
     }
 
     *query(
-        moves: RuleMoves, matches: (box: Box) => boolean, after = -Infinity, through = () => Infinity,
+        moves: RuleMoves, matches: (box: Box, extent: Box) => boolean, after = -Infinity, through = () => Infinity,
     ): Generator<T> {
         moves.charge();
-        if (this.last <= after || this.first > through() || !matches(this.box)) return;
+        if (this.last <= after || this.first > through() || !matches(this.box, this.extent)) return;
         if (this.entry) yield this.entry;
         else for (const child of this.children!) yield* child.query(moves, matches, after, through);
     }

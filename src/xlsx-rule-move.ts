@@ -7,10 +7,12 @@ import {
 import { AreaIndex, bounds, intersection } from './xlsx-rule-index';
 import { type RuleCellRange as Box, type RelativeRule } from './formula-rule-split';
 import {
-    MAX_WORKBOOK_FILE_BYTES, MAX_WORKBOOK_FORMULA_RANGES, MAX_WORKBOOK_FORMULA_REFERENCES,
-    MAX_XLSX_FORMULA_CHARACTERS,
+    MAX_WORKBOOK_FILE_BYTES, MAX_WORKBOOK_FORMULA_RANGES, MAX_XLSX_FORMULA_CHARACTERS,
 } from './spreadsheet-safety';
 
+// Measured 6–18 million index visits and other charged operations per
+// second. Allow a few seconds, including large linear replays.
+const MAX_RULE_MOVE_OPERATIONS = 20_000_000;
 const ROWS = 1_048_576;
 const COLS = 16_384;
 const wrap = (n: number, size: number) => ((n % size) + size) % size;
@@ -59,7 +61,27 @@ function coalesce(input: Box[]): Box[] {
 }
 
 interface Area { box: Box; order: number }
-interface Source extends Area { block: Block }
+interface Source extends Area { block: Block; extent: Box }
+
+// Row partitions can all straddle an empty column. Check the projected
+// column interval once before walking any of those subtrees.
+class CutIndex<T extends Area> extends AreaIndex<T> {
+    private readonly columns: Uint8Array;
+
+    constructor(entries: T[]) {
+        super(entries);
+        this.columns = new Uint8Array(this.box.lastColumn + 1);
+        for (const { box } of entries) this.columns.fill(1, box.firstColumn, box.lastColumn + 1);
+    }
+
+    touchesColumns({ box, values }: Piece, col?: Coordinate): boolean {
+        const offset = col ? values[col.slot] : 0;
+        if (col?.axis.absolute) return !!this.columns[offset];
+        const start = wrap(box.firstColumn + offset, COLS), end = wrap(box.lastColumn + offset, COLS);
+        return start <= end ? this.columns.subarray(start, end + 1).includes(1)
+            : this.columns.includes(1, start) || this.columns.subarray(0, end + 1).includes(1);
+    }
+}
 
 interface Block extends Delta {
     source: Box;
@@ -177,8 +199,8 @@ function readsFrom({ box, values }: Piece, ref: Operand, source: Box): boolean {
 }
 
 export class RuleMoves {
-    private readonly starts = new Map<number, AreaIndex<Source>>();
-    private readonly ends = new Map<number, AreaIndex<Area>>();
+    private readonly starts = new Map<number, CutIndex<Source>>();
+    private readonly ends = new Map<number, CutIndex<Area>>();
     private readonly sources = new Map<number, Window | History>();
     private readonly fixed = new Map<string, Delta>();
     private growth = 0;
@@ -220,7 +242,7 @@ export class RuleMoves {
                     })));
                 const block = { row, col, source, cells };
                 const list = starts.get(sheet) ?? [];
-                for (const box of cells) list.push({ box, block, order });
+                for (const box of cells) list.push({ box, block, order, extent: source });
                 starts.set(sheet, list);
 
                 const entry: Window = {
@@ -243,8 +265,8 @@ export class RuleMoves {
             }
         }
         for (const [sheet, entries] of starts) {
-            this.starts.set(sheet, new AreaIndex(entries));
-            this.ends.set(sheet, new AreaIndex(entries.map(({ box, order, block }) => ({ box: shift(box, block), order }))));
+            this.starts.set(sheet, new CutIndex(entries));
+            this.ends.set(sheet, new CutIndex(entries.map(({ box, order, block }) => ({ box: shift(box, block), order }))));
         }
     }
 
@@ -256,7 +278,7 @@ export class RuleMoves {
 
     charge(amount = 1): void {
         this.operations += amount;
-        if (this.operations > MAX_WORKBOOK_FORMULA_REFERENCES) this.refuse('requires too much work to move safely');
+        if (this.operations > MAX_RULE_MOVE_OPERATIONS) this.refuse('requires too much work to move safely');
     }
 
     reserve(bytes: number): void {
@@ -394,11 +416,16 @@ export class RuleMoves {
         const through = () => order - 1;
         const touches = (box: Box) => !!intersection(piece.box, box);
         for (const index of [this.starts.get(sheet), this.ends.get(sheet)]) {
-            for (const hit of index?.query(this, touches, after, through) ?? []) order = hit.order;
+            if (!index?.touchesColumns(piece)) continue;
+            for (const hit of index.query(this, touches, after, through)) order = hit.order;
         }
         for (const ref of relative) {
-            for (const hit of this.starts.get(ref.sheet)!.query(this,
-                box => readsFrom(piece, ref, box), after, through)) order = hit.order;
+            const index = this.starts.get(ref.sheet)!;
+            if (ref.cols.length && !index.touchesColumns(piece, ref.cols[0])) continue;
+            const point = ref.rows.length === 1 && ref.cols.length === 1;
+            const matches = (box: Box, extent: Box) => readsFrom(piece, ref, box)
+                && (point || readers(piece, ref, extent).length > 0);
+            for (const hit of index.query(this, matches, after, through)) order = hit.order;
         }
         return order;
     }
