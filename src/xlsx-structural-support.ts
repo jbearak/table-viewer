@@ -46,6 +46,7 @@ import {
     starts_with_bytes,
     utf8_text,
     worksheet_scan_input,
+    xml_character_data,
     type IgnorableRangeIndex,
     type QualifiedElementSpan,
     type Span,
@@ -931,45 +932,6 @@ function has_local_name(xml: Uint8Array, start: number, name_end: number, wanted
         if (xml[local_start + index] !== wanted.charCodeAt(index)) return false;
     }
     return true;
-}
-
-/**
- * The character data an XML parser reports for `[from, to)`: text with
- * entities decoded, CDATA contents verbatim, and comments, processing
- * instructions, and any element tags dropped. Every formula or reference read
- * from element content goes through this, so `<![CDATA[Data!A1]]>` is read as
- * `Data!A1` and a comment inside `<f>` is not read as formula text.
- */
-function xml_character_data(xml: Uint8Array, from: number, to: number): string {
-    let out = '';
-    let position = from;
-    while (position < to) {
-        const at = index_of_bytes(xml, '<', position, to);
-        const text_end = at === -1 ? to : at;
-        // An XML parser reads a literal CR LF, or a lone CR, as LF before it
-        // decodes entities, so only an explicit `&#13;` is a CR.
-        if (text_end > position) out += decode_xml(utf8_text(xml, position, text_end).replace(/\r\n?/g, '\n'));
-        if (at === -1) break;
-        let close: string;
-        let content_start = -1;
-        if (starts_with_bytes(xml, '<![CDATA[', at)) {
-            close = ']]>';
-            content_start = at + 9;
-        } else if (starts_with_bytes(xml, '<!--', at)) {
-            close = '-->';
-        } else if (starts_with_bytes(xml, '<?', at)) {
-            close = '?>';
-        } else {
-            const tag_end = find_tag_end(xml, at, to);
-            position = tag_end === -1 ? to : tag_end + 1;
-            continue;
-        }
-        const end = index_of_bytes(xml, close, at + 2, to);
-        const stop = end === -1 ? to : end;
-        if (content_start !== -1 && stop > content_start) out += utf8_text(xml, content_start, stop).replace(/\r\n?/g, '\n');
-        position = end === -1 ? to : end + close.length;
-    }
-    return out;
 }
 
 /** Character data of every live element in `[from, to)` whose local name matches. */

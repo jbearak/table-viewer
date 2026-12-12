@@ -1,5 +1,5 @@
 /**
- * Reading and moving a worksheet's legacy notes: the `<comment ref>` entries of
+ * Reading and moving a worksheet's notes and threaded comments: the `<comment ref>` entries of
  * its comments part, the matching Note shapes of its VML drawing, and the
  * geometry a note box's `Anchor` is written in.
  *
@@ -9,14 +9,15 @@
  * refuses only if a note on that worksheet has to move.
  */
 
-import { decode_xml, get_attr, namespace_declarations } from './ooxml-xml';
+import { decode_xml, decode_xstring, get_attr, namespace_declarations } from './ooxml-xml';
 import {
     find_tag_end,
     ignorable_ranges,
-    indexOf_live,
+    index_of_bytes,
     is_self_closing,
     is_tag_boundary,
     utf8_text,
+    xml_character_data,
 } from './ooxml-worksheet-scan';
 
 const SPREADSHEETML = new Set([
@@ -45,6 +46,8 @@ interface Node {
 const EMPTY_SCOPE: ReadonlyMap<string, string> = new Map();
 
 interface TreeOptions {
+    /** Count live records, including those hidden inside unsupported wrappers. */
+    readonly records?: { readonly name: string; readonly matches?: (tag: string) => boolean; count: number };
     /**
      * Whether an element within `max_depth` becomes a node (its descendants
      * then have no parent node and are dropped too). `tag` decodes its
@@ -81,9 +84,16 @@ function shallow_tree(xml: Uint8Array, max_depth: number, options: TreeOptions =
     const is_br = (name: string) => options.void_br === true && /^(?:[^:]+:)?br$/i.test(name);
     let root: Node | undefined;
     let position = 0;
+    let range = 0;
     while (position < xml.length) {
-        const at = indexOf_live(xml, '<', position, ranges, xml.length);
+        const at = index_of_bytes(xml, '<', position);
         if (at === -1) break;
+        // This walk never goes backwards, even with a comment between every pair of tags.
+        while (range < ranges.length && ranges.end_at(range) <= at) range++;
+        if (range < ranges.length && ranges.start_at(range) <= at) {
+            position = ranges.end_at(range);
+            continue;
+        }
         const first = xml[at + 1];
         if (first === 0x21 || first === 0x3f) {
             position = at + 1;
@@ -109,6 +119,11 @@ function shallow_tree(xml: Uint8Array, max_depth: number, options: TreeOptions =
         if (tag_end === -1) return undefined;
         position = tag_end + 1;
         const name = utf8_text(xml, at + 1, name_end);
+        const records = options.records;
+        if (records && name.slice(name.lastIndexOf(':') + 1) === records.name
+            && (!records.matches || records.matches(utf8_text(xml, at, tag_end + 1)))) {
+            if (++records.count > MAX_WORKSHEET_NOTES) return undefined;
+        }
         const self_closing = is_self_closing(xml, at, tag_end);
         const depth = stack.length + 1;
         const prefixes: string[] = [];
@@ -170,36 +185,109 @@ function parse_a1(text: string): { row: number; col: number } | undefined {
     return row < 1_048_576 && col <= 16_384 ? { row, col: col - 1 } : undefined;
 }
 
-export interface CommentRef {
+export const MAX_WORKSHEET_NOTES = 1_048_576;
+const THREADED_COMMENTS = 'http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments';
+const GUID = /\{[\da-fA-F]{8}-[\da-fA-F]{4}-[\da-fA-F]{4}-[\da-fA-F]{4}-[\da-fA-F]{12}\}/;
+
+interface RefSpan {
     readonly row: number;
     readonly col: number;
-    /** The byte span of the `ref` attribute's value. */
     readonly value_start: number;
     readonly value_end: number;
 }
 
-/**
- * Every `<comment ref>` of a comments part, as SpreadsheetML places it
- * (`comments/commentList/comment`), or undefined when that can't be read.
- */
+interface CommentAuthor {
+    readonly name: string;
+    readonly markers: ReadonlySet<string>;
+}
+
+export interface CommentRef extends RefSpan {
+    readonly author?: CommentAuthor;
+    /** A preceding legacy comment in this part already names the same thread. */
+    readonly secondary: boolean;
+    readonly thread?: string;
+}
+
+export interface ThreadedComment {
+    readonly id?: string;
+    /** Undefined on roots, null for an unreadable parent. */
+    readonly parent?: string | null;
+    readonly ref?: RefSpan;
+}
+
+function ref_span(node: Node, tag: string): RefSpan | undefined {
+    const value = attribute_value_span(tag, 'ref');
+    if (!value) return undefined;
+    const cell = parse_a1(decode_xml(tag.slice(value.start, value.end)));
+    if (!cell) return undefined;
+    const start = node.start + Buffer.byteLength(tag.slice(0, value.start));
+    return { ...cell, value_start: start, value_end: start + Buffer.byteLength(tag.slice(value.start, value.end)) };
+}
+
+/** MS-XLSX 2.3.7.3 ties a placeholder to a root by its author's tc= marker.
+ * The banner is optional, and even a matching uid or cell isn't sufficient. */
 export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
-    const root = shallow_tree(xml, 3);
+    const records = { name: 'comment', count: 0 };
+    const root = shallow_tree(xml, 4, {
+        records,
+        keep: (_, __, depth, parent) => depth < 4 || parent?.local === 'author',
+    });
     if (root === undefined || root.local !== 'comments' || !SPREADSHEETML.has(root.namespace)) return undefined;
-    const out: CommentRef[] = [];
-    for (const list of root.children) {
-        if (list.local !== 'commentList' || !SPREADSHEETML.has(list.namespace)) continue;
-        for (const comment of list.children) {
-            if (comment.local !== 'comment' || !SPREADSHEETML.has(comment.namespace)) continue;
-            const tag = open_tag(xml, comment);
-            const value = attribute_value_span(tag, 'ref');
-            const cell = value === undefined ? undefined : parse_a1(decode_xml(tag.slice(value.start, value.end)));
-            if (value === undefined || cell === undefined) return undefined;
-            const prefix = Buffer.byteLength(tag.slice(0, value.start), 'utf8');
-            const length = Buffer.byteLength(tag.slice(value.start, value.end), 'utf8');
-            out.push({ ...cell, value_start: comment.start + prefix, value_end: comment.start + prefix + length });
-        }
+    const children = (name: string) => root.children.filter((node) => node.local === name && node.namespace === root.namespace);
+    const authors = children('authors');
+    const lists = children('commentList');
+    if (authors.length > 1 || lists.length > 1) return undefined;
+    const names: CommentAuthor[] = [];
+    const marker = new RegExp('tc=(' + GUID.source + ')', 'g');
+    for (const node of authors[0]?.children ?? []) {
+        if (node.local !== 'author' || node.namespace !== root.namespace || node.children.length
+            || names.length >= MAX_WORKSHEET_NOTES) return undefined;
+        const name = decode_xstring(xml_character_data(xml, node.tag_end + 1, node.inner_end));
+        const markers = new Set<string>();
+        for (const match of name.matchAll(marker)) markers.add(match[1].toUpperCase());
+        names.push({ name, markers });
     }
-    return out;
+    const out: CommentRef[] = [];
+    const seen = new Set<string>();
+    for (const node of lists[0]?.children ?? []) {
+        if (node.local !== 'comment' || node.namespace !== root.namespace) continue;
+        const tag = open_tag(xml, node);
+        const ref = ref_span(node, tag);
+        if (!ref) return undefined;
+        const span = attribute_value_span(tag, 'authorId');
+        const index = span && decode_xml(tag.slice(span.start, span.end)).trim();
+        const author = index && /^\+?\d+$/.test(index) ? names[Number(index)] : undefined;
+        const thread = author?.markers.size === 1 ? author.markers.values().next().value : undefined;
+        out.push({ ...ref, author, thread, secondary: thread !== undefined && seen.has(thread) });
+        if (thread) seen.add(thread);
+    }
+    return out.length === records.count ? out : undefined;
+}
+
+/** Keep identity even for a record with no usable ref. It can still be a
+ * duplicate id, or a reply that would be stranded by moving its parent. */
+export function scan_threaded_comments(xml: Uint8Array): ThreadedComment[] | undefined {
+    const records = { name: 'threadedComment', count: 0 };
+    const root = shallow_tree(xml, 2, { records });
+    if (root?.local !== 'ThreadedComments' || root.namespace !== THREADED_COMMENTS) return undefined;
+    const out: ThreadedComment[] = [];
+    for (const node of root.children) {
+        if (node.local !== 'threadedComment' || node.namespace !== THREADED_COMMENTS) continue;
+        const tag = open_tag(xml, node);
+        const attrs = tag_attributes(tag);
+        if (!attrs) return undefined;
+        // A second parentId could hide a reply to a different thread.
+        const ids = attrs.filter((attribute) => attribute.name === 'id');
+        const parents = attrs.filter((attribute) => attribute.name === 'parentId');
+        if (ids.length > 1 || parents.length > 1) return undefined;
+        const guid = (span: { start: number; end: number } | undefined) => {
+            if (!span) return undefined;
+            const value = decode_xml(tag.slice(span.start, span.end)).trim();
+            return value.length === 38 && GUID.test(value) ? value.toUpperCase() : null;
+        };
+        out.push({ id: guid(ids[0]) ?? undefined, parent: guid(parents[0]), ref: ref_span(node, tag) });
+    }
+    return out.length === records.count ? out : undefined;
 }
 
 /**
@@ -289,10 +377,16 @@ export interface VmlNote {
  * Every Note shape of a VML drawing: a VML `shape` child of the root whose
  * Excel `ClientData` child has `ObjectType="Note"`, with its `Row`, `Column`
  * and `Anchor`. Undefined when the drawing or a Note shape can't be read.
- * Other shapes (buttons, the shape type, the layout) are skipped.
+ * Other shapes (buttons, the shape type, the layout) are skipped. A writer
+ * relying on the absence of a box must account for every Note ClientData.
  */
-export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
-    const root = shallow_tree(xml, 4, { void_br: true });
+export function scan_vml_notes(xml: Uint8Array, require_complete = false): VmlNote[] | undefined {
+    const records = {
+        name: 'ClientData',
+        count: 0,
+        matches: (tag: string) => get_attr(tag, 'ObjectType') === 'Note',
+    };
+    const root = shallow_tree(xml, 4, { void_br: true, records: require_complete ? records : undefined });
     if (root === undefined) return undefined;
     const out: VmlNote[] = [];
     for (const shape of root.children) {
@@ -352,7 +446,7 @@ export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
             visible: visible.length > 0,
         });
     }
-    return out;
+    return !require_complete || out.length === records.count ? out : undefined;
 }
 
 /** Column widths and row heights in pixels, as Excel lays a sheet out. */
@@ -850,24 +944,37 @@ const UNIT_PER_PIXEL = new Map([['pt', 0.75], ['px', 1], ['in', 1 / 96], ['cm', 
  * can't be read as a number in a known unit.
  */
 export function moved_shape_style(style: string, dx: number | undefined, dy: number): string | undefined {
+    return replay_shape_style(style, [{ dx, dy }]);
+}
+
+/** Parse each margin once. A previous cut may have clamped the margin at the
+ * edge, so applying just the net displacement would put it in the wrong place. */
+export function replay_shape_style(
+    style: string,
+    steps: readonly { dx: number | undefined; dy: number }[],
+): string | undefined {
     // A style spelled with character references isn't read: its margin
     // could hide behind one.
-    if (style.includes('&') && ((dx !== undefined && dx !== 0) || dy !== 0)) return undefined;
+    const horizontal = steps.flatMap(({ dx }) => dx ? [dx] : []);
+    const vertical = steps.flatMap(({ dy }) => dy ? [dy] : []);
+    if (style.includes('&') && (horizontal.length || vertical.length)) return undefined;
     let readable = true;
     const moved = style.replace(/(^|;)(\s*)(margin-left|margin-top)(\s*:\s*)([^;]*)/gi, (
         match, lead: string, space: string, name: string, colon: string, value: string,
     ) => {
-        const pixels = name.toLowerCase() === 'margin-left' ? dx : dy;
-        if (pixels === 0 || pixels === undefined) return match;
+        const shifts = name.toLowerCase() === 'margin-left' ? horizontal : vertical;
+        if (!shifts.length) return match;
         const parsed = /^(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(\s*)([a-z]*)(\s*)$/i.exec(value);
         const unit = parsed === null ? undefined : UNIT_PER_PIXEL.get((parsed[3] || (Number(parsed[1]) === 0 ? 'px' : '')).toLowerCase());
         if (parsed === null || unit === undefined) {
             readable = false;
             return match;
         }
-        // A box left of or above the sheet has nowhere to show.
-        const next = Math.max(Math.min(0, Number(parsed[1])), Number(parsed[1]) + pixels * unit);
-        if (!Number.isFinite(next)) readable = false;
+        let next = Number(parsed[1]);
+        for (const pixels of shifts) {
+            next = Number(Math.max(Math.min(0, next), next + pixels * unit).toFixed(15));
+            if (!Number.isFinite(next)) readable = false;
+        }
         // Fifteen decimals (a double's precision), never an exponent.
         const digits = next.toFixed(15).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '').replace(/^-0$/, '0');
         return `${lead}${space}${name}${colon}${digits}${parsed[2]}${parsed[3] || 'px'}${parsed[4]}`;

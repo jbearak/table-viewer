@@ -320,20 +320,9 @@ describe('a cut moves its notes', () => {
         expect(text(saved, '/xl/drawings/vmlDrawing1.vml')).toContain('>Pr<br>ess</font>');
     });
 
-    it('refuses notes on a sheet with threaded comments, a hidden drawing and a box it can\'t place', () => {
-        // A threaded comment's placeholder is tied to it by an id, whatever
-        // its cell: no note on that sheet moves.
-        const threaded = ZipPackage.open(raw);
-        threaded.replace('/xl/worksheets/_rels/sheet1.xml.rels', Buffer.from(text(threaded, '/xl/worksheets/_rels/sheet1.xml.rels')
-            .replace('</Relationships>', '<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" '
-                + 'Target="../threadedComments/threadedComment1.xml"/></Relationships>')));
-        threaded.add('/xl/threadedComments/threadedComment1.xml', Buffer.from(
-            '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
-            + '<threadedComment ref="H20" id="{0A1B}"><text>t</text></threadedComment></ThreadedComments>'));
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), threaded.write()))
-            .toThrow(/B2 on "Notes" is on a worksheet with threaded comments/);
+    it('refuses a hidden drawing and a box it cannot place', () => {
         // With no thread to detach from, a `tc=` author is only a name.
-        const named = patched('/xl/comments1.xml', '<authors><author></author></authors>', '<authors><author>tc={0A1B}</author></authors>');
+        const named = patched('/xl/comments1.xml', '<authors><author></author></authors>', '<authors><author>tc={00000000-0000-0000-0000-000000000001}</author></authors>');
         expect(refs(save(cut([1, 1], [9, 2], 'hello'), named))).toContain('C10');
         // The drawing's link wrapped in markup compatibility.
         const wrapped = patched('/xl/worksheets/sheet1.xml', /<legacyDrawing r:id="(\w+)"\/>/,
@@ -452,7 +441,7 @@ describe('a cut moves its notes', () => {
         const external = patched('/xl/worksheets/_rels/sheet1.xml.rels', '</Relationships>',
             '<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" '
             + 'Target="https://example.invalid/t.xml" TargetMode="External"/></Relationships>');
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), external)).toThrow(/worksheet with threaded comments/);
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), external)).toThrow(/B2 on "Notes" has an external threaded-comment link that Table Viewer can't read/);
         const declarations = Array.from({ length: 3_500 }, (_, index) => ` xmlns:q${index}="urn:q${index}"`).join('');
         const sheet = ZipPackage.open(raw);
         const xml = text(sheet, '/xl/worksheets/sheet1.xml');
@@ -552,8 +541,8 @@ describe('a cut moves its notes', () => {
             { row: 2, col: 6, value: 'x', valueEditOrder: 2, movedFrom: { row: 0, col: 6, order: 2 } },
         ])).toMatchObject({ anchor: '7, 15, 2, 10, 9, 15, 6, 4', row: '2', top: '37.5' });
         expect(g7(cut([6, 6], [2, 6], 'x'))).toMatchObject({ anchor: '7, 15, 1, 10, 9, 15, 5, 4' });
-        // Cut back to G7 in a second cut, the box is where saving after each
-        // cut leaves it: clamped, then moved back down six rows.
+        // Separate saves commit the clamp at G1. Within one Save the note
+        // ends at home, so its original box must survive byte for byte.
         const separate = shapes(ZipPackage.open(write_xlsx_workbook_cell_edits(
             new Uint8Array(Buffer.from(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: cut([6, 6], [0, 6], 'x') }]))),
             [{ sheetIndex: 0, edits: cut([0, 6], [6, 6], 'x') }],
@@ -563,8 +552,8 @@ describe('a cut moves its notes', () => {
             { row: 0, col: 6, value: '', valueEditOrder: 2, movedFrom: { row: 6, col: 6, order: 1 } },
             { row: 6, col: 6, value: 'x', valueEditOrder: 2, movedFrom: { row: 0, col: 6, order: 2 } },
         ]);
-        expect(combined).toEqual(separate);
-        expect(combined.anchor).not.toBe(shapes(ZipPackage.open(raw))[4].anchor);
+        expect(combined).not.toEqual(separate);
+        expect(combined).toEqual(shapes(ZipPackage.open(raw))[4]);
         expect(refs(save([
             { row: 6, col: 6, value: '' },
             { row: 0, col: 6, value: '', valueEditOrder: 2, movedFrom: { row: 6, col: 6, order: 1 } },
