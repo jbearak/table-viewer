@@ -1226,6 +1226,9 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
         expect(capability.identity.sourceBasis).toEqual(initial.identity.sourceBasis);
         expect(capability.identity.authority).toEqual(initial.identity.authority);
         expect(session.acknowledged_current()).toBe(false);
+        expect(session.acknowledged_physical_digest()).toBeUndefined();
+        expect(session.can_reuse_source('authority-digest')).toBe(true);
+        expect(session.can_reuse_source('different-digest')).toBe(false);
         ack(session, capability);
         expect(session.acknowledged_current()).toBe(true);
 
@@ -1233,6 +1236,25 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
         editable = false;
         expect(session.recapture_current_projection({ deliver: true })).toBe(false);
         expect(posted).toHaveLength(2);
+    });
+
+    it('stops reusing acknowledged rows on a stale refresh or a new receiver', async () => {
+        const { session, posted } = make_session();
+        session.replace_adoption(adoption());
+        session.ready();
+        await settle();
+        ack(session, snapshot(posted));
+        session.deliver_current_material();
+        await settle();
+        ack(session, snapshot(posted), 'stale');
+        expect(session.can_reuse_source('authority-digest')).toBe(false);
+
+        session.ready();
+        await settle();
+        ack(session, snapshot(posted));
+        expect(session.can_reuse_source('authority-digest')).toBe(true);
+        session.begin_ready();
+        expect(session.can_reuse_source('authority-digest')).toBe(false);
     });
 
     it('delivers the material it holds, even when a newer write installed it', async () => {

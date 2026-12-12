@@ -10488,7 +10488,7 @@ export function attach_viewer(
      */
     function may_keep_acknowledged_source(candidate: SourceCandidate): boolean {
         return header_settlement_waiter === undefined
-            && candidate.observation.digest === session.acknowledged_physical_digest()
+            && session.can_reuse_source(candidate.observation.digest)
             && candidate.observation.comparisonDigest
                 === source_observation?.comparisonDigest;
     }
