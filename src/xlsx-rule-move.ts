@@ -286,6 +286,10 @@ export class RuleMoves {
         if (this.growth > MAX_WORKBOOK_FILE_BYTES) this.refuse('would expand the worksheet too far');
     }
 
+    get hasCuts(): boolean { return this.sources.size > 0; }
+
+    cutSheets(): IterableIterator<number> { return this.sources.keys(); }
+
     hasMoves(sheet: number): boolean { return this.sources.has(sheet); }
 
     /** Visit each remaining strip independently. Looking up just one cut

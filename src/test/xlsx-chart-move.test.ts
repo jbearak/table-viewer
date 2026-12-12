@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { expect, it } from 'vitest';
-import { move_chart_sources } from '../xlsx-chart-move';
+import { expect, it, vi } from 'vitest';
+import { move_chart_sources, moved_chart_parts } from '../xlsx-chart-move';
 import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
 import { RuleMoves } from '../xlsx-rule-move';
 import { ZipPackage } from '../zip-package';
@@ -141,12 +141,14 @@ it('resolves unqualified worksheet sources, refuses disagreeing hosts and accept
 it('follows a chart user-shape drawing once through a cycle, folding case aliases and ignoring external targets', () => {
     const path = '/xl/charts/extra.xml';
     const withShapes = part(book, chart1).replace('</c:chartSpace>', '<c:userShapes r:id="rId1"/></c:chartSpace>');
-    expect(() => save(values, variant({ [chart1]: withShapes }))).toThrow(/user-shapes/);
+    expect(part(save(values, variant({ [chart1]: withShapes })), chart1))
+        .toBe(withShapes.replace('$B$2:$B$4', '$F$7:$F$9'));
     const raw = variant({
         [chart1]: withShapes,
         '/xl/charts/_rels/chart1.xml.rels': part(book, drawingRels)
             .replace(rel + '/chart"', rel + '/chartUserShapes"').replace('../charts/chart1.xml', '../drawings/shapes.xml'),
-        '/xl/drawings/shapes.xml': '<shapes/>',
+        '/xl/drawings/shapes.xml': `<cdr:userShapes xmlns:cdr="http://schemas.openxmlformats.org/drawingml/2006/chartDrawing"`
+            + ` xmlns:c="${c}" xmlns:r="${rel}"><c:chart r:id="rId1"/><c:chart r:id="a"/><c:chart r:id="b"/></cdr:userShapes>`,
         '/xl/drawings/_rels/shapes.xml.rels': part(book, drawingRels).replace('chart1.xml', 'CHART1.XML')
             .replace('</Relationships>', `<Relationship Id="a" Type="${rel}/chart" Target="..${path.slice(3)}"/>`
                 + `<Relationship Id="b" Type="${rel}/chart" TargetMode="External" Target="https://example.org/chart"/></Relationships>`),
@@ -171,7 +173,7 @@ it('refuses unreadable sources, ambiguous full ranges and malformed XML, while p
 
 it('rejects broken chart links and only requires UTF-8 when the part changes', () => {
     const rels = part(book, drawingRels);
-    for (const bad of [rels.replace('chart1.xml', 'absent.xml'), rels.replace('rId1', 'missing'),
+    for (const bad of [rels.replace('chart1.xml', 'absent.xml'),
         rels.replace('</Relationships>', `<Relationship Id="rId1" Type="${rel}/image" Target="x"/></Relationships>`)]) {
         expect(() => save(values, variant({ [drawingRels]: bad }))).toThrow(/chart|drawing/);
     }
@@ -246,4 +248,165 @@ it('indexes 1,000 independent series against 1,000 disjoint gestures by source p
     expect(move_chart_sources(xml, chart1, new Set([0]), index)).toBe(xml);
     expect(index.operations).toBeLessThanOrEqual(2000);
     expect(index.candidates).toBe(0);
+});
+
+it('never opens charts or drawings for a plain edit, even with unsupported chart formulas', () => {
+    const xml = chart(f("'Sales Q1'!R1C1") + f("'Sales Q1:Dashboard'!A1"));
+    const raw = variant({ [chart1]: xml });
+    const read = vi.spyOn(ZipPackage.prototype, 'read');
+    try {
+        const out = write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: 'Day 1' }] }]);
+        const empty = new RuleMoves(['Sales Q1'], []);
+        const worksheet = vi.fn(() => Buffer.alloc(0));
+        expect(moved_chart_parts(ZipPackage.open(raw), [{ path: dashboard }], worksheet, () => empty, () => {})).toEqual([]);
+        expect(worksheet).not.toHaveBeenCalled();
+        expect(read.mock.calls.filter(([path]) => /xl\/(charts|drawings)\//.test(path))).toEqual([]);
+        expect(part(out, chart1)).toBe(xml.toString());
+    } finally {
+        read.mockRestore();
+    }
+    expect(rewrite(xml, [])).toBe(xml.toString());
+});
+
+it('preserves unsupported sources outside the cut and refuses affected ones', () => {
+    const xml = chart(f('Other!R1C1') + f('Other!A1:') + f('Data!R2C2') + f('Data:Other!B2')
+        + f('Other!A1(') + f('Missing!R1C1'));
+    expect(rewrite(xml, [a1])).toBe(xml.toString());
+    for (const operand of ['Data!R1C1', 'Data:Other!A1']) {
+        expect(() => rewrite(chart(f(operand)), [a1])).toThrow(/chart source/);
+    }
+});
+
+it('moves quoted and bare current-book references without dropping [0] or spill markers', () => {
+    const xml = chart(f("('[0]Data'!B2:B4,[0]Data!B2,[1]Data!B2)") + f('Data!B2:B4#'));
+    expect(rewrite(xml, values)).toBe(xml.toString().replaceAll('B2:B4', 'F7:F9').replace('[0]Data!B2', '[0]Data!F7'));
+    const before = part(book, chart1).replace("'Sales Q1'!$B$2:$B$4", "'[0]Sales Q1'!$B$2:$B$4");
+    expect(part(save(values, variant({ [chart1]: before })), chart1)).toBe(before.replace('$B$2:$B$4', '$F$7:$F$9'));
+});
+
+it('leaves XlsxWriter named sources intact while the name writer moves their definition', () => {
+    const raw = readFileSync('src/test/fixtures/cut-chart-name.xlsx');
+    const out = save(values, raw);
+    expect(part(out, chart1)).toContain('<c:f>Data!Cafe\u0301</c:f>');
+    expect(part(out, chart1)).toBe(part(raw, chart1));
+    expect(part(out, '/xl/workbook.xml')).toContain('name="Cafe\u0301">Data!$F$7:$F$9</definedName>');
+    const xml = chart(f('Data!Revenue?') + f('Data!B2?') + f('Data!Cost?B2'));
+    expect(rewrite(xml, values)).toBe(xml.toString());
+});
+
+const full = (name: string, range: string) => `<x:${name}><x:sqref>${range}</x:sqref></x:${name}>`;
+it('accepts the unquoted spaced worksheet qualifier in a formulaRef', () => {
+    const xml = chart(full('formulaRef', 'Sales Q1!B2:B4'));
+    const out = move_chart_sources(xml, chart1, new Set([1]), new RuleMoves(['Sales Q1', 'Other'], values));
+    expect(Buffer.from(out).toString()).toBe(xml.toString().replace('B2:B4', 'F7:F9'));
+});
+
+it.each(['numRef', 'strRef', 'val', 'cat', 'ser'])('couples visible and full sources under %s', parent => {
+    for (const name of ['fullRef', 'formulaRef']) {
+        const ext = '<q:extLst><q:ext>' + full(name, 'Data!B2:B4') + '</q:ext></q:extLst>';
+        const ref = parent === 'strRef' || parent === 'cat' ? 'strRef' : 'numRef';
+        const visible = `<q:${ref}>` + f('Data!B2:B3') + (parent === ref ? ext : '') + `</q:${ref}>`;
+        const role = ref === 'strRef' ? 'cat' : 'val';
+        const xml = chart(`<q:ser><q:${role}>` + visible + (parent === role ? ext : '')
+            + `</q:${role}>` + (parent === 'ser' ? ext : '') + '</q:ser>');
+        expect(rewrite(xml, values.slice(0, 2))).toBe(xml.toString());
+        expect(rewrite(xml, values)).toBe(xml.toString().replace('B2:B3', 'F7:F8').replace('B2:B4', 'F7:F9'));
+    }
+});
+
+it('applies whole cuts independently to unions, repeated full sources and alternate spellings', () => {
+    for (const anchors of [
+        full('fullRef', '(Data!B2:B4,Data!A1)'),
+        full('fullRef', 'Data!B2:B4') + full('fullRef', 'Data!A1'),
+        '<mc:AlternateContent><mc:Choice>' + full('fullRef', 'Data!B2:B4') + '</mc:Choice><mc:Fallback>'
+            + full('fullRef', "'DATA'!$B$4:$B$2") + '</mc:Fallback></mc:AlternateContent>',
+    ]) {
+        const xml = chart('<q:numRef>' + f('Data!B2:B3') + anchors + '</q:numRef>');
+        expect(rewrite(xml, values.slice(0, 2))).toBe(xml.toString());
+        expect(rewrite(xml, values)).toBe(xml.toString().replace('B2:B3', 'F7:F8').replace('B2:B4', 'F7:F9')
+            .replace('$B$4:$B$2', '$F$9:$F$7'));
+    }
+});
+
+it('compares resolved sheets before coupling a filtered source to its visible range', () => {
+    for (const [visible, anchor] of [['B2:B3', 'Data!B2:B4'], ['Data!B2:B3', 'B2:B4']]) {
+        const xml = chart('<q:numRef>' + f(visible) + full('fullRef', anchor) + '</q:numRef>');
+        expect(rewrite(xml, values, [1])).toBe(xml.toString());
+        expect(rewrite(xml, values, [0])).toBe(xml.toString().replace('B2:B3', 'F7:F8').replace('B2:B4', 'F7:F9'));
+        expect(() => rewrite(xml, values, [0, 1])).toThrow(/unambiguous worksheet/);
+    }
+});
+
+const dashboard = '/xl/worksheets/sheet2.xml', dataSheet = '/xl/worksheets/sheet1.xml';
+const dashboardRels = '/xl/worksheets/_rels/sheet2.xml.rels';
+const drawing = '/xl/drawings/drawing1.xml';
+
+it.each([dashboard, dataSheet])('leaves dangling drawing IDs and unused targets unchanged on %s', path => {
+    const rels = path === dashboard ? dashboardRels : '/xl/worksheets/_rels/sheet1.xml.rels';
+    const dangling = '<drawing r:id="missing"/>';
+    const raw = variant({
+        [dashboard]: part(book, dashboard).replace('<drawing r:id="rId1"/>', ''),
+        [path]: part(book, path).replace('<drawing r:id="rId1"/>', '').replace('</worksheet>', dangling + '</worksheet>'),
+        [rels]: part(book, dashboardRels),
+    });
+    const out = save(values, raw);
+    for (const untouched of [rels, drawing, drawingRels, chart1]) expect(part(out, untouched)).toBe(part(raw, untouched));
+    if (path === dashboard) expect(part(out, path)).toBe(part(raw, path));
+    else expect(part(out, path)).toContain(dangling);
+});
+
+it('follows namespace-qualified IDs only and ignores custom drawing elements and unused chart links', () => {
+    const orphan = '/xl/charts/orphan.xml';
+    const raw = variant({
+        [dataSheet]: part(book, dataSheet).replace('</worksheet>', '<extLst><ext><custom:drawing xmlns:custom="urn:custom"'
+            + ' r:id="bad"/></ext></extLst></worksheet>'),
+        '/xl/worksheets/_rels/sheet1.xml.rels': part(book, dashboardRels).replace('rId1', 'bad').replace('drawing1.xml', 'absent.xml'),
+        [dashboard]: part(book, dashboard).replace('<drawing r:id=', `<drawing xmlns:z="${rel}" z:id=`),
+        [drawingRels]: part(book, drawingRels).replace('</Relationships>',
+            `<Relationship Id="unused" Type="${rel}/chart" Target="../charts/orphan.xml"/>`
+            + `<Relationship Id="bad" Type="${rel}/chart" Target="../charts/absent.xml"/></Relationships>`),
+        [orphan]: part(book, chart1),
+    });
+    const out = save(values, raw);
+    expect(part(out, orphan)).toBe(part(raw, orphan));
+    expect(part(out, chart1)).toContain('$F$7:$F$9');
+    const unmatched = variant({ [drawingRels]: part(book, drawingRels).replace('rId1', 'missing') });
+    expect(part(save(values, unmatched), chart1)).toBe(part(book, chart1));
+});
+
+it('refuses unreadable parts reached by live drawing or chart IDs', () => {
+    for (const path of [drawing, chart1]) {
+        expect(() => save(values, variant({ [path]: '<broken>' }))).toThrow(/cannot read the chart or drawing/);
+    }
+    const missing = part(book, dashboardRels).replace('drawing1.xml', 'absent.xml');
+    expect(() => save(values, variant({ [dashboardRels]: missing }))).toThrow(/missing chart or drawing part/);
+});
+
+// XlsxWriter cannot share a drawing across sheets. Reuse its live sheet
+// link and fan one drawing out to as many qualified charts as hosts.
+it('visits a shared drawing once without copying every host into every chart', () => {
+    const count = 256;
+    const zip = ZipPackage.open(book);
+    const hosts = Array.from({ length: count }, (_, i) => ({ path: `xl/worksheets/host${i}.xml` }));
+    const worksheet = zip.read(dashboard)!;
+    const link = zip.read(dashboardRels)!;
+    const refs: string[] = [], links: string[] = [];
+    for (let i = 0; i < count; i++) {
+        zip.add(`/xl/worksheets/_rels/host${i}.xml.rels`, link);
+        zip.add(`/xl/charts/shared${i}.xml`, chart(f('Data!B2:B4')));
+        refs.push(`<c:chart r:id="id${i}"/>`);
+        links.push(`<Relationship Id="id${i}" Type="${rel}/chart" Target="../charts/shared${i}.xml"/>`);
+    }
+    zip.add(drawing, Buffer.from(`<wsDr xmlns:c="${c}" xmlns:r="${rel}">${refs.join('')}</wsDr>`));
+    zip.add(drawingRels, Buffer.from(part(book, drawingRels).replace(/<Relationship .+?\/>/, links.join(''))));
+    const moves = new RuleMoves(['Data'], values);
+    const add = vi.spyOn(Set.prototype, 'add');
+    try {
+        const changes = moved_chart_parts(zip, hosts, () => worksheet, () => moves, () => {});
+        const numericAdds = add.mock.calls.filter(([key]) => typeof key === 'number').length;
+        expect(changes).toHaveLength(count);
+        expect(numericAdds).toBeLessThan(count * 3);
+    } finally {
+        add.mockRestore();
+    }
 });

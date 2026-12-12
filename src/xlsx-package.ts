@@ -2404,8 +2404,13 @@ export function write_xlsx_workbook_cell_edits(
         }));
         let rule_moves: RuleMoves | undefined;
         const get_rule_moves = () => rule_moves ??= new RuleMoves(sheet_names, moves);
-        for (const change of moved_chart_parts(zip, parts,
-            index => read_worksheet_bytes(index, 'Could not read a worksheet to save'), get_rule_moves, assert_rewritable_utf8)) {
+        for (const change of moved_chart_parts(
+            zip, parts, index => read_worksheet_bytes(index, 'Could not read a worksheet to save'),
+            get_rule_moves, assert_rewritable_utf8, {
+                sheets: workbook_sheets,
+                hasCuts: moves.some(m => m.sourceRow !== m.destinationRow || m.sourceColumn !== m.destinationColumn),
+            },
+        )) {
             metadata_replacements.push(change);
         }
         const formula_budget = create_workbook_budget();
