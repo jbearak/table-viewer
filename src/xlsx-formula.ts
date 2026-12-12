@@ -2540,3 +2540,124 @@ export function retarget_moved_metadata_formula(
     }
     return written === 0 ? formula : out + formula.slice(written);
 }
+
+export interface FormulaNameUse {
+    readonly key: string;
+    readonly sheet?: string;
+    readonly workbook: boolean;
+    readonly call?: string;
+}
+
+export interface FormulaNameScan {
+    readonly uses: FormulaNameUse[];
+    readonly references: FormulaReferenceToken[];
+    readonly unsupported: boolean;
+}
+
+/**
+ * Read names in expression positions, including function arguments. In a
+ * definition also retain A1 corners (the $ flags matter) and flag grammar
+ * we cannot bind. In a cell the ordinary dependency scans handle those.
+ */
+export function formula_name_uses(formula: string, definition = false): FormulaNameScan {
+    const uses: FormulaNameUse[] = [];
+    const references: FormulaReferenceToken[] = [];
+    let unsupported = false;
+    const word = /[\p{L}_\\][\p{L}\p{M}\p{N}_.\\?]*/uy;
+    const number = /(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?/y;
+    const parameters = new Set<string>();
+    // A simple named LAMBDA may contain parameter identifiers, which
+    // belong to this call alone. Complex bindings can fall back on edit.
+    const lambda = definition && /^=?\s*(?:_xlfn\.)?LAMBDA\s*\(/i.exec(formula);
+    if (lambda) {
+        const parameter = /\s*([\p{L}_\\][\p{L}\p{M}\p{N}_.\\?]*)\s*,/uy;
+        parameter.lastIndex = lambda[0].length;
+        for (let match; (match = parameter.exec(formula));) parameters.add(sheet_name_key(match[1]));
+    }
+    let i = formula.startsWith('=') ? 1 : 0;
+    while (i < formula.length) {
+        const char = formula[i];
+        if (char === '"') {
+            i = opaque_span_end_at(formula, i)!;
+            continue;
+        }
+        if (char === '#') {
+            ERROR_LITERAL.lastIndex = i;
+            const literal = ERROR_LITERAL.exec(formula);
+            if (!literal) unsupported = true;
+            i += literal?.[0].length ?? 1;
+            continue;
+        }
+        const workbook = formula.startsWith('[0]!', i);
+        if (char === '[' && !workbook) {
+            // A structured reference inside a definition is opaque. A
+            // positive book index qualifies a foreign name or cell.
+            const end = opaque_span_end_at(formula, i)!;
+            const prefix = sheet_prefix_at(formula, end).prefix;
+            if (formula[end] === '!' || prefix) {
+                i = end + (prefix?.length ?? 1);
+                word.lastIndex = i;
+                i += word.exec(formula)?.[0].length ?? 0;
+            } else {
+                unsupported = true;
+                i = end;
+            }
+            continue;
+        }
+        if (workbook) i += 4;
+        // Excel also stores current-sheet operands as !A1 or !$A1.
+        if (!workbook && char === '!') i++;
+        const start = i;
+        const prefix = sheet_prefix_at(formula, start).prefix;
+        const ref = lexed_reference_at(formula, start, undefined, true);
+        if (ref) {
+            const [first, last] = ref.corners;
+            const sheetName = first.sheet?.name;
+            i = (last ?? first).end;
+            if (sheetName?.includes('[')) continue;
+            if (sheetName?.includes(':') || formula[i] === '!' || (last?.sheet
+                && (!sheetName || !same_sheet_name(sheetName, last.sheet.name)))) unsupported = true;
+            if (definition) references.push({ start, end: i, ...ref, ...(sheetName ? { sheetName } : {}) });
+            continue;
+        }
+        const span = !prefix && unquoted_3d_prefix_at(formula, start);
+        if (span) {
+            unsupported = true;
+            i = span.end;
+            continue;
+        }
+        if (prefix) i += prefix.length;
+        word.lastIndex = i;
+        const name = word.exec(formula)?.[0];
+        if (name) {
+            i += name.length;
+            if (prefix?.name.includes('[')) continue;
+            if (formula[i] === '[') {
+                unsupported = true;
+                continue;
+            }
+            const key = sheet_name_key(name);
+            if (!prefix && !workbook && (key === 'true' || key === 'false' || parameters.has(key))) continue;
+            const call = formula[past_space(formula, i)] === '(' ? name.toUpperCase() : undefined;
+            uses.push({ key, sheet: prefix?.name, workbook, call });
+            continue;
+        }
+        if (prefix || workbook || char === '!') {
+            unsupported = true;
+            continue;
+        }
+        if (char === "'") {
+            unsupported = true;
+            i = opaque_span_end_at(formula, i)!;
+            continue;
+        }
+        number.lastIndex = i;
+        const numeric = number.exec(formula);
+        if (numeric) i += numeric[0].length;
+        else {
+            if (!formula_space(char) && !'+-*/^%&=<>(),;{}@'.includes(char)) unsupported = true;
+            i++;
+        }
+    }
+    return { uses, references, unsupported };
+}

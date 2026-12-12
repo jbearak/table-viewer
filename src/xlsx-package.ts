@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { defined_name_collector } from './xlsx-defined-names';
 import { moved_chart_parts } from './xlsx-chart-move';
 import { RuleMoves } from './xlsx-rule-move';
 import { move_worksheet_rules } from './xlsx-rule-write';
@@ -22,6 +23,7 @@ import {
     type XlsxCellEdit,
 } from './xlsx-cell-write';
 import {
+    all_workbook_formula_cells_impact,
     compile_workbook_formula_graph,
     type WorkbookFormulaPlan,
     type FormulaDependencySheet,
@@ -39,6 +41,7 @@ import {
 } from './xlsx-formula';
 import {
     direct_child_elements,
+    find_first_element,
     find_first_element_by_local_name,
     type QualifiedElementSpan,
     get_tag_attr,
@@ -1710,6 +1713,7 @@ export function create_xlsx_formula_write_plan(
         [XLSX_FORMULA_WRITE_PLAN]: Object.freeze({
             sheetCount: plan.sheetCount,
             includesNonCellChanges,
+            ...(plan.includesDefinedNames ? { includesDefinedNames: true } : {}),
             invalidations,
             results,
         }),
@@ -1720,6 +1724,8 @@ export function create_xlsx_formula_write_plan(
 export interface XlsxFormulaWritePlanContents {
     /** The controller included suffix changes and links in this plan. */
     readonly includesNonCellChanges?: boolean;
+    /** Dependencies through workbook and local names were included before calculation. */
+    readonly includesDefinedNames?: boolean;
     readonly sheetCount: number;
     readonly invalidations: readonly XlsxFormulaCacheAddress[];
     readonly results: readonly XlsxFormulaCacheResult[];
@@ -1746,6 +1752,7 @@ export function restore_xlsx_formula_write_plan(contents: XlsxFormulaWritePlanCo
         [XLSX_FORMULA_WRITE_PLAN]: Object.freeze({
             sheetCount,
             includesNonCellChanges: contents.includesNonCellChanges,
+            ...(contents.includesDefinedNames === true ? { includesDefinedNames: true } : {}),
             invalidations: Object.freeze(contents.invalidations.map(address)),
             results: Object.freeze(contents.results.map((result) => {
                 if (typeof result.value !== 'string' || !Number.isFinite(Number(result.value))) {
@@ -2606,27 +2613,82 @@ export function write_xlsx_workbook_cell_edits(
     const unplanned_changes = replay_roots.length > 0 || (!formula_write_plan?.includesNonCellChanges && active.some(
         ({ link_edits, row_changes }) => link_edits?.length || row_changes?.removeRows.length || row_changes?.appendRows.length,
     ));
-    if (!formula_write_plan || unplanned_changes) {
+    const hint = options?.formulaDependencies?.length === parts.length ? options.formulaDependencies : undefined;
+    const changed_names = new Set(moved_name_keys.filter((key) => key !== ''));
+    const coverage = hint?.[0]?.formulaCache?.names || (formula_write_plan?.includesDefinedNames && !unplanned_changes);
+    const name_xml = coverage ? undefined : workbook_bytes
+        ?? (workbook_override === undefined ? read_part_bytes(zip, '/xl/workbook.xml') : Buffer.from(workbook_override));
+    const names = name_xml && index_of_bytes(name_xml, 'definedName') !== -1
+        ? defined_name_collector(name_xml, parse_workbook_xml(utf8_text(name_xml)).sheets.map(s => s.name), sheet_names)
+        : undefined;
+    const unchecked_names = !!formula_write_plan && !!names;
+    if (!formula_write_plan || unplanned_changes || unchecked_names) {
         const formula_budget = create_workbook_budget();
-        const dependency_sheets = options?.formulaDependencies?.length === parts.length
-            ? options.formulaDependencies
-            : parts.map((_part, sheet_index) => worksheet_formula_dependencies(
-                worksheet_scan_input(read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save')),
-                sheet_index, sheet_names, formula_budget,
-            ));
+        let incomplete = false;
+        const dependency_sheets: FormulaDependencySheet[] = parts.map((part, sheet_index) => {
+            const supplied = hint?.[sheet_index];
+            if (supplied && !names) return supplied;
+            // An older hint or plan may already cover a workbook whose
+            // relationship targets a missing part. The reader treats that
+            // worksheet as empty. Optional name discovery must do so too.
+            let xml: Uint8Array | undefined;
+            try {
+                const bytes = worksheet_bytes.get(sheet_index) ?? read_part_bytes(zip, '/' + part.path);
+                if (!bytes) return supplied ?? {};
+                worksheet_bytes.set(sheet_index, bytes);
+                xml = worksheet_scan_input(bytes);
+                const scanned = worksheet_formula_dependencies(xml, sheet_index, sheet_names, formula_budget,
+                    undefined, names);
+                if (!supplied) return scanned;
+                // Retain the accepted hint, including Header Row information.
+                const cache = supplied.formulaCache;
+                return {
+                    ...supplied,
+                    formulaDependencies: supplied.formulaDependencies ?? scanned.formulaDependencies,
+                    optionalFormulaDependencies: supplied.optionalFormulaDependencies ?? scanned.optionalFormulaDependencies,
+                    formulaCells: supplied.formulaCells ?? scanned.formulaCells,
+                    formulaCache: cache && scanned.formulaCache
+                        ? { ...cache, onEdit: [...cache.onEdit, ...scanned.formulaCache.onEdit] }
+                        : cache ?? scanned.formulaCache,
+                };
+            } catch (error) {
+                if (!names || (!hint && !formula_write_plan)) throw error;
+                incomplete = true;
+                if (!xml || supplied?.formulaCells) return supplied ?? {};
+                const worksheet = xml;
+                // A best-effort coverage scan cannot introduce a new limit
+                // check. Fall back to clearing existing formula cells.
+                const cells: number[] = [];
+                const data = find_first_element_by_local_name(xml, 'sheetData')?.element;
+                if (data) scan_rows(xml, data.inner_start, data.inner_end, {
+                    on_cell(row, col, span) {
+                        if (find_first_element(worksheet, 'f', span.inner_start, span.inner_end)) cells.push(row, col);
+                    },
+                });
+                return { formulaCells: cells };
+            }
+        });
+        if (names && dependency_sheets.length) {
+            const first = dependency_sheets[0];
+            dependency_sheets[0] = { ...first, formulaCache: {
+                ...(first.formulaCache ?? { onEdit: [], outputs: [] }), names: names.graph,
+            } };
+        }
         // Link replacement can change a synthesized display value just as a
         // clear can promote it to a real cell. Both are roots, never edits
         // to feed the calculator as a guessed literal.
         const links = active.flatMap(({ sheetIndex, link_edits }) => (link_edits ?? []).map(link => ({
             sheetIndex, row: link.row, column: link.col,
         })));
-        const formula_impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(
+        const formula_impact = incomplete ? all_workbook_formula_cells_impact(dependency_sheets)
+            : compile_workbook_formula_graph(dependency_sheets).invalidatedBy(
             active.flatMap(({ sheetIndex, edits }) => edits.map(edit => ({
                 sheetIndex, row: edit.row, column: edit.col,
             }))),
             {
                 contentChanged: true,
                 links: links.concat(replay_roots),
+                followsGroupOutputs: changed_names.size > 0,
                 removedRows: active.flatMap(({ sheetIndex, row_changes }) =>
                     (row_changes?.removeRows ?? []).map(row => ({ sheetIndex, row }))),
             },
@@ -2640,8 +2702,8 @@ export function write_xlsx_workbook_cell_edits(
     // A moved defined name can read other cells than before, so a formula
     // that reads it, directly or through other names, and everything that
     // depends on that formula, no longer has a valid cached result. The
-    // dependency graph does not follow names, so its readers are found here.
-    const changed_names = new Set(moved_name_keys.filter((key) => key !== ''));
+    // new graph describes the rewritten definitions. Keep the cut pass for
+    // removed edges and for readers of the cells an array fills.
     if (changed_names.size > 0 && workbook_bytes !== undefined) {
         // Names that read a changed name, closed over aliases by walking an
         // index of which names each name reads.
@@ -2675,6 +2737,13 @@ export function write_xlsx_workbook_cell_edits(
         const dependency_budget = create_workbook_budget();
         type Address = { sheetIndex: number; row: number; column: number };
         const readers: Address[] = [];
+        // Include already reached anchors: the first walk delegated group
+        // expansion here instead of clearing unrelated formulas.
+        for (const [sheetIndex, cells] of formula_invalidations_by_sheet) {
+            for (const { row, column } of cells) readers.push({ sheetIndex, row, column });
+        }
+        const cut_names = defined_name_collector(workbook_bytes,
+            parse_workbook_xml(utf8_text(workbook_bytes)).sheets.map(sheet => sheet.name), sheet_names);
         // Every array formula's output range, by its anchor: what reads one
         // of those cells depends on the array, which the graph doesn't know.
         const arrays = new Map<string, NonNullable<ReturnType<typeof parse_cell_area>>>();
@@ -2695,9 +2764,12 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_scan_input(xml),
                 sheet_index,
                 sheet_names,
-                dependency_budget,
+                dependency_budget, undefined, cut_names,
             );
         });
+        if (dependency_sheets.length) {
+            (dependency_sheets[0].formulaCache ??= { onEdit: [], outputs: [] }).names = cut_names.graph;
+        }
         if (readers.length > 0) {
             const graph = compile_workbook_formula_graph(dependency_sheets);
             const invalidated = new Set<string>();
@@ -2804,7 +2876,9 @@ export function write_xlsx_workbook_cell_edits(
     // A move changes formula source text after the renderer's calculation plan
     // was made. Its numeric results describe the old formulas, so retain none;
     // every result address was already added to invalidations above.
-    for (const result of moves.length > 0 || unplanned_changes ? [] : formula_write_plan?.results ?? []) {
+    // An older plan can have evaluated a dependent against a stale named
+    // input. Its invalidations survive, but those numbers are unverified.
+    for (const result of moves.length > 0 || unplanned_changes || unchecked_names ? [] : formula_write_plan?.results ?? []) {
         const sheet = formula_results_by_sheet.get(result.sheetIndex) ?? [];
         sheet.push(result);
         formula_results_by_sheet.set(result.sheetIndex, sheet);

@@ -54,6 +54,8 @@ interface InvalidationOptions {
     readonly links?: readonly WorkbookCellAddress[];
     /** A reachability query, not an edit (e.g. the #REF! review). */
     readonly dependenciesOnly?: boolean;
+    /** A cut that rewrote names will expand affected output groups in its fills pass. */
+    readonly followsGroupOutputs?: boolean;
 }
 
 export interface WorkbookFormulaGraph {
@@ -75,6 +77,7 @@ export interface WorkbookFormulaEdit extends WorkbookCellAddress {
 }
 
 export interface WorkbookFormulaPlan {
+    readonly includesDefinedNames?: boolean;
     readonly sheetCount: number;
     readonly impact: WorkbookFormulaImpact;
     readonly targets: readonly WorkbookCellAddress[];
@@ -809,6 +812,39 @@ export function compile_workbook_formula_graph(
         }
     }
 
+    // Name ordinals follow real formula ordinals and never become cell
+    // addresses. Resolve all reader addresses before reserving that suffix.
+    const names = sheets[0]?.formulaCache?.names;
+    const name_readers: number[][] = [];
+    if (names) {
+        for (let i = 0; i < names.readers.length; i += 4) {
+            const r = names.readers;
+            (name_readers[r[i]] ??= []).push(formula_ordinal(r[i + 1], r[i + 2], r[i + 3]));
+        }
+        const base = formula_sheets.length;
+        for (let i = 0; i < names.aliases.length; i += 2) {
+            (name_readers[names.aliases[i]] ??= []).push(base + names.aliases[i + 1]);
+        }
+        for (const id of names.onEdit) on_edit.add(base + id);
+        const refs = names.sources;
+        for (let i = 0; i < refs.length; i += 6) {
+            const ordinal = base + refs[i];
+            const sheet = refs[i + 1];
+            const point = refs[i + 2] === refs[i + 4] && refs[i + 3] === refs[i + 5];
+            if (reference_count >= MAX_WORKBOOK_FORMULA_REFERENCES
+                || (!point && range_count >= MAX_WORKBOOK_FORMULA_RANGES)) {
+                on_edit.add(ordinal);
+                continue;
+            }
+            reference_count++;
+            if (point) exact_by_sheet[sheet].push(refs[i + 2], refs[i + 3], ordinal);
+            else {
+                range_count++;
+                ranges_by_sheet[sheet].push(refs[i + 2], refs[i + 3], refs[i + 4], refs[i + 5], ordinal);
+            }
+        }
+    }
+
     const sources = sheets.map((_, sheet_index): CompiledSourceSheet => {
         const exact = exact_by_sheet[sheet_index];
         const exact_order = Array.from(
@@ -884,7 +920,9 @@ export function compile_workbook_formula_graph(
         let has_extra_seeds = edited && (on_edit.size > 0 || removed.size > 0 || !!options?.links?.length);
         let reached_group = false;
 
-        const visited = new Uint8Array(formula_sheets_array.length);
+        const name_queue: number[] = [];
+        let name_cursor = 0;
+        const visited = new Uint8Array(formula_sheets_array.length + (names?.count ?? 0));
         const consumed_ranges = sources.map(
             (source) => new Uint8Array(source.ranges.length / RANGE_STRIDE),
         );
@@ -895,6 +933,11 @@ export function compile_workbook_formula_graph(
         const enqueue_formula = (ordinal: number): void => {
             if (visited[ordinal]) return;
             visited[ordinal] = 1;
+            if (ordinal >= formula_sheets_array.length) {
+                if (edited) has_extra_seeds = true;
+                name_queue.push(ordinal - formula_sheets_array.length);
+                return;
+            }
             if (grouped.has(ordinal)) reached_group = true;
             if (edited && supplemental.has(ordinal)) has_extra_seeds = true;
             affected_size += 1;
@@ -956,13 +999,20 @@ export function compile_workbook_formula_graph(
             }
         }
         let wave_start = 0;
-        while (wave_start < queue.length) {
+        while (wave_start < queue.length || name_cursor < name_queue.length) {
             // Close exact edges before touching ranges. Deep exact chains
             // then become one point wave instead of repeating the spatial
             // query once per link.
             const points_by_sheet = new Map<number, WorkbookCellAddress[]>();
             let exact_cursor = wave_start;
-            while (exact_cursor < queue.length) {
+            while (exact_cursor < queue.length || name_cursor < name_queue.length) {
+                if (name_cursor < name_queue.length) {
+                    for (const reader of name_readers[name_queue[name_cursor++]] ?? []) {
+                        enqueue_formula(reader);
+                        if (++since_yield >= CELLS_PER_INVALIDATION_STEP) { since_yield = 0; yield; }
+                    }
+                    continue;
+                }
                 if (++since_yield >= CELLS_PER_INVALIDATION_STEP) {
                     since_yield = 0;
                     yield;
@@ -1000,7 +1050,7 @@ export function compile_workbook_formula_graph(
 
         // The graph only knows the anchor. A reader of any follower can
         // change too, so clear the entire workbook without replacing results.
-        if (has_extra_seeds && reached_group) return { ...all_workbook_formula_cells_impact(all_cells), clearOnly: true };
+        if (has_extra_seeds && reached_group && !options?.followsGroupOutputs) return { ...all_workbook_formula_cells_impact(all_cells), clearOnly: true };
 
         const empty: FormulaSheetImpact = {
             size: 0,
@@ -1136,6 +1186,7 @@ export function plan_workbook_formula_recalculation(
     const impact = impact_with_added_cells(dependency_impact, edited_formula_cells);
     return {
         sheetCount: sheets.length,
+        ...(sheets[0]?.formulaCache?.names && !options.impact && !options.graph ? { includesDefinedNames: true } : {}),
         impact,
         formulaLimitExceeded: target_limit_exceeded
             || final_formula_count > MAX_WORKBOOK_FORMULAS,

@@ -37,8 +37,12 @@ export function collect_formula_dependencies(
     budget: WorkbookBudget, formula: string, row: number, column: number,
     sheet_index: number, sheet_names: readonly string[],
     ordinary: number[], three_d: number[], cache: FormulaCacheDependencies,
+    names?: import('./xlsx-defined-names').DefinedNameCollector, sharedMaster?: string,
 ): void {
-    const scan: { needsRangeTokens?: boolean; resizeCalls?: number[] } = {};
+    const scan: { needsRangeTokens?: boolean; resizeCalls?: number[]; boundCalls?: Set<string> } = {};
+    if (names?.collect(formula, sheet_index, row, column, scan, sharedMaster)) {
+        mark_on_edit(cache.onEdit, row, column);
+    }
     const direct = workbook_a1_formula_references(formula, sheet_index, sheet_names,
         formula.includes(':') ? scan : undefined);
     for (const ref of direct) {

@@ -8,7 +8,7 @@ const RECALCULATE_ON_EDIT = new Set([
 ]);
 
 /** A volatile call or a function whose inputs we can't know (including add-ins). */
-export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: number[] }): boolean {
+export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: number[]; boundCalls?: ReadonlySet<string> }): boolean {
     if (!formula.includes('(')) return false;
     const identifier = /[\p{L}\p{N}\p{M}_.\\?]+/uy;
     for (let index = 0; index < formula.length;) {
@@ -28,6 +28,10 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
         while (/\s/.test(formula[index] ?? '')) index++;
         if (formula[index] !== '(') continue;
         const name = word[0].toUpperCase().replace(/^(?:_XLFN\.|_XLWS\.)+/, '');
+        // A qualified named call must not hide a built-in of the same
+        // spelling elsewhere in the expression, e.g. NOW()+Data!NOW(3).
+        if (scan?.boundCalls?.has(word[0].toUpperCase())
+            && (formula[start - 1] === '!' || !EXCEL_FUNCTIONS.has(name))) continue;
         if (formula[start - 1] === '!' || formula[start - 1] === ']'
             || RECALCULATE_ON_EDIT.has(name) || !EXCEL_FUNCTIONS.has(name)) return true;
         // Only these two functions size their third argument to the first.
@@ -38,6 +42,8 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
 
 /** Additional facts for cache invalidation only. Neither consumes ordinary A1 admission budget. */
 export interface FormulaCacheDependencies {
+    /** Attached once, to the first worksheet of a workbook with defined names. */
+    names?: import('./xlsx-defined-names').DefinedNameGraph;
     /** Row/column pairs, including owners of 3D records that couldn't fit. */
     readonly onEdit: number[];
     /** Packed offsets charged for admission but superseded by narrower conditional reads. */

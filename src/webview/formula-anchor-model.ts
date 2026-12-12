@@ -450,6 +450,27 @@ export function layout_affected_formula_cells(
             if (changed(structured[offset + 2])) add(sheetIndex, structured[offset], structured[offset + 1]);
         }
     });
+    // Layout changes can alter a definition even when there are no
+    // edited cell coordinates. Seed its direct and transitive readers.
+    const names = sheets[0]?.formulaCache?.names;
+    if (names) {
+        const affected = new Set<number>();
+        const aliases = new Map<number, number[]>();
+        for (let i = 0; i < names.sources.length; i += 6) {
+            if (changed(names.sources[i + 1])) affected.add(names.sources[i]);
+        }
+        for (let i = 0; i < names.aliases.length; i += 2) {
+            const id = names.aliases[i];
+            const readers = aliases.get(id) ?? [];
+            readers.push(names.aliases[i + 1]);
+            aliases.set(id, readers);
+        }
+        for (const id of affected) for (const reader of aliases.get(id) ?? []) affected.add(reader);
+        const readers = names.readers;
+        for (let i = 0; i < readers.length; i += 4) {
+            if (affected.has(readers[i])) add(readers[i + 1], readers[i + 2], readers[i + 3]);
+        }
+    }
     return [...cells.values()];
 }
 
