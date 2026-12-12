@@ -69,6 +69,7 @@ import {
 } from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
 import { collect_formula_output, type FormulaCacheDependencies } from './xlsx-formula-cache';
+import { DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
 export { iso_to_serial } from './xlsx-cell-value';
@@ -2212,6 +2213,7 @@ function worksheet_formula_state(
     sheet_index = 0,
     sheet_names: readonly string[] = [sheet_name ?? ''],
     formula_budget: WorkbookBudget = create_workbook_budget(),
+    names?: DefinedNameCollector,
 ): WorksheetFormulaState {
     const formulas: WorksheetFormulaCell[] = [];
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
@@ -2298,11 +2300,20 @@ function worksheet_formula_state(
             else assert_safe_xlsx_formula_text(formula_text);
             collect_formula_dependencies(
                 formula_budget, formula_text, formula.row, formula.col, sheet_index, sheet_names,
-                dependencies, three_d, formulaCache,
+                dependencies, three_d, formulaCache, names,
+                formula.type === 'shared' ? translated_master ?? formula.text : undefined,
             );
         }
     }
     return { dependencies, threeD: three_d, formulas, formulaCache };
+}
+
+// Without workbook.xml, treat possible name readers as unresolved.
+export function standalone_formula_dependencies(
+    xml: Uint8Array, name: string, sheet_data = scan_worksheet_structure(xml).sheet_data,
+) {
+    return worksheet_formula_dependencies(xml, 0, [name], create_workbook_budget(), sheet_data,
+        new DefinedNameCollector(new Uint8Array(), [name]));
 }
 
 /** The same graph inputs as the reader, without materializing worksheet values. */
@@ -2312,10 +2323,11 @@ export function worksheet_formula_dependencies(
     sheet_names: readonly string[],
     formula_budget: WorkbookBudget = create_workbook_budget(),
     sheet_data = scan_worksheet_structure(xml).sheet_data,
+    names?: DefinedNameCollector,
 ) {
     if (!sheet_data) return {};
     const state = worksheet_formula_state(
-        xml, sheet_data, sheet_names[sheet_index], sheet_index, sheet_names, formula_budget,
+        xml, sheet_data, sheet_names[sheet_index], sheet_index, sheet_names, formula_budget, names,
     );
     // Keep formulas without dependencies too. A grouped fallback needs all
     // anchors, even on other sheets. The XML need not be in coordinate order.
@@ -2368,7 +2380,7 @@ export function worksheet_formula_cell_texts(
         // is still a formula cell, with a cache, so it is listed with ''.
         // CDATA and comments are read as an XML parser reads them, so the
         // names a formula uses are found however it is spelled.
-        return formula.type === 'array' && formula.reference !== null
+        return (formula.type === 'array' || formula.type === 'dataTable') && formula.reference !== null
             ? [{ row: formula.row, col: formula.col, text: text ?? '', arrayRef: formula.reference }]
             : [{ row: formula.row, col: formula.col, text: text ?? '' }];
     });
@@ -2723,8 +2735,8 @@ function apply_cell_edits_bytes(
         if (unplanned) assert_writable_sheet_data(xml, structure);
         const prepare = (): FormulaCacheRewrite => {
             const direct_invalidated_formula_keys = unplanned
-                ? new Set(compile_workbook_formula_graph([worksheet_formula_dependencies(
-                    xml, 0, [options.sheet_name ?? ''], create_workbook_budget(), sheet_data,
+                ? new Set(compile_workbook_formula_graph([standalone_formula_dependencies(
+                    xml, options.sheet_name ?? '', sheet_data,
                 )]).invalidatedBy(edits.map((edit) => ({
                     sheetIndex: 0,
                     row: edit.row,

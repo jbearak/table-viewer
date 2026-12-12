@@ -9,7 +9,7 @@ import {
     update_formula_cached_values,
     writable_worksheet_sheet_data,
     widen_dimension,
-    worksheet_formula_dependencies,
+    standalone_formula_dependencies,
     type XlsxCellEdit,
 } from '../xlsx-cell-write';
 import {
@@ -190,7 +190,7 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
     // callers can also change values without supplying any cell edits.
     let options = request.write_options;
     if (options.formula_result_invalidations === undefined && (structurally_changed || hyperlink_edits.length)) {
-        const sheet = worksheet_formula_dependencies(structural_xml, 0, [options.sheet_name ?? '']);
+        const sheet = standalone_formula_dependencies(structural_xml, options.sheet_name ?? '');
         const address = ({ row, col }: { row: number; col: number }) => ({ sheetIndex: 0, row, column: col });
         const impact = compile_workbook_formula_graph([sheet]).invalidatedBy(cell_edits.map(address), {
             contentChanged: true,

@@ -8,9 +8,10 @@ const RECALCULATE_ON_EDIT = new Set([
 ]);
 
 /** A volatile call or a function whose inputs we can't know (including add-ins). */
-export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: number[] }): boolean {
+export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: number[]; boundCalls?: ReadonlySet<number> }): boolean {
     if (!formula.includes('(')) return false;
-    const identifier = /[\p{L}\p{N}\p{M}_.\\?]+/uy;
+    const identifier = /[a-zA-Z0-9_.\\?\u0080-\uFFFF]+/y;
+    let site = 0;
     for (let index = 0; index < formula.length;) {
         const end = opaque_span_end_at(formula, index);
         if (end !== undefined) {
@@ -20,6 +21,7 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
         identifier.lastIndex = index;
         const word = identifier.exec(formula);
         if (!word) {
+            if (formula[index] === '(') site++;
             index++;
             continue;
         }
@@ -28,6 +30,9 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
         while (/\s/.test(formula[index] ?? '')) index++;
         if (formula[index] !== '(') continue;
         const name = word[0].toUpperCase().replace(/^(?:_XLFN\.|_XLWS\.)+/, '');
+        // Use this particular opening parenthesis. A foreign call can
+        // share a spelling with a resolved local call in the same formula.
+        if (scan?.boundCalls?.has(site)) continue;
         if (formula[start - 1] === '!' || formula[start - 1] === ']'
             || RECALCULATE_ON_EDIT.has(name) || !EXCEL_FUNCTIONS.has(name)) return true;
         // Only these two functions size their third argument to the first.
@@ -38,6 +43,8 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
 
 /** Additional facts for cache invalidation only. Neither consumes ordinary A1 admission budget. */
 export interface FormulaCacheDependencies {
+    /** Attached once, to the first worksheet of a workbook with defined names. */
+    names?: import('./xlsx-defined-names').DefinedNameGraph;
     /** Row/column pairs, including owners of 3D records that couldn't fit. */
     readonly onEdit: number[];
     /** Packed offsets charged for admission but superseded by narrower conditional reads. */
