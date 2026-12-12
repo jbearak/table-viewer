@@ -40,6 +40,8 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
 export interface FormulaCacheDependencies {
     /** Row/column pairs, including owners of 3D records that couldn't fit. */
     readonly onEdit: number[];
+    /** Packed offsets charged for admission but superseded by narrower conditional reads. */
+    superseded?: number[];
     /** Supplemental range records, admitted after ordinary, Header Row and 3D reads. */
     ranges?: number[];
     /** Array and what-if outputs, including the top-left anchor. */

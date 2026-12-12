@@ -47,3 +47,15 @@ with xlsxwriter.Workbook(here / "full.xlsx") as book:
     calls = ','.join(f'C{i}:C{i+1}' for i in range(1, 201))
     for i in range(500):
         data.write_formula(i, 4, '=SUM(' + calls + ')', None, 0)
+
+with xlsxwriter.Workbook(here / "oversized.xlsx") as book:
+    data = book.add_worksheet("Data")
+    data.write_column("A1", [1, 1, 1])
+    data.write_column("B1", [10, 20, 30])
+    data.write_column("C1", [4, 5, 6])
+    total = 'SUMIF(A1:A3,1,B1:C3)'
+    data.write_formula("D1", '=' + total, None, 60)
+    data.write_formula("D2", '=AVERAGEIF(A1:A3,1,B1:C3)', None, 20)
+    data.write_formula("D3", '=D1+D2', None, 80)
+    data.write_formula("D4", '=' + total + '+SUM(B1:C3)', None, 135)
+    data.write_formula("D5", '=SUM(B1:C3)+' + total, None, 135)

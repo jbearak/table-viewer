@@ -260,6 +260,20 @@ function rendered_formula_too_long(rendered: string): boolean {
     return rendered.length - 1 > MAX_XLSX_FORMULA_CHARACTERS;
 }
 
+// A translated follower can grow past the stored text limit. Only when
+// unsharing, remove whitespace from the separator between parsed corners.
+// Spaces elsewhere can be intersection operators or part of literals.
+function compact_follower_ranges(text: string): string {
+    let compact = '';
+    let start = 0;
+    for (const { corners: [first, last] } of formula_reference_tokens(text, { cacheOnly: true }).references) {
+        if (!last || last.start === first.end + 1) continue;
+        compact += text.slice(start, first.end) + ':';
+        start = last.start;
+    }
+    return compact + text.slice(start);
+}
+
 interface Splice {
     readonly start: number;
     readonly end: number;
@@ -426,10 +440,11 @@ class Stage {
         sheet_index: number,
         location: WorkbookFormulaLocation,
         anchors?: FormulaAnchors,
+        shared_follower = false,
     ): string | undefined {
         const result = render_formula(text, anchors, formula_anchor_context(this.split.anchors, sheet_index));
         if (result.kind === 'rendered') {
-            if (result.text !== text && rendered_formula_too_long(result.text)) {
+            if (!shared_follower && result.text !== text && rendered_formula_too_long(result.text)) {
                 this.refuse('formula-too-long', sheet_index, location);
                 return undefined;
             }
@@ -523,7 +538,7 @@ class Stage {
                 const text = is_master(cell)
                     ? master.text
                     : translate_a1_formula(master.text, old.row - master.row, old.column - master.column);
-                const rendered = this.render(`=${text}`, index, where(cell));
+                const rendered = this.render(`=${text}`, index, where(cell), undefined, !is_master(cell));
                 if (rendered === undefined) {
                     renderable = false;
                     continue;
@@ -563,9 +578,15 @@ class Stage {
             if (this.budget.exceeded) continue;
             const pending: Splice[] = [];
             for (const { cell, rendered } of evaluated) {
-                const encoded = encode_xml(rendered);
-                const is_master = cell.ref !== null;
-                if (!is_master) {
+                const follower = !is_master(cell);
+                const stored = follower && rendered.length > MAX_XLSX_FORMULA_CHARACTERS
+                    ? compact_follower_ranges(rendered) : rendered;
+                if (follower && stored.length > MAX_XLSX_FORMULA_CHARACTERS) {
+                    this.refuse('formula-too-long', index, where(cell));
+                    return;
+                }
+                const encoded = encode_xml(stored);
+                if (follower) {
                     this.budget.followers += 1;
                     this.budget.bytes += Buffer.byteLength(encoded, 'utf8');
                     const limits = this.request.unshare_limits;

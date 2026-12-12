@@ -705,8 +705,12 @@ export function compile_workbook_formula_graph(
             throw new Error('Malformed packed formula dependencies');
         }
         reference_count += dependencies.length / DEPENDENCY_STRIDE;
+        const superseded = sheet.formulaCache?.superseded;
+        let next = 0;
         for (let offset = 0; offset < dependencies.length; offset += DEPENDENCY_STRIDE) {
-            add_dependency(formula_sheet, dependencies, offset);
+            const replaced = superseded?.[next] === offset;
+            if (replaced) next++;
+            add_dependency(formula_sheet, dependencies, offset, replaced);
         }
     });
     sheets.forEach((sheet, formula_sheet) => {
@@ -764,7 +768,9 @@ export function compile_workbook_formula_graph(
         }
     }
 
-    function add_dependency(formula_sheet: number, dependencies: ArrayLike<number>, offset: number): void {
+    function add_dependency(
+        formula_sheet: number, dependencies: ArrayLike<number>, offset: number, replaced = false,
+    ): void {
         const formula_row = dependencies[offset];
         const formula_column = dependencies[offset + 1];
         const source_sheet = dependencies[offset + 2];
@@ -782,10 +788,10 @@ export function compile_workbook_formula_graph(
             || first_row > last_row
             || first_column > last_column
         ) throw new Error('Malformed packed formula dependency record');
-        const ordinal = formula_ordinal(formula_sheet, formula_row, formula_column);
-        if (first_row === last_row && first_column === last_column) {
-            exact_by_sheet[source_sheet].push(first_row, first_column, ordinal);
-        } else {
+        // Match reader admission even for a written range whose effective
+        // SUMIF/AVERAGEIF read is indexed separately.
+        const point = first_row === last_row && first_column === last_column;
+        if (!point) {
             range_count += 1;
             if (range_count > MAX_WORKBOOK_FORMULA_RANGES) {
                 throw new Error(
@@ -793,9 +799,13 @@ export function compile_workbook_formula_graph(
                     + `(max ${MAX_WORKBOOK_FORMULA_RANGES.toLocaleString()})`,
                 );
             }
-            ranges_by_sheet[source_sheet].push(
-                first_row, first_column, last_row, last_column, ordinal,
-            );
+        }
+        if (replaced) return;
+        const ordinal = formula_ordinal(formula_sheet, formula_row, formula_column);
+        if (point) {
+            exact_by_sheet[source_sheet].push(first_row, first_column, ordinal);
+        } else {
+            ranges_by_sheet[source_sheet].push(first_row, first_column, last_row, last_column, ordinal);
         }
     }
 

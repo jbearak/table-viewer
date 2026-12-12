@@ -53,7 +53,23 @@ export function collect_formula_dependencies(
     if (!scan.needsRangeTokens && !scan.resizeCalls) return;
 
     const lex = formula_reference_tokens(formula, { cacheOnly: true });
-    const seen = new Set(direct.map(workbook_reference_key));
+    const resized = scan.resizeCalls
+        ? resized_formula_references(formula, scan.resizeCalls, lex.references, sheet_index, sheet_names)
+        : undefined;
+    // The ordinary list also supplies the open and Save counts. Leave it
+    // intact, but don't index a written area read only through a narrower
+    // third argument. Omit those occurrences before A1 deduplication, so
+    // SUM(B1:C3) in the same formula still contributes its full rectangle.
+    const independent = resized?.oversized.size
+        ? workbook_a1_formula_references(formula, sheet_index, sheet_names, { skip: resized.oversized })
+        : direct;
+    const seen = new Set(independent.map(workbook_reference_key));
+    if (independent !== direct) {
+        const start = ordinary.length - direct.length * STRIDE;
+        for (let i = 0; i < direct.length; i++) {
+            if (!seen.has(workbook_reference_key(direct[i]))) (cache.superseded ??= []).push(start + i * STRIDE);
+        }
+    }
     const spans = three_d_formula_issues(formula, lex);
     if (spans.length) {
         if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) {
@@ -73,7 +89,7 @@ export function collect_formula_dependencies(
     }
     const extra: WorkbookA1FormulaReference[] = [];
     for (const token of lex.references) {
-        if (token.corners.length !== 2) continue;
+        if (token.corners.length !== 2 || resized?.oversized.has(token.start)) continue;
         const sheet = token.sheetName === undefined ? sheet_index : find_sheet_index(sheet_names, token.sheetName);
         if (sheet < 0) {
             mark_on_edit(cache.onEdit, row, column);
@@ -82,12 +98,11 @@ export function collect_formula_dependencies(
         extra.push(workbook_range_reference(token, sheet));
     }
     if (scan.resizeCalls) {
-        const resized = resized_formula_references(formula, scan.resizeCalls, lex.references, sheet_index, sheet_names);
         if (!resized) {
             mark_on_edit(cache.onEdit, row, column);
             return;
         }
-        for (const ref of resized) extra.push(ref);
+        for (const ref of resized.ranges) extra.push(ref);
     }
     for (const ref of extra) {
         const key = workbook_reference_key(ref);

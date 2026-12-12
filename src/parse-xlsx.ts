@@ -1473,7 +1473,7 @@ function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | Streami
         prune_optional_formula_dependencies(budget, [cache.ranges], [cache.onEdit]);
         if (!cache.ranges.length) delete cache.ranges;
     }
-    if (!cache.onEdit.length && !cache.outputs.length && !cache.ranges) delete sheet.formulaCache;
+    if (!cache.onEdit.length && !cache.outputs.length && !cache.ranges && !cache.superseded) delete sheet.formulaCache;
 }
 
 // --- Streaming API (direct-to-builder; no densified intermediate) ---

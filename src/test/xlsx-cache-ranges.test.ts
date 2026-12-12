@@ -6,7 +6,8 @@ import { compile_workbook_formula_graph } from '../formula-dependencies';
 import { parse_xlsx } from '../parse-xlsx';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
 import { formula_display, layout_affected_formula_cells, webview_formula_workbook } from '../webview/formula-anchor-model';
-import { delete_rows } from '../webview/pending-row-store';
+import { delete_columns, delete_rows } from '../webview/pending-row-store';
+import { source_row_layout } from '../worksheet-layout';
 import { create_workbook_budget, MAX_WORKBOOK_FORMULA_RANGES, MAX_XLSX_FORMULA_CHARACTERS } from '../spreadsheet-safety';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
 import * as formulas from '../xlsx-formula';
@@ -89,6 +90,29 @@ describe('range operators in formula cache dependencies', () => {
         const graph = compile_workbook_formula_graph([sheet]);
         const hit = (row: number, column: number) => graph.invalidatedBy([{ sheetIndex: 0, row, column }]).size;
         expect([hit(6, 1), hit(9, 1), hit(10, 1), hit(6, 2)]).toEqual([1, 1, 0, 0]);
+    });
+
+    it.each(['B1:C3', 'C3 : B1', 'Data!B1:Data!C3', 'B1 : C3', 'Data!B1 : C3'])(
+        'indexes only the read portion of %s unless another operand reads the whole range', range => {
+            const resized = 'SUMIF(A1:A3,1,' + range + ')';
+            const hit = (formula: string, row: number, column: number) =>
+                compile_workbook_formula_graph([collect('=' + formula)]).invalidatedBy([{ sheetIndex: 0, row, column }]).size;
+            expect(hit(resized, 1, 1)).toBe(1);
+            expect(hit(resized, 1, 2)).toBe(0);
+            expect(hit(resized, 2, 2)).toBe(0);
+            expect(hit(resized + '+SUM(' + range + ')', 1, 2)).toBe(1);
+            expect(hit('SUM(B1:C3)+' + resized, 1, 2)).toBe(1);
+            expect(hit(resized + '+C3', 2, 2)).toBe(1);
+        });
+
+    it('keeps the written range charged when a conditional read shrinks to a point', () => {
+        const budget = create_workbook_budget();
+        const sheet = collect('=AVERAGEIF(A1,1,B1:C3)', budget);
+        expect(budget.total_formula_ranges).toBe(1);
+        expect(budget.total_formula_references).toBe(2);
+        const graph = compile_workbook_formula_graph([sheet]);
+        expect(graph.invalidatedBy([{ sheetIndex: 0, row: 0, column: 1 }]).size).toBe(1);
+        expect(graph.invalidatedBy([{ sheetIndex: 0, row: 1, column: 1 }]).size).toBe(0);
     });
 
     it('resolves nested conditional calls in one pass with separate cross-sheet rectangles', () => {
@@ -249,6 +273,18 @@ describe('saved range caches', () => {
         }
     });
 
+    it('preserves oversized SUMIF and AVERAGEIF caches outside their actual read area', async () => {
+        for (const bytes of await writes(fixture('oversized'), 0, 1, 2, '5')) {
+            await check(bytes, { 0: { D1: 60, D2: 20, D3: 80, D4: null, D5: null } });
+        }
+    });
+
+    it('clears oversized SUMIF and AVERAGEIF caches inside their actual read area', async () => {
+        for (const bytes of await writes(fixture('oversized'), 0, 1, 1, '20')) {
+            await check(bytes, { 0: { D1: null, D2: null, D3: null, D4: null, D5: null } });
+        }
+    });
+
     it('resolves repeated quoted Unicode qualifiers without changing other sheets', async () => {
         for (const bytes of await writes(fixture('ranges'), 1, 2, 0, '3')) {
             await check(bytes, {
@@ -256,6 +292,48 @@ describe('saved range caches', () => {
                 2: { A1: 9, A2: 9, A6: 56, A7: 6.5, A8: null, A9: null },
             });
         }
+    });
+
+    it('compacts only range colons when a column deletion unshares an overlength follower', async () => {
+        // The allowed generators cannot produce this shared master and its textless followers.
+        const prefix = 'SUM(Inputs!Z : Z)+N("Z : Z")' + ('+N("' + 'x'.repeat(240) + '")').repeat(33);
+        const master = prefix + '+N("' + 'x'.repeat(MAX_XLSX_FORMULA_CHARACTERS - prefix.length - 6) + '")';
+        const input = build_fixture_xlsx({ sheets: [
+            { name: 'Calc', body: '<sheetData>' + row(1, [
+                cell('A1', { f: master, shared: { si: 0, ref: 'A1:C1' }, v: 3 }),
+                cell('B1', { f: '', shared: { si: 0 }, v: 4 }),
+                cell('C1', { f: '', shared: { si: 0 }, v: 5 }),
+            ]) + '</sheetData>' },
+            { name: 'Inputs', body: '<sheetData>' + row(1, [cell('Z1', 3), cell('AA1', 4), cell('AB1', 5)]) + '</sheetData>' },
+        ] });
+        const sheets = (await parse_xlsx(input)).data.sheets;
+        expect(sheets[0].rows[0][2]?.formula).toHaveLength(MAX_XLSX_FORMULA_CHARACTERS + 3);
+        const removed = delete_columns(EMPTY_PENDING_STRUCTURAL_CHANGES, {
+            worksheet: { sheetIndex: 0, sheetName: 'Calc' }, bodyStart: 0, sourceRowCount: 1,
+            sourceColumnCount: 3, bodyViewTransformed: false,
+        }, [{ kind: 'source', sourceColumn: 1 }]);
+        if (!removed.ok) throw new Error(removed.refusal.message);
+        const changes = removed.outcome.next;
+        const output = save(input, [], { structure: {
+            anchors: sheets.map((sheet, sheetIndex) => ({
+                target: { sheetIndex, sheetName: sheet.name }, name: sheet.name, bodyStart: 0,
+                sourceRowCount: 1, sourceColumnCount: sheet.columnCount,
+                ...(sheetIndex === 0 ? { changes } : {}),
+            })),
+            worksheets: [{
+                sheetIndex: 0,
+                layout: { bodyStart: 0, rowLayout: source_row_layout(0, 1), columnLayout: changes.columnLayout! },
+                insertedRowFormats: new Map(), appendedRowFormats: [], insertedColumnFormats: new Map(),
+            }],
+        } });
+        const xml = part_text(output, 'xl/worksheets/sheet1.xml')!;
+        expect(xml).not.toContain('t="shared"');
+        expect(xml).toContain('SUM(Inputs!AB:AB)');
+        const expected = '=' + master.replace('Inputs!Z : Z', 'Inputs!AB:AB');
+        const dense = (await parse_xlsx(output)).data.sheets[0].rows[0];
+        expect(dense[0]?.formula).toBe('=' + master);
+        expect(dense[1]?.formula).toBe(expected);
+        expect((await XlsxDataSource.create(output)).read_rows(0, 0, 1).rows[0][1]?.formula).toBe(expected);
     });
 
     it('allows a generated follower to widen Z to AA past the stored formula limit', async () => {

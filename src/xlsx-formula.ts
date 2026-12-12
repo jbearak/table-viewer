@@ -623,7 +623,7 @@ function a1_with_prefix(formula: string, offset: number, prefix?: SheetPrefix): 
  */
 export function a1_formula_references(
     formula: string,
-    scan?: { needsRangeTokens?: boolean },
+    scan?: { needsRangeTokens?: boolean; skip?: ReadonlyMap<number, number> },
 ): A1FormulaReference[] {
     const references: A1FormulaReference[] = [];
     const seen = new Set<string>();
@@ -637,6 +637,11 @@ export function a1_formula_references(
     };
     let index = formula.startsWith('=') ? 1 : 0;
     while (index < formula.length) {
+        const skip = scan?.skip?.get(index);
+        if (skip !== undefined && skip > index) {
+            index = skip;
+            continue;
+        }
         const char = formula[index];
         if (char === '"' || char === '[') {
             const end = opaque_span_end_at(formula, index)!;
@@ -1993,7 +1998,7 @@ export function workbook_a1_formula_references(
     formula: string,
     formula_sheet_index: number,
     sheet_names: readonly string[],
-    scan?: { needsRangeTokens?: boolean },
+    scan?: { needsRangeTokens?: boolean; skip?: ReadonlyMap<number, number> },
 ): WorkbookA1FormulaReference[] {
     return a1_formula_references(formula, scan).flatMap((reference) => {
         const source_sheet_index = reference.sheetName === undefined
@@ -2033,15 +2038,16 @@ export function workbook_range_reference(
 export function resized_formula_references(
     formula: string, calls: readonly number[], tokens: readonly FormulaReferenceToken[],
     sheet_index: number, sheet_names: readonly string[],
-): WorkbookA1FormulaReference[] | undefined {
+): { ranges: WorkbookA1FormulaReference[]; oversized: Map<number, number> } | undefined {
     const by_start = new Map(tokens.map(token => [token.start, token]));
     const argument = (separator: number, end: number) => {
         const token = by_start.get(past_space(formula, separator + 1));
         if (!token || past_space(formula, token.end) !== end) return undefined;
         const sheet = token.sheetName === undefined ? sheet_index : find_sheet_index(sheet_names, token.sheetName);
-        return sheet < 0 ? undefined : workbook_range_reference(token, sheet);
+        return sheet < 0 ? undefined : { token, area: workbook_range_reference(token, sheet) };
     };
     const ranges: WorkbookA1FormulaReference[] = [];
+    const oversized = new Map<number, number>();
     // Record delimiters only at the call's own depth. Other parentheses
     // and array constants shield their commas from the enclosing call.
     const frames: (number[] | undefined)[] = [];
@@ -2069,14 +2075,14 @@ export function resized_formula_references(
             if (args.length === 2) continue; // The criteria range supplies the values too.
             const values = argument(args[2], i);
             if (!values) return undefined;
-            ranges.push({
-                ...values,
-                lastRow: Math.min(MAX_ROW - 1, values.firstRow + criteria.lastRow - criteria.firstRow),
-                lastColumn: Math.min(MAX_COLUMN - 1, values.firstColumn + criteria.lastColumn - criteria.firstColumn),
-            });
+            const { area, token } = values;
+            const lastRow = Math.min(MAX_ROW - 1, area.firstRow + criteria.area.lastRow - criteria.area.firstRow);
+            const lastColumn = Math.min(MAX_COLUMN - 1, area.firstColumn + criteria.area.lastColumn - criteria.area.firstColumn);
+            ranges.push({ ...area, lastRow, lastColumn });
+            if (lastRow < area.lastRow || lastColumn < area.lastColumn) oversized.set(token.start, token.end);
         }
     }
-    return next === calls.length && !frames.some(Boolean) ? ranges : undefined;
+    return next === calls.length && !frames.some(Boolean) ? { ranges, oversized } : undefined;
 }
 
 /** Recognize a real sheet span without expanding it across workbook tabs. */
