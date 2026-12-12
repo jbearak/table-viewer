@@ -4,6 +4,7 @@ import {
     a1_column_letters, a1_formula_reference_at, find_sheet_index, formula_reference_tokens, parenthesis_depth_exceeds,
     type FormulaReferenceAxis, type XlsxFormulaCellMove,
 } from './xlsx-formula';
+import { AreaIndex, bounds, intersection } from './xlsx-rule-index';
 import { type RuleCellRange as Box, type RelativeRule } from './formula-rule-split';
 import {
     MAX_WORKBOOK_FILE_BYTES, MAX_WORKBOOK_FORMULA_RANGES, MAX_WORKBOOK_FORMULA_REFERENCES,
@@ -17,17 +18,6 @@ const wrap = (n: number, size: number) => ((n % size) + size) % size;
 interface Delta { row: number; col: number }
 const still: Delta = { row: 0, col: 0 };
 
-function bounds(boxes: readonly Box[]): Box {
-    let firstRow = ROWS, firstColumn = COLS, lastRow = -1, lastColumn = -1;
-    for (const b of boxes) {
-        firstRow = Math.min(firstRow, b.firstRow);
-        firstColumn = Math.min(firstColumn, b.firstColumn);
-        lastRow = Math.max(lastRow, b.lastRow);
-        lastColumn = Math.max(lastColumn, b.lastColumn);
-    }
-    return { firstRow, firstColumn, lastRow, lastColumn };
-}
-
 function shift(b: Box, d: Delta): Box {
     return {
         firstRow: b.firstRow + d.row, lastRow: b.lastRow + d.row,
@@ -38,12 +28,6 @@ function shift(b: Box, d: Delta): Box {
 function contains(a: Box, b: Box): boolean {
     return a.firstRow <= b.firstRow && a.firstColumn <= b.firstColumn
         && a.lastRow >= b.lastRow && a.lastColumn >= b.lastColumn;
-}
-
-function intersection(a: Box, b: Box): Box | undefined {
-    const firstRow = Math.max(a.firstRow, b.firstRow), lastRow = Math.min(a.lastRow, b.lastRow);
-    const firstColumn = Math.max(a.firstColumn, b.firstColumn), lastColumn = Math.min(a.lastColumn, b.lastColumn);
-    if (firstRow <= lastRow && firstColumn <= lastColumn) return { firstRow, lastRow, firstColumn, lastColumn };
 }
 
 /** The disjoint strips left around an intersection. */
@@ -74,10 +58,13 @@ function coalesce(input: Box[]): Box[] {
     return out;
 }
 
+interface Area { box: Box; order: number }
+interface Source extends Area { block: Block }
+
 interface Block extends Delta {
     source: Box;
     cells: Box[];
-    holes?: Box[];
+    holes?: AreaIndex<Area>;
 }
 
 // A tree over consecutive gestures. A long run of one-cell cuts is rejected
@@ -175,10 +162,24 @@ function readers(piece: Piece, ref: Operand, source: Box, overlap = false): Box[
         ({ firstRow, lastRow, firstColumn, lastColumn })));
 }
 
+// A whole operand can only move if its first corner moves. Map that
+// corner over the owner interval, including a possible worksheet wrap.
+function readsFrom({ box, values }: Piece, ref: Operand, source: Box): boolean {
+    const reaches = (coord: Coordinate | undefined, lo: number, hi: number, from: number, to: number) => {
+        if (!coord) return from === 0;
+        const value = values[coord.slot];
+        if (coord.axis.absolute) return value >= from && value <= to;
+        const start = wrap(lo + value, coord.size), end = wrap(hi + value, coord.size);
+        return start <= end ? start <= to && end >= from : start <= to || end >= from;
+    };
+    return reaches(ref.rows[0], box.firstRow, box.lastRow, source.firstRow, source.lastRow)
+        && reaches(ref.cols[0], box.firstColumn, box.lastColumn, source.firstColumn, source.lastColumn);
+}
+
 export class RuleMoves {
-    private readonly gestures: Map<number, Block[]>[] = [];
+    private readonly starts = new Map<number, AreaIndex<Source>>();
+    private readonly ends = new Map<number, AreaIndex<Area>>();
     private readonly sources = new Map<number, Window | History>();
-    private readonly affected = new Map<number, { bounds: Box; areas: Box[] }>();
     private readonly fixed = new Map<string, Delta>();
     private growth = 0;
     private location = '';
@@ -198,9 +199,8 @@ export class RuleMoves {
             group.push(m);
             groups.set(key, group);
         }
-        const touched = new Map<number, Box[]>();
+        const starts = new Map<number, Source[]>();
         for (const [order, groups] of [...orders].sort(([a], [b]) => a - b)) {
-            const bySheet = new Map<number, Block[]>();
             for (const group of groups.values()) {
                 const m = group[0], sheet = m.sheetIndex;
                 const row = m.destinationRow - m.sourceRow, col = m.destinationColumn - m.sourceColumn;
@@ -218,13 +218,10 @@ export class RuleMoves {
                         firstRow: cell.sourceRow, lastRow: cell.sourceRow,
                         firstColumn: cell.sourceColumn, lastColumn: cell.sourceColumn,
                     })));
-                const blocks = bySheet.get(sheet) ?? [];
                 const block = { row, col, source, cells };
-                blocks.push(block);
-                bySheet.set(sheet, blocks);
-                const areas = touched.get(sheet) ?? [];
-                for (const cell of cells) areas.push(cell, shift(cell, block));
-                touched.set(sheet, areas);
+                const list = starts.get(sheet) ?? [];
+                for (const box of cells) list.push({ box, block, order });
+                starts.set(sheet, list);
 
                 const entry: Window = {
                     lastOrder: order, source, block,
@@ -244,10 +241,10 @@ export class RuleMoves {
                     this.sources.set(sheet, index);
                 }
             }
-            this.gestures.push(bySheet);
         }
-        for (const [sheet, areas] of touched) {
-            this.affected.set(sheet, { bounds: bounds(areas), areas: coalesce(areas) });
+        for (const [sheet, entries] of starts) {
+            this.starts.set(sheet, new AreaIndex(entries));
+            this.ends.set(sheet, new AreaIndex(entries.map(({ box, order, block }) => ({ box: shift(box, block), order }))));
         }
     }
 
@@ -269,12 +266,29 @@ export class RuleMoves {
 
     hasMoves(sheet: number): boolean { return this.sources.has(sheet); }
 
-    private subtract(boxes: Box[], cut: Box): Box[] {
-        this.charge(boxes.length);
-        return boxes.flatMap(b => {
-            const hit = intersection(b, cut);
-            return hit ? outside(b, hit) : [b];
-        });
+    /** Visit each remaining strip independently. Looking up just one cut
+     * per strip keeps a column with many sparse holes out of a cross product. */
+    private subtract(box: Box, cuts: Box[]): Box[] {
+        if (!cuts.length) return [box];
+        if (cuts.length === 1) {
+            this.charge();
+            const hit = intersection(box, cuts[0]);
+            return hit ? outside(box, hit) : [box];
+        }
+        const index = new AreaIndex(cuts.map(box => ({ box, order: 0 })));
+        const pending = [box], rest: Box[] = [];
+        while (pending.length) {
+            const current = pending.pop()!;
+            const hit = index.query(this, b => !!intersection(current, b)).next().value;
+            if (!hit) rest.push(current);
+            else pending.push(...outside(current, intersection(current, hit.box)!));
+        }
+        return rest;
+    }
+
+    private holes(block: Block): AreaIndex<Area> | undefined {
+        if (block.cells.length === 1) return;
+        return block.holes ??= new AreaIndex(this.subtract(block.source, block.cells).map(box => ({ box, order: 0 })));
     }
 
     private next(node: Window, b: Box, after: number): { order: number; block: Block } | undefined {
@@ -288,10 +302,8 @@ export class RuleMoves {
         const block = node.block;
         if (!block) return;
         this.candidates++;
-        let rest = [b];
-        for (const cell of block.cells) {
-            rest = this.subtract(rest, cell);
-            if (!rest.length) return { order: node.lastOrder, block };
+        if (!this.holes(block)?.query(this, box => !!intersection(b, box)).next().value) {
+            return { order: node.lastOrder, block };
         }
     }
 
@@ -315,52 +327,46 @@ export class RuleMoves {
         return delta;
     }
 
-    private owners(piece: Piece, blocks: Block[]): (Piece & { delta: Delta })[] {
-        let rest = [piece.box];
+    private owners(piece: Piece, sheet: number, order: number): (Piece & { delta: Delta })[] {
+        const touches = (box: Box) => !!intersection(piece.box, box);
         const moved: (Piece & { delta: Delta })[] = [];
-        // Take sources first, still in old coordinates. A source also under
-        // the paste must travel before its replacement arrives.
-        for (const block of blocks) {
-            if (!intersection(block.source, piece.box)) continue;
-            for (const cell of block.cells) {
-                this.charge();
-                const box = intersection(piece.box, cell);
-                if (!box) continue;
-                moved.push({ box, values: piece.values, delta: block });
-                rest = this.subtract(rest, box);
-            }
+        const cuts: Box[] = [];
+        // Both queries use the pre-gesture coordinates. A source under
+        // the paste travels before the paste replaces it.
+        for (const { box, block } of this.starts.get(sheet)?.query(this, touches, order - 1, () => order) ?? []) {
+            moved.push({ box: intersection(piece.box, box)!, values: piece.values, delta: block });
+            cuts.push(box);
         }
-        for (const block of blocks) {
-            if (!intersection(shift(block.source, block), piece.box)) continue;
-            for (const cell of block.cells) {
-                if (!rest.length) break;
-                rest = this.subtract(rest, shift(cell, block));
-            }
-        }
-        return moved.concat(rest.map(box => ({ box, values: piece.values, delta: still })));
+        for (const { box } of this.ends.get(sheet)?.query(this, touches, order - 1, () => order) ?? []) cuts.push(box);
+        return moved.concat(this.subtract(piece.box, cuts).map(box => ({ box, values: piece.values, delta: still })));
     }
 
-    private retarget(piece: Piece, owner: Delta, ref: Operand, blocks: Block[]): Piece[] {
+    private retarget(piece: Piece, owner: Delta, ref: Operand, order: number): Piece[] {
         const moved: Piece[] = [];
-        let rest = [piece.box];
-        for (const block of blocks) {
-            this.charge();
-            let hits = readers(piece, ref, block.source);
-            if (!hits.length) continue;
-            if (block.cells.length > 1) {
-                // Both corners must be inside and the range between them
-                // must avoid every missing cell, even for mixed references.
-                if (!block.holes) {
-                    let holes = [block.source];
-                    for (const cell of block.cells) holes = this.subtract(holes, cell);
-                    block.holes = holes;
+        const point = ref.rows.length === 1 && ref.cols.length === 1;
+        const targets = new Map<Block, Box[]>();
+        for (const { block, box } of this.starts.get(ref.sheet)!.query(this,
+            area => readsFrom(piece, ref, area), order - 1, () => order)) {
+            if (point) {
+                // Membership in a source rectangle is sufficient for a cell.
+                const hits = targets.get(block) ?? [];
+                hits.push(...readers(piece, ref, box));
+                targets.set(block, hits);
+            } else if (!targets.has(block)) {
+                // The operand can span several adjacent source rectangles.
+                // Test both corners, then exclude readers of any gap between them.
+                const hits = readers(piece, ref, block.source);
+                const holes = hits.length && this.holes(block);
+                const masks: Box[] = [];
+                if (holes) {
+                    for (const hole of holes.query(this, b => readers(piece, ref, b, true).length > 0)) {
+                        masks.push(...readers(piece, ref, hole.box, true));
+                    }
                 }
-                for (const hole of block.holes) {
-                    if (!hits.length) break;
-                    this.charge();
-                    for (const mask of readers(piece, ref, hole, true)) hits = this.subtract(hits, mask);
-                }
+                targets.set(block, hits.flatMap(hit => this.subtract(hit, masks)));
             }
+        }
+        for (const [block, hits] of targets) {
             if (!hits.length) continue;
             this.charge(piece.values.length);
             const values = piece.values.slice();
@@ -371,12 +377,9 @@ export class RuleMoves {
             };
             follow(ref.rows, block.row, owner.row);
             follow(ref.cols, block.col, owner.col);
-            for (const box of hits) {
-                moved.push({ box, values });
-                rest = this.subtract(rest, box);
-            }
+            for (const box of hits) moved.push({ box, values });
         }
-        return moved.concat(rest.map(box => ({ box, values: piece.values })));
+        return moved.concat(this.subtract(piece.box, moved.map(p => p.box)).map(box => ({ box, values: piece.values })));
     }
 
     private checkPieces(count: number): void {
@@ -384,62 +387,46 @@ export class RuleMoves {
         if (count > MAX_WORKBOOK_FORMULA_RANGES) this.refuse('would create too many rule fragments');
     }
 
-    private replay(rule: RelativeRule, base: Box, values: number[], relative: Operand[]): Piece[] | undefined {
-        // Keep the actual footprints separate. A cut from A1 to A3000
-        // cannot move any of the 2,998 validations between the two.
-        const touched = this.affected.get(rule.worksheet);
-        const moveOwner = touched && intersection(base, touched.bounds) && touched.areas.some(area => {
-            this.charge();
-            return intersection(base, area) && rule.cells.some(box => {
-                this.charge();
-                return intersection(box, area);
-            });
-        });
-        if (!moveOwner && !relative.length) return;
-        let pieces: Piece[] | undefined;
-        let envelopes = [{ box: base, values }];
-        for (const bySheet of this.gestures) {
-            this.charge(1 + relative.length);
-            const blocks = moveOwner ? (bySheet.get(rule.worksheet) ?? []).filter(block => {
-                const dest = shift(block.source, block);
-                return envelopes.some(({ box }) => {
-                    this.charge();
-                    return intersection(box, block.source) || intersection(box, dest);
-                });
-            }) : [];
-            const targets = relative.filter(ref => bySheet.get(ref.sheet)?.some(block =>
-                envelopes.some(piece => {
-                    this.charge();
-                    return readers(piece, ref, block.source).length > 0;
-                })));
-            if (!blocks.length && !targets.length) continue;
-            pieces ??= rule.cells.map(box => ({ box, values }));
-            const next: Piece[] = [];
-            for (const piece of pieces) {
-                this.charge(1 + blocks.length);
-                for (const owner of this.owners(piece, blocks)) {
-                    let parts: Piece[] = [owner];
-                    for (const ref of targets) {
-                        parts = parts.flatMap(part => this.retarget(part, owner.delta, ref, bySheet.get(ref.sheet)!));
-                        this.checkPieces(parts.length);
-                    }
-                    for (const part of parts) next.push({ box: shift(part.box, owner.delta), values: part.values });
-                    this.checkPieces(next.length);
-                }
-            }
-            pieces = next;
-            if (!pieces.length) break;
-            // A split can change the relative offsets. Test subsequent
-            // gestures against one envelope per distinct set of offsets.
-            const areas = new Map<number[], Box[]>();
-            for (const { box, values } of pieces) {
-                const boxes = areas.get(values) ?? [];
-                boxes.push(box);
-                areas.set(values, boxes);
-            }
-            envelopes = Array.from(areas, ([values, boxes]) => ({ box: bounds(boxes), values }));
+    /** The next relevant gesture can move an owner, overwrite it, or move
+     * an input. After a split each piece has its own location and offsets. */
+    private nextOrder(sheet: number, piece: Piece, relative: Operand[], after: number): number {
+        let order = Infinity;
+        const through = () => order - 1;
+        const touches = (box: Box) => !!intersection(piece.box, box);
+        for (const index of [this.starts.get(sheet), this.ends.get(sheet)]) {
+            for (const hit of index?.query(this, touches, after, through) ?? []) order = hit.order;
         }
-        return pieces;
+        for (const ref of relative) {
+            for (const hit of this.starts.get(ref.sheet)!.query(this,
+                box => readsFrom(piece, ref, box), after, through)) order = hit.order;
+        }
+        return order;
+    }
+
+    private replay(rule: RelativeRule, base: Box, values: number[], relative: Operand[]): Piece[] | undefined {
+        const first = this.nextOrder(rule.worksheet, { box: base, values }, relative, -1);
+        if (first === Infinity) return;
+        const pending = rule.cells.map(box => ({ box, values, after: -1 }));
+        const result: Piece[] = [];
+        while (pending.length) {
+            const piece = pending.pop()!;
+            const order = piece.after < 0 && rule.cells.length === 1 ? first
+                : this.nextOrder(rule.worksheet, piece, relative, piece.after);
+            if (order === Infinity) {
+                result.push(piece);
+                continue;
+            }
+            for (const owner of this.owners(piece, rule.worksheet, order)) {
+                let parts: Piece[] = [owner];
+                for (const ref of relative) {
+                    parts = parts.flatMap(part => this.retarget(part, owner.delta, ref, order));
+                    this.checkPieces(parts.length);
+                }
+                for (const part of parts) pending.push({ box: shift(part.box, owner.delta), values: part.values, after: order });
+                this.checkPieces(pending.length + result.length);
+            }
+        }
+        return result;
     }
 
     /** undefined means the original bytes can stand. An empty list removes the rule. */

@@ -474,3 +474,117 @@ describe('conditional formatting copies and compatibility branches', () => {
         expect(out.length - part(raw).length).toBeLessThan(100_000);
     });
 });
+
+describe('validation alternatives within one container', () => {
+    const alternate = (choice: string, fallback: string) =>
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        + `<mc:Choice Requires="x14">${choice}</mc:Choice><mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent>`;
+
+    it('counts a direct sibling and one active branch, and moves either representation', () => {
+        const branch = dv('B1', '1');
+        const xml = sheet('<dataValidations count="2">' + dv('A1', '1') + alternate(branch, branch) + '</dataValidations>');
+        expect(rewrite(xml, [a1])).toBe(xml.toString().replace('sqref="A1"', 'sqref="D4"'));
+        expect(rewrite(xml, [cut(0, 1, 1, 1)])).toBe(xml.toString().replaceAll('sqref="B1"', 'sqref="B2"'));
+        expect(rewrite(xml, [cut(0, 2, 0, 1)])).toBe(sheet('<dataValidations count="1">' + dv('A1', '1')
+            + '</dataValidations>').toString());
+        expect(rewrite(xml, [cut(0, 2, 0, 1), cut(0, 3, 0, 0)])).toBe(sheet('').toString());
+    });
+
+    it('updates equal branch counts and omits an optional count that would disagree between branches', () => {
+        const input = dv('A1:A3', '$B1');
+        const xml = (fallback: string) => sheet('<dataValidations count="1" disablePrompts="1">'
+            + alternate(input, fallback) + '</dataValidations>');
+        const both = rewrite(xml(input), [b2]);
+        expect(both).toContain('<dataValidations count="2" disablePrompts="1">');
+        expect(both.match(/sqref="A2"/g)).toHaveLength(2);
+        const one = rewrite(xml(dv('A1:A3', '1')), [b2]);
+        expect(one).toContain('<dataValidations disablePrompts="1">');
+        expect(one.match(/sqref="A2"/g)).toHaveLength(1);
+    });
+});
+
+describe('conditional format precedence around pinned ranks', () => {
+    it('moves an overlapping ordinary rule after a split copy that can pass a pivot', () => {
+        const pivot = cf('A1', '1', 2, true);
+        const xml = sheet(cf('A1:A3', '$B1', 1) + pivot + cf('A2', '1', 3));
+        const out = rewrite(xml, [b2]);
+        expect(out).toContain(cf('A1 A3', '$B1', 1));
+        expect(out).toContain(pivot);
+        expect(out).toContain(cf('A2', '$F8', 3));
+        expect(out).toContain(cf('A2', '1', 4));
+    });
+
+    it('uses earlier ranks when the pivot already occupies the highest rank', () => {
+        const max = 2_147_483_647;
+        const pivot = cf('J1', '1', max, true);
+        const out = rewrite(sheet(cf('A1:A3', '$B1', max - 1) + pivot), [b2]);
+        expect(out).toContain(pivot);
+        expect(out).toContain(`priority="${max - 2}"`);
+        expect(out).toContain(`priority="${max - 1}"`);
+    });
+});
+
+describe('work charged for fragmented worksheet rules', () => {
+    function run(xml: Buffer, moves: XlsxFormulaCellMove[], budget: number) {
+        const index = new RuleMoves(['Data'], moves);
+        const output = move_worksheet_rules(xml, 0, () => index);
+        expect(index.operations).toBeLessThan(budget);
+        return Buffer.from(output).toString();
+    }
+
+    it('skips 1,200 dropdowns interleaved with 1,200 distinct cuts', () => {
+        const xml = sheet('<dataValidations count="1200">' + Array.from({ length: 1200 }, (_, i) =>
+            `<dataValidation type="list" sqref="A${2 * i + 2}"><formula1>"yes,no"</formula1></dataValidation>`
+        ).join('') + '</dataValidations>');
+        const moves = Array.from({ length: 1200 }, (_, i) => cut(i * 2, 0, i * 2, 2, i));
+        expect(run(xml, moves, 50_000)).toBe(xml.toString());
+    });
+
+    it('skips 1,200 relative inputs disjoint from 500 round trips', () => {
+        const xml = sheet('<dataValidations count="1200">' + Array.from({ length: 1200 }, (_, i) =>
+            dv('K' + (i + 2), 'J' + (i + 2))).join('') + '</dataValidations>');
+        const moves = Array.from({ length: 500 }, (_, i) => [
+            cut(0, 0, 2999, 0, 2 * i), cut(2999, 0, 0, 0, 2 * i + 1),
+        ]).flat();
+        expect(run(xml, moves, 10_000)).toBe(xml.toString());
+    });
+
+    it.each(['sparse', 'contiguous', 'separate', 'pinned'])('splits 1,100 independent CF rules with %s cuts', kind => {
+        const contiguous = kind === 'contiguous';
+        const moves = Array.from({ length: 1100 }, (_, i) => {
+            const row = contiguous ? i : 5 * i + 1;
+            return cut(row, 1, row, 5, kind === 'separate' ? i : 1);
+        });
+        const pivot = kind === 'pinned' ? cf('A1', '1', 2, true) : '';
+        const xml = sheet(pivot + moves.map(({ sourceRow: r }, i) => {
+            const rank = i + 1 + Number(!!pivot && i > 0);
+            return contiguous ? cf(`J${r + 1}:L${r + 1}`, 'B' + (r + 1), rank)
+                : cf(`A${r}:A${r + 2}`, '$B' + r, rank);
+        }).join(''));
+        const out = run(xml, moves, 350_000);
+        const ranks = [...out.matchAll(/ priority="(\d+)"/g)].map(m => m[1]);
+        expect(new Set(ranks).size).toBe(2200 + Number(!!pivot));
+        expect(out.match(/<formula>\$?F\d+<\/formula>/g)).toHaveLength(1100);
+        if (pivot) expect(out).toContain(pivot);
+    });
+
+    it('renders 1,100 sibling splits without scanning every sibling for each copy', () => {
+        const rules = Array.from({ length: 1100 }, (_, i) =>
+            `<cfRule type="expression" priority="${i + 1}"><formula>$B${i + 1}</formula></cfRule>`);
+        rules[500] += '<!--preserve-->';
+        const xml = sheet('<conditionalFormatting sqref="A1:A1101">' + rules.join('') + '</conditionalFormatting>');
+        const out = run(xml, [cut(1099, 1, 1200, 5)], 60_000);
+        expect(out.match(/<cfRule /g)).toHaveLength(2200);
+        expect(out.match(/<!--preserve-->/g)).toHaveLength(2200);
+        expect(out.match(/<formula>\$F1201<\/formula>/g)).toHaveLength(1100);
+    });
+
+    it('checks only nearby gaps when 1,100 ranges read a sparse gesture', () => {
+        const inputs = Array.from({ length: 1100 }, (_, i) => i * 5);
+        const xml = sheet('<dataValidations count="1100">' + inputs.map(r =>
+            dv('A' + (r + 1), `SUM(B${r + 1}:B${r + 2})+SUM(B${r + 1}:B${r + 3})`)).join('') + '</dataValidations>');
+        const moves = inputs.flatMap(r => [cut(r, 1, r, 5), cut(r + 1, 1, r + 1, 5)]);
+        const out = run(xml, moves, 350_000);
+        expect(out.match(/SUM\(F\d+:F\d+\)\+SUM\(B\d+:B\d+\)/g)).toHaveLength(1100);
+    });
+});

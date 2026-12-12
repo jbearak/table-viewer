@@ -6,10 +6,11 @@ import {
     attribute_value_span, direct_child_elements, find_first_element_by_local_name,
     index_of_bytes, opening_tag_text, utf8_text, type QualifiedElementSpan, type Span,
 } from './ooxml-worksheet-scan';
-import { encode_xml_attr, get_attr, namespace_declarations } from './ooxml-xml';
+import { encode_xml_attr, get_attr, namespace_declarations, remove_attr } from './ooxml-xml';
 import { apply_utf8_splices, encode_xml } from './xlsx-cell-write';
 import { element_character_data, element_formula_text, NUMERIC_LITERAL } from './xlsx-structural-support';
 import { parse_rule_sqref, rule_sqref_text, type RuleCellRange } from './formula-rule-split';
+import { AreaIndex, intersection } from './xlsx-rule-index';
 import { type RuleGroup, RuleMoves } from './xlsx-rule-move';
 
 const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -108,11 +109,6 @@ interface Section {
     validation: boolean;
 }
 
-function coveredTogether(a: RuleGroup, b: RuleGroup): boolean {
-    return a.cells.some(x => b.cells.some(y => x.firstColumn <= y.lastColumn && x.lastColumn >= y.firstColumn
-        && x.firstRow <= y.lastRow && x.lastRow >= y.firstRow));
-}
-
 /** A Choice and its Fallback can reuse a priority. Independent
  * AlternateContent blocks, or a rule outside the choice, can coexist. */
 function activeTogether(a: Rule, b: Rule): boolean {
@@ -126,81 +122,113 @@ function activeTogether(a: Rule, b: Rule): boolean {
     return true;
 }
 
-/** Give mutually exclusive alternatives the same slots. Within each
- * alternative, only copies overlapping a later rule need to precede it. */
+interface PrioritySlot {
+    rank: number;
+    pinned: boolean;
+    copies: { rule: Rule; index: number }[];
+    assigned: number;
+    after: number;
+    before: number;
+    later: Set<PrioritySlot>;
+}
+
+/** The ordinary stable order does not fit between the pivots. Only
+ * overlapping, simultaneously active copies constrain one another. */
+function fitAroundPivots(moves: RuleMoves, slots: PrioritySlot[]): void {
+    const index = new AreaIndex(slots.flatMap(slot => slot.copies.flatMap(({ rule, index }) =>
+        rule.groups[index].cells.map(box => ({ box, order: slot.rank, slot, rule })))));
+    // Propagate the nearest constraining pivot along overlap chains.
+    for (const slot of slots) {
+        for (const { rule, index: n } of slot.copies) {
+            for (const box of rule.groups[n].cells) {
+                for (const hit of index.query(moves, b => !!intersection(b, box), slot.rank)) {
+                    if (!activeTogether(rule, hit.rule)) continue;
+                    hit.slot.after = Math.max(hit.slot.after, slot.pinned ? slot.rank : slot.after);
+                    slot.later.add(hit.slot);
+                }
+            }
+        }
+    }
+    for (let i = slots.length - 1; i >= 0; i--) {
+        for (const next of slots[i].later) {
+            slots[i].before = Math.min(slots[i].before, next.pinned ? next.rank : next.before);
+        }
+    }
+
+    // Earlier overlapping copies have both an earlier (or equal) deadline
+    // and an earlier (or equal) release. Stable deadline order therefore
+    // preserves precedence when each takes the first available rank.
+    const used = new Map<number, number>();
+    const free = (rank: number) => {
+        let next = rank;
+        while (used.has(next)) next = used.get(next)!;
+        while (rank < next) {
+            const following = used.get(rank)!;
+            used.set(rank, next);
+            rank = following;
+        }
+        return next;
+    };
+    for (const slot of slots) {
+        if (!slot.pinned) continue;
+        slot.assigned = slot.rank;
+        used.set(slot.rank, slot.rank + 1);
+    }
+    for (const slot of slots.filter(s => !s.pinned).sort((a, b) => a.before - b.before)) {
+        slot.assigned = free(slot.after + 1);
+        if (slot.assigned >= slot.before) moves.refuse('would change a PivotTable-linked priority');
+        used.set(slot.assigned, slot.assigned + 1);
+    }
+}
+
+/** A split keeps consecutive slots in precedence order. Mutually exclusive
+ * alternatives may use the same slots. Leave existing gaps where possible. */
 function priorities(moves: RuleMoves, rules: Rule[]): void {
     const split = rules.find(r => r.groups.length > 1);
     if (!split) return;
     moves.at(split.location);
     const max = 2_147_483_647;
-    const byRank = new Map<number, Rule[]>();
+    const byRank = new Map<number, PrioritySlot[]>();
     for (const rule of rules) {
         if (!rule.groups.length || (!rule.priority && rule.id)) continue;
         const rank = Number(rule.priority?.text);
-        const peers = byRank.get(rank) ?? [];
-        moves.charge(peers.length);
-        if (!Number.isInteger(rank) || rank < 1 || rank > max || peers.some(other => activeTogether(rule, other))) {
+        const run = byRank.get(rank) ?? [];
+        moves.charge(1 + (run[0]?.copies.length ?? 0));
+        if (!Number.isInteger(rank) || rank < 1 || rank > max
+            || run[0]?.copies.some(other => activeTogether(rule, other.rule))) {
             moves.refuse('cannot split while conditional formatting priorities are ambiguous');
         }
-        peers.push(rule);
-        byRank.set(rank, peers);
-    }
-    const ranked = [...byRank].sort(([a], [b]) => a - b);
-    const overlapsLater = (rule: Rule, copy: RuleGroup, i: number) => {
-        for (let j = i + 1; j < ranked.length; j++) {
-            for (const later of ranked[j][1]) {
-                moves.charge();
-                if (!activeTogether(rule, later)) continue;
-                for (const group of later.groups) {
-                    moves.charge(copy.cells.length * group.cells.length);
-                    if (coveredTogether(copy, group)) return true;
-                }
-            }
+        rule.ranks = [];
+        for (let index = 0; index < rule.groups.length; index++) {
+            const slot = run[index] ??= {
+                rank, pinned: false, copies: [], assigned: 0, after: 0, before: max + 1, later: new Set(),
+            };
+            slot.pinned ||= rule.pivot;
+            slot.copies.push({ rule, index });
         }
-        return false;
-    };
-
-    let deferred = 0;
-    const runs = ranked.map(([rank, peers], i) => {
-        const gap = (ranked[i + 1]?.[0] ?? max + 1) - rank;
-        let count = 1, extra = 0;
-        const copies = peers.map(rule => {
-            const here: number[] = [], end: number[] = [];
-            for (let n = rule.groups.length - 1; n >= 0; n--) {
-                if (rule.groups.length - end.length > gap && !overlapsLater(rule, rule.groups[n], i)) end.push(n);
-                else here.push(n);
-            }
-            count = Math.max(count, here.length);
-            extra = Math.max(extra, end.length);
-            return { rule, here: here.reverse(), end: end.reverse() };
-        });
-        deferred += extra;
-        return { rank, count, extra, copies, pinned: peers.some(rule => rule.pivot), limit: max };
-    });
-    // Borrow gaps before a split as well as after it, keeping pivots fixed.
-    let ceiling = max - deferred;
-    for (let i = runs.length - 1; i >= 0; i--) {
-        const run = runs[i];
-        run.limit = Math.min(run.pinned ? run.rank : max, ceiling - run.count + 1);
-        ceiling = run.limit - 1;
+        byRank.set(rank, run);
+    }
+    const slots = [...byRank].sort(([a], [b]) => a - b).flatMap(([, run]) => run);
+    if (slots.length > max) moves.refuse('would exceed Excel’s conditional formatting priority limit');
+    // Reserve space before pinned ranks and Excel's upper limit, then
+    // assign ordinary copies in one stable pass without any overlap checks.
+    let ceiling = max;
+    for (let i = slots.length - 1; i >= 0; i--) {
+        const slot = slots[i];
+        if (slot.pinned) ceiling = Math.min(ceiling, slot.rank);
+        slot.assigned = Math.min(ceiling--, slot.rank);
     }
     let previous = 0;
-    for (const run of runs) {
-        const start = Math.max(previous + 1, Math.min(run.rank, run.limit));
-        if (run.pinned && start !== run.rank) moves.refuse('would change a PivotTable-linked priority');
-        previous = start + run.count - 1;
-        if (previous > max - deferred) moves.refuse('would exceed Excel’s conditional formatting priority limit');
-        for (const { rule, here } of run.copies) {
-            const ranks: number[] = [];
-            here.forEach((index, offset) => { ranks[index] = start + offset; });
-            rule.ranks = ranks;
+    for (const slot of slots) {
+        slot.assigned = Math.max(previous + 1, slot.assigned);
+        if (slot.pinned && slot.assigned !== slot.rank) {
+            fitAroundPivots(moves, slots);
+            break;
         }
+        previous = slot.assigned;
     }
-    for (const run of runs) {
-        for (const { rule, end } of run.copies) {
-            end.forEach((index, offset) => { rule.ranks![index] = previous + 1 + offset; });
-        }
-        previous += run.extra;
+    for (const slot of slots) {
+        for (const { rule, index } of slot.copies) rule.ranks![index] = slot.assigned;
     }
 }
 
@@ -318,30 +346,50 @@ function checkLinks(moves: RuleMoves, rules: Rule[]): void {
 function copies(section: Section, moves: RuleMoves, ids: Map<string, string>): string | undefined {
     const { node, range, cells, rules } = section;
     if (!rules.some(r => r.changed || (r.ranks && r.ranks[0] !== Number(r.priority?.text)))) return;
-    const copies = new Map<string, Map<Rule, number>>();
-    for (const rule of rules) {
+    const copies = new Map<string, { position: number; index: number }[]>();
+    // A section may have many siblings, each kept in a different copy.
+    // Drop entire runs of absent siblings in one splice, retaining comments
+    // and any other XML between them from this shared string.
+    let gaps = '';
+    const offsets = [0];
+    for (const [position, rule] of rules.entries()) {
+        if (position) {
+            gaps += utf8_text(node.xml, rules[position - 1].node.span.end, rule.node.span.start);
+            offsets.push(gaps.length);
+        }
         moves.at(rule.location);
         for (const [index, group] of rule.groups.entries()) {
             const key = group.cells === cells ? range.text : rule_sqref_text(group.cells);
-            const members = copies.get(key) ?? new Map<Rule, number>();
-            members.set(rule, index);
+            const members = copies.get(key) ?? [];
+            members.push({ position, index });
             copies.set(key, members);
         }
     }
+    const rangePosition = rules.findIndex(rule => rule.node.span.start > range.start);
     const out: string[] = [];
     // Deduct the original once. Each rendered copy contains only the
     // siblings kept in that copy, plus the surrounding section markup.
     let originalBytes = node.span.end - node.span.start;
     for (const [sqref, members] of copies) {
-        moves.charge(rules.length);
+        moves.charge(members.length);
         const edits: Edit[] = [];
         if (sqref !== range.text) edits.push(edit(range, sqref));
-        for (const rule of rules) {
-            const index = members.get(rule);
-            if (index === undefined) {
-                edits.push(replace(rule.node, ''));
-                continue;
+        const omit = (from: number, to: number) => {
+            if (from >= to) return;
+            if (from < rangePosition && rangePosition < to) {
+                // Keep a possible intervening xm:sqref available for its own edit.
+                omit(from, rangePosition);
+                omit(rangePosition, to);
+                return;
             }
+            edits.push({ start: rules[from].node.span.start, end: rules[to - 1].node.span.end,
+                text: gaps.slice(offsets[from], offsets[to - 1]) });
+        };
+        let cursor = 0;
+        for (const { position, index } of members) {
+            omit(cursor, position);
+            cursor = position + 1;
+            const rule = rules[position];
             const group = rule.groups[index];
             rule.slots.forEach((slot, i) => {
                 if (group.formulas[i] !== slot.text) edits.push(edit(slot, group.formulas[i]));
@@ -367,6 +415,7 @@ function copies(section: Section, moves: RuleMoves, ids: Map<string, string>): s
                 }
             }
         }
+        omit(cursor, rules.length);
         const bytes = edits.reduce((n, e) => n + Buffer.byteLength(e.text) - (e.end - e.start),
             node.span.end - node.span.start);
         moves.reserve(Math.max(0, bytes - originalBytes));
@@ -374,6 +423,32 @@ function copies(section: Section, moves: RuleMoves, ids: Map<string, string>): s
         out.push(render(node, edits));
     }
     return out.join('');
+}
+
+/** Only one Choice or Fallback contributes to the active validation
+ * count. If the alternatives differ, omit the optional count attribute. */
+function validationCounts(container: Element, members: Section[], removed: Set<Element>) {
+    const sizes = new Map(members.map(s => [s.node, s.rules[0].groups.length]));
+    function count(parent: Element): { min: number; max: number; empty: boolean } {
+        let min = 0, max = 0, empty = true;
+        for (const child of parent.all()) {
+            const size = sizes.get(child);
+            if (size !== undefined) {
+                min += size;
+                max += size;
+                if (size) empty = false;
+            } else if (child.ns === MC && child.local === 'AlternateContent') {
+                const branches = child.all().map(count);
+                if (!child.named('Fallback', MC).length) branches.push({ min: 0, max: 0, empty: true });
+                min += Math.min(...branches.map(b => b.min));
+                max += Math.max(...branches.map(b => b.max));
+                if (branches.every(b => b.empty)) removed.add(child);
+                else empty = false;
+            } else empty = false; // Retain unrecognized children.
+        }
+        return { min, max, empty };
+    }
+    return count(container);
 }
 
 /** Called on the post-structure worksheet, before the cell writer. */
@@ -399,15 +474,16 @@ export function move_worksheet_rules(
             containers.set(container, list);
         }
     };
-    const scan = (parent: Element, ns: string, depth: number) => {
+    const scan = (parent: Element, ns: string, depth: number, validations?: Element) => {
         if (depth > 16) throw new Error("Can't save this cut: too many nested compatibility branches around worksheet rules.");
         for (const child of parent.all()) {
             if (child.ns === MC && child.local === 'AlternateContent') {
-                for (const branch of child.all()) scan(branch, ns, depth + 1);
+                for (const branch of child.all()) scan(branch, ns, depth + 1, validations);
             } else if (child.ns === ns) {
-                if (child.local === 'dataValidations') {
-                    for (const dv of child.named('dataValidation')) add(dv, true, child);
-                } else if (child.local === 'conditionalFormatting') add(child, false);
+                if (validations) {
+                    if (child.local === 'dataValidation') add(child, true, validations);
+                } else if (child.local === 'dataValidations') scan(child, ns, depth, child);
+                else if (child.local === 'conditionalFormatting') add(child, false);
                 else if (child.local === 'conditionalFormattings' && ns === X14) {
                     for (const cf of child.named('conditionalFormatting')) add(cf, false, child);
                 } else if (child.local === 'extLst' && ns !== X14) {
@@ -427,19 +503,27 @@ export function move_worksheet_rules(
         const changed = members.find(s => s.rules.some(r => r.changed));
         if (!changed) continue;
         moves.at(changed.rules[0].location);
-        const count = members.reduce((n, s) => n + (validation ? s.rules[0].groups.length
-            : Number(s.rules.some(r => r.groups.length))), 0);
-        if (!count && members.length === container.all().length) {
-            removed.add(container);
-        } else if (validation) {
-            if (count > 65_534) moves.refuse('would exceed Excel’s limit of 65,534 validations');
-            const slot = container.attr('count');
-            if (slot && Number(slot.text) !== count) edits.push(edit(slot, String(count)));
+        if (!validation) {
+            if (members.length === container.all().length && !members.some(s => s.rules.some(r => r.groups.length))) {
+                removed.add(container);
+            }
+            continue;
         }
+        const { min, max, empty } = validationCounts(container, members, removed);
+        if (max > 65_534) moves.refuse('would exceed Excel’s limit of 65,534 validations');
+        const slot = container.attr('count');
+        if (empty) removed.add(container);
+        else if (slot && min !== max) {
+            edits.push({ start: container.span.start, end: container.span.inner_start, text: remove_attr(container.open, 'count') });
+        } else if (slot && Number(slot.text) !== max) edits.push(edit(slot, String(max)));
     }
+    const underRemoval = (node: Element) => {
+        for (let parent = node.parent; parent; parent = parent.parent) if (removed.has(parent)) return true;
+        return false;
+    };
     const ids = new Map<string, string>();
     for (const section of sections) {
-        if (section.node.parent && removed.has(section.node.parent)) continue;
+        if (underRemoval(section.node)) continue;
         const text = copies(section, moves, ids);
         if (text !== undefined) edits.push(replace(section.node, text));
     }
@@ -452,7 +536,7 @@ export function move_worksheet_rules(
         }
     }
     for (const node of removed) {
-        if (!node.parent || !removed.has(node.parent)) edits.push(replace(node, ''));
+        if (!underRemoval(node)) edits.push(replace(node, ''));
     }
     if (edits.length) {
         const size = edits.reduce((n, e) => n + Buffer.byteLength(e.text) - (e.end - e.start), xml.length);
