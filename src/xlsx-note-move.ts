@@ -450,7 +450,8 @@ export function worksheet_geometry_reader(xml: Uint8Array): ((digit_width: numbe
     const default_row = /^(1|true)$/.test(get_attr(format, 'zeroHeight') ?? '') ? 0 : shown_row;
     // Excel's limits: 255 characters wide, 409 points tall. A sheet that
     // claims more can't be laid out as Excel would.
-    const too_wide = (width: number) => Number.isFinite(width) && width > 255;
+    // A 255-character column is stored with its padding: 255.7109375.
+    const too_wide = (width: number) => Number.isFinite(width) && width > 256;
     const too_tall = (height: number) => Number.isFinite(height) && height > 409.5;
     if (too_wide(default_width) || too_wide(base_width) || too_tall(default_height_points)) return undefined;
     // Each column's own width in characters (NaN for the default) and
@@ -599,7 +600,15 @@ export function moved_anchor(
     const by_cells = () => {
         const shift = [to.col - from.col, 0, to.row - from.row, 0, to.col - from.col, 0, to.row - from.row, 0];
         const out = values.map((value, index) => value + shift[index]);
-        return out[0] < 0 || out[4] > LAST_COLUMN || out[2] < 0 || out[6] > LAST_ROW ? undefined : out;
+        if (out[0] < 0 || out[4] > LAST_COLUMN || out[2] < 0 || out[6] > LAST_ROW) return undefined;
+        // An offset can't run past the shown cell it lands in; in a hidden
+        // one it is kept, as the source kept it.
+        const clip = (offset: number, size: number) => size > 0 ? Math.min(offset, size) : offset;
+        out[1] = clip(out[1], column_width(out[0]));
+        out[5] = clip(out[5], column_width(out[4]));
+        out[3] = clip(out[3], row_height(out[2]));
+        out[7] = clip(out[7], row_height(out[6]));
+        return out;
     };
     if (offsets.some((offset, index) => sizes[index] === 0 && offset > 0)) return by_cells();
     const left = geometry.column_x(left_col) + left_off;
@@ -608,8 +617,16 @@ export function moved_anchor(
     const height = Math.max(0, geometry.row_y(bottom_row) + bottom_off - top);
     let x = left + geometry.column_x(to.col) - geometry.column_x(from.col);
     let y = top + geometry.row_y(to.row) - geometry.row_y(from.row);
-    x = Math.max(0, Math.min(x, geometry.width - 1 - width));
-    y = Math.max(0, Math.min(y, geometry.height - 1 - height));
+    const clamped_x = Math.max(0, Math.min(x, geometry.width - 1 - width));
+    const clamped_y = Math.max(0, Math.min(y, geometry.height - 1 - height));
+    // A box that would leave the shown sheet short of the grid's edge (rows
+    // hidden by default end it early) moves by cells, not back up the sheet.
+    if (clamped_x !== x || clamped_y !== y) {
+        const shifted = by_cells();
+        if (shifted !== undefined) return shifted;
+    }
+    x = clamped_x;
+    y = clamped_y;
     const start_x = geometry.column_at(Math.max(0, x));
     const start_y = geometry.row_at(Math.max(0, y));
     const end_x = geometry.column_at(Math.max(0, x) + width);
@@ -635,6 +652,12 @@ export function inferred_digit_width(
     samples: readonly NoteBoxSample[],
 ): number {
     if (samples.length === 0) return MAX_DIGIT_WIDTH;
+    // One margin on boxes at different places (Apache POI writes 59.25pt on
+    // every box) says nothing about the font.
+    if (samples.length > 1 && samples.every(({ left_points }) => left_points === samples[0].left_points)
+        && samples.some(({ values }) => values[0] !== samples[0].values[0] || values[1] !== samples[0].values[1])) {
+        return MAX_DIGIT_WIDTH;
+    }
     let best = MAX_DIGIT_WIDTH;
     let best_score = -1;
     const near = (pixels: number, points: number) => Math.abs(pixels - (points * 4) / 3) < 0.5;

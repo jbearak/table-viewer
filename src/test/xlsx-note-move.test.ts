@@ -5,6 +5,7 @@ import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
 import type { XlsxCellEdit } from '../xlsx-cell-write';
 import {
     anchor_text,
+    inferred_digit_width,
     moved_anchor,
     moved_shape_style,
     scan_comment_refs,
@@ -329,5 +330,27 @@ describe('a cut moves its notes', () => {
         const started = performance.now();
         expect(refs(save(cut([1, 1], [9, 2], 'hello'), workbook))).toContain('C10');
         expect(performance.now() - started).toBeLessThan(5_000);
+    });
+    it('takes a full-width column, a margin every box shares, and clips offsets a cell shift overruns', () => {
+        // 255 characters is stored as 255.7109375.
+        const wide = ZipPackage.open(raw);
+        wide.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(wide, '/xl/worksheets/sheet1.xml')
+            .replace('<cols>', '<cols><col min="9" max="9" width="255.7109375" customWidth="1"/>')));
+        expect(refs(save(cut([1, 1], [9, 2], 'hello'), wide.write()))).toContain('C10');
+        // Apache POI's 59.25pt and 108pt on every box fit no font: Calibri 11.
+        const geometry = worksheet_geometry(Buffer.from(
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>'));
+        const reader = (digit_width: number) => digit_width === 7 ? geometry : worksheet_geometry(Buffer.from(
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>'), digit_width);
+        expect(inferred_digit_width(reader, [0, 1, 4, 5].map((col) => ({
+            values: [col + 1, 15, 0, 2, col + 3, 15, 3, 16], left_points: 59.25, width_points: 108,
+        })))).toBe(7);
+        // A box with a corner in hidden column D moves by cells; its left
+        // offset of 40 is clipped to the 19-pixel column E it lands in.
+        const sheet = worksheet_geometry(Buffer.from(
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>'
+            + '<col min="4" max="4" hidden="1"/><col min="5" max="5" width="2.7109375" customWidth="1"/></cols><sheetData/></worksheet>'));
+        expect(moved_anchor([1, 40, 0, 2, 3, 15, 3, 16], sheet, { row: 0, col: 0 }, { row: 0, col: 3 }))
+            .toEqual([4, 19, 0, 2, 6, 15, 3, 16]);
     });
 });
