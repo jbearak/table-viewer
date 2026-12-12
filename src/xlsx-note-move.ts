@@ -169,8 +169,24 @@ export interface CommentRef {
     /** The byte span of the `ref` attribute's value. */
     readonly value_start: number;
     readonly value_end: number;
-    /** The author its `authorId` names, when there is one. */
-    readonly author?: string;
+    /** The author its `authorId` names, when there is one (null: unreadable). */
+    readonly author?: string | null;
+}
+
+/**
+ * An element's text content as XML reads it: comments and processing
+ * instructions dropped, CDATA taken as written, entities decoded. Null when
+ * it holds an element, whose text this doesn't read.
+ */
+function element_text(inner: string): string | null {
+    let out = '';
+    for (const part of inner.split(/(<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>)/)) {
+        if (part.startsWith('<!--') || part.startsWith('<?')) continue;
+        if (part.startsWith('<![CDATA[')) out += part.slice(9, -3);
+        else if (part.includes('<')) return null;
+        else out += decode_xml(part);
+    }
+    return out;
 }
 
 /**
@@ -181,12 +197,12 @@ export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
     const root = shallow_tree(xml, 3);
     if (root === undefined || root.local !== 'comments' || !SPREADSHEETML.has(root.namespace)) return undefined;
     const out: CommentRef[] = [];
-    const authors: string[] = [];
+    const authors: (string | null)[] = [];
     for (const list of root.children) {
         if (list.local !== 'authors' || !SPREADSHEETML.has(list.namespace)) continue;
         for (const author of list.children) {
             if (author.local !== 'author' || !SPREADSHEETML.has(author.namespace)) continue;
-            authors.push(decode_xml(utf8_text(xml, author.tag_end + 1, author.inner_end)));
+            authors.push(element_text(utf8_text(xml, author.tag_end + 1, author.inner_end)));
         }
     }
     for (const list of root.children) {
@@ -387,6 +403,8 @@ function geometry_tags(xml: Uint8Array): {
 } | undefined {
     const out: { format?: string; cols: string[]; rows: { number: number; tag: string }[] } = { cols: [], rows: [] };
     let row_number = 0;
+    let zero: boolean | undefined;
+    const zero_height = () => zero ??= /^(1|true)$/.test(get_attr(out.format ?? '', 'zeroHeight') ?? '');
     const root = shallow_tree(xml, 3, {
         keep: (local, namespace, depth, parent, tag) => {
             if (!SPREADSHEETML.has(namespace)) return false;
@@ -401,7 +419,9 @@ function geometry_tags(xml: Uint8Array): {
                 const text = tag();
                 const r = number_attr(text, 'r', NaN);
                 row_number = Number.isInteger(r) ? r : row_number + 1;
-                if (/\s(?:ht|hidden)\s*=/.test(text)) out.rows.push({ number: row_number, tag: text });
+                // With `zeroHeight`, a row that is written shows even without
+                // a height of its own: every one counts.
+                if (/\s(?:ht|hidden)\s*=/.test(text) || zero_height()) out.rows.push({ number: row_number, tag: text });
             }
             return false;
         },
@@ -424,21 +444,46 @@ export function worksheet_geometry_reader(xml: Uint8Array): ((digit_width: numbe
     const base_width = number_attr(format, 'baseColWidth', 8);
     const default_height_points = number_attr(format, 'defaultRowHeight', 15);
     const point_pixels = (points: number) => Math.round((points * 96) / 72);
-    // `zeroHeight`: rows are hidden unless a row says otherwise.
-    const default_row = /^(1|true)$/.test(get_attr(format, 'zeroHeight') ?? '') ? 0
-        : Number.isFinite(default_height_points) && default_height_points >= 0
-            ? point_pixels(default_height_points) : 20;
-    const columns = tags.cols.flatMap((tag) => {
+    const shown_row = Number.isFinite(default_height_points) && default_height_points >= 0
+        ? point_pixels(default_height_points) : 20;
+    // `zeroHeight`: a row the sheet doesn't write is hidden.
+    const default_row = /^(1|true)$/.test(get_attr(format, 'zeroHeight') ?? '') ? 0 : shown_row;
+    // Excel's limits: 255 characters wide, 409 points tall. A sheet that
+    // claims more can't be laid out as Excel would.
+    const too_wide = (width: number) => Number.isFinite(width) && width > 255;
+    const too_tall = (height: number) => Number.isFinite(height) && height > 409.5;
+    if (too_wide(default_width) || too_wide(base_width) || too_tall(default_height_points)) return undefined;
+    // Each column's own width in characters (NaN for the default) and
+    // whether it is hidden, the last `<col>` naming a column winning. Spans
+    // are applied last first, each column set once (`next` skips set ones),
+    // so overlapping spans cost no more than disjoint ones.
+    const column_chars = new Float64Array(LAST_COLUMN + 1).fill(NaN);
+    const column_hidden = new Uint8Array(LAST_COLUMN + 1);
+    const next = new Int32Array(LAST_COLUMN + 2).map((_, index) => index);
+    const unset = (col: number): number => {
+        let root = col;
+        while (next[root] !== root) root = next[root];
+        while (next[col] !== root) {
+            const following = next[col];
+            next[col] = root;
+            col = following;
+        }
+        return root;
+    };
+    for (let index = tags.cols.length - 1; index >= 0; index -= 1) {
+        const tag = tags.cols[index];
         const min = number_attr(tag, 'min', NaN);
         const max = number_attr(tag, 'max', NaN);
-        if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) return [];
-        return [{
-            min,
-            max: Math.min(max, LAST_COLUMN + 1),
-            hidden: /^(1|true)$/.test(get_attr(tag, 'hidden') ?? ''),
-            width: number_attr(tag, 'width', NaN),
-        }];
-    });
+        if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) continue;
+        const width = number_attr(tag, 'width', NaN);
+        if (too_wide(width)) return undefined;
+        const hidden = /^(1|true)$/.test(get_attr(tag, 'hidden') ?? '');
+        for (let col = unset(min - 1); col < Math.min(max, LAST_COLUMN + 1); col = unset(col + 1)) {
+            column_chars[col] = width >= 0 ? width : NaN;
+            column_hidden[col] = hidden ? 1 : 0;
+            next[col] = col + 1;
+        }
+    }
 
     // Rows: only those with their own height or hidden, sorted. Row heights
     // are in points, whatever the font.
@@ -447,8 +492,9 @@ export function worksheet_geometry_reader(xml: Uint8Array): ((digit_width: numbe
         if (!Number.isInteger(r) || r < 1 || r > LAST_ROW + 1) continue;
         const hidden = /^(1|true)$/.test(get_attr(tag, 'hidden') ?? '');
         const ht = number_attr(tag, 'ht', NaN);
-        if (!hidden && !Number.isFinite(ht)) continue;
-        custom.push({ row: r - 1, height: hidden ? 0 : point_pixels(Math.max(0, ht)) });
+        if (too_tall(ht)) return undefined;
+        if (!hidden && !Number.isFinite(ht) && default_row === shown_row) continue;
+        custom.push({ row: r - 1, height: hidden ? 0 : Number.isFinite(ht) ? point_pixels(Math.max(0, ht)) : shown_row });
     }
     custom.sort((left, right) => left.row - right.row);
     const rows: number[] = [];
@@ -492,10 +538,10 @@ export function worksheet_geometry_reader(xml: Uint8Array): ((digit_width: numbe
                 ? Math.ceil((Math.trunc(base_width * digit_width) + 5) / 8) * 8
                 : 64;
         // Columns: one width per column, 16,384 of them at most.
-        const widths = new Float64Array(LAST_COLUMN + 1).fill(default_column);
-        for (const { min, max, hidden, width } of columns) {
-            const pixels = hidden ? 0 : Number.isFinite(width) && width >= 0 ? width_pixels(width) : default_column;
-            widths.fill(pixels, min - 1, max);
+        const widths = new Float64Array(LAST_COLUMN + 1);
+        for (let col = 0; col <= LAST_COLUMN; col += 1) {
+            const chars = column_chars[col];
+            widths[col] = column_hidden[col] === 1 ? 0 : Number.isNaN(chars) ? default_column : width_pixels(chars);
         }
         const column_edges = new Float64Array(LAST_COLUMN + 2);
         for (let col = 0; col <= LAST_COLUMN; col += 1) column_edges[col + 1] = column_edges[col] + widths[col];
@@ -531,15 +577,31 @@ export function worksheet_geometry(xml: Uint8Array, digit_width = MAX_DIGIT_WIDT
  * A note box's `Anchor` (left column, offset, top row, offset, right column,
  * offset, bottom row, offset) moved with its note from one cell to another:
  * the box keeps its pixel size and its place relative to the cell, and is
- * slid back inside the sheet if it would leave it.
+ * slid back inside the sheet if it would leave it. A box with a corner in a
+ * hidden row or column (where its offset has no pixels), or one that can't
+ * keep its size where it lands (rows hidden by default), moves by whole
+ * cells instead, as Excel moves a shape with its cells. Undefined when an
+ * offset runs past the edge of its own shown cell, in this geometry, or the
+ * shifted box would leave the sheet.
  */
 export function moved_anchor(
     values: readonly number[],
     geometry: SheetGeometry,
     from: { readonly row: number; readonly col: number },
     to: { readonly row: number; readonly col: number },
-): number[] {
+): number[] | undefined {
     const [left_col, left_off, top_row, top_off, right_col, right_off, bottom_row, bottom_off] = values;
+    const column_width = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
+    const row_height = (row: number) => geometry.row_y(row + 1) - geometry.row_y(row);
+    const sizes = [column_width(left_col), row_height(top_row), column_width(right_col), row_height(bottom_row)];
+    const offsets = [left_off, top_off, right_off, bottom_off];
+    if (offsets.some((offset, index) => sizes[index] > 0 && offset > sizes[index])) return undefined;
+    const by_cells = () => {
+        const shift = [to.col - from.col, 0, to.row - from.row, 0, to.col - from.col, 0, to.row - from.row, 0];
+        const out = values.map((value, index) => value + shift[index]);
+        return out[0] < 0 || out[4] > LAST_COLUMN || out[2] < 0 || out[6] > LAST_ROW ? undefined : out;
+    };
+    if (offsets.some((offset, index) => sizes[index] === 0 && offset > 0)) return by_cells();
     const left = geometry.column_x(left_col) + left_off;
     const top = geometry.row_y(top_row) + top_off;
     const width = Math.max(0, geometry.column_x(right_col) + right_off - left);
@@ -552,31 +614,62 @@ export function moved_anchor(
     const start_y = geometry.row_at(Math.max(0, y));
     const end_x = geometry.column_at(Math.max(0, x) + width);
     const end_y = geometry.row_at(Math.max(0, y) + height);
-    return [start_x.col, start_x.offset, start_y.row, start_y.offset, end_x.col, end_x.offset, end_y.row, end_y.offset];
+    const out = [start_x.col, start_x.offset, start_y.row, start_y.offset, end_x.col, end_x.offset, end_y.row, end_y.offset];
+    if (out.some((value) => !Number.isSafeInteger(value) || value < 0)) return undefined;
+    const moved_left = geometry.column_x(start_x.col) + start_x.offset;
+    const moved_top = geometry.row_y(start_y.row) + start_y.offset;
+    if (geometry.column_x(end_x.col) + end_x.offset - moved_left !== width
+        || geometry.row_y(end_y.row) + end_y.offset - moved_top !== height) return by_cells();
+    return out;
 }
 
 /**
  * The default font's widest digit in pixels, read from where the drawing's
- * own boxes sit: each box's `margin-left` in points and its `Anchor` name the
- * same pixel only for the font Excel laid the sheet out with. 7 (Calibri 11)
- * when it agrees with every box or no box says; undefined when no width does.
+ * own boxes sit: a box's `margin-left` and `width` in points and its `Anchor`
+ * name the same pixels only for the font Excel laid the sheet out with. The
+ * width that agrees with the most of them, 7 (Calibri 11) on a tie or when
+ * no box says.
  */
 export function inferred_digit_width(
     geometry_for: (digit_width: number) => SheetGeometry,
-    samples: readonly { readonly values: readonly number[]; readonly left_points: number }[],
-): number | undefined {
+    samples: readonly NoteBoxSample[],
+): number {
     if (samples.length === 0) return MAX_DIGIT_WIDTH;
+    let best = MAX_DIGIT_WIDTH;
+    let best_score = -1;
+    const near = (pixels: number, points: number) => Math.abs(pixels - (points * 4) / 3) < 0.5;
     for (const digit_width of [MAX_DIGIT_WIDTH, ...Array.from({ length: 63 }, (_, index) => index + 1)]) {
         const geometry = geometry_for(digit_width);
-        if (samples.every(({ values, left_points }) =>
-            Math.abs(geometry.column_x(values[0]) + values[1] - (left_points * 4) / 3) < 0.5)) return digit_width;
+        let score = 0;
+        for (const { values, left_points, width_points } of samples) {
+            const left = geometry.column_x(values[0]) + values[1];
+            if (near(left, left_points)) score += 1;
+            if (width_points !== undefined && near(geometry.column_x(values[4]) + values[5] - left, width_points)) score += 1;
+        }
+        if (score > best_score) {
+            best = digit_width;
+            best_score = score;
+        }
     }
-    return undefined;
+    return best;
+}
+
+/** What one box's style says of where it is, beside its `Anchor` values. */
+export interface NoteBoxSample {
+    readonly values: readonly number[];
+    readonly left_points: number;
+    readonly width_points?: number;
 }
 
 /** A Note shape's `margin-left` in points, when its style gives one. */
 export function style_left_points(style: string): number | undefined {
     const match = /(?:^|;)\s*margin-left\s*:\s*(-?[0-9.]+)\s*pt/i.exec(style);
+    return match === null ? undefined : Number(match[1]);
+}
+
+/** A Note shape's `width` in points, when its style gives one. */
+export function style_width_points(style: string): number | undefined {
+    const match = /(?:^|;)\s*width\s*:\s*([0-9.]+)\s*pt/i.exec(style);
     return match === null ? undefined : Number(match[1]);
 }
 

@@ -52,6 +52,9 @@ describe('legacy note readers', () => {
         const zero = worksheet_geometry(sheet(' zeroHeight="1"', '<row r="3" ht="30"/>'));
         expect([zero.row_y(2), zero.row_y(3), zero.row_y(100)]).toEqual([0, 40, 40]);
         expect(zero.row_at(10)).toEqual({ row: 2, offset: 10 });
+        // A row written with no height of its own still shows.
+        const written = worksheet_geometry(sheet(' zeroHeight="1"', '<row r="1"/><row r="3" ht="30"/>'));
+        expect([written.row_y(1), written.row_y(2), written.row_y(3)]).toEqual([20, 20, 60]);
     });
 
     it('moves a box by pixels, keeping its size, and slides it inside the sheet', () => {
@@ -63,12 +66,12 @@ describe('legacy note readers', () => {
             geometry.row_y(values[6]) + values[7] - geometry.row_y(values[2]) - values[3];
         // A1's box spans B-D; moved to D1 its left edge crosses the narrow
         // column E without turning inside out.
-        const to_d1 = moved_anchor(a1.anchor!.values, geometry, { row: 0, col: 0 }, { row: 0, col: 3 });
+        const to_d1 = moved_anchor(a1.anchor!.values, geometry, { row: 0, col: 0 }, { row: 0, col: 3 })!;
         expect(width(to_d1)).toBe(width(a1.anchor!.values));
         expect(height(to_d1)).toBe(height(a1.anchor!.values));
         expect(to_d1[0]).toBe(4);
         // To the last cell: slid back inside, same size.
-        const to_end = moved_anchor(a1.anchor!.values, geometry, { row: 0, col: 0 }, { row: 1_048_575, col: 16_383 });
+        const to_end = moved_anchor(a1.anchor!.values, geometry, { row: 0, col: 0 }, { row: 1_048_575, col: 16_383 })!;
         expect(to_end[4]).toBeLessThanOrEqual(16_383);
         expect(to_end[6]).toBeLessThanOrEqual(1_048_575);
         expect(width(to_end)).toBe(width(a1.anchor!.values));
@@ -269,6 +272,62 @@ describe('a cut moves its notes', () => {
         const workbook = crowded.write();
         const started = performance.now();
         expect(() => save(cut([1, 1], [9, 2], 'hello'), workbook)).toThrow(/kept in a drawing/);
+        expect(performance.now() - started).toBeLessThan(5_000);
+    });
+    it('tells the font from a box\'s width when its left edge can\'t', () => {
+        // Calibri 18, 96-pixel columns, B 20 px: a box starting in column A
+        // fits any font by its left edge. XlsxWriter's own note on C1 sits
+        // at 2, 15, 0, 2, 3, 47, 2, 12, 98.25 pt from the left.
+        const narrow = new Uint8Array(readFileSync('src/test/fixtures/notes-large-font-narrow.xlsx'));
+        const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(narrow, [{ sheetIndex: 0, edits: cut([0, 0], [0, 2], 'x') }]));
+        const vml = text(saved, '/xl/drawings/vmlDrawing1.vml');
+        expect(/<x:Anchor>([^<]*)</.exec(vml)?.[1]).toBe('2, 15, 0, 2, 3, 47, 2, 12');
+        expect(/margin-left:([\d.]+)pt/.exec(vml)?.[1]).toBe('98.25');
+    });
+
+    it('refuses sizes past Excel\'s limits and offsets past their cell, and moves a box in hidden rows by cells', () => {
+        const patched = (path: string, from: string, to: string) => {
+            const zip = ZipPackage.open(raw);
+            const before = text(zip, path);
+            expect(before).toContain(from);
+            zip.replace(path, Buffer.from(before.replace(from, to)));
+            return zip.write();
+        };
+        for (const workbook of [
+            patched('/xl/worksheets/sheet1.xml', '<sheetFormatPr defaultRowHeight="15"', '<sheetFormatPr defaultColWidth="1e308" defaultRowHeight="15"'),
+            patched('/xl/worksheets/sheet1.xml', '<sheetFormatPr defaultRowHeight="15"', '<sheetFormatPr defaultRowHeight="1e308"'),
+            patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>2, 15, 0, 10, 4, 15, 4, 4', '<x:Anchor>2, 15, 0, 10, 4, 9999999, 4, 4'),
+            patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>2, 15, 0, 10, 4, 15, 4, 4', '<x:Anchor>2, 1000, 0, 10, 4, 15, 4, 4'),
+        ]) expect(() => save(cut([1, 1], [9, 2], 'hello'), workbook)).toThrow(/B2 on "Notes" is kept in/);
+        // XlsxWriter's hide_unused_rows: only row 1 shows, so the box's
+        // lower corner sits in a hidden row and it moves by whole cells.
+        const hidden = new Uint8Array(readFileSync('src/test/fixtures/notes-hidden-rows.xlsx'));
+        const move = (to: [number, number]) => text(ZipPackage.open(write_xlsx_workbook_cell_edits(hidden, [{
+            sheetIndex: 0, edits: [{ row: 0, col: 0, value: '' }, { row: to[0], col: to[1], value: 'x', movedFrom: { row: 0, col: 0 } }],
+        }])), '/xl/drawings/vmlDrawing1.vml');
+        const before = /<x:Anchor>([^<]*)</.exec(text(ZipPackage.open(hidden), '/xl/drawings/vmlDrawing1.vml'))![1].split(', ').map(Number);
+        const after = (vml: string) => /<x:Anchor>([^<]*)</.exec(vml)![1].split(', ').map(Number);
+        expect(after(move([10, 0]))).toEqual(before.map((value, index) => value + [0, 0, 10, 0, 0, 0, 10, 0][index]));
+        expect(after(move([0, 3]))).toEqual(before.map((value, index) => value + [3, 0, 0, 0, 3, 0, 0, 0][index]));
+    });
+
+    it('reads a threaded placeholder\'s author through CDATA and comments', () => {
+        for (const author of ['<![CDATA[tc={0A1B}]]>', 't<!-- x -->c={0A1B}', 'tc&#x3D;{0A1B}']) {
+            const threaded = ZipPackage.open(raw);
+            threaded.replace('/xl/comments1.xml', Buffer.from(text(threaded, '/xl/comments1.xml')
+                .replace('<authors><author></author></authors>', `<authors><author></author><author>${author}</author></authors>`)
+                .replace('<comment ref="B2" authorId="0">', '<comment ref="B2" authorId="1">')));
+            expect(() => save(cut([1, 1], [9, 2], 'hello'), threaded.write()), author).toThrow(/is a threaded comment/);
+        }
+    });
+
+    it('lays out overlapping column spans once', () => {
+        const spans = ZipPackage.open(raw);
+        spans.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(spans, '/xl/worksheets/sheet1.xml').replace(
+            /<cols>[\s\S]*?<\/cols>/, `<cols>${'<col min="1" max="16384" width="8.5" customWidth="1"/>'.repeat(100_000)}</cols>`)));
+        const workbook = spans.write();
+        const started = performance.now();
+        expect(refs(save(cut([1, 1], [9, 2], 'hello'), workbook))).toContain('C10');
         expect(performance.now() - started).toBeLessThan(5_000);
     });
 });

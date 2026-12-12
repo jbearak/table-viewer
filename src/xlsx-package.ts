@@ -96,6 +96,7 @@ import {
     inferred_digit_width,
     scan_vml_notes,
     style_left_points,
+    style_width_points,
     worksheet_geometry_reader,
     worksheet_legacy_drawing_ids,
 } from './xlsx-note-move';
@@ -854,12 +855,16 @@ function moved_note_parts(
         const reader = worksheet_geometry_reader(sheet_xml) ?? unreadable(first, 'a worksheet');
         const samples = shapes.flatMap((shape) => {
             if (shape.anchor?.valid !== true || shape.style === undefined || vml_bytes === undefined) return [];
-            const left_points = style_left_points(utf8_text(vml_bytes, shape.style.start, shape.style.end));
-            return left_points === undefined ? [] : [{ values: shape.anchor.values, left_points }];
+            const style = utf8_text(vml_bytes, shape.style.start, shape.style.end);
+            const left_points = style_left_points(style);
+            const width_points = style_width_points(style);
+            return left_points === undefined ? [] : [{
+                values: shape.anchor.values,
+                left_points,
+                ...(width_points === undefined ? {} : { width_points }),
+            }];
         });
-        // Boxes no font explains (a writer that placed them its own way)
-        // are moved as laid out for Calibri 11.
-        geometry = reader(inferred_digit_width(reader, samples) ?? 7);
+        geometry = reader(inferred_digit_width(reader, samples));
         return geometry;
     };
     const comment_edits: { start: number; end: number; text: string }[] = [];
@@ -870,7 +875,8 @@ function moved_note_parts(
         if (ref?.length !== 1) unreadable(origin, 'a notes part');
         // Excel reads a note whose author is `tc={id}` as the placeholder of
         // a threaded comment, wherever that comment's own record says it is.
-        if (ref![0].author?.startsWith('tc=')) {
+        const author = ref![0].author;
+        if (author === null || author?.trimStart().startsWith('tc=')) {
             refuse(origin, 'is a threaded comment, and Table Viewer can\'t move those yet');
         }
         if (vml_bytes !== undefined && shape?.length !== 1) unreadable(origin, 'a drawing');
@@ -893,7 +899,7 @@ function moved_note_parts(
             continue;
         }
         if (!note.anchor.valid) unreadable(origin, 'a drawing');
-        const values = moved_anchor(note.anchor.values, layout(), from, to);
+        const values = moved_anchor(note.anchor.values, layout(), from, to) ?? unreadable(origin, 'a drawing');
         const original = utf8_text(vml_bytes, note.anchor.start, note.anchor.end);
         vml_edits.push({ start: note.anchor.start, end: note.anchor.end, text: anchor_text(original, values) });
         if (note.style !== undefined) {
