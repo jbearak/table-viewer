@@ -2283,8 +2283,13 @@ describe('CSV reload races', () => {
         const grant = workbook_snapshots(panel).at(-1)!;
         expect(grant.reason).toBe('other');
         expect(grant.capabilities.csvEditSessionId).toBeDefined();
+
+        // The watcher returns before the refresh finishes. It closes either
+        // the unused candidate or, after posting a reload, the replaced source.
+        const close = vi.spyOn(CsvDataSource.prototype, 'close');
         await vscode_mock.__getActiveWatchers()[0].__fireChange();
-        expect(source_refresh_snapshots(panel).map(snapshot => snapshot.reason)).toEqual(['save']);
+        await vi.waitFor(() => expect(close).toHaveBeenCalled());
+        expect(source_refresh_snapshots(panel).map((snapshot) => snapshot.reason)).toEqual(['save']);
     });
 
     it('does not await another panel whose postSave parser hangs', async () => {

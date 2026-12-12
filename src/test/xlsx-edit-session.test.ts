@@ -1,9 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for } from '../viewer-controller';
+import { ExcelHeaderDataSource } from '../data-source/excel-header-source';
 import { with_in_memory_authority_transactions } from '../state-authority';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import CFB from 'cfb';
@@ -953,7 +954,7 @@ describe('xlsx edit sessions', () => {
         });
     });
 
-    it('uses save semantics when the XLSX row projection stays stable', async () => {
+    it('keeps the saved XLSX rows when the watcher arrives as a menu acquires an edit session', async () => {
         const panel = await open_ready_xlsx(file_path);
         await panel.__receive({ type: 'requestEditSession', requestId: 'x', sheetIndex: 0 });
         const session = latest_edit_session(panel)!.editSessionId!;
@@ -971,6 +972,21 @@ describe('xlsx edit sessions', () => {
             rowCount: 2,
             excelFirstRowHeader: { active: true },
         });
+
+        // A menu requests an edit session on the saved rows. Let the watcher
+        // report the save before the viewer acknowledges the grant.
+        panel.__autoAckSnapshots = false;
+        await panel.__receive({ type: 'requestEditSession', sheetIndex: 0 });
+        const grant = latest_snapshot(panel);
+        expect(grant.reason).toBe('other');
+        expect(grant.capabilities.csvEditSessionId).toBeDefined();
+
+        // The refresh closes either the unused candidate or the replaced source.
+        const close = vi.spyOn(ExcelHeaderDataSource.prototype, 'close');
+        onTestFinished(() => close.mockRestore());
+        await vscode_mock.__getActiveWatchers()[0].__fireChange();
+        await vi.waitFor(() => expect(close).toHaveBeenCalled());
+        expect(source_refresh_snapshots(panel).map((snapshot) => snapshot.reason)).toEqual(['save']);
     });
 
     it('reloads an externally restored XLSX after saving an appended row', async () => {
