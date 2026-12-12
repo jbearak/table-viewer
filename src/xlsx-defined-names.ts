@@ -43,8 +43,9 @@ const opaque: FormulaNameScan = { unsupported: true, uses: [], references: [] };
 /** No additional open/Save checks. Incomplete optional coverage seeds the reader instead. */
 export function defined_name_collector(
     raw: Uint8Array, tabs: readonly string[], sheets: readonly string[],
+    layout?: import('./formula-layout-impact').LayoutFormulaGraph,
 ): DefinedNameCollector {
-    const collector = new DefinedNameCollector(raw, sheets);
+    const collector = new DefinedNameCollector(raw, sheets, layout);
     try {
         // An empty or unreadable section leaves bare names unresolved.
         const entries = workbook_defined_name_elements(raw, MAX_WORKBOOK_FORMULA_REFERENCES);
@@ -55,6 +56,17 @@ export function defined_name_collector(
             if (!name) continue;
             let id: string | null;
             try { id = get_attr(open, 'localSheetId'); } catch { id = ''; }
+            const local = id !== null && /^\d+$/.test(id) ? tabs[Number(id)] : undefined;
+            const scope = local === undefined ? -1 : find_sheet_index(sheets, local);
+            if (layout) {
+                // An unreadable definition may depend on any worksheet.
+                let text: string | undefined;
+                if (element.inner_end - element.inner_start <= MAX_XLSX_FORMULA_XML_BYTES) {
+                    try { text = xml_character_data(raw, element.inner_start, element.inner_end); }
+                    catch { /* retain unknown coverage for this name */ }
+                }
+                layout.define(name, text, scope);
+            }
             if (id !== null && (!/^\d+$/.test(id) || tabs[Number(id)] === undefined)) {
                 // An unreadable scope may shadow a valid binding of this
                 // spelling. Other names and ordinary formulas are unaffected.
@@ -62,7 +74,6 @@ export function defined_name_collector(
                 continue;
             }
             // localSheetId counts chart sheets and unresolved relationships, too.
-            const scope = id === null ? -1 : find_sheet_index(sheets, tabs[Number(id)]);
             if (id !== null && scope < 0) continue;
             if (!collector.add(sheet_name_key(name), scope, element)) break;
         }
@@ -85,7 +96,8 @@ export class DefinedNameCollector {
     private remaining = MAX_WORKBOOK_FORMULA_REFERENCES;
     private ranges = MAX_WORKBOOK_FORMULA_RANGES;
 
-    constructor(private readonly raw: Uint8Array, private readonly sheets: readonly string[]) {}
+    constructor(private readonly raw: Uint8Array, private readonly sheets: readonly string[],
+        private readonly layout?: import('./formula-layout-impact').LayoutFormulaGraph) {}
 
     add(key: string, scope: number, element: Span): boolean {
         if (--this.remaining < 0) {
@@ -224,6 +236,11 @@ export class DefinedNameCollector {
                     || /^=?\$?[A-Za-z]{1,2}\$?[1-9]\d{0,4}(?:[-+*/:]\$?[A-Za-z]{1,2}\$?[1-9]\d{0,4})*$/.test(text);
                 parsed = skip ? { uses: [], references: [], unsupported: false } : formula_name_uses(text);
                 if (master !== undefined) this.shared.set(master, parsed);
+            }
+            if (this.layout) {
+                const text = master ?? formula;
+                const ambiguous = parsed.unsupported || /(?:LET|LAMBDA)\s*\(/i.test(text);
+                this.layout.formula(sheet, text, row, column, ambiguous ? undefined : parsed.uses);
             }
             if (parsed.unreadable) return true;
             if (parsed.localCalls?.length) policy.boundCalls = new Set(parsed.localCalls);

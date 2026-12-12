@@ -232,9 +232,7 @@ import {
     xlsx_number_read_back,
 } from '../xlsx-cell-value';
 import { UNKNOWN_XLSX_FORMULA_RESULT, type XlsxFormulaCellMove } from '../xlsx-formula';
-import {
-    type FormulaSheetImpact,
-} from '../formula-dependencies';
+import type { GridFormulaImpact } from './formula-grid-impact';
 import {
     create_edit_session_store,
     type EditSessionStore,
@@ -1640,7 +1638,7 @@ export interface GridShellProps {
     sheet_meta: SheetMeta;
     sheet_index: number;
     /** Workbook-wide recursive pending-result projection for this worksheet. */
-    pending_formula_impact?: FormulaSheetImpact;
+    pending_formula_impact?: GridFormulaImpact;
     /** Raw calculation results keyed by canonical `row:column`. */
     formula_results?: ReadonlyMap<string, string>;
     /** Source-pending results retained beneath the current edit overlay. */
@@ -3846,6 +3844,12 @@ export function GridShell({
                 calculated_formula_result,
             );
             if (dirty_overlay) return dirty_overlay;
+        }
+        // A follower has no formula or independent calculation result.
+        // An explicit value edit above still takes precedence.
+        if (formula_is_affected && cell?.formula === undefined
+            && pending_formula_impact_ref.current?.follower?.(source_row, source_column)) {
+            return { formula_result_pending: 'follower' };
         }
         // What-if anchors belong to the formula impact even without text.
         if (!formula_is_affected && (cell?.formula === undefined || calculated_formula_result === undefined)) {
@@ -9159,11 +9163,15 @@ export function GridShell({
                 const loaded = row[source_column] ?? null;
                 const measurable = measurable_from_rendered(loaded, show_formatting);
                 visible_cells[source_column] = measurable;
-                // Only an edit or a formula paints other than the loaded text.
-                if (source_row === undefined || (loaded?.formula === undefined && !has_edits)) continue;
+                if (source_row === undefined) continue;
+                // Output followers and what-if anchors can paint a
+                // pending result without formula text or a local edit.
+                const impact = pending_formula_impact_ref.current;
+                const formula = loaded?.formula !== undefined || (impact?.size && impact.has(source_row, source_column));
+                if (!formula && !has_edits) continue;
                 const key = cell_key(source_row, source_column);
                 const dirty = has_edits ? store.get(key) : undefined;
-                if (loaded?.formula === undefined && dirty === undefined) continue;
+                if (!formula && dirty === undefined) continue;
                 const overlay = value_overlay_for_cell(source_row, source_column, key, loaded, dirty);
                 if (overlay === undefined) continue;
                 // What the cell paints: an edit through its number format, or
@@ -13271,8 +13279,9 @@ export function GridShell({
     // every visible cell on each keystroke.
     const prev_dirty_keys_ref = useRef<Set<string>>(new Set());
     const prev_conflicted_keys_ref = useRef<Set<string>>(new Set());
-    const prev_pending_formula_impact_ref = useRef<FormulaSheetImpact>();
+    const prev_pending_formula_impact_ref = useRef<GridFormulaImpact>();
     const prev_formula_results_ref = useRef<ReadonlyMap<string, string>>(new Map());
+    const prev_result_key_ref = useRef<typeof formula_result_key_for>();
     const prev_source_formula_results_ref = useRef<ReadonlyMap<string, string>>(new Map());
     useEffect(() => {
         const next_dirty = new Set(dirty_cells.keys());
@@ -13296,16 +13305,61 @@ export function GridShell({
             }
             prev_pending_formula_impact_ref.current = pending_formula_impact;
         }
-        let pending_column_results_changed = false;
-        if (prev_formula_results_ref.current !== formula_results) {
-            const before_size = changed.size;
-            for (const [key, value] of prev_formula_results_ref.current) {
-                if (formula_results?.get(key) !== value) changed.add(key);
+        // A changed owner can be offscreen. Compare only the visible
+        // source cells (plus visible merges' anchors), never enumerate
+        // the area of the arrays. Newly loaded pages read the live ref.
+        const before = previous_formula_impact?.follower;
+        const after = pending_formula_impact?.follower;
+        const previous_key = prev_result_key_ref.current;
+        const previous_results = prev_formula_results_ref.current;
+        const current_key = formula_results_prospective ? formula_result_key_for : undefined;
+        const projected_results_changed = (current_key || previous_key)
+            && (previous_results.size || formula_results?.size)
+            && (previous_results !== formula_results || previous_key !== current_key);
+        if (before !== after || projected_results_changed) {
+            const compare = (row: number, column: number) => {
+                if (!!before?.(row, column) !== !!after?.(row, column)) {
+                    changed.add(`${row}:${column}`);
+                } else if (projected_results_changed) {
+                    const old_key = previous_key ? previous_key(row, column) : `${row}:${column}`;
+                    const new_key = formula_result_key_for(row, column);
+                    if ((old_key === undefined ? undefined : previous_results.get(old_key))
+                        !== (new_key === undefined ? undefined : formula_results?.get(new_key))) {
+                        changed.add(`${row}:${column}`);
+                    }
+                }
+            };
+            const visible = visible_ref.current;
+            for (let y = visible.y; y < visible.y + visible.height; y++) {
+                const row = source_row_for_projected_display(y);
+                if (row === undefined) continue;
+                for (let x = visible.x; x < visible.x + visible.width; x++) {
+                    const column = source_column_for_display(x);
+                    if (column !== undefined) compare(row, column);
+                }
             }
-            for (const [key, value] of formula_results ?? []) {
-                if (prev_formula_results_ref.current.get(key) !== value) changed.add(key);
+            for (const m of merged_ranges) {
+                if (m.x < visible.x + visible.width && m.x + m.width > visible.x
+                    && m.y < visible.y + visible.height && m.y + m.height > visible.y) compare(m.y, m.x);
             }
-            pending_column_results_changed = changed.size !== before_size;
+        }
+        prev_result_key_ref.current = current_key;
+        let results_changed = !!projected_results_changed;
+        if (previous_results !== formula_results) {
+            // In a prospective plan the visible comparison above has
+            // already mapped result keys back to their source cells.
+            if (!projected_results_changed) {
+                const mark = (key: string) => {
+                    changed.add(key);
+                    results_changed = true;
+                };
+                for (const [key, value] of previous_results) {
+                    if (formula_results?.get(key) !== value) mark(key);
+                }
+                for (const [key, value] of formula_results ?? []) {
+                    if (previous_results.get(key) !== value) mark(key);
+                }
+            }
             prev_formula_results_ref.current = formula_results ?? new Map();
         }
         if (prev_source_formula_results_ref.current !== source_formula_results) {
@@ -13322,20 +13376,7 @@ export function GridShell({
         // mutated in place), so it can be stashed as the snapshot directly — no copy.
         prev_conflicted_keys_ref.current = conflicted_keys;
         const grid = grid_ref.current;
-        if (!grid || changed.size === 0) return;
-        // Result keys are prospective addresses, which no source key names for
-        // a Pending Column: repaint its visible cells when any result moved.
-        const pending_column_cells: { cell: Item }[] = [];
-        if (pending_column_results_changed) {
-            const visible = visible_ref.current;
-            projected_columns.forEach((column, display_column) => {
-                if (column.identity.kind !== 'pending') return;
-                if (display_column < visible.x || display_column >= visible.x + visible.width) return;
-                for (let row = visible.y; row < visible.y + visible.height; row++) {
-                    pending_column_cells.push({ cell: [display_column, row] });
-                }
-            });
-        }
+        if (!grid || (changed.size === 0 && !projected_results_changed)) return;
         // Dirty keys are source-keyed, so a changed key's row is a source row and
         // cannot be used as a display coordinate. source_key_damage maps source →
         // display over the visible range (handling one source row appearing at
@@ -13348,16 +13389,28 @@ export function GridShell({
             source_row_for_projected_display,
             merged_ranges,
         ).map(({ cell }) => ({ cell: cell as Item }));
-        for (const key of changed) {
-            const coordinate = parse_cell_key(key);
-            if (!coordinate) continue;
-            const display_row = pending_display_row_by_physical.get(coordinate.sourceRow);
-            const display_column = display_column_for_source(coordinate.sourceColumn);
-            if (display_row !== undefined && display_column !== undefined) {
-                cells.push({ cell: [display_column, display_row] });
+        if (results_changed) {
+            // Pending rows and columns have no source key to map back.
+            const visible = visible_ref.current;
+            for (let y = visible.y; y < visible.y + visible.height; y++) {
+                const row = pending_projection.row_at(y);
+                const pending = projected_results_changed && (row?.kind === 'pending' || row?.kind === 'replacement');
+                for (let x = visible.x; x < visible.x + visible.width; x++) {
+                    if (pending || projected_columns[x]?.identity.kind === 'pending') cells.push({ cell: [x, y] });
+                }
             }
         }
-        cells.push(...pending_column_cells);
+        if (!projected_results_changed) {
+            for (const key of changed) {
+                const coordinate = parse_cell_key(key);
+                if (!coordinate) continue;
+                const display_row = pending_display_row_by_physical.get(coordinate.sourceRow);
+                const display_column = display_column_for_source(coordinate.sourceColumn);
+                if (display_row !== undefined && display_column !== undefined) {
+                    cells.push({ cell: [display_column, display_row] });
+                }
+            }
+        }
         if (cells.length > 0) grid.updateCells(cells);
     }, [
         dirty_cells,
@@ -13366,8 +13419,12 @@ export function GridShell({
         projected_columns,
         formula_results,
         source_formula_results,
+        formula_results_prospective,
+        formula_result_key_for,
+        source_column_for_display,
         display_column_for_source,
         pending_display_row_by_physical,
+        pending_projection,
         source_row_for_projected_display,
         merged_ranges,
     ]);

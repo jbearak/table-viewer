@@ -6588,6 +6588,26 @@ describe('GridShell link-only edits', () => {
             : content.displayData;
     };
 
+    it('auto-fits a masked follower by its pending text and keeps plain cells at their measured width', async () => {
+        const { all_workbook_formula_cells_impact } = await import('../formula-dependencies');
+        const { grid_formula_impact } = await import('../webview/formula-grid-impact');
+        grid_mock.sampled_row_count = 2;
+        const owners = all_workbook_formula_cells_impact([{ formulaCells: [0, 1] }]).forSheet(0);
+        const auto_fit_ref = await render_auto_fit({
+            pending_formula_impact: grid_formula_impact(owners, {
+                onEdit: [], outputs: [{ firstRow: 0, lastRow: 1, firstColumn: 1, lastColumn: 1 }],
+            }),
+        });
+        const literal = 'plain value';
+        const cache = 'a very long cached value';
+        const text = (value: string) => ({ raw: value, formatted: value, bold: false, italic: false });
+        grid_mock.get_row.mockImplementation((r = 0) => [text(literal), r ? text(cache) : { ...text(''), formula: '=A1:A2' }] as any);
+        expect(painted_text(1, 1)).toBe('??');
+        const widths = auto_fit_ref.current!()!;
+        expect(widths[0]).toBe(literal.length * 7 + 16);
+        expect(widths[1]).toBe(40); // minimum width for the two question marks
+    });
+
     it('auto-fits a source column by what a Pending Appended Row paints: a formula result, a number through General', async () => {
         grid_mock.sampled_row_count = 2;
         const pending = create_pending_row_store({ session_id: 'session' });
@@ -6931,33 +6951,132 @@ describe('GridShell link-only edits', () => {
             .toBe('source-a → 2');
     });
 
-    it('paints an affected what-if anchor without formula text as pending until undo', async () => {
-        grid_mock.get_row.mockImplementation(() => [null, null, {
-            raw: '6', formatted: '6', bold: false, italic: false, rawType: 'number',
-        }] as any);
+    it.each([false, true])('repaints a TRANSPOSE follower with an offscreen anchor (clear-only %s)', async fallback => {
+        const { XlsxDataSource } = await import('../data-source/xlsx-source');
+        const { compile_workbook_formula_graph } = await import('../formula-dependencies');
+        const { grid_formula_impact } = await import('../webview/formula-grid-impact');
+        const data = await XlsxDataSource.create(readFileSync('src/test/fixtures/cache-groups/transpose.xlsx'));
+        const sheets = data.meta().sheets;
+        if (fallback) sheets[0].formulaCache!.unknownOutput = true;
+        const graph = compile_workbook_formula_graph(sheets);
+        const plan = graph.invalidatedBy([{ sheetIndex: 0, row: 2, column: 0 }]);
+        expect(!!plan.clearOnly).toBe(fallback);
+        const impact = grid_formula_impact(plan.forSheet(0), sheets[0].formulaCache);
+        // Sorted rows and hidden B. D1 is at display [2,1], while C1 is offscreen.
+        grid_mock.source_row_for_display = r => [3, 0, 1, 2][r];
+        grid_mock.get_row.mockImplementation((r = 0) => data.read_rows(0, mock_get_source_row(r)!, 1).rows[0] as any);
         const initial = props({
-            sheet_meta: { ...props().sheet_meta, rowCount: 2, sourceRowCount: 2 },
-            pending_formula_impact: {
-                size: 1,
-                has: (row, column) => row === 1 && column === 2,
-                *keys() { yield '1:2'; },
-                *cells() { yield { row: 1, column: 2 }; },
-            },
+            sheet_meta: sheets[0], row_count: 4, edit_syntax: 'markdown',
+            column_projection: { visible_to_source: [0, 2, 3, 4], source_to_visible: [0, undefined, 1, 2, 3], hidden_count: 1 },
+            source_formula_results: new Map([['0:3', '3']]),
         });
         const GridShell = await render_grid(initial);
-        const text = () => {
-            const cell = (grid_mock.props!.getCellContent as (location: [number, number]) => {
-                displayData?: string;
-                data: string | { lines: Array<Array<{ text: string }>> };
-            })([1, 1]); // C2 with B hidden
-            return typeof cell.data === 'object'
-                ? cell.data.lines.flat().map(part => part.text).join('') : cell.displayData;
-        };
-        expect(text()).toBe('6 → ??');
+        const visible = grid_mock.props!.onVisibleRegionChanged as (region: {
+            x: number; y: number; width: number; height: number;
+        }) => void;
+        act(() => visible({ x: 2, y: 1, width: 1, height: 1 }));
+        const painted = (column: number) => painted_text(column, 1);
+        expect(painted(2)).toBe('3');
+        for (const dirty of [true, false, true, false]) {
+            grid_mock.update_cells.mockClear();
+            await act(async () => {
+                root!.render(React.createElement(GridShell, { ...initial, pending_formula_impact: dirty ? impact : undefined }));
+            });
+            expect(grid_mock.update_cells).toHaveBeenCalledWith([{ cell: [2, 1] }]);
+            expect(painted(2)).toBe(dirty ? '??' : '3');
+            // A newly visible cell reads the current mask without waiting for the host.
+            expect(painted(3)).toBe(dirty ? '??' : '4');
+            if (dirty) expect(painted(1)).toContain('??');
+        }
+    });
+
+    it('shows ?? only inside the stored SEQUENCE spill after editing its input', async () => {
+        const { XlsxDataSource } = await import('../data-source/xlsx-source');
+        const { plan_workbook_formula_recalculation } = await import('../formula-dependencies');
+        const { grid_formula_impact } = await import('../webview/formula-grid-impact');
+        const data = await XlsxDataSource.create(readFileSync('src/test/fixtures/cache-groups/sequence.xlsx'));
+        const sheets = data.meta().sheets;
+        const plan = plan_workbook_formula_recalculation(sheets, [
+            { sheetIndex: 0, row: 0, column: 0, value: '2', writesFormula: false },
+        ]);
+        grid_mock.get_row.mockImplementation((r = 0) => data.read_rows(0, r, 1).rows[0] as any);
+        await render_grid(props({
+            sheet_meta: sheets[0], row_count: 4, edit_syntax: 'markdown',
+            column_projection: { visible_to_source: [0, 1, 2, 3], source_to_visible: [0, 1, 2, 3], hidden_count: 0 },
+            pending_formula_impact: grid_formula_impact(plan.impact.forSheet(0), sheets[0].formulaCache),
+        }));
+        expect([1, 2, 3].map(row => painted_text(3, row))).toEqual(['??', '??', '99']);
+    });
+
+    it('repaints a moved SUM and unsupported ROW() with their actual prospective results', async () => {
+        const { XlsxDataSource } = await import('../data-source/xlsx-source');
+        const { calculate_workbook_formulas, displayed_formula_result } = await import('../formula-calculation');
+        const { compile_workbook_formula_graph, workbook_impact_with_cells } = await import('../formula-dependencies');
+        const { layout_affected_formula_cells, prospective_formula_request, prospective_formula_targets }
+            = await import('../webview/formula-anchor-model');
+        const data = await XlsxDataSource.create(readFileSync('src/test/fixtures/cache-groups/moved-total.xlsx'));
+        const sheets = data.meta().sheets;
+        const changes_for = () => ({
+            ...EMPTY_PENDING_STRUCTURAL_CHANGES,
+            rowLayout: {
+                runs: [{ kind: 'source' as const, start: 0, count: 3 }],
+                removedSourceRows: [{ start: 0, count: 1 }], discardedPendingRows: [],
+            },
+        });
+        const workbook = webview_formula_workbook(true, sheets, changes_for);
+        const request = prospective_formula_request({ workbook, changes_for, edits: [], pending_edits: [] });
+        const roots = layout_affected_formula_cells(workbook, sheets);
+        const impact = workbook_impact_with_cells(compile_workbook_formula_graph(sheets).invalidatedBy(roots), roots);
+        const { targets } = prospective_formula_targets(workbook, impact, request.editTargets);
+        grid_mock.get_row.mockImplementation((r = 0) => data.read_rows(0, r, 1).rows[0] as any);
+        const initial = props({
+            sheet_meta: sheets[0], row_count: 3, formula_anchor_workbook: workbook, formula_results_prospective: true,
+            column_projection: { visible_to_source: [0, 1], source_to_visible: [0, 1], hidden_count: 0 },
+            pending_formula_impact: impact.forSheet(0),
+        });
+        const GridShell = await render_grid(initial);
+        const visible = grid_mock.props!.onVisibleRegionChanged as (region: {
+            x: number; y: number; width: number; height: number;
+        }) => void;
+        act(() => visible({ x: 0, y: 1, width: 2, height: 2 }));
+        expect(painted_text(0, 2)).toContain('??');
+        grid_mock.update_cells.mockClear();
+        const results = calculate_workbook_formulas(data, { ...request, targets });
+        const formula_results = new Map(results.map(r => [`${r.row}:${r.column}`, displayed_formula_result(r)]));
+        expect(formula_results.get('1:0')).toBe('6');
+        expect(formula_results.get('1:1')).toBe('?? (unsupported function)');
+        await act(async () => {
+            root!.render(React.createElement(GridShell, { ...initial, formula_results }));
+        });
+        expect(grid_mock.update_cells).toHaveBeenCalledWith([{ cell: [0, 2] }, { cell: [1, 2] }]);
+        expect(painted_text(0, 2)).toBe('11 → 6');
+        expect(painted_text(1, 2)).toBe('3 → ?? (unsupported function)');
+    });
+
+    it('paints a textless what-if anchor and masks its follower until undo', async () => {
+        const { all_workbook_formula_cells_impact } = await import('../formula-dependencies');
+        const { grid_formula_impact } = await import('../webview/formula-grid-impact');
+        grid_mock.get_row.mockImplementation(() => [null, null, {
+            raw: '6', formatted: '6', bold: false, italic: false, rawType: 'number',
+        }, {
+            raw: '9', formatted: '9', bold: false, italic: false, rawType: 'number',
+        }] as any);
+        const owners = all_workbook_formula_cells_impact([{ formulaCells: [1, 2] }]).forSheet(0);
+        const initial = props({
+            sheet_meta: { ...props().sheet_meta, rowCount: 2, sourceRowCount: 2, columnCount: 4 },
+            column_projection: { visible_to_source: [0, 2, 3], source_to_visible: [0, undefined, 1, 2], hidden_count: 1 },
+            pending_formula_impact: grid_formula_impact(owners, {
+                onEdit: [], outputs: [{ firstRow: 1, lastRow: 1, firstColumn: 2, lastColumn: 3 }],
+            }),
+        });
+        const GridShell = await render_grid(initial);
+        expect(painted_text(1, 1)).toBe('6 → ??'); // C2 with B hidden
+        expect(painted_text(2, 1)).toBe('??');
         await act(async () => {
             root!.render(React.createElement(GridShell, { ...initial, pending_formula_impact: undefined }));
         });
-        expect(text()).toBe('6');
+        expect(painted_text(1, 1)).toBe('6');
+        expect(painted_text(2, 1)).toBe('9');
     });
 
     it('refreshes a hovered dependent formula when its result settles', async () => {

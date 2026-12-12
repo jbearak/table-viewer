@@ -69,16 +69,14 @@ import {
     translate_a1_formula,
     type FormulaReferenceIssue,
 } from '../xlsx-formula';
-import { sheet_name_key } from '../sheet-name-key';
+import { LayoutFormulaGraph, layout_affected_sheets } from '../formula-layout-impact';
 import { charge_shared_formula_expansion } from '../shared-formula-budget';
 import { create_workbook_budget, MAX_XLSX_FORMULA_CHARACTERS } from '../spreadsheet-safety';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
 import {
     element_character_data,
     element_formula_text,
-    formula_targets,
     workbook_defined_name_elements,
-    type FormulaTargets,
     type StructuralFormulaLocation,
 } from '../xlsx-structural-support';
 import { worksheet_cell_set_map, type WorksheetRestructureResult } from './worksheet-structure';
@@ -966,57 +964,16 @@ class Stage {
         names: readonly { name: string; text: string }[],
     ): void {
         const worksheets = this.request.worksheets;
-        const affected = new Set<number>();
-        worksheets.forEach((worksheet, index) => {
-            if (worksheet.restructured !== undefined) affected.add(index);
+        const changed = worksheets.flatMap((sheet, i) => sheet.restructured === undefined ? [] : [i]);
+        if (!changed.length) return;
+        const graph = new LayoutFormulaGraph(worksheets.map(sheet => sheet.name));
+        for (const name of names) graph.define(name.name, name.text);
+        formulas.forEach((cells, index) => {
+            for (const cell of cells) graph.formula(index, cell.text);
         });
-        if (affected.size === 0) return;
-        const name_targets = names.map((name) => ({ key: sheet_name_key(name.name), targets: formula_targets(name.text) }));
-        const summaries = formulas.map((cells) => {
-            const sheets = new Set<string>();
-            const identifiers = new Set<string>();
-            let every = false;
-            for (const cell of cells) {
-                if (cell.text === '') continue;
-                const targets: FormulaTargets = formula_targets(cell.text);
-                if (targets.everySheet) every = true;
-                for (const sheet of targets.sheets) sheets.add(sheet);
-                for (const identifier of targets.identifiers) identifiers.add(identifier);
-            }
-            return { sheets, identifiers, every };
-        });
-        for (;;) {
-            const affected_names = new Set([...affected].map((index) => sheet_name_key(worksheets[index].name)));
-            // Names that may read an affected worksheet, closed over names that use them.
-            const reading = new Set<string>();
-            for (const { key, targets } of name_targets) {
-                if (targets.everySheet || targets.unqualified || targets.identifiers.has('indirect')
-                    || [...targets.sheets].some((sheet) => affected_names.has(sheet))) reading.add(key);
-            }
-            for (let grew = true; grew;) {
-                grew = false;
-                for (const { key, targets } of name_targets) {
-                    if (reading.has(key)) continue;
-                    if ([...targets.identifiers].some((identifier) => reading.has(identifier))) {
-                        reading.add(key);
-                        grew = true;
-                    }
-                }
-            }
-            let grew = false;
-            summaries.forEach((summary, index) => {
-                if (affected.has(index)) return;
-                if (summary.every
-                    || summary.identifiers.has('indirect')
-                    || [...summary.sheets].some((sheet) => affected_names.has(sheet))
-                    || [...summary.identifiers].some((identifier) => reading.has(identifier))) {
-                    affected.add(index);
-                    grew = true;
-                }
-            });
-            if (!grew) break;
-        }
-        for (const index of [...affected].sort((left, right) => left - right)) {
+        const affected = layout_affected_sheets(changed, graph.edges());
+        for (let index = 0; index < worksheets.length; index++) {
+            if (!affected.has(index)) continue;
             for (const cell of formulas[index]) {
                 this.invalidations.push(Object.freeze({ sheetIndex: index, row: cell.row, column: cell.column }));
             }

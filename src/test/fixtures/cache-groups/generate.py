@@ -123,3 +123,73 @@ with book('spill-result-string') as w:
     s.write_column('A1', [1, 0])
     s.write_dynamic_array_formula('B1:B2', '=IF(A1:A2>0,"#SPILL!",2)', None, '#SPILL!')
     s.write('B2', 2)
+
+with book('transpose') as w:
+    s = w.add_worksheet('Data')
+    s.write_array_formula('C1:E1', '=TRANSPOSE(A2 : A4)', None, 2)
+    s.write('D1', 3)
+    s.write('E1', 4)
+    s.write_column('A2', [2, 3, 4])
+
+with book('indirect-layout') as w:
+    data = w.add_worksheet('Data')
+    data.write_column('A1', [5, 6])
+    calc = w.add_worksheet('Calc')
+    calc.write_formula('A1', '=INDIRECT("Data!A1")', None, 5)
+    calc.write_array_formula('B1:C1', '=COLUMN(B1:C1)', None, 2)
+    calc.write('C1', 3)
+
+with book('moved-total') as w:
+    s = w.add_worksheet('Data')
+    s.write_column('A1', [5, 6])
+    s.write_formula('A3', '=SUM(A1:A2)', None, 11)
+    s.write_formula('B3', '=ROW()', None, 3)
+
+with book('sequence') as w:
+    s = w.add_worksheet('Data')
+    s.write('A1', 3)
+    s.write_dynamic_array_formula('D1:D3', '=SEQUENCE(A1)', None, 1)
+    s.write_column('D2', [2, 3])
+    s.write('D4', 99)
+
+with book('shadowed-cut') as w:
+    data = w.add_worksheet('Data')
+    calc = w.add_worksheet('Calc')
+    data.write('A1', 5)
+    calc.write('A1', 9)
+    w.define_name('Quantity', '=Data!$A$1')
+    w.define_name('Calc!Quantity', '=Calc!$A$1')
+    calc.write_array_formula('C1:D1', '{=Quantity*{1,2}}', None, 9)
+    calc.write('D1', 18)
+
+with book('header-reset') as w:
+    data = w.add_worksheet('Data')
+    calc = w.add_worksheet('Calc')
+    data.write_row('A1', ['Quantity', 'Price'])
+    data.write_row('A2', [1, 2])
+    calc.write_array_formula('C1:D1', '{={1,2}}', None, 1)
+    calc.write('D1', 2)
+
+with book('preview-matrix') as w:
+    data = w.add_worksheet('Data')
+    data.write_column('A1', [1, 2, 3, 4, 5, 6])
+    data.write_column('B1', [7, 8, 9, 10, 11, 12])
+    data.write_formula('F1', '=SUM(A1:A6)', None, 21)
+    data.write_formula('F2', '=B1*2', None, 14)
+    data.write_formula('F3', '=F1+F2', None, 35)
+    w.define_name('Units', '=Data!$B$1:$B$3')
+    calc = w.add_worksheet('Calc')
+    calc.write_formula('A1', '=SUM(Data!A1:A6)', None, 21)
+    calc.write_formula('B1', '=INDIRECT("Data!A1")', None, 1)
+    calc.write_formula('C1', '=SUM(Units)', None, 24)
+    calc.write_array_formula('D1:E1', '{=TRANSPOSE(Data!B1:B2)}', None, 7)
+    calc.write('E1', 8)
+    other = w.add_worksheet('Other')
+    other.write_array_formula('A1:B1', '{={1,2}}', None, 1)
+    other.write('B1', 2)
+
+    outputs = w.add_worksheet('Outputs')
+    outputs.write_array_formula('C1:E1', '{=TRANSPOSE(Data!A1:A3)}', None, 1)
+    outputs.write_row('D1', [2, 3])
+    outputs.write_array_formula('H1:H3', '{=Data!A1:A3*2}', None, 2)
+    outputs.write_column('H2', [4, 6])

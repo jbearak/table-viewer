@@ -266,6 +266,25 @@ describe('prospective calculation request', () => {
         });
     });
 
+    it('matches the structural writer across worksheet readers and skips tombstones', () => {
+        const sheets = [...SHEETS, ...['Third', 'Independent'].map(name => ({ name, sourceRowCount: 1, columnCount: 2 }))];
+        const change = delete_data_rows([2]);
+        const layout = webview_formula_workbook(true, sheets, i => i === 0 ? change : undefined);
+        const roots = layout_affected_formula_cells(layout, [
+            { formulaCells: [2, 0, 3, 0] },
+            { formulaCells: [0, 0, 0, 1], formulaDependencies: [0, 0, 0, 2, 0, 2, 0, 0, 1, 2, 0, 0, 0, 0] },
+            // Third reads Other!B1. Only Other!A1 reads the deleted row.
+            { formulaCells: [0, 0], formulaDependencies: [0, 0, 1, 0, 1, 0, 1] },
+            { formulaCells: [0, 1] },
+        ]);
+        expect(roots).toEqual([
+            { sheetIndex: 0, row: 3, column: 0 },
+            { sheetIndex: 1, row: 0, column: 0 },
+            { sheetIndex: 1, row: 0, column: 1 },
+            { sheetIndex: 2, row: 0, column: 0 },
+        ]);
+    });
+
     it('keys source results at their prospective coordinates, or at the source without one', () => {
         const deleted = workbook(delete_data_rows([2])).worksheets[0];
         expect(formula_result_key(deleted, true, 4, 2)).toBe('3:2');

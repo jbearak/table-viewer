@@ -1185,6 +1185,25 @@ export function compile_workbook_formula_graph(
     };
 }
 
+/** Plain suffix changes and structured Header Row renames both drop
+ * every stored result. A replacement can leave the count unchanged.
+ * Live layouts have their own worksheet-wide plan. */
+export function plan_workbook_cache_reset(
+    sheets: readonly { readonly sourceRowCount: number; readonly formulaCells?: readonly number[] }[],
+    prospectiveRowCounts: readonly number[],
+    removedRows: readonly { sheetIndex: number; row: number }[],
+    headerRename: boolean,
+): WorkbookFormulaPlan | undefined {
+    if (!headerRename && !removedRows.length
+        && !sheets.some((s, i) => prospectiveRowCounts[i] !== s.sourceRowCount)) return undefined;
+    return {
+        sheetCount: sheets.length,
+        impact: all_workbook_formula_cells_impact(sheets),
+        targets: [],
+        formulaLimitExceeded: false,
+    };
+}
+
 /**
  * Name every formula whose displayed or saved cache must be recalculated.
  * Callers may reuse a compiled graph and root-only impact so ordinary typing

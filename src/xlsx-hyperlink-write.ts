@@ -44,6 +44,7 @@ import {
 import type { CellHyperlink } from './cell-content';
 import {
     replay_rectangle_links,
+    split_link_rows,
     type CutLinkMove,
     type LinkRectangle,
 } from './cut-link-replay';
@@ -908,23 +909,9 @@ export function replay_worksheet_links(
     if (section === undefined) return unchanged;
     const located = scan_located_hyperlink_elements(source, markup, section);
     const areas = located.map(({ link }) => parse_link_ref(link.ref));
-    const cleared = [...new Set(clear_rows)].sort((a, b) => a - b);
-    let tail_changed = false;
-    const starting = areas.map((area) => {
-        if (area === null) return [];
-        let firstRow = area.firstRow;
-        const rects: LinkRectangle[] = [];
-        for (const row of cleared) {
-            if (row < firstRow) continue;
-            if (row > area.lastRow) break;
-            if (row > firstRow) rects.push({ ...area, firstRow, lastRow: row - 1 });
-            firstRow = row + 1;
-        }
-        if (firstRow === area.firstRow) return [area];
-        tail_changed = true;
-        if (firstRow <= area.lastRow) rects.push({ ...area, firstRow });
-        return rects;
-    });
+    const split = split_link_rows(clear_rows);
+    const starting = areas.map(area => area === null ? [] : split(area));
+    const tail_changed = areas.some((area, i) => area !== null && starting[i][0] !== area);
     const replayed = replay_rectangle_links(starting.map((rects) => ({ rects })), moves);
     if (!replayed.touched && !tail_changed) return unchanged;
 

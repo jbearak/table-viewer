@@ -70,7 +70,7 @@ import {
 import { display_date_to_serial } from './spreadsheet-format';
 import { spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { collect_group, type GroupContext } from './xlsx-formula-groups';
+import { collect_group, owns_cached_followers, type GroupContext } from './xlsx-formula-groups';
 import { DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
@@ -2011,12 +2011,10 @@ function owned_grouped_ranges(
             // so it confirms nothing (its followers keep their caches).
             if (children === undefined) return;
             const cached = children.find(c => c.name.split(':').at(-1) === 'v')?.element;
-            // A blocked formula can describe the attempted extent. After
-            // clearing its error the pending anchor still proves no ownership.
-            if (!cached && get_tag_attr(xml, cell.start, cell.inner_start, 'cm') !== null) return;
-            if (cached && cached.inner_end - cached.inner_start <= 64
-                && get_tag_attr(xml, cell.start, cell.inner_start, 't') === 'e'
-                && xml_character_data(xml, cached.inner_start, cached.inner_end) === '#SPILL!') return;
+            const value = !cached ? undefined : cached.inner_end - cached.inner_start > 64
+                ? 'cached' : xml_character_data(xml, cached.inner_start, cached.inner_end);
+            if (!owns_cached_followers(get_tag_attr(xml, cell.start, cell.inner_start, 'cm'),
+                get_tag_attr(xml, cell.start, cell.inner_start, 't'), value)) return;
             const own_formula = children.find((child) =>
                 child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
                 && is_spreadsheetml_namespace(element_namespace_from_state(
@@ -2394,48 +2392,6 @@ export function worksheet_formula_dependencies(
         formulaCache: state.formulaCache,
         formulaCells,
     };
-}
-
-/**
- * Every formula cell of a worksheet with the formula text it computes: a
- * shared formula's followers get their master's text, which names the same
- * defined names. An array formula carries the range it fills; a formula
- * with no text to read has ''.
- */
-export function worksheet_formula_cell_texts(
-    xml: Uint8Array,
-    sheet_index: number,
-    sheet_names: readonly string[],
-    formula_budget: WorkbookBudget = create_workbook_budget(),
-): { readonly row: number; readonly col: number; readonly text: string; readonly arrayRef?: string }[] {
-    const sheet_data = scan_worksheet_structure(xml).sheet_data;
-    if (!sheet_data) return [];
-    const { formulas } = worksheet_formula_state(
-        xml,
-        sheet_data,
-        sheet_names[sheet_index],
-        sheet_index,
-        sheet_names,
-        formula_budget,
-    );
-    const masters = new Map<string, string>();
-    for (const formula of formulas) {
-        if (formula.type === 'shared' && formula.sharedIndex !== null && formula.text !== '') {
-            masters.set(formula.sharedIndex, formula.text);
-        }
-    }
-    return formulas.flatMap((formula) => {
-        const text = formula.text !== ''
-            ? formula.text
-            : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
-        // A formula with no text of its own and no master (a data table, say)
-        // is still a formula cell, with a cache, so it is listed with ''.
-        // CDATA and comments are read as an XML parser reads them, so the
-        // names a formula uses are found however it is spelled.
-        return (formula.type === 'array' || formula.type === 'dataTable') && formula.reference !== null
-            ? [{ row: formula.row, col: formula.col, text: text ?? '', arrayRef: formula.reference }]
-            : [{ row: formula.row, col: formula.col, text: text ?? '' }];
-    });
 }
 
 /**

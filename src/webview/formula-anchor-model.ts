@@ -13,6 +13,8 @@
  * before.
  */
 
+import { sheet_name_key } from '../sheet-name-key';
+import { layout_affected_sheets, layout_edges } from '../formula-layout-impact';
 import { spill_formula } from '../xlsx-formula-cache';
 import {
     anchor_worksheet,
@@ -421,63 +423,60 @@ export function prospective_formula_request(inputs: ProspectiveFormulaInputs): P
 
 /** The formula-dependency facts of a worksheet, as snapshot metadata carries them. */
 export type FormulaDependencySheet = Pick<SheetMeta,
-    'formulaDependencies' | 'formulaCache' | 'structuredFormulaReferences'>;
+    'formulaCells' | 'formulaDependencies' | 'optionalFormulaDependencies' | 'formulaCache' | 'structuredFormulaReferences'>;
 
 /**
- * Source formulas whose references name a worksheet with a live layout
- * change, at their source address: their rendered text, and so their result,
- * may change. Formulas that name only other worksheets keep their source
- * results.
+ * Save invalidates every surviving formula on a restructured sheet,
+ * including position-dependent calls like ROW() with no references.
+ * Also seed formulas reading those sheets. Walk at source coordinates
+ * before projecting any calculation targets to the new layout.
  */
 export function layout_affected_formula_cells(
     workbook: FormulaAnchorWorkbook,
     sheets: readonly FormulaDependencySheet[],
 ): readonly WorkbookCellAddress[] {
-    const changed = (sheet_index: number): boolean => {
-        const worksheet = workbook.worksheets[sheet_index];
-        return worksheet !== undefined && (worksheet.rows.hasLiveChange || worksheet.columns.hasLiveChange);
-    };
+    const changed = workbook.worksheets.flatMap((sheet, i) =>
+        sheet.rows.hasLiveChange || sheet.columns.hasLiveChange ? [i] : []);
+    if (!changed.length) return [];
     const cells = new Map<string, WorkbookCellAddress>();
     const add = (sheetIndex: number, row: number, column: number) => {
+        const worksheet = workbook.worksheets[sheetIndex];
+        if (!worksheet || prospective_row_of(worksheet, { kind: 'source', sourceRow: row }) === undefined
+            || prospective_column_of(worksheet, { kind: 'source', sourceColumn: column }) === undefined) return;
         cells.set(`${sheetIndex}:${row}:${column}`, { sheetIndex, row, column });
     };
-    sheets.forEach((sheet, sheetIndex) => {
-        if (changed(sheetIndex)) {
-            for (const group of sheet.formulaCache?.outputs ?? []) add(sheetIndex, group.firstRow, group.firstColumn);
-            for (const group of sheet.formulaCache?.dynamic ?? []) add(sheetIndex, group.firstRow, group.firstColumn);
-        }
-        for (const dependencies of [sheet.formulaDependencies, sheet.formulaCache?.ranges, sheet.formulaCache?.groupInputs]) {
-            if (!dependencies) continue;
-            for (let offset = 0; offset + 6 < dependencies.length; offset += 7) {
-                if (changed(dependencies[offset + 2])) add(sheetIndex, dependencies[offset], dependencies[offset + 1]);
-            }
-        }
-        const structured = sheet.structuredFormulaReferences?.references ?? [];
-        for (let offset = 0; offset + 4 < structured.length; offset += 5) {
-            if (changed(structured[offset + 2])) add(sheetIndex, structured[offset], structured[offset + 1]);
-        }
-    });
-    // Layout changes can alter a definition even when there are no
-    // edited cell coordinates. Seed its direct and transitive readers.
-    const names = sheets[0]?.formulaCache?.names;
-    if (names) {
-        const affected = new Set<number>();
-        const aliases = new Map<number, number[]>();
-        for (let i = 0; i < names.sources.length; i += 6) {
-            if (changed(names.sources[i + 1])) affected.add(names.sources[i]);
-        }
-        for (let i = 0; i < names.aliases.length; i += 2) {
-            const id = names.aliases[i];
-            const readers = aliases.get(id) ?? [];
-            readers.push(names.aliases[i + 1]);
-            aliases.set(id, readers);
-        }
-        for (const id of affected) for (const reader of aliases.get(id) ?? []) affected.add(reader);
-        const readers = names.readers;
-        for (let i = 0; i < readers.length; i += 4) {
-            if (affected.has(readers[i])) add(readers[i + 1], readers[i + 2], readers[i + 3]);
-        }
+    // Both XLSX readers supply the writer's worksheet and name edges.
+    // For dependency-only snapshots use the addresses they do carry.
+    const stored = sheets[0]?.formulaCache?.layout;
+    const edges = stored ? layout_edges(stored, new Map(workbook.worksheets.map(
+        (sheet, index) => [sheet_name_key(sheet.name), index],
+    ))) : [];
+    if (!stored) {
+        const direct = new Set(changed);
+        sheets.forEach((sheet, index) => {
+            const read = (packed: readonly number[] | undefined, stride: number) => {
+                if (!packed) return;
+                for (let i = 0; i + stride <= packed.length; i += stride) {
+                    const source = packed[i + 2];
+                    if (source !== index) edges.push(source, index);
+                    if (!sheet.formulaCells && direct.has(source)) add(index, packed[i], packed[i + 1]);
+                }
+            };
+            read(sheet.formulaDependencies, 7);
+            read(sheet.optionalFormulaDependencies, 7);
+            read(sheet.formulaCache?.ranges, 7);
+            read(sheet.formulaCache?.groupInputs, 7);
+            read(sheet.structuredFormulaReferences?.references, 5);
+        });
     }
+    const affected = layout_affected_sheets(changed, edges);
+    sheets.forEach((sheet, index) => {
+        if (!affected.has(index)) return;
+        const packed = sheet.formulaCells ?? [];
+        for (let i = 0; i + 1 < packed.length; i += 2) add(index, packed[i], packed[i + 1]);
+        for (const group of sheet.formulaCache?.outputs ?? []) add(index, group.firstRow, group.firstColumn);
+        for (const group of sheet.formulaCache?.dynamic ?? []) add(index, group.firstRow, group.firstColumn);
+    });
     return [...cells.values()];
 }
 
