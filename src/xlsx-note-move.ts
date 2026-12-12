@@ -323,7 +323,10 @@ export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
             const values = utf8_text(xml, start, end).split(',').map((part: string) => part.trim());
             // A value Excel never writes (a fraction, a sign, eight digits)
             // makes only this note's box unmovable.
-            const readable = values.length === 8 && values.every((value: string) => /^\d{1,7}$/.test(value));
+            // Cells are whole; offsets may be fractions (XlsxWriter writes
+            // 3.5 for a 20.5-pixel row).
+            const readable = values.length === 8 && values.every((value: string, index: number) =>
+                (index % 2 === 0 ? /^\d{1,7}$/ : /^\d{1,7}(?:\.\d{1,6})?$/).test(value));
             const numbers = readable ? values.map(Number) : [0, 0, 0, 0, 0, 0, 0, 0];
             const [left_col, left_off, top_row, top_off, right_col, right_off, bottom_row, bottom_off] = numbers;
             // A box inside the sheet, its right and bottom edges not before
@@ -376,7 +379,7 @@ function number_attr(tag: string, name: string, fallback: number): number {
     if (value === null || value === undefined) return fallback;
     // Present, it must be a decimal number: blank, `0x10`, `1e309` or `abc`
     // lays out nothing.
-    const number = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?\s*$/i.test(value) ? Number(value) : NaN;
+    const number = /^\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?\s*$/i.test(value) ? Number(value) : NaN;
     if (!Number.isFinite(number)) throw new UnreadableNumber();
     return number;
 }
@@ -432,6 +435,12 @@ export interface SheetLayout {
     column_key(col: number): string;
     /** A row's stored height: rows with equal keys are equally tall. */
     row_key(row: number): string;
+    /**
+     * Whether rows `first` to `last` are stored as tall as the rows `shift`
+     * further on, in time that grows with the rows given their own height,
+     * not the span.
+     */
+    rows_same(first: number, last: number, shift: number): boolean;
 }
 
 /**
@@ -572,6 +581,18 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
             : !Number.isNaN(column_chars[col]) ? String(column_chars[col])
                 : !Number.isNaN(default_width) ? String(default_width) : `base ${base_width}`,
         row_key,
+        rows_same: (first, last, shift) => {
+            const from = before(first);
+            const to = before(last + 1);
+            const shifted_from = before(first + shift);
+            const shifted_to = before(last + 1 + shift);
+            if (to - from !== shifted_to - shifted_from) return false;
+            for (let index = 0; index < to - from; index += 1) {
+                if (rows[from + index] + shift !== rows[shifted_from + index]
+                    || keys[from + index] !== keys[shifted_from + index]) return false;
+            }
+            return true;
+        },
         geometry: (digit_width) => {
             const cached = geometries.get(digit_width);
             if (cached !== undefined) return cached;
@@ -735,7 +756,7 @@ export function moved_note_box(
     if (rows !== 0) {
         const [top_row, top_off, bottom_row, bottom_off] = [values[2], values[3], values[6], values[7]];
         const same = top_row + rows >= 0 && bottom_row + rows <= LAST_ROW && bottom_row - top_row <= 65_536
-            && every_in(top_row, bottom_row, (row) => layout.row_key(row) === layout.row_key(row + rows));
+            && layout.rows_same(top_row, bottom_row, rows);
         if (same) {
             out[2] = top_row + rows;
             out[6] = bottom_row + rows;
@@ -752,7 +773,8 @@ export function moved_note_box(
         }
     }
     // Whatever path it took, the box must be one Excel can show.
-    const in_grid = out.every((value) => Number.isSafeInteger(value) && value >= 0)
+    const in_grid = out.every((value, index) =>
+        (index % 2 === 0 ? Number.isSafeInteger(value) : Number.isFinite(value)) && value >= 0)
         && out[4] <= LAST_COLUMN && out[6] <= LAST_ROW
         && (out[0] < out[4] || (out[0] === out[4] && out[1] <= out[5]))
         && (out[2] < out[6] || (out[2] === out[6] && out[3] <= out[7]))
@@ -827,13 +849,14 @@ export function moved_shape_style(style: string, dx: number | undefined, dy: num
     ) => {
         const pixels = name.toLowerCase() === 'margin-left' ? dx : dy;
         if (pixels === 0 || pixels === undefined) return match;
-        const parsed = /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(\s*)([a-z]*)(\s*)$/i.exec(value);
+        const parsed = /^(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(\s*)([a-z]*)(\s*)$/i.exec(value);
         const unit = parsed === null ? undefined : UNIT_PER_PIXEL.get((parsed[3] || (Number(parsed[1]) === 0 ? 'px' : '')).toLowerCase());
         if (parsed === null || unit === undefined) {
             readable = false;
             return match;
         }
-        const next = Number(parsed[1]) + pixels * unit;
+        // A box left of or above the sheet has nowhere to show.
+        const next = Math.max(Math.min(0, Number(parsed[1])), Number(parsed[1]) + pixels * unit);
         if (!Number.isFinite(next)) readable = false;
         // Fifteen decimals (a double's precision), never an exponent.
         const digits = next.toFixed(15).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '').replace(/^-0$/, '0');
@@ -846,7 +869,7 @@ export function moved_shape_style(style: string, dx: number | undefined, dy: num
 export function anchor_text(original: string, values: readonly number[]): string {
     let index = 0;
     // A value that didn't change keeps its spelling (`015` stays `015`).
-    return original.replace(/\d+/g, (token) => {
+    return original.replace(/\d+(?:\.\d+)?/g, (token) => {
         const value = values[index++];
         return Number(token) === value ? token : String(value);
     });

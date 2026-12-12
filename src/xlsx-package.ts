@@ -693,6 +693,22 @@ function worksheet_part_sources(
     return sources;
 }
 
+/**
+ * The workbook's default font and its digit width, from the styles part the
+ * workbook names (Excel's own place when it names none).
+ */
+function workbook_default_font(zip: ZipPackage): ReturnType<typeof default_font_digit_width> {
+    const workbook_rels = parse_relationships(read_part_text(zip, '/xl/_rels/workbook.xml.rels') ?? '');
+    const styles = [...workbook_rels.values()].filter((relationship) =>
+        !relationship.external && relationship.type.endsWith('/relationships/styles'));
+    if (styles.length > 1) return { font: 'an unreadable font' };
+    const path = styles.length === 0 ? '/xl/styles.xml' : `/${resolve_target('xl/workbook.xml', styles[0].target)}`;
+    const bytes = read_part_bytes(zip, path);
+    // Named but missing, the styles part says nothing of the font.
+    if (bytes === null && styles.length > 0) return { font: 'an unreadable font' };
+    return default_font_digit_width(bytes);
+}
+
 /** A package part's name compared as OPC compares them: decoded, any case. */
 function part_identity(path: string): string {
     let decoded = path.replace(/^\/+/, '');
@@ -722,6 +738,7 @@ function moved_note_parts(
     sheet_xml: Uint8Array,
     sheet_moves: readonly XlsxFormulaCellMove[],
     part_sources: () => ReadonlyMap<string, readonly string[]>,
+    workbook_font: () => ReturnType<typeof default_font_digit_width>,
 ): { path: string; bytes: Uint8Array }[] {
     const part = parts[sheet_index];
     const moves = sheet_moves.filter((move) =>
@@ -831,9 +848,14 @@ function moved_note_parts(
     // Any other VML drawing of the worksheet (one a markup-compatibility
     // wrapper hides, or a header's pictures) must hold no note: a box there
     // would stay behind.
+    const scanned = new Set<string>();
     for (const [id, relationship] of internal) {
         if (!relationship.type.endsWith(VML_DRAWING_RELATIONSHIP_SUFFIX) || id === legacy_ids[0]) continue;
-        const bytes = read_part_bytes(zip, `/${resolve_target(part.path, relationship.target)}`);
+        const path = `/${resolve_target(part.path, relationship.target)}`;
+        // Each drawing once, however many links name it.
+        if (scanned.has(part_identity(path))) continue;
+        scanned.add(part_identity(path));
+        const bytes = read_part_bytes(zip, path);
         if (bytes === null) continue;
         const notes = scan_vml_notes(bytes);
         if (notes === undefined || notes.length > 0) unreadable(first, 'a drawing');
@@ -852,22 +874,8 @@ function moved_note_parts(
     // The sheet's layout, and the default font's digit width for columns
     // in pixels.
     let layout: SheetLayout | undefined;
-    let font: ReturnType<typeof default_font_digit_width> | undefined;
     const sheet_layout = () => layout ??= worksheet_layout(sheet_xml) ?? unreadable(first, 'a worksheet');
-    const sheet_font = () => {
-        if (font !== undefined) return font;
-        // The styles part the workbook names; Excel's own place when it
-        // names none.
-        const workbook_rels = parse_relationships(read_part_text(zip, '/xl/_rels/workbook.xml.rels') ?? '');
-        const styles = [...workbook_rels.values()].filter((relationship) =>
-            !relationship.external && relationship.type.endsWith('/relationships/styles'));
-        if (styles.length > 1) return font = { font: 'an unreadable font' };
-        const path = styles.length === 0 ? '/xl/styles.xml' : `/${resolve_target('xl/workbook.xml', styles[0].target)}`;
-        const bytes = read_part_bytes(zip, path);
-        // Named but missing, the styles part says nothing of the font.
-        if (bytes === null && styles.length > 0) return font = { font: 'an unreadable font' };
-        return font = default_font_digit_width(bytes);
-    };
+    const sheet_font = workbook_font;
     const comment_edits: { start: number; end: number; text: string }[] = [];
     const vml_edits: { start: number; end: number; text: string }[] = [];
     for (const [origin, destination] of moved) {
@@ -1975,6 +1983,7 @@ export function write_xlsx_workbook_cell_edits(
         // Excel moves a note with its cell. Structural edits are refused on
         // sheets with notes, so these are the moves' own coordinates.
         let part_sources: Map<string, string[]> | undefined;
+        let default_font: ReturnType<typeof default_font_digit_width> | undefined;
         for (const [sheet_index, sheet_moves] of moves_by_sheet) {
             if (parts[sheet_index] === undefined) continue;
             metadata_replacements.push(...moved_note_parts(
@@ -1984,6 +1993,7 @@ export function write_xlsx_workbook_cell_edits(
                 read_worksheet_bytes(sheet_index, 'Could not read a worksheet to validate a move'),
                 sheet_moves,
                 () => part_sources ??= worksheet_part_sources(zip, parts),
+                () => default_font ??= workbook_default_font(zip),
             ));
         }
         const retarget_formula = compile_a1_formula_move_retargeter(sheet_names, moves);

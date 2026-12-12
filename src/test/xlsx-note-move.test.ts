@@ -394,15 +394,15 @@ describe('a cut moves its notes', () => {
         timed(patched('/xl/worksheets/sheet1.xml', '<legacyDrawing', `${siblings}<legacyDrawing`),
             (run) => expect(refs(run())).toContain('C10'));
     });
-    it('checks a box moved by whole columns in pixels, and reads a fractional box as only that note\'s', () => {
+    it('checks a box moved by whole columns in pixels, and reads an unreadable box as only that note\'s', () => {
         // A left offset of 1000 px puts the left edge past the right one.
         const inside_out = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>1, 15, 0, 2, 3, 15, 3, 16', '<x:Anchor>1, 1000, 0, 2, 3, 15, 3, 16');
         expect(() => save(cut([0, 0], [0, 8], 'x'), inside_out)).toThrow(/A1 on "Notes" is kept in a drawing/);
-        // XlsxWriter writes a fraction for a row of 20.5 px: only that box
-        // can't move.
-        const fraction = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>7, 15, 5, 10, 9, 15, 7, 11', '<x:Anchor>7, 15, 5, 10, 9, 15, 7, 3.5');
-        expect(refs(save(cut([0, 0], [0, 8], 'x'), fraction))).toContain('I1');
-        expect(() => save(cut([6, 6], [20, 6], 'x'), fraction)).toThrow(/G7 on "Notes" is kept in a drawing/);
+        // An offset Excel never writes (a sign) makes only that box
+        // unmovable.
+        const signed = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>7, 15, 5, 10, 9, 15, 7, 11', '<x:Anchor>7, 15, 5, 10, 9, 15, 7, -3');
+        expect(refs(save(cut([0, 0], [0, 8], 'x'), signed))).toContain('I1');
+        expect(() => save(cut([6, 6], [20, 6], 'x'), signed)).toThrow(/G7 on "Notes" is kept in a drawing/);
     });
 
     it('lays columns out in the Normal style\'s font, from the styles part the workbook names', () => {
@@ -515,5 +515,29 @@ describe('a cut moves its notes', () => {
         const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(courier.write(), [{ sheetIndex: 0, edits: cut([1, 1], [3, 2], 'v') }]));
         expect(text(saved, '/xl/drawings/commentsDrawing1.vml')).toContain('margin-left:59.25pt;margin-top:31.5pt');
         expect(text(saved, '/xl/comments/comment1.xml')).toContain('ref="C4"');
+    });
+    it('moves an XlsxWriter box with a fractional offset', () => {
+        // Row 3 is 20.5 px: XlsxWriter ends B2's box 3.5 px into row 5.
+        const fractional = new Uint8Array(readFileSync('src/test/fixtures/notes-fractional-row.xlsx'));
+        const anchor = (to: [number, number]) => /<x:Anchor>([^<]*)</.exec(text(ZipPackage.open(write_xlsx_workbook_cell_edits(
+            fractional, [{ sheetIndex: 0, edits: cut([1, 1], to, 'x') }])), '/xl/drawings/vmlDrawing1.vml'))![1];
+        // Sideways, as XlsxWriter places its own C2 note.
+        expect(anchor([1, 2])).toBe('3, 15, 0, 10, 5, 15, 4, 3.5');
+        // Down a row, past the 20.5-pixel row, keeping its size.
+        expect(anchor([2, 1]).split(', ').slice(0, 3)).toEqual(['2', '15', '1']);
+    });
+
+    it('keeps an openpyxl box on the sheet when its note moves to A1', () => {
+        const workbook = new Uint8Array(readFileSync('src/test/fixtures/notes-openpyxl.xlsx'));
+        const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(workbook, [{ sheetIndex: 0, edits: cut([1, 1], [0, 0], 'v') }]));
+        expect(text(saved, '/xl/drawings/commentsDrawing1.vml')).toContain('margin-left:11.25pt;margin-top:0pt');
+    });
+
+    it('rejects long malformed numbers in one pass', () => {
+        const digits = '1'.repeat(200_000);
+        const started = performance.now();
+        expect(worksheet_layout(SHEET(`<cols><col min="1" max="1" width="${digits}x"/></cols><sheetData/>`))).toBeUndefined();
+        expect(moved_shape_style(`margin-left:${digits}pt!`, 64, 0)).toBeUndefined();
+        expect(performance.now() - started).toBeLessThan(1_000);
     });
 });
