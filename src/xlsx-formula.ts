@@ -621,7 +621,10 @@ function a1_with_prefix(formula: string, offset: number, prefix?: SheetPrefix): 
  * workbook-level resolution. Strings, structured references, external books,
  * and unsupported 3D references are ignored.
  */
-export function a1_formula_references(formula: string): A1FormulaReference[] {
+export function a1_formula_references(
+    formula: string,
+    scan?: { needsRangeTokens?: boolean; skip?: ReadonlyMap<number, number> },
+): A1FormulaReference[] {
     const references: A1FormulaReference[] = [];
     const seen = new Set<string>();
     const record = (reference: A1FormulaReference) => {
@@ -633,39 +636,23 @@ export function a1_formula_references(formula: string): A1FormulaReference[] {
         references.push(reference);
     };
     let index = formula.startsWith('=') ? 1 : 0;
-    let bracket_depth = 0;
-
     while (index < formula.length) {
+        const skip = scan?.skip?.get(index);
+        if (skip !== undefined && skip > index) {
+            index = skip;
+            continue;
+        }
         const char = formula[index];
-        if (char === '"') {
-            index += 1;
-            while (index < formula.length) {
-                if (formula[index] !== '"') {
-                    index += 1;
-                    continue;
-                }
-                if (formula[index + 1] === '"') {
-                    index += 2;
-                    continue;
-                }
-                index += 1;
-                break;
-            }
+        if (char === '"' || char === '[') {
+            const end = opaque_span_end_at(formula, index)!;
+            index = char === '[' ? external_reference_end_at(formula, end) ?? end : end;
             continue;
         }
-        if (char === '[') {
-            bracket_depth += 1;
-            index += 1;
-            continue;
-        }
-        if (char === ']' && bracket_depth > 0) {
-            bracket_depth -= 1;
-            index += 1;
-            continue;
-        }
+        // A compact range consumes its colon inside the token. A free
+        // colon needs the richer grammar (including function operands).
+        if (char === ':' && scan) scan.needsRangeTokens = true;
         if (
-            bracket_depth > 0
-            || identifier_character(formula[index - 1])
+            identifier_character(formula[index - 1])
             || formula[index - 1] === '!'
             || formula[index - 1] === ']'
             || formula[index - 1] === ':'
@@ -680,11 +667,25 @@ export function a1_formula_references(formula: string): A1FormulaReference[] {
             // or identifier span. Nothing inside that span can begin a free A1
             // token, so skip it once instead of rescanning every apostrophe or
             // backslash as another possible prefix.
-            index = Math.max(index + 1, sheet_prefix_at(formula, index).scannedEnd);
+            const attempt = sheet_prefix_at(formula, index);
+            if (scan && attempt.prefix?.name.includes(':')) scan.needsRangeTokens = true;
+            index = Math.max(index + 1, attempt.scannedEnd);
             continue;
         }
-        record(token.reference);
+        if (token.reference.sheetName?.includes('[')) {
+            // The second corner of a spaced external range is external too.
+            const external = lexed_reference_at(formula, index);
+            index = external?.corners.at(-1)?.end ?? index + token.length;
+            continue;
+        }
         index += token.length;
+        // In Q1!A2:Q1!A4 the second Q1 is not a cell. Leave the
+        // rectangle to the per-corner grammar, not a spurious A2:Q1.
+        if (token.reference.sheetName === undefined || formula[index] !== '!') record(token.reference);
+        // A quoted span ('First:Last'!A1) or a second qualifier
+        // resembling a cell (S1!A1:S1!A3) can hide a colon in a token.
+        if (scan && (token.reference.sheetName?.includes(':') || formula[index] === '!' || formula[index] === '#'
+            || formula[past_space(formula, index)] === '(')) scan.needsRangeTokens = true;
     }
     return references;
 }
@@ -1026,7 +1027,18 @@ function external_reference_end_at(formula: string, span_end: number): number | 
     const sheet = sheet_qualifier_at(formula, span_end);
     if (sheet === undefined || sheet.quoted) return undefined;
     const tail = lexed_reference_at(formula, sheet.end);
-    if (tail !== undefined) return tail.corners[tail.corners.length - 1].end;
+    if (tail !== undefined) {
+        const end = tail.corners[tail.corners.length - 1].end;
+        const colon = range_colon_at(formula, end);
+        if (colon !== undefined) {
+            const other = past_space(formula, colon + 1);
+            // Two explicit book prefixes, as in [1]Data!A1:[1]Data!A3.
+            if (formula[other] === '[' && sheet_qualifier_at(formula, opaque_span_end_at(formula, other)!)) {
+                return other;
+            }
+        }
+        return end;
+    }
     return formula[sheet.end] === '[' ? opaque_span_end_at(formula, sheet.end) : sheet.end;
 }
 
@@ -1079,7 +1091,7 @@ function second_corner_at(
     );
     if (
         axis === undefined
-        || identifier_character(formula[axis.end])
+        || identifier_continues_at(formula, axis.end)
         || formula[axis.end] === '$'
     ) return undefined;
     return {
@@ -1120,7 +1132,9 @@ interface LexedReference {
  * colon (`A2 : A5`). Each corner keeps its own span, so rendering keeps the
  * spacing as written.
  */
-function lexed_reference_at(formula: string, offset: number, sheets?: readonly string[]): LexedReference | undefined {
+function lexed_reference_at(
+    formula: string, offset: number, sheets?: readonly string[], cache_only = false,
+): LexedReference | undefined {
     const sheet = sheets ? chart_sheet_at(formula, offset, sheets) : sheet_qualifier_at(formula, offset);
     const start = sheet?.end ?? offset;
     const first_corner = (axes: Pick<FormulaReferenceCorner, 'row' | 'column'>, end: number) => ({
@@ -1162,6 +1176,13 @@ function lexed_reference_at(formula: string, offset: number, sheets?: readonly s
         if (first_column !== undefined && formula[first_column.end] === ':') {
             const last = reference_axis_at(formula, first_column.end + 1, parse_a1_column_at);
             if (last !== undefined && last.end === end) {
+                if (cache_only && sheet && formula[end] === '!') {
+                    // S!A:S!C has a second qualifier shaped like a column.
+                    const second = second_corner_at(formula, first_column.end + 1, 'columns');
+                    if (second?.sheet) return {
+                        kind: 'columns', corners: [first_corner({ column: first_column }, first_column.end), second],
+                    };
+                }
                 return {
                     kind: 'columns',
                     corners: [
@@ -1391,7 +1412,7 @@ export function formula_reference_tokens(
     formula: string,
     // A validation source like A1# follows the spill anchor on a cut.
     // Structural callers still need to know that the spill extent is unknown.
-    options?: { readonly includeSpillAnchors: boolean },
+    options?: { readonly includeSpillAnchors?: boolean; readonly cacheOnly?: boolean },
 ): FormulaReferenceLex {
     const references: FormulaReferenceToken[] = [];
     const issues: FormulaReferenceIssue[] = [];
@@ -1407,6 +1428,12 @@ export function formula_reference_tokens(
         index = Math.max(end, index + 1);
     };
     const range_operand = (colon: number, first_operand_start: number) => {
+        // Cache collection only needs to know an operand is unresolved.
+        // Don't walk back through nested calls for diagnostic spans.
+        if (options?.cacheOnly) {
+            report('rangeOperand', first_operand_start, colon + 1, []);
+            return;
+        }
         span_starts ??= opaque_span_starts_by_end(formula);
         const issue_start = Math.min(
             first_operand_start,
@@ -1457,7 +1484,7 @@ export function formula_reference_tokens(
             continue;
         }
         // A quote here opens a sheet qualifier, so it is lexed as one.
-        const lexed = lexed_reference_at(formula, index);
+        const lexed = lexed_reference_at(formula, index, undefined, options?.cacheOnly);
         if (lexed === undefined) {
             const three_d = unquoted_3d_prefix_at(formula, index);
             if (three_d !== undefined) {
@@ -1505,6 +1532,10 @@ export function formula_reference_tokens(
                 ? [formula.slice(first.start, first.end), formula.slice(second.start, second.end)]
                 : [];
             report('threeDimensional', start, tail_end(end + 1), bounds);
+            continue;
+        }
+        if (options?.cacheOnly && second && (formula[end] === '#' || formula[past_space(formula, end)] === '(')) {
+            report('rangeOperand', start, end, []);
             continue;
         }
         if (formula[end] === '#' && !(options?.includeSpillAnchors && lexed.kind === 'cell')) {
@@ -1967,8 +1998,9 @@ export function workbook_a1_formula_references(
     formula: string,
     formula_sheet_index: number,
     sheet_names: readonly string[],
+    scan?: { needsRangeTokens?: boolean; skip?: ReadonlyMap<number, number> },
 ): WorkbookA1FormulaReference[] {
-    return a1_formula_references(formula).flatMap((reference) => {
+    return a1_formula_references(formula, scan).flatMap((reference) => {
         const source_sheet_index = reference.sheetName === undefined
             ? formula_sheet_index
             : find_sheet_index(sheet_names, reference.sheetName);
@@ -1983,12 +2015,82 @@ export function workbook_a1_formula_references(
     });
 }
 
+/** Normalize a direct reference without losing whole-row or whole-column extents. */
+export function workbook_range_reference(
+    token: FormulaReferenceToken, sourceSheetIndex: number,
+): WorkbookA1FormulaReference {
+    const [a, b = a] = token.corners;
+    return {
+        sourceSheetIndex,
+        firstRow: a.row && b.row ? Math.min(a.row.value, b.row.value) - 1 : 0,
+        lastRow: a.row && b.row ? Math.max(a.row.value, b.row.value) - 1 : MAX_ROW - 1,
+        firstColumn: a.column && b.column ? Math.min(a.column.value, b.column.value) - 1 : 0,
+        lastColumn: a.column && b.column ? Math.max(a.column.value, b.column.value) - 1 : MAX_COLUMN - 1,
+    };
+}
+
+/**
+ * SUMIF and AVERAGEIF read from the top left of the third argument over
+ * the shape of the first. Match whole arguments against the existing token
+ * spans. Walking all calls together avoids rescanning nested expressions.
+ * An unresolved operand leaves the owner dependent on any workbook edit.
+ */
+export function resized_formula_references(
+    formula: string, calls: readonly number[], tokens: readonly FormulaReferenceToken[],
+    sheet_index: number, sheet_names: readonly string[],
+): { ranges: WorkbookA1FormulaReference[]; oversized: Map<number, number> } | undefined {
+    const by_start = new Map(tokens.map(token => [token.start, token]));
+    const argument = (separator: number, end: number) => {
+        const token = by_start.get(past_space(formula, separator + 1));
+        if (!token || past_space(formula, token.end) !== end) return undefined;
+        const sheet = token.sheetName === undefined ? sheet_index : find_sheet_index(sheet_names, token.sheetName);
+        return sheet < 0 ? undefined : { token, area: workbook_range_reference(token, sheet) };
+    };
+    const ranges: WorkbookA1FormulaReference[] = [];
+    const oversized = new Map<number, number>();
+    // Record delimiters only at the call's own depth. Other parentheses
+    // and array constants shield their commas from the enclosing call.
+    const frames: (number[] | undefined)[] = [];
+    let next = 0;
+    for (let i = calls[0]; i < formula.length; i++) {
+        const span = opaque_span_end_at(formula, i);
+        if (span !== undefined) {
+            i = span - 1;
+            continue;
+        }
+        const char = formula[i];
+        if (char === '(' || char === '{') {
+            if (i === calls[next]) {
+                frames.push([i]);
+                next++;
+            } else frames.push(undefined);
+        } else if (char === ',' || char === ';') {
+            frames.at(-1)?.push(i);
+        } else if (char === ')' || char === '}') {
+            const args = frames.pop();
+            if (!args) continue;
+            if (args.length !== 2 && args.length !== 3) return undefined;
+            const criteria = argument(args[0], args[1]);
+            if (!criteria) return undefined;
+            if (args.length === 2) continue; // The criteria range supplies the values too.
+            const values = argument(args[2], i);
+            if (!values) return undefined;
+            const { area, token } = values;
+            const lastRow = Math.min(MAX_ROW - 1, area.firstRow + criteria.area.lastRow - criteria.area.firstRow);
+            const lastColumn = Math.min(MAX_COLUMN - 1, area.firstColumn + criteria.area.lastColumn - criteria.area.firstColumn);
+            ranges.push({ ...area, lastRow, lastColumn });
+            if (lastRow < area.lastRow || lastColumn < area.lastColumn) oversized.set(token.start, token.end);
+        }
+    }
+    return next === calls.length && !frames.some(Boolean) ? { ranges, oversized } : undefined;
+}
+
 /** Recognize a real sheet span without expanding it across workbook tabs. */
-export function three_d_formula_issues(formula: string): FormulaReferenceIssue[] {
+export function three_d_formula_issues(formula: string, lex?: FormulaReferenceLex): FormulaReferenceIssue[] {
     // Every 3D form has a `:` before a `!`; most formulas have neither.
     const colon = formula.indexOf(':');
     if (colon < 0 || formula.indexOf('!', colon) < 0) return [];
-    return formula_reference_tokens(formula).issues.flatMap((issue) => {
+    return (lex ?? formula_reference_tokens(formula)).issues.flatMap((issue) => {
         if (issue.kind === 'threeDimensional') return [issue];
         // `S1:Orders!B2` lexes as a range from cell S1, but Excel reads it as
         // a span from the worksheet named S1.
@@ -2018,12 +2120,20 @@ export function workbook_3d_formula_references(
 ): WorkbookA1FormulaReference[] {
     const issues = three_d_formula_issues(formula);
     if (issues.length === 0) return [];
-    const seen = new Set(workbook_a1_formula_references(formula, formula_sheet_index, sheet_names)
-        .map((reference) => three_d_key(reference)));
+    const direct = workbook_a1_formula_references(formula, formula_sheet_index, sheet_names);
+    return resolve_3d_references(formula, sheet_names, issues, new Set(direct.map(workbook_reference_key)));
+}
+
+export function resolve_3d_references(
+    formula: string,
+    sheet_names: readonly string[],
+    issues: readonly FormulaReferenceIssue[],
+    seen: Set<string>,
+): WorkbookA1FormulaReference[] {
     const resolved: WorkbookA1FormulaReference[] = [];
     for (const issue of issues) {
         for (const reference of three_d_references(formula, issue, sheet_names)) {
-            const key = three_d_key(reference);
+            const key = workbook_reference_key(reference);
             if (seen.has(key)) continue;
             seen.add(key);
             resolved.push(reference);
@@ -2032,7 +2142,7 @@ export function workbook_3d_formula_references(
     return resolved;
 }
 
-function three_d_key(reference: WorkbookA1FormulaReference): string {
+export function workbook_reference_key(reference: WorkbookA1FormulaReference): string {
     return `${reference.sourceSheetIndex}:${reference.firstRow}:${reference.firstColumn}:`
         + `${reference.lastRow}:${reference.lastColumn}`;
 }
@@ -2083,6 +2193,7 @@ export function translate_a1_formula(
     column_delta: number,
 ): string {
     if (row_delta === 0 && column_delta === 0) return formula;
+    const has_colon = formula.includes(':');
     let out = '';
     let index = 0;
 
@@ -2117,51 +2228,27 @@ export function translate_a1_formula(
             continue;
         }
 
-        const column_range = formula.slice(index).match(
-            /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})/,
-        );
-        if (
-            column_range
-            && !identifier_character(formula[index + column_range[0].length])
-            && formula[index + column_range[0].length] !== '$'
-            && formula[index + column_range[0].length] !== '!'
-        ) {
-            const first = column_index(column_range[2]);
-            const last = column_index(column_range[4]);
-            if (first <= MAX_COLUMN && last <= MAX_COLUMN) {
-                out += translated_axis(
-                    column_range[1], first, column_delta, MAX_COLUMN, column_letters,
-                );
-                out += ':';
-                out += translated_axis(
-                    column_range[3], last, column_delta, MAX_COLUMN, column_letters,
-                );
-                index += column_range[0].length;
-                continue;
-            }
-        }
-
-        const row_range = formula.slice(index).match(
-            /^(\$?)([1-9]\d*):(\$?)([1-9]\d*)/,
-        );
-        if (
-            row_range
-            && !identifier_character(formula[index + row_range[0].length])
-            && formula[index + row_range[0].length] !== '$'
-            && formula[index + row_range[0].length] !== '!'
-        ) {
-            const first = Number(row_range[2]);
-            const last = Number(row_range[4]);
-            if (first <= MAX_ROW && last <= MAX_ROW) {
-                out += translated_axis(
-                    row_range[1], first, row_delta, MAX_ROW, String,
-                );
-                out += ':';
-                out += translated_axis(
-                    row_range[3], last, row_delta, MAX_ROW, String,
-                );
-                index += row_range[0].length;
-                continue;
+        // Shared whole-axis ranges need both corners translated even
+        // when whitespace or a second sheet qualifier separates them.
+        if (has_colon) {
+            const first = reference_axis_at(formula, index, parse_a1_column_at)
+                ?? reference_axis_at(formula, index, parse_a1_row_at);
+            const colon = first && range_colon_at(formula, first.end);
+            if (first && colon !== undefined) {
+                const rows = /[0-9]/.test(formula[first.start]);
+                const second = second_corner_at(formula, past_space(formula, colon + 1), rows ? 'rows' : 'columns');
+                const last = second?.row ?? second?.column;
+                if (last && formula[last.end] !== '!' && formula[last.end] !== '(') {
+                    const translate = (axis: FormulaReferenceAxis) => translated_axis(
+                        axis.absolute ? '$' : '', axis.value, rows ? row_delta : column_delta,
+                        rows ? MAX_ROW : MAX_COLUMN, rows ? String : column_letters,
+                    );
+                    out += translate(first)
+                        + formula.slice(first.end, last.start - (last.absolute ? 1 : 0))
+                        + translate(last);
+                    index = last.end;
+                    continue;
+                }
             }
         }
 

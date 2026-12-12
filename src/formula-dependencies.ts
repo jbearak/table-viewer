@@ -669,6 +669,7 @@ export function compile_workbook_formula_graph(
     const header_index: HeaderColumnIndex = [];
     const on_edit = new Set<number>();
     const grouped = new Set<number>();
+    const supplemental = new Set<number>();
     const all_cells = sheets.map(({ formulaCells }) => ({ formulaCells }));
 
     const formula_ordinal = (sheet: number, row: number, column: number): number => {
@@ -704,8 +705,12 @@ export function compile_workbook_formula_graph(
             throw new Error('Malformed packed formula dependencies');
         }
         reference_count += dependencies.length / DEPENDENCY_STRIDE;
+        const superseded = sheet.formulaCache?.superseded;
+        let next = 0;
         for (let offset = 0; offset < dependencies.length; offset += DEPENDENCY_STRIDE) {
-            add_dependency(formula_sheet, dependencies, offset);
+            const replaced = superseded?.[next] === offset;
+            if (replaced) next++;
+            add_dependency(formula_sheet, dependencies, offset, replaced);
         }
     });
     sheets.forEach((sheet, formula_sheet) => {
@@ -718,7 +723,15 @@ export function compile_workbook_formula_graph(
                 grouped.add(formula_ordinal(formula_sheet, output.firstRow, output.firstColumn));
             }
         }
-        const optional = sheet.optionalFormulaDependencies ?? [];
+        if (sheet.optionalFormulaDependencies) admit_optional(formula_sheet, sheet.optionalFormulaDependencies);
+    });
+    // Supplemental rectangles follow every sheet's 3D records. They can
+    // never take a slot from an ordinary or active Header Row reference.
+    sheets.forEach((sheet, formula_sheet) => {
+        if (sheet.formulaCache?.ranges) admit_optional(formula_sheet, sheet.formulaCache.ranges, true);
+    });
+
+    function admit_optional(formula_sheet: number, optional: readonly number[], extra = false): void {
         if (optional.length % DEPENDENCY_STRIDE !== 0) {
             throw new Error('Malformed packed formula dependencies');
         }
@@ -743,18 +756,21 @@ export function compile_workbook_formula_graph(
                 && range_count + ranges <= MAX_WORKBOOK_FORMULA_RANGES
             ) {
                 reference_count += references;
+                if (extra) supplemental.add(formula_ordinal(formula_sheet, optional[offset], optional[offset + 1]));
                 for (let record = offset; record < end; record += DEPENDENCY_STRIDE) {
                     add_dependency(formula_sheet, optional, record);
                 }
             } else {
-                // A skipped optional batch must never leave a stale 3D result.
+                // A skipped optional batch must never leave a stale result.
                 on_edit.add(formula_ordinal(formula_sheet, optional[offset], optional[offset + 1]));
             }
             offset = end;
         }
-    });
+    }
 
-    function add_dependency(formula_sheet: number, dependencies: ArrayLike<number>, offset: number): void {
+    function add_dependency(
+        formula_sheet: number, dependencies: ArrayLike<number>, offset: number, replaced = false,
+    ): void {
         const formula_row = dependencies[offset];
         const formula_column = dependencies[offset + 1];
         const source_sheet = dependencies[offset + 2];
@@ -772,10 +788,10 @@ export function compile_workbook_formula_graph(
             || first_row > last_row
             || first_column > last_column
         ) throw new Error('Malformed packed formula dependency record');
-        const ordinal = formula_ordinal(formula_sheet, formula_row, formula_column);
-        if (first_row === last_row && first_column === last_column) {
-            exact_by_sheet[source_sheet].push(first_row, first_column, ordinal);
-        } else {
+        // Match reader admission even for a written range whose effective
+        // SUMIF/AVERAGEIF read is indexed separately.
+        const point = first_row === last_row && first_column === last_column;
+        if (!point) {
             range_count += 1;
             if (range_count > MAX_WORKBOOK_FORMULA_RANGES) {
                 throw new Error(
@@ -783,9 +799,13 @@ export function compile_workbook_formula_graph(
                     + `(max ${MAX_WORKBOOK_FORMULA_RANGES.toLocaleString()})`,
                 );
             }
-            ranges_by_sheet[source_sheet].push(
-                first_row, first_column, last_row, last_column, ordinal,
-            );
+        }
+        if (replaced) return;
+        const ordinal = formula_ordinal(formula_sheet, formula_row, formula_column);
+        if (point) {
+            exact_by_sheet[source_sheet].push(first_row, first_column, ordinal);
+        } else {
+            ranges_by_sheet[source_sheet].push(first_row, first_column, last_row, last_column, ordinal);
         }
     }
 
@@ -861,7 +881,7 @@ export function compile_workbook_formula_graph(
             } else removed.set(sheetIndex, { first: row, last: row });
         }
         const edited = !options?.dependenciesOnly && (queue.length > 0 || removed.size > 0 || options?.contentChanged);
-        const has_extra_seeds = edited && (on_edit.size > 0 || removed.size > 0 || !!options?.links?.length);
+        let has_extra_seeds = edited && (on_edit.size > 0 || removed.size > 0 || !!options?.links?.length);
         let reached_group = false;
 
         const visited = new Uint8Array(formula_sheets_array.length);
@@ -875,7 +895,8 @@ export function compile_workbook_formula_graph(
         const enqueue_formula = (ordinal: number): void => {
             if (visited[ordinal]) return;
             visited[ordinal] = 1;
-            if (has_extra_seeds && grouped.has(ordinal)) reached_group = true;
+            if (grouped.has(ordinal)) reached_group = true;
+            if (edited && supplemental.has(ordinal)) has_extra_seeds = true;
             affected_size += 1;
             const sheet = formula_sheets_array[ordinal];
             const row = formula_rows_array[ordinal];
@@ -979,7 +1000,7 @@ export function compile_workbook_formula_graph(
 
         // The graph only knows the anchor. A reader of any follower can
         // change too, so clear the entire workbook without replacing results.
-        if (reached_group) return { ...all_workbook_formula_cells_impact(all_cells), clearOnly: true };
+        if (has_extra_seeds && reached_group) return { ...all_workbook_formula_cells_impact(all_cells), clearOnly: true };
 
         const empty: FormulaSheetImpact = {
             size: 0,

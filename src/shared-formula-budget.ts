@@ -40,6 +40,18 @@ export function charge_shared_formula_expansion(
     spent.set(budget, total);
 }
 
+/**
+ * Generated text is never stored in the shared follower. A one-digit row
+ * can become seven digits, a column at most three letters and an invalid
+ * coordinate #REF!. Thus seven times the precharged master length bounds
+ * the translation, even when it exceeds the limit for a stored formula.
+ */
+export function assert_safe_shared_translation(formula: string, master: string): void {
+    if (formula.length - 1 > 7 * master.length) {
+        throw new Error('Shared formula translation exceeds its expansion bound');
+    }
+}
+
 export interface SharedFormulaShape {
     readonly type: string | null;
     readonly reference: string | null;

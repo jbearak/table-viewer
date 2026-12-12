@@ -8,7 +8,7 @@ const RECALCULATE_ON_EDIT = new Set([
 ]);
 
 /** A volatile call or a function whose inputs we can't know (including add-ins). */
-export function recalculates_on_edit(formula: string): boolean {
+export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: number[] }): boolean {
     if (!formula.includes('(')) return false;
     const identifier = /[\p{L}\p{N}\p{M}_.\\?]+/uy;
     for (let index = 0; index < formula.length;) {
@@ -30,6 +30,8 @@ export function recalculates_on_edit(formula: string): boolean {
         const name = word[0].toUpperCase().replace(/^(?:_XLFN\.|_XLWS\.)+/, '');
         if (formula[start - 1] === '!' || formula[start - 1] === ']'
             || RECALCULATE_ON_EDIT.has(name) || !EXCEL_FUNCTIONS.has(name)) return true;
+        // Only these two functions size their third argument to the first.
+        if (scan && (name === 'SUMIF' || name === 'AVERAGEIF')) (scan.resizeCalls ??= []).push(index);
     }
     return false;
 }
@@ -38,6 +40,10 @@ export function recalculates_on_edit(formula: string): boolean {
 export interface FormulaCacheDependencies {
     /** Row/column pairs, including owners of 3D records that couldn't fit. */
     readonly onEdit: number[];
+    /** Packed offsets charged for admission but superseded by narrower conditional reads. */
+    superseded?: number[];
+    /** Supplemental range records, admitted after ordinary, Header Row and 3D reads. */
+    ranges?: number[];
     /** Array and what-if outputs, including the top-left anchor. */
     readonly outputs: A1FormulaReference[];
     /** Accumulated during collection so unrelated reads need no index. */

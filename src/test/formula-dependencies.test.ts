@@ -5,7 +5,7 @@ import {
     IndexedRowIntervals,
     plan_workbook_formula_recalculation,
 } from '../formula-dependencies';
-import { collect_3d_formula_dependencies, prune_3d_formula_dependencies } from '../three-d-formula-dependencies';
+import { collect_formula_dependencies, prune_optional_formula_dependencies } from '../xlsx-formula-dependencies';
 import {
     MAX_WORKBOOK_FORMULAS,
     MAX_WORKBOOK_FORMULA_RANGES,
@@ -353,7 +353,7 @@ describe('compile_workbook_formula_graph', () => {
         budget.collected_3d_references = MAX_WORKBOOK_FORMULA_REFERENCES;
         const onEdit: number[] = [];
         for (const [row, formula] of ['=LEN("First:Last!A1")', "=SUM('First:Last'!A1)"].entries()) {
-            collect_3d_formula_dependencies(budget, formula, row, 0, 0, ['First', 'Last'], [], onEdit);
+            collect_formula_dependencies(budget, formula, row, 0, 0, ['First', 'Last'], [], [], { onEdit, outputs: [] });
         }
         expect(onEdit).toEqual([1, 0]);
     });
@@ -362,7 +362,7 @@ describe('compile_workbook_formula_graph', () => {
         const budget = create_workbook_budget();
         budget.collected_3d_references = MAX_WORKBOOK_FORMULA_REFERENCES - 1;
         const records: number[] = [], onEdit: number[] = [];
-        collect_3d_formula_dependencies(budget, '=SUM(First:Last!A1)', 0, 1, 0, ['First', 'Last'], records, onEdit);
+        collect_formula_dependencies(budget, '=SUM(First:Last!A1)', 0, 1, 0, ['First', 'Last'], [], records, { onEdit, outputs: [] });
         expect(records).toEqual([]);
         expect(onEdit).toEqual([0, 1]);
     });
@@ -428,7 +428,7 @@ describe('compile_workbook_formula_graph', () => {
             1, 3, 0, 9, 9, 9, 9, 1, 3, 1, 9, 9, 9, 9,
         ];
         const on_edit: number[][] = [[]];
-        prune_3d_formula_dependencies(budget, [records], on_edit);
+        prune_optional_formula_dependencies(budget, [records], on_edit);
         expect(on_edit).toEqual([[0, 3]]);
         expect(records).toEqual([1, 3, 0, 9, 9, 9, 9, 1, 3, 1, 9, 9, 9, 9]);
 
@@ -438,7 +438,7 @@ describe('compile_workbook_formula_graph', () => {
         structured.total_formula_ranges = MAX_WORKBOOK_FORMULA_RANGES;
         structured.structured_ranges = MAX_WORKBOOK_FORMULA_RANGES;
         const kept = [0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6];
-        prune_3d_formula_dependencies(structured, [kept], [[]]);
+        prune_optional_formula_dependencies(structured, [kept], [[]]);
         expect(kept).toHaveLength(14);
 
         // Each formula is checked on its own; the graph picks among those
@@ -449,7 +449,7 @@ describe('compile_workbook_formula_graph', () => {
             0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6,
             1, 3, 0, 7, 7, 8, 8, 1, 3, 1, 7, 7, 8, 8,
         ];
-        prune_3d_formula_dependencies(pair, [both], [[]]);
+        prune_optional_formula_dependencies(pair, [both], [[]]);
         expect(both).toHaveLength(28);
     });
 

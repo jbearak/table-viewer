@@ -1,4 +1,4 @@
-import { collect_formula_output, recalculates_on_edit, type FormulaCacheDependencies } from './xlsx-formula-cache';
+import { collect_formula_output, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { ZipPackage, ZipPackageError } from './zip-package';
 import {
     assert_safe_sheet_count,
@@ -18,9 +18,9 @@ import {
     type WorkbookBudget,
 } from './spreadsheet-safety';
 import {
-    collect_3d_formula_dependencies,
-    prune_3d_formula_dependencies,
-} from './three-d-formula-dependencies';
+    collect_formula_dependencies,
+    prune_optional_formula_dependencies,
+} from './xlsx-formula-dependencies';
 import {
     densify,
     make_streaming_sheet,
@@ -56,7 +56,6 @@ import {
 import { parse_relationships, rels_path_for_part, type OoxmlRelationship } from './ooxml-relationships';
 import {
     find_sheet_index,
-    workbook_a1_formula_references,
     structured_formula_references,
     translate_a1_formula,
     UNKNOWN_XLSX_FORMULA_RESULT,
@@ -101,7 +100,7 @@ import {
 import type { WorksheetHyperlinkRange } from './data-source/interface';
 import { MergeIndex } from './webview/merge-index';
 import { sheet_name_key } from './sheet-name-key';
-import { charge_shared_formula_expansion } from './shared-formula-budget';
+import { assert_safe_shared_translation, charge_shared_formula_expansion } from './shared-formula-budget';
 
 // --- ZIP / Entry Access ---
 
@@ -936,6 +935,7 @@ function parse_worksheet_core(
                 let rawType: CellData['rawType'];
                 let richText: RichText | undefined;
                 let effective_formula: string | undefined;
+                let translated_master: string | undefined;
                 let data_table_inputs: string[] = [];
                 let formula_is_data_table = false;
                 let formula_result_pending = false;
@@ -964,6 +964,7 @@ function parse_worksheet_core(
                             ? undefined
                             : shared_formulas.get(shared_index);
                         if (master) {
+                            translated_master = master.text;
                             effective_formula = '=' + translate_a1_formula(
                                 master.text,
                                 row - master.row,
@@ -1076,37 +1077,11 @@ function parse_worksheet_core(
                         ...(effective_formula === undefined ? [] : [effective_formula]),
                         ...data_table_inputs,
                     ]) {
-                        assert_safe_xlsx_formula_text(formula_text);
-                        for (const reference of workbook_a1_formula_references(
-                            formula_text,
-                            sheet_index,
-                            sheet_names,
-                        )) {
-                            assert_safe_formula_references(budget, 1);
-                            if (
-                                reference.firstRow !== reference.lastRow
-                                || reference.firstColumn !== reference.lastColumn
-                            ) assert_safe_formula_ranges(budget, 1);
-                            formula_dependencies.push(
-                                row,
-                                col,
-                                reference.sourceSheetIndex,
-                                reference.firstRow,
-                                reference.firstColumn,
-                                reference.lastRow,
-                                reference.lastColumn,
-                            );
-                        }
-                        if (recalculates_on_edit(formula_text)) formula_cache.onEdit.push(row, col);
-                        collect_3d_formula_dependencies(
-                            budget,
-                            formula_text,
-                            row,
-                            col,
-                            sheet_index,
-                            sheet_names,
-                            three_d_formula_dependencies,
-                            formula_cache.onEdit,
+                        if (translated_master !== undefined) assert_safe_shared_translation(formula_text, translated_master);
+                        else assert_safe_xlsx_formula_text(formula_text);
+                        collect_formula_dependencies(
+                            budget, formula_text, row, col, sheet_index, sheet_names,
+                            formula_dependencies, three_d_formula_dependencies, formula_cache,
                         );
                         for (const reference of structured_formula_references(formula_text)) {
                             const source_sheet_index = reference.sheetName === undefined
@@ -1481,15 +1456,24 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
         });
     }
 
-    prune_3d_formula_dependencies(budget, workings.map(w => w.three_d_formula_dependencies),
+    prune_optional_formula_dependencies(budget, workings.map(w => w.three_d_formula_dependencies),
         workings.map(w => w.formula_cache.onEdit));
     for (const sheet of sheets) {
-        if (sheet.formulaCache && !sheet.formulaCache.onEdit.length && !sheet.formulaCache.outputs.length) {
-            delete sheet.formulaCache;
-        }
-        if (sheet.optionalFormulaDependencies?.length === 0) delete sheet.optionalFormulaDependencies;
+        finish_formula_cache(budget, sheet);
     }
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
+}
+
+// The streaming and dense readers publish the same optional records.
+function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | StreamingSheet): void {
+    if (sheet.optionalFormulaDependencies?.length === 0) delete sheet.optionalFormulaDependencies;
+    const cache = sheet.formulaCache;
+    if (!cache) return;
+    if (cache.ranges) {
+        prune_optional_formula_dependencies(budget, [cache.ranges], [cache.onEdit]);
+        if (!cache.ranges.length) delete cache.ranges;
+    }
+    if (!cache.onEdit.length && !cache.outputs.length && !cache.ranges && !cache.superseded) delete sheet.formulaCache;
 }
 
 // --- Streaming API (direct-to-builder; no densified intermediate) ---
@@ -1553,12 +1537,9 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         sheets.push(sheet);
     }
 
-    prune_3d_formula_dependencies(budget, three_d, on_edit);
+    prune_optional_formula_dependencies(budget, three_d, on_edit);
     for (const sheet of sheets) {
-        if (sheet.formulaCache && !sheet.formulaCache.onEdit.length && !sheet.formulaCache.outputs.length) {
-            delete sheet.formulaCache;
-        }
-        if (sheet.optionalFormulaDependencies?.length === 0) delete sheet.optionalFormulaDependencies;
+        finish_formula_cache(budget, sheet);
     }
     return { sheets, hasFormatting: has_formatting, warnings: [] };
 }
