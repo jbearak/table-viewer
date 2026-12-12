@@ -114,6 +114,13 @@ describe('legacy note readers', () => {
         // Columns in pixels need the font; rows don't.
         expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 0, col: 3 })).toBe('font');
         expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 5, col: 0 })).not.toBe('font');
+        // Past columns as wide as its own it shifts exactly without the font;
+        // only its margin, in pixels, can't follow.
+        const plain = worksheet_layout(SHEET('<sheetData/>'))!;
+        expect(moved_note_box([1, 15, 0, 10, 3, 15, 4, 4], plain, undefined, { row: 0, col: 0 }, { row: 0, col: 5 }))
+            .toEqual({ values: [6, 15, 0, 10, 8, 15, 4, 4], dx: undefined, dy: 0 });
+        expect(moved_shape_style('margin-left:59.25pt;margin-top:1.5pt', undefined, 0)).toBeUndefined();
+        expect(moved_shape_style('position:absolute;margin-top:1.5pt', undefined, 20)).toBe('position:absolute;margin-top:16.5pt');
         expect(anchor_text('1, 15, 0, 2, 3, 15, 3, 16', to_d1.values)).toMatch(/^\d+, \d+, \d+, \d+, \d+, \d+, \d+, \d+$/);
         // A corner offset in a hidden column has no pixels to move by, and
         // the cells it would shift past aren't the same size.

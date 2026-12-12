@@ -874,7 +874,14 @@ function moved_note_parts(
         vml_edits.push({ start: note.anchor.start, end: note.anchor.end, text: anchor_text(original, values) });
         if (note.style !== undefined) {
             const style = utf8_text(vml_bytes, note.style.start, note.style.end);
-            vml_edits.push({ ...note.style, text: moved_shape_style(style, dx, dy) ?? unreadable(origin, 'a drawing') });
+            const moved_style = moved_shape_style(style, dx, dy);
+            // The margin says where the box is in pixels, which a font whose
+            // columns Table Viewer can't measure leaves unknown.
+            if (moved_style === undefined && dx === undefined) {
+                refuse(origin, `can't be placed on ${a1(destination)}: Table Viewer doesn't know how wide columns are `
+                    + `in the workbook's font, ${sheet_font().font}`);
+            }
+            vml_edits.push({ ...note.style, text: moved_style ?? unreadable(origin, 'a drawing') });
         }
     }
     const splice = (bytes: Uint8Array, edits: { start: number; end: number; text: string }[]): Uint8Array => {

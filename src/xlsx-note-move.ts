@@ -625,10 +625,14 @@ export function default_font_digit_width(styles: Uint8Array | null): { font: str
     return digit_width === undefined ? { font: label } : { font: label, digit_width };
 }
 
-/** A box moved with its note, and how far its top-left corner moved in pixels. */
+/**
+ * A box moved with its note, and how far its top-left corner moved in
+ * pixels (`dx` undefined when it moved by whole columns in a font whose
+ * column widths aren't known).
+ */
 export interface MovedNoteBox {
     readonly values: number[];
-    readonly dx: number;
+    readonly dx: number | undefined;
     readonly dy: number;
 }
 
@@ -654,7 +658,7 @@ export function moved_note_box(
     to: { readonly row: number; readonly col: number },
 ): MovedNoteBox | 'font' | undefined {
     const out = [...values];
-    let dx = 0;
+    let dx: number | undefined = 0;
     let dy = 0;
     const columns = to.col - from.col;
     const rows = to.row - from.row;
@@ -665,14 +669,17 @@ export function moved_note_box(
         const [left_col, left_off, right_col, right_off] = [values[0], values[1], values[4], values[5]];
         const same = left_col + columns >= 0 && right_col + columns <= LAST_COLUMN && right_col - left_col <= LAST_COLUMN
             && every_in(left_col, right_col, (col) => layout.column_key(col) === layout.column_key(col + columns));
-        if (digit_width === undefined) return 'font';
-        const geometry = layout.geometry(digit_width);
-        const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
         if (same) {
+            // Exact in any font; only how far it went in pixels needs one.
             out[0] = left_col + columns;
             out[4] = right_col + columns;
-            dx = geometry.column_x(out[0]) - geometry.column_x(left_col);
+            dx = digit_width === undefined
+                ? undefined
+                : layout.geometry(digit_width).column_x(out[0]) - layout.geometry(digit_width).column_x(left_col);
         } else {
+            if (digit_width === undefined) return 'font';
+            const geometry = layout.geometry(digit_width);
+            const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
             const moved = pixel_move(
                 left_col, left_off, right_col, right_off, width_of,
                 (col) => geometry.column_x(col), (x) => { const at = geometry.column_at(x); return [at.col, at.offset]; },
@@ -707,7 +714,7 @@ export function moved_note_box(
         && out[4] <= LAST_COLUMN && out[6] <= LAST_ROW
         && (out[0] < out[4] || (out[0] === out[4] && out[1] <= out[5]))
         && (out[2] < out[6] || (out[2] === out[6] && out[3] <= out[7]))
-        && Number.isFinite(dx) && Number.isFinite(dy);
+        && (dx === undefined || Number.isFinite(dx)) && Number.isFinite(dy);
     return valid ? { values: out, dx, dy } : undefined;
 }
 
@@ -749,7 +756,11 @@ function pixel_move(
  * used. Other units, and every other property, are left as written.
  * Undefined when a moved margin isn't a finite number.
  */
-export function moved_shape_style(style: string, dx: number, dy: number): string | undefined {
+export function moved_shape_style(style: string, dx: number | undefined, dy: number): string | undefined {
+    if (dx === undefined) {
+        if (/(?:^|;)\s*margin-left\s*:\s*-?[0-9.]+(?:e[+-]?\d+)?\s*pt/i.test(style)) return undefined;
+        dx = 0;
+    }
     let finite = true;
     const shift = (pattern: RegExp, pixels: number) => (text: string) => pixels === 0 ? text : text.replace(
         pattern,
