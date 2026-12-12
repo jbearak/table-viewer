@@ -504,3 +504,23 @@ it('follows live compatibility frames and ignores a backup chart under a vendor 
     expect(part(out, backup)).toBe(part(raw, backup));
     expect(part(out, drawing)).toBe(xml);
 });
+
+// XlsxWriter workbook with a defined name Actual and two tabs whose names
+// make the union look like a single unquoted worksheet qualifier.
+it.each([
+    [0, '8', '(Actual,Forecast!$F$8)'],
+    [1, '88', '(Actual,Forecast!$B$3)'],
+] as const)('keeps the union comma separate from the Forecast qualifier on a cut on sheet %i', (sheetIndex, value, expected) => {
+    const raw = readFileSync('src/test/fixtures/cut-chart-union-sheet.xlsx');
+    const before = part(raw, chart1);
+    const original = '(Actual,Forecast!$B$3)';
+    expect(before).toContain(`<c:f>${original}</c:f>`);
+    const out = write_xlsx_workbook_cell_edits(raw, [{
+        sheetIndex,
+        edits: [
+            { row: 2, col: 1, value: '' },
+            { row: 7, col: 5, value, movedFrom: { row: 2, col: 1, order: 1 } },
+        ],
+    }]);
+    expect(part(out, chart1)).toBe(before.replace(original, expected));
+});

@@ -1536,12 +1536,16 @@ function chart_sheet_at(text: string, start: number, sheets: readonly string[]):
     const offset = text.startsWith('[0]', start) ? start + 3 : start;
     const sheet = sheet_qualifier_at(text, offset);
     if (sheet) return { ...sheet, start, name: sheet.name.startsWith('[0]') ? sheet.name.slice(3) : sheet.name };
-    // Worksheet names are at most 31 characters. Bound the lookahead even
-    // on long unions of unqualified operands.
-    const bang = text.slice(offset, offset + 63).indexOf('!');
-    if (bang < 1) return;
-    const name = text.slice(offset, offset + bang);
-    if (find_sheet_index(sheets, name) >= 0) return { name, start, end: offset + bang + 1, quoted: false };
+    // Only a quoted qualifier can cross a union delimiter. Limit this
+    // fallback to one operand, allowing two UTF-16 units per sheet-name character (31 max).
+    const limit = Math.min(text.length, offset + 63);
+    for (let i = offset; i < limit; i++) {
+        if (',()'.includes(text[i])) return;
+        if (text[i] !== '!') continue;
+        const name = text.slice(offset, i);
+        if (find_sheet_index(sheets, name) < 0) return;
+        return { name, start, end: i + 1, quoted: false };
+    }
 }
 
 /** Chart sources are unions of references, names and opaque operands.
