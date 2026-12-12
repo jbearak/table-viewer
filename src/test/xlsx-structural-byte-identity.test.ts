@@ -3,8 +3,8 @@
 //
 // - In the same run, a save with structural editing on writes exactly the
 //   bytes the same save writes with it off.
-// - Against the commit before step 9c (437e4a8), the saved package's
-//   content digest matches. That digest covers everything in the package
+// - The saved package matches its pinned content digest. That digest
+//   covers everything in the package
 //   except the DEFLATE streams: entry order and names, every local and
 //   central header field but the compressed size and offset, and each
 //   entry's inflated bytes. Rewritten parts are recompressed with Node's
@@ -14,8 +14,8 @@
 //   keeps a rewritten entry's DOS time, and stamps an added one 1980-01-01,
 //   never the clock.
 //
-// The pinned digests were produced by this same test on 437e4a8 with
-// `PRINT_XLSX_SAVE_DIGESTS=1`.
+// The original digests came from 437e4a8 with PRINT_XLSX_SAVE_DIGESTS=1.
+// The representative cell edit now also clears the named total below.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -38,7 +38,7 @@ const fixture = (name: string) => new Uint8Array(readFileSync(join(__dirname, 'f
 const GOLDEN: Record<string, string> = {
     'formatted.xlsx cell edit': 'cfebbe6efac35e2d1b93939e58d8f8545981f328a98cad78a46425cb14c80f3c',
     'formatted.xlsx append': '3051c8b761685cd0279e545d9bd22f6a1864faf509d6a9267f1990a3e3a4a021',
-    'representative cell and formula edit': 'c3f6827c5076f472f068be69f62555fff7045e410092c954ae28af7c20c9cd1a',
+    'representative cell and formula edit': 'de23d28efa56826c5f46d41549aac42b93411f97d6ba29eabd3b8ab0dab34e1e',
     'representative append': 'c4f0f08634046d2dd4c02bf4b74c010ba0048798f2cc753a0c1ebb0efb1edb37',
 };
 
@@ -142,6 +142,9 @@ describe('non-structural .xlsx saves', () => {
                 { sheetIndex: 1, cells: { '1:1': { value: '=Data!B3*2', base: '=Data!B5' } } },
             ]);
             expect(result).toMatchObject({ success: true });
+            // Quantities reads the edited Data!B3. The old digest retained 48.
+            expect(ZipPackage.open(viewer.file.bytes).read_text('/xl/worksheets/sheet2.xml'))
+                .toContain('<f>SUM(Quantities)</f></c>');
         });
     });
 

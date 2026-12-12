@@ -1,3 +1,4 @@
+import { defined_name_collector, type DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_output, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { ZipPackage, ZipPackageError } from './zip-package';
 import {
@@ -770,6 +771,7 @@ function parse_worksheet_core(
     sheet_rels: Map<string, OoxmlRelationship>,
     sheet_index: number,
     sheet_names: readonly string[],
+    names?: DefinedNameCollector,
 ): WorksheetWorking {
     // Rich-run resolution cache: one shared string may be referenced by many
     // cells, but binding (run inheritance) depends only on the cell font, so
@@ -936,6 +938,7 @@ function parse_worksheet_core(
                 let richText: RichText | undefined;
                 let effective_formula: string | undefined;
                 let translated_master: string | undefined;
+                let shared_text: string | undefined;
                 let data_table_inputs: string[] = [];
                 let formula_is_data_table = false;
                 let formula_result_pending = false;
@@ -974,6 +977,7 @@ function parse_worksheet_core(
                     } else if (text !== '') {
                         effective_formula = `=${text}`;
                     }
+                    if (type === 'shared') shared_text = translated_master ?? text;
                     collect_formula_output(formula_cache, type, reference, row, col);
                     if (type === 'dataTable') {
                         formula_is_data_table = true;
@@ -1081,7 +1085,7 @@ function parse_worksheet_core(
                         else assert_safe_xlsx_formula_text(formula_text);
                         collect_formula_dependencies(
                             budget, formula_text, row, col, sheet_index, sheet_names,
-                            formula_dependencies, three_d_formula_dependencies, formula_cache,
+                            formula_dependencies, three_d_formula_dependencies, formula_cache, names, shared_text,
                         );
                         for (const reference of structured_formula_references(formula_text)) {
                             const source_sheet_index = reference.sheetName === undefined
@@ -1340,6 +1344,7 @@ function col_letter_to_index(letters: string): number {
  * both paths (mirrors `open_workbook` on the .xls side).
  */
 interface OpenedXlsxWorkbook {
+    names?: DefinedNameCollector;
     zip: ZipPackage;
     present_entries: ResolvedWorksheet[];
     sst: ParsedXlsxString[];
@@ -1359,8 +1364,9 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
     }
 
     // Parse workbook structure
-    const workbook_xml = get_entry_text(zip, '/xl/workbook.xml');
-    if (!workbook_xml) throw new Error('No workbook data found in .xlsx file');
+    const workbook_bytes = get_entry_bytes(zip, '/xl/workbook.xml');
+    if (!workbook_bytes?.length) throw new Error('No workbook data found in .xlsx file');
+    const workbook_xml = utf8_text(workbook_bytes);
 
     const { sheets: sheet_entries, datemode } = parse_workbook_xml(workbook_xml);
     assert_safe_sheet_count(sheet_entries.length);
@@ -1381,7 +1387,11 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
 
     const budget = create_workbook_budget();
 
-    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget };
+    const names = workbook_xml.includes('definedName')
+        ? defined_name_collector(workbook_bytes, sheet_entries.map(s => s.name),
+            present_entries.map(s => s.entry.name))
+        : undefined;
+    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names };
 }
 
 /** Read and parse one worksheet's own `.rels` part (hyperlink targets live
@@ -1395,7 +1405,7 @@ function worksheet_rels(
 }
 
 export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookData; warnings: string[] }> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names } =
         open_xlsx_workbook(buffer);
 
     // Parse each worksheet
@@ -1423,7 +1433,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, names,
         );
         workings.push(working);
 
@@ -1458,9 +1468,8 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
 
     prune_optional_formula_dependencies(budget, workings.map(w => w.three_d_formula_dependencies),
         workings.map(w => w.formula_cache.onEdit));
-    for (const sheet of sheets) {
-        finish_formula_cache(budget, sheet);
-    }
+    for (const sheet of sheets) finish_formula_cache(budget, sheet);
+    if (names && sheets.length) (sheets[0].formulaCache ??= { onEdit: [], outputs: [] }).names = names.graph;
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
 }
 
@@ -1484,7 +1493,7 @@ function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | Streami
  * directly, eliminating the transient 2x representation peak (Task A7).
  */
 export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<StreamingWorkbook> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names } =
         open_xlsx_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
@@ -1514,7 +1523,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, names,
         );
         has_formatting ||= working_has_formatting([working]);
         three_d.push(working.three_d_formula_dependencies);
@@ -1538,8 +1547,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     }
 
     prune_optional_formula_dependencies(budget, three_d, on_edit);
-    for (const sheet of sheets) {
-        finish_formula_cache(budget, sheet);
-    }
+    for (const sheet of sheets) finish_formula_cache(budget, sheet);
+    if (names && sheets.length) (sheets[0].formulaCache ??= { onEdit: [], outputs: [] }).names = names.graph;
     return { sheets, hasFormatting: has_formatting, warnings: [] };
 }

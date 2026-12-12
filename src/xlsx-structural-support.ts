@@ -26,6 +26,11 @@
  * shift a structure it does not understand.
  */
 
+import {
+    SPREADSHEETML_NS, STRICT_SPREADSHEETML_NS, child_namespace, is_spreadsheetml,
+    qname_prefix, workbook_defined_name_elements,
+} from './ooxml-spreadsheetml';
+export { workbook_defined_name_elements } from './ooxml-spreadsheetml';
 import { OoxmlRefusalError, type OoxmlRefusalCode } from './ooxml-refusal';
 import { get_attr, decode_xml, namespace_declarations } from './ooxml-xml';
 import {
@@ -361,8 +366,6 @@ const KNOWN_EXTENSIONS: ReadonlyMap<string, string> = new Map([
 // Relationship inventory
 // ---------------------------------------------------------------------------
 
-const SPREADSHEETML_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
-const STRICT_SPREADSHEETML_NS = 'http://purl.oclc.org/ooxml/spreadsheetml/main';
 const MARKUP_COMPATIBILITY_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
 const OFFICE_DOCUMENT_RELATIONSHIP_BASES = [
     'http://schemas.openxmlformats.org/officeDocument/2006/relationships/',
@@ -869,32 +872,6 @@ function relationships_of(zip: ZipPackage, part: string): PartRelationship[] {
 
 function local_name(qname: string): string {
     return qname.slice(qname.lastIndexOf(':') + 1);
-}
-
-function qname_prefix(qname: string): string {
-    const colon = qname.indexOf(':');
-    return colon === -1 ? '' : qname.slice(0, colon);
-}
-
-function is_spreadsheetml(namespace: string): boolean {
-    return namespace === SPREADSHEETML_NS || namespace === STRICT_SPREADSHEETML_NS;
-}
-
-/** A direct worksheet child's namespace, from its own or the root's declarations.
- *  The root's are lexed once by the caller: re-reading the root tag for every
- *  child was quadratic in a crafted root's length times its child count. */
-function child_namespace(
-    child_qname: string,
-    child_open: string,
-    root_qname: string,
-    root_declarations: ReadonlyMap<string, string | null>,
-): string {
-    const prefix = qname_prefix(child_qname);
-    const attribute = prefix === '' ? 'xmlns' : `xmlns:${prefix}`;
-    const declared = get_attr(child_open, attribute) ?? root_declarations.get(prefix) ?? null;
-    if (declared !== null) return declared;
-    // Matches the cell writer: an undeclared, unprefixed worksheet is SpreadsheetML.
-    return prefix === '' && qname_prefix(root_qname) === '' ? SPREADSHEETML_NS : '';
 }
 
 /** Every live start tag in `[from, to)`, by byte offsets. */
@@ -1474,27 +1451,6 @@ interface DefinedName {
 function defined_names(zip: ZipPackage): DefinedName[] {
     const raw = read_bytes(zip, 'xl/workbook.xml');
     return raw === null ? [] : workbook_defined_names(raw);
-}
-
-/**
- * The workbook's own SpreadsheetML `<definedName>` elements: those of the
- * first `<definedNames>` child of `<workbook>` in SpreadsheetML's namespace.
- * A section inside an extension or alternate content, or another
- * vocabulary's element of the same name (kept for an `mc:Ignorable`
- * prefix, say), is not one Excel reads as the workbook's names.
- */
-export function workbook_defined_name_elements(raw: Uint8Array): QualifiedElementSpan[] {
-    const root = find_first_element_by_local_name(raw, 'workbook');
-    if (root === null) return [];
-    const root_open = opening_tag_text(raw, root.element);
-    const root_declarations = namespace_declarations(root_open);
-    const section = direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames'
-        && is_spreadsheetml(child_namespace(child.name, opening_tag_text(raw, child.element), root.name, root_declarations)));
-    if (section === undefined) return [];
-    const section_open = opening_tag_text(raw, section.element);
-    const section_declarations = new Map([...root_declarations, ...namespace_declarations(section_open)]);
-    return children_named(raw, section.element, 'definedName').filter((child) => is_spreadsheetml(
-        child_namespace(child.name, opening_tag_text(raw, child.element), section.name, section_declarations)));
 }
 
 /** The defined names in workbook XML, as the structural scan reads them. */
