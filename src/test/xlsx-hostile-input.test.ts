@@ -846,6 +846,26 @@ describe('parts not encoded as UTF-8', () => {
             }
         });
 
+        it('follows the cell a reader keeps and the content markup compatibility says to read', () => {
+            const MC = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:v" mc:Ignorable="v"';
+            const follower = '<c r="E1"><v>20</v></c>';
+            for (const [label, body] of [
+                ['inside a wrapper mc:ProcessContent names',
+                    `<row r="1">${cell('A1', 10)}<c r="D1" ${MC} mc:ProcessContent="v:wrap"><v:wrap><f t="array" ref="D1:E1">A1*{1,2}</f></v:wrap><v>10</v></c>${follower}</row>`],
+                ['after nested ignorable wrappers',
+                    `<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><v:wrap><v:wrap>x</v:wrap><f>A1+9</f></v:wrap><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}</row>`],
+                ['in the last of two cells at the anchor',
+                    `<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:D1">A1</f><v>10</v></c></row>`
+                    + `<row r="1"><c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}</row>`],
+            ] as const) {
+                expect(edit_a1(sheet(body)), label).not.toContain('<v>20</v>');
+            }
+            // An ignorable wrapper nothing says to read stays ignored.
+            const ignored = edit_a1(sheet(`<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><f>A1*2</f><v>20</v>`
+                + '<v:wrap><f t="array" ref="D1:E1"/></v:wrap></c><c r="E1"><v>42</v></c></row>'));
+            expect(ignored).toContain('<c r="E1"><v>42</v></c>');
+        });
+
         it('keeps the owned range when a stray tag names another one from the same anchor', () => {
             const out = edit_a1(sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>`
                 + '<c r="E1"><v>20</v></c><c r="F1"><v>42</v></c></row>',

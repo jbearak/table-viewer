@@ -1949,6 +1949,8 @@ interface FormulaCacheRewrite {
  */
 function owned_grouped_ranges(
     xml: Uint8Array,
+    worksheet: Span,
+    worksheet_namespace: FormulaNamespaceState,
     sheet_data: Span,
     sheet_data_namespace: FormulaNamespaceState,
     candidates: readonly GroupedRange[],
@@ -1961,36 +1963,162 @@ function owned_grouped_ranges(
         list.push(range);
         by_anchor.set(key, list);
     }
-    const owned: GroupedRange[] = [];
+    const inherited = [
+        ...process_content_names(xml, worksheet, worksheet_namespace),
+        ...process_content_names(xml, sheet_data, sheet_data_namespace),
+    ];
+    // The last cell at an address is the one a reader keeps, so each
+    // anchor's formula is the last one seen.
+    const formulas = new Map<string, { kind: string | null; ref: string | null } | null>();
     let owner_start = -1;
     let owner_namespace: FormulaNamespaceState | undefined;
+    let owner_process: string[] = [];
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         on_cell: (row, col, cell, owner) => {
-            const ranges = by_anchor.get(`${row}:${col}`);
-            if (ranges === undefined) return;
+            const key = `${row}:${col}`;
+            if (!by_anchor.has(key)) return;
             if (owner.start !== owner_start) {
                 owner_start = owner.start;
                 owner_namespace = extend_formula_namespace_state(xml, owner, sheet_data_namespace);
+                owner_process = process_content_names(xml, owner, owner_namespace);
             }
             const cell_namespace = extend_formula_namespace_state(xml, cell, owner_namespace);
-            const formula = direct_spreadsheet_child(xml, cell, cell_namespace, 'f')?.element;
-            if (formula === undefined) return;
-            const kind = get_tag_attr(xml, formula.start, formula.inner_start, 't');
-            const ref = get_tag_attr(xml, formula.start, formula.inner_start, 'ref')?.match(CELL_RANGE_RE);
-            if (!ref) return;
-            const start_col = letter_to_index(upper_letters(ref[1]));
-            const start_row = Number(ref[2]) - 1;
-            const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
-            const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
-            for (const range of ranges) {
-                if (range.kind === kind && range.start_row === start_row && range.start_col === start_col
-                    && range.end_row === end_row && range.end_col === end_col) owned.push(range);
-            }
-            // Each anchor is settled by its first cell.
-            by_anchor.delete(`${row}:${col}`);
+            const formula = effective_cell_formula(
+                xml,
+                cell,
+                cell_namespace,
+                [...inherited, ...owner_process, ...process_content_names(xml, cell, cell_namespace)],
+                0,
+            );
+            formulas.set(key, formula === undefined ? null : {
+                kind: get_tag_attr(xml, formula.start, formula.inner_start, 't'),
+                ref: get_tag_attr(xml, formula.start, formula.inner_start, 'ref'),
+            });
         },
     });
+    const owned: GroupedRange[] = [];
+    for (const [key, ranges] of by_anchor) {
+        const formula = formulas.get(key);
+        const ref = formula?.ref?.match(CELL_RANGE_RE);
+        if (!formula || !ref) continue;
+        const start_col = letter_to_index(upper_letters(ref[1]));
+        const start_row = Number(ref[2]) - 1;
+        const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
+        const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
+        for (const range of ranges) {
+            if (range.kind === formula.kind && range.start_row === start_row && range.start_col === start_col
+                && range.end_row === end_row && range.end_col === end_col) owned.push(range);
+        }
+    }
     return owned;
+}
+
+/**
+ * The elements an `mc:ProcessContent` on this element names, as
+ * `namespace|local` (`local` may be `*`), so their content is read as if
+ * they weren't there.
+ */
+function process_content_names(xml: Uint8Array, element: Span, state: FormulaNamespaceState): string[] {
+    const open = opening_tag_text(xml, element);
+    if (!open.includes('ProcessContent')) return [];
+    const out: string[] = [];
+    for (const match of open.matchAll(/[\s]([^\s=:/>]+):ProcessContent\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        if (state.bindings.get(match[1]) !== MARKUP_COMPATIBILITY_NS) continue;
+        for (const qname of (match[2] ?? match[3] ?? '').trim().split(/\s+/)) {
+            const colon = qname.indexOf(':');
+            if (colon <= 0) continue;
+            const namespace = state.bindings.get(qname.slice(0, colon));
+            if (namespace !== undefined) out.push(`${namespace}|${qname.slice(colon + 1)}`);
+        }
+    }
+    return out;
+}
+
+/** How deep `mc:ProcessContent` wrappers are followed inside a cell. */
+const MAX_PROCESS_CONTENT_DEPTH = 16;
+
+/**
+ * A cell's effective SpreadsheetML `<f>`: a child of the cell, or of an
+ * element an in-scope `mc:ProcessContent` names (whose content stands in its
+ * place). Any other element, an ignorable vendor one included, is skipped
+ * whole, so no `<f>` inside it is taken for the cell's.
+ */
+function effective_cell_formula(
+    xml: Uint8Array,
+    parent: Span,
+    parent_namespace: FormulaNamespaceState,
+    process_content: readonly string[],
+    depth: number,
+): Span | undefined {
+    const children = element_children(xml, parent);
+    if (children === undefined) return undefined;
+    for (const child of children) {
+        const state = extend_formula_namespace_state(xml, child.element, parent_namespace);
+        const namespace = element_namespace_from_state(child, state);
+        const local = child.name.slice(child.name.lastIndexOf(':') + 1);
+        if (local === 'f' && is_spreadsheetml_namespace(namespace)) return child.element;
+        if (depth >= MAX_PROCESS_CONTENT_DEPTH) continue;
+        if (!process_content.includes(`${namespace}|${local}`) && !process_content.includes(`${namespace}|*`)) continue;
+        const found = effective_cell_formula(
+            xml,
+            child.element,
+            state,
+            [...process_content, ...process_content_names(xml, child.element, state)],
+            depth + 1,
+        );
+        if (found !== undefined) return found;
+    }
+    return undefined;
+}
+
+/**
+ * An element's children, pairing every tag on a stack, so a nested element
+ * of the same name never ends its parent early. Undefined when the tags
+ * don't pair.
+ */
+function element_children(xml: Uint8Array, parent: Span): QualifiedElementSpan[] | undefined {
+    if (parent.inner_start >= parent.inner_end) return [];
+    const ranges = ignorable_ranges(xml, parent.inner_start, parent.inner_end);
+    const children: QualifiedElementSpan[] = [];
+    const stack: string[] = [];
+    let child: { name: string; start: number; inner_start: number } | undefined;
+    let position = parent.inner_start;
+    while (position < parent.inner_end) {
+        const at = indexOf_live(xml, '<', position, ranges, parent.inner_end);
+        if (at === -1) break;
+        const first = xml[at + 1];
+        if (first === 0x21 || first === 0x3f) {
+            position = at + 1;
+            continue;
+        }
+        if (first === 0x2f) {
+            const tag_end = find_tag_end(xml, at + 2, parent.inner_end);
+            if (tag_end === -1) return undefined;
+            const name = utf8_text(xml, at + 2, tag_end).trim();
+            if (stack.pop() !== name) return undefined;
+            if (stack.length === 0 && child !== undefined) {
+                children.push({ name: child.name, element: { start: child.start, inner_start: child.inner_start, inner_end: at, end: tag_end + 1 } });
+                child = undefined;
+            }
+            position = tag_end + 1;
+            continue;
+        }
+        let name_end = at + 1;
+        while (name_end < parent.inner_end && !is_tag_boundary(xml[name_end])) name_end += 1;
+        const tag_end = find_tag_end(xml, name_end, parent.inner_end);
+        if (tag_end === -1) return undefined;
+        const name = utf8_text(xml, at + 1, name_end);
+        position = tag_end + 1;
+        if (is_self_closing(xml, at, tag_end)) {
+            if (stack.length === 0) {
+                children.push({ name, element: { start: at, inner_start: tag_end + 1, inner_end: tag_end + 1, end: tag_end + 1 } });
+            }
+            continue;
+        }
+        if (stack.length === 0) child = { name, start: at, inner_start: tag_end + 1 };
+        stack.push(name);
+    }
+    return stack.length === 0 ? children : undefined;
 }
 
 /** Two-pass cache rewrite: one output buffer and O(group index + update map) heap. */
@@ -2018,6 +2146,8 @@ function prepare_formula_cache_rewrite(
     if (wanted.size === 0) return unchanged;
     const selected_groups = owned_grouped_ranges(
         xml,
+        worksheet.element,
+        worksheet_namespace,
         sheet_data,
         sheet_data_namespace,
         grouped_ranges.filter((range) =>
