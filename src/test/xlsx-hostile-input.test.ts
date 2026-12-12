@@ -857,6 +857,9 @@ describe('parts not encoded as UTF-8', () => {
                 ['inside seventeen nested wrappers, named with an escaped colon',
                     `<row r="1">${cell('A1', 10)}<c r="D1" ${MC} mc:ProcessContent="v&#58;wrap">${'<v:wrap>'.repeat(17)}`
                     + `<f t="array" ref="D1:E1">A1*{1,2}</f>${'</v:wrap>'.repeat(17)}<v>10</v></c>${follower}</row>`],
+                ['beside a copy of the anchor cell inside ignored markup later in the row',
+                    `<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}`
+                    + `<v:ignored ${MC}><c r="D1"/></v:ignored></row>`],
                 ['in the last of two cells at the anchor',
                     `<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:D1">A1</f><v>10</v></c></row>`
                     + `<row r="1"><c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}</row>`],
@@ -867,6 +870,15 @@ describe('parts not encoded as UTF-8', () => {
             const ignored = edit_a1(sheet(`<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><f>A1*2</f><v>20</v>`
                 + '<v:wrap><f t="array" ref="D1:E1"/></v:wrap></c><c r="E1"><v>42</v></c></row>'));
             expect(ignored).toContain('<c r="E1"><v>42</v></c>');
+        });
+
+        it('reads thousands of formula tags in one anchor cell in linear time', () => {
+            const MC = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:v" mc:Ignorable="v"';
+            const raw = sheet(`<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><v:wrap>${'<f t="array" ref="D1:E1">A1*{1,2}</f>'.repeat(4_000)}</v:wrap>`
+                + '<v>10</v></c><c r="E1"><v>20</v></c></row>');
+            const started = performance.now();
+            expect(edit_a1(raw)).not.toContain('<v>20</v>');
+            expect(performance.now() - started).toBeLessThan(1_500);
         });
 
         it('keeps the owned range when a stray tag names another one from the same anchor', () => {

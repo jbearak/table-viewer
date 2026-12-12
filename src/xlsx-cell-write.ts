@@ -1935,10 +1935,10 @@ interface FormulaCacheRewrite {
 }
 
 /**
- * The grouped ranges that a cell of `<sheetData>` owns: the range's anchor
- * cell's formula has the same kind and the same range. That formula is the
- * cell's own SpreadsheetML `<f>` child when it has one; otherwise any live
- * `<f>` inside the cell counts, as it always has.
+ * The grouped ranges that a cell of `<sheetData>` owns: a cell at the range's
+ * anchor has a formula of the same kind and the same range. That formula is
+ * the cell's own SpreadsheetML `<f>` child when it has one; otherwise any
+ * live `<f>` inside the cell counts, as it always has.
  *
  * Clearing a range's caches empties every cell in it, and an array's
  * followers look exactly like plain values. A `<f t="array" ref>` found
@@ -1955,66 +1955,62 @@ function owned_grouped_ranges(
     candidates: readonly GroupedRange[],
 ): GroupedRange[] {
     if (candidates.length === 0) return [];
-    const by_anchor = new Map<string, GroupedRange[]>();
+    const range_key = (kind: string | null, start_row: number, start_col: number, end_row: number, end_col: number) =>
+        `${kind}:${start_row}:${start_col}:${end_row}:${end_col}`;
+    const anchors = new Set(candidates.map((range) => `${range.start_row}:${range.start_col}`));
+    const by_range = new Map<string, GroupedRange[]>();
     for (const range of candidates) {
-        const key = `${range.start_row}:${range.start_col}`;
-        const list = by_anchor.get(key) ?? [];
+        const key = range_key(range.kind, range.start_row, range.start_col, range.end_row, range.end_col);
+        const list = by_range.get(key) ?? [];
         list.push(range);
-        by_anchor.set(key, list);
+        by_range.set(key, list);
     }
-    // The last cell at an address is the one a reader keeps, so each
-    // anchor's formulas are the last cell's.
-    const formulas = new Map<string, readonly { kind: string | null; ref: string | null }[]>();
+    const owned = new Set<GroupedRange>();
+    // Any cell at the anchor that owns the range confirms it: the reader
+    // may keep either of two cells at one address, and a cell inside some
+    // ignored wrapper must not hide the real one.
+    const own = (row: number, col: number, kind: string | null, ref_text: string | null) => {
+        const ref = ref_text?.match(CELL_RANGE_RE);
+        if (!ref) return;
+        const start_col = letter_to_index(upper_letters(ref[1]));
+        const start_row = Number(ref[2]) - 1;
+        if (start_row !== row || start_col !== col) return;
+        const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
+        const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
+        for (const range of by_range.get(range_key(kind, start_row, start_col, end_row, end_col)) ?? []) owned.add(range);
+    };
     let owner_start = -1;
     let owner_namespace: FormulaNamespaceState | undefined;
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         on_cell: (row, col, cell, owner) => {
-            const key = `${row}:${col}`;
-            if (!by_anchor.has(key)) return;
+            if (!anchors.has(`${row}:${col}`)) return;
             if (owner.start !== owner_start) {
                 owner_start = owner.start;
                 owner_namespace = extend_formula_namespace_state(xml, owner, sheet_data_namespace);
             }
             const cell_namespace = extend_formula_namespace_state(xml, cell, owner_namespace);
-            const attributes = (start: number, end: number) => ({
-                kind: get_tag_attr(xml, start, end, 't'),
-                ref: get_tag_attr(xml, start, end, 'ref'),
-            });
             // The cell's own SpreadsheetML `<f>` child, when it has one, is
             // its formula, whatever else the cell holds.
-            const own = element_children(xml, cell)?.find((child) =>
+            const own_formula = element_children(xml, cell)?.find((child) =>
                 child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
                 && is_spreadsheetml_namespace(element_namespace_from_state(
                     child,
                     extend_formula_namespace_state(xml, child.element, cell_namespace),
                 )));
-            if (own !== undefined) {
-                formulas.set(key, [attributes(own.element.start, own.element.inner_start)]);
+            if (own_formula !== undefined) {
+                const { start, inner_start } = own_formula.element;
+                own(row, col, get_tag_attr(xml, start, inner_start, 't'), get_tag_attr(xml, start, inner_start, 'ref'));
                 return;
             }
             // Otherwise (a formula inside a wrapper markup compatibility
             // reads through, say) any live `<f>` in the cell, as before.
             const ignorable = ignorable_ranges(xml, cell.inner_start, cell.inner_end);
-            formulas.set(key, [...live_tags(xml, 'f', cell.inner_start, cell.inner_end, ignorable)]
-                .map((tag) => attributes(tag.start, tag.end)));
+            for (const tag of live_tags(xml, 'f', cell.inner_start, cell.inner_end, ignorable)) {
+                own(row, col, get_tag_attr(xml, tag.start, tag.end, 't'), get_tag_attr(xml, tag.start, tag.end, 'ref'));
+            }
         },
     });
-    const owned: GroupedRange[] = [];
-    for (const [key, ranges] of by_anchor) {
-        for (const formula of formulas.get(key) ?? []) {
-            const ref = formula.ref?.match(CELL_RANGE_RE);
-            if (!ref) continue;
-            const start_col = letter_to_index(upper_letters(ref[1]));
-            const start_row = Number(ref[2]) - 1;
-            const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
-            const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
-            for (const range of ranges) {
-                if (range.kind === formula.kind && range.start_row === start_row && range.start_col === start_col
-                    && range.end_row === end_row && range.end_col === end_col && !owned.includes(range)) owned.push(range);
-            }
-        }
-    }
-    return owned;
+    return candidates.filter((range) => owned.has(range));
 }
 
 /**
