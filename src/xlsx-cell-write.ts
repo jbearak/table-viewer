@@ -1966,6 +1966,7 @@ function owned_grouped_ranges(
         by_range.set(key, list);
     }
     const owned = new Set<GroupedRange>();
+    const confirmed = new Set<string>();
     // Any cell at the anchor that owns the range confirms it: the reader
     // may keep either of two cells at one address, and a cell inside some
     // ignored wrapper must not hide the real one.
@@ -1977,7 +1978,11 @@ function owned_grouped_ranges(
         if (start_row !== row || start_col !== col) return;
         const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
         const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
-        for (const range of by_range.get(range_key(kind, start_row, start_col, end_row, end_col)) ?? []) owned.add(range);
+        // Each range is confirmed once, however many tags repeat it.
+        const key = range_key(kind, start_row, start_col, end_row, end_col);
+        if (confirmed.has(key)) return;
+        confirmed.add(key);
+        for (const range of by_range.get(key) ?? []) owned.add(range);
     };
     let owner_start = -1;
     let owner_namespace: FormulaNamespaceState | undefined;
