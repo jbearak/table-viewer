@@ -1086,7 +1086,7 @@ function second_corner_at(
     );
     if (
         axis === undefined
-        || identifier_character(formula[axis.end])
+        || identifier_continues_at(formula, axis.end)
         || formula[axis.end] === '$'
     ) return undefined;
     return {
@@ -2010,11 +2010,11 @@ export function workbook_a1_formula_references(
     });
 }
 
-/** Normalize the two corners without losing whole-row or whole-column extents. */
+/** Normalize a direct reference without losing whole-row or whole-column extents. */
 export function workbook_range_reference(
     token: FormulaReferenceToken, sourceSheetIndex: number,
 ): WorkbookA1FormulaReference {
-    const [a, b] = token.corners;
+    const [a, b = a] = token.corners;
     return {
         sourceSheetIndex,
         firstRow: a.row && b.row ? Math.min(a.row.value, b.row.value) - 1 : 0,
@@ -2022,6 +2022,61 @@ export function workbook_range_reference(
         firstColumn: a.column && b.column ? Math.min(a.column.value, b.column.value) - 1 : 0,
         lastColumn: a.column && b.column ? Math.max(a.column.value, b.column.value) - 1 : MAX_COLUMN - 1,
     };
+}
+
+/**
+ * SUMIF and AVERAGEIF read from the top left of the third argument over
+ * the shape of the first. Match whole arguments against the existing token
+ * spans. Walking all calls together avoids rescanning nested expressions.
+ * An unresolved operand leaves the owner dependent on any workbook edit.
+ */
+export function resized_formula_references(
+    formula: string, calls: readonly number[], tokens: readonly FormulaReferenceToken[],
+    sheet_index: number, sheet_names: readonly string[],
+): WorkbookA1FormulaReference[] | undefined {
+    const by_start = new Map(tokens.map(token => [token.start, token]));
+    const argument = (separator: number, end: number) => {
+        const token = by_start.get(past_space(formula, separator + 1));
+        if (!token || past_space(formula, token.end) !== end) return undefined;
+        const sheet = token.sheetName === undefined ? sheet_index : find_sheet_index(sheet_names, token.sheetName);
+        return sheet < 0 ? undefined : workbook_range_reference(token, sheet);
+    };
+    const ranges: WorkbookA1FormulaReference[] = [];
+    // Record delimiters only at the call's own depth. Other parentheses
+    // and array constants shield their commas from the enclosing call.
+    const frames: (number[] | undefined)[] = [];
+    let next = 0;
+    for (let i = calls[0]; i < formula.length; i++) {
+        const span = opaque_span_end_at(formula, i);
+        if (span !== undefined) {
+            i = span - 1;
+            continue;
+        }
+        const char = formula[i];
+        if (char === '(' || char === '{') {
+            if (i === calls[next]) {
+                frames.push([i]);
+                next++;
+            } else frames.push(undefined);
+        } else if (char === ',' || char === ';') {
+            frames.at(-1)?.push(i);
+        } else if (char === ')' || char === '}') {
+            const args = frames.pop();
+            if (!args) continue;
+            if (args.length !== 2 && args.length !== 3) return undefined;
+            const criteria = argument(args[0], args[1]);
+            if (!criteria) return undefined;
+            if (args.length === 2) continue; // The criteria range supplies the values too.
+            const values = argument(args[2], i);
+            if (!values) return undefined;
+            ranges.push({
+                ...values,
+                lastRow: Math.min(MAX_ROW - 1, values.firstRow + criteria.lastRow - criteria.firstRow),
+                lastColumn: Math.min(MAX_COLUMN - 1, values.firstColumn + criteria.lastColumn - criteria.firstColumn),
+            });
+        }
+    }
+    return next === calls.length && !frames.some(Boolean) ? ranges : undefined;
 }
 
 /** Recognize a real sheet span without expanding it across workbook tabs. */

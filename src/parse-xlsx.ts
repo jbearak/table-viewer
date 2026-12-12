@@ -100,7 +100,7 @@ import {
 import type { WorksheetHyperlinkRange } from './data-source/interface';
 import { MergeIndex } from './webview/merge-index';
 import { sheet_name_key } from './sheet-name-key';
-import { charge_shared_formula_expansion } from './shared-formula-budget';
+import { assert_safe_shared_translation, charge_shared_formula_expansion } from './shared-formula-budget';
 
 // --- ZIP / Entry Access ---
 
@@ -935,6 +935,7 @@ function parse_worksheet_core(
                 let rawType: CellData['rawType'];
                 let richText: RichText | undefined;
                 let effective_formula: string | undefined;
+                let translated_master: string | undefined;
                 let data_table_inputs: string[] = [];
                 let formula_is_data_table = false;
                 let formula_result_pending = false;
@@ -963,6 +964,7 @@ function parse_worksheet_core(
                             ? undefined
                             : shared_formulas.get(shared_index);
                         if (master) {
+                            translated_master = master.text;
                             effective_formula = '=' + translate_a1_formula(
                                 master.text,
                                 row - master.row,
@@ -1075,7 +1077,8 @@ function parse_worksheet_core(
                         ...(effective_formula === undefined ? [] : [effective_formula]),
                         ...data_table_inputs,
                     ]) {
-                        assert_safe_xlsx_formula_text(formula_text);
+                        if (translated_master !== undefined) assert_safe_shared_translation(formula_text, translated_master);
+                        else assert_safe_xlsx_formula_text(formula_text);
                         collect_formula_dependencies(
                             budget, formula_text, row, col, sheet_index, sheet_names,
                             formula_dependencies, three_d_formula_dependencies, formula_cache,

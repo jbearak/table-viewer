@@ -417,7 +417,8 @@ export function prospective_formula_request(inputs: ProspectiveFormulaInputs): P
 }
 
 /** The formula-dependency facts of a worksheet, as snapshot metadata carries them. */
-export type FormulaDependencySheet = Pick<SheetMeta, 'formulaDependencies' | 'structuredFormulaReferences'>;
+export type FormulaDependencySheet = Pick<SheetMeta,
+    'formulaDependencies' | 'formulaCache' | 'structuredFormulaReferences'>;
 
 /**
  * Source formulas whose references name a worksheet with a live layout
@@ -438,9 +439,11 @@ export function layout_affected_formula_cells(
         cells.set(`${sheetIndex}:${row}:${column}`, { sheetIndex, row, column });
     };
     sheets.forEach((sheet, sheetIndex) => {
-        const dependencies = sheet.formulaDependencies ?? [];
-        for (let offset = 0; offset + 6 < dependencies.length; offset += 7) {
-            if (changed(dependencies[offset + 2])) add(sheetIndex, dependencies[offset], dependencies[offset + 1]);
+        for (const dependencies of [sheet.formulaDependencies, sheet.formulaCache?.ranges]) {
+            if (!dependencies) continue;
+            for (let offset = 0; offset + 6 < dependencies.length; offset += 7) {
+                if (changed(dependencies[offset + 2])) add(sheetIndex, dependencies[offset], dependencies[offset + 1]);
+            }
         }
         const structured = sheet.structuredFormulaReferences?.references ?? [];
         for (let offset = 0; offset + 4 < structured.length; offset += 5) {

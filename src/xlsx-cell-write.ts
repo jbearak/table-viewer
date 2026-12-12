@@ -63,6 +63,7 @@ import {
     type WorkbookBudget,
 } from './spreadsheet-safety';
 import {
+    assert_safe_shared_translation,
     charge_shared_formula_expansion,
     shared_formula_expansion,
 } from './shared-formula-budget';
@@ -2273,11 +2274,13 @@ function worksheet_formula_state(
     for (const formula of formulas) {
         collect_formula_output(formulaCache, formula.type, formula.reference, formula.row, formula.col);
         let effective: string | undefined;
+        let translated_master: string | undefined;
         if (formula.type === 'shared' && formula.reference === null) {
             const master = formula.sharedIndex === null
                 ? undefined
                 : shared_masters.get(formula.sharedIndex);
             if (master) {
+                translated_master = master.text;
                 effective = '=' + translate_a1_formula(
                     master.text,
                     formula.row - master.row,
@@ -2291,7 +2294,8 @@ function worksheet_formula_state(
             ...(effective === undefined ? [] : [effective]),
             ...formula.dataTableInputs,
         ]) {
-            assert_safe_xlsx_formula_text(formula_text);
+            if (translated_master !== undefined) assert_safe_shared_translation(formula_text, translated_master);
+            else assert_safe_xlsx_formula_text(formula_text);
             collect_formula_dependencies(
                 formula_budget, formula_text, formula.row, formula.col, sheet_index, sheet_names,
                 dependencies, three_d, formulaCache,

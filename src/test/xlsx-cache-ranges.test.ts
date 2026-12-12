@@ -4,7 +4,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { compile_workbook_formula_graph } from '../formula-dependencies';
 import { parse_xlsx } from '../parse-xlsx';
-import { create_workbook_budget, MAX_WORKBOOK_FORMULA_RANGES } from '../spreadsheet-safety';
+import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
+import { formula_display, layout_affected_formula_cells, webview_formula_workbook } from '../webview/formula-anchor-model';
+import { delete_rows } from '../webview/pending-row-store';
+import { create_workbook_budget, MAX_WORKBOOK_FORMULA_RANGES, MAX_XLSX_FORMULA_CHARACTERS } from '../spreadsheet-safety';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
 import * as formulas from '../xlsx-formula';
 import type { FormulaCacheDependencies } from '../xlsx-formula-cache';
@@ -78,13 +81,66 @@ describe('range operators in formula cache dependencies', () => {
     it.each([
         '=SUMIF(A1:A10,">1",B1)',
         '=IF(1,_xlfn.AVERAGEIF (A1:A10,">1",B1),0)',
-        '=COUNTIFS(A1:A10,">1",B1,"<5")',
-        '=SUMIF(A1:A10,">1",INDEX(B:B,1))',
-    ])('covers resized or indirect reads beyond B1 in %s', formula => {
+        '=SUMIF(A10 : $A1,IF(C1,"x,y","z"), B$1 : B2 )',
+    ])('resizes the third argument only as far as the criteria in %s', formula => {
         const sheet = collect(formula);
-        expect(sheet.formulaCache.onEdit).toEqual([0, 5]);
+        expect(sheet.formulaCache.onEdit).toEqual([]);
+        expect(sheet.formulaCache.ranges?.slice(-7)).toEqual([0, 5, 0, 0, 1, 9, 1]);
         const graph = compile_workbook_formula_graph([sheet]);
-        expect(graph.invalidatedBy([{ sheetIndex: 0, row: 6, column: 1 }]).forSheet(0).has(0, 5)).toBe(true);
+        const hit = (row: number, column: number) => graph.invalidatedBy([{ sheetIndex: 0, row, column }]).size;
+        expect([hit(6, 1), hit(9, 1), hit(10, 1), hit(6, 2)]).toEqual([1, 1, 0, 0]);
+    });
+
+    it('resolves nested conditional calls in one pass with separate cross-sheet rectangles', () => {
+        const formula = "=SUMIF(A1:B3,AVERAGEIF(Q1!A1:A4,{1,2},S!B2),'L''été ΟΣ'!C5)";
+        const sheet = collect(formula);
+        expect(sheet.formulaCache.onEdit).toEqual([]);
+        const graph = compile_workbook_formula_graph([sheet, {}, {}, {}, {}]);
+        const hit = (sheetIndex: number, row: number, column: number) =>
+            graph.invalidatedBy([{ sheetIndex, row, column }]).size;
+        expect([hit(4, 4, 1), hit(4, 5, 1), hit(2, 6, 3), hit(2, 7, 3), hit(2, 6, 4)]).toEqual([1, 0, 1, 0, 0]);
+    });
+
+    it.each(['=COUNTIFS(A1:A10,">1",B1,"<5")', '=COUNTIF(A1:A10,1)', '=SUMIFS(B1,A1:A10,1)',
+        '=AVERAGEIFS(B1,A1:A10,1)', '=SUMIF(A1:A10,1)', '=AVERAGEIF(A1:A10,1,B1:B10)'])(
+        'needs no additional dependency for %s', formula => {
+            expect(collect(formula).formulaCache).toEqual({ onEdit: [], outputs: [] });
+        });
+
+    it.each(['=SUMIF(A1:A10,1,INDEX(B:B,1))', '=AVERAGEIF(Units,1,B1)', '=SUMIF(A1,1,Totals)',
+        '=SUMIF(A1:A10,1,OFFSET(B1,0,0))', '=SUMIF(A1:A10,1,Missing!B1)'])('falls back for an unresolved range in %s', formula => {
+        expect(collect(formula).formulaCache.onEdit).toEqual([0, 5]);
+    });
+
+    it('tokenizes nested conditional ranges once and charges the resized rectangle once', () => {
+        const lex = vi.spyOn(formulas, 'formula_reference_tokens');
+        const budget = create_workbook_budget();
+        const formula = '=' + 'SUMIF(A1:A3,'.repeat(400) + '1' + ',B1)'.repeat(400);
+        expect(collect(formula, budget).formulaCache.ranges).toEqual([0, 5, 0, 0, 1, 2, 1]);
+        expect(lex).toHaveBeenCalledTimes(1);
+        expect(budget.collected_supplemental_ranges).toBe(1);
+        budget.collected_supplemental_ranges = MAX_WORKBOOK_FORMULA_RANGES;
+        expect(collect(formula, budget).formulaCache).toEqual({ onEdit: [0, 5], outputs: [] });
+    });
+
+    it('does not split a non-BMP name into an apparent column and a suffix', () => {
+        const formula = '=SUM(FOO : B𠀋)';
+        expect(collect(formula).formulaCache).toEqual({ onEdit: [0, 5], outputs: [] });
+        expect(formulas.translate_a1_formula(formula, 1, 1)).toBe(formula);
+    });
+
+    it('targets a cross-sheet total when a row deletion shortens its double-qualified range', () => {
+        const formula = '=SUM(Q1!A2:Q1!A4)';
+        const change = delete_rows(EMPTY_PENDING_STRUCTURAL_CHANGES, {
+            worksheet: { sheetIndex: 1, sheetName: 'Q1' }, bodyStart: 0, sourceRowCount: 4,
+            sourceColumnCount: 6, bodyViewTransformed: false,
+        }, [{ kind: 'source', sourceRow: 2 }]);
+        if (!change.ok) throw new Error(change.refusal.message);
+        const sheets = names.map(name => ({ name, sourceRowCount: 4, columnCount: 6 }));
+        const workbook = webview_formula_workbook(true, sheets, index => index === 1 ? change.outcome.next : undefined);
+        expect(formula_display(formula, undefined, workbook, 0)).toEqual({ kind: 'text', text: '=SUM(Q1!A2:Q1!A3)' });
+        expect(layout_affected_formula_cells(workbook, [collect(formula), collect('=SUM(Data!A2:Data!A4)')]))
+            .toEqual([{ sheetIndex: 0, row: 0, column: 5 }]);
     });
 
     it('clears all caches only when the supplemental range reaches a grouped output', () => {
@@ -195,8 +251,30 @@ describe('saved range caches', () => {
 
     it('resolves repeated quoted Unicode qualifiers without changing other sheets', async () => {
         for (const bytes of await writes(fixture('ranges'), 1, 2, 0, '3')) {
-            await check(bytes, { 0: { D1: 9, D2: 9 }, 2: { A1: 9, A2: 9, A8: null, A9: null } });
+            await check(bytes, {
+                0: { D1: 9, D2: 9, D7: 55, D8: 5.5, D9: 10 },
+                2: { A1: 9, A2: 9, A6: 56, A7: 6.5, A8: null, A9: null },
+            });
         }
+    });
+
+    it('allows a generated follower to widen Z to AA past the stored formula limit', async () => {
+        // The generators cannot write shared masters and textless followers with chosen caches.
+        const book = (text: string) => build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
+            + row(1, [cell('A1', { f: text, shared: { si: 0, ref: 'A1:B1' }, v: 3 }),
+                cell('B1', { f: '', shared: { si: 0 }, v: 4 }), cell('C1', { f: 'B1+1', v: 5 })])
+            + row(2, [cell('Z2', 3), cell('AA2', 4)]) + '</sheetData>' }] });
+        const master = 'SUM(Z : Z'.padEnd(MAX_XLSX_FORMULA_CHARACTERS - 1) + ')';
+        const raw = book(master);
+        const follower = '=' + master.replace('Z : Z', 'AA : AA');
+        expect((await parse_xlsx(raw)).data.sheets[0].rows[0][1]?.formula).toBe(follower);
+        expect((await XlsxDataSource.create(raw)).read_rows(0, 0, 1).rows[0][1]?.formula).toBe(follower);
+        for (const bytes of await writes(raw, 0, 1, 26, '4')) await check(bytes, { 0: { A1: 3, B1: null, C1: null } });
+        const too_long = book('+' + master);
+        await expect(parse_xlsx(too_long)).rejects.toThrow(/maximum length/);
+        await expect(XlsxDataSource.create(too_long)).rejects.toThrow(/maximum length/);
+        expect(() => save(too_long, [{ sheetIndex: 0, edits: [{ row: 1, col: 26, value: '30' }] }]))
+            .toThrow(/maximum length/);
     });
 
     it.each(['A1 : A3', 'Data!A1:Data!A3'])('translates shared followers of %s', async range => {

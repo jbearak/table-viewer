@@ -9,6 +9,7 @@ import {
     a1_formula_references,
     find_sheet_index,
     formula_reference_tokens,
+    resized_formula_references,
     resolve_3d_references,
     three_d_formula_issues,
     workbook_a1_formula_references,
@@ -24,6 +25,12 @@ function append(out: number[], row: number, column: number, ref: WorkbookA1Formu
     out.push(row, column, ref.sourceSheetIndex, ref.firstRow, ref.firstColumn, ref.lastRow, ref.lastColumn);
 }
 
+// Reasons for the same cell arrive together, e.g. a volatile OFFSET
+// supplying an unresolved SUMIF argument.
+function mark_on_edit(out: number[], row: number, column: number): void {
+    if (out.at(-2) !== row || out.at(-1) !== column) out.push(row, column);
+}
+
 /** One collection path for both readers and the unplanned worksheet writer.
  * Only the original A1 records count towards open and Save admission. */
 export function collect_formula_dependencies(
@@ -31,8 +38,9 @@ export function collect_formula_dependencies(
     sheet_index: number, sheet_names: readonly string[],
     ordinary: number[], three_d: number[], cache: FormulaCacheDependencies,
 ): void {
-    const scan = formula.includes(':') ? { needsRangeTokens: false } : undefined;
-    const direct = workbook_a1_formula_references(formula, sheet_index, sheet_names, scan);
+    const scan: { needsRangeTokens?: boolean; resizeCalls?: number[] } = {};
+    const direct = workbook_a1_formula_references(formula, sheet_index, sheet_names,
+        formula.includes(':') ? scan : undefined);
     for (const ref of direct) {
         assert_safe_formula_references(budget, 1);
         if (ref.firstRow !== ref.lastRow || ref.firstColumn !== ref.lastColumn) assert_safe_formula_ranges(budget, 1);
@@ -41,15 +49,15 @@ export function collect_formula_dependencies(
     // Without a workbook a qualified reference might name the sheet itself.
     const unknown_sheet = !sheet_names[sheet_index] && formula.includes('!')
         && a1_formula_references(formula).some(ref => ref.sheetName !== undefined);
-    if (unknown_sheet || recalculates_on_edit(formula)) cache.onEdit.push(row, column);
-    if (!scan?.needsRangeTokens) return;
+    if (unknown_sheet || recalculates_on_edit(formula, scan)) mark_on_edit(cache.onEdit, row, column);
+    if (!scan.needsRangeTokens && !scan.resizeCalls) return;
 
     const lex = formula_reference_tokens(formula, { cacheOnly: true });
     const seen = new Set(direct.map(workbook_reference_key));
     const spans = three_d_formula_issues(formula, lex);
     if (spans.length) {
         if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) {
-            cache.onEdit.push(row, column);
+            mark_on_edit(cache.onEdit, row, column);
             return;
         }
         collect_3d_formula_dependencies(budget, resolve_3d_references(formula, sheet_names, spans, seen),
@@ -60,22 +68,33 @@ export function collect_formula_dependencies(
     if (lex.issues.some(issue => issue.kind === 'rangeOperand'
         || (issue.kind === 'mixedSheets' && (issue.worksheets.length !== 3
             || find_sheet_index(sheet_names, issue.worksheets[1]!) < 0)))) {
-        cache.onEdit.push(row, column);
+        mark_on_edit(cache.onEdit, row, column);
         return;
     }
+    const extra: WorkbookA1FormulaReference[] = [];
     for (const token of lex.references) {
         if (token.corners.length !== 2) continue;
         const sheet = token.sheetName === undefined ? sheet_index : find_sheet_index(sheet_names, token.sheetName);
         if (sheet < 0) {
-            cache.onEdit.push(row, column);
+            mark_on_edit(cache.onEdit, row, column);
             return;
         }
-        const ref = workbook_range_reference(token, sheet);
+        extra.push(workbook_range_reference(token, sheet));
+    }
+    if (scan.resizeCalls) {
+        const resized = resized_formula_references(formula, scan.resizeCalls, lex.references, sheet_index, sheet_names);
+        if (!resized) {
+            mark_on_edit(cache.onEdit, row, column);
+            return;
+        }
+        for (const ref of resized) extra.push(ref);
+    }
+    for (const ref of extra) {
         const key = workbook_reference_key(ref);
         if (seen.has(key)) continue;
         seen.add(key);
         if (budget.collected_supplemental_ranges >= MAX_WORKBOOK_FORMULA_RANGES) {
-            cache.onEdit.push(row, column);
+            mark_on_edit(cache.onEdit, row, column);
             return;
         }
         budget.collected_supplemental_ranges++;
@@ -96,7 +115,7 @@ function collect_3d_formula_dependencies(
         budget.collected_3d_references + references.length > MAX_WORKBOOK_FORMULA_REFERENCES
         || budget.collected_3d_ranges + ranges > MAX_WORKBOOK_FORMULA_RANGES
     ) {
-        on_edit.push(row, column);
+        mark_on_edit(on_edit, row, column);
         return;
     }
     budget.collected_3d_references += references.length;
@@ -144,7 +163,7 @@ export function prune_optional_formula_dependencies(
             if (references <= references_left && ranges <= ranges_left) {
                 for (let index = offset; index < end; index += 1) records[kept++] = records[index];
             } else {
-                on_edit[sheet].push(records[offset], records[offset + 1]);
+                mark_on_edit(on_edit[sheet], records[offset], records[offset + 1]);
             }
             offset = end;
         }
