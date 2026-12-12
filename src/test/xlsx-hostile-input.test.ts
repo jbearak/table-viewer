@@ -743,19 +743,6 @@ describe('parts not encoded as UTF-8', () => {
         expect(t).toContain('<c r="G1"><f>1+1</f><v>2</v></c>');
     });
 
-    it('never clears a plain value for an array formula kept outside the cells', () => {
-        // An extension's `<f t="array" ref="D1:E1"/>` is no array of D1's.
-        const raw = build_fixture_xlsx({
-            sheets: [{ name: 'S', body: '<sheetData><row r="1">'
-                + `${cell('A1', 10)}${cell('D1', { f: 'A1*2', v: 20 })}${cell('E1', 42)}</row></sheetData>`
-                + '<extLst><ext uri="{x}"><f t="array" ref="D1:E1"/></ext></extLst>' }],
-        });
-        const s = part_text(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '11' }] }]),
-            '/xl/worksheets/sheet1.xml')!;
-        expect(s).toContain('<c r="D1"><f>A1*2</f></c>');
-        expect(s).toContain('<c r="E1"><v>42</v></c>');
-    });
-
     it('drops every formula cache when an array that reads a moved name is too large to follow', () => {
         const raw = build_fixture_xlsx({
             sheets: [

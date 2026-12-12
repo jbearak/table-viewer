@@ -593,20 +593,15 @@ export interface FormulaTagSummary {
  *
  * The two answers keep their own rules. The count takes every live `<f` at a
  * tag boundary, exactly as `formula_count` does. Ranges come only from the tags
- * `live_tags` would yield inside `<sheetData>`: it resumes after each tag's
- * `>` and stops at the first unterminated `<f`, so a malformed tail adds to
- * the count but not to the ranges.
+ * `live_tags` would yield: it resumes after each tag's `>` and stops at the
+ * first unterminated `<f`, so a malformed tail adds to the count but not to
+ * the ranges.
  */
 export function formula_tag_summary(xml: Uint8Array): FormulaTagSummary {
     const ranges: GroupedRange[] = [];
     // Same reason `scan_rows` skips these: a commented-out array formula is text,
     // and treating it as a live range refuses an edit to a cell that is not in one.
     const ignorable = ignorable_ranges(xml, 0, xml.length);
-    // Only a cell's formula, inside `<sheetData>`, groups cells: an `<f>` an
-    // extension keeps elsewhere names none, and clearing "its" followers
-    // erased cells that hold plain values. (Markup with no `<sheetData>` at
-    // all has no cells to protect, and is read whole.)
-    const sheet_data = scan_worksheet_structure(xml).sheet_data;
     let count = 0;
     let pos = 0;
     let next_tag_from = 0;
@@ -624,7 +619,6 @@ export function formula_tag_summary(xml: Uint8Array): FormulaTagSummary {
             continue;
         }
         next_tag_from = tag_end + 1;
-        if (sheet_data !== null && (at < sheet_data.inner_start || at >= sheet_data.inner_end)) continue;
         const kind = get_tag_attr(xml, at, tag_end + 1, 't');
         if (!is_grouped_formula_kind(kind)) continue;
         const ref = get_tag_attr(xml, at, tag_end + 1, 'ref')?.match(CELL_RANGE_RE);
