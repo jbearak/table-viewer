@@ -1748,7 +1748,9 @@ export function write_xlsx_workbook_cell_edits(
                 const what = `table${name === '' ? '' : ` "${name}"`}`;
                 // The calculated column's formula is written for its first data row.
                 const first_data_row = table.first_row + table.header_rows;
-                const data_rows = table.last_row - table.totals_rows - first_data_row + 1;
+                const data_rows = table.totals_rows === null
+                    ? undefined
+                    : table.last_row - table.totals_rows - first_data_row + 1;
                 const stranded = (): never => {
                     throw new Error(
                         `Can't save this cut: the formula of ${what} refers to cells it moves in a way Table Viewer `
@@ -2452,7 +2454,8 @@ interface ExcelTableRectangle {
     readonly written_first_row: number;
     /** Its calculated column and totals row formulas, decoded. */
     readonly formulas: readonly string[];
-    readonly totals_rows: number;
+    /** Its totals rows, or null when `totalsRowCount` can't be read. */
+    readonly totals_rows: number | null;
     /** The table part's name in the package, without a leading slash. */
     readonly part: string;
 }
@@ -2584,7 +2587,9 @@ function read_worksheet_excel_tables(
         tables.push({
             formulas,
             part: table_name,
-            totals_rows: /^\d+$/.test(totals_rows_text) ? Number(totals_rows_text) : 0,
+            // Unreadable: which rows are data is then unknown (null), and a
+            // cut checks the table's formulas instead of moving them.
+            totals_rows: /^\d+$/.test(totals_rows_text) ? Number(totals_rows_text) : null,
             open,
             first_row: Math.min(first_row, last_row),
             last_row: Math.max(first_row, last_row),

@@ -670,7 +670,9 @@ describe('parts not encoded as UTF-8', () => {
                 { name: 'T', body: '<sheetData><row r="1">'
                     + `${cell('A1', { f: 'NamedTotal*2', v: 20 })}${cell('B1', { f: 'A1+1', v: 21 })}${cell('C1', { f: '1+1', v: 2 })}`
                     + `${cell('D1', { f: 'Via', v: 10 })}${cell('E1', { f: 'INDIRECT("NamedTotal")', v: 10 })}`
-                    + `${cell('G1', { f: 'Text', v: 10 })}</row></sheetData>` },
+                    + `${cell('G1', { f: 'Text', v: 10 })}`
+                    + '<c r="H1"><f><![CDATA[NamedTotal*3]]></f><v>30</v></c><c r="I1"><f>Named<!-- x -->Total*4</f><v>40</v></c>'
+                    + '</row></sheetData>' },
             ],
             definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>'
                 + '<definedName name="Via">NamedTotal</definedName>'
@@ -690,6 +692,8 @@ describe('parts not encoded as UTF-8', () => {
         expect(t).toContain('<c r="D1"><f>Via</f></c>');
         expect(t).toContain('<c r="E1"><f>INDIRECT("NamedTotal")</f></c>');
         expect(t).toContain('<c r="G1"><f>Text</f></c>');
+        expect(t).not.toContain('<v>30</v>');
+        expect(t).not.toContain('<v>40</v>');
         expect(t).toContain('<c r="C1"><f>1+1</f><v>2</v></c>');
     });
 

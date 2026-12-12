@@ -791,7 +791,10 @@ describe('retarget_moved_metadata_formula', () => {
     it('reports references to moved cells it cannot follow', () => {
         const stranded = (text: string, eligibility: 'absolute' | 'rows-absolute' = 'absolute') => {
             let reported = false;
-            const out = retarget_moved_metadata_formula(text, 0, a1_to_h8, eligibility, { onStranded: () => { reported = true; } });
+            const out = retarget_moved_metadata_formula(text, 0, a1_to_h8, eligibility, {
+                patternRows: 3,
+                onStranded: () => { reported = true; },
+            });
             return { out, reported };
         };
         expect(stranded('S!A1')).toEqual({ out: 'S!A1', reported: true });
@@ -855,6 +858,8 @@ describe('retarget_moved_metadata_formula', () => {
             retarget_moved_a1_formula(`=SUM(${nested})${' '.repeat(copy)}`, 0, sheets, [move([0, 2], [7, 7])]);
         }
         expect(performance.now() - started).toBeLessThan(500);
+        // A cut onto itself leaves a range as written, case and all.
+        expect(retarget_moved_a1_formula('=SUM($f$1 : $f$1)', 0, sheets, [move([0, 5], [0, 5])])).toBe('=SUM($f$1 : $f$1)');
         // Past a structured reference, a cell reference still moves.
         for (const [text, moved] of [['=Table1[a]+A1', '=Table1[a]+H8'], ["=T[[#This Row],[x ']y]]+A1", "=T[[#This Row],[x ']y]]+H8"]]) {
             expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(moved);
@@ -920,6 +925,10 @@ describe('retarget_moved_metadata_formula', () => {
             move([1, 1], [1, 4]), move([2, 1], [2, 4]), move([3, 1], [3, 5]),
         ]);
         expect(retarget_moved_metadata_formula('B2*2', 0, uneven, 'rows-absolute', { patternRows: 3 })).toBe('B2*2');
+        // Unknown rows: a pattern the cut reaches is reported, not left.
+        let unknown = false;
+        expect(retarget_moved_metadata_formula('B2*2', 0, one, 'rows-absolute', { onStranded: () => { unknown = true; } })).toBe('B2*2');
+        expect(unknown).toBe(true);
         // Rows past the sheet's end never moved.
         expect(retarget_moved_metadata_formula('B2*2', 0, whole, 'rows-absolute', { patternRows: 2_000_000 })).toBe('B2*2');
     });

@@ -1794,7 +1794,8 @@ function retarget_moved_a1_formula_with_map(
                             && corner.row!.value - 1 <= move.lastRow
                             && corner.column!.value - 1 >= move.firstColumn
                             && corner.column!.value - 1 <= move.lastColumn));
-                out += rectangle === undefined
+                // A cut onto itself leaves the range as written, case and all.
+                out += rectangle === undefined || (rectangle.rowDelta === 0 && rectangle.columnDelta === 0)
                     ? formula.slice(index, end)
                     : shifted_reference_text(
                         formula,
@@ -2344,7 +2345,14 @@ export function retarget_moved_metadata_formula(
             if (metadata_area_shift(cells, bounds(0)) !== undefined) options.onStranded?.();
             continue;
         }
-        if (pattern && pattern_rows < 1) continue;
+        if (pattern && pattern_rows < 1) {
+            // How many rows share the pattern is unknown: one that the cut
+            // would reach can't be followed.
+            if (options.patternRows === undefined && metadata_area_shift(cells, bounds(0)) !== undefined) {
+                options.onStranded?.();
+            }
+            continue;
+        }
         const shift = metadata_area_shift(cells, bounds(pattern ? pattern_rows - 1 : 0));
         if (shift === undefined) continue;
         out += formula.slice(written, token.start)

@@ -2237,11 +2237,16 @@ export function worksheet_formula_cell_texts(
         }
     }
     return formulas.flatMap((formula) => {
-        const text = formula.text !== ''
+        const stored = formula.text !== ''
             ? formula.text
             : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
+        const text = stored?.includes('<!') === true
+            ? stored.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<!--[\s\S]*?-->/g, '')
+            : stored;
         // A formula with no text of its own and no master (a data table, say)
         // is still a formula cell, with a cache, so it is listed with ''.
+        // CDATA and comments are read as an XML parser reads them, so the
+        // names a formula uses are found however it is spelled.
         return formula.type === 'array' && formula.reference !== null
             ? [{ row: formula.row, col: formula.col, text: text ?? '', arrayRef: formula.reference }]
             : [{ row: formula.row, col: formula.col, text: text ?? '' }];
