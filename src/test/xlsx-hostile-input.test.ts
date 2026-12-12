@@ -810,6 +810,104 @@ describe('parts not encoded as UTF-8', () => {
         }])).toThrow(/defined name "Deep" refers to cells it moves/);
     });
 
+    describe('a grouped formula tag that no cell owns', () => {
+        const sheet = (body: string, after = '') => build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData>${body}</sheetData>${after}` }],
+        });
+        const edit_a1 = (raw: Uint8Array) =>
+            part_text(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '11' }] }]), '/xl/worksheets/sheet1.xml')!;
+
+        it('never erases a plain value for an array tag in an extension, a vendor element, or a copied cell', () => {
+            const plain = `<row r="1">${cell('A1', 10)}${cell('D1', { f: 'A1*2', v: 20 })}${cell('E1', 42)}</row>`;
+            for (const raw of [
+                sheet(plain, '<extLst><ext uri="{x}"><f t="array" ref="D1:E1"/></ext></extLst>'),
+                sheet(plain, '<extLst><ext uri="{x}"><c r="D1"><f t="array" ref="D1:E1">A1*2</f></c></ext></extLst>'),
+                sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f>A1*2</f><v>20</v>`
+                    + '<extLst xmlns:v="urn:v"><v:x><f t="array" ref="D1:E1"/></v:x></extLst></c>'
+                    + `${cell('E1', 42)}</row>`),
+                // Unpaired tags inside the cell confirm nothing.
+                sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f>A1*2</f><v>20</v>`
+                    + '<extLst><f t="array" ref="D1:E1"/></ext></c>'
+                    + `${cell('E1', 42)}</row>`),
+            ]) {
+                const out = edit_a1(raw);
+                expect(out).toContain('<c r="E1"><v>42</v></c>');
+                // D1's own cache is still dropped.
+                expect(out).toMatch(/<c r="D1"><f>A1\*2<\/f>(<extLst|<\/c>)/);
+            }
+        });
+
+        it('still clears a real array\'s followers, with markup before its formula or a zero-padded range', () => {
+            for (const cell_markup of [
+                '<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>',
+                '<c r="D1"><f t="array" ref="D01:E01">A1*{1,2}</f><v>10</v></c>',
+                '<c r="D1" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:v" mc:Ignorable="v">'
+                    + '<v:note/><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>',
+            ]) {
+                const out = edit_a1(sheet(`<row r="1">${cell('A1', 10)}${cell_markup}<c r="E1"><v>20</v></c></row>`));
+                expect(out, cell_markup).not.toContain('<v>20</v>');
+                expect(out, cell_markup).not.toContain('<v>10</v></c>');
+            }
+        });
+
+        it('follows the cell a reader keeps and the content markup compatibility says to read', () => {
+            const MC = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:v" mc:Ignorable="v"';
+            const follower = '<c r="E1"><v>20</v></c>';
+            for (const [label, body] of [
+                ['inside a wrapper mc:ProcessContent names',
+                    `<row r="1">${cell('A1', 10)}<c r="D1" ${MC} mc:ProcessContent="v:wrap"><v:wrap><f t="array" ref="D1:E1">A1*{1,2}</f></v:wrap><v>10</v></c>${follower}</row>`],
+                ['after nested ignorable wrappers',
+                    `<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><v:wrap><v:wrap>x</v:wrap><f>A1+9</f></v:wrap><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}</row>`],
+                ['inside seventeen nested wrappers, named with an escaped colon',
+                    `<row r="1">${cell('A1', 10)}<c r="D1" ${MC} mc:ProcessContent="v&#58;wrap">${'<v:wrap>'.repeat(17)}`
+                    + `<f t="array" ref="D1:E1">A1*{1,2}</f>${'</v:wrap>'.repeat(17)}<v>10</v></c>${follower}</row>`],
+                ['beside a copy of the anchor cell inside ignored markup later in the row',
+                    `<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}`
+                    + `<v:ignored ${MC}><c r="D1"/></v:ignored></row>`],
+                ['in the last of two cells at the anchor',
+                    `<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:D1">A1</f><v>10</v></c></row>`
+                    + `<row r="1"><c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}</row>`],
+            ] as const) {
+                expect(edit_a1(sheet(body)), label).not.toContain('<v>20</v>');
+            }
+            // An ignorable wrapper nothing says to read stays ignored.
+            const ignored = edit_a1(sheet(`<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><f>A1*2</f><v>20</v>`
+                + '<v:wrap><f t="array" ref="D1:E1"/></v:wrap></c><c r="E1"><v>42</v></c></row>'));
+            expect(ignored).toContain('<c r="E1"><v>42</v></c>');
+        });
+
+        it('reads thousands of formula tags in one anchor cell in linear time', () => {
+            const MC = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:v" mc:Ignorable="v"';
+            const raw = sheet(`<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><v:wrap>${'<f t="array" ref="D1:E1">A1*{1,2}</f>'.repeat(4_000)}</v:wrap>`
+                + '<v>10</v></c><c r="E1"><v>20</v></c></row>');
+            const started = performance.now();
+            expect(edit_a1(raw)).not.toContain('<v>20</v>');
+            expect(performance.now() - started).toBeLessThan(1_500);
+        });
+
+        it('keeps the owned range when a stray tag names another one from the same anchor', () => {
+            const out = edit_a1(sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>`
+                + '<c r="E1"><v>20</v></c><c r="F1"><v>42</v></c></row>',
+            '<extLst><ext uri="{x}"><f t="array" ref="D1:F1"/></ext></extLst>'));
+            expect(out).not.toContain('<v>20</v>');
+            expect(out).toContain('<c r="F1"><v>42</v></c>');
+        });
+
+        it('still clears a real data table\'s results', () => {
+            const out = edit_a1(sheet(`<row r="1">${cell('A1', 10)}</row><row r="3">`
+                + '<c r="B3"><f t="dataTable" ref="B3:B4" dt2D="0" dtr="0" r1="A1"/><v>7</v></c></row>'
+                + '<row r="4"><c r="B4"><v>8</v></c></row>'));
+            expect(out).not.toContain('<v>7</v>');
+            expect(out).not.toContain('<v>8</v>');
+        });
+
+        it('still refuses an edit inside any range a tag names', () => {
+            const raw = sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c><c r="E1"><v>20</v></c></row>`);
+            expect(() => write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 4, value: '5' }] }]))
+                .toThrow();
+        });
+    });
+
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {
         const raw = build_fixture_xlsx({
             sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],

@@ -1934,6 +1934,144 @@ interface FormulaCacheRewrite {
     write(): Uint8Array;
 }
 
+/**
+ * The grouped ranges that a cell of `<sheetData>` owns: a cell at the range's
+ * anchor has a formula of the same kind and the same range. That formula is
+ * the cell's own SpreadsheetML `<f>` child when it has one; otherwise any
+ * live `<f>` inside the cell counts, as it always has.
+ *
+ * Clearing a range's caches empties every cell in it, and an array's
+ * followers look exactly like plain values. A `<f t="array" ref>` found
+ * anywhere else (an extension, a vendor element inside a cell, a copied cell
+ * outside `<sheetData>`, a second `<f>` in a cell that has its own) names no
+ * group, and trusting it erased values that were never formula results. A range whose owner can't be confirmed keeps
+ * its followers' caches: at worst stale, never lost. (Edits are still refused
+ * across every candidate range, so this check never lets one in.)
+ */
+function owned_grouped_ranges(
+    xml: Uint8Array,
+    sheet_data: Span,
+    sheet_data_namespace: FormulaNamespaceState,
+    candidates: readonly GroupedRange[],
+): GroupedRange[] {
+    if (candidates.length === 0) return [];
+    const range_key = (kind: string | null, start_row: number, start_col: number, end_row: number, end_col: number) =>
+        `${kind}:${start_row}:${start_col}:${end_row}:${end_col}`;
+    const anchors = new Set(candidates.map((range) => `${range.start_row}:${range.start_col}`));
+    const by_range = new Map<string, GroupedRange[]>();
+    for (const range of candidates) {
+        const key = range_key(range.kind, range.start_row, range.start_col, range.end_row, range.end_col);
+        const list = by_range.get(key) ?? [];
+        list.push(range);
+        by_range.set(key, list);
+    }
+    const owned = new Set<GroupedRange>();
+    const confirmed = new Set<string>();
+    // Any cell at the anchor that owns the range confirms it: the reader
+    // may keep either of two cells at one address, and a cell inside some
+    // ignored wrapper must not hide the real one.
+    const own = (row: number, col: number, kind: string | null, ref_text: string | null) => {
+        const ref = ref_text?.match(CELL_RANGE_RE);
+        if (!ref) return;
+        const start_col = letter_to_index(upper_letters(ref[1]));
+        const start_row = Number(ref[2]) - 1;
+        if (start_row !== row || start_col !== col) return;
+        const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
+        const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
+        // Each range is confirmed once, however many tags repeat it.
+        const key = range_key(kind, start_row, start_col, end_row, end_col);
+        if (confirmed.has(key)) return;
+        confirmed.add(key);
+        for (const range of by_range.get(key) ?? []) owned.add(range);
+    };
+    let owner_start = -1;
+    let owner_namespace: FormulaNamespaceState | undefined;
+    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        on_cell: (row, col, cell, owner) => {
+            if (!anchors.has(`${row}:${col}`)) return;
+            if (owner.start !== owner_start) {
+                owner_start = owner.start;
+                owner_namespace = extend_formula_namespace_state(xml, owner, sheet_data_namespace);
+            }
+            const cell_namespace = extend_formula_namespace_state(xml, cell, owner_namespace);
+            // The cell's own SpreadsheetML `<f>` child, when it has one, is
+            // its formula, whatever else the cell holds.
+            const children = element_children(xml, cell);
+            // Children whose tags don't pair leave the cell's formula unknown,
+            // so it confirms nothing (its followers keep their caches).
+            if (children === undefined) return;
+            const own_formula = children.find((child) =>
+                child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
+                && is_spreadsheetml_namespace(element_namespace_from_state(
+                    child,
+                    extend_formula_namespace_state(xml, child.element, cell_namespace),
+                )));
+            if (own_formula !== undefined) {
+                const { start, inner_start } = own_formula.element;
+                own(row, col, get_tag_attr(xml, start, inner_start, 't'), get_tag_attr(xml, start, inner_start, 'ref'));
+                return;
+            }
+            // Otherwise (a formula inside a wrapper markup compatibility
+            // reads through, say) any live `<f>` in the cell, as before.
+            const ignorable = ignorable_ranges(xml, cell.inner_start, cell.inner_end);
+            for (const tag of live_tags(xml, 'f', cell.inner_start, cell.inner_end, ignorable)) {
+                own(row, col, get_tag_attr(xml, tag.start, tag.end, 't'), get_tag_attr(xml, tag.start, tag.end, 'ref'));
+            }
+        },
+    });
+    return candidates.filter((range) => owned.has(range));
+}
+
+/**
+ * An element's children, pairing every tag on a stack, so a nested element
+ * of the same name never ends its parent early. Undefined when the tags
+ * don't pair.
+ */
+function element_children(xml: Uint8Array, parent: Span): QualifiedElementSpan[] | undefined {
+    if (parent.inner_start >= parent.inner_end) return [];
+    const ranges = ignorable_ranges(xml, parent.inner_start, parent.inner_end);
+    const children: QualifiedElementSpan[] = [];
+    const stack: string[] = [];
+    let child: { name: string; start: number; inner_start: number } | undefined;
+    let position = parent.inner_start;
+    while (position < parent.inner_end) {
+        const at = indexOf_live(xml, '<', position, ranges, parent.inner_end);
+        if (at === -1) break;
+        const first = xml[at + 1];
+        if (first === 0x21 || first === 0x3f) {
+            position = at + 1;
+            continue;
+        }
+        if (first === 0x2f) {
+            const tag_end = find_tag_end(xml, at + 2, parent.inner_end);
+            if (tag_end === -1) return undefined;
+            const name = utf8_text(xml, at + 2, tag_end).trim();
+            if (stack.pop() !== name) return undefined;
+            if (stack.length === 0 && child !== undefined) {
+                children.push({ name: child.name, element: { start: child.start, inner_start: child.inner_start, inner_end: at, end: tag_end + 1 } });
+                child = undefined;
+            }
+            position = tag_end + 1;
+            continue;
+        }
+        let name_end = at + 1;
+        while (name_end < parent.inner_end && !is_tag_boundary(xml[name_end])) name_end += 1;
+        const tag_end = find_tag_end(xml, name_end, parent.inner_end);
+        if (tag_end === -1) return undefined;
+        const name = utf8_text(xml, at + 1, name_end);
+        position = tag_end + 1;
+        if (is_self_closing(xml, at, tag_end)) {
+            if (stack.length === 0) {
+                children.push({ name, element: { start: at, inner_start: tag_end + 1, inner_end: tag_end + 1, end: tag_end + 1 } });
+            }
+            continue;
+        }
+        if (stack.length === 0) child = { name, start: at, inner_start: tag_end + 1 };
+        stack.push(name);
+    }
+    return stack.length === 0 ? children : undefined;
+}
+
 /** Two-pass cache rewrite: one output buffer and O(group index + update map) heap. */
 function prepare_formula_cache_rewrite(
     xml: Uint8Array,
@@ -1957,9 +2095,14 @@ function prepare_formula_cache_rewrite(
         worksheet_namespace,
     );
     if (wanted.size === 0) return unchanged;
-    const selected_groups = grouped_ranges.filter((range) =>
-        range.kind !== 'shared'
-        && wanted.has(`${range.start_row}:${range.start_col}`));
+    const selected_groups = owned_grouped_ranges(
+        xml,
+        sheet_data,
+        sheet_data_namespace,
+        grouped_ranges.filter((range) =>
+            range.kind !== 'shared'
+            && wanted.has(`${range.start_row}:${range.start_col}`)),
+    );
     const grouped = selected_groups.length > 0
         ? new GroupedFormulaRangeIndex(selected_groups)
         : undefined;
