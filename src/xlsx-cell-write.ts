@@ -1936,21 +1936,20 @@ interface FormulaCacheRewrite {
 
 /**
  * The grouped ranges that a cell of `<sheetData>` owns: the range's anchor
- * cell has, as its own SpreadsheetML `<f>` child, a formula of the same kind
- * with the same range.
+ * cell's formula has the same kind and the same range. That formula is the
+ * cell's own SpreadsheetML `<f>` child when it has one; otherwise any live
+ * `<f>` inside the cell counts, as it always has.
  *
  * Clearing a range's caches empties every cell in it, and an array's
  * followers look exactly like plain values. A `<f t="array" ref>` found
  * anywhere else (an extension, a vendor element inside a cell, a copied cell
- * outside `<sheetData>`) names no group, and trusting it erased values that
- * were never formula results. A range whose owner can't be confirmed keeps
+ * outside `<sheetData>`, a second `<f>` in a cell that has its own) names no
+ * group, and trusting it erased values that were never formula results. A range whose owner can't be confirmed keeps
  * its followers' caches: at worst stale, never lost. (Edits are still refused
  * across every candidate range, so this check never lets one in.)
  */
 function owned_grouped_ranges(
     xml: Uint8Array,
-    worksheet: Span,
-    worksheet_namespace: FormulaNamespaceState,
     sheet_data: Span,
     sheet_data_namespace: FormulaNamespaceState,
     candidates: readonly GroupedRange[],
@@ -1963,16 +1962,11 @@ function owned_grouped_ranges(
         list.push(range);
         by_anchor.set(key, list);
     }
-    const inherited = [
-        ...process_content_names(xml, worksheet, worksheet_namespace),
-        ...process_content_names(xml, sheet_data, sheet_data_namespace),
-    ];
     // The last cell at an address is the one a reader keeps, so each
-    // anchor's formula is the last one seen.
-    const formulas = new Map<string, { kind: string | null; ref: string | null } | null>();
+    // anchor's formulas are the last cell's.
+    const formulas = new Map<string, readonly { kind: string | null; ref: string | null }[]>();
     let owner_start = -1;
     let owner_namespace: FormulaNamespaceState | undefined;
-    let owner_process: string[] = [];
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         on_cell: (row, col, cell, owner) => {
             const key = `${row}:${col}`;
@@ -1980,95 +1974,47 @@ function owned_grouped_ranges(
             if (owner.start !== owner_start) {
                 owner_start = owner.start;
                 owner_namespace = extend_formula_namespace_state(xml, owner, sheet_data_namespace);
-                owner_process = process_content_names(xml, owner, owner_namespace);
             }
             const cell_namespace = extend_formula_namespace_state(xml, cell, owner_namespace);
-            const formula = effective_cell_formula(
-                xml,
-                cell,
-                cell_namespace,
-                [...inherited, ...owner_process, ...process_content_names(xml, cell, cell_namespace)],
-                0,
-            );
-            formulas.set(key, formula === undefined ? null : {
-                kind: get_tag_attr(xml, formula.start, formula.inner_start, 't'),
-                ref: get_tag_attr(xml, formula.start, formula.inner_start, 'ref'),
+            const attributes = (start: number, end: number) => ({
+                kind: get_tag_attr(xml, start, end, 't'),
+                ref: get_tag_attr(xml, start, end, 'ref'),
             });
+            // The cell's own SpreadsheetML `<f>` child, when it has one, is
+            // its formula, whatever else the cell holds.
+            const own = element_children(xml, cell)?.find((child) =>
+                child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
+                && is_spreadsheetml_namespace(element_namespace_from_state(
+                    child,
+                    extend_formula_namespace_state(xml, child.element, cell_namespace),
+                )));
+            if (own !== undefined) {
+                formulas.set(key, [attributes(own.element.start, own.element.inner_start)]);
+                return;
+            }
+            // Otherwise (a formula inside a wrapper markup compatibility
+            // reads through, say) any live `<f>` in the cell, as before.
+            const ignorable = ignorable_ranges(xml, cell.inner_start, cell.inner_end);
+            formulas.set(key, [...live_tags(xml, 'f', cell.inner_start, cell.inner_end, ignorable)]
+                .map((tag) => attributes(tag.start, tag.end)));
         },
     });
     const owned: GroupedRange[] = [];
     for (const [key, ranges] of by_anchor) {
-        const formula = formulas.get(key);
-        const ref = formula?.ref?.match(CELL_RANGE_RE);
-        if (!formula || !ref) continue;
-        const start_col = letter_to_index(upper_letters(ref[1]));
-        const start_row = Number(ref[2]) - 1;
-        const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
-        const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
-        for (const range of ranges) {
-            if (range.kind === formula.kind && range.start_row === start_row && range.start_col === start_col
-                && range.end_row === end_row && range.end_col === end_col) owned.push(range);
+        for (const formula of formulas.get(key) ?? []) {
+            const ref = formula.ref?.match(CELL_RANGE_RE);
+            if (!ref) continue;
+            const start_col = letter_to_index(upper_letters(ref[1]));
+            const start_row = Number(ref[2]) - 1;
+            const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
+            const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
+            for (const range of ranges) {
+                if (range.kind === formula.kind && range.start_row === start_row && range.start_col === start_col
+                    && range.end_row === end_row && range.end_col === end_col && !owned.includes(range)) owned.push(range);
+            }
         }
     }
     return owned;
-}
-
-/**
- * The elements an `mc:ProcessContent` on this element names, as
- * `namespace|local` (`local` may be `*`), so their content is read as if
- * they weren't there.
- */
-function process_content_names(xml: Uint8Array, element: Span, state: FormulaNamespaceState): string[] {
-    const open = opening_tag_text(xml, element);
-    if (!open.includes('ProcessContent')) return [];
-    const out: string[] = [];
-    for (const match of open.matchAll(/[\s]([^\s=:/>]+):ProcessContent\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
-        if (state.bindings.get(match[1]) !== MARKUP_COMPATIBILITY_NS) continue;
-        for (const qname of (match[2] ?? match[3] ?? '').trim().split(/\s+/)) {
-            const colon = qname.indexOf(':');
-            if (colon <= 0) continue;
-            const namespace = state.bindings.get(qname.slice(0, colon));
-            if (namespace !== undefined) out.push(`${namespace}|${qname.slice(colon + 1)}`);
-        }
-    }
-    return out;
-}
-
-/** How deep `mc:ProcessContent` wrappers are followed inside a cell. */
-const MAX_PROCESS_CONTENT_DEPTH = 16;
-
-/**
- * A cell's effective SpreadsheetML `<f>`: a child of the cell, or of an
- * element an in-scope `mc:ProcessContent` names (whose content stands in its
- * place). Any other element, an ignorable vendor one included, is skipped
- * whole, so no `<f>` inside it is taken for the cell's.
- */
-function effective_cell_formula(
-    xml: Uint8Array,
-    parent: Span,
-    parent_namespace: FormulaNamespaceState,
-    process_content: readonly string[],
-    depth: number,
-): Span | undefined {
-    const children = element_children(xml, parent);
-    if (children === undefined) return undefined;
-    for (const child of children) {
-        const state = extend_formula_namespace_state(xml, child.element, parent_namespace);
-        const namespace = element_namespace_from_state(child, state);
-        const local = child.name.slice(child.name.lastIndexOf(':') + 1);
-        if (local === 'f' && is_spreadsheetml_namespace(namespace)) return child.element;
-        if (depth >= MAX_PROCESS_CONTENT_DEPTH) continue;
-        if (!process_content.includes(`${namespace}|${local}`) && !process_content.includes(`${namespace}|*`)) continue;
-        const found = effective_cell_formula(
-            xml,
-            child.element,
-            state,
-            [...process_content, ...process_content_names(xml, child.element, state)],
-            depth + 1,
-        );
-        if (found !== undefined) return found;
-    }
-    return undefined;
 }
 
 /**
@@ -2146,8 +2092,6 @@ function prepare_formula_cache_rewrite(
     if (wanted.size === 0) return unchanged;
     const selected_groups = owned_grouped_ranges(
         xml,
-        worksheet.element,
-        worksheet_namespace,
         sheet_data,
         sheet_data_namespace,
         grouped_ranges.filter((range) =>

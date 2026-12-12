@@ -854,6 +854,9 @@ describe('parts not encoded as UTF-8', () => {
                     `<row r="1">${cell('A1', 10)}<c r="D1" ${MC} mc:ProcessContent="v:wrap"><v:wrap><f t="array" ref="D1:E1">A1*{1,2}</f></v:wrap><v>10</v></c>${follower}</row>`],
                 ['after nested ignorable wrappers',
                     `<row r="1">${cell('A1', 10)}<c r="D1" ${MC}><v:wrap><v:wrap>x</v:wrap><f>A1+9</f></v:wrap><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}</row>`],
+                ['inside seventeen nested wrappers, named with an escaped colon',
+                    `<row r="1">${cell('A1', 10)}<c r="D1" ${MC} mc:ProcessContent="v&#58;wrap">${'<v:wrap>'.repeat(17)}`
+                    + `<f t="array" ref="D1:E1">A1*{1,2}</f>${'</v:wrap>'.repeat(17)}<v>10</v></c>${follower}</row>`],
                 ['in the last of two cells at the anchor',
                     `<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:D1">A1</f><v>10</v></c></row>`
                     + `<row r="1"><c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>${follower}</row>`],
