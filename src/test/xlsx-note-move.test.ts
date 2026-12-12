@@ -5,19 +5,23 @@ import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
 import type { XlsxCellEdit } from '../xlsx-cell-write';
 import {
     anchor_text,
-    inferred_digit_width,
-    moved_anchor,
+    default_font_digit_width,
+    moved_note_box,
     moved_shape_style,
     scan_comment_refs,
     scan_vml_notes,
     worksheet_geometry,
+    worksheet_layout,
 } from '../xlsx-note-move';
+import type { MovedNoteBox } from '../xlsx-note-move';
 
 // Built with XlsxWriter: notes at A1, B2, D5 (shown, twice as wide), G7 (a
 // 40-point row) and XFD1048576; column E two characters wide; a button at F8
 // in the same VML drawing.
 const zip = ZipPackage.open(new Uint8Array(readFileSync('src/test/fixtures/notes.xlsx')));
 const part = (path: string) => zip.read(path)!;
+const SHEET = (body: string) => Buffer.from(
+    `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${body}</worksheet>`);
 
 describe('legacy note readers', () => {
     it('reads every comment ref and every Note shape, skipping the button', () => {
@@ -30,21 +34,44 @@ describe('legacy note readers', () => {
         ]);
     });
 
-    it('lays the sheet out as XlsxWriter does, so a note kept in place keeps its anchor', () => {
+    it('lays the sheet out as XlsxWriter does: each box\'s margins are its anchor\'s pixels', () => {
         const geometry = worksheet_geometry(part('/xl/worksheets/sheet1.xml'));
-        for (const note of scan_vml_notes(part('/xl/drawings/vmlDrawing1.vml'))!) {
-            const cell = { row: note.row, col: note.col };
-            expect(moved_anchor(note.anchor!.values, geometry, cell, cell), `${note.row}:${note.col}`).toEqual(note.anchor!.values);
-            const vml = part('/xl/drawings/vmlDrawing1.vml');
+        const vml = part('/xl/drawings/vmlDrawing1.vml');
+        for (const note of scan_vml_notes(vml)!) {
             const style = Buffer.from(vml.subarray(note.style!.start, note.style!.end)).toString('utf8');
-            expect(moved_shape_style(style, note.anchor!.values, geometry)).toBe(style);
+            const [left_col, left_off, top_row, top_off] = note.anchor!.values;
+            const left = (geometry.column_x(left_col) + left_off) * 0.75;
+            const top = (geometry.row_y(top_row) + top_off) * 0.75;
+            expect(style, `${note.row}:${note.col}`).toContain(`margin-left:${left}pt;margin-top:${top}pt`);
+            expect(moved_shape_style(style, 0, 0)).toBe(style);
         }
     });
 
+    it('pads the default column as Excel does for each digit width', () => {
+        // XlsxWriter's table of default column widths by digit width.
+        expect([6, 7, 8, 9, 11, 12, 13].map((digit_width) => worksheet_geometry(SHEET('<sheetData/>'), digit_width).column_x(1)))
+            .toEqual([56, 64, 72, 80, 96, 104, 120]);
+    });
+
+    it('knows the digit width of the default fonts whose layout is documented', () => {
+        expect(default_font_digit_width(part('/xl/styles.xml'))).toEqual({ font: 'Calibri 11', digit_width: 7 });
+        expect(default_font_digit_width(null)).toEqual({ font: 'Calibri 11', digit_width: 7 });
+        const large = ZipPackage.open(new Uint8Array(readFileSync('src/test/fixtures/notes-large-font.xlsx')));
+        expect(default_font_digit_width(large.read('/xl/styles.xml'))).toEqual({ font: 'Calibri 18' });
+        const styles = (font: string) => Buffer.from(
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            + `<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>${font}</fonts>`
+            + '<cellStyleXfs count="1"><xf fontId="1"/></cellStyleXfs></styleSheet>');
+        // The Normal style's font, not simply the first.
+        expect(default_font_digit_width(styles('<font><sz val="11"/><name val="Arial"/></font>')))
+            .toEqual({ font: 'Arial 11', digit_width: 8 });
+        expect(default_font_digit_width(styles('<font><sz val="11"/><name val="ＭＳ Ｐゴシック"/></font>')).digit_width).toBe(8);
+        expect(default_font_digit_width(styles('<font><sz val="10"/><name val="Arial"/></font>')).digit_width).toBeUndefined();
+    });
+
     it('counts a row with no number after the one before it, and rows hidden by default', () => {
-        const sheet = (format: string, rows: string) => Buffer.from(
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-            + `<sheetFormatPr defaultRowHeight="15"${format}/><sheetData>${rows}</sheetData></worksheet>`);
+        const sheet = (format: string, rows: string) =>
+            SHEET(`<sheetFormatPr defaultRowHeight="15"${format}/><sheetData>${rows}</sheetData>`);
         // Row 3 (no `r`) is 40 pt, 53 px.
         const unnumbered = worksheet_geometry(sheet('', '<row r="2"/><row ht="40" customHeight="1"/>'));
         expect(unnumbered.row_y(3) - unnumbered.row_y(2)).toBe(53);
@@ -58,26 +85,44 @@ describe('legacy note readers', () => {
         expect([written.row_y(1), written.row_y(2), written.row_y(3)]).toEqual([20, 20, 60]);
     });
 
-    it('moves a box by pixels, keeping its size, and slides it inside the sheet', () => {
-        const geometry = worksheet_geometry(part('/xl/worksheets/sheet1.xml'));
+    it('moves a box by pixels, by whole cells past same-sized cells, and each axis on its own', () => {
+        const layout = worksheet_layout(part('/xl/worksheets/sheet1.xml'))!;
+        const geometry = layout.geometry(7);
         const [a1] = scan_vml_notes(part('/xl/drawings/vmlDrawing1.vml'))!;
-        const width = (values: readonly number[]) =>
-            geometry.column_x(values[4]) + values[5] - geometry.column_x(values[0]) - values[1];
-        const height = (values: readonly number[]) =>
-            geometry.row_y(values[6]) + values[7] - geometry.row_y(values[2]) - values[3];
-        // A1's box spans B-D; moved to D1 its left edge crosses the narrow
-        // column E without turning inside out.
-        const to_d1 = moved_anchor(a1.anchor!.values, geometry, { row: 0, col: 0 }, { row: 0, col: 3 })!;
-        expect(width(to_d1)).toBe(width(a1.anchor!.values));
-        expect(height(to_d1)).toBe(height(a1.anchor!.values));
-        expect(to_d1[0]).toBe(4);
+        const size = (values: readonly number[]) => [
+            geometry.column_x(values[4]) + values[5] - geometry.column_x(values[0]) - values[1],
+            geometry.row_y(values[6]) + values[7] - geometry.row_y(values[2]) - values[3],
+        ];
+        const move = (to: { row: number; col: number }) =>
+            moved_note_box(a1.anchor!.values, layout, 7, { row: 0, col: 0 }, to) as MovedNoteBox;
+        // A1's box spans B-D; moved to D1 it crosses the narrow column E by
+        // pixels, keeping its size and its rows.
+        const to_d1 = move({ row: 0, col: 3 });
+        expect(size(to_d1.values)).toEqual(size(a1.anchor!.values));
+        expect(to_d1.values[0]).toBe(4);
+        expect([to_d1.values[2], to_d1.values[3], to_d1.values[6], to_d1.values[7]]).toEqual([0, 2, 3, 16]);
+        expect(to_d1.dy).toBe(0);
+        // Down past rows as tall as its own, it shifts by whole rows.
+        const to_a2 = move({ row: 1, col: 0 });
+        expect(to_a2.values).toEqual([1, 15, 1, 2, 3, 15, 4, 16]);
+        expect([to_a2.dx, to_a2.dy]).toEqual([0, 20]);
         // To the last cell: slid back inside, same size.
-        const to_end = moved_anchor(a1.anchor!.values, geometry, { row: 0, col: 0 }, { row: 1_048_575, col: 16_383 })!;
-        expect(to_end[4]).toBeLessThanOrEqual(16_383);
-        expect(to_end[6]).toBeLessThanOrEqual(1_048_575);
-        expect(width(to_end)).toBe(width(a1.anchor!.values));
-        expect(height(to_end)).toBe(height(a1.anchor!.values));
-        expect(anchor_text('1, 15, 0, 2, 3, 15, 3, 16', to_d1)).toMatch(/^\d+, \d+, \d+, \d+, \d+, \d+, \d+, \d+$/);
+        const to_end = move({ row: 1_048_575, col: 16_383 });
+        expect(to_end.values[4]).toBeLessThanOrEqual(16_383);
+        expect(to_end.values[6]).toBeLessThanOrEqual(1_048_575);
+        expect(size(to_end.values)).toEqual(size(a1.anchor!.values));
+        // Columns in pixels need the font; rows don't.
+        expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 0, col: 3 })).toBe('font');
+        expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 5, col: 0 })).not.toBe('font');
+        expect(anchor_text('1, 15, 0, 2, 3, 15, 3, 16', to_d1.values)).toMatch(/^\d+, \d+, \d+, \d+, \d+, \d+, \d+, \d+$/);
+        // A corner offset in a hidden column has no pixels to move by, and
+        // the cells it would shift past aren't the same size.
+        const hidden = worksheet_layout(SHEET(
+            '<cols><col min="4" max="4" hidden="1"/><col min="5" max="5" width="2.7109375" customWidth="1"/></cols><sheetData/>'))!;
+        expect(moved_note_box([1, 40, 0, 2, 3, 15, 3, 16], hidden, 7, { row: 0, col: 0 }, { row: 0, col: 3 })).toBeUndefined();
+        // Margins move by the box's own shift, whatever convention they had.
+        expect(moved_shape_style('position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:96pt', 64, 20))
+            .toBe('position:absolute;margin-left:107.25pt;margin-top:16.5pt;width:96pt');
     });
 
     it('refuses what it cannot prove', () => {
@@ -104,6 +149,9 @@ describe('legacy note readers', () => {
             '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><commentList>'
             + '<comment ref="nope"/></commentList></comments>',
         ))).toBeUndefined();
+        // Sizes that aren't numbers within Excel's limits lay out nothing.
+        expect(worksheet_layout(SHEET('<cols><col min="1" max="1" width="1e309"/></cols><sheetData/>'))).toBeUndefined();
+        expect(worksheet_layout(SHEET('<sheetData><row r="1" ht="410"/></sheetData>'))).toBeUndefined();
     });
 });
 
@@ -134,17 +182,23 @@ describe('a cut moves its notes', () => {
             expect(Buffer.compare(Buffer.from(saved.read(name)!), Buffer.from(original.read(name)!)), name).toBe(0);
         }
     };
+    const patched = (path: string, from: string | RegExp, to: string) => {
+        const zip = ZipPackage.open(raw);
+        const before = text(zip, path);
+        expect(before).toMatch(from);
+        zip.replace(path, Buffer.from(before.replace(from, to)));
+        return zip.write();
+    };
 
     it('moves the comment, its shape\'s cell and its box by the cell\'s offset', () => {
-        // B2 to C10: one column right (64 px), eight rows down past the
-        // 53-pixel row 7 (193 px); the box keeps its 128 x 74 px, its right
-        // edge now in F past the 19-pixel column E.
+        // B2 to C10: across the 19-pixel column E by pixels, so the box keeps
+        // its 128 px and ends in F; down eight rows as tall as its own, by
+        // whole rows. Its margins move as far as the box: 64 px and 193 px.
         const saved = save(cut([1, 1], [9, 2], 'hello'));
         expect(refs(saved)).toEqual(['A1', 'C10', 'D5', 'G7', 'XFD1048576']);
         const b2 = shapes(saved)[2];
         expect(b2).toEqual({ type: 'Note', anchor: '3, 15, 8, 10, 5, 60, 12, 4', row: '9', col: '2', left: '155.25', top: '152.25' });
         // The button and every other note stay where they were.
-        expect(shapes(saved)[0]).toEqual(shapes(ZipPackage.open(raw))[0]);
         expect(shapes(saved).filter((_, i) => i !== 2)).toEqual(shapes(ZipPackage.open(raw)).filter((_, i) => i !== 2));
         unchanged(saved, '/xl/comments1.xml', '/xl/drawings/vmlDrawing1.vml', '/xl/worksheets/sheet1.xml', '/xl/sharedStrings.xml');
     });
@@ -160,8 +214,7 @@ describe('a cut moves its notes', () => {
         const chained = save([
             { row: 1, col: 1, value: '' },
             { row: 2, col: 2, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
-            { row: 19, col: 7, value: 'hello', valueEditOrder: 2,
-                movedFrom: { row: 2, col: 2, order: 2 } },
+            { row: 19, col: 7, value: 'hello', valueEditOrder: 2, movedFrom: { row: 2, col: 2, order: 2 } },
         ]);
         expect(refs(chained)).toEqual(['A1', 'H20', 'D5', 'G7', 'XFD1048576']);
         expect(shapes(chained)[2]).toMatchObject({ row: '19', col: '7' });
@@ -189,11 +242,10 @@ describe('a cut moves its notes', () => {
 
     it('refuses rather than lands a note on another or moves what it can\'t read', () => {
         expect(() => save(cut([1, 1], [6, 6], 'hello'))).toThrow(/note on B2 on "Notes" would land on G7/);
+        const extra = (row: number, col: number) => patched('/xl/drawings/vmlDrawing1.vml', '</xml>',
+            `<v:shape><x:ClientData ObjectType="Note"><x:Row>${row}</x:Row><x:Column>${col}</x:Column></x:ClientData></v:shape></xml>`);
         // A box with no note left on the destination.
-        const orphan = ZipPackage.open(raw);
-        orphan.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(orphan, '/xl/drawings/vmlDrawing1.vml')
-            .replace('</xml>', '<v:shape><x:ClientData ObjectType="Note"><x:Row>9</x:Row><x:Column>2</x:Column></x:ClientData></v:shape></xml>')));
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), orphan.write())).toThrow(/would land on C10, which has a note box/);
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), extra(9, 2))).toThrow(/would land on C10, which has a note box/);
         // The notes part shared with the other worksheet.
         const shared = ZipPackage.open(raw);
         shared.add('/xl/worksheets/_rels/sheet2.xml.rels', Buffer.from(
@@ -201,156 +253,111 @@ describe('a cut moves its notes', () => {
             + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../COMMENTS1.xml"/>'
             + '</Relationships>'));
         expect(() => save(cut([1, 1], [9, 2], 'hello'), shared.write())).toThrow(/another worksheet shares/);
-        // Two shapes for one note.
-        const doubled = ZipPackage.open(raw);
-        doubled.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(doubled, '/xl/drawings/vmlDrawing1.vml')
-            .replace('</xml>', '<v:shape><x:ClientData ObjectType="Note"><x:Row>1</x:Row><x:Column>1</x:Column></x:ClientData></v:shape></xml>')));
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), doubled.write())).toThrow(/B2 on "Notes" is kept in a drawing/);
-        // Those same files save when no note moves.
-        expect(() => save(cut([2, 2], [9, 3], 'x'), doubled.write())).not.toThrow();
+        // Two shapes for one note; the same file saves when no note moves.
+        const doubled = extra(1, 1);
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), doubled)).toThrow(/B2 on "Notes" is kept in a drawing/);
+        expect(() => save(cut([2, 2], [9, 3], 'x'), doubled)).not.toThrow();
     });
-    it('lays the sheet out in the font its boxes were placed with', () => {
-        // XlsxWriter with Calibri 18 (an 11-pixel digit): columns 96 px, B
-        // 150 px. Its own note on C1 sits at 3, 15, 0, 2, 4, 47, 2, 12.
+
+    it('moves a note down in any font, and refuses a sideways move in a font it can\'t lay out', () => {
+        // XlsxWriter with Calibri 18: its column widths in pixels aren't known.
         const large = new Uint8Array(readFileSync('src/test/fixtures/notes-large-font.xlsx'));
-        const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(large, [{ sheetIndex: 0, edits: cut([0, 0], [0, 2], 'x') }]));
-        const vml = text(saved, '/xl/drawings/vmlDrawing1.vml');
-        expect(/<x:Anchor>([^<]*)</.exec(vml)?.[1]).toBe('3, 15, 0, 2, 4, 47, 2, 12');
-        expect(/margin-left:([\d.]+)pt/.exec(vml)?.[1]).toBe('267.75');
+        const moved = (to: [number, number]) => write_xlsx_workbook_cell_edits(large, [{ sheetIndex: 0, edits: cut([0, 0], to, 'x') }]);
+        expect(() => moved([0, 2])).toThrow(/note on A1 on "S" can't be placed on C1: .* font, Calibri 18/);
+        // Rows are in points: down five rows of the same height.
+        const vml = text(ZipPackage.open(moved([5, 0])), '/xl/drawings/vmlDrawing1.vml');
+        expect(/<x:Anchor>([^<]*)</.exec(vml)?.[1]).toBe('1, 15, 5, 2, 1, 143, 7, 12');
+        expect(/margin-left:([\d.]+)pt/.exec(vml)?.[1]).toBe('83.25');
+        expect(/margin-top:([\d.]+)pt/.exec(vml)?.[1]).toBe(String(1.5 + 5 * 32 * 0.75));
     });
 
     it('ignores row and column markup outside where SpreadsheetML keeps it', () => {
-        const extended = ZipPackage.open(raw);
-        extended.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(extended, '/xl/worksheets/sheet1.xml').replace(
-            '</worksheet>',
+        const extended = patched('/xl/worksheets/sheet1.xml', '</worksheet>',
             '<extLst><ext uri="{x}"><example:row xmlns:example="urn:example" r="9" ht="300"/>'
-            + '<row r="9" ht="300"/></ext></extLst><!-- <row r="9" ht="300"/> --></worksheet>',
-        )));
-        expect(shapes(save(cut([1, 1], [9, 2], 'hello'), extended.write()))[2])
+            + '<row r="9" ht="300"/></ext></extLst><!-- <row r="9" ht="300"/> --></worksheet>');
+        expect(shapes(save(cut([1, 1], [9, 2], 'hello'), extended))[2])
             .toMatchObject({ anchor: '3, 15, 8, 10, 5, 60, 12, 4', top: '152.25' });
     });
 
     it('reads an unclosed <br> in a textbox, as Excel writes it', () => {
-        const br = ZipPackage.open(raw);
-        br.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(br, '/xl/drawings/vmlDrawing1.vml')
-            .replace('>Press</font>', '>Pr<br>ess</font>')));
-        const saved = save(cut([1, 1], [9, 2], 'hello'), br.write());
+        const br = patched('/xl/drawings/vmlDrawing1.vml', '>Press</font>', '>Pr<br>ess</font>');
+        const saved = save(cut([1, 1], [9, 2], 'hello'), br);
         expect(shapes(saved)[2]).toMatchObject({ row: '9', col: '2' });
         expect(text(saved, '/xl/drawings/vmlDrawing1.vml')).toContain('>Pr<br>ess</font>');
     });
 
-    it('refuses a threaded comment\'s placeholder, a hidden drawing and a box it can\'t place', () => {
-        // The placeholder's `tc=` author ties it to a thread kept elsewhere.
+    it('refuses notes on a sheet with threaded comments, a hidden drawing and a box it can\'t place', () => {
+        // A threaded comment's placeholder is tied to it by an id, whatever
+        // its cell: no note on that sheet moves.
         const threaded = ZipPackage.open(raw);
-        threaded.replace('/xl/comments1.xml', Buffer.from(text(threaded, '/xl/comments1.xml')
-            .replace('<authors><author></author></authors>', '<authors><author></author><author>tc={0A1B}</author></authors>')
-            .replace('<comment ref="B2" authorId="0">', '<comment ref="B2" authorId="1">')));
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), threaded.write())).toThrow(/B2 on "Notes" is a threaded comment/);
+        threaded.replace('/xl/worksheets/_rels/sheet1.xml.rels', Buffer.from(text(threaded, '/xl/worksheets/_rels/sheet1.xml.rels')
+            .replace('</Relationships>', '<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" '
+                + 'Target="../threadedComments/threadedComment1.xml"/></Relationships>')));
+        threaded.add('/xl/threadedComments/threadedComment1.xml', Buffer.from(
+            '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
+            + '<threadedComment ref="H20" id="{0A1B}"><text>t</text></threadedComment></ThreadedComments>'));
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), threaded.write()))
+            .toThrow(/B2 on "Notes" is on a worksheet with threaded comments/);
+        // With no thread to detach from, a `tc=` author is only a name.
+        const named = patched('/xl/comments1.xml', '<authors><author></author></authors>', '<authors><author>tc={0A1B}</author></authors>');
+        expect(refs(save(cut([1, 1], [9, 2], 'hello'), named))).toContain('C10');
         // The drawing's link wrapped in markup compatibility.
-        const wrapped = ZipPackage.open(raw);
-        wrapped.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(wrapped, '/xl/worksheets/sheet1.xml').replace(
-            /<legacyDrawing r:id="(\w+)"\/>/,
+        const wrapped = patched('/xl/worksheets/sheet1.xml', /<legacyDrawing r:id="(\w+)"\/>/,
             '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
             + '<mc:Choice Requires="r"><legacyDrawing r:id="$1"/></mc:Choice>'
-            + '<mc:Fallback><legacyDrawing r:id="$1"/></mc:Fallback></mc:AlternateContent>',
-        )));
-        expect(text(wrapped, '/xl/worksheets/sheet1.xml')).toContain('mc:AlternateContent');
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), wrapped.write())).toThrow(/B2 on "Notes" is kept in a drawing/);
+            + '<mc:Fallback><legacyDrawing r:id="$1"/></mc:Fallback></mc:AlternateContent>');
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), wrapped)).toThrow(/B2 on "Notes" is kept in a drawing/);
         // A box whose right edge is left of its left one, or past the sheet.
         for (const anchor of ['4, 15, 0, 10, 2, 15, 4, 4', '2, 15, 0, 10, 16384, 15, 4, 4', '2, 15, 0, 10, 4, 99999999, 4, 4']) {
-            const bad = ZipPackage.open(raw);
-            bad.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(bad, '/xl/drawings/vmlDrawing1.vml')
-                .replace('<x:Anchor>2, 15, 0, 10, 4, 15, 4, 4</x:Anchor>', `<x:Anchor>${anchor}</x:Anchor>`)));
-            expect(() => save(cut([1, 1], [9, 2], 'hello'), bad.write()), anchor).toThrow(/B2 on "Notes" is kept in a drawing/);
+            const bad = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>2, 15, 0, 10, 4, 15, 4, 4</x:Anchor>', `<x:Anchor>${anchor}</x:Anchor>`);
+            expect(() => save(cut([1, 1], [9, 2], 'hello'), bad), anchor).toThrow(/B2 on "Notes" is kept in a drawing/);
         }
     });
 
-    it('refuses many shapes for one note in linear time', () => {
-        const crowded = ZipPackage.open(raw);
-        const shape = '<v:shape><x:ClientData ObjectType="Note"><x:Row>1</x:Row><x:Column>1</x:Column></x:ClientData></v:shape>';
-        crowded.replace('/xl/drawings/vmlDrawing1.vml', Buffer.from(text(crowded, '/xl/drawings/vmlDrawing1.vml')
-            .replace('</xml>', `${shape.repeat(100_000)}</xml>`)));
-        const workbook = crowded.write();
-        const started = performance.now();
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), workbook)).toThrow(/kept in a drawing/);
-        expect(performance.now() - started).toBeLessThan(5_000);
-    });
-    it('tells the font from a box\'s width when its left edge can\'t', () => {
-        // Calibri 18, 96-pixel columns, B 20 px: a box starting in column A
-        // fits any font by its left edge. XlsxWriter's own note on C1 sits
-        // at 2, 15, 0, 2, 3, 47, 2, 12, 98.25 pt from the left.
-        const narrow = new Uint8Array(readFileSync('src/test/fixtures/notes-large-font-narrow.xlsx'));
-        const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(narrow, [{ sheetIndex: 0, edits: cut([0, 0], [0, 2], 'x') }]));
-        const vml = text(saved, '/xl/drawings/vmlDrawing1.vml');
-        expect(/<x:Anchor>([^<]*)</.exec(vml)?.[1]).toBe('2, 15, 0, 2, 3, 47, 2, 12');
-        expect(/margin-left:([\d.]+)pt/.exec(vml)?.[1]).toBe('98.25');
-    });
-
-    it('refuses sizes past Excel\'s limits and offsets past their cell, and moves a box in hidden rows by cells', () => {
-        const patched = (path: string, from: string, to: string) => {
-            const zip = ZipPackage.open(raw);
-            const before = text(zip, path);
-            expect(before).toContain(from);
-            zip.replace(path, Buffer.from(before.replace(from, to)));
-            return zip.write();
-        };
+    it('refuses sizes it can\'t read and offsets past their cell, and keeps hidden rows when moving sideways', () => {
+        const format = '<sheetFormatPr defaultRowHeight="15"';
         for (const workbook of [
-            patched('/xl/worksheets/sheet1.xml', '<sheetFormatPr defaultRowHeight="15"', '<sheetFormatPr defaultColWidth="1e308" defaultRowHeight="15"'),
-            patched('/xl/worksheets/sheet1.xml', '<sheetFormatPr defaultRowHeight="15"', '<sheetFormatPr defaultRowHeight="1e308"'),
+            patched('/xl/worksheets/sheet1.xml', format, '<sheetFormatPr defaultColWidth="1e308" defaultRowHeight="15"'),
+            patched('/xl/worksheets/sheet1.xml', format, '<sheetFormatPr defaultRowHeight="1e308"'),
+            patched('/xl/worksheets/sheet1.xml', 'width="2.7109375"', 'width="1e309"'),
+            patched('/xl/worksheets/sheet1.xml', 'width="2.7109375"', 'width="wide"'),
             patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>2, 15, 0, 10, 4, 15, 4, 4', '<x:Anchor>2, 15, 0, 10, 4, 9999999, 4, 4'),
             patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>2, 15, 0, 10, 4, 15, 4, 4', '<x:Anchor>2, 1000, 0, 10, 4, 15, 4, 4'),
         ]) expect(() => save(cut([1, 1], [9, 2], 'hello'), workbook)).toThrow(/B2 on "Notes" is kept in/);
-        // XlsxWriter's hide_unused_rows: only row 1 shows, so the box's
-        // lower corner sits in a hidden row and it moves by whole cells.
+        // XlsxWriter's hide_unused_rows: only row 1 shows. Sideways, the
+        // box's rows stay as written; down into hidden rows it can't keep
+        // its size.
         const hidden = new Uint8Array(readFileSync('src/test/fixtures/notes-hidden-rows.xlsx'));
         const move = (to: [number, number]) => text(ZipPackage.open(write_xlsx_workbook_cell_edits(hidden, [{
             sheetIndex: 0, edits: [{ row: 0, col: 0, value: '' }, { row: to[0], col: to[1], value: 'x', movedFrom: { row: 0, col: 0 } }],
         }])), '/xl/drawings/vmlDrawing1.vml');
-        const before = /<x:Anchor>([^<]*)</.exec(text(ZipPackage.open(hidden), '/xl/drawings/vmlDrawing1.vml'))![1].split(', ').map(Number);
-        const after = (vml: string) => /<x:Anchor>([^<]*)</.exec(vml)![1].split(', ').map(Number);
-        expect(after(move([10, 0]))).toEqual(before.map((value, index) => value + [0, 0, 10, 0, 0, 0, 10, 0][index]));
-        expect(after(move([0, 3]))).toEqual(before.map((value, index) => value + [3, 0, 0, 0, 3, 0, 0, 0][index]));
+        const anchor = (vml: string) => /<x:Anchor>([^<]*)</.exec(vml)![1].split(', ').map(Number);
+        const before = anchor(text(ZipPackage.open(hidden), '/xl/drawings/vmlDrawing1.vml'));
+        expect(anchor(move([0, 3]))).toEqual(before.map((value, index) => value + [3, 0, 0, 0, 3, 0, 0, 0][index]));
+        expect(() => move([10, 0])).toThrow(/A1 on "S" is kept in a drawing/);
     });
 
-    it('reads a threaded placeholder\'s author through CDATA and comments', () => {
-        for (const author of ['<![CDATA[tc={0A1B}]]>', 't<!-- x -->c={0A1B}', 'tc&#x3D;{0A1B}']) {
-            const threaded = ZipPackage.open(raw);
-            threaded.replace('/xl/comments1.xml', Buffer.from(text(threaded, '/xl/comments1.xml')
-                .replace('<authors><author></author></authors>', `<authors><author></author><author>${author}</author></authors>`)
-                .replace('<comment ref="B2" authorId="0">', '<comment ref="B2" authorId="1">')));
-            expect(() => save(cut([1, 1], [9, 2], 'hello'), threaded.write()), author).toThrow(/is a threaded comment/);
-        }
-    });
-
-    it('lays out overlapping column spans once', () => {
-        const spans = ZipPackage.open(raw);
-        spans.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(spans, '/xl/worksheets/sheet1.xml').replace(
-            /<cols>[\s\S]*?<\/cols>/, `<cols>${'<col min="1" max="16384" width="8.5" customWidth="1"/>'.repeat(100_000)}</cols>`)));
-        const workbook = spans.write();
-        const started = performance.now();
-        expect(refs(save(cut([1, 1], [9, 2], 'hello'), workbook))).toContain('C10');
-        expect(performance.now() - started).toBeLessThan(5_000);
-    });
-    it('takes a full-width column, a margin every box shares, and clips offsets a cell shift overruns', () => {
+    it('takes a full-width column', () => {
         // 255 characters is stored as 255.7109375.
-        const wide = ZipPackage.open(raw);
-        wide.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(wide, '/xl/worksheets/sheet1.xml')
-            .replace('<cols>', '<cols><col min="9" max="9" width="255.7109375" customWidth="1"/>')));
-        expect(refs(save(cut([1, 1], [9, 2], 'hello'), wide.write()))).toContain('C10');
-        // Apache POI's 59.25pt and 108pt on every box fit no font: Calibri 11.
-        const geometry = worksheet_geometry(Buffer.from(
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>'));
-        const reader = (digit_width: number) => digit_width === 7 ? geometry : worksheet_geometry(Buffer.from(
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>'), digit_width);
-        expect(inferred_digit_width(reader, [0, 1, 4, 5].map((col) => ({
-            values: [col + 1, 15, 0, 2, col + 3, 15, 3, 16], left_points: 59.25, width_points: 108,
-        })))).toBe(7);
-        // A box with a corner in hidden column D moves by cells; its left
-        // offset of 40 is clipped to the 19-pixel column E it lands in.
-        const sheet = worksheet_geometry(Buffer.from(
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>'
-            + '<col min="4" max="4" hidden="1"/><col min="5" max="5" width="2.7109375" customWidth="1"/></cols><sheetData/></worksheet>'));
-        expect(moved_anchor([1, 40, 0, 2, 3, 15, 3, 16], sheet, { row: 0, col: 0 }, { row: 0, col: 3 }))
-            .toEqual([4, 19, 0, 2, 6, 15, 3, 16]);
+        const wide = patched('/xl/worksheets/sheet1.xml', '<cols>', '<cols><col min="9" max="9" width="255.7109375" customWidth="1"/>');
+        expect(refs(save(cut([1, 1], [9, 2], 'hello'), wide))).toContain('C10');
+    });
+
+    it('stays linear in duplicate shapes, overlapping column spans and namespace scopes', () => {
+        const timed = (workbook: Uint8Array, check: (run: () => ZipPackage) => void) => {
+            const started = performance.now();
+            check(() => save(cut([1, 1], [9, 2], 'hello'), workbook));
+            expect(performance.now() - started).toBeLessThan(5_000);
+        };
+        const shape = '<v:shape><x:ClientData ObjectType="Note"><x:Row>1</x:Row><x:Column>1</x:Column></x:ClientData></v:shape>';
+        timed(patched('/xl/drawings/vmlDrawing1.vml', '</xml>', `${shape.repeat(100_000)}</xml>`),
+            (run) => expect(run).toThrow(/kept in a drawing/));
+        timed(patched('/xl/worksheets/sheet1.xml', /<cols>[\s\S]*?<\/cols>/,
+            `<cols>${'<col min="1" max="16384" width="8.5" customWidth="1"/>'.repeat(100_000)}</cols>`),
+        (run) => expect(refs(run())).toContain('C10'));
+        const siblings = Array.from({ length: 16_000 }, (_, index) =>
+            `<conditionalFormatting xmlns:p${index}="urn:p${index}" sqref="Z1"/>`).join('');
+        timed(patched('/xl/worksheets/sheet1.xml', '<legacyDrawing', `${siblings}<legacyDrawing`),
+            (run) => expect(refs(run())).toContain('C10'));
     });
 });

@@ -90,17 +90,15 @@ import {
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import {
     anchor_text,
-    moved_anchor,
+    default_font_digit_width,
+    moved_note_box,
     moved_shape_style,
     scan_comment_refs,
-    inferred_digit_width,
     scan_vml_notes,
-    style_left_points,
-    style_width_points,
-    worksheet_geometry_reader,
+    worksheet_layout,
     worksheet_legacy_drawing_ids,
 } from './xlsx-note-move';
-import type { SheetGeometry } from './xlsx-note-move';
+import type { MovedNoteBox, SheetLayout } from './xlsx-note-move';
 import type { PendingRowId } from './pending-changes';
 import type { PendingColumnId } from './worksheet-layout';
 import {
@@ -768,25 +766,11 @@ function moved_note_parts(
     const rels_path = `/${rels_path_for_part(part.path)}`;
     const relationships = parse_relationships(read_part_text(zip, rels_path) ?? '');
     const internal = [...relationships.entries()].filter(([, relationship]) => !relationship.external);
-    const threaded = new Set<string>();
-    for (const [, relationship] of internal) {
-        if (relationship.type !== THREADED_COMMENT_RELATIONSHIP) continue;
-        // A threaded comment's own part and its notes-part placeholder must
-        // move together; until they can, its cell keeps both.
-        const bytes = read_part_bytes(zip, `/${resolve_target(part.path, relationship.target)}`);
-        if (bytes === null) continue;
-        for (const match of utf8_text(bytes).matchAll(/<(?:[^\s<>/!?:]+:)?threadedComment\b[^>]*>/g)) {
-            const ref = get_xml_attr(match[0], 'ref');
-            const cell = ref === null ? null : NOTE_REF.exec(ref);
-            if (cell === null) continue;
-            let col = 0;
-            for (const letter of cell[1].toUpperCase()) col = col * 26 + letter.charCodeAt(0) - 64;
-            threaded.add(key(Number(cell[2]) - 1, col - 1));
-        }
-    }
-    for (const [origin, destination] of moved) {
-        if (threaded.has(origin)) refuse(origin, 'is a threaded comment, and Table Viewer can\'t move those yet');
-        if (threaded.has(destination)) refuse(origin, `would land on ${a1(destination)}, which has a threaded comment`);
+    // A threaded comment keeps a placeholder note in the notes part, tied to
+    // it by an id however the cells say: until both can move together, no
+    // note on such a worksheet moves.
+    if (internal.some(([, relationship]) => relationship.type === THREADED_COMMENT_RELATIONSHIP)) {
+        refuse(first, 'is on a worksheet with threaded comments, and Table Viewer can\'t move notes there yet');
     }
     const comments = internal.filter(([, relationship]) => relationship.type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)
         && relationship.type !== THREADED_COMMENT_RELATIONSHIP);
@@ -847,38 +831,18 @@ function moved_note_parts(
     };
     const refs_at = group(refs);
     const shapes_at = group(shapes);
-    // The sheet's pixel layout, for the default font the drawing's own boxes
-    // were placed with.
-    let geometry: SheetGeometry | undefined;
-    const layout = () => {
-        if (geometry !== undefined) return geometry;
-        const reader = worksheet_geometry_reader(sheet_xml) ?? unreadable(first, 'a worksheet');
-        const samples = shapes.flatMap((shape) => {
-            if (shape.anchor?.valid !== true || shape.style === undefined || vml_bytes === undefined) return [];
-            const style = utf8_text(vml_bytes, shape.style.start, shape.style.end);
-            const left_points = style_left_points(style);
-            const width_points = style_width_points(style);
-            return left_points === undefined ? [] : [{
-                values: shape.anchor.values,
-                left_points,
-                ...(width_points === undefined ? {} : { width_points }),
-            }];
-        });
-        geometry = reader(inferred_digit_width(reader, samples));
-        return geometry;
-    };
+    // The sheet's layout, and the default font's digit width for columns
+    // in pixels.
+    let layout: SheetLayout | undefined;
+    let font: ReturnType<typeof default_font_digit_width> | undefined;
+    const sheet_layout = () => layout ??= worksheet_layout(sheet_xml) ?? unreadable(first, 'a worksheet');
+    const sheet_font = () => font ??= default_font_digit_width(read_part_bytes(zip, '/xl/styles.xml'));
     const comment_edits: { start: number; end: number; text: string }[] = [];
     const vml_edits: { start: number; end: number; text: string }[] = [];
     for (const [origin, destination] of moved) {
         const ref = refs_at.get(origin);
         const shape = shapes_at.get(origin);
         if (ref?.length !== 1) unreadable(origin, 'a notes part');
-        // Excel reads a note whose author is `tc={id}` as the placeholder of
-        // a threaded comment, wherever that comment's own record says it is.
-        const author = ref![0].author;
-        if (author === null || author?.trimStart().startsWith('tc=')) {
-            refuse(origin, 'is a threaded comment, and Table Viewer can\'t move those yet');
-        }
         if (vml_bytes !== undefined && shape?.length !== 1) unreadable(origin, 'a drawing');
         // A box Excel no longer shows for any note, left on the cell, would
         // become this note's second box.
@@ -899,12 +863,18 @@ function moved_note_parts(
             continue;
         }
         if (!note.anchor.valid) unreadable(origin, 'a drawing');
-        const values = moved_anchor(note.anchor.values, layout(), from, to) ?? unreadable(origin, 'a drawing');
+        const box = moved_note_box(note.anchor.values, sheet_layout(), sheet_font().digit_width, from, to);
+        if (box === 'font') {
+            refuse(origin, `can't be placed on ${a1(destination)}: Table Viewer doesn't know how wide columns are `
+                + `in the workbook's font, ${sheet_font().font}`);
+        }
+        if (box === undefined) unreadable(origin, 'a drawing');
+        const { values, dx, dy } = box as MovedNoteBox;
         const original = utf8_text(vml_bytes, note.anchor.start, note.anchor.end);
         vml_edits.push({ start: note.anchor.start, end: note.anchor.end, text: anchor_text(original, values) });
         if (note.style !== undefined) {
             const style = utf8_text(vml_bytes, note.style.start, note.style.end);
-            vml_edits.push({ ...note.style, text: moved_shape_style(style, values, layout()) });
+            vml_edits.push({ ...note.style, text: moved_shape_style(style, dx, dy) ?? unreadable(origin, 'a drawing') });
         }
     }
     const splice = (bytes: Uint8Array, edits: { start: number; end: number; text: string }[]): Uint8Array => {

@@ -2670,7 +2670,7 @@ describe('write_xlsx_cell_edits', () => {
         expect(part(write_xlsx_workbook_cell_edits(noted(['B2']), cut), '/xl/notes1.xml')!.toString('utf8'))
             .toContain('<comment ref="B3" authorId="0">');
         expect(() => write_xlsx_workbook_cell_edits(noted(['$B$2'], true), cut))
-            .toThrow(/note on B2 on "People" is a threaded comment/);
+            .toThrow(/note on B2 on "People" is on a worksheet with threaded comments/);
         // A note elsewhere, or on the destination, doesn't stop the cut.
         expect(() => write_xlsx_workbook_cell_edits(noted(['A2', 'B3', 'AB2']), cut)).not.toThrow();
         // Nor does pasting the cut back onto its own noted cell.
