@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
     assert_safe_workbook_formula_edits,
     compile_workbook_formula_graph,
+    IndexedRowIntervals,
     plan_workbook_formula_recalculation,
 } from '../formula-dependencies';
-import { prune_3d_formula_dependencies } from '../three-d-formula-dependencies';
+import { collect_3d_formula_dependencies, prune_3d_formula_dependencies } from '../three-d-formula-dependencies';
 import {
     MAX_WORKBOOK_FORMULAS,
     MAX_WORKBOOK_FORMULA_RANGES,
+    MAX_WORKBOOK_FORMULA_REFERENCES,
     create_workbook_budget,
 } from '../spreadsheet-safety';
 
@@ -305,6 +307,66 @@ describe('compile_workbook_formula_graph', () => {
         }
     });
 
+    it.each([32, 256, 2048])('visits and repairs the interval tree once for %i matching blocks', blocks => {
+        const count = blocks * 32;
+        const ids = Array.from({ length: count }, (_, index) => index);
+        const ranges = new Uint32Array(count * 5);
+        // Leave one record in the final block for a later point.
+        ranges[(count - 1) * 5] = ranges[(count - 1) * 5 + 2] = 1;
+        const index = new IndexedRowIntervals(ids, ranges);
+        let reads = 0, repairs = 0, matches = 0;
+        const state = new Proxy(index.createState(), {
+            get(target, key) { reads++; return Reflect.get(target, key); },
+            set(target, key, value) { repairs++; return Reflect.set(target, key, value); },
+        });
+        const consumed = new Uint8Array(count);
+        const visit = (row: number) => index.visit(row, consumed, state, () => { matches++; });
+        visit(0);
+        expect(matches).toBe(count - 1);
+        expect(reads).toBeLessThanOrEqual(4 * blocks);
+        expect(repairs).toBe(2 * blocks - 1);
+        visit(0);
+        expect(matches).toBe(count - 1);
+        visit(1);
+        expect(matches).toBe(count);
+        reads = 0;
+        visit(2);
+        expect(reads).toBe(1);
+    });
+
+    it('walks one chain for a batch of roots including a volatile formula', () => {
+        const packed = [0, 1, 0, 0, 0, 99, 0];
+        for (let i = 1; i < 4096; i++) packed.push(i, 1, 0, i - 1, 1, i - 1, 1);
+        const graph = compile_workbook_formula_graph([{
+            formulaDependencies: packed, formulaCache: { onEdit: [0, 1], outputs: [] },
+        }]);
+        const steps = graph.invalidatedBySteps(Array.from({ length: 100 }, (_, row) => ({ sheetIndex: 0, row, column: 0 })));
+        let yields = 0;
+        let step = steps.next();
+        while (!step.done) { yields++; step = steps.next(); }
+        expect(step.value.size).toBe(4096);
+        expect(yields).toBe(4);
+    });
+
+    it('distinguishes a quoted string from a quoted sheet span when 3D collection is full', () => {
+        const budget = create_workbook_budget();
+        budget.collected_3d_references = MAX_WORKBOOK_FORMULA_REFERENCES;
+        const onEdit: number[] = [];
+        for (const [row, formula] of ['=LEN("First:Last!A1")', "=SUM('First:Last'!A1)"].entries()) {
+            collect_3d_formula_dependencies(budget, formula, row, 0, 0, ['First', 'Last'], [], onEdit);
+        }
+        expect(onEdit).toEqual([1, 0]);
+    });
+
+    it('retains the owner of a 3D batch lost during collection', () => {
+        const budget = create_workbook_budget();
+        budget.collected_3d_references = MAX_WORKBOOK_FORMULA_REFERENCES - 1;
+        const records: number[] = [], onEdit: number[] = [];
+        collect_3d_formula_dependencies(budget, '=SUM(First:Last!A1)', 0, 1, 0, ['First', 'Last'], records, onEdit);
+        expect(records).toEqual([]);
+        expect(onEdit).toEqual([0, 1]);
+    });
+
     it('keeps range invalidation state local to each graph traversal', () => {
         const packed: number[] = [];
         for (let row = 0; row < 32; row += 1) {
@@ -349,9 +411,12 @@ describe('compile_workbook_formula_graph', () => {
         ]);
         const touched = (sheetIndex: number, row: number, column: number) =>
             [...graph.invalidatedBy([{ sheetIndex, row, column }]).forSheet(0).keys()];
-        expect(touched(1, 5, 5)).toEqual([]);
-        expect(touched(1, 9, 9)).toEqual(['1:3']);
-        expect(touched(0, 9, 9)).toEqual(['1:3']);
+        // The skipped owner goes stale on any edit. The second still
+        // follows only the two points that fit.
+        expect(touched(1, 5, 5)).toEqual(['0:3']);
+        expect(touched(0, 8, 8)).toEqual(['0:3']);
+        expect(touched(1, 9, 9)).toEqual(['0:3', '1:3']);
+        expect(touched(0, 9, 9)).toEqual(['0:3', '1:3']);
     });
 
     it('drops, before publishing, 3D records the graph could never keep', () => {
@@ -362,7 +427,9 @@ describe('compile_workbook_formula_graph', () => {
             0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6,
             1, 3, 0, 9, 9, 9, 9, 1, 3, 1, 9, 9, 9, 9,
         ];
-        prune_3d_formula_dependencies(budget, [records]);
+        const on_edit: number[][] = [[]];
+        prune_3d_formula_dependencies(budget, [records], on_edit);
+        expect(on_edit).toEqual([[0, 3]]);
         expect(records).toEqual([1, 3, 0, 9, 9, 9, 9, 1, 3, 1, 9, 9, 9, 9]);
 
         // Structured ranges leave room: the graph drops them when the Header
@@ -371,7 +438,7 @@ describe('compile_workbook_formula_graph', () => {
         structured.total_formula_ranges = MAX_WORKBOOK_FORMULA_RANGES;
         structured.structured_ranges = MAX_WORKBOOK_FORMULA_RANGES;
         const kept = [0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6];
-        prune_3d_formula_dependencies(structured, [kept]);
+        prune_3d_formula_dependencies(structured, [kept], [[]]);
         expect(kept).toHaveLength(14);
 
         // Each formula is checked on its own; the graph picks among those
@@ -382,7 +449,7 @@ describe('compile_workbook_formula_graph', () => {
             0, 3, 0, 5, 5, 6, 6, 0, 3, 1, 5, 5, 6, 6,
             1, 3, 0, 7, 7, 8, 8, 1, 3, 1, 7, 7, 8, 8,
         ];
-        prune_3d_formula_dependencies(pair, [both]);
+        prune_3d_formula_dependencies(pair, [both], [[]]);
         expect(both).toHaveLength(28);
     });
 
@@ -449,6 +516,19 @@ describe('plan_workbook_formula_recalculation', () => {
             row: MAX_WORKBOOK_FORMULAS,
             column: 0,
         }]);
+    });
+
+    it('can replace a volatile formula with another elsewhere at the workbook limit', () => {
+        const cells: number[] = [];
+        for (let i = 0; i < MAX_WORKBOOK_FORMULAS; i++) cells.push(i, 0);
+        const plan = plan_workbook_formula_recalculation([{
+            formulaCells: cells, formulaCache: { onEdit: cells, outputs: [] },
+        }], [
+            { sheetIndex: 0, row: 0, column: 0, value: '1', writesFormula: false },
+            { sheetIndex: 0, row: 0, column: 1, value: '=NOW()', writesFormula: true },
+        ]);
+        expect(plan.formulaLimitExceeded).toBe(false);
+        expect(plan.targets).toHaveLength(MAX_WORKBOOK_FORMULAS);
     });
 
     it('preflights the final edited range-reference budget', () => {

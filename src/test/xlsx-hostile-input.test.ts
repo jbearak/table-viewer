@@ -748,13 +748,19 @@ describe('parts not encoded as UTF-8', () => {
     });
 
     it('drops every formula cache when an array that reads a moved name is too large to follow', () => {
+        // XlsxWriter fills the entire array. This sparse group needs
+        // explicit caches only at the two ends and a literal just outside.
+        // No writer emits a bogus extension claiming A200 owns B201.
         const raw = build_fixture_xlsx({
             sheets: [
                 { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
                 { name: 'T', body: '<sheetData><row r="1">'
                     + '<c r="A1"><f t="array" ref="A1:XFD100">NamedTotal*1</f><v>10</v></c>'
+                    + `${cell('B1', 22)}</row><row r="100">${cell('XFD100', 33)}</row><row r="101">${cell('B101', 44)}`
                     + `</row><row r="200">${cell('A200', { f: 'B50+1', v: 11 })}${cell('B200', { f: '1+1', v: 2 })}`
-                    + '<c r="C200"><f t="dataTable" ref="C200:C201" dt2D="0" dtr="0" r1="A1"/><v>5</v></c></row></sheetData>' },
+                    + '<c r="C200"><f t="dataTable" ref="C200:C201" dt2D="0" dtr="0" r1="A1"/><v>5</v></c></row>'
+                    + `<row r="201">${cell('B201', 55)}${cell('C201', 66)}</row></sheetData>`
+                    + '<extLst><ext uri="vendor"><f t="array" ref="A200:B201">1</f></ext></extLst>' },
             ],
             definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>',
         });
@@ -767,6 +773,11 @@ describe('parts not encoded as UTF-8', () => {
         }]), '/xl/worksheets/sheet2.xml')!;
         expect(t).toContain('<c r="A200"><f>B50+1</f></c>');
         expect(t).toContain('<c r="B200"><f>1+1</f></c>');
+        expect(t).not.toContain('<v>22</v>');
+        expect(t).not.toContain('<v>33</v>');
+        expect(t).toContain('<c r="B101"><v>44</v></c>');
+        expect(t).toContain('<c r="B201"><v>55</v></c>');
+        expect(t).not.toContain('<v>66</v>');
         expect(t).not.toContain('<v>5</v>');
     });
 

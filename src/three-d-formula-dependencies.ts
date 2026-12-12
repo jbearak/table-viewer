@@ -3,7 +3,7 @@ import {
     MAX_WORKBOOK_FORMULA_REFERENCES,
     type WorkbookBudget,
 } from './spreadsheet-safety';
-import { workbook_3d_formula_references } from './xlsx-formula';
+import { three_d_formula_issues, workbook_3d_formula_references } from './xlsx-formula';
 
 const STRIDE = 7;
 
@@ -22,8 +22,12 @@ export function collect_3d_formula_dependencies(
     sheet_index: number,
     sheet_names: readonly string[],
     out: number[],
+    on_edit: number[],
 ): void {
-    if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) return;
+    if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) {
+        if (three_d_formula_issues(formula).length) on_edit.push(row, column);
+        return;
+    }
     const references = workbook_3d_formula_references(formula, sheet_index, sheet_names);
     const ranges = references.filter((reference) =>
         reference.firstRow !== reference.lastRow
@@ -33,7 +37,10 @@ export function collect_3d_formula_dependencies(
     if (
         budget.collected_3d_references + references.length > MAX_WORKBOOK_FORMULA_REFERENCES
         || budget.collected_3d_ranges + ranges > MAX_WORKBOOK_FORMULA_RANGES
-    ) return;
+    ) {
+        on_edit.push(row, column);
+        return;
+    }
     budget.collected_3d_references += references.length;
     budget.collected_3d_ranges += ranges;
     for (const reference of references) {
@@ -62,12 +69,13 @@ export function collect_3d_formula_dependencies(
 export function prune_3d_formula_dependencies(
     budget: WorkbookBudget,
     sheets: readonly number[][],
+    on_edit: readonly number[][],
 ): void {
     const references_left = MAX_WORKBOOK_FORMULA_REFERENCES
         - (budget.total_formula_references - budget.structured_references);
     const ranges_left = MAX_WORKBOOK_FORMULA_RANGES
         - (budget.total_formula_ranges - budget.structured_ranges);
-    for (const records of sheets) {
+    for (const [sheet, records] of sheets.entries()) {
         let kept = 0;
         let offset = 0;
         while (offset < records.length) {
@@ -87,6 +95,8 @@ export function prune_3d_formula_dependencies(
             }
             if (references <= references_left && ranges <= ranges_left) {
                 for (let index = offset; index < end; index += 1) records[kept++] = records[index];
+            } else {
+                on_edit[sheet].push(records[offset], records[offset + 1]);
             }
             offset = end;
         }

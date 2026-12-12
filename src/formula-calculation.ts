@@ -7,6 +7,7 @@ import { header_name_key, sheet_name_key } from './sheet-name-key';
 import {
     UNKNOWN_XLSX_FORMULA_RESULT,
     a1_formula_reference_at,
+    type A1FormulaReference,
     formula_ref_error_count,
     is_xlsx_formula_text,
     structured_formula_reference_at,
@@ -46,6 +47,7 @@ import {
     type ColumnLayout,
     type RowLayout,
 } from './worksheet-layout';
+import { reads_grouped_output } from './xlsx-formula-cache';
 import { is_plain_record } from './plain-record';
 
 const MAX_RANGE_CELLS_PER_READ = 8_192;
@@ -573,6 +575,16 @@ export function* calculate_workbook_formula_steps(
         return by_key;
     };
     const targets = new Set(request.targets.map(address_key));
+    // A grouped follower has no formula text. Its stored number may be stale,
+    // and once cleared it must not turn into a zero on the next open. Test
+    // ranges before clipping them to the sheet or skipping unpopulated rows.
+    const reads_output = (sheet: number, box: A1FormulaReference): boolean => {
+        const cache = sheets[sheet]?.formulaCache;
+        if (!cache?.outputs.length) return false;
+        const layout = workbook?.worksheets[sheet];
+        if (layout?.rows.hasLiveChange || layout?.columns.hasLiveChange) return true;
+        return reads_grouped_output(cache, box, consume_work);
+    };
     /**
      * Per sheet, the prospective rows a range aggregate must visit, ascending.
      * A row left out has no stored cell, no edit, and no target, so every
@@ -932,6 +944,7 @@ export function* calculate_workbook_formula_steps(
                 if (source_sheet === undefined) return PARSE_ERROR;
                 const sheet = sheets[source_sheet];
                 if (!sheet) return PARSE_ERROR;
+                if (reads_output(source_sheet, ref)) return UNSUPPORTED_FUNCTION;
                 const first_row = Math.max(0, ref.firstRow);
                 const first_column = Math.max(0, ref.firstColumn);
                 const last_row = Math.min(ref.lastRow, row_counts[source_sheet] - 1);
@@ -1020,6 +1033,7 @@ export function* calculate_workbook_formula_steps(
             range: RangeValue,
             accept: (number: number) => void,
         ): CalculationSteps<Scalar | undefined> {
+            if (reads_output(range.sheetIndex, range)) return UNSUPPORTED_FUNCTION;
             // A range past one read, with fewer populated rows in it than it
             // spans, visits only rows that can hold a value. Without a layout a
             // range the sheet fills never builds the index. Under one, source
@@ -1122,6 +1136,9 @@ export function* calculate_workbook_formula_steps(
         if (visiting.has(key)) return CYCLE;
 
         const edit = edits.get(key);
+        if (!edit && sheets[address.sheetIndex]?.formulaCache?.outputs.length && reads_output(address.sheetIndex, {
+            firstRow: address.row, lastRow: address.row, firstColumn: address.column, lastColumn: address.column,
+        })) return UNSUPPORTED_FUNCTION;
         const cell = supplied === undefined ? read_cell(address) : supplied;
         const stored_formula = edit?.writesFormula === true
             ? edit.value

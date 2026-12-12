@@ -338,7 +338,7 @@ function* dependent_steps(
     while (true) {
         const used = new Map<string, FormulaCalculationAddress>();
         if (graph !== undefined && roots.size > 0) {
-            const impact = yield* graph.invalidatedBySteps(roots.values());
+            const impact = yield* graph.invalidatedBySteps(roots.values(), { dependenciesOnly: true });
             for (let sheetIndex = 0; sheetIndex < workbook.worksheets.length; sheetIndex += 1) {
                 const worksheet = workbook.worksheets[sheetIndex]!;
                 for (const cell of impact.forSheet(sheetIndex).cells()) {

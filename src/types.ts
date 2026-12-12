@@ -107,6 +107,7 @@ export interface SheetData {
     formulaDependencies?: PackedFormulaDependencies;
     /** 3D-reference records the formula graph keeps only where they fit the caps. */
     optionalFormulaDependencies?: PackedFormulaDependencies;
+    formulaCache?: import('./xlsx-formula-cache').FormulaCacheDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     formulaCells?: PackedFormulaCells;
     pendingFormulaCells?: PackedPendingFormulaCells;

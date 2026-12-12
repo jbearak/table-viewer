@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { collect_formula_output, type FormulaCacheDependencies } from '../xlsx-formula-cache';
 import {
+    calculate_workbook_formula_steps,
     calculate_workbook_formulas,
     calculate_workbook_formulas_bounded,
     calculate_workbook_formulas_cooperatively,
@@ -76,6 +78,79 @@ const target = (sheetIndex: number, row: number, column: number): FormulaCalcula
 });
 
 describe('calculate_workbook_formulas', () => {
+    it('skips disjoint grouped outputs on the first save, even with a small work budget', () => {
+        const source = workbook([{ name: 'Data', rows: [[cell('3'), cell('6', { formula: '=A1*2' })]] }]);
+        const cache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
+        // Read the bounds in reverse worksheet order.
+        for (let i = 65536; i > 0; i--) collect_formula_output(cache, 'array', `D${i}:E${i}`, i - 1, 3);
+        expect(cache.outputBounds).toEqual({ firstRow: 0, lastRow: 65535, firstColumn: 3, lastColumn: 4 });
+        let reads = 0;
+        source.meta().sheets[0].formulaCache = { ...cache, outputs: new Proxy(cache.outputs, {
+            get(items, key) {
+                if (key !== 'length') reads++;
+                return Reflect.get(items, key);
+            },
+        }) };
+        const steps = calculate_workbook_formula_steps(source, {
+            edits: [{ ...target(0, 0, 0), value: '4', writesFormula: false }],
+            targets: [target(0, 0, 1)],
+        }, 32);
+        let step = steps.next();
+        while (!step.done) step = steps.next();
+        expect(step.value).toEqual([{ ...target(0, 0, 1), value: '8' }]);
+        expect(reads).toBe(0);
+    });
+
+    it('finds the edges and gaps of an odd number of out-of-order grouped outputs', () => {
+        const source = workbook([{ name: 'Data', rows: [['=B6', '=SUM(A3:B4)', '=D1', '=1', '=SUM(B2:C4)'].map(
+            formula => cell('0', { formula }),
+        )] }]);
+        const cache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
+        collect_formula_output(cache, 'array', 'A6:B6', 5, 0);
+        collect_formula_output(cache, 'array', 'A2:A3', 1, 0);
+        collect_formula_output(cache, 'array', 'D1:D2', 0, 3);
+        source.meta().sheets[0].formulaCache = cache;
+        const results = calculate_workbook_formulas(source, {
+            edits: [], targets: [0, 1, 2, 4].map(column => target(0, 0, column)),
+        });
+        expect(results.slice(0, 3).map(result => result.error)).toEqual(Array(3).fill('unsupported function'));
+        expect(results[3].value).toBe('0');
+    });
+
+    it('builds the grouped-output index once per snapshot and charges each visited node', () => {
+        const source = workbook([{ name: 'Data', rows: [[null, cell('0', { formula: '=1' })]] }]);
+        const request = { edits: [], targets: [target(0, 0, 1)] };
+        const limited = () => {
+            const steps = calculate_workbook_formula_steps(source, request, 8);
+            let step = steps.next();
+            while (!step.done) step = steps.next();
+            return step.value;
+        };
+        const expected = [{ ...target(0, 0, 1), value: '1' }];
+        expect(limited()).toEqual(expected);
+        let reads = 0;
+        // B1 lies between two narrow arrays. Proving it clear must visit
+        // more than eight nodes, even after the index has been built.
+        const outputs = Array.from({ length: 1024 }, (_, i) => ({
+            firstRow: 0, lastRow: 1, get firstColumn() { reads++; return i * 2; }, lastColumn: i * 2,
+        }));
+        source.meta().sheets[0].formulaCache = { onEdit: [], outputs };
+        // A cold build must fit in the budget before it touches the list.
+        expect(limited()).toEqual([]);
+        expect(reads).toBe(0);
+        expect(calculate_workbook_formulas_bounded(source, request)).toEqual(expected);
+        expect(reads).toBeGreaterThanOrEqual(outputs.length);
+        expect(reads).toBeLessThan(outputs.length + 32);
+        reads = 0;
+        expect(calculate_workbook_formulas_bounded(source, request)).toEqual(expected);
+        expect(reads).toBeLessThan(32);
+        expect(limited()).toEqual([]);
+        source.meta().sheets[0].formulaCache = { onEdit: [], outputs: [
+            { firstRow: 0, lastRow: 1, firstColumn: 1, lastColumn: 1 },
+        ] };
+        expect(limited()[0]?.error).toBe('unsupported function');
+    });
+
     it('leaves a formula chain too deep for the stack uncalculated and calculates the rest', async () => {
         // Each cell in A refers to the next one down, so calculating A1
         // recurses through all of them and overflows the native stack. That

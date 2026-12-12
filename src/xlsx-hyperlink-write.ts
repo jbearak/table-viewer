@@ -810,6 +810,8 @@ export function apply_hyperlink_edits(
 
 /** What a save does to a worksheet's own links before its link edits. */
 export interface WorksheetLinkReplay {
+    /** Only single-cell links can supply a missing cell's display text. */
+    readonly changed_singleton?: (row: number, column: number) => void;
     /** Rows removed from the sheet's tail: no link covers them afterwards. */
     readonly clear_rows?: readonly number[];
     /** The save's cuts on this sheet, in the sheet's coordinates. */
@@ -949,6 +951,18 @@ export function replay_worksheet_links(
         const rects = opaque ? [] : link.rects;
         const survives = opaque || rects.length > 0;
         if (survives && scanned.r_id !== null) surviving_ids.add(scanned.r_id);
+        if (changed || link.placed) {
+            // Even an element without display can hide another link's label.
+            const before = areas[link.origin];
+            if (!link.placed && before && before.firstRow === before.lastRow && before.firstColumn === before.lastColumn) {
+                replay.changed_singleton?.(before.firstRow, before.firstColumn);
+            }
+            for (const rect of rects) {
+                if (rect.firstRow === rect.lastRow && rect.firstColumn === rect.lastColumn) {
+                    replay.changed_singleton?.(rect.firstRow, rect.firstColumn);
+                }
+            }
+        }
         if (link.placed) {
             placed.push(elements_of(link.origin, rects));
             count += 1;

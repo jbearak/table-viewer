@@ -6931,6 +6931,35 @@ describe('GridShell link-only edits', () => {
             .toBe('source-a → 2');
     });
 
+    it('paints an affected what-if anchor without formula text as pending until undo', async () => {
+        grid_mock.get_row.mockImplementation(() => [null, null, {
+            raw: '6', formatted: '6', bold: false, italic: false, rawType: 'number',
+        }] as any);
+        const initial = props({
+            sheet_meta: { ...props().sheet_meta, rowCount: 2, sourceRowCount: 2 },
+            pending_formula_impact: {
+                size: 1,
+                has: (row, column) => row === 1 && column === 2,
+                *keys() { yield '1:2'; },
+                *cells() { yield { row: 1, column: 2 }; },
+            },
+        });
+        const GridShell = await render_grid(initial);
+        const text = () => {
+            const cell = (grid_mock.props!.getCellContent as (location: [number, number]) => {
+                displayData?: string;
+                data: string | { lines: Array<Array<{ text: string }>> };
+            })([1, 1]); // C2 with B hidden
+            return typeof cell.data === 'object'
+                ? cell.data.lines.flat().map(part => part.text).join('') : cell.displayData;
+        };
+        expect(text()).toBe('6 → ??');
+        await act(async () => {
+            root!.render(React.createElement(GridShell, { ...initial, pending_formula_impact: undefined }));
+        });
+        expect(text()).toBe('6');
+    });
+
     it('refreshes a hovered dependent formula when its result settles', async () => {
         vi.useFakeTimers();
         grid_mock.get_row.mockImplementation(() => [{

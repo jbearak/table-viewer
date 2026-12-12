@@ -112,6 +112,7 @@ export interface StreamingSheet {
     merges: MergeRange[];
     formulaDependencies?: PackedFormulaDependencies;
     optionalFormulaDependencies?: PackedFormulaDependencies;
+    formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     formulaCells?: PackedFormulaCells;
     pendingFormulaCells?: PackedPendingFormulaCells;

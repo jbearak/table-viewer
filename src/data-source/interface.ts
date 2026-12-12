@@ -190,6 +190,7 @@ export interface SheetMeta {
      * ordinary record, so they never refuse a workbook or a save.
      */
     optionalFormulaDependencies?: PackedFormulaDependencies;
+    formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
     structuredFormulaReferences?: PackedStructuredFormulaReferences;
     /** Every formula coordinate, including formulas with no references. */
     formulaCells?: PackedFormulaCells;

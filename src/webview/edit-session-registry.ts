@@ -57,7 +57,7 @@ import type { StagedMutation } from './staged-mutation';
 import { collect_save_payload } from './csv-save-model';
 import { parse_cell_key } from '../cell-key';
 import { MAX_WORKBOOK_FORMULAS } from '../spreadsheet-safety';
-import type { FormulaCalculationEdit } from '../formula-calculation';
+import type { FormulaCalculationAddress, FormulaCalculationEdit } from '../formula-calculation';
 import { rich_text_equal } from '../cell-content';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import type { XlsxFormulaCellMove } from '../xlsx-formula';
@@ -79,6 +79,9 @@ export interface EditSessionFormulaProjection {
     readonly edits: readonly FormulaCalculationEdit[];
     /** Pending-row inputs use a stable row id plus their current append index. */
     readonly pendingEdits: readonly PendingFormulaCalculationEdit[];
+    /** Link writes can change the displayed value without a value edit. */
+    readonly links: readonly FormulaCalculationAddress[];
+    readonly linkRevision: number;
     readonly coordinateRevision: number;
     readonly calculationRevision: number;
     /** Pending-row topology/value revision; excludes source link/style-only edits. */
@@ -142,7 +145,7 @@ export interface EditSessionRegistry {
     /** Aggregate observable for value projections spanning every live sheet. */
     subscribe(listener: () => void): () => void;
     revision(): number;
-    /** Incrementally maintained formula inputs; unchanged by style/link-only writes. */
+    /** Incrementally maintained formula inputs, with link roots separate from value edits. */
     formula_projection(source_row_counts?: readonly number[]): EditSessionFormulaProjection;
     /** Highest value/move order observed anywhere in this workbook session. */
     value_edit_order_floor(): number;
@@ -325,6 +328,22 @@ export function create_edit_session_registry(
     const subscriptions = new Map<EditSessionStore, () => void>();
     const pending_subscriptions = new Map<PendingRowStore, () => void>();
     let formula_edits: FormulaCalculationEdit[] = [];
+    const link_roots = new Map<string, FormulaCalculationAddress>();
+    let link_revision = 0;
+    let links: readonly FormulaCalculationAddress[] | undefined;
+    const update_link_root = (sheetIndex: number, key: string, entry?: DirtyEntry) => {
+        const id = `${sheetIndex}:${key}`;
+        if (entry?.link === undefined) {
+            if (!link_roots.delete(id)) return;
+        } else {
+            if (link_roots.has(id)) return;
+            const cell = parse_cell_key(key);
+            if (!cell) return;
+            link_roots.set(id, { sheetIndex, row: cell.sourceRow, column: cell.sourceColumn });
+        }
+        links = undefined;
+        link_revision++;
+    };
     let formula_value_edit_count = 0;
     let formula_edit_count = 0;
     let formula_coordinate_revision = 0;
@@ -467,10 +486,16 @@ export function create_edit_session_registry(
             : undefined;
     const current_formula_entries = (): FormulaCalculationEdit[] => {
         const next: FormulaCalculationEdit[] = [];
+        if (link_roots.size) {
+            link_roots.clear();
+            links = undefined;
+            link_revision++;
+        }
         formula_value_edit_count = 0;
         formula_edit_count = 0;
         for (const [sheetIndex, store] of stores) {
             for (const [key, entry] of store.snapshot()) {
+                if (entry.link !== undefined) update_link_root(sheetIndex, key, entry);
                 const input = formula_input(entry);
                 if (input === undefined) continue;
                 const cell = parse_cell_key(key);
@@ -853,6 +878,7 @@ export function create_edit_session_registry(
                 }
             } else if (change.key !== undefined) {
                 const entry = store.get(change.key);
+                if (changed_sheet_index !== undefined) update_link_root(changed_sheet_index, change.key, entry);
                 if (entry !== undefined) {
                     value_edit_order_floor = Math.max(
                         value_edit_order_floor,
@@ -1003,6 +1029,8 @@ export function create_edit_session_registry(
             }
             return ({
             edits: formula_edits,
+            links: links ??= [...link_roots.values()],
+            linkRevision: link_revision,
             pendingEdits: pending_formula_edits,
             coordinateRevision: formula_coordinate_revision,
             calculationRevision: formula_calculation_revision,

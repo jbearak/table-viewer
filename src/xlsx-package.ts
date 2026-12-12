@@ -24,6 +24,7 @@ import {
 import {
     compile_workbook_formula_graph,
     type WorkbookFormulaPlan,
+    type FormulaDependencySheet,
 } from './formula-dependencies';
 import type { FormulaCalculationResult } from './formula-calculation';
 import {
@@ -36,7 +37,6 @@ import {
     type StructuredFormulaColumnRename,
     type XlsxFormulaCellMove,
 } from './xlsx-formula';
-import type { PackedFormulaDependencies } from './data-source/interface';
 import {
     direct_child_elements,
     find_first_element_by_local_name,
@@ -1642,11 +1642,7 @@ export interface XlsxFormulaCacheResult extends XlsxFormulaCacheAddress {
 const XLSX_FORMULA_WRITE_PLAN = Symbol('xlsx-formula-write-plan');
 
 export interface XlsxFormulaWritePlan {
-    readonly [XLSX_FORMULA_WRITE_PLAN]: {
-        readonly sheetCount: number;
-        readonly invalidations: readonly XlsxFormulaCacheAddress[];
-        readonly results: readonly XlsxFormulaCacheResult[];
-    };
+    readonly [XLSX_FORMULA_WRITE_PLAN]: XlsxFormulaWritePlanContents;
 }
 
 /**
@@ -1657,6 +1653,7 @@ export interface XlsxFormulaWritePlan {
 export function create_xlsx_formula_write_plan(
     plan: WorkbookFormulaPlan,
     calculation_results: readonly FormulaCalculationResult[],
+    includesNonCellChanges = false,
 ): XlsxFormulaWritePlan {
     if (
         !Number.isSafeInteger(plan.sheetCount)
@@ -1712,6 +1709,7 @@ export function create_xlsx_formula_write_plan(
     return Object.freeze({
         [XLSX_FORMULA_WRITE_PLAN]: Object.freeze({
             sheetCount: plan.sheetCount,
+            includesNonCellChanges,
             invalidations,
             results,
         }),
@@ -1720,6 +1718,8 @@ export function create_xlsx_formula_write_plan(
 
 /** A formula write plan's contents as plain data, which survives structured clone. */
 export interface XlsxFormulaWritePlanContents {
+    /** The controller included suffix changes and links in this plan. */
+    readonly includesNonCellChanges?: boolean;
     readonly sheetCount: number;
     readonly invalidations: readonly XlsxFormulaCacheAddress[];
     readonly results: readonly XlsxFormulaCacheResult[];
@@ -1745,6 +1745,7 @@ export function restore_xlsx_formula_write_plan(contents: XlsxFormulaWritePlanCo
     return Object.freeze({
         [XLSX_FORMULA_WRITE_PLAN]: Object.freeze({
             sheetCount,
+            includesNonCellChanges: contents.includesNonCellChanges,
             invalidations: Object.freeze(contents.invalidations.map(address)),
             results: Object.freeze(contents.results.map((result) => {
                 if (typeof result.value !== 'string' || !Number.isFinite(Number(result.value))) {
@@ -1799,11 +1800,7 @@ export interface XlsxWorkbookWriteOptions {
     /** Present only for a save that inserts, deletes, or moves rows or columns. */
     readonly structure?: XlsxStructuralWrite;
     /** Topology parsed from the verified source, in current worksheet order. */
-    readonly formulaDependencies?: readonly {
-        readonly formulaDependencies?: PackedFormulaDependencies;
-        /** A sheet's 3D-reference records; without them a 3D sum's cache is kept. */
-        readonly optionalFormulaDependencies?: PackedFormulaDependencies;
-    }[];
+    readonly formulaDependencies?: readonly FormulaDependencySheet[];
     /** Opaque cache plan precomputed for this exact edit set. */
     readonly formulaWritePlan?: XlsxFormulaWritePlan;
     readonly structuredColumnRenames?: readonly StructuredFormulaColumnRename[];
@@ -2549,6 +2546,24 @@ export function write_xlsx_workbook_cell_edits(
             (left, right) => left.sheetIndex - right.sheetIndex,
         );
     }
+    // Replay once, before planning. Cutting or trimming a range link can
+    // leave a singleton whose display supplies a previously blank value.
+    const replay_roots: XlsxFormulaCacheAddress[] = [];
+    for (const { sheetIndex, row_changes } of active) {
+        const sheet_moves = moves_by_sheet.get(sheetIndex);
+        const clear_rows = row_changes?.removeRows;
+        if (!sheet_moves?.length && !clear_rows?.length) continue;
+        const part = parts[sheetIndex];
+        if (!part) throw new Error('Could not locate a worksheet to save');
+        const rels_path = `/${rels_path_for_part(part.path)}`;
+        const xml = worksheet_scan_input(read_worksheet_bytes(sheetIndex, 'Could not read a worksheet to save'));
+        const replay = replay_worksheet_links(xml, () => read_rels_text(rels_path), {
+            moves: sheet_moves, clear_rows, sheet_name: part.name,
+            changed_singleton: (row, column) => replay_roots.push({ sheetIndex, row, column }),
+        });
+        if (replay.sheet_xml !== xml) worksheet_bytes.set(sheetIndex, replay.sheet_xml);
+        if (replay.rels_xml !== null) rels_overrides.set(rels_path, replay.rels_xml);
+    }
     const formula_invalidations_by_sheet = new Map<number, Array<{
         readonly row: number;
         readonly column: number;
@@ -2586,38 +2601,40 @@ export function write_xlsx_workbook_cell_edits(
             }
             add_formula_invalidation(result);
         }
-    } else {
-        const has_value_edits = active.some(({ edits }) => edits.length > 0);
+    }
+    const formula_write_plan = options?.formulaWritePlan?.[XLSX_FORMULA_WRITE_PLAN];
+    const unplanned_changes = replay_roots.length > 0 || (!formula_write_plan?.includesNonCellChanges && active.some(
+        ({ link_edits, row_changes }) => link_edits?.length || row_changes?.removeRows.length || row_changes?.appendRows.length,
+    ));
+    if (!formula_write_plan || unplanned_changes) {
         const formula_budget = create_workbook_budget();
-        const dependency_sheets = !has_value_edits
-            ? parts.map(() => ({}))
-            : options?.formulaDependencies?.length === parts.length
+        const dependency_sheets = options?.formulaDependencies?.length === parts.length
             ? options.formulaDependencies
-            : (() => {
-                const read = parts.map((_part, sheet_index) => worksheet_formula_dependencies(
-                    worksheet_scan_input(read_worksheet_bytes(
-                        sheet_index,
-                        'Could not read a worksheet to save',
-                    )),
-                    sheet_index,
-                    sheet_names,
-                    formula_budget,
-                ));
-                return read.map(({ dependencies, threeD }) => ({
-                    formulaDependencies: dependencies,
-                    optionalFormulaDependencies: threeD,
-                }));
-            })();
+            : parts.map((_part, sheet_index) => worksheet_formula_dependencies(
+                worksheet_scan_input(read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save')),
+                sheet_index, sheet_names, formula_budget,
+            ));
+        // Link replacement can change a synthesized display value just as a
+        // clear can promote it to a real cell. Both are roots, never edits
+        // to feed the calculator as a guessed literal.
+        const links = active.flatMap(({ sheetIndex, link_edits }) => (link_edits ?? []).map(link => ({
+            sheetIndex, row: link.row, column: link.col,
+        })));
         const formula_impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(
-            active.flatMap(({ sheetIndex, edits }) => edits.map((edit) => ({
-                sheetIndex,
-                row: edit.row,
-                column: edit.col,
+            active.flatMap(({ sheetIndex, edits }) => edits.map(edit => ({
+                sheetIndex, row: edit.row, column: edit.col,
             }))),
+            {
+                contentChanged: true,
+                links: links.concat(replay_roots),
+                removedRows: active.flatMap(({ sheetIndex, row_changes }) =>
+                    (row_changes?.removeRows ?? []).map(row => ({ sheetIndex, row }))),
+            },
         );
         for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
             const cells = [...formula_impact.forSheet(sheet_index).cells()];
-            if (cells.length > 0) formula_invalidations_by_sheet.set(sheet_index, cells);
+            if (cells.length > 0) formula_invalidations_by_sheet.set(sheet_index,
+                [...(formula_invalidations_by_sheet.get(sheet_index) ?? []), ...cells]);
         }
     }
     // A moved defined name can read other cells than before, so a formula
@@ -2674,13 +2691,12 @@ export function write_xlsx_workbook_cell_edits(
                 if (!identifiers.has('indirect') && ![...identifiers].some((identifier) => reading.has(identifier))) continue;
                 readers.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
             }
-            const { dependencies, threeD } = worksheet_formula_dependencies(
+            return worksheet_formula_dependencies(
                 worksheet_scan_input(xml),
                 sheet_index,
                 sheet_names,
                 dependency_budget,
             );
-            return { formulaDependencies: dependencies, optionalFormulaDependencies: threeD };
         });
         if (readers.length > 0) {
             const graph = compile_workbook_formula_graph(dependency_sheets);
@@ -2734,7 +2750,7 @@ export function write_xlsx_workbook_cell_edits(
                     exhausted = true;
                     break;
                 }
-                const impact = graph.invalidatedBy(batch);
+                const impact = graph.invalidatedBy(batch, { dependenciesOnly: true });
                 walked += impact.size + batch.length;
                 if (walked > MAX_ARRAY_INVALIDATION_WALK) {
                     exhausted = true;
@@ -2785,11 +2801,10 @@ export function write_xlsx_workbook_cell_edits(
         readonly column: number;
         readonly value: string;
     }>>();
-    const formula_write_plan = options?.formulaWritePlan?.[XLSX_FORMULA_WRITE_PLAN];
     // A move changes formula source text after the renderer's calculation plan
     // was made. Its numeric results describe the old formulas, so retain none;
     // every result address was already added to invalidations above.
-    for (const result of moves.length > 0 ? [] : formula_write_plan?.results ?? []) {
+    for (const result of moves.length > 0 || unplanned_changes ? [] : formula_write_plan?.results ?? []) {
         const sheet = formula_results_by_sheet.get(result.sheetIndex) ?? [];
         sheet.push(result);
         formula_results_by_sheet.set(result.sheetIndex, sheet);
@@ -2814,14 +2829,7 @@ export function write_xlsx_workbook_cell_edits(
         const sheet_xml = worksheet_scan_input(sheet_content);
 
         const rels_path = `/${rels_path_for_part(part.path)}`;
-        const sheet_moves = moves_by_sheet.get(sheetIndex);
-        const clear_rows = active_entry?.row_changes?.removeRows;
-        const rels_xml = link_edits?.length
-            ? read_rels_text(rels_path)
-            : null;
-        const replay = replay_worksheet_links(sheet_xml, () => rels_xml ?? read_rels_text(rels_path), {
-            moves: sheet_moves, clear_rows, sheet_name: part.name,
-        });
+        const rels_xml = link_edits?.length ? read_rels_text(rels_path) : null;
         const invalidations = formula_invalidations_by_sheet.get(sheetIndex) ?? [];
         const formula_result_updates = formula_results_by_sheet.get(sheetIndex) ?? [];
         const result = active_entry === undefined
@@ -2835,8 +2843,8 @@ export function write_xlsx_workbook_cell_edits(
                 calculation_chain_stale: false,
             }
             : apply_worksheet_edits({
-                worksheet_xml: replay.sheet_xml,
-                relationships_xml: replay.rels_xml ?? rels_xml,
+                worksheet_xml: sheet_xml,
+                relationships_xml: rels_xml,
                 cell_edits: edits,
                 hyperlink_edits: link_edits,
                 row_changes: active_entry.row_changes,
@@ -2851,13 +2859,13 @@ export function write_xlsx_workbook_cell_edits(
                     formula_result_updates,
                 },
             });
-        const final_rels = result.relationships_xml ?? replay.rels_xml;
+        const final_rels = result.relationships_xml;
         if (final_rels !== null) {
             replacements.push({
                 path: rels_path,
                 text: final_rels,
                 // A sheet that had no `.rels` part gets one created.
-                created: rels_xml === null && replay.rels_xml === null,
+                created: rels_xml === null,
             });
             rels_overrides.delete(rels_path);
         }
@@ -2870,7 +2878,7 @@ export function write_xlsx_workbook_cell_edits(
             replacements.push({ path, bytes: result.worksheet_xml });
         }
     }
-    // Relationships of hyperlinks the restructure dropped, where no link
+    // Relationships of hyperlinks the restructure or replay dropped, where no link
     // edit on the same worksheet already rewrote the part from them.
     for (const [path, text] of rels_overrides) replacements.push({ path, text });
     if (workbook_bytes !== undefined) replacements.push({ path: '/xl/workbook.xml', bytes: workbook_bytes });

@@ -791,7 +791,7 @@ export interface FormulaReferenceLex {
  * function, so none of them counts a parenthesis, bracket, or colon inside
  * a span.
  */
-function opaque_span_end_at(formula: string, offset: number): number | undefined {
+export function opaque_span_end_at(formula: string, offset: number): number | undefined {
     const char = formula[offset];
     if (char === '"' || char === "'") {
         let index = offset + 1;
@@ -1983,6 +1983,23 @@ export function workbook_a1_formula_references(
     });
 }
 
+/** Recognize a real sheet span without expanding it across workbook tabs. */
+export function three_d_formula_issues(formula: string): FormulaReferenceIssue[] {
+    // Every 3D form has a `:` before a `!`; most formulas have neither.
+    const colon = formula.indexOf(':');
+    if (colon < 0 || formula.indexOf('!', colon) < 0) return [];
+    return formula_reference_tokens(formula).issues.flatMap((issue) => {
+        if (issue.kind === 'threeDimensional') return [issue];
+        // `S1:Orders!B2` lexes as a range from cell S1, but Excel reads it as
+        // a span from the worksheet named S1.
+        const [own, first, last] = issue.worksheets;
+        return issue.kind === 'mixedSheets' && issue.worksheets.length === 3
+            && own === undefined && first !== undefined && last !== undefined
+            ? [{ ...issue, worksheets: [first, last] }]
+            : [];
+    });
+}
+
 /**
  * The cells a formula reads through 3D references, which
  * {@link workbook_a1_formula_references} leaves out.
@@ -1999,19 +2016,7 @@ export function workbook_3d_formula_references(
     formula_sheet_index: number,
     sheet_names: readonly string[],
 ): WorkbookA1FormulaReference[] {
-    // Every 3D form has a `:` before a `!`; most formulas have neither.
-    const colon = formula.indexOf(':');
-    if (colon < 0 || formula.indexOf('!', colon) < 0) return [];
-    const issues = formula_reference_tokens(formula).issues.flatMap((issue) => {
-        if (issue.kind === 'threeDimensional') return [issue];
-        // `S1:Orders!B2` lexes as a range from cell S1, but Excel reads it as
-        // a span from the worksheet named S1.
-        const [own, first, last] = issue.worksheets;
-        return issue.kind === 'mixedSheets' && issue.worksheets.length === 3
-            && own === undefined && first !== undefined && last !== undefined
-            ? [{ ...issue, worksheets: [first, last] }]
-            : [];
-    });
+    const issues = three_d_formula_issues(formula);
     if (issues.length === 0) return [];
     const seen = new Set(workbook_a1_formula_references(formula, formula_sheet_index, sheet_names)
         .map((reference) => three_d_key(reference)));

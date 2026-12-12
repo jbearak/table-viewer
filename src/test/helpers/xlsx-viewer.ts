@@ -5,7 +5,7 @@ import { vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for } from '../../viewer-controller';
 import { with_in_memory_authority_transactions } from '../../state-authority';
-import type { PerFileState, WorksheetPendingEdits } from '../../types';
+import { dirty_entry_writes_value, type CsvDirtyEntry, type PerFileState, type WorksheetPendingEdits } from '../../types';
 import type { PendingRowFormatTemplate, StructuralBasis } from '../../pending-changes';
 import type { StructuralEditingCapability } from '../../viewer-snapshot';
 import { ZipPackage } from '../../zip-package';
@@ -84,7 +84,7 @@ export interface OpenXlsx {
     save(worksheets: readonly {
         sheetIndex: number;
         structural?: Partial<WorksheetPendingEdits>;
-        cells?: Record<string, { value: string; base: string }>;
+        cells?: Record<string, CsvDirtyEntry>;
     }[]): Promise<{ success: boolean; receipt?: Record<string, unknown>; rejection?: Record<string, unknown> }>;
     /**
      * Prepare and commit one history replay of cell overlays on sheet 0; the
@@ -232,7 +232,9 @@ export async function open_xlsx(
                     worksheets: worksheets.map(({ sheetIndex, structural, cells = {} }) => ({
                         sheetIndex,
                         sheetName: sheet_name(sheetIndex),
-                        edits: Object.fromEntries(Object.entries(cells).map(([key, entry]) => [key, entry.value])),
+                        edits: Object.fromEntries(Object.entries(cells)
+                            .filter(([, entry]) => dirty_entry_writes_value(entry))
+                            .map(([key, entry]) => [key, entry.value])),
                         dirtyEdits: cells,
                         ...(structural === undefined ? {} : {
                             structuralChanges: {
