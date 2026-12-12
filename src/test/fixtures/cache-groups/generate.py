@@ -123,3 +123,10 @@ with book('spill-result-string') as w:
     s.write_column('A1', [1, 0])
     s.write_dynamic_array_formula('B1:B2', '=IF(A1:A2>0,"#SPILL!",2)', None, '#SPILL!')
     s.write('B2', 2)
+
+with book('transpose') as w:
+    s = w.add_worksheet('Data')
+    s.write_array_formula('C1:E1', '=TRANSPOSE(A2 : A4)', None, 2)
+    s.write('D1', 3)
+    s.write('E1', 4)
+    s.write_column('A2', [2, 3, 4])

@@ -73,8 +73,8 @@ export interface CellEditOverlay {
     /** Parsed rich value of a dirty Markdown edit. This is the paint authority
      * while the workbook has not yet been saved and reloaded. */
     dirty_rich?: RichText;
-    /** The dirty XLSX value is a formula whose calculated result is unknown. */
-    formula_result_pending?: true;
+    /** An unknown formula result. A follower has no independent value to compare against. */
+    formula_result_pending?: true | 'follower';
     /** Newly calculated display text for a dirty or transitively affected formula. */
     formula_result?: string;
     /** themeOverride background tint for dirty / conflicted cells. */
@@ -282,7 +282,7 @@ export function displayed_text(
     overlay: CellEditOverlay | undefined,
 ): string {
     if (overlay?.formula_result !== undefined || overlay?.formula_result_pending) {
-        const base = persisted_displayed_text(c, show_formatting);
+        const base = overlay.formula_result_pending === 'follower' ? '' : persisted_displayed_text(c, show_formatting);
         const result = overlay.formula_result ?? UNKNOWN_XLSX_FORMULA_RESULT;
         return formula_result_replaces_base(base)
             ? result
@@ -359,7 +359,7 @@ function rich_cell(
             ? deleted_lines(display, diff_colors)
             : overlay?.formula_result !== undefined || overlay?.formula_result_pending
             ? formula_result_lines(
-                persisted_displayed_text(c, show_formatting),
+                overlay.formula_result_pending === 'follower' ? '' : persisted_displayed_text(c, show_formatting),
                 overlay.formula_result ?? UNKNOWN_XLSX_FORMULA_RESULT,
                 diff_colors,
             )

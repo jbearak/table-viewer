@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
+import { XlsxDataSource } from '../data-source/xlsx-source';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8117,6 +8119,116 @@ describe('editing session save and release', () => {
             .find(message => message.type === 'requestFormulaCalculation' && message.layouts);
         expect(request?.layouts[1].tailRemovedSourceRows).toEqual([1]);
         expect(request?.targets).toEqual([{ sheetIndex: 0, row: 0, column: 0 }]);
+    });
+
+    it('hides the cached COUNTA when a tail removal leaves a singleton hyperlink', async () => {
+        const { build_fixture_xlsx, row, cell } = await import('./helpers/xlsx-structure-fixture');
+        // The generators also write the linked cell, preventing the display from supplying its value.
+        const raw = build_fixture_xlsx({ sheets: [
+            { name: 'Totals', body: '<sheetData>' + row(1, [cell('A1', { f: 'COUNTA(Data!A1)', v: 0 })]) + '</sheetData>' },
+            { name: 'Data', body: '<sheetData>' + row(1, [cell('B1', 3)]) + row(2, [cell('A2', 5)])
+                + '</sheetData><hyperlinks><hyperlink ref="A1:A2" location="Data!B1" display="label"/></hyperlinks>' },
+        ] });
+        const meta = (await XlsxDataSource.create(raw)).meta();
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown', csvEditSessionId: 'link-tail' },
+            state: { pendingEdits: [{
+                sheetName: 'Data', cells: {}, formatTemplates: [], appendedRows: [], conflicts: [],
+                tailRemovals: [{
+                    appendHistoryId: 'saved', sourceRow: 1, savedFingerprint: 'fingerprint',
+                    savedRow: { cells: {}, format: { kind: 'none' } },
+                }],
+                appendBasis: { sourceRowCount: 2, columnCount: 2,
+                    schemaFingerprint: transform_schema_for_sheet(meta.sheets[1]) },
+            }] },
+        }));
+        const impact = grid_shell_mock.latest_props?.pending_formula_impact as GridShellProps['pending_formula_impact'];
+        expect(impact?.has(0, 0)).toBe(true);
+        expect(post_message.mock.calls.some(([m]) => m.type === 'requestFormulaCalculation')).toBe(false);
+    });
+
+    it.each([false, true])('masks stored array followers through edit reversal and redo (clear-only %s)', async fallback => {
+        const meta = (await XlsxDataSource.create(readFileSync('src/test/fixtures/cache-seeds/outputs.xlsx'))).meta();
+        if (fallback) meta.sheets[0].formulaCache!.unknownOutput = true;
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' },
+        }));
+        await request_edit_session();
+        await dispatch_host_message({
+            type: 'editSessionResult', granted: true, editSessionId: 'arrays', sheetIndex: 0, pendingEdits: {},
+        });
+        const store = grid_shell_mock.latest_props?.edit_session as EditSessionStore;
+        const impact = () => grid_shell_mock.latest_props?.pending_formula_impact as GridShellProps['pending_formula_impact'];
+        expect(impact()?.has(2, 3)).toBe(false);
+        for (const dirty of [true, false, true, false]) {
+            await act(async () => {
+                if (dirty) store.commit('arrays', '2:0', { value: '7', base: '5' });
+                else store.remove('arrays', '2:0');
+            });
+            expect(impact()?.has(2, 3)).toBe(dirty); // D3 is a follower
+            expect(impact()?.has(2, 4)).toBe(dirty); // E3 reads it
+            expect(impact()?.has(2, 7)).toBe(false);
+        }
+        const requests = post_message.mock.calls.map(([m]) => m).filter(m => m.type === 'requestFormulaCalculation');
+        expect(requests.length > 0).toBe(!fallback);
+        for (const request of requests) expect(request.targets).not.toContainEqual({ row: 2, column: 3, sheetIndex: 0 });
+    });
+
+    it('projects a moved ROW() and its readers from source coordinates before calculating', async () => {
+        const meta = make_meta(['Data', 'Other'], false);
+        Object.assign(meta.sheets[0], { columnCount: 2, rowCount: 3, sourceRowCount: 3, formulaCells: [2, 1] });
+        meta.sheets[1].formulaCells = [0, 0];
+        meta.sheets[1].formulaDependencies = [0, 0, 0, 2, 1, 2, 1];
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown', csvEditSessionId: 'insert' },
+            state: { pendingEdits: [{
+                sheetName: 'Data', cells: {}, conflicts: [], tailRemovals: [],
+                formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                appendedRows: [{ id: 'insert-row:a', origin: 'insert', cells: {}, formatTemplateId: 'plain', createdOrder: 1 }],
+                appendBasis: { sourceRowCount: 3, columnCount: 2, schemaFingerprint: transform_schema_for_sheet(meta.sheets[0]) },
+                rowLayout: {
+                    runs: [{ kind: 'source', start: 0, count: 2 }, { kind: 'pending', ids: ['insert-row:a'] },
+                        { kind: 'source', start: 2, count: 1 }],
+                    removedSourceRows: [], discardedPendingRows: [],
+                },
+                structuralBasis: { kind: 'xlsx', worksheetPartDigest: 'sheet', sharedStringsDigest: null,
+                    stylesDigest: 'styles', workbookDigest: 'workbook', sourceRowCount: 3, sourceColumnCount: 2 },
+            }] },
+        }));
+        const impact = grid_shell_mock.latest_props?.pending_formula_impact as GridShellProps['pending_formula_impact'];
+        expect(impact?.has(2, 1)).toBe(true);
+        const request = post_message.mock.calls.map(([m]) => m).find(m => m.type === 'requestFormulaCalculation' && m.layouts);
+        expect(request?.targets).toEqual(expect.arrayContaining([
+            { sheetIndex: 0, row: 3, column: 1 }, { sheetIndex: 1, row: 0, column: 0 },
+        ]));
+        expect(request?.targets).not.toContainEqual({ sheetIndex: 0, row: 2, column: 1 });
+    });
+
+    it('masks a named array and its reader on another sheet after a layout-only deletion', async () => {
+        const meta = (await XlsxDataSource.create(readFileSync('src/test/fixtures/cache-groups/layout.xlsx'))).meta();
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown', csvEditSessionId: 'delete' },
+            state: { pendingEdits: [{
+                sheetName: 'Data', cells: {}, conflicts: [], formatTemplates: [], appendedRows: [], tailRemovals: [],
+                rowLayout: {
+                    runs: [{ kind: 'source', start: 0, count: 3 }],
+                    removedSourceRows: [{ start: 1, count: 1 }], discardedPendingRows: [],
+                },
+                structuralBasis: { kind: 'xlsx', worksheetPartDigest: 'sheet', sharedStringsDigest: null,
+                    stylesDigest: 'styles', workbookDigest: 'workbook', sourceRowCount: 3, sourceColumnCount: 1 },
+            }] },
+        }));
+        await click_sheet_tab('Calc');
+        const impact = grid_shell_mock.latest_props?.pending_formula_impact as GridShellProps['pending_formula_impact'];
+        expect(impact?.has(0, 1)).toBe(true);
+        expect(impact?.has(0, 2)).toBe(true);
+        const request = post_message.mock.calls.map(([m]) => m).find(m => m.type === 'requestFormulaCalculation' && m.layouts);
+        expect(request?.targets).toContainEqual({ sheetIndex: 1, row: 0, column: 2 });
+        expect(request?.targets).not.toContainEqual({ sheetIndex: 1, row: 0, column: 1 });
     });
 
     it('projects recursive formula invalidations across worksheet switches', async () => {
@@ -27995,6 +28107,31 @@ describe('view steps in history', () => {
             // Kept where the test reads what the answer itself posted.
             if (options.viewMoved === undefined && options.keep_messages === undefined) post_message.mockClear();
         }
+
+        it('restores the output mask through menu undo, redo and return to clean', async () => {
+            const { post_message } = await render_app();
+            const meta = table_meta();
+            meta.sheets[0].formulaCells = [0, 1];
+            meta.sheets[0].formulaDependencies = [0, 1, 0, 0, 0, 0, 0];
+            meta.sheets[0].formulaCache = {
+                onEdit: [], outputs: [{ firstRow: 0, firstColumn: 1, lastRow: 0, lastColumn: 2 }],
+            };
+            await open(post_message, {}, meta);
+            await acquire_editing_session(post_message, 'first-session');
+            await act(async () => {
+                props().edit_session!.commit('first-session', '0:0', { value: 'edited', base: 'Alice' });
+            });
+            record_edit('edited');
+            const masked = () => props().pending_formula_impact?.has(0, 2);
+            expect(masked()).toBe(true);
+            post_message.mockClear();
+            for (const command of [undo, redo, undo]) {
+                await command();
+                await complete_cell_replay(post_message);
+                expect(masked()).toBe(command === redo);
+            }
+            expect(latest_store_edits()).toEqual({});
+        });
 
         describe('a commit whose view moved after its write landed', () => {
             const ROW_0 = { displayRowStart: 0, displayRowEnd: 0, mappingGeneration: 1 };

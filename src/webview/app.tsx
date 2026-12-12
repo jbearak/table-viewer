@@ -163,6 +163,7 @@ import {
     prospective_formula_targets,
     webview_formula_workbook,
 } from './formula-anchor-model';
+import { grid_formula_impact, tail_link_roots } from './formula-grid-impact';
 import { use_pending_snapshot } from './pending-snapshot';
 import { capture_pending_formula_reference_bases } from '../pending-formula-rebase';
 import {
@@ -1577,7 +1578,12 @@ export function App(): React.JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }), [source_formula_edits, formula_header_coordinate_signature]);
     const formula_roots = formula_calculation_edits;
-    const formula_links = formula_roots_projection.links;
+    const formula_links = useMemo(() => {
+        const links = formula_roots_projection.links;
+        if (!removed_formula_rows.length) return links;
+        const remnants = tail_link_roots(meta?.sheets ?? [], removed_formula_rows);
+        return remnants.length ? links.concat(remnants) : links;
+    }, [formula_roots_projection.links, removed_formula_rows, meta?.sheets]);
     const has_row_changes = removed_formula_rows.length > 0 || prospective_formula_row_counts.some(
         (count, sheet) => count !== meta?.sheets[sheet]?.sourceRowCount,
     );
@@ -3749,16 +3755,14 @@ export function App(): React.JSX.Element {
         // eslint-disable-next-line react-hooks/exhaustive-deps
         [formula_graph_key],
     );
+    const layout_workbook = prospective_formula_state?.workbook;
+    const layout_cells = useMemo(() => layout_workbook
+        ? layout_affected_formula_cells(layout_workbook, prospective_formula_sheets)
+        : [], [layout_workbook, prospective_formula_sheets]);
     const formula_calculation_plan = useMemo(() => {
         if (prospective_formula_state !== undefined) {
-            // Formulas that name a restructured worksheet, and their
-            // dependents and the edits' dependents, recalculate at their
-            // prospective addresses; every other formula keeps its source
-            // result.
-            const layout_cells = layout_affected_formula_cells(
-                prospective_formula_state.workbook,
-                meta?.sheets ?? [],
-            );
+            // Seed at source coordinates. Only the calculation request
+            // and its results use prospective addresses.
             const impact = workbook_impact_with_cells(
                 workbook_formula_graph.invalidatedBy([
                     ...prospective_formula_state.graphRoots,
@@ -3802,6 +3806,7 @@ export function App(): React.JSX.Element {
         );
     }, [
         dependency_formula_impact,
+        layout_cells,
         formula_links,
         formula_calculation_edits,
         formula_calculation_edit_signature,
@@ -3814,7 +3819,10 @@ export function App(): React.JSX.Element {
         too_many_formula_calculation_edits,
         workbook_formula_graph,
     ]);
-    const formula_impact = formula_calculation_plan.impact;
+    const active_formula_impact = useMemo(() => grid_formula_impact(
+        formula_calculation_plan.impact.forSheet(active_sheet_index),
+        prospective_formula_sheets[active_sheet_index]?.formulaCache,
+    ), [formula_calculation_plan.impact, active_sheet_index, prospective_formula_sheets]);
     const formula_calculation_targets = formula_calculation_plan.targets;
     const [source_formula_calculation, set_source_formula_calculation] = useState<{
         readonly graphKey: string;
@@ -15198,7 +15206,7 @@ export function App(): React.JSX.Element {
             key={`${active_sheet_index}:${current_sheet.worksheetId ?? current_sheet.name}:${load_epoch}:${grid_mount_epoch}`}
             sheet_meta={current_sheet}
             sheet_index={active_sheet_index}
-            pending_formula_impact={formula_impact.forSheet(active_sheet_index)}
+            pending_formula_impact={active_formula_impact}
             formula_results={active_formula_results}
             source_formula_results={active_source_formula_results}
             cell_moves={formula_moves}
