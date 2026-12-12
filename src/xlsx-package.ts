@@ -73,7 +73,7 @@ import {
     worksheet_part_entries_from_package,
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
-import { parse_relationships, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
+import { parse_relationships, rels_path_for_part, scan_relationships_document, type OoxmlRelationship } from './ooxml-relationships';
 import {
     formula_targets,
     resolve_target,
@@ -92,13 +92,15 @@ import {
     anchor_text,
     default_font_digit_width,
     moved_note_box,
-    moved_shape_style,
+    replay_shape_style,
+    MAX_WORKSHEET_NOTES,
+    scan_threaded_comments,
     scan_comment_refs,
     scan_vml_notes,
     worksheet_layout,
     worksheet_legacy_drawing_ids,
 } from './xlsx-note-move';
-import type { MovedNoteBox, SheetLayout } from './xlsx-note-move';
+import type { CommentRef, SheetLayout, ThreadedComment } from './xlsx-note-move';
 import type { PendingRowId } from './pending-changes';
 import type { PendingColumnId } from './worksheet-layout';
 import {
@@ -585,8 +587,6 @@ export function xlsx_append_row_format_reader(
 const COMMENTS_RELATIONSHIP_SUFFIX = '/relationships/comments';
 const THREADED_COMMENT_RELATIONSHIP
     = 'http://schemas.microsoft.com/office/2017/10/relationships/threadedComment';
-/** The most notes a worksheet's notes part is read for; past it, it refuses. */
-const MAX_WORKSHEET_NOTES = 1_048_576;
 const NOTE_REF = /^\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})$/;
 
 /**
@@ -598,36 +598,33 @@ function worksheet_note_rows(zip: ZipPackage, sheet_path: string): ReadonlySet<n
     return new Set(worksheet_note_cells(zip, sheet_path).map((cell) => cell.row));
 }
 
-/** The 0-based cells a note or threaded comment is attached to, read as
- *  {@link worksheet_note_rows} reads them. */
-function worksheet_note_cells(
-    zip: ZipPackage,
-    sheet_path: string,
-): readonly { readonly row: number; readonly col: number }[] {
-    const rows: { row: number; col: number }[] = [];
-    const unreadable = (): never => {
-        throw new Error('Table Viewer could not read the notes on this worksheet.');
-    };
-    /** The part's bytes, refused unless they are UTF-8 the scanners can read. */
-    const utf8_part = (path: string): Uint8Array | null => {
-        const bytes = read_part_bytes(zip, path);
-        if (bytes === null) return null;
-        try {
-            assert_utf8_part(bytes, path);
-        } catch {
-            unreadable();
-        }
-        return bytes;
-    };
-    /**
-     * Every start tag named `local` in the part. A scan that stopped at
-     * malformed markup finds fewer elements than this, so it refuses instead
-     * of reporting the rows before the damage as the only ones.
-     */
-    const start_tags = (text: string, local: string): number =>
-        text.match(new RegExp(`<(?:[^\\s<>/!?:]+:)?${local}[\\s/>]`, 'g'))?.length ?? 0;
-    const rels_bytes = utf8_part(`/${rels_path_for_part(sheet_path)}`);
-    if (rels_bytes === null) return rows;
+function unreadable_notes(): never {
+    throw new Error('Table Viewer could not read the notes on this worksheet.');
+}
+
+/** The part's bytes, refused unless they are UTF-8 the scanners can read. */
+function note_bytes(zip: ZipPackage, path: string): Uint8Array | null {
+    const bytes = read_part_bytes(zip, path);
+    if (bytes === null) return null;
+    try {
+        assert_utf8_part(bytes, path);
+    } catch {
+        unreadable_notes();
+    }
+    return bytes;
+}
+
+/**
+ * Every start tag named `local` in the part. A scan that stopped at
+ * malformed markup finds fewer elements than this, so it refuses instead
+ * of reporting the rows before the damage as the only ones.
+ */
+const start_tags = (text: string, local: string): number =>
+    text.match(new RegExp(`<(?:[^\\s<>/!?:]+:)?${local}[\\s/>]`, 'g'))?.length ?? 0;
+
+function note_relationships(zip: ZipPackage, sheet_path: string): Map<string, OoxmlRelationship> {
+    const rels_bytes = note_bytes(zip, `/${rels_path_for_part(sheet_path)}`);
+    if (rels_bytes === null) return new Map();
     const rels_xml = utf8_text(rels_bytes);
     // A relationships part that doesn't parse could hide a notes part.
     // Every relationship must parse, with its own Id: one dropped or
@@ -636,29 +633,40 @@ function worksheet_note_cells(
     const relationships = parse_relationships(rels_xml);
     if (document === undefined
         || document.relationships.length !== start_tags(rels_xml, 'Relationship')
-        || relationships.size !== document.relationships.length) unreadable();
+        || relationships.size !== document.relationships.length) unreadable_notes();
+    return relationships;
+}
+
+/** The 0-based cells a note or threaded comment is attached to, read as
+ *  {@link worksheet_note_rows} reads them. */
+function worksheet_note_cells(
+    zip: ZipPackage,
+    sheet_path: string,
+): readonly { readonly row: number; readonly col: number }[] {
+    const rows: { row: number; col: number }[] = [];
+    const relationships = note_relationships(zip, sheet_path);
     for (const relationship of relationships.values()) {
         if (relationship.external) continue;
         const threaded = relationship.type === THREADED_COMMENT_RELATIONSHIP;
         if (!threaded && !relationship.type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) continue;
-        const xml = utf8_part(`/${resolve_target(sheet_path, relationship.target)}`) ?? unreadable();
+        const xml = note_bytes(zip, `/${resolve_target(sheet_path, relationship.target)}`) ?? unreadable_notes();
         const local = threaded ? 'threadedComment' : 'comment';
         const parent = threaded
             ? find_first_element_by_local_name(xml, 'ThreadedComments')
             : find_first_element_by_local_name(xml, 'commentList');
         // A notes part with no list holds no notes; a threaded-comment part
         // must have its root.
-        if (parent === null && threaded) unreadable();
+        if (parent === null && threaded) unreadable_notes();
         const children = parent === null
             ? []
             : direct_child_elements(xml, parent.element, MAX_WORKSHEET_NOTES)
                 .filter((child) => child.name.slice(child.name.lastIndexOf(':') + 1) === local);
         if (children.length > MAX_WORKSHEET_NOTES
-            || children.length !== start_tags(utf8_text(xml), local)) unreadable();
+            || children.length !== start_tags(utf8_text(xml), local)) unreadable_notes();
         for (const child of children) {
             const ref = get_xml_attr(opening_tag_text(xml, child.element), 'ref');
             const match = ref === null ? null : NOTE_REF.exec(ref);
-            if (match === null) unreadable();
+            if (match === null) unreadable_notes();
             let col = 0;
             for (const letter of match![1].toUpperCase()) col = col * 26 + letter.charCodeAt(0) - 64;
             rows.push({ row: Number(match![2]) - 1, col: col - 1 });
@@ -670,7 +678,7 @@ function worksheet_note_cells(
 const VML_DRAWING_RELATIONSHIP_SUFFIX = '/relationships/vmlDrawing';
 
 /**
- * Each part a worksheet links to (by {@link part_identity}), with the
+ * Each part a worksheet links to (by {@link part_name_key}), with the
  * worksheet of every link to it, read once for all the worksheets a save
  * moves notes on; `unreadable` when some worksheet's relationships part
  * can't be read whole, so a link to a notes part could be hiding in it.
@@ -678,28 +686,48 @@ const VML_DRAWING_RELATIONSHIP_SUFFIX = '/relationships/vmlDrawing';
 function worksheet_part_sources(
     zip: ZipPackage,
     parts: readonly { readonly path: string }[],
-): Map<string, string[]> | 'unreadable' {
+) {
     const sources = new Map<string, string[]>();
+    const annotations: { comments: string[]; threads: string[] }[] = [];
+    const indexed = new Set<string>();
+    let has_threads = false;
     for (const part of parts) {
         const text = read_part_text(zip, `/${rels_path_for_part(part.path)}`);
         if (text === null) continue;
         // Every link, read element by element: a repeated Id can't hide one,
         // and a scan that stopped short of a `<Relationship>` tag refuses.
         const document = scan_relationships_document(text);
-        if (document === undefined
-            || document.relationships.length !== (text.match(/<(?:[^\s<>/!?:]+:)?Relationship[\s/>]/g)?.length ?? 0)) {
+        if (document === undefined || document.relationships.length !== start_tags(text, 'Relationship')) {
             return 'unreadable';
         }
+        const comments: string[] = [];
+        const threads: string[] = [];
         for (const { openTag } of document.relationships) {
             const target = get_xml_attr(openTag, 'Target');
-            if (target === null || get_xml_attr(openTag, 'TargetMode') === 'External') continue;
-            const identity = part_identity(resolve_target(part.path, target));
+            const type = get_xml_attr(openTag, 'Type');
+            if (!target || !type || !get_xml_attr(openTag, 'Id')) return 'unreadable';
+            if (get_xml_attr(openTag, 'TargetMode') === 'External') continue;
+            const path = `/${resolve_target(part.path, target)}`;
+            const identity = part_name_key(path);
+            // Scan each distinct annotation part once, but count every link
+            // below so sharing and aliases still prevent a rewrite.
+            if (!indexed.has(identity)) {
+                if (type === THREADED_COMMENT_RELATIONSHIP) {
+                    threads.push(path);
+                    indexed.add(identity);
+                } else if (type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) {
+                    comments.push(path);
+                    indexed.add(identity);
+                }
+            }
             const list = sources.get(identity);
             if (list === undefined) sources.set(identity, [part.path]);
             else list.push(part.path);
         }
+        if (threads.length) has_threads = true;
+        if (comments.length || threads.length) annotations.push({ comments, threads });
     }
-    return sources;
+    return { sources, annotations, has_threads };
 }
 
 /**
@@ -718,27 +746,161 @@ function workbook_default_font(zip: ZipPackage): ReturnType<typeof default_font_
     return default_font_digit_width(bytes);
 }
 
-/** A package part's name compared as OPC compares them: decoded, any case. */
-function part_identity(path: string): string {
-    let decoded = path.replace(/^\/+/, '');
-    try {
-        decoded = decodeURIComponent(decoded);
-    } catch {
-        // A malformed escape is compared as written.
+interface NotePart<T> {
+    readonly path: string;
+    readonly bytes: Uint8Array;
+    readonly records: readonly T[];
+}
+
+/** A root must be unique, and every reply must be a direct child in its
+ * part. Check all ids before joining, including replies preceding their root
+ * and entries without a usable ref. A stale ref never determines membership. */
+function index_threads(parts: readonly NotePart<ThreadedComment>[]) {
+    const roots = new Map<string, NotePart<ThreadedComment>>();
+    const ids = new Set<string>();
+    const parents = new Set<string>();
+    const invalid = new Set<string>();
+    for (const part of parts) {
+        for (const { id, parent } of part.records) {
+            if (parent) parents.add(parent);
+            if (!id) {
+                if (parent) invalid.add(parent);
+                continue;
+            }
+            if (ids.has(id) || parent === null) invalid.add(id);
+            ids.add(id);
+            if (parent === undefined) roots.set(id, part);
+        }
     }
-    return decoded.toLowerCase();
+    for (const part of parts) {
+        for (const { id, parent } of part.records) {
+            if (parent && (roots.get(parent) !== part || !id || invalid.has(id) || parents.has(id))) {
+                invalid.add(parent);
+            }
+        }
+    }
+    return { roots, invalid };
+}
+
+/** A failed scan is distinct from an empty part. It can be skipped while
+ * looking for independent copies on other worksheets, but when that sheet
+ * itself is cut the cached failure must be reported. */
+function annotation_reader<T>(zip: ZipPackage, scan: (bytes: Uint8Array) => T[] | undefined) {
+    const cache = new Map<string, NotePart<T> | Error>();
+    const load = (path: string): NotePart<T> | Error => {
+        let bytes: Uint8Array | null;
+        try {
+            bytes = read_part_bytes(zip, path);
+            if (bytes) assert_rewritable_utf8(bytes, path);
+        } catch (error) {
+            if (!(error instanceof Error)) throw error;
+            return error;
+        }
+        if (!bytes) return new Error('Missing part.');
+        const records = scan(bytes);
+        return records ? { path, bytes, records } : new Error('Invalid markup.');
+    };
+    const read = (path: string) => {
+        const key = part_name_key(path);
+        const cached = cache.get(key);
+        if (cached) return cached;
+        const part = load(path);
+        cache.set(key, part);
+        return part;
+    };
+    return {
+        required(path: string, sheet: string) {
+            const part = read(path);
+            if (part instanceof Error) {
+                throw new Error(`Table Viewer could not read the notes on "${sheet}" in ${path}. ${part.message}`);
+            }
+            return part;
+        },
+        read,
+    };
+}
+
+/** Cache annotation scans for one Save. Only moving a tc= author needs
+ * other worksheets' comment records. Plain notes only need their links. */
+function note_move_reader(zip: ZipPackage, parts: readonly { path: string }[]) {
+    const comments = annotation_reader(zip, scan_comment_refs);
+    const threads = annotation_reader(zip, scan_threaded_comments);
+    const drawings = annotation_reader(zip, (bytes) => scan_vml_notes(bytes, true));
+    let links: ReturnType<typeof worksheet_part_sources> | undefined;
+    const sources = () => links ??= worksheet_part_sources(zip, parts);
+    const identities = () => {
+        const all = sources();
+        if (all === 'unreadable') return unreadable_notes();
+        const roots = new Set<string>();
+        const invalid = new Set<string>();
+        const ambiguous = new Set<string>();
+        const multiple_parts = new Set<string>();
+        const unpaired = new Set<string>();
+        const copies = new Set<string>();
+        const member_of = new Map<string, string>();
+        const seen = new Set<CommentRef['author']>();
+        for (const sheet of all.annotations) {
+            const files = sheet.threads.flatMap((path) => {
+                const file = threads.read(path);
+                return file instanceof Error ? [] : [file];
+            });
+            const local = index_threads(files);
+            for (const id of local.invalid) invalid.add(id);
+            for (const file of files) {
+                for (const { id, parent } of file.records) {
+                    if (!id) continue;
+                    const root = parent ?? id;
+                    const previous = member_of.get(id);
+                    if (previous && previous !== root) {
+                        invalid.add(previous);
+                        invalid.add(root);
+                    }
+                    member_of.set(id, root);
+                }
+            }
+            const markers = new Set<string>();
+            for (const path of sheet.comments) {
+                const file = comments.read(path);
+                if (file instanceof Error) continue;
+                for (const ref of file.records) {
+                    if (ref.thread) {
+                        if (markers.has(ref.thread)) copies.add(ref.thread);
+                        markers.add(ref.thread);
+                    }
+                    // A long author can be used by many comments.
+                    if (ref.author && !seen.has(ref.author)) {
+                        seen.add(ref.author);
+                        if (ref.author.markers.size > 1) {
+                            for (const id of ref.author.markers) ambiguous.add(id);
+                        }
+                    }
+                }
+            }
+            // A copied worksheet can have its own root and placeholder with
+            // the same ids. Only a one-to-one pair on each sheet is independent.
+            for (const id of local.roots.keys()) {
+                if (roots.has(id)) multiple_parts.add(id);
+                roots.add(id);
+                if (!markers.has(id)) unpaired.add(id);
+            }
+            for (const id of markers) if (!local.roots.has(id)) unpaired.add(id);
+        }
+        for (const id of multiple_parts) if (copies.has(id)) unpaired.add(id);
+        return { roots, invalid, ambiguous, unpaired };
+    };
+    let global: ReturnType<typeof identities> | undefined;
+    return {
+        comments: comments.required,
+        threads: threads.required,
+        drawing: drawings.read,
+        sources,
+        identities: () => global ??= identities(),
+    };
 }
 
 /**
- * The comments and VML drawing parts, rewritten so each note a cut moved
- * sits on the cell its content was pasted to, as Excel moves it: the
- * comment's `ref`, the Note shape's `Row` and `Column`, and its box's
- * `Anchor`, shifted by the cell's own offset in pixels. Moves replay one
- * gesture at a time, the cells of one gesture moving together. A note that
- * ends where it began, or a sheet with no note on a moved cell, changes
- * nothing. Refuses, naming the note, whatever it can't move without guessing:
- * a note landing on another note, a threaded comment, a part shared with
- * another worksheet, or markup it can't read.
+ * Replay cuts on logical annotations. A placeholder, its thread and its
+ * Note shape occupy one cell. Prepare all replacements before writing any.
  */
 function moved_note_parts(
     zip: ZipPackage,
@@ -746,15 +908,13 @@ function moved_note_parts(
     sheet_index: number,
     sheet_xml: Uint8Array,
     sheet_moves: readonly XlsxFormulaCellMove[],
-    part_sources: () => ReadonlyMap<string, readonly string[]> | 'unreadable',
+    reader: ReturnType<typeof note_move_reader>,
     workbook_font: () => ReturnType<typeof default_font_digit_width>,
 ): { path: string; bytes: Uint8Array }[] {
     const part = parts[sheet_index];
     const moves = sheet_moves.filter((move) =>
         move.sourceRow !== move.destinationRow || move.sourceColumn !== move.destinationColumn);
     if (moves.length === 0) return [];
-    const noted = worksheet_note_cells(zip, part.path);
-    if (noted.length === 0) return [];
     const key = (row: number, col: number) => `${row}:${col}`;
     const cell_of = (cell_key: string) => {
         const [row, col] = cell_key.split(':').map(Number);
@@ -770,14 +930,54 @@ function moved_note_parts(
             + 'Undo the cut, or move the cells in Excel.',
         );
     };
-    // Where each note is now, by the cell it started on.
-    const at = new Map<string, string>();
-    const repeated = new Set<string>();
-    for (const cell of noted) {
-        const cell_key = key(cell.row, cell.col);
-        if (at.has(cell_key)) repeated.add(cell_key);
-        at.set(cell_key, cell_key);
+    const relationships = note_relationships(zip, part.path);
+    const internal = [...relationships.entries()].filter(([, relationship]) => !relationship.external);
+    const comments = new Set<NotePart<CommentRef>>();
+    const threaded = new Set<NotePart<ThreadedComment>>();
+    for (const [, { type, target }] of internal) {
+        const path = `/${resolve_target(part.path, target)}`;
+        if (type === THREADED_COMMENT_RELATIONSHIP) threaded.add(reader.threads(path, part.name));
+        else if (type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) comments.add(reader.comments(path, part.name));
     }
+
+    // MS-XLSX 2.3.7.3.1 uses the placeholder cell even when the stored
+    // thread's refs disagree. Each additional placeholder represents a copy.
+    const at = new Map<string, string>();
+    const refs_at = new Map<string, CommentRef>();
+    const repeated = new Set<string>();
+    const placeholders = new Set<string>();
+    for (const { records } of comments) {
+        for (const ref of records) {
+            const cell = key(ref.row, ref.col);
+            if (at.has(cell)) repeated.add(cell);
+            at.set(cell, cell);
+            refs_at.set(cell, ref);
+            if (ref.thread) placeholders.add(ref.thread);
+        }
+    }
+    // Unmatched threads still occupy their raw cells. Don't let a move
+    // silently detach one or overwrite it, even on an intermediate hop.
+    const unresolved = new Map<string, string>();
+    const local = index_threads([...threaded]);
+    for (const file of threaded) {
+        for (const { id, parent, ref } of file.records) {
+            const root = parent ?? id;
+            if (root && placeholders.has(root) && local.roots.has(root) && !local.invalid.has(root)) continue;
+            // A ref-less orphan has no cell to reserve. Its id and parent
+            // still participate in membership checks above.
+            if (!ref) continue;
+            const cell = key(ref.row, ref.col);
+            at.set(cell, cell);
+            if (!root || !local.roots.has(root) || local.invalid.has(root)) {
+                unresolved.set(cell, `the threaded comment on ${a1(cell)} has ambiguous ids, parents or refs`);
+                continue;
+            }
+            const author = refs_at.get(cell)?.author;
+            const detail = author?.markers.size === 0 ? ` (the legacy comment names plain author "${author.name}")` : '';
+            unresolved.set(cell, `the threaded comment on ${a1(cell)} has no matching tc= placeholder${detail}`);
+        }
+    }
+    if (at.size === 0) return [];
     // Each note's cells, gesture by gesture, by the cell it started on.
     const paths = new Map<string, string[]>();
     const gestures = new Map<number, XlsxFormulaCellMove[]>();
@@ -800,6 +1000,10 @@ function moved_note_parts(
         for (const { origin, destination } of lifted) {
             // Excel would replace the note already there; this save never
             // deletes one.
+            const occupant = at.get(destination);
+            if (occupant && unresolved.has(occupant)) {
+                refuse(origin, `would land on ${a1(destination)}, where ${unresolved.get(occupant)}`);
+            }
             if (at.has(destination)) refuse(origin, `would land on ${a1(destination)}, which has a note of its own`);
             at.set(destination, origin);
             const path = paths.get(origin);
@@ -807,32 +1011,17 @@ function moved_note_parts(
             else path.push(destination);
         }
     }
-    // Every note a cut moved, even one cut back to its own cell: its box
-    // replays each cut, as saving after each one would.
+    // A round trip in one Save preserves even the original box. Two separate
+    // saves can differ, since the first may commit a clamp at the sheet edge.
     const moved = new Map<string, string>();
-    for (const [origin, path] of paths) if (path.some((cell) => cell !== origin)) moved.set(origin, path[path.length - 1]);
-    if (moved.size === 0) return [];
-    for (const origin of moved.keys()) {
-        if (repeated.has(origin)) refuse(origin, 'is stored twice, so Table Viewer can\'t tell which one to move');
+    for (const [origin, path] of paths) {
+        const destination = path[path.length - 1];
+        if (destination !== origin) moved.set(origin, destination);
     }
-
-    // The parts: exactly one comments part and one VML drawing, both this
-    // worksheet's alone.
+    if (moved.size === 0) return [];
     const unreadable = (origin: string, what: string): never =>
         refuse(origin, `is kept in ${what} Table Viewer can't read`);
     const first = moved.keys().next().value as string;
-    const rels_path = `/${rels_path_for_part(part.path)}`;
-    const relationships = parse_relationships(read_part_text(zip, rels_path) ?? '');
-    const internal = [...relationships.entries()].filter(([, relationship]) => !relationship.external);
-    // A threaded comment keeps a placeholder note in the notes part, tied to
-    // it by an id however the cells say: until both can move together, no
-    // note on such a worksheet moves.
-    if ([...relationships.values()].some((relationship) => relationship.type === THREADED_COMMENT_RELATIONSHIP)) {
-        refuse(first, 'is on a worksheet with threaded comments, and Table Viewer can\'t move notes there yet');
-    }
-    const comments = internal.filter(([, relationship]) => relationship.type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)
-        && relationship.type !== THREADED_COMMENT_RELATIONSHIP);
-    if (comments.length !== 1) unreadable(first, 'notes parts');
     // Excel draws each note's box from the worksheet's VML drawing; a notes
     // part with no drawing has only its refs to move.
     const legacy_ids = worksheet_legacy_drawing_ids(sheet_xml) ?? unreadable(first, 'a worksheet');
@@ -840,29 +1029,77 @@ function moved_note_parts(
     const vml_relationship = legacy_ids.length === 0 ? undefined : relationships.get(legacy_ids[0]);
     if (legacy_ids.length === 1 && (vml_relationship === undefined || vml_relationship.external
         || !vml_relationship.type.endsWith(VML_DRAWING_RELATIONSHIP_SUFFIX))) unreadable(first, 'a drawing');
-    const comments_path = `/${resolve_target(part.path, comments[0][1].target)}`;
     const vml_path = vml_relationship === undefined
         ? undefined
         : `/${resolve_target(part.path, vml_relationship.target)}`;
-    const own = new Map([[part_identity(comments_path), 0]]);
+    const drawing = vml_path === undefined ? undefined : reader.drawing(vml_path);
+    if (drawing instanceof Error) {
+        return refuse(first, `is kept in a drawing (${vml_path}) Table Viewer can't read. ${drawing.message.replace(/\.$/, '')}`);
+    }
+    const vml_bytes = drawing?.bytes;
+    const shapes = drawing?.records ?? [];
+    const shapes_at = new Map<string, (typeof shapes)[number][]>();
+    for (const shape of shapes) {
+        const cell = key(shape.row, shape.col);
+        const list = shapes_at.get(cell);
+        if (list) list.push(shape);
+        else shapes_at.set(cell, [shape]);
+    }
+    // An orphan box stays put. A box paired with a note travels with
+    // that note, whose occupancy was already checked gesture by gesture.
+    for (const origin of moved.keys()) {
+        const path = paths.get(origin)!;
+        for (let hop = 1; hop < path.length; hop++) {
+            const cell = path[hop];
+            if (shapes_at.has(cell) && !refs_at.has(cell)) {
+                refuse(origin, `would land on ${a1(cell)}, which has a note box of its own`);
+            }
+        }
+    }
+    for (const origin of moved.keys()) {
+        const problem = unresolved.get(origin);
+        if (problem) refuse(origin, `can't move because ${problem}`);
+        if (repeated.has(origin)) refuse(origin, "is stored twice, so Table Viewer can't tell which one to move");
+    }
+    if ([...relationships.values()].some((link) => link.external && link.type === THREADED_COMMENT_RELATIONSHIP)) {
+        refuse(first, "has an external threaded-comment link that Table Viewer can't read");
+    }
+    if (comments.size !== 1) unreadable(first, 'notes parts');
+    const [{ path: comments_path, bytes: comments_bytes }] = comments;
+    const links = reader.sources();
+    if (links === 'unreadable') return refuse(first, "can't be moved while another worksheet's links can't be read");
+    const destinations = new Map<string, { origin: string; text: string }>();
+    const changed = new Set<NotePart<ThreadedComment>>();
+    if (links.has_threads) {
+        for (const [origin, destination] of moved) {
+            const ref = refs_at.get(origin) ?? unreadable(origin, 'a notes part');
+            if (ref.author && ref.author.markers.size > 1) refuse(origin, 'has an ambiguous comment author');
+            if (!ref.thread) continue;
+            const index = reader.identities();
+            if (!index.roots.has(ref.thread)) refuse(origin, 'has no matching top-level threaded comment');
+            if (index.ambiguous.has(ref.thread)) refuse(origin, 'has an ambiguous placeholder author');
+            if (index.invalid.has(ref.thread)) refuse(origin, 'has a threaded comment with ambiguous ids, parents or refs');
+            // An earlier match in this part proves this one is a copy,
+            // regardless of how Excel orders the other worksheets.
+            if (ref.secondary) continue;
+            const root = local.roots.get(ref.thread) ?? refuse(origin, 'belongs to a threaded comment on another worksheet');
+            if (index.unpaired.has(ref.thread)) refuse(origin, 'has matching placeholders on multiple worksheets');
+            destinations.set(ref.thread, { origin, text: a1(destination) });
+            changed.add(root);
+        }
+    }
+    const own = new Set([part_name_key(comments_path)]);
     if (vml_path !== undefined) {
-        if (own.has(part_identity(vml_path))) unreadable(first, 'a drawing');
-        own.set(part_identity(vml_path), 0);
+        if (own.has(part_name_key(vml_path))) unreadable(first, 'a drawing');
+        own.add(part_name_key(vml_path));
     }
-    // Every relationship, from every worksheet, to either part.
-    const all_sources = part_sources();
-    if (all_sources === 'unreadable') refuse(first, 'can\'t be moved while another worksheet\'s links can\'t be read');
-    for (const identity of own.keys()) {
-        const sources = (all_sources as ReadonlyMap<string, readonly string[]>).get(identity) ?? [];
+    for (const file of changed) own.add(part_name_key(file.path));
+    for (const identity of own) {
+        const sources = links.sources.get(identity) ?? [];
         if (sources.some((source) => source !== part.path)) refuse(first, 'is kept in a part another worksheet shares');
-        own.set(identity, sources.length);
+        if (sources.length !== 1) refuse(first, 'is kept in a part linked twice');
     }
-    if ([...own.values()].some((count) => count !== 1)) refuse(first, 'is kept in a part linked twice');
 
-    const comments_bytes = read_part_bytes(zip, comments_path) ?? unreadable(first, 'a notes part');
-    const vml_bytes = vml_path === undefined ? undefined : read_part_bytes(zip, vml_path) ?? unreadable(first, 'a drawing');
-    const refs = scan_comment_refs(comments_bytes) ?? unreadable(first, 'a notes part');
-    const shapes = vml_bytes === undefined ? [] : scan_vml_notes(vml_bytes) ?? unreadable(first, 'a drawing');
     // Any other VML drawing of the worksheet (one a markup-compatibility
     // wrapper hides, or a header's pictures) must hold no note: a box there
     // would stay behind.
@@ -871,110 +1108,95 @@ function moved_note_parts(
         if (!relationship.type.endsWith(VML_DRAWING_RELATIONSHIP_SUFFIX) || id === legacy_ids[0]) continue;
         const path = `/${resolve_target(part.path, relationship.target)}`;
         // Each drawing once, however many links name it.
-        if (scanned.has(part_identity(path))) continue;
-        scanned.add(part_identity(path));
+        if (scanned.has(part_name_key(path))) continue;
+        scanned.add(part_name_key(path));
         const bytes = read_part_bytes(zip, path);
         if (bytes === null) continue;
-        const notes = scan_vml_notes(bytes);
-        if (notes === undefined || notes.length > 0) unreadable(first, 'a drawing');
+        const notes = scan_vml_notes(bytes, true);
+        if (notes === undefined || notes.length > 0) unreadable(first, `a drawing (${path})`);
     }
-    const group = <T extends { readonly row: number; readonly col: number }>(items: readonly T[]) => {
-        const out = new Map<string, T[]>();
-        for (const item of items) {
-            const list = out.get(key(item.row, item.col));
-            if (list === undefined) out.set(key(item.row, item.col), [item]);
-            else list.push(item);
-        }
-        return out;
-    };
-    const refs_at = group(refs);
-    const shapes_at = group(shapes);
-    // The sheet's layout, and the default font's digit width for columns
-    // in pixels.
+    // Button-only drawings and notes without shapes are fine. A spare
+    // shape with no unique owner could be a displaced box for this note.
+    const unclaimed = shapes.some(({ row, col }) => {
+        const cell = key(row, col);
+        return !refs_at.has(cell) || repeated.has(cell) || shapes_at.get(cell)!.length !== 1;
+    });
     let layout: SheetLayout | undefined;
     const sheet_layout = () => layout ??= worksheet_layout(sheet_xml) ?? unreadable(first, 'a worksheet');
-    const sheet_font = workbook_font;
     const comment_edits: { start: number; end: number; text: string }[] = [];
     const vml_edits: { start: number; end: number; text: string }[] = [];
     for (const [origin, destination] of moved) {
-        const ref = refs_at.get(origin);
+        const ref = refs_at.get(origin) ?? unreadable(origin, 'a notes part');
         const shape = shapes_at.get(origin);
-        if (ref?.length !== 1) unreadable(origin, 'a notes part');
-        if (vml_bytes !== undefined && shape?.length !== 1) unreadable(origin, 'a drawing');
-        // A box Excel no longer shows for any note, left on the cell, would
-        // become this note's second box.
-        if ((shapes_at.get(destination) ?? []).some((other) => !moved.has(key(other.row, other.col)))) {
-            refuse(origin, `would land on ${a1(destination)}, which has a note box of its own`);
-        }
-        const from = cell_of(origin);
+        comment_edits.push({ start: ref.value_start, end: ref.value_end, text: a1(destination) });
+        if (!shape && unclaimed) unreadable(origin, 'a drawing');
+        if (!shape || !vml_bytes) continue;
+        if (shape.length !== 1) unreadable(origin, 'a drawing');
+        const note = shape[0];
         const to = cell_of(destination);
-        // Back on its own cell, only its box can have moved.
-        const home = destination === origin;
-        if (!home) comment_edits.push({ start: ref![0].value_start, end: ref![0].value_end, text: a1(destination) });
-        if (vml_bytes === undefined) continue;
-        const note = shape![0];
-        if (!home) {
-            vml_edits.push({ start: note.row_span.start, end: note.row_span.end, text: String(to.row) });
-            vml_edits.push({ start: note.col_span.start, end: note.col_span.end, text: String(to.col) });
-        }
-        if (note.anchor === undefined) {
-            // Excel places a hidden note's box when it shows it; a shown one
-            // without a box can't be placed.
-            if (note.visible) unreadable(origin, 'a drawing');
-            if (note.style === undefined) continue;
-            // Its margins (openpyxl writes them) move as far as its cell.
-            const rows = sheet_layout().geometry(sheet_font().digit_width ?? 7);
-            const columns = sheet_font().digit_width === undefined ? undefined : sheet_layout().geometry(sheet_font().digit_width!);
-            const dx = to.col === from.col ? 0 : columns === undefined ? undefined : columns.column_x(to.col) - columns.column_x(from.col);
-            const dy = rows.row_y(to.row) - rows.row_y(from.row);
-            const style = utf8_text(vml_bytes, note.style.start, note.style.end);
-            // In a font whose columns Table Viewer can't measure, the left
-            // margin is left as written.
-            vml_edits.push({ ...note.style, text: moved_shape_style(style, dx, dy) ?? unreadable(origin, 'a drawing') });
-            continue;
-        }
-        if (!note.anchor.valid) unreadable(origin, 'a drawing');
-        // Gesture by gesture, each starting from the box the last one left,
-        // as saving after each cut would.
-        let values: readonly number[] = note.anchor.values;
-        let dx: number | undefined = 0;
-        let dy = 0;
-        const path = paths.get(origin) ?? [origin, destination];
-        for (let hop = 1; hop < path.length; hop += 1) {
-            if (path[hop] === path[hop - 1]) continue;
-            const box = moved_note_box(values, sheet_layout(), sheet_font().digit_width, cell_of(path[hop - 1]), cell_of(path[hop]));
-            if (box === 'font') {
-                refuse(origin, `can't be placed on ${a1(path[hop])}: Table Viewer doesn't know how wide columns are `
-                    + `in the workbook's font, ${sheet_font().font}`);
+        vml_edits.push({ ...note.row_span, text: String(to.row) });
+        vml_edits.push({ ...note.col_span, text: String(to.col) });
+        if (!note.anchor && note.visible) unreadable(origin, 'a drawing');
+        if (!note.anchor && !note.style) continue;
+        if (note.anchor && !note.anchor.valid) unreadable(origin, 'a drawing');
+
+        const path = paths.get(origin)!;
+        const steps: { dx: number | undefined; dy: number }[] = [];
+        let values = note.anchor?.values;
+        const font = workbook_font();
+        for (let hop = 1; hop < path.length; hop++) {
+            const from = cell_of(path[hop - 1]);
+            const next = cell_of(path[hop]);
+            if (values) {
+                const box = moved_note_box(values, sheet_layout(), font.digit_width, from, next);
+                if (box === 'font') {
+                    return refuse(origin, `can't be placed on ${a1(path[hop])}: Table Viewer doesn't know how wide columns are `
+                        + `in the workbook's font, ${font.font}`);
+                }
+                if (!box) return unreadable(origin, 'a drawing');
+                values = box.values;
+                steps.push({ dx: box.dx, dy: box.dy });
+            } else {
+                // An anchorless hidden box follows the cell. Row heights
+                // are known even when the column font can't be measured.
+                const geometry = sheet_layout().geometry(font.digit_width ?? 7);
+                steps.push({
+                    dx: font.digit_width === undefined ? undefined : geometry.column_x(next.col) - geometry.column_x(from.col),
+                    dy: geometry.row_y(next.row) - geometry.row_y(from.row),
+                });
             }
-            if (box === undefined) unreadable(origin, 'a drawing');
-            const moved_box = box as MovedNoteBox;
-            values = moved_box.values;
-            dx = dx === undefined || moved_box.dx === undefined ? undefined : dx + moved_box.dx;
-            dy += moved_box.dy;
         }
-        const original = utf8_text(vml_bytes, note.anchor.start, note.anchor.end);
-        vml_edits.push({ start: note.anchor.start, end: note.anchor.end, text: anchor_text(original, values) });
-        if (note.style !== undefined) {
+        if (note.anchor && values) {
+            const original = utf8_text(vml_bytes, note.anchor.start, note.anchor.end);
+            vml_edits.push({ start: note.anchor.start, end: note.anchor.end, text: anchor_text(original, values) });
+        }
+        if (note.style) {
             const style = utf8_text(vml_bytes, note.style.start, note.style.end);
-            vml_edits.push({ ...note.style, text: moved_shape_style(style, dx, dy) ?? unreadable(origin, 'a drawing') });
+            vml_edits.push({ ...note.style, text: replay_shape_style(style, steps) ?? unreadable(origin, 'a drawing') });
         }
     }
-    const splice = (bytes: Uint8Array, edits: { start: number; end: number; text: string }[]): Uint8Array => {
-        const chunks: Uint8Array[] = [];
-        let position = 0;
-        for (const edit of [...edits].sort((left, right) => left.start - right.start)) {
-            chunks.push(bytes.subarray(position, edit.start), Buffer.from(edit.text, 'utf8'));
-            position = edit.end;
+    const out = [{ path: comments_path, bytes: apply_utf8_splices(comments_bytes, comment_edits) }];
+    if (vml_bytes && vml_path && vml_edits.length) {
+        out.push({ path: vml_path, bytes: apply_utf8_splices(vml_bytes, vml_edits) });
+    }
+    // One ordered pass per changed part, even for a block of many threads.
+    for (const { path, bytes, records } of changed) {
+        const edits = [];
+        for (const { parent, id, ref, insert_ref_at } of records) {
+            const root = parent ?? id;
+            const target = root && destinations.get(root);
+            if (!target) continue;
+            const { origin, text } = target;
+            if (insert_ref_at !== undefined) {
+                edits.push({ start: insert_ref_at, end: insert_ref_at, text: ` ref="${text}"` });
+                continue;
+            }
+            if (!ref) return refuse(origin, `has a threaded comment with an unreadable ref in ${path}`);
+            if (utf8_text(bytes, ref.value_start, ref.value_end) !== text) {
+                edits.push({ start: ref.value_start, end: ref.value_end, text });
+            }
         }
-        chunks.push(bytes.subarray(position));
-        return Buffer.concat(chunks);
-    };
-    assert_rewritable_utf8(comments_bytes, comments_path);
-    const out = [{ path: comments_path, bytes: splice(comments_bytes, comment_edits) }];
-    if (vml_bytes !== undefined && vml_path !== undefined) {
-        assert_rewritable_utf8(vml_bytes, vml_path);
-        out.push({ path: vml_path, bytes: splice(vml_bytes, vml_edits) });
+        if (edits.length) out.push({ path, bytes: apply_utf8_splices(bytes, edits) });
     }
     return out;
 }
@@ -2016,7 +2238,7 @@ export function write_xlsx_workbook_cell_edits(
         }
         // Excel moves a note with its cell. Structural edits are refused on
         // sheets with notes, so these are the moves' own coordinates.
-        let part_sources: Map<string, string[]> | 'unreadable' | undefined;
+        const notes = note_move_reader(zip, parts);
         let default_font: ReturnType<typeof default_font_digit_width> | undefined;
         for (const [sheet_index, sheet_moves] of moves_by_sheet) {
             if (parts[sheet_index] === undefined) continue;
@@ -2026,7 +2248,7 @@ export function write_xlsx_workbook_cell_edits(
                 sheet_index,
                 read_worksheet_bytes(sheet_index, 'Could not read a worksheet to validate a move'),
                 sheet_moves,
-                () => part_sources ??= worksheet_part_sources(zip, parts),
+                notes,
                 () => default_font ??= workbook_default_font(zip),
             ));
         }

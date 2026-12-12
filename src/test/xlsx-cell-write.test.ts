@@ -2637,7 +2637,7 @@ describe('write_xlsx_cell_edits', () => {
             + '<definedName name="Uses">Chain*2</definedName>');
     });
 
-    it('moves a note with no drawing, and refuses a cut of a threaded comment', () => {
+    it('moves a note with no drawing and explains a thread without a placeholder', () => {
         const noted = (refs: string[], threaded = false): Uint8Array => {
             const zip = ZipPackage.open(patched_basic([]));
             const enc = new TextEncoder();
@@ -2651,7 +2651,7 @@ describe('write_xlsx_cell_edits', () => {
             ));
             zip.add('/xl/notes1.xml', enc.encode(threaded
                 ? '<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments">'
-                    + refs.map((ref, index) => `<threadedComment ref="${ref}" id="{0000000${index}}"><text>Approved</text></threadedComment>`).join('')
+                    + refs.map((ref, index) => `<threadedComment ref="${ref}" id="{00000000-0000-0000-0000-00000000000${index}}"><text>Approved</text></threadedComment>`).join('')
                     + '</ThreadedComments>'
                 : '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
                     + '<authors><author>Maria</author></authors><commentList>'
@@ -2670,7 +2670,7 @@ describe('write_xlsx_cell_edits', () => {
         expect(part(write_xlsx_workbook_cell_edits(noted(['B2']), cut), '/xl/notes1.xml')!.toString('utf8'))
             .toContain('<comment ref="B3" authorId="0">');
         expect(() => write_xlsx_workbook_cell_edits(noted(['$B$2'], true), cut))
-            .toThrow(/note on B2 on "People" is on a worksheet with threaded comments/);
+            .toThrow(/threaded comment on B2 has no matching tc= placeholder/);
         // A note elsewhere, or on the destination, doesn't stop the cut.
         expect(() => write_xlsx_workbook_cell_edits(noted(['A2', 'B3', 'AB2']), cut)).not.toThrow();
         // Nor does pasting the cut back onto its own noted cell.

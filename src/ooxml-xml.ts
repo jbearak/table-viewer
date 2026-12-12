@@ -9,27 +9,23 @@
  * not namespace-aware, and `get_attr` lexes only an element's opening tag.
  */
 
-/** Expand the five predefined XML entities and numeric character references.
- *
- *  Numeric references belong here because a writer may emit any character that
- *  way — `Id="R1&#54;f42588"` is the same relationship id as `Id="R16f42588"`,
- *  and comparing the raw text made them different strings. `&amp;` is expanded
- *  last so `&amp;#60;`, which *means* the six characters `&#60;`, is not
- *  re-decoded into `<`. */
+/** Expand references in the original text only. A numeric ampersand
+ * followed by `amp;` produces the literal text `&amp;` in a single pass. */
 export function decode_xml(s: string): string {
     if (s.indexOf('&') === -1) return s;
-    return s
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&apos;/g, "'")
-        .replace(/&#(?:x([0-9a-fA-F]+)|(\d+));/g, (whole, hex: string | undefined, dec: string | undefined) => {
-            const code = hex !== undefined ? parseInt(hex, 16) : Number(dec);
-            return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
-                ? String.fromCodePoint(code)
-                : whole;
-        })
-        .replace(/&amp;/g, '&');
+    return s.replace(/&(?:lt|gt|quot|apos|amp|#(?:x([0-9a-fA-F]+)|(\d+)));/g, (
+        whole, hex: string | undefined, dec: string | undefined,
+    ) => {
+        switch (whole) {
+            case '&lt;': return '<';
+            case '&gt;': return '>';
+            case '&quot;': return '"';
+            case '&apos;': return "'";
+            case '&amp;': return '&';
+        }
+        const code = hex !== undefined ? parseInt(hex, 16) : Number(dec);
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    });
 }
 
 function is_xml_whitespace(code: number): boolean {
