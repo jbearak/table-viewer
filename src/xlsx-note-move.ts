@@ -320,14 +320,60 @@ function width_pixels(characters: number): number {
     return Math.trunc(((256 * characters + Math.trunc(128 / MAX_DIGIT_WIDTH)) / 256) * MAX_DIGIT_WIDTH);
 }
 
+/** `name` as ASCII bytes, for comparing a tag's local name in place. */
+const ascii = (name: string) => Uint8Array.from(name, (char) => char.charCodeAt(0));
+const SHEET_FORMAT = ascii('sheetFormatPr');
+const COL = ascii('col');
+const ROW = ascii('row');
+
+/**
+ * The opening tags the geometry reads: the first `<sheetFormatPr>`, every
+ * `<col>` and every `<row>`, outside comments, CDATA and processing
+ * instructions. Scans bytes and decodes only those tags, so a worksheet too
+ * large to hold as one string still reads.
+ */
+function geometry_tags(xml: Uint8Array): { format?: string; cols: string[]; rows: string[] } {
+    const ranges = ignorable_ranges(xml, 0, xml.length);
+    const out: { format?: string; cols: string[]; rows: string[] } = { cols: [], rows: [] };
+    const is = (start: number, end: number, name: Uint8Array) => {
+        if (end - start !== name.length) return false;
+        for (let index = 0; index < name.length; index += 1) if (xml[start + index] !== name[index]) return false;
+        return true;
+    };
+    let position = 0;
+    while (position < xml.length) {
+        const at = indexOf_live(xml, '<', position, ranges, xml.length);
+        if (at === -1) break;
+        position = at + 1;
+        let name_end = at + 1;
+        let local = at + 1;
+        while (name_end < xml.length && !is_tag_boundary(xml[name_end])) {
+            if (xml[name_end] === 0x3a) local = name_end + 1;
+            name_end += 1;
+        }
+        const list = is(local, name_end, COL) ? out.cols
+            : is(local, name_end, ROW) ? out.rows
+                : out.format === undefined && is(local, name_end, SHEET_FORMAT) ? undefined
+                    : null;
+        if (list === null) continue;
+        const tag_end = find_tag_end(xml, name_end, xml.length);
+        if (tag_end === -1) break;
+        const tag = utf8_text(xml, at, tag_end + 1);
+        if (list === undefined) out.format = tag;
+        else list.push(tag);
+        position = tag_end + 1;
+    }
+    return out;
+}
+
 /**
  * The sheet's geometry from `<sheetFormatPr>`, `<cols>` and each `<row ht>`
  * (hidden columns and rows are zero wide). Sparse: work grows with the
  * number of `<col>` and custom-height `<row>` elements, not the sheet size.
  */
 export function worksheet_geometry(xml: Uint8Array): SheetGeometry {
-    const text = utf8_text(xml, 0, xml.length);
-    const format = /<(?:[\w.-]+:)?sheetFormatPr\b[^>]*>/.exec(text)?.[0] ?? '';
+    const tags = geometry_tags(xml);
+    const format = tags.format ?? '';
     const default_width = number_attr(format, 'defaultColWidth', NaN);
     const base_width = number_attr(format, 'baseColWidth', 8);
     const default_column = Number.isFinite(default_width) && default_width >= 0
@@ -344,8 +390,7 @@ export function worksheet_geometry(xml: Uint8Array): SheetGeometry {
 
     // Columns: one width per column, 16,384 of them at most.
     const widths = new Float64Array(LAST_COLUMN + 1).fill(default_column);
-    for (const match of text.matchAll(/<(?:[\w.-]+:)?col\b[^>]*>/g)) {
-        const tag = match[0];
+    for (const tag of tags.cols) {
         const min = number_attr(tag, 'min', NaN);
         const max = number_attr(tag, 'max', NaN);
         if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min) continue;
@@ -359,8 +404,7 @@ export function worksheet_geometry(xml: Uint8Array): SheetGeometry {
 
     // Rows: only those with their own height or hidden, sorted.
     const custom: { row: number; height: number }[] = [];
-    for (const match of text.matchAll(/<(?:[\w.-]+:)?row\b[^>]*>/g)) {
-        const tag = match[0];
+    for (const tag of tags.rows) {
         const r = number_attr(tag, 'r', NaN);
         if (!Number.isInteger(r) || r < 1 || r > LAST_ROW + 1) continue;
         const hidden = /^(1|true)$/.test(get_attr(tag, 'hidden') ?? '');
@@ -456,8 +500,8 @@ export function moved_shape_style(style: string, values: readonly number[], geom
     const left = points(geometry.column_x(values[0]) + values[1]);
     const top = points(geometry.row_y(values[2]) + values[3]);
     return style
-        .replace(/(^|;)(\s*margin-left\s*:\s*)[0-9.]+(\s*pt)/i, (_m, lead, name, unit) => `${lead}${name}${left}${unit}`)
-        .replace(/(^|;)(\s*margin-top\s*:\s*)[0-9.]+(\s*pt)/i, (_m, lead, name, unit) => `${lead}${name}${top}${unit}`);
+        .replace(/(^|;)(\s*margin-left\s*:\s*)-?[0-9.]+(\s*pt)/i, (_m, lead, name, unit) => `${lead}${name}${left}${unit}`)
+        .replace(/(^|;)(\s*margin-top\s*:\s*)-?[0-9.]+(\s*pt)/i, (_m, lead, name, unit) => `${lead}${name}${top}${unit}`);
 }
 
 /** `values` written back into an `Anchor`'s text, keeping its separators. */
