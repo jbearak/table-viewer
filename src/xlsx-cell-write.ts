@@ -2209,6 +2209,31 @@ export function worksheet_formula_dependencies(
 }
 
 /**
+ * Formula text as an XML parser reads it, in one pass: a CDATA section's
+ * content is kept and a comment dropped (an unclosed one to the end).
+ */
+function formula_character_data(text: string): string {
+    let out = '';
+    let at = 0;
+    while (at < text.length) {
+        const cdata = text.indexOf('<![CDATA[', at);
+        const comment = text.indexOf('<!--', at);
+        const next = cdata === -1 ? comment : comment === -1 ? cdata : Math.min(cdata, comment);
+        if (next === -1) break;
+        out += text.slice(at, next);
+        if (next === cdata) {
+            const end = text.indexOf(']]>', next + 9);
+            out += text.slice(next + 9, end === -1 ? text.length : end);
+            at = end === -1 ? text.length : end + 3;
+        } else {
+            const end = text.indexOf('-->', next + 4);
+            at = end === -1 ? text.length : end + 3;
+        }
+    }
+    return out + text.slice(Math.min(at, text.length));
+}
+
+/**
  * Every formula cell of a worksheet with the formula text it computes: a
  * shared formula's followers get their master's text, which names the same
  * defined names. An array formula carries the range it fills; a formula
@@ -2240,9 +2265,7 @@ export function worksheet_formula_cell_texts(
         const stored = formula.text !== ''
             ? formula.text
             : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
-        const text = stored?.includes('<!') === true
-            ? stored.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<!--[\s\S]*?-->/g, '')
-            : stored;
+        const text = stored?.includes('<!') === true ? formula_character_data(stored) : stored;
         // A formula with no text of its own and no master (a data table, say)
         // is still a formula cell, with a cache, so it is listed with ''.
         // CDATA and comments are read as an XML parser reads them, so the
