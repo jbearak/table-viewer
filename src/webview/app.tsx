@@ -1483,6 +1483,8 @@ export function App(): React.JSX.Element {
                 : edit;
         });
         const { changes_for } = pending_structure;
+        const removedRows = [...pending_structure.by_sheet].flatMap(([sheetIndex, changes]) =>
+            changes.tailRemovals.map(({ sourceRow }) => ({ sheetIndex, row: sourceRow })));
         // A pending cut move retargets formulas only on the move path, which
         // calculates nothing live; the two are never combined.
         if (formula_roots_projection.moves.length === 0
@@ -1505,7 +1507,7 @@ export function App(): React.JSX.Element {
                 edits: request.edits,
                 sourceEdits: edits,
                 prospectiveRowCounts: request.prospectiveRowCounts,
-                removedRows: [],
+                removedRows,
                 prospective: {
                     workbook: formula_anchor_workbook,
                     layouts: request.layouts,
@@ -1534,8 +1536,6 @@ export function App(): React.JSX.Element {
                 ...(edit.runs !== undefined ? { runs: edit.runs } : {}),
             });
         }
-        const removedRows = [...pending_structure.by_sheet].flatMap(([sheetIndex, changes]) =>
-            changes.tailRemovals.map(({ sourceRow }) => ({ sheetIndex, row: sourceRow })));
         edits.sort((left, right) => (left.sheetIndex - right.sheetIndex)
             || (left.row - right.row)
             || (left.column - right.column));
@@ -3759,7 +3759,7 @@ export function App(): React.JSX.Element {
                 workbook_formula_graph.invalidatedBy([
                     ...prospective_formula_state.graphRoots,
                     ...layout_cells,
-                ], { contentChanged: true, links: formula_links }),
+                ], { contentChanged: true, links: formula_links, removedRows: removed_formula_rows }),
                 layout_cells,
             );
             const planned = prospective_formula_targets(
@@ -3806,6 +3806,7 @@ export function App(): React.JSX.Element {
         meta?.sheets.length,
         prospective_formula_sheets,
         prospective_formula_state,
+        removed_formula_rows,
         too_many_formula_calculation_edits,
         workbook_formula_graph,
     ]);
@@ -3864,7 +3865,9 @@ export function App(): React.JSX.Element {
                 ? {}
                 : {
                     prospectiveRowCounts: prospective_formula_row_counts,
-                    removedRows: removed_formula_rows,
+                    // Layouts already carry tailRemovedSourceRows. The graph
+                    // alone needs a separate list of source coordinates.
+                    removedRows: prospective_formula_state === undefined ? removed_formula_rows : [],
                 }),
             ...(kind === 'edit' && prospective_formula_state !== undefined
                 ? { layouts: prospective_formula_state.layouts }

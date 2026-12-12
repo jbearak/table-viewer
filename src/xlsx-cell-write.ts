@@ -38,6 +38,7 @@ import {
 } from './formula-dependencies';
 import {
     a1_formula_reference_at,
+    a1_formula_references,
     is_xlsx_formula_text,
     compile_a1_formula_move_retargeter,
     formula_delimiters_balanced,
@@ -2315,7 +2316,11 @@ function worksheet_formula_state(
                     reference.lastColumn,
                 );
             }
-            if (recalculates_on_edit(formula_text)) formulaCache.onEdit.push(formula.row, formula.col);
+            // A standalone part has no workbook from which to look up its
+            // name. Any qualified reference might point back to this sheet.
+            const unknown_sheet = !sheet_name && formula_text.includes('!')
+                && a1_formula_references(formula_text).some(ref => ref.sheetName !== undefined);
+            if (unknown_sheet || recalculates_on_edit(formula_text)) formulaCache.onEdit.push(formula.row, formula.col);
             collect_3d_formula_dependencies(
                 formula_budget,
                 formula_text,

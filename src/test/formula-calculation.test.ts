@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+    calculate_workbook_formula_steps,
     calculate_workbook_formulas,
     calculate_workbook_formulas_bounded,
     calculate_workbook_formulas_cooperatively,
@@ -76,6 +77,36 @@ const target = (sheetIndex: number, row: number, column: number): FormulaCalcula
 });
 
 describe('calculate_workbook_formulas', () => {
+    it('builds the grouped-output index once per snapshot and charges each visited node', () => {
+        const source = workbook([{ name: 'Data', rows: [[null, cell('0', { formula: '=1' })]] }]);
+        const request = { edits: [], targets: [target(0, 0, 1)] };
+        const limited = () => {
+            const steps = calculate_workbook_formula_steps(source, request, 8);
+            let step = steps.next();
+            while (!step.done) step = steps.next();
+            return step.value;
+        };
+        const expected = [{ ...target(0, 0, 1), value: '1' }];
+        expect(limited()).toEqual(expected);
+        let reads = 0;
+        // B1 lies between two narrow arrays. Proving it clear must visit
+        // more than eight nodes, even after the index has been built.
+        const outputs = Array.from({ length: 1024 }, (_, i) => ({
+            firstRow: 0, lastRow: 1, get firstColumn() { reads++; return i * 2; }, lastColumn: i * 2,
+        }));
+        source.meta().sheets[0].formulaCache = { onEdit: [], outputs };
+        expect(calculate_workbook_formulas_bounded(source, request)).toEqual(expected);
+        expect(reads).toBeGreaterThan(1024);
+        reads = 0;
+        expect(calculate_workbook_formulas_bounded(source, request)).toEqual(expected);
+        expect(reads).toBeLessThan(32);
+        expect(limited()).toEqual([]);
+        source.meta().sheets[0].formulaCache = { onEdit: [], outputs: [
+            { firstRow: 0, lastRow: 1, firstColumn: 1, lastColumn: 1 },
+        ] };
+        expect(limited()[0]?.error).toBe('unsupported function');
+    });
+
     it('leaves a formula chain too deep for the stack uncalculated and calculates the rest', async () => {
         // Each cell in A refers to the next one down, so calculating A1
         // recurses through all of them and overflows the native stack. That

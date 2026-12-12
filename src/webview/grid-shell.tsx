@@ -3847,10 +3847,10 @@ export function GridShell({
             );
             if (dirty_overlay) return dirty_overlay;
         }
-        if (
-            cell?.formula === undefined
-            || (!formula_is_affected && calculated_formula_result === undefined)
-        ) return undefined;
+        // What-if anchors belong to the formula impact even without text.
+        if (!formula_is_affected && (cell?.formula === undefined || calculated_formula_result === undefined)) {
+            return undefined;
+        }
         // Recalculated to what it already shows: not a change to display.
         if (
             calculated_formula_result !== undefined

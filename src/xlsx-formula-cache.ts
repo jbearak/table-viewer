@@ -48,6 +48,9 @@ export function collect_formula_output(
     const token = a1_formula_reference_at(ref, 0);
     if (token?.length === ref.length && token.reference.firstRow === row
         && token.reference.firstColumn === column && token.reference.sheetName === undefined) {
+        // Legacy one-cell arrays calculate like any other formula. A
+        // one-cell what-if table still has an opaque, textless anchor.
+        if (type === 'array' && token.reference.lastRow === row && token.reference.lastColumn === column) return;
         cache.outputs.push(token.reference);
     }
 }

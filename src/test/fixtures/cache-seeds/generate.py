@@ -34,3 +34,11 @@ with xlsxwriter.Workbook(here / "outputs.xlsx") as book:
     other = book.add_worksheet("Other")
     other.write_formula("A1", "=Data!F3+1", None, 12)
     other.write_formula("B1", "=1+1", None, 2)
+
+with xlsxwriter.Workbook(here / "single.xlsx") as book:
+    data = book.add_worksheet("Data")
+    data.write_column("A1", [2, 5])
+    data.write_array_formula("B1:B1", "{=SUM(A1:A2)}", None, 7)
+    data.write_formula("C1", "=B1*2", None, 14)
+    data.write_formula("D1", "=NOW()", None, 42)
+    data.write_formula("E1", "=1+1", None, 2)

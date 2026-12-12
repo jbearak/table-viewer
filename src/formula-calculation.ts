@@ -7,6 +7,7 @@ import { header_name_key, sheet_name_key } from './sheet-name-key';
 import {
     UNKNOWN_XLSX_FORMULA_RESULT,
     a1_formula_reference_at,
+    type A1FormulaReference,
     formula_ref_error_count,
     is_xlsx_formula_text,
     structured_formula_reference_at,
@@ -60,6 +61,12 @@ const MAX_CALCULATED_FORMULA_LENGTH = 8_193;
 // removed and Excel recalculates them when the saved workbook opens.
 const MAX_SYNCHRONOUS_CALCULATION_WORK = 262_144;
 const CALCULATION_WORK_EXHAUSTED = Symbol('calculation-work-exhausted');
+
+// The list belongs to an immutable source snapshot. Header and layout
+// projections can share the index, and releasing the snapshot releases it.
+const output_indexes = new WeakMap<readonly A1FormulaReference[], AreaIndex<{
+    box: A1FormulaReference; order: number;
+}>>();
 
 export interface FormulaCalculationAddress {
     readonly sheetIndex: number;
@@ -577,17 +584,17 @@ export function* calculate_workbook_formula_steps(
     // A grouped follower has no formula text. Its stored number may be stale,
     // and once cleared it must not turn into a zero on the next open. Test
     // ranges before clipping them to the sheet or skipping unpopulated rows.
-    const outputs = sheets.map(sheet => {
-        const boxes = sheet.formulaCache?.outputs;
-        return boxes?.length ? new AreaIndex(boxes.map((box, order) => ({ box, order }))) : undefined;
-    });
-    const reads_output = (sheet: number, box: {
-        firstRow: number; lastRow: number; firstColumn: number; lastColumn: number;
-    }): boolean => {
-        const index = outputs[sheet];
-        if (!index) return false;
+    const reads_output = (sheet: number, box: A1FormulaReference): boolean => {
+        const boxes = sheets[sheet]?.formulaCache?.outputs;
+        if (!boxes?.length) return false;
         const layout = workbook?.worksheets[sheet];
-        return !!layout?.rows.hasLiveChange || !!layout?.columns.hasLiveChange || index.intersects(box);
+        if (layout?.rows.hasLiveChange || layout?.columns.hasLiveChange) return true;
+        let index = output_indexes.get(boxes);
+        if (!index) {
+            index = new AreaIndex(boxes.map((box, order) => ({ box, order })));
+            output_indexes.set(boxes, index);
+        }
+        return index.intersects(box, consume_work);
     };
     /**
      * Per sheet, the prospective rows a range aggregate must visit, ascending.
@@ -1140,7 +1147,7 @@ export function* calculate_workbook_formula_steps(
         if (visiting.has(key)) return CYCLE;
 
         const edit = edits.get(key);
-        if (!edit && outputs[address.sheetIndex] && reads_output(address.sheetIndex, {
+        if (!edit && sheets[address.sheetIndex]?.formulaCache?.outputs.length && reads_output(address.sheetIndex, {
             firstRow: address.row, lastRow: address.row, firstColumn: address.column, lastColumn: address.column,
         })) return UNSUPPORTED_FUNCTION;
         const cell = supplied === undefined ? read_cell(address) : supplied;

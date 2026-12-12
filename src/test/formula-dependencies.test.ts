@@ -348,6 +348,16 @@ describe('compile_workbook_formula_graph', () => {
         expect(yields).toBe(4);
     });
 
+    it('distinguishes a quoted string from a quoted sheet span when 3D collection is full', () => {
+        const budget = create_workbook_budget();
+        budget.collected_3d_references = MAX_WORKBOOK_FORMULA_REFERENCES;
+        const onEdit: number[] = [];
+        for (const [row, formula] of ['=LEN("First:Last!A1")', "=SUM('First:Last'!A1)"].entries()) {
+            collect_3d_formula_dependencies(budget, formula, row, 0, 0, ['First', 'Last'], [], onEdit);
+        }
+        expect(onEdit).toEqual([1, 0]);
+    });
+
     it('retains the owner of a 3D batch lost during collection', () => {
         const budget = create_workbook_budget();
         budget.collected_3d_references = MAX_WORKBOOK_FORMULA_REFERENCES - 1;

@@ -8079,6 +8079,46 @@ describe('editing session save and release', () => {
         expect(store.snapshot().rowLayout).toBeDefined();
     });
 
+    it('includes removed source rows when another sheet has a prospective column layout', async () => {
+        const meta = make_meta(['Totals', 'Data', 'Other'], false);
+        meta.sheets[0].formulaCells = [0, 0];
+        meta.sheets[0].formulaDependencies = [0, 0, 1, 0, 0, 1, 0]; // SUM(Data!A1:A2)
+        Object.assign(meta.sheets[1], { rowCount: 2, sourceRowCount: 2 });
+        meta.sheets[2].columnCount = 2;
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: {
+                csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown',
+                csvEditSessionId: 'restored-layout-session',
+            },
+            state: { pendingEdits: [{
+                sheetName: 'Data', cells: {}, formatTemplates: [], appendedRows: [], conflicts: [],
+                tailRemovals: [{
+                    appendHistoryId: 'saved', sourceRow: 1, savedFingerprint: 'fingerprint',
+                    savedRow: { cells: {}, format: { kind: 'none' } },
+                }],
+                appendBasis: { sourceRowCount: 2, columnCount: 1,
+                    schemaFingerprint: transform_schema_for_sheet(meta.sheets[1]) },
+            }, {
+                sheetName: 'Other', cells: {}, formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
+                columnLayout: {
+                    columns: [{ kind: 'source', sourceColumn: 1 }, { kind: 'source', sourceColumn: 0 }],
+                    removedSourceColumns: [], discardedPendingColumns: [],
+                },
+                structuralBasis: {
+                    kind: 'xlsx', worksheetPartDigest: 'sheet', sharedStringsDigest: null,
+                    stylesDigest: 'styles', workbookDigest: 'workbook', sourceRowCount: 1, sourceColumnCount: 2,
+                },
+            }] },
+        }));
+        const impact = grid_shell_mock.latest_props?.pending_formula_impact as GridShellProps['pending_formula_impact'];
+        expect(impact?.has(0, 0)).toBe(true);
+        const request = post_message.mock.calls.map(([message]) => message)
+            .find(message => message.type === 'requestFormulaCalculation' && message.layouts);
+        expect(request?.layouts[1].tailRemovedSourceRows).toEqual([1]);
+        expect(request?.targets).toEqual([{ sheetIndex: 0, row: 0, column: 0 }]);
+    });
+
     it('projects recursive formula invalidations across worksheet switches', async () => {
         const meta = make_meta(['People', 'Inventory'], false);
         meta.sheets[0].formulaDependencies = [

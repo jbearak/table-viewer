@@ -12,7 +12,7 @@ import {
 import { apply_worksheet_edits } from '../ooxml-surgery/worksheet-edit';
 import { parse_xlsx } from '../parse-xlsx';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
-import { recalculates_on_edit } from '../xlsx-formula-cache';
+import { collect_formula_output, recalculates_on_edit, type FormulaCacheDependencies } from '../xlsx-formula-cache';
 import { create_xlsx_formula_write_plan, write_xlsx_workbook_cell_edits as save } from '../xlsx-package';
 import { run_xlsx_workbook_write_job as run, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
 import { open_xlsx, part_text } from './helpers/xlsx-viewer';
@@ -38,11 +38,11 @@ function stored(xml: string, ref: string) {
 describe('calls that invalidate on a workbook edit', () => {
     it('recognizes the built-in catalogue independently of calculator support', () => {
         const volatile = new Set('INDIRECT OFFSET TODAY NOW RAND RANDBETWEEN RANDARRAY CELL INFO RTD WEBSERVICE STOCKHISTORY'.split(' '));
-        expect(EXCEL_FUNCTIONS.size).toBe(533);
+        expect(EXCEL_FUNCTIONS.size).toBe(535);
         for (const name of EXCEL_FUNCTIONS) {
             expect(recalculates_on_edit('=_xlfn.' + name + '()'), name).toBe(volatile.has(name));
         }
-        for (const name of ['XLOOKUP', 'TEXTJOIN', 'LET', 'FILTER']) {
+        for (const name of ['XLOOKUP', 'TEXTJOIN', 'LET', 'FILTER', 'SINGLE', 'ANCHORARRAY']) {
             expect(recalculates_on_edit('=_xlfn._xlws.' + name + '(B1)')).toBe(false);
         }
     });
@@ -113,11 +113,23 @@ describe('values changed outside the cell edit list', () => {
 
     // Neither openpyxl nor XlsxWriter writes duplicate, display-only links
     // without a corresponding cell, or preserves their distinct labels.
-    const links = () => build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
+    const links = (formula = 'LEN(H5)') => build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
         + row(5, [cell('E5', { f: 'G5+1', v: 2 }), cell('F5', { f: 'NOW()', v: 1 }),
-            cell('G5', { f: 'LEN(H5)', v: 1 })])
+            cell('G5', { f: formula, v: 1 })])
         + '</sheetData><hyperlinks><hyperlink ref="H5" location="Data!A1" display="a"/>'
         + '<hyperlink ref="H5" location="Data!A2" display="four"/></hyperlinks>' }] });
+    it('keeps qualified readers safe when a standalone link replacement omits the sheet name', () => {
+        const worksheet_xml = new TextEncoder().encode(sheet(links('LEN(Data!H5)'), 1));
+        const replace = (sheet_name?: string) => new TextDecoder().decode(apply_worksheet_edits({
+            worksheet_xml, relationships_xml: null, cell_edits: [],
+            hyperlink_edits: [{ row: 4, col: 7, link: { kind: 'internal', location: 'Data!A3' } }],
+            write_options: { datemode: 0, is_date_style: () => false, sheet_name },
+        }).worksheet_xml);
+        expect(replace()).not.toContain('<v>');
+        expect(replace('Data')).not.toContain('<v>');
+        expect(stored(replace('Other'), 'G5')).toContain('<v>1</v>');
+    });
+
     it.each([true, false])('seeds link coordinates and discards a pre-write result, clear = %s', async clear => {
         const raw = links();
         const changes = [{ sheetIndex: 0, edits: [], link_edits: [{ row: 4, col: 7,
@@ -172,5 +184,58 @@ it('does not substitute a stored follower or a cleared blank when calculating a 
             const results = calculate_workbook_formulas(source, { edits: source === src ? [edit] : [], targets });
             expect(results.filter(r => r.value !== undefined)).toEqual([{ sheetIndex: 1, row: 0, column: 1, value: '2' }]);
         }
+    }
+});
+
+it('omits one-cell arrays from output metadata while retaining opaque what-if anchors', () => {
+    const cache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
+    for (let row = 0; row < 1024; row++) {
+        const ref = 'A' + (row + 1);
+        collect_formula_output(cache, 'array', row % 2 ? ref : ref + ':' + ref, row, 0);
+    }
+    expect(cache.outputs).toEqual([]);
+    collect_formula_output(cache, 'dataTable', 'B1', 0, 1);
+    expect(cache.outputs).toHaveLength(1);
+});
+
+it('calculates a single-cell array and its readers even when a volatile call is present', async () => {
+    const raw = fixture('single');
+    const viewer = await open_xlsx(raw);
+    expect((await viewer.save([{ sheetIndex: 0, cells: { '0:0': { value: '4', base: '2' } } }])).success).toBe(true);
+    const xml = sheet(viewer.file.bytes, 1);
+    expect(stored(xml, 'B1')).toContain('t="array"');
+    expect(stored(xml, 'B1')).toContain('<v>9</v>');
+    expect(stored(xml, 'C1')).toContain('<v>18</v>');
+    expect(stored(xml, 'D1')).not.toContain('<v>');
+    expect(stored(xml, 'E1')).toContain('<v>2</v>');
+    expect((await parse_xlsx(raw)).data.sheets[0].formulaCache?.outputs).toEqual([]);
+});
+
+it('invalidates a blank turned into a display by trimming or splitting a hyperlink range', async () => {
+    // The allowed writers do not emit a display-only range with a missing
+    // first cell and explicit formula caches on a second worksheet.
+    const raw = build_fixture_xlsx({ sheets: [
+        { name: 'Data', body: '<sheetData>' + row(1, [cell('B1', 3)]) + row(2, [cell('A2', 5)])
+            + '</sheetData><hyperlinks><hyperlink ref="A1:A2" location="Data!B1" display="label"/></hyperlinks>' },
+        { name: 'Totals', body: '<sheetData>' + row(1, [cell('A1', { f: 'COUNTA(Data!A1)', v: 0 }),
+            cell('B1', { f: 'A1+1', v: 1 })]) + '</sheetData>' },
+    ] });
+    const changes = [{ sheetIndex: 0, edits: [], row_changes: {
+        sourceRowCount: 2, removeRows: [1], appendRows: [],
+    } }];
+    const source = (await parse_xlsx(raw)).data.sheets;
+    const target = { sheetIndex: 1, row: 0, column: 0 };
+    const stale = create_xlsx_formula_write_plan({
+        ...plan_workbook_formula_recalculation(source, []), targets: [target],
+    }, [{ ...target, value: '0' }], true);
+    const viewer = await open_xlsx(raw);
+    expect((await viewer.save([{ sheetIndex: 0, cells: {
+        '1:0': { value: '', base: '5', valueEditOrder: 1 },
+        '1:1': { value: '5', base: '', movedFrom: { row: 1, col: 0, order: 1 } },
+    } }])).success).toBe(true);
+    for (const out of [save(raw, changes), save(raw, changes, { formulaDependencies: source }),
+        save(raw, changes, { formulaWritePlan: stale }), viewer.file.bytes]) {
+        expect((await parse_xlsx(out)).data.sheets[0].rows[0][0]?.raw).toBe('label');
+        expect(sheet(out, 2)).not.toContain('<v>');
     }
 });

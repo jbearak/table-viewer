@@ -3,7 +3,7 @@ import {
     MAX_WORKBOOK_FORMULA_REFERENCES,
     type WorkbookBudget,
 } from './spreadsheet-safety';
-import { workbook_3d_formula_references } from './xlsx-formula';
+import { three_d_formula_issues, workbook_3d_formula_references } from './xlsx-formula';
 
 const STRIDE = 7;
 
@@ -25,7 +25,7 @@ export function collect_3d_formula_dependencies(
     on_edit: number[],
 ): void {
     if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) {
-        if (formula.includes(':') && formula.includes('!')) on_edit.push(row, column);
+        if (three_d_formula_issues(formula).length) on_edit.push(row, column);
         return;
     }
     const references = workbook_3d_formula_references(formula, sheet_index, sheet_names);
