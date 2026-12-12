@@ -3221,6 +3221,14 @@ describe('write_xlsx_cell_edits', () => {
             + '</mc:Fallback></mc:AlternateContent>',
         ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
         expect(performance.now() - started).toBeLessThan(2_000);
+        // Unpaired tags: a formula naming the cut cell refuses, one that
+        // doesn't lets the cut save.
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            '<calculatedColumnFormula>$F$1</totalsRowFormula>',
+        ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            '<calculatedColumnFormula>$G$1</totalsRowFormula>',
+        ), cut({ row: 0, col: 5 }, ''))).not.toThrow();
         // One there that the cut leaves alone doesn't stop it.
         expect(() => write_xlsx_workbook_cell_edits(tabled(
             `<mc:AlternateContent ${mc}><mc:Fallback><calculatedColumnFormula>$G$1</calculatedColumnFormula></mc:Fallback></mc:AlternateContent>`,

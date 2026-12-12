@@ -798,7 +798,9 @@ describe('retarget_moved_metadata_formula', () => {
         expect(stranded('S!$A1')).toEqual({ out: 'S!$A1', reported: true });
         // The lexer reads a spaced range as one range, which moves only whole.
         expect(stranded('S!$A$1 : $A$3')).toEqual({ out: 'S!$A$1 : $A$3', reported: false });
-        // A reference spanning sheets never follows a cut, in a cell or a name.
+        // A reference whose two corners name different sheets has no one area
+        // to follow, so it stays as written in a cell (Excel can't compute
+        // it as a range) and in a name alike.
         expect(stranded('S!$A$1:T!$A$3')).toEqual({ out: 'S!$A$1:T!$A$3', reported: false });
         expect(stranded('S!B1')).toEqual({ out: 'S!B1', reported: false });
         expect(stranded('[1]S!A1')).toEqual({ out: '[1]S!A1', reported: false });

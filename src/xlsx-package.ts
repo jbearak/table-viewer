@@ -1769,8 +1769,7 @@ export function write_xlsx_workbook_cell_edits(
                 });
                 // A formula the table keeps somewhere the rewrite doesn't read
                 // can't be moved; refuse only when it names a moved cell.
-                if ((result.malformed ? table.formulas : result.skipped)
-                    .some((formula) => retarget_formula(formula, sheet_index) !== formula)) {
+                if (result.skipped.some((formula) => retarget_formula(formula, sheet_index) !== formula)) {
                     throw new Error(
                         `Can't save this cut: the formula of ${what} refers to cells it moves, `
                         + 'and Table Viewer can\'t read where the table keeps it. Undo the cut, or move the cells in Excel.',

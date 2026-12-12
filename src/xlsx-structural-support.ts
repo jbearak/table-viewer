@@ -1601,7 +1601,8 @@ export function rewrite_workbook_defined_names(
  * formula as stored, or undefined when none changed; the character data of
  * every other formula element (under a compatibility branch, say, or holding
  * markup), which it leaves alone; and whether the part's tags failed to
- * pair, in which case nothing was rewritten.
+ * pair, in which case nothing was rewritten and the part's whole character
+ * data is returned as skipped.
  *
  * One pass pairs every tag with a stack, so no nesting can misplace a
  * formula, and an element nested in a formula is part of that formula's
@@ -1617,7 +1618,13 @@ export function rewrite_excel_table_formulas(
     let formula: { local: string; inner_start: number; depth: number; standard: boolean; markup: boolean } | undefined;
     const splices: { start: number; end: number; text: string }[] = [];
     const skipped: string[] = [];
-    const malformed = { bytes: undefined, skipped: [], malformed: true } as const;
+    // Unpaired tags: nothing is rewritten, and the part's whole text stands
+    // in for its formulas, so a cut that may touch any of them is refused.
+    const malformed = {
+        bytes: undefined,
+        skipped: [xml_character_data(raw, 0, raw.length)],
+        malformed: true,
+    } as const;
     let position = 0;
     while (position < raw.length) {
         const at = indexOf_live(raw, '<', position, ranges, raw.length);

@@ -14,6 +14,7 @@ import {
     type WorksheetStructuralSupport,
     type XlsxStructuralSupportOptions,
     formula_targets,
+    rewrite_excel_table_formulas,
 } from '../xlsx-structural-support';
 
 const MAIN_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -1253,5 +1254,61 @@ describe('formula_targets', () => {
         expect([...targets.sheets].sort()).toEqual(['übersicht', '𠀋表'].sort());
         expect(targets.unqualified).toBe(false);
         expect([...formula_targets('=𠀋量*2').identifiers]).toEqual(['𠀋量']);
+    });
+});
+
+describe('rewrite_excel_table_formulas', () => {
+    const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const run = (xml: string) => {
+        const seen: string[] = [];
+        const result = rewrite_excel_table_formulas(Buffer.from(xml, 'utf8'), (kind, text) => {
+            seen.push(`${kind}:${text}`);
+            return text.replace('A1', 'Z9');
+        });
+        return {
+            seen,
+            skipped: result.skipped,
+            malformed: result.malformed,
+            out: result.bytes === undefined ? undefined : Buffer.from(result.bytes).toString('utf8'),
+        };
+    };
+    const table = (columns: string, prefix = '') => {
+        const p = prefix === '' ? '' : `${prefix}:`;
+        return `<?xml version="1.0"?><!-- <x> --><${p}table xmlns${prefix === '' ? '' : `:${prefix}`}="${MAIN}" ref="A1:B3" note="a>b/c">`
+            + `<${p}tableColumns count="1"><${p}tableColumn id="1" name="n">${columns}</${p}tableColumn></${p}tableColumns></${p}table>`;
+    };
+
+    it('rewrites column formulas by their ancestry, under any prefix and spacing', () => {
+        expect(run(table('<calculatedColumnFormula >A1*2</calculatedColumnFormula\n>'))).toMatchObject({
+            seen: ['calculated:A1*2'], skipped: [], malformed: false,
+        });
+        const prefixed = run(table('<x:totalsRowFormula>SUM(A1)</x:totalsRowFormula>', 'x'));
+        expect(prefixed.seen).toEqual(['totals:SUM(A1)']);
+        expect(prefixed.out).toContain('<x:totalsRowFormula>SUM(Z9)</x:totalsRowFormula>');
+        // CDATA holding a closing tag is text; a self-closing formula is empty.
+        expect(run(table('<calculatedColumnFormula><![CDATA[A1&"</tableColumn>"]]></calculatedColumnFormula><totalsRowFormula/>')).seen)
+            .toEqual(['calculated:A1&"</tableColumn>"']);
+    });
+
+    it('leaves formulas with markup or elsewhere as skipped text', () => {
+        expect(run(table('<calculatedColumnFormula>A1<x/></calculatedColumnFormula>'))).toMatchObject({ seen: [], skipped: ['A1'] });
+        expect(run(table('<calculatedColumnFormula>B2<calculatedColumnFormula>B2</calculatedColumnFormula></calculatedColumnFormula>')))
+            .toMatchObject({ seen: [], skipped: ['B2B2'] });
+        expect(run(table('<mc:Fallback xmlns:mc="m"><totalsRowFormula>A1</totalsRowFormula></mc:Fallback>')))
+            .toMatchObject({ seen: [], skipped: ['A1'] });
+    });
+
+    it('reads unpaired tags as malformed, with the whole text skipped', () => {
+        for (const xml of [
+            table('<calculatedColumnFormula>A1</totalsRowFormula>'),
+            table('<x:calculatedColumnFormula>A1</x:calculatedColumnFormula>', 'x').replace('</x:table>', ''),
+            `${table('')}<`,
+        ]) {
+            const result = run(xml);
+            expect(result.malformed, xml).toBe(true);
+            expect(result.out).toBeUndefined();
+        }
+        expect(run(table('<x:calculatedColumnFormula>$F$1</x:calculatedColumnFormula>', 'x').replace('</x:table>', '')).skipped[0])
+            .toContain('$F$1');
     });
 });
