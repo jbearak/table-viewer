@@ -3,6 +3,7 @@ import {
     apply_utf8_splices,
     col_index_to_letter,
     update_formula_cached_values,
+    worksheet_formula_cell_texts,
     worksheet_formula_dependencies,
     worksheet_formula_move_edits,
     worksheet_structured_formula_rename_edits,
@@ -25,7 +26,9 @@ import type { FormulaCalculationResult } from './formula-calculation';
 import {
     a1_column_letters,
     compile_a1_formula_move_retargeter,
+    compile_metadata_move_index,
     find_sheet_index,
+    retarget_moved_metadata_formula,
     retarget_renamed_structured_formula,
     type StructuredFormulaColumnRename,
     type XlsxFormulaCellMove,
@@ -71,7 +74,14 @@ import {
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
 import { parse_relationships, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
-import { resolve_target, workbook_defined_names, xml_byte_encoding } from './xlsx-structural-support';
+import {
+    formula_targets,
+    resolve_target,
+    rewrite_excel_table_formulas,
+    rewrite_workbook_defined_names,
+    workbook_defined_names,
+    xml_byte_encoding,
+} from './xlsx-structural-support';
 import {
     remove_hyperlink_relationships,
     replay_worksheet_links,
@@ -96,7 +106,7 @@ import {
     type XlsxWorksheetRowChanges,
 } from './ooxml-surgery';
 import { ZipPackage, ZipPackageError } from './zip-package';
-import { create_workbook_budget } from './spreadsheet-safety';
+import { create_workbook_budget, MAX_XLSX_FORMULA_CHARACTERS } from './spreadsheet-safety';
 import type { XlsxPendingRowFormat } from './pending-changes';
 
 /**
@@ -1324,6 +1334,12 @@ export function write_xlsx_workbook_cell_edits(
     const structural_invalidations: XlsxFormulaCacheAddress[] = [];
     const rels_overrides = new Map<string, string>();
     let workbook_override: string | undefined;
+    // The workbook part a cut's moved names rewrote; it supersedes the override.
+    let workbook_bytes: Uint8Array | undefined;
+    // Table parts a cut's moved formulas rewrote.
+    const metadata_replacements: { path: string; bytes: Uint8Array }[] = [];
+    // Keys of the defined names a cut moved ('' for one it left).
+    const moved_name_keys: string[] = [];
     if (structure !== undefined) {
         if (structure.anchors.length !== parts.length) {
             throw new Error('The structural save does not match the workbook');
@@ -1696,53 +1712,121 @@ export function write_xlsx_workbook_cell_edits(
             }
         }
         const retarget_formula = compile_a1_formula_move_retargeter(sheet_names, moves);
-        // An Excel table keeps its calculated column's formula, and its totals
-        // row's, in the table part, for the rows Excel adds next. This save
-        // retargets cell formulas only, so a moved input would leave the
-        // table's copy pointing at the emptied cell.
+        // Excel moves a defined name, and an Excel table's calculated column
+        // and totals row formulas (kept in the table part for the rows Excel
+        // adds next), with the cells they name. Each is a formula outside any
+        // cell, so it is retargeted here; see `retarget_moved_metadata_formula`
+        // for which of its references move.
+        const metadata_moves = compile_metadata_move_index(sheet_names, moves);
+        const assert_metadata_length = (text: string, what: string): void => {
+            if (text.length <= MAX_XLSX_FORMULA_CHARACTERS) return;
+            throw new Error(
+                `Can't save this cut: moving it makes the formula of ${what} longer than Excel allows `
+                + `(${MAX_XLSX_FORMULA_CHARACTERS.toLocaleString()} characters). Undo the cut, or shorten the formula in Excel.`,
+            );
+        };
+        const table_rewrites = new Map<string, Uint8Array | undefined>();
         for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
+            const unreadable = (): never => {
+                throw new Error(
+                    `Can't save this cut: worksheet "${sheet_names[sheet_index]}" contains an Excel table `
+                    + 'Table Viewer cannot read, so it cannot tell whether the table\'s formulas refer to the moved cells.',
+                );
+            };
             const tables = read_worksheet_excel_tables(
                 zip,
                 parts[sheet_index].path,
                 read_worksheet_bytes(sheet_index, 'Could not read a worksheet to validate a move'),
-                () => {
-                    throw new Error(
-                        `Can't save this cut: worksheet "${sheet_names[sheet_index]}" contains an Excel table `
-                        + 'Table Viewer cannot read, so it cannot tell whether the table\'s formulas refer to the moved cells.',
-                    );
-                },
+                unreadable,
             );
             for (const table of tables) {
-                for (const formula of table.formulas) {
-                    if (retarget_formula(`=${formula}`, sheet_index) === `=${formula}`) continue;
-                    const name = excel_table_name(table.open);
+                const stored = read_part_bytes(zip, `/${table.part}`) ?? unreadable();
+                const name = excel_table_name(table.open);
+                const what = `table${name === '' ? '' : ` "${name}"`}`;
+                // The calculated column's formula is written for its first data row.
+                const first_data_row = table.first_row + table.header_rows;
+                const data_rows = table.last_row - table.totals_rows - first_data_row + 1;
+                const stranded = (): never => {
                     throw new Error(
-                        `Can't save this cut: the formula of table${name === '' ? '' : ` "${name}"`} refers to cells it moves, `
-                        + 'and Table Viewer can\'t change a table\'s formulas. Undo the cut, or move the cells in Excel.',
+                        `Can't save this cut: the formula of ${what} refers to cells it moves in a way Table Viewer `
+                        + 'can\'t follow. Undo the cut, or move the cells in Excel.',
+                    );
+                };
+                const result = rewrite_excel_table_formulas(stored, (kind, text) => {
+                    // A totals row formula is its cell's formula: it moves
+                    // exactly as that cell's copy of it does.
+                    const next = kind === 'totals'
+                        ? metadata_moves.retargetCellFormula(text, sheet_index)
+                        : retarget_moved_metadata_formula(text, sheet_index, metadata_moves, 'rows-absolute', {
+                            patternRows: data_rows,
+                            onStranded: stranded,
+                        });
+                    if (next !== text) assert_metadata_length(next.replace(/^\s*=/, ''), what);
+                    return next;
+                });
+                // A formula the table keeps somewhere the rewrite doesn't read
+                // can't be moved; refuse only when it names a moved cell.
+                if (result.formulas !== table.formulas.length && table.formulas.some((formula) =>
+                    metadata_moves.retargetCellFormula(formula, sheet_index) !== formula)) {
+                    throw new Error(
+                        `Can't save this cut: the formula of ${what} refers to cells it moves, `
+                        + 'and Table Viewer can\'t read where the table keeps it. Undo the cut, or move the cells in Excel.',
                     );
                 }
+                const key = table.part.toLowerCase();
+                if (table_rewrites.has(key)) {
+                    // One part shown on two worksheets (Excel never writes
+                    // this) must not read differently on each.
+                    const earlier = table_rewrites.get(key);
+                    if (earlier === result.bytes
+                        || (earlier !== undefined && result.bytes !== undefined
+                            && Buffer.compare(earlier, result.bytes) === 0)) continue;
+                    throw new Error(
+                        `Can't save this cut: ${what} is shared by two worksheets, so its formulas can't follow the moved cells.`,
+                    );
+                }
+                table_rewrites.set(key, result.bytes);
+                if (result.bytes === undefined) continue;
+                assert_rewritable_utf8(stored, `/${table.part}`);
+                metadata_replacements.push({ path: `/${table.part}`, bytes: result.bytes });
             }
         }
-        // Excel moves a defined name with the cells it names, but this save
-        // only retargets cell formulas, and the calculator reads names as they
-        // are. Refuse rather than leave the name on the emptied cell.
         // A structural stage in the same save has already shifted the names,
         // and the moves are in its coordinates.
+        const workbook_stored = read_part_bytes(zip, '/xl/workbook.xml');
         const workbook_xml = workbook_override !== undefined
             ? Buffer.from(workbook_override, 'utf8')
-            : read_part_bytes(zip, '/xl/workbook.xml');
+            : workbook_stored;
         const workbook_sheets = workbook_xml === null ? [] : parse_workbook_xml(utf8_text(workbook_xml)).sheets;
-        for (const name of workbook_xml === null ? [] : workbook_defined_names(workbook_xml)) {
-            if (name.text === '') continue;
+        const names_before = workbook_xml === null ? [] : workbook_defined_names(workbook_xml);
+        const moved_names = workbook_xml === null ? undefined : rewrite_workbook_defined_names(workbook_xml, (name) => {
+            // The AutoFilter's (or an Advanced Filter's) range: Excel leaves
+            // the filter where it is when cells are cut, and so does Save.
+            if (name.name.toLowerCase() === '_xlnm._filterdatabase') return name.text;
             const local = name.localSheetId !== null && /^\d+$/.test(name.localSheetId)
                 ? workbook_sheets[Number(name.localSheetId)]?.name
                 : undefined;
             const scope = local === undefined ? -1 : find_sheet_index(sheet_names, local);
-            if (retarget_formula(`=${name.text}`, scope) === `=${name.text}`) continue;
-            throw new Error(
-                `Can't save this cut: the defined name "${name.name}" refers to cells it moves, `
-                + 'and Table Viewer can\'t move a defined name. Undo the cut, or move the cells in Excel.',
-            );
+            const next = retarget_moved_metadata_formula(name.text, scope, metadata_moves, 'absolute', {
+                onStranded: () => {
+                    throw new Error(
+                        `Can't save this cut: the defined name "${name.name}" refers to cells it moves through a relative `
+                        + 'reference or a range spelling Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
+                    );
+                },
+            });
+            if (next !== name.text) assert_metadata_length(next, `the defined name "${name.name}"`);
+            return next;
+        });
+        if (moved_names !== undefined) {
+            for (const name of workbook_defined_names(moved_names)) {
+                // Compared with the names as they were, by position.
+                const before = names_before[moved_name_keys.length];
+                moved_name_keys.push(before !== undefined && before.text !== name.text ? name.key : '');
+            }
+            // The stored bytes, even under a structural override that decoded them.
+            if (workbook_stored !== null) assert_rewritable_utf8(workbook_stored, '/xl/workbook.xml');
+            workbook_bytes = moved_names;
         }
         active = active.map((worksheet) => ({
             ...worksheet,
@@ -1956,6 +2040,51 @@ export function write_xlsx_workbook_cell_edits(
             if (cells.length > 0) formula_invalidations_by_sheet.set(sheet_index, cells);
         }
     }
+    // A moved defined name can read other cells than before, so a formula
+    // that reads it, directly or through other names, and everything that
+    // depends on that formula, no longer has a valid cached result. The
+    // dependency graph does not follow names, so its readers are found here.
+    const changed_names = new Set(moved_name_keys.filter((key) => key !== ''));
+    if (changed_names.size > 0 && workbook_bytes !== undefined) {
+        const reading = new Set(changed_names);
+        const name_targets = workbook_defined_names(workbook_bytes);
+        for (let grew = true; grew;) {
+            grew = false;
+            for (const { key, targets } of name_targets) {
+                if (reading.has(key)) continue;
+                if ([...targets.identifiers].some((identifier) => reading.has(identifier))) {
+                    reading.add(key);
+                    grew = true;
+                }
+            }
+        }
+        const formula_budget = create_workbook_budget();
+        const readers: { sheetIndex: number; row: number; column: number }[] = [];
+        const dependency_sheets = parts.map((_part, sheet_index) => {
+            const xml = read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save');
+            for (const cell of worksheet_formula_cell_texts(worksheet_scan_input(xml), sheet_index, sheet_names, formula_budget)) {
+                if ([...formula_targets(cell.text).identifiers].some((identifier) => reading.has(identifier))) {
+                    readers.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
+                }
+            }
+            const { dependencies, threeD } = worksheet_formula_dependencies(
+                worksheet_scan_input(xml),
+                sheet_index,
+                sheet_names,
+                formula_budget,
+            );
+            return { formulaDependencies: dependencies, optionalFormulaDependencies: threeD };
+        });
+        if (readers.length > 0) {
+            const impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(readers);
+            for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
+                const sheet = formula_invalidations_by_sheet.get(sheet_index) ?? [];
+                sheet.push(...readers.filter((reader) => reader.sheetIndex === sheet_index));
+                sheet.push(...impact.forSheet(sheet_index).cells());
+                if (sheet.length > 0) formula_invalidations_by_sheet.set(sheet_index, sheet);
+            }
+        }
+    }
     for (const invalidation of structural_invalidations) {
         if (
             !Number.isSafeInteger(invalidation.sheetIndex)
@@ -2072,7 +2201,9 @@ export function write_xlsx_workbook_cell_edits(
     // Relationships of hyperlinks the restructure dropped, where no link
     // edit on the same worksheet already rewrote the part from them.
     for (const [path, text] of rels_overrides) replacements.push({ path, text });
-    if (workbook_override !== undefined) replacements.push({ path: '/xl/workbook.xml', text: workbook_override });
+    if (workbook_bytes !== undefined) replacements.push({ path: '/xl/workbook.xml', bytes: workbook_bytes });
+    else if (workbook_override !== undefined) replacements.push({ path: '/xl/workbook.xml', text: workbook_override });
+    replacements.push(...metadata_replacements);
 
     for (const replacement of replacements) {
         if ('text' in replacement && replacement.created) {
@@ -2191,6 +2322,9 @@ interface ExcelTableRectangle {
     readonly written_first_row: number;
     /** Its calculated column and totals row formulas, decoded. */
     readonly formulas: readonly string[];
+    readonly totals_rows: number;
+    /** The table part's name in the package, without a leading slash. */
+    readonly part: string;
 }
 
 /** A table's display name from its opening `<table>` tag, or ''. */
@@ -2316,8 +2450,11 @@ function read_worksheet_excel_tables(
                 if (formula !== '') formulas.push(formula);
             });
         }
+        const totals_rows_text = get_xml_attr(open, 'totalsRowCount') ?? '0';
         tables.push({
             formulas,
+            part: table_name,
+            totals_rows: /^\d+$/.test(totals_rows_text) ? Number(totals_rows_text) : 0,
             open,
             first_row: Math.min(first_row, last_row),
             last_row: Math.max(first_row, last_row),

@@ -595,42 +595,94 @@ describe('parts not encoded as UTF-8', () => {
         expect(write).toThrow(/xl\/worksheets\/sheet1\.xml is not valid UTF-8/);
     });
 
-    it('checks a cut against defined names as a row insert in the same save shifts them', () => {
+    it('moves defined names with a cut after a row insert in the same save shifts them', () => {
         // `Here` names A2. A row inserted above it moves the name to A3,
         // and cut coordinates are post-insert ones.
+        const write = (definedNames: string, source_row: number, workbook_comment = ''): Uint8Array => {
+            const raw = build_fixture_xlsx({
+                sheets: [{ name: 'S', body: `<sheetData>${ROWS}</sheetData>` }],
+                definedNames,
+            });
+            const patched = workbook_comment === '' ? raw : (() => {
+                const file = CFB.read(raw, { type: 'buffer' });
+                const entry = CFB.find(file, '/xl/workbook.xml')!;
+                const text = Buffer.from(entry.content as Uint8Array);
+                const at = text.indexOf('<bookViews>');
+                entry.content = Buffer.concat([text.subarray(0, at), Buffer.from(workbook_comment, 'latin1'), text.subarray(at)]);
+                entry.size = entry.content.length;
+                const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true });
+                return written instanceof Uint8Array ? written : new Uint8Array(written as ArrayBufferLike);
+            })();
+            const inserted = insert_rows(source_row_layout(1, 1), { kind: 'source', sourceRow: 1 } as never, 'before', ['p1' as never]);
+            if (!inserted.ok) throw new Error('layout');
+            return write_xlsx_workbook_cell_edits(patched, [{
+                sheetIndex: 0,
+                edits: [
+                    { row: source_row, col: 0, value: '' },
+                    { row: source_row, col: 2, value: '2', movedFrom: { row: source_row, col: 0 } },
+                ],
+            }], {
+                structure: {
+                    anchors: [{
+                        target: { sheetIndex: 0, sheetName: 'S' } as never,
+                        name: 'S',
+                        bodyStart: 1,
+                        sourceRowCount: 2,
+                        sourceColumnCount: 2,
+                        changes: { appendedRows: [], tailRemovals: [], rowLayout: inserted.layout } as never,
+                    }],
+                    worksheets: [{
+                        sheetIndex: 0,
+                        layout: { bodyStart: 1, rowLayout: inserted.layout, columnLayout: source_column_layout(2) },
+                        insertedRowFormats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
+                        appendedRowFormats: [],
+                        insertedColumnFormats: new Map(),
+                    }],
+                },
+            });
+        };
+        const here = '<definedName name="Here">S!$A$2</definedName>';
+        expect(part_text(write(here, 1), '/xl/workbook.xml')).toContain('<definedName name="Here">S!$A$3</definedName>');
+        expect(part_text(write(here, 2), '/xl/workbook.xml')).toContain('<definedName name="Here">S!$C$3</definedName>');
+        // The insert reads a name's character data as the cut does: a
+        // comment is dropped, CDATA shifts, and `&amp;` stays one character.
+        expect(part_text(write('<definedName name="Here">S!$A$2<!-- c --></definedName>', 2), '/xl/workbook.xml'))
+            .toContain('<definedName name="Here">S!$C$3</definedName>');
+        expect(part_text(write('<definedName name="Here"><![CDATA[S!$A$2]]></definedName>', 2), '/xl/workbook.xml'))
+            .toContain('<definedName name="Here">S!$C$3</definedName>');
+        expect(part_text(write('<definedName name="Here">S!$A$2&amp;"&amp;"</definedName>', 2), '/xl/workbook.xml'))
+            .toContain('<definedName name="Here">S!$C$3&amp;"&amp;"</definedName>');
+        // A byte that is not UTF-8 elsewhere in the workbook part refuses
+        // the rewrite, even though the insert decoded the part first.
+        expect(() => write(here, 2, '<!-- caf\xe9 -->')).toThrow(/xl\/workbook\.xml is not valid UTF-8/);
+    });
+
+    it('drops cached results that read a defined name a cut moved', () => {
+        // NamedTotal = S!$A$1 + SUM(S!$B$1:$B$2): cutting A1 (10) onto the
+        // empty B1 moves the name to S!$B$1, which it now counts twice.
         const raw = build_fixture_xlsx({
-            sheets: [{ name: 'S', body: `<sheetData>${ROWS}</sheetData>` }],
-            definedNames: '<definedName name="Here">S!$A$2</definedName>',
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + `${cell('A1', { f: 'NamedTotal*2', v: 20 })}${cell('B1', { f: 'A1+1', v: 21 })}${cell('C1', { f: '1+1', v: 2 })}`
+                    + `${cell('D1', { f: 'Via', v: 10 })}</row></sheetData>` },
+            ],
+            definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>'
+                + '<definedName name="Via">NamedTotal</definedName>',
         });
-        const inserted = insert_rows(source_row_layout(1, 1), { kind: 'source', sourceRow: 1 } as never, 'before', ['p1' as never]);
-        if (!inserted.ok) throw new Error('layout');
-        const write = (source_row: number): Uint8Array => write_xlsx_workbook_cell_edits(raw, [{
+        const out = write_xlsx_workbook_cell_edits(raw, [{
             sheetIndex: 0,
             edits: [
-                { row: source_row, col: 0, value: '' },
-                { row: source_row, col: 2, value: '2', movedFrom: { row: source_row, col: 0 } },
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
             ],
-        }], {
-            structure: {
-                anchors: [{
-                    target: { sheetIndex: 0, sheetName: 'S' } as never,
-                    name: 'S',
-                    bodyStart: 1,
-                    sourceRowCount: 2,
-                    sourceColumnCount: 2,
-                    changes: { appendedRows: [], tailRemovals: [], rowLayout: inserted.layout } as never,
-                }],
-                worksheets: [{
-                    sheetIndex: 0,
-                    layout: { bodyStart: 1, rowLayout: inserted.layout, columnLayout: source_column_layout(2) },
-                    insertedRowFormats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
-                    appendedRowFormats: [],
-                    insertedColumnFormats: new Map(),
-                }],
-            },
-        });
-        expect(part_text(write(1), '/xl/workbook.xml')).toContain('<definedName name="Here">S!$A$3</definedName>');
-        expect(() => write(2)).toThrow(/defined name "Here" refers to cells it moves/);
+        }]);
+        expect(part_text(out, '/xl/workbook.xml')).toContain('<definedName name="NamedTotal">S!$B$1+SUM(S!$B$1:$B$2)</definedName>');
+        const t = part_text(out, '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="A1"><f>NamedTotal*2</f></c>');
+        expect(t).toContain('<c r="B1"><f>A1+1</f></c>');
+        expect(t).toContain('<c r="D1"><f>Via</f></c>');
+        expect(t).toContain('<c r="C1"><f>1+1</f><v>2</v></c>');
     });
 
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {

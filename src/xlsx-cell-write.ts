@@ -2209,6 +2209,41 @@ export function worksheet_formula_dependencies(
 }
 
 /**
+ * Every formula cell of a worksheet with the formula text it computes: a
+ * shared formula's followers get their master's text, which names the same
+ * defined names.
+ */
+export function worksheet_formula_cell_texts(
+    xml: Uint8Array,
+    sheet_index: number,
+    sheet_names: readonly string[],
+    formula_budget: WorkbookBudget = create_workbook_budget(),
+): { readonly row: number; readonly col: number; readonly text: string }[] {
+    const sheet_data = scan_worksheet_structure(xml).sheet_data;
+    if (!sheet_data) return [];
+    const { formulas } = worksheet_formula_state(
+        xml,
+        sheet_data,
+        sheet_names[sheet_index],
+        sheet_index,
+        sheet_names,
+        formula_budget,
+    );
+    const masters = new Map<string, string>();
+    for (const formula of formulas) {
+        if (formula.type === 'shared' && formula.sharedIndex !== null && formula.text !== '') {
+            masters.set(formula.sharedIndex, formula.text);
+        }
+    }
+    return formulas.flatMap((formula) => {
+        const text = formula.text !== ''
+            ? formula.text
+            : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
+        return text === undefined ? [] : [{ row: formula.row, col: formula.col, text }];
+    });
+}
+
+/**
  * Materialize ordinary cell edits for formulas that must follow moved cells.
  * Formula cells inside the moved source range are content of the move and keep
  * their own formula text; explicit user edits likewise win over derived edits.

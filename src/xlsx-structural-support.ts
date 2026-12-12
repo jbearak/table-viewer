@@ -52,7 +52,12 @@ import {
 } from './ooxml-worksheet-scan';
 import { parse_relationships, rels_path_for_part } from './ooxml-relationships';
 import { parse_workbook_xml, worksheet_part_entries_from_package } from './parse-xlsx';
-import { writable_worksheet_sheet_data, worksheet_sheet_data_element } from './xlsx-cell-write';
+import {
+    apply_utf8_splices,
+    encode_xml,
+    writable_worksheet_sheet_data,
+    worksheet_sheet_data_element,
+} from './xlsx-cell-write';
 import { a1_formula_reference_at } from './xlsx-formula';
 import { sheet_name_key } from './sheet-name-key';
 import { ZipPackage, ZipPackageError } from './zip-package';
@@ -941,7 +946,9 @@ function xml_character_data(xml: Uint8Array, from: number, to: number): string {
     while (position < to) {
         const at = index_of_bytes(xml, '<', position, to);
         const text_end = at === -1 ? to : at;
-        if (text_end > position) out += decode_xml(utf8_text(xml, position, text_end));
+        // An XML parser reads a literal CR LF, or a lone CR, as LF before it
+        // decodes entities, so only an explicit `&#13;` is a CR.
+        if (text_end > position) out += decode_xml(utf8_text(xml, position, text_end).replace(/\r\n?/g, '\n'));
         if (at === -1) break;
         let close: string;
         let content_start = -1;
@@ -959,7 +966,7 @@ function xml_character_data(xml: Uint8Array, from: number, to: number): string {
         }
         const end = index_of_bytes(xml, close, at + 2, to);
         const stop = end === -1 ? to : end;
-        if (content_start !== -1 && stop > content_start) out += utf8_text(xml, content_start, stop);
+        if (content_start !== -1 && stop > content_start) out += utf8_text(xml, content_start, stop).replace(/\r\n?/g, '\n');
         position = end === -1 ? to : end + close.length;
     }
     return out;
@@ -1531,6 +1538,79 @@ export function workbook_defined_names(raw: Uint8Array): DefinedName[] {
             localSheetId: get_attr(open, 'localSheetId'),
         }];
     });
+}
+
+/**
+ * The text of an element that holds only character data (entities decoded,
+ * CDATA kept, comments and processing instructions dropped), or undefined
+ * when it has an element child: its text is then not one formula.
+ */
+export function element_formula_text(xml: Uint8Array, element: Span): string | undefined {
+    if (element.inner_start === element.end) return '';
+    if (direct_child_elements(xml, element).length > 0) return undefined;
+    return xml_character_data(xml, element.inner_start, element.inner_end);
+}
+
+/**
+ * Rewrite the workbook's defined names, as `workbook_defined_names` reads
+ * them, through `rewrite`. Returns the new part, with every byte outside a
+ * changed name's content as stored, or undefined when no name changed. A
+ * name with an element inside is left alone.
+ */
+export function rewrite_workbook_defined_names(
+    raw: Uint8Array,
+    rewrite: (name: { readonly name: string; readonly text: string; readonly localSheetId: string | null }) => string,
+): Uint8Array | undefined {
+    const root = find_first_element_by_local_name(raw, 'workbook');
+    const section = root === null
+        ? undefined
+        : direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames');
+    if (section === undefined) return undefined;
+    const splices: { start: number; end: number; text: string }[] = [];
+    for (const child of children_named(raw, section.element, 'definedName')) {
+        const open = opening_tag_text(raw, child.element);
+        const name = get_attr(open, 'name');
+        if (name === null || child.element.inner_start === child.element.end) continue;
+        const text = element_formula_text(raw, child.element);
+        if (text === undefined || text === '') continue;
+        const next = rewrite({ name, text, localSheetId: get_attr(open, 'localSheetId') });
+        if (next === text) continue;
+        splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
+    }
+    return splices.length === 0 ? undefined : apply_utf8_splices(raw, splices);
+}
+
+/**
+ * Rewrite an Excel table part's calculated-column and totals-row formulas
+ * (direct children of `tableColumns/tableColumn`) through `rewrite`. Returns
+ * the new part, with every byte outside a changed formula as stored, or
+ * undefined when none changed, and how many formulas it read, so a caller can
+ * tell when the part keeps one somewhere else.
+ */
+export function rewrite_excel_table_formulas(
+    raw: Uint8Array,
+    rewrite: (kind: 'calculated' | 'totals', text: string) => string,
+): { readonly bytes: Uint8Array | undefined; readonly formulas: number } {
+    const root = find_first_element_by_local_name(raw, 'table');
+    const columns = root === null
+        ? undefined
+        : direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'tableColumns');
+    if (columns === undefined) return { bytes: undefined, formulas: 0 };
+    const splices: { start: number; end: number; text: string }[] = [];
+    let formulas = 0;
+    for (const column of children_named(raw, columns.element, 'tableColumn')) {
+        for (const child of direct_child_elements(raw, column.element)) {
+            const local = local_name(child.name);
+            if (local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula') continue;
+            const text = element_formula_text(raw, child.element);
+            if (text === undefined || text.trim() === '') continue;
+            formulas += 1;
+            const next = rewrite(local === 'calculatedColumnFormula' ? 'calculated' : 'totals', text);
+            if (next === text) continue;
+            splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
+        }
+    }
+    return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), formulas };
 }
 
 let reference_texts_checked = 0;

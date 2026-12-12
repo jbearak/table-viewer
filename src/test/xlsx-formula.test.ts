@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
     a1_formula_references,
+    compile_metadata_move_index,
     formula_error_catching,
     formula_reference_tokens,
     is_xlsx_formula_text,
     local_a1_formula_references,
     retarget_moved_a1_formula,
+    retarget_moved_metadata_formula,
+    metadata_move_lookups_for_tests,
     retarget_renamed_structured_formula,
     structured_formula_reference_at,
     structured_formula_references,
@@ -746,5 +749,137 @@ describe('which errors a formula catches', () => {
         // A formula that reads nothing has nothing to catch.
         expect(reads('=IFERROR(1,0)')).toBe(false);
         expect(reads('=Data!C2')).toBe(false);
+    });
+});
+
+describe('retarget_moved_metadata_formula', () => {
+    const sheets = ['S', 'T', 'R&D'];
+    const move = (
+        from: [number, number],
+        to: [number, number],
+        order = 0,
+        sheetIndex = 0,
+    ) => ({
+        order,
+        sheetIndex,
+        sourceRow: from[0],
+        sourceColumn: from[1],
+        destinationRow: to[0],
+        destinationColumn: to[1],
+    });
+    // A1 (row 0, column 0) cut to H8 (row 7, column 7).
+    const a1_to_h8 = compile_metadata_move_index(sheets, [move([0, 0], [7, 7])]);
+
+    it('moves fully absolute references and keeps their spelling', () => {
+        expect(retarget_moved_metadata_formula('S!$A$1', -1, a1_to_h8, 'absolute')).toBe('S!$H$8');
+        expect(retarget_moved_metadata_formula("'S'!$A$1:$A$1", -1, a1_to_h8, 'absolute')).toBe("'S'!$H$8:$H$8");
+        expect(retarget_moved_metadata_formula('$A$1*2', 0, a1_to_h8, 'absolute')).toBe('$H$8*2');
+        expect(retarget_moved_metadata_formula('=SUM(S!$A$1)+1', -1, a1_to_h8, 'absolute')).toBe('=SUM(S!$H$8)+1');
+    });
+
+    it('leaves relative and mixed references in a name, and unqualified ones with no scope', () => {
+        for (const text of ['S!A1', 'S!$A1', 'S!A$1', '$A$1']) {
+            expect(retarget_moved_metadata_formula(text, -1, a1_to_h8, 'absolute'), text).toBe(text);
+        }
+    });
+
+    it('moves row-absolute references for a calculated column', () => {
+        expect(retarget_moved_metadata_formula('A$1&[@Name]', 0, a1_to_h8, 'rows-absolute')).toBe('H$8&[@Name]');
+        expect(retarget_moved_metadata_formula('$A1*2', 0, a1_to_h8, 'rows-absolute')).toBe('$A1*2');
+    });
+
+    it('reports references to moved cells it cannot follow', () => {
+        const stranded = (text: string, eligibility: 'absolute' | 'rows-absolute' = 'absolute') => {
+            let reported = false;
+            const out = retarget_moved_metadata_formula(text, 0, a1_to_h8, eligibility, { onStranded: () => { reported = true; } });
+            return { out, reported };
+        };
+        expect(stranded('S!A1')).toEqual({ out: 'S!A1', reported: true });
+        expect(stranded('S!$A1')).toEqual({ out: 'S!$A1', reported: true });
+        // The lexer reads a spaced range as one range, which moves only whole.
+        expect(stranded('S!$A$1 : $A$3')).toEqual({ out: 'S!$A$1 : $A$3', reported: false });
+        expect(stranded('S!$A$1:T!$A$3')).toEqual({ out: 'S!$A$1:T!$A$3', reported: true });
+        expect(stranded('S!B1')).toEqual({ out: 'S!B1', reported: false });
+        expect(stranded('[1]S!A1')).toEqual({ out: '[1]S!A1', reported: false });
+        // A calculated column's row-relative reference is a pattern, not stranded.
+        expect(stranded('A1*2', 'rows-absolute')).toEqual({ out: 'A1*2', reported: false });
+    });
+
+    it('never rewrites part of a range spelling or another workbook', () => {
+        const only_a1 = compile_metadata_move_index(sheets, [move([0, 0], [7, 7])]);
+        for (const text of [
+            'S!$A$1 : $A$3',
+            '[1]S!$A$1',
+            "'[Book.xlsx]S'!$A$1",
+            'S:T!$A$1',
+            '"S!$A$1"',
+            'Table1[Name]',
+        ]) {
+            expect(retarget_moved_metadata_formula(text, 0, only_a1, 'absolute'), text).toBe(text);
+        }
+        for (const text of ['=[1]S!$A$1', '=[1]S!A1:B2', "='[Book.xlsx]S'!$A$1", '=Table1[Name]+[@Age]']) {
+            expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(text);
+        }
+        // A range moves only when its whole area moved.
+        const column = compile_metadata_move_index(sheets, [
+            move([0, 0], [0, 3]), move([1, 0], [1, 3]), move([2, 0], [2, 3]),
+        ]);
+        expect(retarget_moved_metadata_formula('S!$A$1:S!$A$3', -1, column, 'absolute')).toBe('S!$D$1:S!$D$3');
+        // Only part of it moved: no change.
+        expect(retarget_moved_metadata_formula('S!$A$1:S!$A$3', -1, only_a1, 'absolute')).toBe('S!$A$1:S!$A$3');
+        expect(retarget_moved_metadata_formula('S!$A$1:$A$4', -1, column, 'absolute')).toBe('S!$A$1:$A$4');
+    });
+
+    it('follows chained cuts in order, on the right sheet', () => {
+        const chained = compile_metadata_move_index(sheets, [
+            move([0, 0], [0, 1], 1),
+            move([0, 1], [0, 2], 2),
+        ]);
+        expect(retarget_moved_metadata_formula('S!$A$1', -1, chained, 'absolute')).toBe('S!$C$1');
+        expect(retarget_moved_metadata_formula('T!$A$1', -1, chained, 'absolute')).toBe('T!$A$1');
+        const quoted = compile_metadata_move_index(sheets, [move([0, 0], [1, 0], 0, 2)]);
+        expect(retarget_moved_metadata_formula("'R&D'!$A$1", -1, quoted, 'absolute')).toBe("'R&D'!$A$2");
+    });
+
+    it('moves a calculated column pattern only when every data row moved together', () => {
+        // Data rows 2-4 (rows 1-3); B2:B4 cut to E2:E4.
+        const whole = compile_metadata_move_index(sheets, [1, 2, 3].map((row) => move([row, 1], [row, 4])));
+        expect(retarget_moved_metadata_formula('B2*2+$F$1', 0, whole, 'rows-absolute', { patternRows: 3 })).toBe('E2*2+$F$1');
+        // Only B2 cut: the pattern stays for the other rows.
+        const one = compile_metadata_move_index(sheets, [move([1, 1], [1, 4])]);
+        expect(retarget_moved_metadata_formula('B2*2', 0, one, 'rows-absolute', { patternRows: 3 })).toBe('B2*2');
+        // Rows that moved by different amounts keep the pattern.
+        const uneven = compile_metadata_move_index(sheets, [
+            move([1, 1], [1, 4]), move([2, 1], [2, 4]), move([3, 1], [3, 5]),
+        ]);
+        expect(retarget_moved_metadata_formula('B2*2', 0, uneven, 'rows-absolute', { patternRows: 3 })).toBe('B2*2');
+        // Rows past the sheet's end never moved.
+        expect(retarget_moved_metadata_formula('B2*2', 0, whole, 'rows-absolute', { patternRows: 2_000_000 })).toBe('B2*2');
+    });
+
+    it('returns the same string when nothing moved, after bounded work', () => {
+        const cuts = Array.from({ length: 5_000 }, (_, index) => move([1_000 + index, 10], [1_000 + index, 20], index));
+        const index = compile_metadata_move_index(sheets, cuts);
+        const before = metadata_move_lookups_for_tests();
+        const text = 'S!$A$1+T!$B$2';
+        for (let name = 0; name < 2_000; name += 1) {
+            expect(retarget_moved_metadata_formula(text, -1, index, 'absolute')).toBe(text);
+        }
+        // Unrelated cuts on the same sheet cost a map lookup per token, not one per cut.
+        expect(metadata_move_lookups_for_tests() - before).toBeLessThanOrEqual(2_000 * 4);
+        // A whole-column pattern next to thousands of one-cell cuts on the same sheet.
+        const column = compile_metadata_move_index(sheets, [
+            ...Array.from({ length: 10_000 }, (_, row) => move([row + 1, 1], [row + 1, 4], 0)),
+            ...cuts.map((cut) => ({ ...cut, order: cut.order + 1 })),
+        ]);
+        const start = metadata_move_lookups_for_tests();
+        expect(retarget_moved_metadata_formula('B2*2', 0, column, 'rows-absolute', { patternRows: 10_000 })).toBe('E2*2');
+        expect(metadata_move_lookups_for_tests() - start).toBeLessThanOrEqual(10);
+        const chained = compile_metadata_move_index(sheets, [
+            ...cuts,
+            move([0, 0], [0, 1], 6_000),
+            move([0, 1], [0, 2], 6_001),
+        ]);
+        expect(retarget_moved_metadata_formula('S!$A$1', -1, chained, 'absolute')).toBe('S!$C$1');
     });
 });

@@ -2497,7 +2497,7 @@ describe('write_xlsx_cell_edits', () => {
         });
     });
 
-    it('refuses a cut that would leave a defined name on the emptied cell', () => {
+    it('moves a defined name with the cells a cut moves, as Excel does', () => {
         const with_names = (names: string) => patched_basic([
             ['/xl/workbook.xml', '</sheets>', `</sheets><definedNames>${names}</definedNames>`],
         ]);
@@ -2508,24 +2508,81 @@ describe('write_xlsx_cell_edits', () => {
                 { row: 0, col: 1, value: 'Name', movedFrom: { row: 0, col: 0 } },
             ],
         }];
-        for (const names of [
-            '<definedName name="RateInput">People!$A$1</definedName>',
-            '<definedName name="Here" localSheetId="0">$A$1</definedName>',
-            '<definedName name="Pair">People!$A$1:$A$1</definedName>',
+        const saved_names = (names: string) => {
+            const workbook = part(write_xlsx_workbook_cell_edits(with_names(names), cut), '/xl/workbook.xml')!.toString('utf8');
+            return workbook.slice(workbook.indexOf('<definedNames>'), workbook.indexOf('</definedNames>') + 15);
+        };
+        for (const [before, after] of [
+            ['<definedName name="RateInput">People!$A$1</definedName>', '<definedName name="RateInput">People!$B$1</definedName>'],
+            ['<definedName name="Here" localSheetId="0">$A$1*2</definedName>', '<definedName name="Here" localSheetId="0">$B$1*2</definedName>'],
+            ['<definedName name="Pair">People!$A$1:$A$1</definedName>', '<definedName name="Pair">People!$B$1:$B$1</definedName>'],
+            ['<definedName name="_xlnm.Print_Area" localSheetId="0">People!$A$1</definedName>',
+                '<definedName name="_xlnm.Print_Area" localSheetId="0">People!$B$1</definedName>'],
+            // Character data is read as a parser reads it and written back escaped.
+            ['<definedName name="Cdata"><![CDATA[People!$A$1&"x"]]></definedName>', '<definedName name="Cdata">People!$B$1&amp;"x"</definedName>'],
+            ['<definedName name="Noted">People!$A$1<!-- why --></definedName>', '<definedName name="Noted">People!$B$1</definedName>'],
+            ['<definedName name="Lines">People!$A$1&amp;"a\r\nb&#13;"</definedName>', '<definedName name="Lines">People!$B$1&amp;"a\nb&#13;"</definedName>'],
         ]) {
-            expect(() => write_xlsx_workbook_cell_edits(with_names(names), cut), names)
-                .toThrow(/defined name ".*" refers to cells it moves/);
+            expect(saved_names(before), before).toBe(`<definedNames>${after}</definedNames>`);
         }
-        // Names elsewhere, a range the cut only partly covers, and a name
-        // scoped to another sheet don't stop the cut.
+        // Names elsewhere, a range the cut only partly covers, a name scoped
+        // to another sheet, the AutoFilter's range (Excel leaves the filter
+        // in place), and a name holding an element stay as written.
         for (const names of [
             '<definedName name="Other">Inventory!$A$1</definedName>',
             '<definedName name="Column">People!$A$1:$A$5</definedName>',
             '<definedName name="There" localSheetId="1">$A$1</definedName>',
             '<definedName name="Constant">0.25</definedName>',
+            '<definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">People!$A$1:$A$1</definedName>',
+            '<definedName name="Odd">People!$A$1<x/></definedName>',
+            '<definedName name="Book">[1]People!$A$1</definedName>',
         ]) {
-            expect(() => write_xlsx_workbook_cell_edits(with_names(names), cut), names).not.toThrow();
+            expect(saved_names(names), names).toBe(`<definedNames>${names}</definedNames>`);
         }
+        // A relative or mixed reference names other cells for each user, so
+        // the name can't follow: refused, as before.
+        for (const names of [
+            '<definedName name="Relative">People!A1</definedName>',
+            '<definedName name="Mixed">People!$A1</definedName>',
+        ]) {
+            expect(() => write_xlsx_workbook_cell_edits(with_names(names), cut), names)
+                .toThrow(/defined name ".*" refers to cells it moves through a relative reference/);
+        }
+        // With no name moved, the workbook part is byte-for-byte as stored.
+        const untouched = with_names('<definedName name="Other">Inventory!$A$1</definedName>');
+        expect(part(write_xlsx_workbook_cell_edits(untouched, cut), '/xl/workbook.xml'))
+            .toEqual(part(untouched, '/xl/workbook.xml'));
+        // A move that makes the name longer than Excel allows is refused.
+        const long = `People!$A$1${'+People!$A$1'.repeat(681)}`;
+        expect(long.length).toBeLessThanOrEqual(8_192);
+        expect(() => write_xlsx_workbook_cell_edits(with_names(`<definedName name="Long">${long}</definedName>`), [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 99_999, col: 9_999, value: 'Name', movedFrom: { row: 0, col: 0 } },
+            ],
+        }])).toThrow(/defined name "Long" longer than Excel allows/);
+    });
+
+    it('moves a name through chained cuts and keeps the part\'s byte-order mark', () => {
+        const raw = patched_basic([
+            ['/xl/workbook.xml', '<?xml', '﻿<?xml'],
+            ['/xl/workbook.xml', '</sheets>', '</sheets><definedNames>'
+                + '<definedName name="Chain">People!$A$1</definedName>'
+                + '<definedName name="Uses">Chain*2</definedName></definedNames>'],
+        ]);
+        const out = write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '', valueEditOrder: 2, movedFrom: { row: 0, col: 0, order: 1 } },
+                { row: 0, col: 2, value: 'Name', valueEditOrder: 2, movedFrom: { row: 0, col: 1, order: 2 } },
+            ],
+        }]);
+        const workbook = part(out, '/xl/workbook.xml')!;
+        expect(workbook.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
+        expect(workbook.toString('utf8')).toContain('<definedName name="Chain">People!$C$1</definedName>'
+            + '<definedName name="Uses">Chain*2</definedName>');
     });
 
     it('refuses a cut whose source cell has a note', () => {
@@ -3024,39 +3081,77 @@ describe('write_xlsx_cell_edits', () => {
         expect(() => write_xlsx_workbook_cell_edits(linked, cut(1, 2, 'TRUE'))).not.toThrow();
     });
 
-    it('refuses a cut that moves a cell an Excel table formula refers to', () => {
-        const file = CFB.read(readFileSync('src/test/fixtures/basic.xlsx'), { type: 'buffer' });
-        const replace = (path: string, from: string, to: string) => {
-            const entry = CFB.find(file, path)!;
-            const after = Buffer.from(entry.content as Uint8Array).toString('utf8').replace(from, to);
-            entry.content = Buffer.from(after, 'utf8');
-            entry.size = entry.content.length;
+    it('moves an Excel table\'s formulas with the cells a cut moves', () => {
+        const tabled = (columns: string, totals = '', sheet2_table = false) => {
+            const file = CFB.read(readFileSync('src/test/fixtures/basic.xlsx'), { type: 'buffer' });
+            const replace = (path: string, from: string, to: string) => {
+                const entry = CFB.find(file, path)!;
+                const after = Buffer.from(entry.content as Uint8Array).toString('utf8').replace(from, to);
+                entry.content = Buffer.from(after, 'utf8');
+                entry.size = entry.content.length;
+            };
+            const host = sheet2_table ? 'sheet2' : 'sheet1';
+            replace(`/xl/worksheets/${host}.xml`, '</worksheet>', '<tableParts count="1"><tablePart r:id="rIdT"/></tableParts></worksheet>');
+            replace('/[Content_Types].xml', '</Types>', '<Override PartName="/xl/tables/table1.xml" '
+                + 'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>');
+            CFB.utils.cfb_add(file, `/xl/worksheets/_rels/${host}.xml.rels`, Buffer.from(
+                '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                + '<Relationship Id="rIdT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" '
+                + 'Target="../tables/table1.xml"/></Relationships>'));
+            CFB.utils.cfb_add(file, '/xl/tables/table1.xml', Buffer.from(
+                '<?xml version="1.0" encoding="UTF-8"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                + `id="1" name="Staff" displayName="Staff" ref="A1:D${totals === '' ? 3 : 4}"${totals === '' ? '' : ' totalsRowCount="1"'}>`
+                + '<tableColumns count="4">'
+                + '<tableColumn id="1" name="Name"/><tableColumn id="2" name="Age"' + (totals === '' ? '/>' : `><totalsRowFormula>${totals}</totalsRowFormula></tableColumn>`)
+                + '<tableColumn id="3" name="Active"/>'
+                + `<tableColumn id="4" name="Joined">${columns}</tableColumn>`
+                + '</tableColumns></table>'));
+            const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true });
+            return written instanceof Uint8Array ? written : new Uint8Array(written as ArrayBufferLike);
         };
-        replace('/xl/worksheets/sheet1.xml', '</worksheet>', '<tableParts count="1"><tablePart r:id="rIdT"/></tableParts></worksheet>');
-        replace('/[Content_Types].xml', '</Types>', '<Override PartName="/xl/tables/table1.xml" '
-            + 'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>');
-        CFB.utils.cfb_add(file, '/xl/worksheets/_rels/sheet1.xml.rels', Buffer.from(
-            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            + '<Relationship Id="rIdT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" '
-            + 'Target="../tables/table1.xml"/></Relationships>'));
-        CFB.utils.cfb_add(file, '/xl/tables/table1.xml', Buffer.from(
-            '<?xml version="1.0" encoding="UTF-8"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-            + 'id="1" name="Staff" displayName="Staff" ref="A1:D3"><tableColumns count="4">'
-            + '<tableColumn id="1" name="Name"/><tableColumn id="2" name="Age"/><tableColumn id="3" name="Active"/>'
-            + '<tableColumn id="4" name="Joined"><calculatedColumnFormula>$F$1&amp;[@Name]</calculatedColumnFormula></tableColumn>'
-            + '</tableColumns></table>'));
-        const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true });
-        const tabled = written instanceof Uint8Array ? written : new Uint8Array(written as ArrayBufferLike);
-        const cut = (from: { row: number; col: number }, value: string) => [{
-            sheetIndex: 0,
+        const cut = (from: { row: number; col: number }, value: string, sheetIndex = 0) => [{
+            sheetIndex,
             edits: [
                 { row: from.row, col: from.col, value: '' },
                 { row: 7, col: 7, value, movedFrom: from },
             ],
         }];
-        expect(() => write_xlsx_workbook_cell_edits(tabled, cut({ row: 0, col: 5 }, '')))
-            .toThrow(/the formula of table "Staff" refers to cells it moves/);
-        expect(() => write_xlsx_workbook_cell_edits(tabled, cut({ row: 1, col: 1 }, '30'))).not.toThrow();
+        const table_after = (raw: Uint8Array, edits: Parameters<typeof write_xlsx_workbook_cell_edits>[1]) =>
+            part(write_xlsx_workbook_cell_edits(raw, edits), '/xl/tables/table1.xml')!.toString('utf8');
+        // F1 is cut to H8: the calculated column follows it.
+        expect(table_after(tabled('<calculatedColumnFormula>$F$1&amp;[@Name]</calculatedColumnFormula>'), cut({ row: 0, col: 5 }, '')))
+            .toContain('<calculatedColumnFormula>$H$8&amp;[@Name]</calculatedColumnFormula>');
+        // A table on Inventory reading People!F1 follows too.
+        expect(table_after(
+            tabled('<calculatedColumnFormula>People!$F$1&amp;[@Name]</calculatedColumnFormula>', '', true),
+            cut({ row: 0, col: 5 }, ''),
+        )).toContain('<calculatedColumnFormula>People!$H$8&amp;[@Name]</calculatedColumnFormula>');
+        // A per-row reference stays: each row's cell formula follows its own cut.
+        const per_row = tabled('<calculatedColumnFormula>B2*2</calculatedColumnFormula>');
+        expect(part(write_xlsx_workbook_cell_edits(per_row, cut({ row: 1, col: 1 }, '30')), '/xl/tables/table1.xml'))
+            .toEqual(part(per_row, '/xl/tables/table1.xml'));
+        // Cutting the whole input column moves the pattern.
+        expect(table_after(per_row, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '' },
+                { row: 1, col: 6, value: '30', movedFrom: { row: 1, col: 1 } },
+                { row: 2, col: 6, value: '25', movedFrom: { row: 2, col: 1 } },
+            ],
+        }])).toContain('<calculatedColumnFormula>G2*2</calculatedColumnFormula>');
+        // The totals row formula moves as its cell's formula does.
+        expect(table_after(tabled('', 'SUM($F$1,B2)'), cut({ row: 0, col: 5 }, '')))
+            .toContain('<totalsRowFormula>SUM($H$8,B2)</totalsRowFormula>');
+        // A formula kept where the rewrite doesn't read it still refuses.
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x">'
+            + '<calculatedColumnFormula>$F$1</calculatedColumnFormula></mc:Choice></mc:AlternateContent>',
+        ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
+        // An unrelated cut leaves the part byte-for-byte.
+        const raw = tabled('<calculatedColumnFormula>$F$1&amp;[@Name]</calculatedColumnFormula>');
+        expect(part(write_xlsx_workbook_cell_edits(raw, cut({ row: 1, col: 1 }, '30')), '/xl/tables/table1.xml'))
+            .toEqual(part(raw, '/xl/tables/table1.xml'));
     });
 
     it('applies chained moves in order and respects explicit formula edit order', async () => {

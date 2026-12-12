@@ -73,7 +73,12 @@ import { sheet_name_key } from '../sheet-name-key';
 import { charge_shared_formula_expansion } from '../shared-formula-budget';
 import { create_workbook_budget, MAX_XLSX_FORMULA_CHARACTERS } from '../spreadsheet-safety';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
-import { formula_targets, type FormulaTargets, type StructuralFormulaLocation } from '../xlsx-structural-support';
+import {
+    element_formula_text,
+    formula_targets,
+    type FormulaTargets,
+    type StructuralFormulaLocation,
+} from '../xlsx-structural-support';
 import { worksheet_cell_set_map, type WorksheetRestructureResult } from './worksheet-structure';
 
 /** Unsharing may write at most this many follower formulas per save. */
@@ -875,9 +880,12 @@ class Stage {
         for (const child of children(xml, section.element, 'definedName')) {
             const open = opening_tag_text(xml, child.element);
             const name = get_attr(open, 'name') ?? '';
-            const text = element_inner(xml, child.element);
+            // Character data only, as Save's other readers take it: comments
+            // dropped, CDATA kept. A name holding an element is left alone.
+            const content = element_formula_text(xml, child.element);
+            const text = content ?? '';
             names.push({ name, text });
-            if (!this.any_live_change || text === '') continue;
+            if (!this.any_live_change || text === '' || content === undefined) continue;
             const local = get_attr(open, 'localSheetId');
             const local_name_text = local === null || !/^\d+$/.test(local) ? undefined : sheets[Number(local)]?.name;
             const local_index = local_name_text === undefined
