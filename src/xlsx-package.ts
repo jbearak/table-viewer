@@ -2157,7 +2157,15 @@ export function write_xlsx_workbook_cell_edits(
                 return true;
             };
             readers.forEach(record);
+            let rounds = 0;
             for (let batch = [...readers, ...fills(readers)]; batch.length > 0 && !exhausted;) {
+                // Each round is a fresh walk: a long chain of arrays falls
+                // back to dropping every cache rather than walking it again
+                // and again.
+                if (++rounds > MAX_ARRAY_INVALIDATION_ROUNDS) {
+                    exhausted = true;
+                    break;
+                }
                 const impact = graph.invalidatedBy(batch);
                 walked += impact.size + batch.length;
                 if (walked > MAX_ARRAY_INVALIDATION_WALK) {
@@ -2326,6 +2334,9 @@ const MAX_ARRAY_SEED_CELLS = 1_048_576;
 
 /** How many cells the repeated walks through arrays may visit before every formula cache is dropped instead. */
 const MAX_ARRAY_INVALIDATION_WALK = 4 * 1_048_576;
+
+/** How many waves of arrays reaching arrays are followed before every formula cache is dropped instead. */
+const MAX_ARRAY_INVALIDATION_ROUNDS = 64;
 
 /** `A1:C3` (or `B2`) as 0-based bounds, or undefined. */
 function parse_cell_area(ref: string): { first_row: number; last_row: number; first_col: number; last_col: number } | undefined {
