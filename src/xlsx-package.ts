@@ -671,20 +671,25 @@ const VML_DRAWING_RELATIONSHIP_SUFFIX = '/relationships/vmlDrawing';
 
 /**
  * Each part a worksheet links to (by {@link part_identity}), with the
- * worksheet of every link to it: read once for all the worksheets a save
- * moves notes on.
+ * worksheet of every link to it, read once for all the worksheets a save
+ * moves notes on; `unreadable` when some worksheet's relationships part
+ * can't be read whole, so a link to a notes part could be hiding in it.
  */
 function worksheet_part_sources(
     zip: ZipPackage,
     parts: readonly { readonly path: string }[],
-): Map<string, string[]> {
+): Map<string, string[]> | 'unreadable' {
     const sources = new Map<string, string[]>();
     for (const part of parts) {
         const text = read_part_text(zip, `/${rels_path_for_part(part.path)}`);
         if (text === null) continue;
-        // Every link, read element by element: a repeated Id can't hide one.
+        // Every link, read element by element: a repeated Id can't hide one,
+        // and a scan that stopped short of a `<Relationship>` tag refuses.
         const document = scan_relationships_document(text);
-        if (document === undefined) continue;
+        if (document === undefined
+            || document.relationships.length !== (text.match(/<(?:[^\s<>/!?:]+:)?Relationship[\s/>]/g)?.length ?? 0)) {
+            return 'unreadable';
+        }
         for (const { openTag } of document.relationships) {
             const target = get_xml_attr(openTag, 'Target');
             if (target === null || get_xml_attr(openTag, 'TargetMode') === 'External') continue;
@@ -741,7 +746,7 @@ function moved_note_parts(
     sheet_index: number,
     sheet_xml: Uint8Array,
     sheet_moves: readonly XlsxFormulaCellMove[],
-    part_sources: () => ReadonlyMap<string, readonly string[]>,
+    part_sources: () => ReadonlyMap<string, readonly string[]> | 'unreadable',
     workbook_font: () => ReturnType<typeof default_font_digit_width>,
 ): { path: string; bytes: Uint8Array }[] {
     const part = parts[sheet_index];
@@ -802,8 +807,10 @@ function moved_note_parts(
             else path.push(destination);
         }
     }
+    // Every note a cut moved, even one cut back to its own cell: its box
+    // replays each cut, as saving after each one would.
     const moved = new Map<string, string>();
-    for (const [cell_key, origin] of at) if (cell_key !== origin) moved.set(origin, cell_key);
+    for (const [origin, path] of paths) if (path.some((cell) => cell !== origin)) moved.set(origin, path[path.length - 1]);
     if (moved.size === 0) return [];
     for (const origin of moved.keys()) {
         if (repeated.has(origin)) refuse(origin, 'is stored twice, so Table Viewer can\'t tell which one to move');
@@ -843,8 +850,10 @@ function moved_note_parts(
         own.set(part_identity(vml_path), 0);
     }
     // Every relationship, from every worksheet, to either part.
+    const all_sources = part_sources();
+    if (all_sources === 'unreadable') refuse(first, 'can\'t be moved while another worksheet\'s links can\'t be read');
     for (const identity of own.keys()) {
-        const sources = part_sources().get(identity) ?? [];
+        const sources = (all_sources as ReadonlyMap<string, readonly string[]>).get(identity) ?? [];
         if (sources.some((source) => source !== part.path)) refuse(first, 'is kept in a part another worksheet shares');
         own.set(identity, sources.length);
     }
@@ -899,11 +908,15 @@ function moved_note_parts(
         }
         const from = cell_of(origin);
         const to = cell_of(destination);
-        comment_edits.push({ start: ref![0].value_start, end: ref![0].value_end, text: a1(destination) });
+        // Back on its own cell, only its box can have moved.
+        const home = destination === origin;
+        if (!home) comment_edits.push({ start: ref![0].value_start, end: ref![0].value_end, text: a1(destination) });
         if (vml_bytes === undefined) continue;
         const note = shape![0];
-        vml_edits.push({ start: note.row_span.start, end: note.row_span.end, text: String(to.row) });
-        vml_edits.push({ start: note.col_span.start, end: note.col_span.end, text: String(to.col) });
+        if (!home) {
+            vml_edits.push({ start: note.row_span.start, end: note.row_span.end, text: String(to.row) });
+            vml_edits.push({ start: note.col_span.start, end: note.col_span.end, text: String(to.col) });
+        }
         if (note.anchor === undefined) {
             // Excel places a hidden note's box when it shows it; a shown one
             // without a box can't be placed.
@@ -2003,7 +2016,7 @@ export function write_xlsx_workbook_cell_edits(
         }
         // Excel moves a note with its cell. Structural edits are refused on
         // sheets with notes, so these are the moves' own coordinates.
-        let part_sources: Map<string, string[]> | undefined;
+        let part_sources: Map<string, string[]> | 'unreadable' | undefined;
         let default_font: ReturnType<typeof default_font_digit_width> | undefined;
         for (const [sheet_index, sheet_moves] of moves_by_sheet) {
             if (parts[sheet_index] === undefined) continue;

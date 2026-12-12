@@ -552,6 +552,36 @@ describe('a cut moves its notes', () => {
             { row: 2, col: 6, value: 'x', valueEditOrder: 2, movedFrom: { row: 0, col: 6, order: 2 } },
         ])).toMatchObject({ anchor: '7, 15, 2, 10, 9, 15, 6, 4', row: '2', top: '37.5' });
         expect(g7(cut([6, 6], [2, 6], 'x'))).toMatchObject({ anchor: '7, 15, 1, 10, 9, 15, 5, 4' });
+        // Cut back to G7 in a second cut, the box is where saving after each
+        // cut leaves it: clamped, then moved back down six rows.
+        const separate = shapes(ZipPackage.open(write_xlsx_workbook_cell_edits(
+            new Uint8Array(Buffer.from(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: cut([6, 6], [0, 6], 'x') }]))),
+            [{ sheetIndex: 0, edits: cut([0, 6], [6, 6], 'x') }],
+        )))[4];
+        const combined = g7([
+            { row: 6, col: 6, value: '' },
+            { row: 0, col: 6, value: '', valueEditOrder: 2, movedFrom: { row: 6, col: 6, order: 1 } },
+            { row: 6, col: 6, value: 'x', valueEditOrder: 2, movedFrom: { row: 0, col: 6, order: 2 } },
+        ]);
+        expect(combined).toEqual(separate);
+        expect(combined.anchor).not.toBe(shapes(ZipPackage.open(raw))[4].anchor);
+        expect(refs(save([
+            { row: 6, col: 6, value: '' },
+            { row: 0, col: 6, value: '', valueEditOrder: 2, movedFrom: { row: 6, col: 6, order: 1 } },
+            { row: 6, col: 6, value: 'x', valueEditOrder: 2, movedFrom: { row: 0, col: 6, order: 2 } },
+        ]))).toEqual(['A1', 'B2', 'D5', 'G7', 'XFD1048576']);
+    });
+
+    it('refuses while another worksheet\'s links can\'t be read whole', () => {
+        for (const rels of [
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1"',
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + '<Relationship Id="rId1" Type="t" Target="../comments1.xml"/><!-- --><Relationship Id="rId2" Target=</Relationships>',
+        ]) {
+            const broken = ZipPackage.open(raw);
+            broken.add('/xl/worksheets/_rels/sheet2.xml.rels', Buffer.from(rels));
+            expect(() => save(cut([1, 1], [9, 2], 'hello'), broken.write()), rels).toThrow(/another worksheet's links can't be read/);
+        }
     });
 
     it('counts every link to a notes part, a repeated Id included', () => {
