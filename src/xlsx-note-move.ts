@@ -668,25 +668,30 @@ export function default_font_digit_width(styles: Uint8Array | null): { font: str
     return digit_width === undefined ? { font: label } : { font: label, digit_width };
 }
 
-/** A box moved with its note, and how far its top-left corner moved in pixels. */
+/**
+ * A box moved with its note, and how far its top-left corner moved in pixels
+ * (`dx` undefined when it shifted by whole columns in a font whose column
+ * widths aren't known).
+ */
 export interface MovedNoteBox {
     readonly values: number[];
-    readonly dx: number;
+    readonly dx: number | undefined;
     readonly dy: number;
 }
 
 /**
  * A note box's `Anchor` (left column, offset, top row, offset, right column,
  * offset, bottom row, offset) moved with its note from one cell to another,
- * each axis on its own:
+ * each axis on its own, as Excel places a note's box beside its cell:
  * - not moved along an axis, the box keeps that axis as written;
- * - moved past cells as large as the ones it spans (in characters or points,
- *   so in any font), it shifts by whole cells, offsets and all;
- * - otherwise it keeps its pixel size and its place relative to the cell,
- *   slid back inside the sheet if it would leave it.
+ * - otherwise its first corner moves as many cells as the note did, keeping
+ *   its offset in that cell, and its far corner keeps the box's size in
+ *   pixels (slid back inside the sheet if it would leave it);
+ * - past cells stored as large as the ones it spans (in characters or
+ *   points, so in any font) that is a shift by whole cells, offsets and all.
  * Columns in pixels need the default font's `digit_width`: 'font' when a
- * move needs it and it isn't known. Undefined when the box can't be moved
- * that way: an offset past its cell, a pixel move that can't keep its size
+ * move needs it and it isn't known. Undefined when the box can't be moved:
+ * an offset past its cell, a box that can't keep its size where it lands
  * (rows hidden by default), or a result outside the grid.
  */
 export function moved_note_box(
@@ -697,7 +702,7 @@ export function moved_note_box(
     to: { readonly row: number; readonly col: number },
 ): MovedNoteBox | 'font' | undefined {
     const out = [...values];
-    let dx = 0;
+    let dx: number | undefined = 0;
     let dy = 0;
     const columns = to.col - from.col;
     const rows = to.row - from.row;
@@ -708,20 +713,19 @@ export function moved_note_box(
         const [left_col, left_off, right_col, right_off] = [values[0], values[1], values[4], values[5]];
         const same = left_col + columns >= 0 && right_col + columns <= LAST_COLUMN && right_col - left_col <= LAST_COLUMN
             && every_in(left_col, right_col, (col) => layout.column_key(col) === layout.column_key(col + columns));
-        // Whole columns or pixels, the box's margin and its validity are in
-        // pixels.
-        if (digit_width === undefined) return 'font';
-        const geometry = layout.geometry(digit_width);
-        const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
+        const geometry = digit_width === undefined ? undefined : layout.geometry(digit_width);
         if (same) {
+            // Exact in any font; only how far that is in pixels needs one.
             out[0] = left_col + columns;
             out[4] = right_col + columns;
-            dx = geometry.column_x(out[0]) - geometry.column_x(left_col);
+            dx = geometry === undefined ? undefined : geometry.column_x(out[0]) - geometry.column_x(left_col);
         } else {
+            if (geometry === undefined) return 'font';
+            const width_of = (col: number) => geometry.column_x(col + 1) - geometry.column_x(col);
             const moved = pixel_move(
                 left_col, left_off, right_col, right_off, width_of,
                 (col) => geometry.column_x(col), (x) => { const at = geometry.column_at(x); return [at.col, at.offset]; },
-                geometry.width, geometry.column_x(to.col) - geometry.column_x(from.col),
+                geometry.width, columns,
             );
             if (moved === undefined) return undefined;
             [out[0], out[1], out[4], out[5]] = moved.values;
@@ -740,7 +744,7 @@ export function moved_note_box(
             const moved = pixel_move(
                 top_row, top_off, bottom_row, bottom_off, row_height,
                 (row) => rows_geometry.row_y(row), (y) => { const at = rows_geometry.row_at(y); return [at.row, at.offset]; },
-                rows_geometry.height, rows_geometry.row_y(to.row) - rows_geometry.row_y(from.row),
+                rows_geometry.height, rows,
             );
             if (moved === undefined) return undefined;
             [out[2], out[3], out[6], out[7]] = moved.values;
@@ -752,7 +756,7 @@ export function moved_note_box(
         && out[4] <= LAST_COLUMN && out[6] <= LAST_ROW
         && (out[0] < out[4] || (out[0] === out[4] && out[1] <= out[5]))
         && (out[2] < out[6] || (out[2] === out[6] && out[3] <= out[7]))
-        && Number.isFinite(dx) && Number.isFinite(dy);
+        && (dx === undefined || Number.isFinite(dx)) && Number.isFinite(dy);
     if (!in_grid) return undefined;
     // In pixels, where the sizes are known: no offset past its shown cell,
     // and the box not inside out. (A hidden cell's offset has no pixels: it
@@ -776,10 +780,11 @@ function every_in(first: number, last: number, test: (index: number) => boolean)
 }
 
 /**
- * One axis of a box moved by `shift` pixels: its start and end (cell and
- * offset) found again in the same geometry, its size kept. Undefined when an
- * offset runs past its cell or lies in a hidden one, or the size can't be
- * kept where it lands.
+ * One axis of a box moved `cells` along: its first corner at the same offset
+ * in the cell that many along (carried into the next cells if that one is
+ * narrower), its far corner where the box's size in pixels puts it.
+ * Undefined when an offset runs past its cell or lies in a hidden one, or
+ * the size can't be kept where it lands.
  */
 function pixel_move(
     start_cell: number, start_off: number, end_cell: number, end_off: number,
@@ -787,13 +792,13 @@ function pixel_move(
     edge: (cell: number) => number,
     at: (pixel: number) => [number, number],
     extent: number,
-    shift: number,
+    cells: number,
 ): { values: [number, number, number, number]; delta: number } | undefined {
     if (start_off > size_of(start_cell) || end_off > size_of(end_cell)) return undefined;
     const start = edge(start_cell) + start_off;
     const size = edge(end_cell) + end_off - start;
     if (size < 0) return undefined;
-    const moved = Math.max(0, Math.min(start + shift, extent - 1 - size));
+    const moved = Math.max(0, Math.min(edge(start_cell + cells) + start_off, extent - 1 - size));
     const [first, first_off] = at(moved);
     const [last, last_off] = at(moved + size);
     const placed = edge(first) + first_off;
@@ -808,23 +813,23 @@ const UNIT_PER_PIXEL = new Map([['pt', 0.75], ['px', 1], ['in', 1 / 96], ['cm', 
  * A Note shape's `style` with its `margin-left` and `margin-top` (the box's
  * top-left corner, which Excel writes alongside the `Anchor`) moved by `dx`
  * and `dy` pixels in whatever unit each is written, so each keeps its
- * writer's convention. Every other property is left as written. Undefined
- * when a margin that has to move can't be read as a number in a known unit,
- * or `dx` is undefined (unknown) and there is a left margin to move.
+ * writer's convention. Every other property, and `margin-left` when `dx`
+ * is unknown, is left as written. Undefined when a margin that has to move
+ * can't be read as a number in a known unit.
  */
 export function moved_shape_style(style: string, dx: number | undefined, dy: number): string | undefined {
     // A style spelled with character references isn't read: its margin
     // could hide behind one.
-    if (style.includes('&') && (dx !== 0 || dy !== 0)) return undefined;
+    if (style.includes('&') && ((dx !== undefined && dx !== 0) || dy !== 0)) return undefined;
     let readable = true;
     const moved = style.replace(/(^|;)(\s*)(margin-left|margin-top)(\s*:\s*)([^;]*)/gi, (
         match, lead: string, space: string, name: string, colon: string, value: string,
     ) => {
         const pixels = name.toLowerCase() === 'margin-left' ? dx : dy;
-        if (pixels === 0) return match;
+        if (pixels === 0 || pixels === undefined) return match;
         const parsed = /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(\s*)([a-z]*)(\s*)$/i.exec(value);
         const unit = parsed === null ? undefined : UNIT_PER_PIXEL.get((parsed[3] || (Number(parsed[1]) === 0 ? 'px' : '')).toLowerCase());
-        if (pixels === undefined || parsed === null || unit === undefined) {
+        if (parsed === null || unit === undefined) {
             readable = false;
             return match;
         }

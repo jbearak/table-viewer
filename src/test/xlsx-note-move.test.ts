@@ -114,8 +114,12 @@ describe('legacy note readers', () => {
         // Columns in pixels need the font; rows don't.
         expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 0, col: 3 })).toBe('font');
         expect(moved_note_box(a1.anchor!.values, layout, undefined, { row: 0, col: 0 }, { row: 5, col: 0 })).not.toBe('font');
-        // A margin that would need the font can't follow without it.
-        expect(moved_shape_style('margin-left:59.25pt;margin-top:1.5pt', undefined, 0)).toBeUndefined();
+        // Past columns as wide as its own it shifts exactly without the font,
+        // its left margin, in pixels, left as written.
+        const plain = worksheet_layout(SHEET('<sheetData/>'))!;
+        expect(moved_note_box([1, 15, 0, 10, 3, 15, 4, 4], plain, undefined, { row: 0, col: 0 }, { row: 0, col: 5 }))
+            .toEqual({ values: [6, 15, 0, 10, 8, 15, 4, 4], dx: undefined, dy: 0 });
+        expect(moved_shape_style('margin-left:59.25pt;margin-top:1.5pt', undefined, 20)).toBe('margin-left:59.25pt;margin-top:16.5pt');
         expect(moved_shape_style('position:absolute;margin-top:1.5pt', undefined, 20)).toBe('position:absolute;margin-top:16.5pt');
         expect(anchor_text('1, 15, 0, 2, 3, 15, 3, 16', to_d1.values)).toMatch(/^\d+, \d+, \d+, \d+, \d+, \d+, \d+, \d+$/);
         // A corner offset in a hidden column has no pixels to move by, and
@@ -129,12 +133,13 @@ describe('legacy note readers', () => {
             .toEqual({ values: [0, 15, 3, 10, 0, 90, 7, 4], dx: 0, dy: 60 });
         expect(moved_shape_style('margin-left:0.00000000001pt', 0.0000000001, 0)).toBe('margin-left:0.000000000085pt');
         // Stored sizes decide a whole-cell shift: 15.15 pt is not 15 pt,
-        // though both round to 20 px, and a column given the default's
-        // width is the default's width.
+        // though both round to 20 px (the box's first corner still moves
+        // one row), and a column given the default's width is the
+        // default's width.
         const rows_differ = worksheet_layout(SHEET(
             '<sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1" ht="40"/><row r="15" ht="15.15"/></sheetData>'))!;
         expect((moved_note_box([2, 15, 10, 2, 4, 15, 13, 16], rows_differ, 7, { row: 0, col: 0 }, { row: 1, col: 0 }) as MovedNoteBox).dy)
-            .toBe(53);
+            .toBe(20);
         const same_width = worksheet_layout(SHEET(
             '<sheetFormatPr defaultColWidth="9.140625" defaultRowHeight="15"/><cols><col min="1" max="1" width="2"/>'
             + '<col min="3" max="3" width="9.140625"/></cols><sheetData/>'))!;
@@ -488,5 +493,27 @@ describe('a cut moves its notes', () => {
         const started = performance.now();
         expect(refs(save(cut([1, 1], [9, 2], 'hello'), workbook))).toContain('C10');
         expect(performance.now() - started).toBeLessThan(2_000);
+    });
+    it('places the box beside its new cell as XlsxWriter places a note there', () => {
+        // B2 to E2, past the 19-pixel column E: XlsxWriter's own E2 note
+        // starts 15 px into F, 217.5 pt from the left.
+        const saved = save(cut([1, 1], [1, 4], 'hello'));
+        expect(shapes(saved)[2]).toMatchObject({ anchor: '5, 15, 0, 10, 7, 15, 4, 4', left: '217.5', top: '7.5' });
+    });
+
+    it('reads an Excel-style shape tag, single-quoted over several lines', () => {
+        const excel = patched('/xl/drawings/vmlDrawing1.vml',
+            'style="position:absolute;margin-left:107.25pt;margin-top:7.5pt;width:96pt;height:55.5pt;z-index:3;visibility:hidden"',
+            "style='position:absolute;\n  margin-left:107.25pt;margin-top:7.5pt;width:96pt;height:55.5pt;\n  z-index:3;visibility:hidden'");
+        const vml = text(save(cut([1, 1], [9, 2], 'hello'), excel), '/xl/drawings/vmlDrawing1.vml');
+        expect(vml).toContain("style='position:absolute;\n  margin-left:155.25pt;margin-top:152.25pt;width:96pt;height:55.5pt;\n  z-index:3;visibility:hidden'");
+    });
+
+    it('moves an openpyxl note sideways in a font it can\'t measure, its left margin as written', () => {
+        const courier = ZipPackage.open(new Uint8Array(readFileSync('src/test/fixtures/notes-openpyxl.xlsx')));
+        courier.replace('/xl/styles.xml', Buffer.from(text(courier, '/xl/styles.xml').replace('<name val="Calibri" />', '<name val="Courier New" />')));
+        const saved = ZipPackage.open(write_xlsx_workbook_cell_edits(courier.write(), [{ sheetIndex: 0, edits: cut([1, 1], [3, 2], 'v') }]));
+        expect(text(saved, '/xl/drawings/commentsDrawing1.vml')).toContain('margin-left:59.25pt;margin-top:31.5pt');
+        expect(text(saved, '/xl/comments/comment1.xml')).toContain('ref="C4"');
     });
 });
