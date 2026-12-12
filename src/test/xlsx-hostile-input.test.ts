@@ -1306,6 +1306,12 @@ describe('Header Row renames beside an Excel table', () => {
         expect(part_text(out, '/xl/tables/table1.xml')).toContain('<tableColumn id="2" name="Amount"/>');
     });
 
+    it('does not infer a spill from the text of a stored formula rewritten by a Header Row rename', () => {
+        const out = rename(rates({ rows: rates_rows({ c4: f('C4', 'INDEX(TRANSPOSE([Amount]),1)') }) }));
+        expect(formulas(out)).toContain('C4 INDEX(TRANSPOSE([Budget]),1)');
+        expect(part_text(out, '/xl/worksheets/sheet1.xml')).not.toContain('pending-spill');
+    });
+
     it('keeps a formula typed into a table cell on the table\'s column', () => {
         const out = rename(rates(), [
             { row: 5, col: 2, value: '=MAX([Amount])' },

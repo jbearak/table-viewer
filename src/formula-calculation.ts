@@ -47,6 +47,8 @@ import {
     type ColumnLayout,
     type RowLayout,
 } from './worksheet-layout';
+import { output_walk_budget } from './formula-output-readers';
+import { formula_graph_of, type WorkbookFormulaImpact } from './formula-dependencies';
 import { reads_grouped_output, spill_formula, spill_origin, table_owner } from './xlsx-formula-cache';
 import { is_plain_record } from './plain-record';
 
@@ -452,8 +454,8 @@ export function formula_calculation_workbook(
     })));
 }
 
-export function output_visit_budget(): { remaining: number } {
-    return { remaining: MAX_SYNCHRONOUS_CALCULATION_WORK };
+export function output_visit_budget() {
+    return { remaining: MAX_SYNCHRONOUS_CALCULATION_WORK, walk: output_walk_budget() };
 }
 
 /**
@@ -461,9 +463,9 @@ export function output_visit_budget(): { remaining: number } {
  *
  * The interface names only edits and targets. Formula parsing, recursion,
  * cross-sheet lookup, range streaming, memoization, and error containment stay
- * behind this seam. Memory is O(targets + edits + one 8K-cell range chunk),
- * plus, for a sparse sheet a large range reads, an index of its populated
- * rows; not O(the workbook or the request's point-reference count).
+ * behind this seam. Range reads stream in 8K-cell chunks with an index of
+ * populated rows on sparse sheets. Partial requests involving groups or
+ * tables can also need the source dependency graph and one impact walk.
  *
  * Yields between bounded pieces of work, so a caller that is itself a
  * generator (the Save warnings' review) can run it in the same slices.
@@ -528,12 +530,22 @@ export function* calculate_workbook_formula_steps(
     for (let index = 0; index < request.edits.length; index += 1) {
         const edit = request.edits[index];
         edits.set(address_key(edit), edit);
+        if (!workbook && !request.prospectiveRowCounts && Number.isInteger(edit.row) && edit.row >= 0
+            && edit.row < 1048576 && sheets[edit.sheetIndex]) {
+            // A partial request may include an edit in the empty band below
+            // the last stored row. Clip reads only after including that row.
+            row_counts[edit.sheetIndex] = Math.max(row_counts[edit.sheetIndex], edit.row + 1);
+        }
+        if ((index + 1) % EDITS_PER_CHECKPOINT === 0) yield;
+    }
+    let classified = 0;
+    for (const edit of edits.values()) {
+        if (++classified % EDITS_PER_CHECKPOINT === 0) yield;
         if (edit.writesFormula && spill_formula(edit.value)) {
             const regions = typed.get(edit.sheetIndex) ?? [];
             regions.push(spill_origin(edit.row, edit.column));
             typed.set(edit.sheetIndex, regions);
         }
-        if ((index + 1) % EDITS_PER_CHECKPOINT === 0) yield;
     }
     const pending_header_names = new Map<string, string>();
     const header_name_counts = sheets.map((_sheet, sheet_index) => {
@@ -586,13 +598,37 @@ export function* calculate_workbook_formula_steps(
         return by_key;
     };
     const targets = new Set(request.targets.map(address_key));
-    // A grouped follower has no formula text. Its stored number may be stale,
-    // and once cleared it must not turn into a zero on the next open. Test
-    // ranges before clipping them to the sheet or skipping unpopulated rows.
-    // Partial target lists can omit an intermediate with a stale cache.
-    // Follow its actual formula down to the protected input in these books.
+    // Partial requests may omit dirty intermediates. Trace those paths
+    // once, lazily, and keep clean Excel results even for functions this
+    // calculator cannot evaluate. Source coordinates are not transferable
+    // through an active layout, so fall back to following formulas there.
     const check_intermediates = typed.size > 0 || sheets.some(({ formulaCache: c }) =>
         c && (c.unknownOutput || c.outputs.length || c.dynamic || c.tables || c.tableOwners || c.tablesUnknown));
+    const moved = workbook?.worksheets.some(s => s.rows.hasLiveChange || s.columns.hasLiveChange);
+    let impact: WorkbookFormulaImpact | null | undefined;
+    function* affected(): CalculationSteps<WorkbookFormulaImpact | null> {
+        if (impact !== undefined) return impact;
+        const graph = !moved && formula_graph_of(sheets);
+        impact = graph ? yield* graph.invalidatedBySteps(edits.values(), {
+            removedRows: request.removedRows, contentChanged: true, outputBudget: output_budget.walk,
+        }) : null;
+        return impact;
+    }
+    const growth = new Map<number, A1FormulaReference[]>();
+    for (let sheet = 0; sheet < sheets.length; sheet++) {
+        const origins = sheets[sheet].formulaCache?.dynamic;
+        if (!origins?.length) continue;
+        const dirty = (yield* affected())?.forSheet(sheet);
+        const active = [];
+        for (const origin of origins) {
+            if (++classified % EDITS_PER_CHECKPOINT === 0) yield;
+            const { firstRow: row, firstColumn: column } = origin;
+            if (!dirty || dirty.has(row, column) || targets.has(address_key({ sheetIndex: sheet, row, column }))) {
+                active.push(origin);
+            }
+        }
+        if (active.length) growth.set(sheet, active);
+    }
     const charge_output = (units: number) => {
         if ((output_budget.remaining -= units) < 0) throw CALCULATION_WORK_EXHAUSTED;
         consume_work(units);
@@ -607,9 +643,14 @@ export function* calculate_workbook_formula_steps(
         // An existing formula can obstruct growth, so its own position
         // alone doesn't make its result opaque. A read, even of a blank,
         // can be reached by every spill origin above and to its left.
-        const origins = !target && (added || cache?.dynamic) ? { ...box, firstRow: 0, firstColumn: 0 } : box;
-        if (added && reads_grouped_output({ outputs: added }, origins, charge_output)) return true;
-        if (cache?.dynamic && reads_grouped_output({ outputs: cache.dynamic }, origins, charge_output)) return true;
+        const active = growth.get(sheet);
+        if (!target && (added || active)) {
+            const origins = { ...box, firstRow: 0, firstColumn: 0 };
+            if (added && reads_grouped_output({ outputs: added }, origins, charge_output)) return true;
+            if (active && reads_grouped_output({ outputs: active }, origins, charge_output)) return true;
+        }
+        // A single-cell dynamic anchor has no fixed output record.
+        if (cache?.dynamic && reads_grouped_output({ outputs: cache.dynamic }, box, charge_output)) return true;
         return !!cache && reads_grouped_output(cache, box, charge_output);
     };
     /**
@@ -945,6 +986,7 @@ export function* calculate_workbook_formula_steps(
                         || this.formula_row >= row_counts[source_sheet]) {
                         return ROW_OUTSIDE_BODY;
                     }
+                    if (reads_output(source_sheet, spill_origin(this.formula_row, matches[0]))) return UNSUPPORTED_FUNCTION;
                     return yield* evaluate_cell({
                         sheetIndex: source_sheet,
                         row: this.formula_row,
@@ -1202,7 +1244,9 @@ export function* calculate_workbook_formula_steps(
             return UNSUPPORTED_FUNCTION;
         }
         const evaluates_formula = formula !== undefined
-            && (check_intermediates || edit !== undefined || targets.has(key) || cell?.formulaResultPending === true);
+            && (edit !== undefined || targets.has(key) || cell?.formulaResultPending === true
+                || (check_intermediates && (yield* affected())?.forSheet(address.sheetIndex)
+                    .has(address.row, address.column) !== false));
         if (evaluates_formula) {
             visiting.add(key);
             const value = yield* new Parser(formula, address.sheetIndex, address.row).parse();

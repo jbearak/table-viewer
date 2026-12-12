@@ -66,3 +66,38 @@ with book('table') as w:
     c.write_formula('D1', '=SUM(Sales[[#Data],[Amount]])', None, 9)
     c.write_formula('E1', '=SUM(Sales)', None, 30)
     c.write_formula('F1', '=1+1', None, 2)
+
+with book('header-spill') as w:
+    s = w.add_worksheet('Data')
+    s.write_row('A1', ['Qty', 'Total'])
+    s.write_dynamic_array_formula('A2', '=SEQUENCE(2)', None, '#SPILL!')
+    s.write('A3', 99)
+    s.write_formula('B3', '=[@Qty]+1', None, 100)
+
+with book('lookup') as w:
+    s = w.add_worksheet('Data')
+    s.write_row('A1', [1, 10, 20])
+    s.write_row('A2', [2, 30, 40])
+    s.write_formula('G1', '=F1+A1', None, 1)
+
+with book('stable') as w:
+    s = w.add_worksheet('Data')
+    s.write_dynamic_array_formula('D1:D2', '=SEQUENCE(2)', None, 1)
+    s.write('D2', 2)
+    s.write_formula('F1', '=G1+H1', None, 10)
+    s.write_row('G1', [3, 7])
+    s.write_formula('I1', '=MAX(9,5)', None, 9)
+    s.write_formula('J1', '=I1+G1', None, 12)
+    s.write_formula('K1', '=D2+G1', None, 5)
+    t = w.add_worksheet('Other')
+    t.add_table('B3:C6', {'name': 'Sales', 'columns': [{'header': 'Amount'}, {'header': 'Total'}],
+                          'data': [[1, 0], [5, 0], [3, 0]]})
+
+with book('selectors') as w:
+    c = w.add_worksheet('Calc')
+    s = w.add_worksheet('Data')
+    s.add_table('A1:B3', {'name': 'Sales', 'columns': [{'header': '#Data'}, {'header': 'Amount'}],
+                          'data': [[1, 10], [2, 20]]})
+    c.write_formula('A1', '=SUM(Sales[#Data])', None, 33)
+    c.write_formula('B1', "=SUM(Sales['#Data])", None, 3)
+    c.write_formula('C1', '=SUM(Sales[#All])', None, 33)

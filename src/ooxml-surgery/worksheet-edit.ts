@@ -165,14 +165,14 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
         ? cells_present(request.worksheet_xml, cleared_displays)
         : new Set<string>();
     const removed_rows = new Set(request.row_changes?.removeRows ?? []);
+    // A promotion must not mask an explicit formula at the same address.
+    if (cleared_displays.length) for (const { row, col } of request.cell_edits) present.add(`${row}:${col}`);
     const promotions: XlsxCellEdit[] = [];
     for (const { row, col, text } of cleared_displays) {
         if (removed_rows.has(row) || present.has(`${row}:${col}`)) continue;
         promotions.push({ row, col, value: text, force_text: true });
     }
 
-    // Promotions precede explicit edits so the existing last-write-wins rule
-    // gives the user's value priority when both address one coordinate.
     const cell_edits = promotions.length > 0
         ? [...promotions, ...request.cell_edits]
         : request.cell_edits;

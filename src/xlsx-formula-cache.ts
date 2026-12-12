@@ -1,6 +1,6 @@
 import { EXCEL_FUNCTIONS } from './excel-functions';
 import { bounds } from './xlsx-rule-index';
-import { a1_formula_reference_at, opaque_span_end_at, type A1FormulaReference } from './xlsx-formula';
+import { a1_formula_reference_at, opaque_span_end_at, structured_formula_reference_at, type A1FormulaReference } from './xlsx-formula';
 
 const RECALCULATE_ON_EDIT = new Set([
     'INDIRECT', 'OFFSET', 'TODAY', 'NOW', 'RAND', 'RANDBETWEEN', 'RANDARRAY',
@@ -86,29 +86,53 @@ export function collect_formula_output(
     }
 }
 
-const SPILL_FUNCTIONS = new Set([
-    'SEQUENCE', 'FILTER', 'UNIQUE', 'SORTBY', 'SORT', 'RANDARRAY', 'TRANSPOSE', 'FREQUENCY',
-    'MMULT', 'MINVERSE', 'MUNIT', 'LINEST', 'LOGEST', 'TREND', 'GROWTH', 'CHOOSECOLS', 'CHOOSEROWS',
-    'DROP', 'EXPAND', 'HSTACK', 'VSTACK', 'TAKE', 'TOCOL', 'TOROW', 'WRAPCOLS', 'WRAPROWS',
-    'TEXTSPLIT', 'MAKEARRAY', 'MAP', 'BYCOL', 'BYROW', 'SCAN', 'STOCKHISTORY', 'ANCHORARRAY',
-]);
-
-/** Spill syntax can arrive in a plain <f> or in a newly typed formula. */
+/** Only newly typed formulas need a shape guess. Arithmetic on scalar
+ * operands and reductions with scalar results cannot spill. Anything
+ * else (including names, UDFs and XLOOKUP) may return a rectangle. */
 export function spill_formula(text: string): boolean {
-    if (!/[#(]/.test(text)) return false;
-    const identifier = /[a-zA-Z0-9_.\\?\u0080-\uFFFF]+/y;
-    for (let i = 0; i < text.length;) {
-        const end = opaque_span_end_at(text, i);
-        if (end !== undefined) { i = end; continue; }
-        if (text[i] === '#' && i && /[\w)]/.test(text[i - 1])) return true;
-        identifier.lastIndex = i;
-        const word = identifier.exec(text);
-        if (!word) { i++; continue; }
-        i = identifier.lastIndex;
-        while (/\s/.test(text[i] ?? '')) i++;
-        if (text[i] === '(' && SPILL_FUNCTIONS.has(word[0].toUpperCase().replace(/^(?:_XLFN\.|_XLWS\.)+/, ''))) {
-            return true;
+    const scalar = /(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|(?:TRUE|FALSE)\b|#REF!/iy;
+    const elementwise = /(?:IFERROR|IF|ROUND|ABS|ISERROR)\s*\(/iy;
+    const calls: boolean[] = [];
+    const reduction = /(?:SUM|AVERAGE|MIN|MAX|COUNT|COUNTA|PRODUCT)\s*\(/iy;
+    for (let i = text.startsWith('=') ? 1 : 0; i < text.length;) {
+        if (/[\s+*/%&^=<>-]/.test(text[i])) { i++; continue; }
+        if (text[i] === '(') { calls.push(false); i++; continue; }
+        if (text[i] === ')') { calls.pop(); i++; continue; }
+        if (text[i] === ',' && calls.at(-1)) { i++; continue; }
+        elementwise.lastIndex = i;
+        if (elementwise.test(text)) {
+            // Scalar only when every argument is scalar. A comma in
+            // nested parentheses may denote a union instead.
+            calls.push(true);
+            i = elementwise.lastIndex;
+            continue;
         }
+        if (text[i] === '"') { i = opaque_span_end_at(text, i)!; continue; }
+        scalar.lastIndex = i;
+        if (scalar.test(text)) { i = scalar.lastIndex; continue; }
+        reduction.lastIndex = i;
+        if (reduction.test(text)) {
+            i = reduction.lastIndex;
+            let depth = 1;
+            while (i < text.length && depth) {
+                const end = opaque_span_end_at(text, i);
+                if (end !== undefined) { i = end; continue; }
+                if (text[i] === '(') depth++;
+                if (text[i++] === ')') depth--;
+            }
+            if (depth) return true;
+            continue;
+        }
+        const token = a1_formula_reference_at(text, i);
+        if (!token) {
+            const column = structured_formula_reference_at(text, i);
+            if (!column?.reference.intersection) return true;
+            i += column.length;
+            continue;
+        }
+        if (token.reference.firstColumn !== token.reference.lastColumn
+            || token.reference.firstRow !== token.reference.lastRow) return true;
+        i += token.length;
     }
     return false;
 }

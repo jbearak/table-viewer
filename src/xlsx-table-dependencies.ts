@@ -25,6 +25,18 @@ interface Operand {
     readers?: import('./formula-dependencies').WorkbookCellAddress[];
 }
 
+/** Avoid tokenizing ordinary formulas, even on sheets preceding a
+ * table. A name can be any non-ASCII word, but a function call or
+ * a short A1 reference cannot be a bare table name. */
+function may_name_table(text: string): boolean {
+    const words = /[a-z_\\\u0080-\uffff][\w.\\?\u0080-\uffff]*/ig;
+    for (let match; (match = words.exec(text));) {
+        if (text[words.lastIndex] === '(' || text[words.lastIndex] === '!' || text[words.lastIndex] === '$') continue;
+        if (!/^[a-z]{1,2}[1-9]\d{0,4}$/i.test(match[0])) return true;
+    }
+    return false;
+}
+
 /** Resolve forward references after the last sheet. Keep the small operand
  * records only during collection, never worksheet XML or caller formula text. */
 export class TableDependencies {
@@ -55,7 +67,7 @@ export class TableDependencies {
             for (const t of tables) {
                 const { first_row: firstRow, first_col: firstColumn, last_row: lastRow, last_col: lastColumn } = t;
                 const box = { firstRow, firstColumn, lastRow, lastColumn };
-                if (firstRow < 0 || firstColumn < 0 || lastRow >= 1048576 || lastColumn >= 16384
+                if (t.written_first_row !== firstRow || firstRow < 0 || firstColumn < 0 || lastRow >= 1048576 || lastColumn >= 16384
                     || t.totals_rows === null || t.header_rows + t.totals_rows > lastRow - firstRow + 1
                     || t.columns.length !== lastColumn - firstColumn + 1) throw new Error('Invalid table rectangle');
                 (cache.tables ??= []).push(box);
@@ -99,13 +111,16 @@ export class TableDependencies {
     collect(cache: FormulaCacheDependencies, sheet: number, row: number, column: number, formula: string,
         hasNames: boolean, master?: string): void {
         const text = master ?? formula;
-        if (!text.includes('[') && (!/[a-z_\\\u0080-\uffff]/i.test(text)
-            || /^=?\$?[a-z]{1,2}\$?[1-9]\d{0,4}(?:[+*:/-]\$?[a-z]{1,2}\$?[1-9]\d{0,4})*$/i.test(text))) return;
+        if (!text.includes('[') && !may_name_table(text)) return;
         try {
             let operands = master === undefined ? undefined : this.shared.get(master);
             if (!operands) {
                 const tokens: Pick<Operand, 'selector' | 'name'>[] = [];
-                const scan = formula_name_uses(text, false, (selector, name) => tokens.push({ selector, name }));
+                const scan = formula_name_uses(text, false, (selector, name, qualifier) => {
+                    // structured_formula_references already records qualified
+                    // Header Row reads, with their actual source worksheet.
+                    if (qualifier === undefined) tokens.push({ selector, name });
+                });
                 if (!hasNames) {
                     for (const use of scan.uses) {
                         if (!use.call && !use.sheet && !use.workbook) tokens.push({ name: use.key });
@@ -171,6 +186,9 @@ export class TableDependencies {
  * headers, totals and mixed selectors conservatively read the entire table. */
 function table_area({ box, body, columns }: Table, row: number, selector?: string): A1FormulaReference {
     if (!selector || body.firstRow > body.lastRow) return box;
+    // Item specifiers precede literal labels. An escaped apostrophe
+    // before the hash instead denotes a column with that literal name.
+    if (/^\[#(?:All|Headers|Totals|Data|This Row)\]$/i.test(selector)) return box;
     const current = /^\[(?:@|\[#This Row\],)/i.test(selector);
     let label = selector.slice(1, -1).replace(/^(?:@|\[#(?:This Row|Data)\],)/i, '');
     if (label.startsWith('[') && label.endsWith(']')) label = label.slice(1, -1);

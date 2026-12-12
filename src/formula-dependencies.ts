@@ -1,4 +1,4 @@
-import { SpillReaders, visit_large_outputs } from './formula-output-readers';
+import { OutputReaders, output_walk_budget } from './formula-output-readers';
 import { spill_formula, spill_origin, table_owner } from './xlsx-formula-cache';
 import type { A1FormulaReference } from './xlsx-formula';
 import type {
@@ -59,6 +59,7 @@ interface InvalidationOptions {
     readonly dependenciesOnly?: boolean;
     /** A cut that rewrote names will expand affected output groups in its fills pass. */
     readonly followsGroupOutputs?: boolean;
+    readonly outputBudget?: { remaining: number };
     /** Legacy write plans need the readers reached specifically through name edges. */
     readonly nameReaders?: WorkbookCellAddress[];
 }
@@ -662,6 +663,22 @@ function resolved_structured_dependencies(
     return dependencies;
 }
 
+/** The source dependency graph of a workbook snapshot, compiled once per metadata. */
+const formula_graphs = new WeakMap<object, WorkbookFormulaGraph | null>();
+
+export function formula_graph_of(sheets: readonly FormulaDependencySheet[]): WorkbookFormulaGraph | undefined {
+    let graph = formula_graphs.get(sheets);
+    if (graph === undefined) {
+        try {
+            graph = compile_workbook_formula_graph(sheets);
+        } catch {
+            graph = null;
+        }
+        formula_graphs.set(sheets, graph);
+    }
+    return graph ?? undefined;
+}
+
 /** Compile the packed topology once for one immutable workbook snapshot. */
 export function compile_workbook_formula_graph(
     sheets: readonly FormulaDependencySheet[],
@@ -677,8 +694,9 @@ export function compile_workbook_formula_graph(
     let formula_cell_count = 0;
     const header_index: HeaderColumnIndex = [];
     const on_edit = new Set<number>();
-    const unknown_group = sheets.some(s => s.formulaCache?.unknownOutput)
-        ? sheets.map(({ formulaCells }) => ({ formulaCells })) : undefined;
+    const unknown_group = sheets.some(s => s.formulaCache?.unknownOutput);
+    const all_cells = sheets.map(({ formulaCells }) => ({ formulaCells }));
+    const clear_all = () => ({ ...all_workbook_formula_cells_impact(all_cells), clearOnly: true });
     const outputs = sheets.map(() => new Map<number, A1FormulaReference>());
     const dynamic = sheets.map(() => new Map<number, A1FormulaReference>());
 
@@ -721,6 +739,7 @@ export function compile_workbook_formula_graph(
             const replaced = superseded?.[next] === offset;
             if (replaced) next++;
             const table = offset >= (sheet.formulaDependencies?.length ?? 0)
+                && dependencies[offset + 2] === formula_sheet
                 && table_owner(sheet.formulaCache, dependencies[offset], dependencies[offset + 1]);
             add_dependency(formula_sheet, dependencies, offset, replaced || table);
         }
@@ -921,9 +940,19 @@ export function compile_workbook_formula_graph(
             queue.push(cell);
             return true;
         };
-        const spills = new Map<number, SpillReaders>();
+        const index = new Map<number, OutputReaders>();
+        const output_budget = options?.outputBudget ?? output_walk_budget();
         let remaining = 1_048_576;
-        for (const cell of changed) enqueue_cell(cell);
+        // Repeated edits have the writer's last-write-wins semantics.
+        const typed_spills = new Set<string>();
+        for (const cell of changed) {
+            enqueue_cell(cell);
+            if ('writesFormula' in cell) {
+                if (cell.writesFormula && 'value' in cell && typeof cell.value === 'string' && spill_formula(cell.value)) {
+                    typed_spills.add(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
+                } else if (typed_spills.size) typed_spills.delete(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
+            }
+        }
         for (const cell of options?.links ?? []) enqueue_cell(cell);
         const removed = new Map<number, { first: number; last: number }>();
         for (const { sheetIndex, row } of options?.removedRows ?? []) {
@@ -935,7 +964,7 @@ export function compile_workbook_formula_graph(
         }
         const edited = !options?.dependenciesOnly && (queue.length > 0 || removed.size > 0 || options?.contentChanged);
 
-        if (edited && unknown_group) return { ...all_workbook_formula_cells_impact(unknown_group), clearOnly: true };
+        if (edited && unknown_group) return clear_all();
         const name_queue: number[] = [];
         let name_cursor = 0;
         const visited = new Uint8Array(formula_sheets_array.length + (names?.count ?? 0));
@@ -1017,7 +1046,6 @@ export function compile_workbook_formula_graph(
             // then become one point wave instead of repeating the spatial
             // query once per link.
             const points_by_sheet = new Map<number, WorkbookCellAddress[]>();
-            const large = new Map<number, A1FormulaReference[]>();
             let exact_cursor = wave_start;
             while (exact_cursor < queue.length || name_cursor < name_queue.length) {
                 if (name_cursor < name_queue.length) {
@@ -1045,26 +1073,26 @@ export function compile_workbook_formula_graph(
                 const source = sources[sheet];
                 visit_exact(source, cell);
                 const key = cell_number(cell.row, cell.column);
-                const edit = cell as Partial<WorkbookFormulaEdit>;
-                const growth = edit.writesFormula && edit.value && spill_formula(edit.value)
+                const growth = typed_spills.size && typed_spills.has(`${sheet}:${cell.row}:${cell.column}`)
                     ? spill_origin(cell.row, cell.column) : dynamic[sheet].get(key);
-                if (growth) {
-                    let readers = spills.get(sheet);
-                    if (!readers) {
-                        readers = new SpillReaders(source);
-                        spills.set(sheet, readers);
-                        yield* readers.build();
-                    }
-                    yield* readers.visit(growth, enqueue_formula);
-                }
-                // The retained cut pass owns fixed-array expansion for rewritten names.
-                const box = !growth && !options?.followsGroupOutputs && outputs[sheet].get(key);
-                if (box) {
+                // Keep small groups on the point fast path. Oversized
+                // rectangles and spills query one shared, consumable index.
+                const box = growth
+                    ? { ...growth, lastRow: MAX_ROW - 1, lastColumn: MAX_COLUMN - 1 }
+                    : !options?.followsGroupOutputs && outputs[sheet].get(key);
+                if (box && (source.exact.length || source.ranges.length)) {
                     const area = (box.lastRow - box.firstRow + 1) * (box.lastColumn - box.firstColumn + 1);
-                    if (area > remaining) {
-                        const batch = large.get(sheet) ?? [];
-                        batch.push(box);
-                        large.set(sheet, batch);
+                    if (growth || area > remaining) {
+                        let readers = index.get(sheet);
+                        if (!readers) {
+                            // Bound rebuilds across additional verification walks in one Save.
+                            const leaves = source.exact.length / EXACT_STRIDE + source.ranges.length / RANGE_STRIDE;
+                            if ((output_budget.remaining -= 2 * leaves - 1) < 0) return clear_all();
+                            readers = new OutputReaders(source, output_budget);
+                            index.set(sheet, readers);
+                            yield* readers.build();
+                        }
+                        if (!(yield* readers.visit(box, enqueue_formula))) return clear_all();
                     } else {
                         remaining -= area;
                         const state = source.ranges.length
@@ -1106,7 +1134,6 @@ export function compile_workbook_formula_graph(
                     );
                 }
             }
-            for (const [sheet, boxes] of large) yield* visit_large_outputs(sources[sheet], boxes, enqueue_formula);
             wave_start = wave_end;
         }
 

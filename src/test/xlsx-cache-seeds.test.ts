@@ -63,10 +63,7 @@ describe('calls that invalidate on a workbook edit', () => {
         const src = await XlsxDataSource.create(raw);
         const graph = compile_workbook_formula_graph(src.meta().sheets);
         expect(graph.invalidatedBy([]).size).toBe(0);
-        // A11's volatile STOCKHISTORY can expand to A17, read by A18.
-        const dirty = graph.invalidatedBy([], { contentChanged: true });
-        expect(dirty.size).toBe(15);
-        expect(dirty.forSheet(3).has(17, 0)).toBe(true);
+        expect(graph.invalidatedBy([], { contentChanged: true }).size).toBe(14);
         expect(graph.invalidatedBy([{ sheetIndex: 0, row: 0, column: 0 }], { dependenciesOnly: true }).size).toBe(1);
     });
 

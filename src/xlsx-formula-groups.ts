@@ -1,8 +1,14 @@
-import { parse_relationships, resolve_target } from './ooxml-relationships';
+import { parse_relationships, resolve_internal_target } from './ooxml-relationships';
 import { direct_child_elements, find_first_element_by_local_name, get_tag_attr, type Span } from './ooxml-worksheet-scan';
 import { a1_formula_reference_at } from './xlsx-formula';
-import { collect_formula_output, spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
+import { collect_formula_output, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import type { ZipPackage } from './zip-package';
+
+// The writer cannot declare an unknown result to be a fixed array. Keep
+// the new edit's shape uncertainty across a reopen without changing the
+// formula, assigning an Excel metadata ID or claiming ownership of cells.
+// Only an uncached formula immediately following this comment uses it.
+export const PENDING_SPILL = '<!--TableViewer:pending-spill-->';
 
 export interface GroupContext {
     autoNoTable: boolean;
@@ -28,7 +34,9 @@ function dynamic_records(zip: ZipPackage): boolean[] {
     const rels = parse_relationships(zip.read_text('/xl/_rels/workbook.xml.rels') ?? '');
     const rel = [...rels.values()].find(r => !r.external && r.type.toLowerCase().endsWith('/sheetmetadata'));
     if (!rel) return [];
-    const xml = zip.read('/' + resolve_target('xl/workbook.xml', rel.target));
+    const target = resolve_internal_target('xl/workbook.xml', rel.target);
+    if (!target) return [];
+    const xml = zip.read('/' + target);
     if (!xml) return [];
     const root = find_first_element_by_local_name(xml, 'metadata')?.element;
     if (!root) return [];
@@ -49,19 +57,20 @@ function dynamic_records(zip: ZipPackage): boolean[] {
         const records = children(bk, 'rc');
         return !records.length || records.some(rc => {
             const type = types[Number(attr(rc, 't')) - 1];
-            return !type || (type === 'XLDAPR' && (future[Number(attr(rc, 'v') ?? -1)] ?? true));
+            const v = attr(rc, 'v') ?? '';
+            return !type || (type === 'XLDAPR' && (!/^\d+$/.test(v) || (future[Number(v)] ?? true)));
         });
     }));
 }
 
 export function collect_group(
     cache: FormulaCacheDependencies, sheet: number, row: number, column: number,
-    type: string | null, ref: string | null, text: string, cm: string | null, value: string | undefined,
-    attr: (name: string) => string | null, context?: GroupContext,
+    type: string | null, ref: string | null, cm: string | null, value: string | undefined,
+    attr: (name: string) => string | null, context?: GroupContext, pendingEdit = false,
 ): void {
     const blocked = value === '#SPILL!';
     const dynamic = blocked || (cm !== null && (context?.dynamic(cm) ?? true))
-        || ((type !== 'array' || /_xlfn\./i.test(text)) && spill_formula(text));
+        || ((type === 'array' || pendingEdit) && !value);
     if (dynamic) {
         (cache.dynamic ??= []).push(spill_origin(row, column));
         if (blocked || !value) cache.onEdit.push(row, column);

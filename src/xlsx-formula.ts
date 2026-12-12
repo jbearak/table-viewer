@@ -2578,7 +2578,7 @@ export interface FormulaNameScan {
  * we cannot bind. In a cell the ordinary dependency scans handle those.
  */
 export function formula_name_uses(
-    formula: string, definition = false, structured?: (selector: string, name?: string) => void,
+    formula: string, definition = false, structured?: (selector: string, name?: string, sheet?: string) => void,
 ): FormulaNameScan {
     const uses: FormulaNameUse[] = [];
     const references: FormulaReferenceToken[] = [];
@@ -2674,6 +2674,15 @@ export function formula_name_uses(
             continue;
         }
         if (prefix) i += prefix.length;
+        // A qualified Header Row operand belongs to the named worksheet,
+        // even if the formula cell itself is in an Excel table.
+        if (prefix && formula[i] === '[') {
+            const end = opaque_span_end_at(formula, i)!;
+            structured?.(formula.slice(i, end), undefined, prefix.name);
+            unsupported = true;
+            i = end;
+            continue;
+        }
         // A qualifier can precede an error operand, e.g. IFERROR(Data!#REF!,42).
         if (formula[i] === '#') {
             ERROR_LITERAL.lastIndex = i;

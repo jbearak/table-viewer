@@ -1,4 +1,5 @@
-import { get_attr as get_xml_attr, decode_xml, iter_elements_markup } from './ooxml-xml';
+import { child_namespace, is_spreadsheetml } from './ooxml-spreadsheetml';
+import { namespace_declarations, get_attr as get_xml_attr, decode_xml, iter_elements_markup } from './ooxml-xml';
 import {
     index_of_bytes, opening_tag_text, ignorable_ranges, indexOf_live, is_tag_boundary,
     direct_child_elements, find_first_element_by_local_name, type QualifiedElementSpan, utf8_text,
@@ -212,7 +213,20 @@ export function read_worksheet_excel_tables(
         // Column names are optional cache information. A malformed name
         // must not change the existing table-header edit checks.
         try {
-            iter_elements_markup(table_text, 'tableColumn', tag => columns.push(get_xml_attr(tag, 'name') ?? ''));
+            const declarations = namespace_declarations(open);
+            const section = direct_child_elements(table, table_root.element).find(child =>
+                child.name.split(':').at(-1) === 'tableColumns' && is_spreadsheetml(child_namespace(
+                    child.name, opening_tag_text(table, child.element), table_root.name, declarations)));
+            if (section) {
+                const scope = new Map([...declarations, ...namespace_declarations(opening_tag_text(table, section.element))]);
+                for (const child of direct_child_elements(table, section.element)) {
+                    if (child.name.split(':').at(-1) !== 'tableColumn') continue;
+                    const tag = opening_tag_text(table, child.element);
+                    if (is_spreadsheetml(child_namespace(child.name, tag, section.name, scope))) {
+                        columns.push(get_xml_attr(tag, 'name') ?? '');
+                    }
+                }
+            }
         } catch { columns.length = 0; }
         tables.push({
             columns,

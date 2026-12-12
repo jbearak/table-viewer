@@ -138,13 +138,22 @@ export function rels_path_for_part(part_path: string): string {
 
 /** Resolve a relationship target against the part that owns the `.rels`. */
 export function resolve_target(source_part: string, target: string): string {
+    return resolve_internal_target(source_part, target, false)!;
+}
+
+/** Optional metadata cannot rely on a path that walks above the package root. */
+export function resolve_internal_target(source_part: string, target: string, strict = true): string | undefined {
     const base = target.startsWith('/')
         ? []
         : source_part.split('/').slice(0, -1);
     const out = [...base];
     for (const segment of target.split('/')) {
         if (segment === '' || segment === '.') continue;
-        if (segment === '..') { out.pop(); continue; }
+        if (segment === '..') {
+            if (strict && !out.length) return undefined;
+            out.pop();
+            continue;
+        }
         out.push(segment);
     }
     return out.join('/');

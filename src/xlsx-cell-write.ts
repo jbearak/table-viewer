@@ -68,9 +68,9 @@ import {
     shared_formula_expansion,
 } from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
-import type { FormulaCacheDependencies } from './xlsx-formula-cache';
+import { spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { collect_group, type GroupContext } from './xlsx-formula-groups';
+import { PENDING_SPILL, collect_group, type GroupContext } from './xlsx-formula-groups';
 import { DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
@@ -106,6 +106,8 @@ export interface XlsxCellEdit {
     readonly value: string;
     /** Preserve a shared or array formula's group attributes while changing its source. */
     readonly preserve_formula_group?: boolean;
+    /** A Header Row rename keeps the stored formula's spill classification. */
+    readonly renamed_spill?: boolean;
     /**
      * Styled runs of `value`, present when the edit carries character-level
      * formatting. Concatenated run text must equal `value`. When every run's
@@ -333,7 +335,8 @@ function build_cell_xml(
         const cached = formula_result === undefined
             ? ''
             : `<${q('v')}>${encode_xml(formula_result)}</${q('v')}>`;
-        return `<${q('c')} r="${ref}"${style_attr}><${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
+        const pending = !cached && (edit.renamed_spill ?? spill_formula(value)) ? PENDING_SPILL : '';
+        return `<${q('c')} r="${ref}"${style_attr}>${pending}<${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
     }
     if (edit.carried !== undefined) {
         const { name, attributes, inner } = edit.carried;
@@ -2256,11 +2259,11 @@ function worksheet_formula_state(
             const attr = (key: string) => get_tag_attr(xml, formula.start, formula.inner_start, key);
             const reference = attr('ref');
             const value = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
-            collect_group(formulaCache, sheet_index, row, col, type, reference, text,
+            collect_group(formulaCache, sheet_index, row, col, type, reference,
                 get_tag_attr(xml, cell.start, cell.inner_start, 'cm'),
                 value && value.inner_end - value.inner_start <= 64
                     ? xml_character_data(xml, value.inner_start, value.inner_end) : value ? 'cached' : undefined,
-                attr, groups);
+                attr, groups, !value && starts_with_bytes(xml, PENDING_SPILL, formula.start - PENDING_SPILL.length));
             formulas.push({
                 row,
                 col,
@@ -2285,8 +2288,7 @@ function worksheet_formula_state(
     if (pending) for (const edit of pending.values()) {
         if (!is_xlsx_formula_edit(edit)) continue;
         assert_safe_formula_cells(formula_budget, 1);
-        collect_group(formulaCache, sheet_index, edit.row, edit.col, null, null, edit.value, null,
-            undefined, () => null, groups);
+        if (edit.renamed_spill ?? spill_formula(edit.value)) (formulaCache.dynamic ??= []).push(spill_origin(edit.row, edit.col));
         formulas.push({
             row: edit.row, col: edit.col, text: edit.value.slice(1),
             type: null, reference: null, sharedIndex: null, dataTableInputs: [],
@@ -2331,11 +2333,7 @@ function worksheet_formula_state(
         } else if (formula.text !== '') {
             effective = `=${formula.text}`;
         }
-        if (effective) {
-            if (!tables && effective.includes('[')) formulaCache.onEdit.push(formula.row, formula.col);
-            if (translated_master) collect_group(formulaCache, sheet_index, formula.row, formula.col,
-                'shared', null, effective, null, 'cached', () => null, groups);
-        }
+        if (!tables && effective?.includes('[')) formulaCache.onEdit.push(formula.row, formula.col);
         for (const formula_text of [
             ...(effective === undefined ? [] : [effective]),
             ...formula.dataTableInputs,
@@ -2469,6 +2467,7 @@ export function worksheet_formula_move_edits(
         ) shared_masters.set(formula.sharedIndex, formula);
     }
 
+    const spills = new Set(state.formulaCache.dynamic?.map(o => o.firstRow * 16384 + o.firstColumn));
     const edits: XlsxCellEdit[] = [];
     for (const formula of state.formulas) {
         if (formula.dataTableInputs.some(
@@ -2563,6 +2562,7 @@ export function worksheet_structured_formula_rename_edits(
             && formula.text !== ''
         ) shared_masters.set(formula.sharedIndex, formula);
     }
+    const spills = new Set(state.formulaCache.dynamic?.map(o => o.firstRow * 16384 + o.firstColumn));
     const edits: XlsxCellEdit[] = [];
     for (const formula of state.formulas) {
         const key = `${formula.row}:${formula.col}`;
@@ -2631,6 +2631,7 @@ export function worksheet_structured_formula_rename_edits(
             row: formula.row,
             col: formula.col,
             value: rewritten,
+            renamed_spill: spills.has(formula.row * 16384 + formula.col),
             ...(formula.type === 'array'
                 || (formula.type === 'shared' && formula.reference !== null)
                 ? { preserve_formula_group: true }
@@ -2787,7 +2788,7 @@ function apply_cell_edits_bytes(
                     sheetIndex: 0,
                     row: edit.row,
                     column: edit.col,
-                    writesFormula: is_xlsx_formula_edit(edit), value: edit.value,
+                    writesFormula: edit.renamed_spill === undefined && is_xlsx_formula_edit(edit), value: edit.value,
                 }))).forSheet(0).keys())
                 : new Set((options.formula_result_invalidations ?? []).map(
                     ({ row, column }) => `${row}:${column}`,

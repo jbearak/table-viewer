@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { output_walk_budget } from './formula-output-readers';
 import { group_context } from './xlsx-formula-groups';
 import { TableDependencies } from './xlsx-table-dependencies';
 import { read_worksheet_excel_tables, column_number, type ExcelTableRectangle } from './xlsx-table-parts';
@@ -2647,6 +2648,7 @@ export function write_xlsx_workbook_cell_edits(
     const unchecked_names = !!formula_write_plan && !!names;
     let unverified: WorkbookFormulaImpact | undefined;
     let discard_results = moves.length > 0 || unplanned_changes;
+    const outputBudget = output_walk_budget();
     if (!formula_write_plan || !covered_groups || unchecked_names) {
         const tables = new TableDependencies(zip, parts, checked_tables);
         const groups = group_context(zip, name_xml ?? workbook_bytes ?? new Uint8Array());
@@ -2729,25 +2731,26 @@ export function write_xlsx_workbook_cell_edits(
         const graph = incomplete ? undefined : compile_workbook_formula_graph(dependency_sheets);
         const formula_impact = graph ? graph.invalidatedBy(
             active.flatMap(({ sheetIndex, edits }) => edits.map(edit => ({
-                sheetIndex, row: edit.row, column: edit.col, value: edit.value, writesFormula: is_xlsx_formula_edit(edit),
+                sheetIndex, row: edit.row, column: edit.col, value: edit.value, writesFormula: edit.renamed_spill === undefined && is_xlsx_formula_edit(edit),
             }))),
             {
                 contentChanged: true,
                 links: links.concat(replay_roots, structural_invalidations,
                     !covered_groups ? [...(formula_write_plan?.invalidations ?? []), ...(formula_write_plan?.results ?? [])] : []),
-                followsGroupOutputs: changed_names.size > 0,
+                followsGroupOutputs: changed_names.size > 0, outputBudget,
                 nameReaders,
                 removedRows: active.flatMap(({ sheetIndex, row_changes }) =>
                     (row_changes?.removeRows ?? []).map(row => ({ sheetIndex, row }))),
             },
         ) : all_workbook_formula_cells_impact(dependency_sheets);
+        if (formula_impact.clearOnly) discard_results = true;
         if (nameReaders) {
             if (!graph || formula_impact.clearOnly) discard_results = true;
             else if (nameReaders.length) {
                 // One walk from unverified groups, tables and name readers
                 // isolates their dependents from valid A1 calculations.
                 unverified = workbook_impact_with_cells(
-                    graph.invalidatedBy(nameReaders, { dependenciesOnly: true }), nameReaders,
+                    graph.invalidatedBy(nameReaders, { dependenciesOnly: true, outputBudget }), nameReaders,
                 );
             }
         }
@@ -2883,7 +2886,7 @@ export function write_xlsx_workbook_cell_edits(
                     exhausted = true;
                     break;
                 }
-                const impact = graph.invalidatedBy(batch, { dependenciesOnly: true, followsGroupOutputs: true });
+                const impact = graph.invalidatedBy(batch, { dependenciesOnly: true, followsGroupOutputs: true, outputBudget });
                 walked += impact.size + batch.length;
                 if (walked > MAX_ARRAY_INVALIDATION_WALK) {
                     exhausted = true;

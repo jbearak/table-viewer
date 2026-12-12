@@ -3,8 +3,10 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { calculate_workbook_formulas as calculate, calculate_workbook_formulas_bounded as bounded,
-    calculate_workbook_formula_steps, calculate_workbook_formulas_cooperatively as scheduled } from '../formula-calculation';
+    calculate_workbook_formula_steps, output_visit_budget, calculate_workbook_formulas_cooperatively as scheduled } from '../formula-calculation';
 import { compile_workbook_formula_graph as compile, plan_workbook_formula_recalculation as plan } from '../formula-dependencies';
+import { apply_worksheet_edits } from '../ooxml-surgery/worksheet-edit';
+import * as formulas from '../xlsx-formula';
 import { parse_xlsx } from '../parse-xlsx';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
@@ -264,7 +266,7 @@ it('bounds disjoint grouped reads across scheduled targets and repeated review r
     expect(yields).toBeGreaterThan(10);
     expect(results!.length).toBeLessThan(edits.length);
     expect(visits).toBeLessThan(150000);
-    const budget = { remaining: 4096 };
+    const budget = { ...output_visit_budget(), remaining: 4096 };
     const round = () => {
         const steps = calculate_workbook_formula_steps(data, request, undefined, budget);
         let step = steps.next();
@@ -300,4 +302,179 @@ it('keeps two independently reached spill regions separate', () => {
     ] }]);
     const impact = graph.invalidatedBy([address(1, 9), address(12)]).forSheet(0);
     expect([...impact.keys()].sort()).toEqual(['1:0', '2:0']);
+});
+
+it('checks a Header Row intersection before reading a cleared spill blocker as zero', async () => {
+    const viewer = await open_xlsx(fixture('header-spill'), { state: { excelFirstRowHeaders: { Data: 'on' } } });
+    expect((await viewer.save([{ sheetIndex: 0, cells: { '2:0': { value: '', base: '99' } } }])).success).toBe(true);
+    await check(viewer.file.bytes, { 0: { A2: null, B3: null } });
+});
+
+it.each(['=_xlfn.XLOOKUP(A1,A1:A2,B1:C2)', '=IFERROR(B1#,{1,2})', '=B1:C1', '=MyArray(A1)'])(
+    'guards a possible horizontal spill from a typed %s, including the final edit at a repeated address', async formula => {
+        const data = await source('lookup');
+        const edits = [edit(4, formula), edit(0, '3')];
+        const graph = compile(data.meta().sheets);
+        expect(graph.invalidatedBy([edit(4, '=1'), edits[0]]).forSheet(0).has(0, 6)).toBe(true);
+        expect(graph.invalidatedBy([edits[0], edit(4, '=1')]).forSheet(0).has(0, 6)).toBe(false);
+        const repeated = [{ sheetIndex: 0, edits: [{ row: 0, col: 4, value: '=1' }, { row: 0, col: 4, value: formula }] }];
+        for (const options of [undefined, { formulaDependencies: data.meta().sheets }]) {
+            await check(save(fixture('lookup'), repeated, options), { 0: { G1: null } });
+        }
+        expect(bounded(data, { edits, targets: [address(6)] })[0]?.value).toBeUndefined();
+        const viewer = await open_xlsx(fixture('lookup'));
+        expect((await viewer.save([{ sheetIndex: 0, cells: {
+            '0:4': { value: formula, base: '' }, '0:0': { value: '3', base: '1' },
+        } }])).success).toBe(true);
+        await check(viewer.file.bytes, { 0: { G1: null } });
+        const reopened = await XlsxDataSource.create(viewer.file.bytes);
+        expect(calculate(reopened, { edits: [], targets: [address(6)] })[0]?.value).toBeUndefined();
+        const replaced = save(viewer.file.bytes, [{ sheetIndex: 0, edits: [{ row: 0, col: 4, value: '7' }] }]);
+        expect((await parse_xlsx(replaced)).data.sheets[0].formulaCache?.dynamic).toBeUndefined();
+    });
+
+it('preserves an independent result beside a clean spill and reuses an unaffected MAX beside a real table', async () => {
+    const data = await source('stable');
+    const edits = [edit(6, '4')];
+    expect(plan(data.meta().sheets, edits).impact.forSheet(0).has(0, 3)).toBe(false);
+    expect(bounded(data, { edits, targets: [address(5), address(9), address(10)] }).map(r => r.value))
+        .toEqual(['11', '13', undefined]);
+    const viewer = await open_xlsx(fixture('stable'));
+    expect((await viewer.save([{ sheetIndex: 0, cells: { '0:6': { value: '4', base: '3' } } }])).success).toBe(true);
+    await check(viewer.file.bytes, { 0: { D1: 1, F1: 11, I1: 9, J1: 13, K1: null } });
+});
+
+it('resolves reserved table items before matching literal column names', async () => {
+    for (const bytes of await writes(fixture('selectors'), 1, 1, 1, '10')) {
+        await check(bytes, { 0: { A1: null, B1: 3, C1: null } });
+    }
+});
+
+it('does not classify stored scalar formulas by nested array calls', async () => {
+    // The generators automatically mark these functions as array formulas.
+    for (const f of ['SUM(TRANSPOSE(A2:A5))', 'INDEX(LINEST(A2:A5,A2:A5),1)', 'SUM(_xlfn.FILTER(A2:A5,A2:A5>0))']) {
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
+            + row(1, [cell('B1', { f, v: 5 }), cell('D1', { f: '_xlfn.SEQUENCE(2)' })]) + row(2, [cell('A2', 5)])
+            + row(3, [cell('B3', { f: 'A2+1', v: 6 }), cell('C3', { f: 'B3+1', v: 7 })])
+            + row(4, [cell('B4', { f: '2+2', v: 4 }), cell('C4', { f: 'B4+1', v: 5 })]) + '</sheetData>' }] });
+        const data = await XlsxDataSource.create(raw);
+        const edits = [edit(0, '6', 1)];
+        expect(data.meta().sheets[0].formulaCache?.dynamic).toBeUndefined();
+        expect(plan(data.meta().sheets, edits).impact.size).toBe(3);
+        expect(bounded(data, { edits, targets: [address(2, 3)] })[0]?.value).toBe('5');
+        await check(save(raw, [{ sheetIndex: 0, edits: [{ row: 1, col: 0, value: '6' }] }]),
+            { 0: { B1: null, B3: null, C3: null, C4: 5 } });
+    }
+});
+
+it('retains an explicit spill when a standalone write clears a display-only link at the same address', () => {
+    // The generators also write a cell for the link, preventing promotion.
+    const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
+        + row(1, [cell('B1', { f: 'A2+1', v: 1 })])
+        + '</sheetData><hyperlinks><hyperlink ref="A1" location="Data!B2" display="label"/></hyperlinks>' }] });
+    const result = apply_worksheet_edits({
+        worksheet_xml: ZipPackage.open(raw).read('/xl/worksheets/sheet1.xml')!,
+        relationships_xml: null, hyperlink_edits: [{ row: 0, col: 0, link: null }],
+        cell_edits: [{ row: 0, col: 0, value: '=IFERROR(B1#,{1;2})' }],
+        write_options: { datemode: 0, is_date_style: () => false, sheet_name: 'Data' },
+    });
+    const xml = new TextDecoder().decode(result.worksheet_xml);
+    expect(xml).toContain('<f>IFERROR(B1#,{1;2})</f>');
+    expect(xml).toContain('<f>A2+1</f></c>');
+});
+
+it('rejects traversal past the package root and non-decimal future block indexes', async () => {
+    // Generators emit neither broken relationship paths nor invalid indexes.
+    const zip = ZipPackage.open(fixture('single'));
+    const rels = '/xl/_rels/workbook.xml.rels';
+    const original = zip.read_text(rels)!;
+    const meta = zip.read_text('/xl/metadata.xml')!.replace('fDynamic="1"', 'fDynamic="0"');
+    zip.remove('/xl/metadata.xml');
+    zip.add('/metadata.xml', Buffer.from(meta));
+    const dynamic = async () => !!(await parse_xlsx(zip.write())).data.sheets[0].formulaCache?.dynamic;
+    zip.replace(rels, Buffer.from(original.replace('metadata.xml', '../../metadata.xml')));
+    expect(await dynamic()).toBe(true);
+    zip.replace(rels, Buffer.from(original.replace('metadata.xml', '../metadata.xml')));
+    expect(await dynamic()).toBe(false);
+    for (const v of ['', ' ', '-0', '0.0', '0x0']) {
+        zip.replace('/metadata.xml', Buffer.from(meta.replace('v="0"', 'v="' + v + '"')));
+        expect(await dynamic(), v).toBe(true);
+    }
+});
+
+it('keeps a qualified Header Row reference inside a local table on the qualified sheet', async () => {
+    const zip = ZipPackage.open(fixture('table'));
+    const path = '/xl/worksheets/sheet2.xml';
+    zip.replace(path, Buffer.from(zip.read_text(path)!.replace('[@Amount]*2', 'SUM(Calc![Amount])')));
+    const data = await XlsxDataSource.create(zip.write());
+    const [calc, local] = data.meta().sheets;
+    const graph = compile([{ ...calc, columnNames: ['Amount'], sourceRowCount: 6,
+        excelFirstRowHeader: { active: true, sourceRow: 0 } }, local]);
+    expect(graph.invalidatedBy([address(0, 3)]).forSheet(1).has(4, 2)).toBe(true);
+    expect(graph.invalidatedBy([address(1, 4, 1)]).forSheet(1).has(4, 2)).toBe(false);
+    expect(local.formulaCache?.tableOwners?.[4 * 16384 + 2]).toBeUndefined();
+});
+
+it('accepts prefixed SpreadsheetML table columns and ignores other namespaces', async () => {
+    // XlsxWriter always uses the default namespace for these elements.
+    const zip = ZipPackage.open(fixture('table'));
+    const path = '/xl/tables/table1.xml';
+    zip.replace(path, Buffer.from(zip.read_text(path)!
+        .replace('<table xmlns=', '<table xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns=')
+        .replace(/<(\/?)(tableColumns?)\b/g, '<$1x:$2')
+        .replace('<x:tableColumn id="1"', '<tableColumn xmlns="urn:other" name="Ignore"/><x:tableColumn id="1"')));
+    const sheets = (await parse_xlsx(zip.write())).data.sheets;
+    expect(sheets[1].formulaCache?.tablesUnknown).toBeUndefined();
+    const impact = compile(sheets).invalidatedBy([address(1, 4, 1)]);
+    expect(impact.forSheet(1).has(3, 2)).toBe(false);
+    expect(impact.forSheet(1).has(4, 2)).toBe(true);
+});
+
+it('treats a reversed table header as unknown without refusing an unrelated edit', async () => {
+    const zip = ZipPackage.open(fixture('table'));
+    const path = '/xl/tables/table1.xml';
+    zip.replace(path, Buffer.from(zip.read_text(path)!.replace('ref="B3:C6"', 'ref="B6:C3"')));
+    const raw = zip.write();
+    expect((await parse_xlsx(raw)).data.sheets[1].formulaCache?.tablesUnknown).toBe(true);
+    await check(save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '4' }] }]),
+        { 0: { B1: null, E1: null, F1: 2 }, 1: { C5: null, C6: null } });
+});
+
+it('avoids the table-name scan for ordinary functions on open and Save', async () => {
+    const scan = vi.spyOn(formulas, 'formula_name_uses');
+    const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
+        + row(1, [cell('A1', 2), cell('B1', { f: 'IF(A1>0,SUM(A1:A2),MAX(ROUND(A1,0),1))', v: 2 })])
+        + '</sheetData>' }] });
+    await parse_xlsx(raw);
+    await XlsxDataSource.create(raw);
+    save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '3' }] }]);
+    expect(scan).not.toHaveBeenCalled();
+});
+
+it('accounts for an edited precedent below the last source row before clipping a range', async () => {
+    const data = await source('stable');
+    const edits = [edit(7, '=G1+1', 7), edit(8, '=SUM(H8:H9)')];
+    expect(bounded(data, { edits, targets: [address(8)] })[0]?.value).toBe('4');
+});
+
+it('reuses the large-output index across a chain and caps cumulative visits', () => {
+    function visits(size: number) {
+        const outputs = Array.from({ length: size }, (_, i) => ({
+            firstColumn: i * 2, lastColumn: i * 2 + 1, firstRow: 0, lastRow: 600000,
+        }));
+        const deps: number[] = [];
+        for (let i = 1; i < size; i++) deps.push(0, i * 2, 0, 600000, i * 2 - 1, 600000, i * 2 - 1);
+        for (let i = 0; i < size * 8; i++) deps.push(i, size * 2, 0, i, size * 2 + 1, i, size * 2 + 1);
+        const graph = compile([{ formulaCache: { outputs, onEdit: [] }, formulaDependencies: deps, formulaCells: [0, 2] }]);
+        const budget = { remaining: 1000000 };
+        const steps = graph.invalidatedBySteps([address(0)], { outputBudget: budget });
+        let step = steps.next(), checkpoints = 0;
+        while (!step.done) { checkpoints++; step = steps.next(); }
+        expect(step.value.size).toBe(size - 1);
+        expect(checkpoints).toBeGreaterThan(0);
+        expect(graph.invalidatedBy([address(0)], { outputBudget: { remaining: 100 } }).clearOnly).toBe(true);
+        return 1000000 - budget.remaining;
+    }
+    const small = visits(256);
+    expect(visits(1024)).toBeLessThan(small * 6);
 });
