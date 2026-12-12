@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { moved_chart_parts } from './xlsx-chart-move';
 import { RuleMoves } from './xlsx-rule-move';
 import { move_worksheet_rules } from './xlsx-rule-write';
 import {
@@ -2403,6 +2404,16 @@ export function write_xlsx_workbook_cell_edits(
         }));
         let rule_moves: RuleMoves | undefined;
         const get_rule_moves = () => rule_moves ??= new RuleMoves(sheet_names, moves);
+        for (const change of moved_chart_parts(
+            zip, parts, index => read_worksheet_bytes(index, 'Could not read a worksheet to save'),
+            get_rule_moves, assert_rewritable_utf8, {
+                sheets: workbook_sheets,
+                names: names_before,
+                hasCuts: moves.some(m => m.sourceRow !== m.destinationRow || m.sourceColumn !== m.destinationColumn),
+            },
+        )) {
+            metadata_replacements.push(change);
+        }
         const formula_budget = create_workbook_budget();
         const active_by_index = new Map(active.map((entry) => [entry.sheetIndex, entry]));
         for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {

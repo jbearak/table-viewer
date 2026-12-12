@@ -121,6 +121,17 @@ describe('retarget_moved_a1_formula', () => {
         )).toBe('=SUM(B3:C4)+SUM(A1:C2)');
     });
 
+    it('distinguishes a name and sheet argument from a quoted sheet containing a comma', () => {
+        const formula = "=SUM(Actual,Forecast!$B$3,'Actual,Forecast'!$B$3)";
+        const sheets = ['Forecast', 'Actual,Forecast'];
+        const cut = move(2, 1, 7, 5);
+        expect(formula_reference_tokens(formula).references.map(ref => ref.sheetName)).toEqual(sheets);
+        expect(retarget_moved_a1_formula(formula, 0, sheets, [cut]))
+            .toBe("=SUM(Actual,Forecast!$F$8,'Actual,Forecast'!$B$3)");
+        expect(retarget_moved_a1_formula(formula, 0, sheets, [{ ...cut, sheetIndex: 1 }]))
+            .toBe("=SUM(Actual,Forecast!$B$3,'Actual,Forecast'!$F$8)");
+    });
+
     it('resolves quoted worksheet qualifiers', () => {
         expect(retarget_moved_a1_formula(
             "='Sales Q1'!A1+Data!A1",

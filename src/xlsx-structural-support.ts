@@ -434,7 +434,7 @@ const WORKBOOK_RELATIONSHIPS: ReadonlyMap<string, RelationshipDisposition> = new
     ['http://schemas.microsoft.com/office/2011/relationships/timelineCache', refused('timeline-cache')],
 ]);
 
-const CHART_EX_RELATIONSHIP = 'http://schemas.microsoft.com/office/2014/relationships/chartEx';
+export const CHART_EX_RELATIONSHIP = 'http://schemas.microsoft.com/office/2014/relationships/chartEx';
 
 /** Drawing relationships that cannot name a cell; anything else refuses every sheet. */
 const DRAWING_RELATIONSHIPS_WITHOUT_REFERENCES: ReadonlySet<string> = new Set([
@@ -456,7 +456,7 @@ const CHART_RELATIONSHIPS_WITHOUT_REFERENCES: ReadonlySet<string> = new Set([
     'http://schemas.microsoft.com/office/2011/relationships/chartColorStyle',
 ]);
 
-function relationship_key(type: string): string {
+export function relationship_key(type: string): string {
     for (const base of OFFICE_DOCUMENT_RELATIONSHIP_BASES) {
         if (type.startsWith(base)) return type.slice(base.length);
     }
