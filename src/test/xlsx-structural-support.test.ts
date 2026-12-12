@@ -15,6 +15,7 @@ import {
     type XlsxStructuralSupportOptions,
     formula_targets,
     rewrite_excel_table_formulas,
+    workbook_defined_names,
 } from '../xlsx-structural-support';
 
 const MAIN_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -1326,5 +1327,26 @@ describe('rewrite_excel_table_formulas', () => {
         // Each run of text stands alone: `$A$1` and `2` never read as `$A$12`.
         expect(run(table('<calculatedColumnFormula>$A$1</calculatedColumnFormula><totalsRowFormula>2</totalsRowFormula></x>')).skipped)
             .toEqual(['$A$1', '2']);
+    });
+});
+
+describe('workbook defined names by namespace', () => {
+    const TRANSITIONAL = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const STRICT = 'http://purl.oclc.org/ooxml/spreadsheetml/main';
+    const names = (xml: string) => workbook_defined_names(Buffer.from(xml, 'utf8')).map((name) => `${name.name}=${name.text}`);
+    it('reads the workbook\'s own names under any spelling of SpreadsheetML', () => {
+        for (const [xml, expected] of [
+            [`<workbook xmlns="${TRANSITIONAL}"><definedNames><definedName name="A">S!$A$1</definedName></definedNames></workbook>`, ['A=S!$A$1']],
+            [`<x:workbook xmlns:x="${TRANSITIONAL}"><x:definedNames><x:definedName name="A">S!$A$1</x:definedName></x:definedNames></x:workbook>`, ['A=S!$A$1']],
+            [`<workbook xmlns="${STRICT}"><definedNames><definedName name="A">S!$A$1</definedName></definedNames></workbook>`, ['A=S!$A$1']],
+            [`<x:workbook xmlns:x="urn:other"><definedNames xmlns="${TRANSITIONAL}"><definedName name="A">S!$A$1</definedName></definedNames></x:workbook>`, ['A=S!$A$1']],
+            ['<workbook><definedNames><definedName name="A">S!$A$1</definedName></definedNames></workbook>', ['A=S!$A$1']],
+            // Unprefixed children of a prefixed section are in no namespace.
+            [`<x:workbook xmlns:x="${TRANSITIONAL}"><x:definedNames><definedName name="A">S!$A$1</definedName></x:definedNames></x:workbook>`, []],
+            [`<workbook xmlns="${TRANSITIONAL}" xmlns:v="urn:v"><v:definedNames><v:definedName name="V">S!$A$1</v:definedName></v:definedNames>`
+                + '<definedNames><definedName name="A">S!$A$2</definedName></definedNames></workbook>', ['A=S!$A$2']],
+        ] as const) {
+            expect(names(xml), xml).toEqual(expected);
+        }
     });
 });

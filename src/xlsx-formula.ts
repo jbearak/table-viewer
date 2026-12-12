@@ -1741,7 +1741,7 @@ function retarget_moved_a1_formula_with_map(
             continue;
         }
         if (
-            identifier_character(formula[index - 1])
+            identifier_character(code_point_before(formula, index))
             || formula[index - 1] === '!'
             || formula[index - 1] === ']'
             || formula[index - 1] === ':'
