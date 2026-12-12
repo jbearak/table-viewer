@@ -825,6 +825,10 @@ describe('parts not encoded as UTF-8', () => {
                 sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f>A1*2</f><v>20</v>`
                     + '<extLst xmlns:v="urn:v"><v:x><f t="array" ref="D1:E1"/></v:x></extLst></c>'
                     + `${cell('E1', 42)}</row>`),
+                // Unpaired tags inside the cell confirm nothing.
+                sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f>A1*2</f><v>20</v>`
+                    + '<extLst><f t="array" ref="D1:E1"/></ext></c>'
+                    + `${cell('E1', 42)}</row>`),
             ]) {
                 const out = edit_a1(raw);
                 expect(out).toContain('<c r="E1"><v>42</v></c>');

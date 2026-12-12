@@ -1996,7 +1996,11 @@ function owned_grouped_ranges(
             const cell_namespace = extend_formula_namespace_state(xml, cell, owner_namespace);
             // The cell's own SpreadsheetML `<f>` child, when it has one, is
             // its formula, whatever else the cell holds.
-            const own_formula = element_children(xml, cell)?.find((child) =>
+            const children = element_children(xml, cell);
+            // Children whose tags don't pair leave the cell's formula unknown,
+            // so it confirms nothing (its followers keep their caches).
+            if (children === undefined) return;
+            const own_formula = children.find((child) =>
                 child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
                 && is_spreadsheetml_namespace(element_namespace_from_state(
                     child,
