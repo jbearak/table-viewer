@@ -576,6 +576,16 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
             && acknowledged.snapshot.sourceGeneration === this.desired.snapshot.sourceGeneration;
     }
 
+    /** A material refresh can change editing capabilities without replacing
+     * the rows this receiver has already acknowledged. Only for deduplicating
+     * a reload, never for authorizing a write. */
+    can_reuse_source(digest: string): boolean {
+        return this.current !== undefined
+            && this.acknowledged?.adoption === this.current
+            && this.acknowledged.receiverEpoch === this.receiver_epoch
+            && physical_digest(this.current) === digest;
+    }
+
     acknowledged_physical_digest(): string | undefined {
         return this.acknowledged_current() && this.current
             ? physical_digest(this.current)
@@ -620,7 +630,8 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         ) return false;
         this.invalidate_transport();
         this.supersede_desired();
-        this.acknowledged = undefined;
+        // Keep the last ACK for source reuse. The new delivery still needs
+        // its own ACK before acknowledged_current() can authorize a write.
         this.create_desired('refresh', 'other');
         return true;
     }

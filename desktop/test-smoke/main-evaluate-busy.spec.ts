@@ -5,6 +5,8 @@ import { expect, test } from '@playwright/test';
 import type { ElectronApplication } from '@playwright/test';
 import { isolated_user_data, launch_app } from './smoke-helpers';
 
+type BusyMain = typeof globalThis & { __tableViewerSmokeProbes?: number };
+
 let app: ElectronApplication | undefined;
 let user_data_dir = '';
 
@@ -22,31 +24,35 @@ test('an evaluate that arrives while main is busy allocating still gets its answ
     const file = path.join(user_data_dir, 'busy.csv');
     fs.writeFileSync(file, 'name\na\n');
     app = await launch_app(user_data_dir, [file]);
-    let answered_while_busy = 0;
-    for (let round = 0; round < 20; round += 1) {
-        // Busy main for 300 ms, allocating so the young generation collects.
-        await app.evaluate(() => {
-            setTimeout(() => {
-                const main = globalThis as typeof globalThis & { __tableViewerSmokeBusy?: boolean };
-                main.__tableViewerSmokeBusy = true;
-                const end = Date.now() + 300;
-                let keep: unknown[] = [];
-                while (Date.now() < end) {
-                    keep.push(new Array(64).fill(end));
-                    if (keep.length > 10_000) keep = [];
-                }
-                main.__tableViewerSmokeBusy = false;
-            }, 0);
+
+    // V8 can run inspector calls in the middle of synchronous work. Signal
+    // from inside that work and keep allocating until every probe has entered.
+    const values = [0, 1, 2, 3, 4];
+    const started = app.waitForEvent('console', message => message.text() === 'allocating');
+    const allocating = app.evaluate((_electron, expected) => new Promise<number>(resolve => {
+        setImmediate(() => {
+            const main = globalThis as BusyMain;
+            main.__tableViewerSmokeProbes = 0;
+            const allocate = () => Array.from({ length: 10_000 }, () => new Array(64).fill(0));
+            // Bound a broken handshake so the test can still close the app.
+            const deadline = Date.now() + 10_000;
+            console.log('allocating');
+            while (main.__tableViewerSmokeProbes < expected && Date.now() < deadline) allocate();
+            const count = main.__tableViewerSmokeProbes;
+            delete main.__tableViewerSmokeProbes;
+            // Exercise young-generation collections while the replies still wait.
+            for (let batch = 0; batch < 100; batch += 1) allocate();
+            resolve(count);
         });
-        const answers = await Promise.all(Array.from({ length: 5 }, (_, index) =>
-            app!.evaluate((_electron, value) => ({
-                value,
-                busy: (globalThis as typeof globalThis & { __tableViewerSmokeBusy?: boolean })
-                    .__tableViewerSmokeBusy === true,
-            }), index)));
-        expect(answers.map((answer) => answer.value)).toEqual([0, 1, 2, 3, 4]);
-        answered_while_busy += answers.filter((answer) => answer.busy).length;
-    }
-    // Otherwise every evaluate missed the busy stretch, and the test proved nothing.
-    expect(answered_while_busy).toBeGreaterThan(0);
+    }), values.length);
+    const probes = started.then(() => Promise.all(values.map(value =>
+        app!.evaluate((_electron, index) => {
+            const main = globalThis as BusyMain;
+            if (main.__tableViewerSmokeProbes === undefined) throw new Error('Missed the allocation loop');
+            main.__tableViewerSmokeProbes += 1;
+            return index;
+        }, value))));
+    const [count, answers] = await Promise.all([allocating, probes]);
+    expect(count).toBe(values.length);
+    expect(answers).toEqual(values);
 });

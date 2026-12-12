@@ -2261,6 +2261,37 @@ describe('CSV reload races', () => {
         vi.useRealTimers();
     });
 
+    it('keeps the saved rows when the watcher arrives as a menu acquires an edit session', async () => {
+        let bytes = enc.encode('h\na\n');
+        vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime: 1 }));
+        vscode_mock.__setReadFileImplementation(async () => bytes);
+        vscode_mock.__setWriteFileImplementation(async (_uri, content) => {
+            bytes = new Uint8Array(content);
+        });
+        const panel = open_csv_table(uri('/tmp/watcher-during-grant.csv'));
+        await panel.__receive({ type: 'ready' });
+        await panel.__receive({ type: 'requestEditSession' });
+        await panel.__receive({ type: 'saveCsv', edits: { '0:0': 'saved' } });
+        await vi.waitFor(() => expect(source_refresh_snapshots(panel)).toHaveLength(1));
+        const saved = source_refresh_snapshots(panel)[0];
+        expect(saved.reason).toBe('save');
+
+        // Opening a menu acquires a session. The viewer applied the save,
+        // but has not yet acknowledged the new editing capabilities.
+        panel.__autoAckSnapshots = false;
+        await panel.__receive({ type: 'requestEditSession' });
+        const grant = workbook_snapshots(panel).at(-1)!;
+        expect(grant.reason).toBe('other');
+        expect(grant.capabilities.csvEditSessionId).toBeDefined();
+
+        // The watcher returns before the refresh finishes. It closes either
+        // the unused candidate or, after posting a reload, the replaced source.
+        const close = vi.spyOn(CsvDataSource.prototype, 'close');
+        await vscode_mock.__getActiveWatchers()[0].__fireChange();
+        await vi.waitFor(() => expect(close).toHaveBeenCalled());
+        expect(source_refresh_snapshots(panel).map((snapshot) => snapshot.reason)).toEqual(['save']);
+    });
+
     it('does not await another panel whose postSave parser hangs', async () => {
         const file_path = '/tmp/post-save-hanging-peer.csv';
         let bytes = enc.encode('h\na\n');
