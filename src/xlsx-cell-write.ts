@@ -1934,6 +1934,65 @@ interface FormulaCacheRewrite {
     write(): Uint8Array;
 }
 
+/**
+ * The grouped ranges that a cell of `<sheetData>` owns: the range's anchor
+ * cell has, as its own SpreadsheetML `<f>` child, a formula of the same kind
+ * with the same range.
+ *
+ * Clearing a range's caches empties every cell in it, and an array's
+ * followers look exactly like plain values. A `<f t="array" ref>` found
+ * anywhere else (an extension, a vendor element inside a cell, a copied cell
+ * outside `<sheetData>`) names no group, and trusting it erased values that
+ * were never formula results. A range whose owner can't be confirmed keeps
+ * its followers' caches: at worst stale, never lost. (Edits are still refused
+ * across every candidate range, so this check never lets one in.)
+ */
+function owned_grouped_ranges(
+    xml: Uint8Array,
+    sheet_data: Span,
+    sheet_data_namespace: FormulaNamespaceState,
+    candidates: readonly GroupedRange[],
+): GroupedRange[] {
+    if (candidates.length === 0) return [];
+    const by_anchor = new Map<string, GroupedRange[]>();
+    for (const range of candidates) {
+        const key = `${range.start_row}:${range.start_col}`;
+        const list = by_anchor.get(key) ?? [];
+        list.push(range);
+        by_anchor.set(key, list);
+    }
+    const owned: GroupedRange[] = [];
+    let owner_start = -1;
+    let owner_namespace: FormulaNamespaceState | undefined;
+    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        on_cell: (row, col, cell, owner) => {
+            const ranges = by_anchor.get(`${row}:${col}`);
+            if (ranges === undefined) return;
+            if (owner.start !== owner_start) {
+                owner_start = owner.start;
+                owner_namespace = extend_formula_namespace_state(xml, owner, sheet_data_namespace);
+            }
+            const cell_namespace = extend_formula_namespace_state(xml, cell, owner_namespace);
+            const formula = direct_spreadsheet_child(xml, cell, cell_namespace, 'f')?.element;
+            if (formula === undefined) return;
+            const kind = get_tag_attr(xml, formula.start, formula.inner_start, 't');
+            const ref = get_tag_attr(xml, formula.start, formula.inner_start, 'ref')?.match(CELL_RANGE_RE);
+            if (!ref) return;
+            const start_col = letter_to_index(upper_letters(ref[1]));
+            const start_row = Number(ref[2]) - 1;
+            const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
+            const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
+            for (const range of ranges) {
+                if (range.kind === kind && range.start_row === start_row && range.start_col === start_col
+                    && range.end_row === end_row && range.end_col === end_col) owned.push(range);
+            }
+            // Each anchor is settled by its first cell.
+            by_anchor.delete(`${row}:${col}`);
+        },
+    });
+    return owned;
+}
+
 /** Two-pass cache rewrite: one output buffer and O(group index + update map) heap. */
 function prepare_formula_cache_rewrite(
     xml: Uint8Array,
@@ -1957,9 +2016,14 @@ function prepare_formula_cache_rewrite(
         worksheet_namespace,
     );
     if (wanted.size === 0) return unchanged;
-    const selected_groups = grouped_ranges.filter((range) =>
-        range.kind !== 'shared'
-        && wanted.has(`${range.start_row}:${range.start_col}`));
+    const selected_groups = owned_grouped_ranges(
+        xml,
+        sheet_data,
+        sheet_data_namespace,
+        grouped_ranges.filter((range) =>
+            range.kind !== 'shared'
+            && wanted.has(`${range.start_row}:${range.start_col}`)),
+    );
     const grouped = selected_groups.length > 0
         ? new GroupedFormulaRangeIndex(selected_groups)
         : undefined;

@@ -810,6 +810,49 @@ describe('parts not encoded as UTF-8', () => {
         }])).toThrow(/defined name "Deep" refers to cells it moves/);
     });
 
+    describe('a grouped formula tag that no cell owns', () => {
+        const sheet = (body: string, after = '') => build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData>${body}</sheetData>${after}` }],
+        });
+        const edit_a1 = (raw: Uint8Array) =>
+            part_text(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '11' }] }]), '/xl/worksheets/sheet1.xml')!;
+
+        it('never erases a plain value for an array tag in an extension, a vendor element, or a copied cell', () => {
+            const plain = `<row r="1">${cell('A1', 10)}${cell('D1', { f: 'A1*2', v: 20 })}${cell('E1', 42)}</row>`;
+            for (const raw of [
+                sheet(plain, '<extLst><ext uri="{x}"><f t="array" ref="D1:E1"/></ext></extLst>'),
+                sheet(plain, '<extLst><ext uri="{x}"><c r="D1"><f t="array" ref="D1:E1">A1*2</f></c></ext></extLst>'),
+                sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f>A1*2</f><v>20</v>`
+                    + '<extLst xmlns:v="urn:v"><v:x><f t="array" ref="D1:E1"/></v:x></extLst></c>'
+                    + `${cell('E1', 42)}</row>`),
+            ]) {
+                const out = edit_a1(raw);
+                expect(out).toContain('<c r="E1"><v>42</v></c>');
+                // D1's own cache is still dropped.
+                expect(out).toMatch(/<c r="D1"><f>A1\*2<\/f>(<extLst|<\/c>)/);
+            }
+        });
+
+        it('still clears a real array\'s followers, with markup before its formula or a zero-padded range', () => {
+            for (const cell_markup of [
+                '<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>',
+                '<c r="D1"><f t="array" ref="D01:E01">A1*{1,2}</f><v>10</v></c>',
+                '<c r="D1" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:v" mc:Ignorable="v">'
+                    + '<v:note/><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>',
+            ]) {
+                const out = edit_a1(sheet(`<row r="1">${cell('A1', 10)}${cell_markup}<c r="E1"><v>20</v></c></row>`));
+                expect(out, cell_markup).not.toContain('<v>20</v>');
+                expect(out, cell_markup).not.toContain('<v>10</v></c>');
+            }
+        });
+
+        it('still refuses an edit inside any range a tag names', () => {
+            const raw = sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c><c r="E1"><v>20</v></c></row>`);
+            expect(() => write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 4, value: '5' }] }]))
+                .toThrow();
+        });
+    });
+
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {
         const raw = build_fixture_xlsx({
             sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
