@@ -52,7 +52,12 @@ import {
 } from './ooxml-worksheet-scan';
 import { parse_relationships, rels_path_for_part } from './ooxml-relationships';
 import { parse_workbook_xml, worksheet_part_entries_from_package } from './parse-xlsx';
-import { writable_worksheet_sheet_data, worksheet_sheet_data_element } from './xlsx-cell-write';
+import {
+    apply_utf8_splices,
+    encode_xml,
+    writable_worksheet_sheet_data,
+    worksheet_sheet_data_element,
+} from './xlsx-cell-write';
 import { a1_formula_reference_at } from './xlsx-formula';
 import { sheet_name_key } from './sheet-name-key';
 import { ZipPackage, ZipPackageError } from './zip-package';
@@ -941,7 +946,9 @@ function xml_character_data(xml: Uint8Array, from: number, to: number): string {
     while (position < to) {
         const at = index_of_bytes(xml, '<', position, to);
         const text_end = at === -1 ? to : at;
-        if (text_end > position) out += decode_xml(utf8_text(xml, position, text_end));
+        // An XML parser reads a literal CR LF, or a lone CR, as LF before it
+        // decodes entities, so only an explicit `&#13;` is a CR.
+        if (text_end > position) out += decode_xml(utf8_text(xml, position, text_end).replace(/\r\n?/g, '\n'));
         if (at === -1) break;
         let close: string;
         let content_start = -1;
@@ -959,7 +966,7 @@ function xml_character_data(xml: Uint8Array, from: number, to: number): string {
         }
         const end = index_of_bytes(xml, close, at + 2, to);
         const stop = end === -1 ? to : end;
-        if (content_start !== -1 && stop > content_start) out += utf8_text(xml, content_start, stop);
+        if (content_start !== -1 && stop > content_start) out += utf8_text(xml, content_start, stop).replace(/\r\n?/g, '\n');
         position = end === -1 ? to : end + close.length;
     }
     return out;
@@ -1507,17 +1514,30 @@ function defined_names(zip: ZipPackage): DefinedName[] {
     return raw === null ? [] : workbook_defined_names(raw);
 }
 
+/**
+ * The workbook's own SpreadsheetML `<definedName>` elements: those of the
+ * first `<definedNames>` child of `<workbook>` in SpreadsheetML's namespace.
+ * A section inside an extension or alternate content, or another
+ * vocabulary's element of the same name (kept for an `mc:Ignorable`
+ * prefix, say), is not one Excel reads as the workbook's names.
+ */
+export function workbook_defined_name_elements(raw: Uint8Array): QualifiedElementSpan[] {
+    const root = find_first_element_by_local_name(raw, 'workbook');
+    if (root === null) return [];
+    const root_open = opening_tag_text(raw, root.element);
+    const root_declarations = namespace_declarations(root_open);
+    const section = direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames'
+        && is_spreadsheetml(child_namespace(child.name, opening_tag_text(raw, child.element), root.name, root_declarations)));
+    if (section === undefined) return [];
+    const section_open = opening_tag_text(raw, section.element);
+    const section_declarations = new Map([...root_declarations, ...namespace_declarations(section_open)]);
+    return children_named(raw, section.element, 'definedName').filter((child) => is_spreadsheetml(
+        child_namespace(child.name, opening_tag_text(raw, child.element), section.name, section_declarations)));
+}
+
 /** The defined names in workbook XML, as the structural scan reads them. */
 export function workbook_defined_names(raw: Uint8Array): DefinedName[] {
-    // Only the workbook's own `<definedNames>` child: a section inside an
-    // extension or alternate content is not one the writer renders, so the
-    // backstop reads it instead.
-    const root = find_first_element_by_local_name(raw, 'workbook');
-    const section = root === null
-        ? undefined
-        : direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames');
-    if (section === undefined) return [];
-    return children_named(raw, section.element, 'definedName').flatMap((child) => {
+    return workbook_defined_name_elements(raw).flatMap((child) => {
         const open = opening_tag_text(raw, child.element);
         const name = get_attr(open, 'name');
         if (name === null) return [];
@@ -1531,6 +1551,181 @@ export function workbook_defined_names(raw: Uint8Array): DefinedName[] {
             localSheetId: get_attr(open, 'localSheetId'),
         }];
     });
+}
+
+/**
+ * The text of an element that holds only character data (entities decoded,
+ * CDATA kept, comments and processing instructions dropped), or undefined
+ * when it has an element child: its text is then not one formula.
+ */
+export function element_formula_text(xml: Uint8Array, element: Span): string | undefined {
+    if (element.inner_start === element.end) return '';
+    if (direct_child_elements(xml, element).length > 0) return undefined;
+    return xml_character_data(xml, element.inner_start, element.inner_end);
+}
+
+/** An element's character data: entities decoded, CDATA kept, markup dropped. */
+export function element_character_data(xml: Uint8Array, element: Span): string {
+    return element.inner_start === element.end ? '' : xml_character_data(xml, element.inner_start, element.inner_end);
+}
+
+/**
+ * Rewrite the workbook's defined names, as `workbook_defined_names` reads
+ * them, through `rewrite`. Returns the new part, with every byte outside a
+ * changed name's content as stored, or undefined when no name changed. A
+ * name with an element inside is left alone (`rewritable` false).
+ */
+export function rewrite_workbook_defined_names(
+    raw: Uint8Array,
+    rewrite: (name: {
+        readonly name: string;
+        readonly text: string;
+        readonly localSheetId: string | null;
+        readonly rewritable: boolean;
+    }) => string,
+): Uint8Array | undefined {
+    const splices: { start: number; end: number; text: string }[] = [];
+    for (const child of workbook_defined_name_elements(raw)) {
+        const open = opening_tag_text(raw, child.element);
+        const name = get_attr(open, 'name');
+        if (name === null || child.element.inner_start === child.element.end) continue;
+        const content = element_formula_text(raw, child.element);
+        // A name holding an element can't be rewritten; `rewrite` sees its
+        // character data, to refuse if the cut would have changed it.
+        const text = content ?? xml_character_data(raw, child.element.inner_start, child.element.inner_end);
+        if (text === '') continue;
+        const next = rewrite({ name, text, localSheetId: get_attr(open, 'localSheetId'), rewritable: content !== undefined });
+        if (content === undefined) continue;
+        if (next === text) continue;
+        splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
+    }
+    return splices.length === 0 ? undefined : apply_utf8_splices(raw, splices);
+}
+
+/**
+ * Rewrite an Excel table part's calculated-column and totals-row formulas
+ * (children of `table/tableColumns/tableColumn`, by their actual ancestry)
+ * through `rewrite`. Returns the new part, with every byte outside a changed
+ * formula as stored, or undefined when none changed; the character data of
+ * every other formula element (under a compatibility branch, say, or holding
+ * markup), which it leaves alone; and whether the part's tags failed to
+ * pair, in which case nothing was rewritten and the part's whole character
+ * data is returned as skipped.
+ *
+ * One pass pairs every tag with a stack, so no nesting can misplace a
+ * formula, and an element nested in a formula is part of that formula's
+ * text, not read again.
+ */
+export function rewrite_excel_table_formulas(
+    raw: Uint8Array,
+    rewrite: (kind: 'calculated' | 'totals', text: string) => string,
+): { readonly bytes: Uint8Array | undefined; readonly skipped: readonly string[]; readonly malformed: boolean } {
+    const ranges = ignorable_ranges(raw, 0, raw.length);
+    const stack: string[] = [];
+    const locals: string[] = [];
+    // Whether each open element is SpreadsheetML's, with the namespace
+    // bindings in scope kept as one stack per prefix: linear however deep.
+    const spreadsheet: boolean[] = [];
+    const declared: string[][] = [];
+    const bindings = new Map<string, string[]>();
+    const namespace_of = (qname: string): string | undefined => {
+        const uris = bindings.get(qname_prefix(qname));
+        return uris === undefined || uris.length === 0 ? undefined : uris[uris.length - 1];
+    };
+    let formula: { local: string; inner_start: number; depth: number; standard: boolean; markup: boolean } | undefined;
+    const splices: { start: number; end: number; text: string }[] = [];
+    const skipped: string[] = [];
+    // Unpaired tags: nothing is rewritten, and every run of text between
+    // tags stands in for a formula, so a cut that may touch any is refused.
+    const malformed = () => {
+        const texts: string[] = [];
+        let position = 0;
+        for (;;) {
+            const at = indexOf_live(raw, '<', position, ranges, raw.length);
+            const text = xml_character_data(raw, position, at === -1 ? raw.length : at);
+            if (text.trim() !== '') texts.push(text);
+            if (at === -1) break;
+            const tag_end = find_tag_end(raw, at + 1, raw.length);
+            if (tag_end === -1) break;
+            position = tag_end + 1;
+        }
+        return { bytes: undefined, skipped: texts, malformed: true } as const;
+    };
+    let position = 0;
+    while (position < raw.length) {
+        const at = indexOf_live(raw, '<', position, ranges, raw.length);
+        if (at === -1) break;
+        const first = raw[at + 1];
+        if (first === 0x21 || first === 0x3f) { // `<!`, `<?`
+            position = at + 1;
+            continue;
+        }
+        if (first === 0x2f) { // `</`
+            const tag_end = find_tag_end(raw, at + 2, raw.length);
+            if (tag_end === -1) return malformed();
+            const name = utf8_text(raw, at + 2, tag_end).trim();
+            if (stack.pop() !== name) return malformed();
+            locals.pop();
+            spreadsheet.pop();
+            for (const prefix of declared.pop()!) bindings.get(prefix)!.pop();
+            if (formula !== undefined && stack.length === formula.depth) {
+                const text = xml_character_data(raw, formula.inner_start, at);
+                if (!formula.standard || formula.markup) {
+                    if (text.trim() !== '') skipped.push(text);
+                } else if (text.trim() !== '') {
+                    const next = rewrite(formula.local === 'calculatedColumnFormula' ? 'calculated' : 'totals', text);
+                    if (next !== text) splices.push({ start: formula.inner_start, end: at, text: encode_xml(next) });
+                }
+                formula = undefined;
+            }
+            position = tag_end + 1;
+            continue;
+        }
+        let name_end = at + 1;
+        while (name_end < raw.length && !is_tag_boundary(raw[name_end])) name_end += 1;
+        const tag_end = find_tag_end(raw, name_end, raw.length);
+        if (tag_end === -1) return malformed();
+        position = tag_end + 1;
+        if (formula !== undefined) formula.markup = true;
+        if (is_self_closing(raw, at, tag_end)) continue;
+        const name = utf8_text(raw, at + 1, name_end);
+        const local = local_name(name);
+        const prefixes: string[] = [];
+        if (index_of_bytes(raw, 'xmlns', name_end, tag_end) !== -1) {
+            for (const [prefix, uri] of namespace_declarations(utf8_text(raw, at, tag_end + 1))) {
+                const uris = bindings.get(prefix) ?? [];
+                uris.push(uri ?? '');
+                bindings.set(prefix, uris);
+                prefixes.push(prefix);
+            }
+        }
+        // An unprefixed name with no default namespace reads as
+        // SpreadsheetML, as the cell writer reads an undeclared worksheet.
+        const namespace = namespace_of(name);
+        const is_spreadsheet = namespace === undefined
+            ? qname_prefix(name) === ''
+            : namespace === SPREADSHEETML_NS || namespace === STRICT_SPREADSHEETML_NS;
+        // Another vocabulary's element of the same name is not a table
+        // formula, and stays as stored.
+        if (formula === undefined && is_spreadsheet
+            && (local === 'calculatedColumnFormula' || local === 'totalsRowFormula')) {
+            formula = {
+                local,
+                inner_start: tag_end + 1,
+                depth: stack.length,
+                standard: locals.length === 3 && locals[0] === 'table'
+                    && locals[1] === 'tableColumns' && locals[2] === 'tableColumn'
+                    && spreadsheet.every(Boolean),
+                markup: false,
+            };
+        }
+        stack.push(name);
+        locals.push(local);
+        spreadsheet.push(is_spreadsheet);
+        declared.push(prefixes);
+    }
+    if (stack.length > 0) return malformed();
+    return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), skipped, malformed: false };
 }
 
 let reference_texts_checked = 0;

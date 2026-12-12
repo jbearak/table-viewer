@@ -1180,6 +1180,12 @@ function lexed_reference_at(formula: string, offset: number): LexedReference | u
     const column = reference_axis_at(formula, start, parse_a1_column_at)!;
     const row = reference_axis_at(formula, column.end, parse_a1_row_at)!;
     const first = first_corner({ row, column }, row.end);
+    if (row.end < end && formula[end] === '!' && sheet !== undefined) {
+        // `S1!A1:S1!A3`: the base grammar took the second qualifier, named
+        // like a cell, for the far corner. A qualified corner reads first.
+        const second = second_corner_at(formula, row.end + 1, 'cell');
+        if (second?.sheet !== undefined) return { kind: 'range', corners: [first, second] };
+    }
     if (row.end < end) {
         const last_column = reference_axis_at(formula, row.end + 1, parse_a1_column_at)!;
         const last_row = reference_axis_at(formula, last_column.end, parse_a1_row_at)!;
@@ -1435,7 +1441,9 @@ export function formula_reference_tokens(formula: string): FormulaReferenceLex {
             continue;
         }
         const previous = formula[index - 1];
-        if (identifier_character(previous) || previous === ']' || previous === '!') {
+        // By code point: a combining mark outside the BMP (`Cost𝆅A1`) still
+        // continues the name before it.
+        if (identifier_character(code_point_before(formula, index)) || previous === ']' || previous === '!') {
             index = span_end ?? index + 1;
             continue;
         }
@@ -1653,6 +1661,47 @@ function moved_reference_token(
  * Excel keeps the markers but changes the address so the reference continues
  * to identify the moved cells.
  */
+/** A lexed cell or range reference's text with every corner shifted. */
+function shifted_reference_text(
+    formula: string,
+    token: FormulaReferenceToken,
+    row_delta: number,
+    column_delta: number,
+): string {
+    let out = '';
+    let written = token.start;
+    for (const corner of token.corners) {
+        const column = corner.column!;
+        const row = corner.row!;
+        out += formula.slice(written, column.start)
+            + column_letters(column.value + column_delta)
+            + formula.slice(column.end, row.start)
+            + String(row.value + row_delta);
+        written = row.end;
+    }
+    return out + formula.slice(written, token.end);
+}
+
+/**
+ * The end of every range operand chained with `:` after a reference that
+ * ends at `offset`, or `offset` when none follows.
+ */
+function range_operands_end(formula: string, offset: number): number {
+    let end = offset;
+    for (let colon = range_colon_at(formula, end); colon !== undefined; colon = range_colon_at(formula, end)) {
+        const next = lexed_reference_at(formula, past_space(formula, colon + 1));
+        if (next === undefined) return end;
+        end = next.corners[next.corners.length - 1].end;
+    }
+    return end;
+}
+
+/** The end of the reference after a 3D qualifier that ends at `offset`, with its chained operands. */
+function three_d_reference_end(formula: string, offset: number): number {
+    const tail = lexed_reference_at(formula, offset);
+    return tail === undefined ? offset : range_operands_end(formula, tail.corners[tail.corners.length - 1].end);
+}
+
 function retarget_moved_a1_formula_with_map(
     formula: string,
     formula_sheet_index: number,
@@ -1660,9 +1709,9 @@ function retarget_moved_a1_formula_with_map(
     rectangles: readonly XlsxFormulaMoveRectangle[],
 ): string {
     if (rectangles.length === 0) return formula;
+    const colons = formula.includes(':');
     let out = '';
     let index = 0;
-    let bracket_depth = 0;
     while (index < formula.length) {
         const char = formula[index];
         if (char === '"') {
@@ -1682,11 +1731,17 @@ function retarget_moved_a1_formula_with_map(
             out += formula.slice(start, index);
             continue;
         }
-        if (char === '[') bracket_depth += 1;
-        if (char === ']' && bracket_depth > 0) bracket_depth -= 1;
+        if (char === '[') {
+            // A structured reference, copied whole, or another workbook's
+            // `[1]Sheet1!A1`, whose cells a cut in this one never moves.
+            const span_end = opaque_span_end_at(formula, index) ?? formula.length;
+            const end = external_reference_end_at(formula, span_end) ?? span_end;
+            out += formula.slice(index, end);
+            index = end;
+            continue;
+        }
         if (
-            bracket_depth > 0
-            || identifier_character(formula[index - 1])
+            identifier_character(code_point_before(formula, index))
             || formula[index - 1] === '!'
             || formula[index - 1] === ']'
             || formula[index - 1] === ':'
@@ -1694,6 +1749,63 @@ function retarget_moved_a1_formula_with_map(
             out += char;
             index += 1;
             continue;
+        }
+        if (colons) {
+            // A range is one reference however it is spelled (`A1:A3`,
+            // `A1 : A3`, `S!A1:S!A3`): it moves only when its whole area
+            // moved, both corners together. A 3D reference (`S1:S3!A1`, whose
+            // sheet names can look like cells) or one whose corners name two
+            // sheets (`S1:Sheet3!A1`, maybe 3D from a sheet S1) spans
+            // worksheets and never follows a cut, so it is copied whole,
+            // with any range after it. One reference is lexed at a time, so
+            // the scan stays linear however operands nest.
+            const lexed = lexed_reference_at(formula, index);
+            const three_d = lexed === undefined ? unquoted_3d_prefix_at(formula, index) : undefined;
+            if (three_d !== undefined) {
+                const end = three_d_reference_end(formula, three_d.end);
+                out += formula.slice(index, end);
+                index = end;
+                continue;
+            }
+            if (lexed !== undefined && lexed.kind !== 'cell') {
+                const corners = lexed.corners;
+                const end = corners[corners.length - 1].end;
+                const first_sheet = corners[0].sheet?.name;
+                const second_sheet = corners[1]?.sheet?.name;
+                const spans_sheets = (second_sheet !== undefined
+                    && (first_sheet === undefined || !same_sheet_name(first_sheet, second_sheet)))
+                    || first_sheet?.includes(':') === true;
+                if (formula[end] === '!' || spans_sheets || first_sheet?.includes('[') === true) {
+                    const stop = formula[end] === '!'
+                        ? three_d_reference_end(formula, end + 1)
+                        : range_operands_end(formula, end);
+                    out += formula.slice(index, stop);
+                    index = stop;
+                    continue;
+                }
+                const sheet_index = first_sheet === undefined
+                    ? formula_sheet_index
+                    : find_sheet_index(sheet_names, first_sheet);
+                // Whole rows and columns never follow a finite move.
+                const rectangle = lexed.kind !== 'range' || sheet_index < 0
+                    ? undefined
+                    : rectangles.find((move) => move.sheetIndex === sheet_index
+                        && corners.every((corner) => corner.row!.value - 1 >= move.firstRow
+                            && corner.row!.value - 1 <= move.lastRow
+                            && corner.column!.value - 1 >= move.firstColumn
+                            && corner.column!.value - 1 <= move.lastColumn));
+                // A cut onto itself leaves the range as written, case and all.
+                out += rectangle === undefined || (rectangle.rowDelta === 0 && rectangle.columnDelta === 0)
+                    ? formula.slice(index, end)
+                    : shifted_reference_text(
+                        formula,
+                        { kind: lexed.kind, start: index, end, corners },
+                        rectangle.rowDelta,
+                        rectangle.columnDelta,
+                    );
+                index = end;
+                continue;
+            }
         }
         const parsed = a1_formula_reference_at(formula, index);
         if (!parsed) {
@@ -1998,4 +2110,254 @@ export function translate_a1_formula(
         index += match[0].length;
     }
     return out;
+}
+
+/**
+ * Which references in a formula stored outside a cell follow a cut. A defined
+ * name or an Excel table's calculated column is a pattern many cells share,
+ * and a relative part of a reference names different cells for each of them,
+ * so only references that name the same cells for every user move: fully
+ * absolute ones for a name (`'absolute'`), and row-absolute ones for a
+ * calculated column (`'rows-absolute'`), whose users all sit in one column.
+ */
+export type XlsxMetadataMoveEligibility = 'absolute' | 'rows-absolute';
+
+interface MetadataMoveCandidate {
+    readonly order: number;
+    readonly rectangle: XlsxFormulaMoveRectangle;
+}
+
+/** A cut's moves, indexed once per Save for every name and table formula. */
+export interface XlsxMetadataMoveIndex {
+    readonly sheetNames: readonly string[];
+    /**
+     * Per sheet, every moved cell by `row:column`, with the gestures whose
+     * rectangle covered it in ascending order. As large as the moves.
+     */
+    readonly bySheet: ReadonlyMap<number, ReadonlyMap<string, readonly MetadataMoveCandidate[]>>;
+    /** The cell-formula retargeter over the same moves. */
+    readonly retargetCellFormula: (formula: string, formula_sheet_index: number) => string;
+}
+
+let metadata_move_lookups = 0;
+/** How many move candidates the metadata retargeter has examined, for tests. */
+export function metadata_move_lookups_for_tests(): number {
+    return metadata_move_lookups;
+}
+
+export function compile_metadata_move_index(
+    sheet_names: readonly string[],
+    cell_moves: readonly XlsxFormulaCellMove[],
+): XlsxMetadataMoveIndex {
+    const operations = new Map<number, XlsxFormulaCellMove[]>();
+    for (const move of cell_moves) {
+        const order = move.order ?? 0;
+        const operation = operations.get(order) ?? [];
+        operation.push(move);
+        operations.set(order, operation);
+    }
+    const by_sheet = new Map<number, Map<string, MetadataMoveCandidate[]>>();
+    for (const [order, operation] of [...operations.entries()].sort(([left], [right]) => left - right)) {
+        for (const rectangle of move_rectangles(operation)) {
+            let cells = by_sheet.get(rectangle.sheetIndex);
+            if (cells === undefined) {
+                cells = new Map();
+                by_sheet.set(rectangle.sheetIndex, cells);
+            }
+            // A rectangle covers exactly the cells its gesture moved.
+            for (let row = rectangle.firstRow; row <= rectangle.lastRow; row += 1) {
+                for (let column = rectangle.firstColumn; column <= rectangle.lastColumn; column += 1) {
+                    const key = `${row}:${column}`;
+                    const list = cells.get(key) ?? [];
+                    list.push({ order, rectangle });
+                    cells.set(key, list);
+                }
+            }
+        }
+    }
+    const retarget = compile_a1_formula_move_retargeter(sheet_names, cell_moves);
+    return {
+        sheetNames: sheet_names,
+        bySheet: by_sheet,
+        retargetCellFormula: (formula, formula_sheet_index) => retarget(formula, formula_sheet_index),
+    };
+}
+
+interface MetadataBounds {
+    readonly firstRow: number;
+    readonly lastRow: number;
+    readonly firstColumn: number;
+    readonly lastColumn: number;
+}
+
+/**
+ * Where a cut sends an area: the total row and column shift after every
+ * gesture, in order, that moved the whole area. Undefined when none did.
+ * Each step looks up only the gestures that moved the area's first cell.
+ */
+function metadata_area_shift(
+    cells: ReadonlyMap<string, readonly MetadataMoveCandidate[]>,
+    bounds: MetadataBounds,
+): { readonly rowDelta: number; readonly columnDelta: number } | undefined {
+    let current = bounds;
+    let after = Number.NEGATIVE_INFINITY;
+    for (;;) {
+        let next: MetadataMoveCandidate | undefined;
+        const candidates = cells.get(`${current.firstRow}:${current.firstColumn}`) ?? [];
+        // The first gesture after the last one applied, by binary search:
+        // cuts back and forth through one cell would otherwise rescan them all.
+        let low = 0;
+        for (let high = candidates.length; low < high;) {
+            const middle = (low + high) >>> 1;
+            if (candidates[middle].order <= after) low = middle + 1;
+            else high = middle;
+        }
+        for (let position = low; position < candidates.length; position += 1) {
+            const candidate = candidates[position];
+            metadata_move_lookups += 1;
+            const area = candidate.rectangle;
+            if (current.lastRow <= area.lastRow && current.lastColumn <= area.lastColumn) {
+                next = candidate;
+                break;
+            }
+        }
+        if (next === undefined) break;
+        const { rowDelta, columnDelta } = next.rectangle;
+        current = {
+            firstRow: current.firstRow + rowDelta,
+            lastRow: current.lastRow + rowDelta,
+            firstColumn: current.firstColumn + columnDelta,
+            lastColumn: current.lastColumn + columnDelta,
+        };
+        after = next.order;
+    }
+    // Cut away and back again, or onto itself, the area is where it was.
+    const row_delta = current.firstRow - bounds.firstRow;
+    const column_delta = current.firstColumn - bounds.firstColumn;
+    return row_delta === 0 && column_delta === 0 ? undefined : { rowDelta: row_delta, columnDelta: column_delta };
+}
+
+/** Excel's limit on nested levels in one formula. */
+const MAX_EXCEL_NESTING = 64;
+
+/** Whether parentheses outside strings, quoted names and brackets nest deeper than `limit`. */
+function parenthesis_depth_exceeds(formula: string, limit: number): boolean {
+    let depth = 0;
+    for (let index = 0; index < formula.length;) {
+        const char = formula[index];
+        // Strings, quoted names and bracketed spans, as the lexer skips them.
+        if (char === '"' || char === "'" || char === '[') {
+            index = opaque_span_end_at(formula, index) ?? formula.length;
+            continue;
+        }
+        if (char === '(' && ++depth > limit) return true;
+        if (char === ')' && depth > 0) depth -= 1;
+        index += 1;
+    }
+    return false;
+}
+
+/**
+ * Retarget a defined name, or an Excel table's calculated column formula,
+ * after a cut, and return the very same string when nothing moved.
+ *
+ * The formula is lexed once, and only whole reference tokens move, by
+ * changing only their coordinate characters, so `$` markers, sheet
+ * qualifiers and spacing stay as written. Strings, structured references and
+ * other workbooks' references are never touched. A token moves when a
+ * gesture moved its whole area, and it is eligible (see
+ * `XlsxMetadataMoveEligibility`).
+ *
+ * `on_stranded` is called when the formula reads moved cells in a way this
+ * can't follow: a name's relative or mixed reference to them, or a spelling
+ * the lexer reports as an issue (`A1 : A3`, `A1:Other!B2`, 3D) that a cell's
+ * formula would have changed. Leaving those would point the formula at the
+ * emptied cells.
+ *
+ * `formula_sheet_index` resolves unqualified references; -1 leaves them.
+ * `pattern_rows`, for a calculated column, is how many data rows share the
+ * formula, which is written for the first of them: a reference with a
+ * relative row then moves only when one gesture moved every data row's copy
+ * of it together, as when the whole input column was cut; otherwise each
+ * cell's own formula follows its cut and the pattern stays. Were the formula
+ * written for some other row, only which cuts move it would differ: a cut
+ * that moves every row moves the pattern the same way, and anything else
+ * leaves it as written.
+ */
+export function retarget_moved_metadata_formula(
+    formula: string,
+    formula_sheet_index: number,
+    index: XlsxMetadataMoveIndex,
+    eligibility: XlsxMetadataMoveEligibility,
+    options: { readonly patternRows?: number; readonly onStranded?: () => void } = {},
+): string {
+    if (index.bySheet.size === 0) return formula;
+    // Excel nests formulas at most 64 levels deep. Past that, lexing range
+    // operands costs time quadratic in the depth, so such a formula is only
+    // checked: refused if a cell's formula would change, as before.
+    if (parenthesis_depth_exceeds(formula, MAX_EXCEL_NESTING)) {
+        if (index.retargetCellFormula(formula, formula_sheet_index) !== formula) options.onStranded?.();
+        return formula;
+    }
+    const { references, issues } = formula_reference_tokens(formula);
+    // Issues can nest or overlap (`((C1):D1):D1`): their union is checked,
+    // each stretch once.
+    const spans: { start: number; end: number }[] = [];
+    for (const issue of [...issues].sort((left, right) => left.start - right.start)) {
+        const last = spans[spans.length - 1];
+        if (last !== undefined && issue.start < last.end) last.end = Math.max(last.end, issue.end);
+        else spans.push({ start: issue.start, end: issue.end });
+    }
+    for (const span of spans) {
+        const text = formula.slice(span.start, span.end);
+        if (index.retargetCellFormula(text, formula_sheet_index) !== text) options.onStranded?.();
+    }
+    let out = '';
+    let written = 0;
+    for (const token of references) {
+        if (token.kind !== 'cell' && token.kind !== 'range') continue;
+        const sheet_index = token.sheetName === undefined
+            ? formula_sheet_index
+            : find_sheet_index(index.sheetNames, token.sheetName);
+        const cells = sheet_index < 0 ? undefined : index.bySheet.get(sheet_index);
+        if (cells === undefined) continue;
+        const corners = token.corners;
+        if (corners.some((corner) => corner.row === undefined || corner.column === undefined)) continue;
+        const rows_absolute = corners.every((corner) => corner.row!.absolute);
+        const columns_absolute = corners.every((corner) => corner.column!.absolute);
+        // A calculated column's relative rows name a different row for each
+        // data row: the box their copies cover together must move whole.
+        const pattern = eligibility === 'rows-absolute' && !rows_absolute;
+        const pattern_rows = options.patternRows ?? 0;
+        const columns = corners.map((corner) => corner.column!.value - 1);
+        const bounds = (stretch: number): MetadataBounds => {
+            const rows = corners.flatMap((corner) => corner.row!.absolute
+                ? [corner.row!.value - 1]
+                : [corner.row!.value - 1, corner.row!.value - 1 + stretch]);
+            return {
+                firstRow: Math.min(...rows),
+                lastRow: Math.max(...rows),
+                firstColumn: Math.min(...columns),
+                lastColumn: Math.max(...columns),
+            };
+        };
+        if (eligibility === 'absolute' && !(rows_absolute && columns_absolute)) {
+            if (metadata_area_shift(cells, bounds(0)) !== undefined) options.onStranded?.();
+            continue;
+        }
+        if (pattern && pattern_rows < 1) {
+            // How many rows share the pattern is unknown: one that the cut
+            // would reach can't be followed.
+            if (options.patternRows === undefined && metadata_area_shift(cells, bounds(0)) !== undefined) {
+                options.onStranded?.();
+            }
+            continue;
+        }
+        const shift = metadata_area_shift(cells, bounds(pattern ? pattern_rows - 1 : 0));
+        if (shift === undefined) continue;
+        out += formula.slice(written, token.start)
+            + shifted_reference_text(formula, token, shift.rowDelta, shift.columnDelta);
+        written = token.end;
+    }
+    return written === 0 ? formula : out + formula.slice(written);
 }

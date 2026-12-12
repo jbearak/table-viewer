@@ -2209,6 +2209,74 @@ export function worksheet_formula_dependencies(
 }
 
 /**
+ * Formula text as an XML parser reads it, in one pass: a CDATA section's
+ * content is kept and a comment dropped (an unclosed one to the end).
+ */
+function formula_character_data(text: string): string {
+    let out = '';
+    let at = 0;
+    while (at < text.length) {
+        const cdata = text.indexOf('<![CDATA[', at);
+        const comment = text.indexOf('<!--', at);
+        const next = cdata === -1 ? comment : comment === -1 ? cdata : Math.min(cdata, comment);
+        if (next === -1) break;
+        out += text.slice(at, next);
+        if (next === cdata) {
+            const end = text.indexOf(']]>', next + 9);
+            out += text.slice(next + 9, end === -1 ? text.length : end);
+            at = end === -1 ? text.length : end + 3;
+        } else {
+            const end = text.indexOf('-->', next + 4);
+            at = end === -1 ? text.length : end + 3;
+        }
+    }
+    return out + text.slice(Math.min(at, text.length));
+}
+
+/**
+ * Every formula cell of a worksheet with the formula text it computes: a
+ * shared formula's followers get their master's text, which names the same
+ * defined names. An array formula carries the range it fills; a formula
+ * with no text to read has ''.
+ */
+export function worksheet_formula_cell_texts(
+    xml: Uint8Array,
+    sheet_index: number,
+    sheet_names: readonly string[],
+    formula_budget: WorkbookBudget = create_workbook_budget(),
+): { readonly row: number; readonly col: number; readonly text: string; readonly arrayRef?: string }[] {
+    const sheet_data = scan_worksheet_structure(xml).sheet_data;
+    if (!sheet_data) return [];
+    const { formulas } = worksheet_formula_state(
+        xml,
+        sheet_data,
+        sheet_names[sheet_index],
+        sheet_index,
+        sheet_names,
+        formula_budget,
+    );
+    const masters = new Map<string, string>();
+    for (const formula of formulas) {
+        if (formula.type === 'shared' && formula.sharedIndex !== null && formula.text !== '') {
+            masters.set(formula.sharedIndex, formula.text);
+        }
+    }
+    return formulas.flatMap((formula) => {
+        const stored = formula.text !== ''
+            ? formula.text
+            : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
+        const text = stored?.includes('<!') === true ? formula_character_data(stored) : stored;
+        // A formula with no text of its own and no master (a data table, say)
+        // is still a formula cell, with a cache, so it is listed with ''.
+        // CDATA and comments are read as an XML parser reads them, so the
+        // names a formula uses are found however it is spelled.
+        return formula.type === 'array' && formula.reference !== null
+            ? [{ row: formula.row, col: formula.col, text: text ?? '', arrayRef: formula.reference }]
+            : [{ row: formula.row, col: formula.col, text: text ?? '' }];
+    });
+}
+
+/**
  * Materialize ordinary cell edits for formulas that must follow moved cells.
  * Formula cells inside the moved source range are content of the move and keep
  * their own formula text; explicit user edits likewise win over derived edits.

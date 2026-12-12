@@ -595,42 +595,219 @@ describe('parts not encoded as UTF-8', () => {
         expect(write).toThrow(/xl\/worksheets\/sheet1\.xml is not valid UTF-8/);
     });
 
-    it('checks a cut against defined names as a row insert in the same save shifts them', () => {
+    it('moves defined names with a cut after a row insert in the same save shifts them', () => {
         // `Here` names A2. A row inserted above it moves the name to A3,
         // and cut coordinates are post-insert ones.
+        const write = (definedNames: string, source_row: number, workbook_comment = ''): Uint8Array => {
+            const raw = build_fixture_xlsx({
+                sheets: [{ name: 'S', body: `<sheetData>${ROWS}</sheetData>` }],
+                definedNames,
+            });
+            const patched = workbook_comment === '' ? raw : (() => {
+                const file = CFB.read(raw, { type: 'buffer' });
+                const entry = CFB.find(file, '/xl/workbook.xml')!;
+                const text = Buffer.from(entry.content as Uint8Array);
+                const at = text.indexOf('<bookViews>');
+                entry.content = Buffer.concat([text.subarray(0, at), Buffer.from(workbook_comment, 'latin1'), text.subarray(at)]);
+                entry.size = entry.content.length;
+                const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true });
+                return written instanceof Uint8Array ? written : new Uint8Array(written as ArrayBufferLike);
+            })();
+            const inserted = insert_rows(source_row_layout(1, 1), { kind: 'source', sourceRow: 1 } as never, 'before', ['p1' as never]);
+            if (!inserted.ok) throw new Error('layout');
+            return write_xlsx_workbook_cell_edits(patched, [{
+                sheetIndex: 0,
+                edits: [
+                    { row: source_row, col: 0, value: '' },
+                    { row: source_row, col: 2, value: '2', movedFrom: { row: source_row, col: 0 } },
+                ],
+            }], {
+                structure: {
+                    anchors: [{
+                        target: { sheetIndex: 0, sheetName: 'S' } as never,
+                        name: 'S',
+                        bodyStart: 1,
+                        sourceRowCount: 2,
+                        sourceColumnCount: 2,
+                        changes: { appendedRows: [], tailRemovals: [], rowLayout: inserted.layout } as never,
+                    }],
+                    worksheets: [{
+                        sheetIndex: 0,
+                        layout: { bodyStart: 1, rowLayout: inserted.layout, columnLayout: source_column_layout(2) },
+                        insertedRowFormats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
+                        appendedRowFormats: [],
+                        insertedColumnFormats: new Map(),
+                    }],
+                },
+            });
+        };
+        const here = '<definedName name="Here">S!$A$2</definedName>';
+        expect(part_text(write(here, 1), '/xl/workbook.xml')).toContain('<definedName name="Here">S!$A$3</definedName>');
+        expect(part_text(write(here, 2), '/xl/workbook.xml')).toContain('<definedName name="Here">S!$C$3</definedName>');
+        // The insert reads a name's character data as the cut does: a
+        // comment is dropped, CDATA shifts, and `&amp;` stays one character.
+        expect(part_text(write('<definedName name="Here">S!$A$2<!-- c --></definedName>', 2), '/xl/workbook.xml'))
+            .toContain('<definedName name="Here">S!$C$3</definedName>');
+        expect(part_text(write('<definedName name="Here"><![CDATA[S!$A$2]]></definedName>', 2), '/xl/workbook.xml'))
+            .toContain('<definedName name="Here">S!$C$3</definedName>');
+        expect(part_text(write('<definedName name="Here">S!$A$2&amp;"&amp;"</definedName>', 2), '/xl/workbook.xml'))
+            .toContain('<definedName name="Here">S!$C$3&amp;"&amp;"</definedName>');
+        // A name holding markup can't be rewritten: the insert that would
+        // shift it is refused rather than leaving it on the new row.
+        expect(() => write('<definedName name="Here">S!$A$2<x/></definedName>', 1))
+            .toThrow(/Can't save these row and column changes/);
+        // A byte that is not UTF-8 elsewhere in the workbook part refuses
+        // the rewrite, even though the insert decoded the part first.
+        expect(() => write(here, 2, '<!-- caf\xe9 -->')).toThrow(/xl\/workbook\.xml is not valid UTF-8/);
+    });
+
+    it('drops cached results that read a defined name a cut moved', () => {
+        // NamedTotal = S!$A$1 + SUM(S!$B$1:$B$2): cutting A1 (10) onto the
+        // empty B1 moves the name to S!$B$1, which it now counts twice.
         const raw = build_fixture_xlsx({
-            sheets: [{ name: 'S', body: `<sheetData>${ROWS}</sheetData>` }],
-            definedNames: '<definedName name="Here">S!$A$2</definedName>',
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + `${cell('A1', { f: 'NamedTotal*2', v: 20 })}${cell('B1', { f: 'A1+1', v: 21 })}${cell('C1', { f: '1+1', v: 2 })}`
+                    + `${cell('D1', { f: 'Via', v: 10 })}${cell('E1', { f: 'INDIRECT("NamedTotal")', v: 10 })}`
+                    + `${cell('G1', { f: 'Text', v: 10 })}`
+                    + '<c r="H1"><f><![CDATA[NamedTotal*3]]></f><v>30</v></c><c r="I1"><f>Named<!-- x -->Total*4</f><v>40</v></c>'
+                    + '</row></sheetData>' },
+            ],
+            definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>'
+                + '<definedName name="Via">NamedTotal</definedName>'
+                + '<definedName name="Text">INDIRECT("NamedTotal")</definedName>',
         });
-        const inserted = insert_rows(source_row_layout(1, 1), { kind: 'source', sourceRow: 1 } as never, 'before', ['p1' as never]);
-        if (!inserted.ok) throw new Error('layout');
-        const write = (source_row: number): Uint8Array => write_xlsx_workbook_cell_edits(raw, [{
+        const out = write_xlsx_workbook_cell_edits(raw, [{
             sheetIndex: 0,
             edits: [
-                { row: source_row, col: 0, value: '' },
-                { row: source_row, col: 2, value: '2', movedFrom: { row: source_row, col: 0 } },
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
             ],
-        }], {
-            structure: {
-                anchors: [{
-                    target: { sheetIndex: 0, sheetName: 'S' } as never,
-                    name: 'S',
-                    bodyStart: 1,
-                    sourceRowCount: 2,
-                    sourceColumnCount: 2,
-                    changes: { appendedRows: [], tailRemovals: [], rowLayout: inserted.layout } as never,
-                }],
-                worksheets: [{
-                    sheetIndex: 0,
-                    layout: { bodyStart: 1, rowLayout: inserted.layout, columnLayout: source_column_layout(2) },
-                    insertedRowFormats: new Map([['p1' as never, { cellStyleIndexes: [null, null] }]]),
-                    appendedRowFormats: [],
-                    insertedColumnFormats: new Map(),
-                }],
-            },
+        }]);
+        expect(part_text(out, '/xl/workbook.xml')).toContain('<definedName name="NamedTotal">S!$B$1+SUM(S!$B$1:$B$2)</definedName>');
+        const t = part_text(out, '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="A1"><f>NamedTotal*2</f></c>');
+        expect(t).toContain('<c r="B1"><f>A1+1</f></c>');
+        expect(t).toContain('<c r="D1"><f>Via</f></c>');
+        expect(t).toContain('<c r="E1"><f>INDIRECT("NamedTotal")</f></c>');
+        expect(t).toContain('<c r="G1"><f>Text</f></c>');
+        expect(t).not.toContain('<v>30</v>');
+        expect(t).not.toContain('<v>40</v>');
+        expect(t).toContain('<c r="C1"><f>1+1</f><v>2</v></c>');
+    });
+
+    it('drops caches that read a moved name through an alias chain or an array formula', () => {
+        // Alias_N reads Alias_(N-1), stored in reverse; only Alias_1 moves.
+        const aliases = Array.from({ length: 2_000 }, (_, index) => 2_000 - index).map((number) => number === 1
+            ? '<definedName name="Alias_1">S!$A$1</definedName>'
+            : `<definedName name="Alias_${number}">Alias_${number - 1}</definedName>`).join('');
+        const raw = build_fixture_xlsx({
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + `${cell('A1', { f: 'Alias_2000', v: 10 })}`
+                    + '<c r="C1"><f t="array" ref="C1:D1">Alias_1*{1,2}</f><v>10</v></c><c r="D1"><v>20</v></c>'
+                    + `${cell('E1', { f: 'D1+1', v: 21 })}${cell('F1', { f: '1+1', v: 2 })}</row></sheetData>` },
+            ],
+            definedNames: aliases,
         });
-        expect(part_text(write(1), '/xl/workbook.xml')).toContain('<definedName name="Here">S!$A$3</definedName>');
-        expect(() => write(2)).toThrow(/defined name "Here" refers to cells it moves/);
+        const t = part_text(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="A1"><f>Alias_2000</f></c>');
+        expect(t).toContain('<c r="E1"><f>D1+1</f></c>');
+        expect(t).toContain('<c r="F1"><f>1+1</f><v>2</v></c>');
+    });
+
+    it('drops caches past an array formula that reads a moved name, through chained arrays', () => {
+        const raw = build_fixture_xlsx({
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + `${cell('A1', { f: 'NamedTotal', v: 10 })}`
+                    + '<c r="B1"><f t="array" ref="B1:C1">A1*{1,2}</f><v>10</v></c><c r="C1"><v>20</v></c>'
+                    + '<c r="D1"><f t="array" ref="D1:E1">C1*{1,1}</f><v>20</v></c><c r="E1"><v>20</v></c>'
+                    + `${cell('F1', { f: 'E1+1', v: 21 })}${cell('G1', { f: '1+1', v: 2 })}</row></sheetData>` },
+            ],
+            definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>',
+        });
+        const t = part_text(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="F1"><f>E1+1</f></c>');
+        expect(t).toContain('<c r="G1"><f>1+1</f><v>2</v></c>');
+    });
+
+    it('drops every formula cache when an array that reads a moved name is too large to follow', () => {
+        const raw = build_fixture_xlsx({
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + '<c r="A1"><f t="array" ref="A1:XFD100">NamedTotal*1</f><v>10</v></c>'
+                    + `</row><row r="200">${cell('A200', { f: 'B50+1', v: 11 })}${cell('B200', { f: '1+1', v: 2 })}`
+                    + '<c r="C200"><f t="dataTable" ref="C200:C201" dt2D="0" dtr="0" r1="A1"/><v>5</v></c></row></sheetData>' },
+            ],
+            definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>',
+        });
+        const t = part_text(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="A200"><f>B50+1</f></c>');
+        expect(t).toContain('<c r="B200"><f>1+1</f></c>');
+        expect(t).not.toContain('<v>5</v>');
+    });
+
+    it('saves an unrelated cut in linear time past names nested beyond Excel\'s limit', () => {
+        const nested = (depth: number) => {
+            let text = 'S!$D$1';
+            for (let level = 0; level < depth; level += 1) text = `(${text}:S!$D$1)`;
+            return text;
+        };
+        const time = (depth: number) => {
+            const raw = build_fixture_xlsx({
+                sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` }],
+                definedNames: Array.from({ length: 10 }, (_, index) => `<definedName name="N${index}">${nested(depth)}</definedName>`).join(''),
+            });
+            const started = performance.now();
+            write_xlsx_workbook_cell_edits(raw, [{
+                sheetIndex: 0,
+                edits: [{ row: 0, col: 0, value: '' }, { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } }],
+            }]);
+            return performance.now() - started;
+        };
+        time(400);
+        expect(time(800)).toBeLessThan(250);
+        // Brackets don't count as nesting, nor hide it.
+        const bracketed = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` }],
+            definedNames: `<definedName name="Cols">${'T[a(b]+'.repeat(70)}S!$A$1</definedName>`,
+        });
+        expect(part_text(write_xlsx_workbook_cell_edits(bracketed, [{
+            sheetIndex: 0,
+            edits: [{ row: 0, col: 0, value: '' }, { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } }],
+        }]), '/xl/workbook.xml')).toContain(`${'T[a(b]+'.repeat(70)}S!$B$1`);
+        // Past the limit, a name the cut would change is refused, as before.
+        const deep = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` }],
+            definedNames: `<definedName name="Deep">${'('.repeat(70)}S!$A$1${')'.repeat(70)}</definedName>`,
+        });
+        expect(() => write_xlsx_workbook_cell_edits(deep, [{
+            sheetIndex: 0,
+            edits: [{ row: 0, col: 0, value: '' }, { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } }],
+        }])).toThrow(/defined name "Deep" refers to cells it moves/);
     });
 
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {

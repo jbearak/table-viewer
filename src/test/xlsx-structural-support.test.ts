@@ -14,6 +14,8 @@ import {
     type WorksheetStructuralSupport,
     type XlsxStructuralSupportOptions,
     formula_targets,
+    rewrite_excel_table_formulas,
+    workbook_defined_names,
 } from '../xlsx-structural-support';
 
 const MAIN_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
@@ -1253,5 +1255,98 @@ describe('formula_targets', () => {
         expect([...targets.sheets].sort()).toEqual(['übersicht', '𠀋表'].sort());
         expect(targets.unqualified).toBe(false);
         expect([...formula_targets('=𠀋量*2').identifiers]).toEqual(['𠀋量']);
+    });
+});
+
+describe('rewrite_excel_table_formulas', () => {
+    const MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const run = (xml: string) => {
+        const seen: string[] = [];
+        const result = rewrite_excel_table_formulas(Buffer.from(xml, 'utf8'), (kind, text) => {
+            seen.push(`${kind}:${text}`);
+            return text.replace('A1', 'Z9');
+        });
+        return {
+            seen,
+            skipped: result.skipped,
+            malformed: result.malformed,
+            out: result.bytes === undefined ? undefined : Buffer.from(result.bytes).toString('utf8'),
+        };
+    };
+    const table = (columns: string, prefix = '') => {
+        const p = prefix === '' ? '' : `${prefix}:`;
+        return `<?xml version="1.0"?><!-- <x> --><${p}table xmlns${prefix === '' ? '' : `:${prefix}`}="${MAIN}" ref="A1:B3" note="a>b/c">`
+            + `<${p}tableColumns count="1"><${p}tableColumn id="1" name="n">${columns}</${p}tableColumn></${p}tableColumns></${p}table>`;
+    };
+
+    it('rewrites column formulas by their ancestry, under any prefix and spacing', () => {
+        expect(run(table('<calculatedColumnFormula >A1*2</calculatedColumnFormula\n>'))).toMatchObject({
+            seen: ['calculated:A1*2'], skipped: [], malformed: false,
+        });
+        const prefixed = run(table('<x:totalsRowFormula>SUM(A1)</x:totalsRowFormula>', 'x'));
+        expect(prefixed.seen).toEqual(['totals:SUM(A1)']);
+        expect(prefixed.out).toContain('<x:totalsRowFormula>SUM(Z9)</x:totalsRowFormula>');
+        // CDATA holding a closing tag is text; a self-closing formula is empty.
+        expect(run(table('<calculatedColumnFormula><![CDATA[A1&"</tableColumn>"]]></calculatedColumnFormula><totalsRowFormula/>')).seen)
+            .toEqual(['calculated:A1&"</tableColumn>"']);
+    });
+
+    it('leaves another vocabulary\'s element of the same name alone', () => {
+        expect(run(table('<v:calculatedColumnFormula xmlns:v="urn:vendor">A1</v:calculatedColumnFormula>')))
+            .toMatchObject({ seen: [], skipped: [], out: undefined });
+        expect(run(table('<calculatedColumnFormula xmlns="urn:vendor">A1</calculatedColumnFormula>')))
+            .toMatchObject({ seen: [], skipped: [], out: undefined });
+        // A foreign wrapper makes a SpreadsheetML formula inside it skipped.
+        expect(run(table('<v:wrap xmlns:v="urn:vendor"><calculatedColumnFormula>A1</calculatedColumnFormula></v:wrap>')))
+            .toMatchObject({ seen: [], skipped: ['A1'] });
+        // The binding ends with the element that declared it.
+        expect(run(table('<v:x xmlns:v="urn:vendor"/><v:y xmlns:v="' + MAIN + '"></v:y><calculatedColumnFormula>A1</calculatedColumnFormula>')).seen)
+            .toEqual(['calculated:A1']);
+    });
+
+    it('leaves formulas with markup or elsewhere as skipped text', () => {
+        expect(run(table('<calculatedColumnFormula>A1<x/></calculatedColumnFormula>'))).toMatchObject({ seen: [], skipped: ['A1'] });
+        expect(run(table('<calculatedColumnFormula>B2<calculatedColumnFormula>B2</calculatedColumnFormula></calculatedColumnFormula>')))
+            .toMatchObject({ seen: [], skipped: ['B2B2'] });
+        expect(run(table('<mc:Fallback xmlns:mc="m"><totalsRowFormula>A1</totalsRowFormula></mc:Fallback>')))
+            .toMatchObject({ seen: [], skipped: ['A1'] });
+    });
+
+    it('reads unpaired tags as malformed, with the whole text skipped', () => {
+        for (const xml of [
+            table('<calculatedColumnFormula>A1</totalsRowFormula>'),
+            table('<x:calculatedColumnFormula>A1</x:calculatedColumnFormula>', 'x').replace('</x:table>', ''),
+            `${table('')}<`,
+        ]) {
+            const result = run(xml);
+            expect(result.malformed, xml).toBe(true);
+            expect(result.out).toBeUndefined();
+        }
+        expect(run(table('<x:calculatedColumnFormula>$F$1</x:calculatedColumnFormula>', 'x').replace('</x:table>', '')).skipped)
+            .toContain('$F$1');
+        // Each run of text stands alone: `$A$1` and `2` never read as `$A$12`.
+        expect(run(table('<calculatedColumnFormula>$A$1</calculatedColumnFormula><totalsRowFormula>2</totalsRowFormula></x>')).skipped)
+            .toEqual(['$A$1', '2']);
+    });
+});
+
+describe('workbook defined names by namespace', () => {
+    const TRANSITIONAL = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const STRICT = 'http://purl.oclc.org/ooxml/spreadsheetml/main';
+    const names = (xml: string) => workbook_defined_names(Buffer.from(xml, 'utf8')).map((name) => `${name.name}=${name.text}`);
+    it('reads the workbook\'s own names under any spelling of SpreadsheetML', () => {
+        for (const [xml, expected] of [
+            [`<workbook xmlns="${TRANSITIONAL}"><definedNames><definedName name="A">S!$A$1</definedName></definedNames></workbook>`, ['A=S!$A$1']],
+            [`<x:workbook xmlns:x="${TRANSITIONAL}"><x:definedNames><x:definedName name="A">S!$A$1</x:definedName></x:definedNames></x:workbook>`, ['A=S!$A$1']],
+            [`<workbook xmlns="${STRICT}"><definedNames><definedName name="A">S!$A$1</definedName></definedNames></workbook>`, ['A=S!$A$1']],
+            [`<x:workbook xmlns:x="urn:other"><definedNames xmlns="${TRANSITIONAL}"><definedName name="A">S!$A$1</definedName></definedNames></x:workbook>`, ['A=S!$A$1']],
+            ['<workbook><definedNames><definedName name="A">S!$A$1</definedName></definedNames></workbook>', ['A=S!$A$1']],
+            // Unprefixed children of a prefixed section are in no namespace.
+            [`<x:workbook xmlns:x="${TRANSITIONAL}"><x:definedNames><definedName name="A">S!$A$1</definedName></x:definedNames></x:workbook>`, []],
+            [`<workbook xmlns="${TRANSITIONAL}" xmlns:v="urn:v"><v:definedNames><v:definedName name="V">S!$A$1</v:definedName></v:definedNames>`
+                + '<definedNames><definedName name="A">S!$A$2</definedName></definedNames></workbook>', ['A=S!$A$2']],
+        ] as const) {
+            expect(names(xml), xml).toEqual(expected);
+        }
     });
 });

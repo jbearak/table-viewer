@@ -73,7 +73,14 @@ import { sheet_name_key } from '../sheet-name-key';
 import { charge_shared_formula_expansion } from '../shared-formula-budget';
 import { create_workbook_budget, MAX_XLSX_FORMULA_CHARACTERS } from '../spreadsheet-safety';
 import type { XlsxFormulaCacheAddress } from '../xlsx-package';
-import { formula_targets, type FormulaTargets, type StructuralFormulaLocation } from '../xlsx-structural-support';
+import {
+    element_character_data,
+    element_formula_text,
+    formula_targets,
+    workbook_defined_name_elements,
+    type FormulaTargets,
+    type StructuralFormulaLocation,
+} from '../xlsx-structural-support';
 import { worksheet_cell_set_map, type WorksheetRestructureResult } from './worksheet-structure';
 
 /** Unsharing may write at most this many follower formulas per save. */
@@ -867,15 +874,20 @@ class Stage {
         const xml = this.request.workbook_xml;
         const root = find_first_element_by_local_name(xml, 'workbook');
         if (root === null) throw new Error('Workbook has no workbook element');
-        const section = children(xml, root.element, 'definedNames')[0];
-        if (section === undefined) return { names: [] };
+        // The names Save's other readers and writers take as the workbook's.
+        const elements = workbook_defined_name_elements(xml);
+        if (elements.length === 0) return { names: [] };
         const sheets = parse_workbook_xml(utf8_text(xml)).sheets;
         const names: { name: string; text: string }[] = [];
         const splices: Splice[] = [];
-        for (const child of children(xml, section.element, 'definedName')) {
+        for (const child of elements) {
             const open = opening_tag_text(xml, child.element);
             const name = get_attr(open, 'name') ?? '';
-            const text = element_inner(xml, child.element);
+            // Character data only, as Save's other readers take it: comments
+            // dropped, CDATA kept. A name holding an element can't be
+            // rewritten, so the change is refused if it would move it.
+            const content = element_formula_text(xml, child.element);
+            const text = content ?? element_character_data(xml, child.element);
             names.push({ name, text });
             if (!this.any_live_change || text === '') continue;
             const local = get_attr(open, 'localSheetId');
@@ -903,6 +915,10 @@ class Stage {
                 continue;
             }
             if (result.text === `=${text}`) continue;
+            if (content === undefined) {
+                this.refuse('unrenderable-formula', local_index < 0 ? undefined : local_index, location);
+                continue;
+            }
             if (rendered_formula_too_long(result.text)) {
                 this.refuse('formula-too-long', local_index < 0 ? undefined : local_index, location);
                 continue;
