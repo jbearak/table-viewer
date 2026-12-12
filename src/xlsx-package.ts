@@ -25,6 +25,9 @@ import {
 import {
     all_workbook_formula_cells_impact,
     compile_workbook_formula_graph,
+    workbook_impact_with_cells,
+    type WorkbookCellAddress,
+    type WorkbookFormulaImpact,
     type WorkbookFormulaPlan,
     type FormulaDependencySheet,
 } from './formula-dependencies';
@@ -156,13 +159,7 @@ function read_part_text(zip: ZipPackage, path: string): string | null {
     }
 }
 
-/**
- * Refuse to rewrite a part that is not UTF-8. Every edit here splices UTF-8
- * text, so under `encoding="ISO-8859-1"` it came out as mojibake, and a part
- * read as UTF-8 to be re-serialized turned an untouched `café` into `caf�`.
- * A byte-order mark or a declaration naming any other encoding refuses.
- */
-function assert_utf8_part(bytes: Uint8Array, path: string): void {
+function part_encoding(bytes: Uint8Array, path: string): string {
     const { encoding, bom } = xml_byte_encoding(bytes);
     let declared: string | undefined = encoding === 'utf-8' ? undefined : encoding;
     if (declared === undefined && /^<\?xml[ \t\r\n]/.test(utf8_text(bytes, bom, Math.min(bytes.length, bom + 6)))) {
@@ -177,7 +174,29 @@ function assert_utf8_part(bytes: Uint8Array, path: string): void {
         declared = /\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(utf8_text(bytes, bom, end))
             ?.slice(1).find((value) => value !== undefined);
     }
-    if (declared === undefined || declared.toLowerCase() === 'utf-8') return;
+    return declared ?? 'utf-8';
+}
+
+// These declarations allow byte scans for XML delimiters. Stateful or
+// unknown encodings cannot be edited reliably even by deleting byte ranges.
+function can_remove_cache_bytes(declared: string): boolean {
+    try {
+        const encoding = new TextDecoder(declared).encoding;
+        return !encoding.startsWith('utf-16') && encoding !== 'iso-2022-jp';
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Refuse to rewrite a part that is not UTF-8. Every edit here splices UTF-8
+ * text, so under `encoding="ISO-8859-1"` it came out as mojibake, and a part
+ * read as UTF-8 to be re-serialized turned an untouched `café` into `caf�`.
+ * A byte-order mark or a declaration naming any other encoding refuses.
+ */
+function assert_utf8_part(bytes: Uint8Array, path: string): void {
+    const declared = part_encoding(bytes, path);
+    if (declared.toLowerCase() === 'utf-8') return;
     throw new Error(
         `Cannot save this workbook: its part ${path.replace(/^\//, '')} is encoded as `
         + `${declared}, and Table Viewer can only rewrite UTF-8 parts. `
@@ -2622,9 +2641,14 @@ export function write_xlsx_workbook_cell_edits(
         ? defined_name_collector(name_xml, parse_workbook_xml(utf8_text(name_xml)).sheets.map(s => s.name), sheet_names)
         : undefined;
     const unchecked_names = !!formula_write_plan && !!names;
+    let unverified: WorkbookFormulaImpact | undefined;
+    let discard_results = moves.length > 0 || unplanned_changes;
     if (!formula_write_plan || unplanned_changes || unchecked_names) {
         const formula_budget = create_workbook_budget();
         let incomplete = false;
+        const nameReaders: WorkbookCellAddress[] | undefined = unchecked_names && !discard_results
+            && formula_write_plan.results.length ? [] : undefined;
+        if (names) names.unresolvedReaders = nameReaders;
         const dependency_sheets: FormulaDependencySheet[] = parts.map((part, sheet_index) => {
             const supplied = hint?.[sheet_index];
             if (supplied && !names) return supplied;
@@ -2680,8 +2704,8 @@ export function write_xlsx_workbook_cell_edits(
         const links = active.flatMap(({ sheetIndex, link_edits }) => (link_edits ?? []).map(link => ({
             sheetIndex, row: link.row, column: link.col,
         })));
-        const formula_impact = incomplete ? all_workbook_formula_cells_impact(dependency_sheets)
-            : compile_workbook_formula_graph(dependency_sheets).invalidatedBy(
+        const graph = incomplete ? undefined : compile_workbook_formula_graph(dependency_sheets);
+        const formula_impact = graph ? graph.invalidatedBy(
             active.flatMap(({ sheetIndex, edits }) => edits.map(edit => ({
                 sheetIndex, row: edit.row, column: edit.col,
             }))),
@@ -2689,10 +2713,21 @@ export function write_xlsx_workbook_cell_edits(
                 contentChanged: true,
                 links: links.concat(replay_roots),
                 followsGroupOutputs: changed_names.size > 0,
+                nameReaders,
                 removedRows: active.flatMap(({ sheetIndex, row_changes }) =>
                     (row_changes?.removeRows ?? []).map(row => ({ sheetIndex, row }))),
             },
-        );
+        ) : all_workbook_formula_cells_impact(dependency_sheets);
+        if (nameReaders) {
+            if (!graph || formula_impact.clearOnly) discard_results = true;
+            else if (nameReaders.length) {
+                // One batched walk from the affected name readers isolates
+                // their dependents from unrelated, valid A1 calculations.
+                unverified = workbook_impact_with_cells(
+                    graph.invalidatedBy(nameReaders, { dependenciesOnly: true }), nameReaders,
+                );
+            }
+        }
         for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
             const cells = [...formula_impact.forSheet(sheet_index).cells()];
             if (cells.length > 0) formula_invalidations_by_sheet.set(sheet_index,
@@ -2863,7 +2898,7 @@ export function write_xlsx_workbook_cell_edits(
     // describes them (Coverage: `calcChain.xml`, remove).
     let calculation_chain_stale = structure !== undefined;
     const replacements: Array<
-        | { path: string; bytes: Uint8Array }
+        | { path: string; bytes: Uint8Array; cacheDeletionOnly?: boolean }
         | { path: string; text: string; created?: boolean }
     > = [];
 
@@ -2876,9 +2911,8 @@ export function write_xlsx_workbook_cell_edits(
     // A move changes formula source text after the renderer's calculation plan
     // was made. Its numeric results describe the old formulas, so retain none;
     // every result address was already added to invalidations above.
-    // An older plan can have evaluated a dependent against a stale named
-    // input. Its invalidations survive, but those numbers are unverified.
-    for (const result of moves.length > 0 || unplanned_changes || unchecked_names ? [] : formula_write_plan?.results ?? []) {
+    for (const result of discard_results ? [] : formula_write_plan?.results ?? []) {
+        if (unverified?.forSheet(result.sheetIndex).has(result.row, result.column)) continue;
         const sheet = formula_results_by_sheet.get(result.sheetIndex) ?? [];
         sheet.push(result);
         formula_results_by_sheet.set(result.sheetIndex, sheet);
@@ -2906,6 +2940,19 @@ export function write_xlsx_workbook_cell_edits(
         const rels_xml = link_edits?.length ? read_rels_text(rels_path) : null;
         const invalidations = formula_invalidations_by_sheet.get(sheetIndex) ?? [];
         const formula_result_updates = formula_results_by_sheet.get(sheetIndex) ?? [];
+        if (!active_entry && !prewritten_sheets.has(sheetIndex)) {
+            const encoding = part_encoding(sheet_content, path);
+            if (encoding.toLowerCase() !== 'utf-8') {
+                // No text insertions or attribute rewrites. With an empty
+                // updates list the splicer only deletes complete <v> spans.
+                // If byte boundaries are uncertain, preserve the entire part.
+                if (can_remove_cache_bytes(encoding)) {
+                    const bytes = update_formula_cached_values(sheet_xml, invalidations, []);
+                    if (bytes !== sheet_xml) replacements.push({ path, bytes, cacheDeletionOnly: true });
+                }
+                continue;
+            }
+        }
         const result = active_entry === undefined
             ? {
                 worksheet_xml: update_formula_cached_values(
@@ -2967,9 +3014,11 @@ export function write_xlsx_workbook_cell_edits(
             zip.add(replacement.path, Buffer.from(replacement.text, 'utf8'));
             continue;
         }
-        const written = 'bytes' in replacement
-            ? write_part_bytes(zip, replacement.path, replacement.bytes)
-            : write_part_text(zip, replacement.path, replacement.text);
+        const written = 'text' in replacement
+            ? write_part_text(zip, replacement.path, replacement.text)
+            : replacement.cacheDeletionOnly
+                ? zip.replace(replacement.path, replacement.bytes)
+                : write_part_bytes(zip, replacement.path, replacement.bytes);
         if (!written) throw new Error('Could not update a worksheet to save');
     }
     if (calculation_chain_stale) remove_calculation_chain(zip);

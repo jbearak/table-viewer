@@ -56,6 +56,8 @@ interface InvalidationOptions {
     readonly dependenciesOnly?: boolean;
     /** A cut that rewrote names will expand affected output groups in its fills pass. */
     readonly followsGroupOutputs?: boolean;
+    /** Legacy write plans need the readers reached specifically through name edges. */
+    readonly nameReaders?: WorkbookCellAddress[];
 }
 
 export interface WorkbookFormulaGraph {
@@ -1008,6 +1010,15 @@ export function compile_workbook_formula_graph(
             while (exact_cursor < queue.length || name_cursor < name_queue.length) {
                 if (name_cursor < name_queue.length) {
                     for (const reader of name_readers[name_queue[name_cursor++]] ?? []) {
+                        // Even if a direct A1 edge already visited this cell, its
+                        // result may also depend on an unverified named input.
+                        if (options?.nameReaders && reader < formula_sheets_array.length) {
+                            options.nameReaders.push({
+                                sheetIndex: formula_sheets_array[reader],
+                                row: formula_rows_array[reader],
+                                column: formula_columns_array[reader],
+                            });
+                        }
                         enqueue_formula(reader);
                         if (++since_yield >= CELLS_PER_INVALIDATION_STEP) { since_yield = 0; yield; }
                     }

@@ -34,6 +34,53 @@ const edits = [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '8' }] }];
 const roots = [{ sheetIndex: 0, row: 0, column: 0, value: '8', writesFormula: false }];
 
 describe('workbook and worksheet names', () => {
+    it('keeps LET and LAMBDA locals in print-area workbooks and standalone edits', async () => {
+        const raw = fixture('lexical');
+        expect(part_text(raw, 'xl/workbook.xml')).toContain('_xlnm.Print_Area');
+        for (const bytes of await writes(raw, 0, 0, 2, '5')) {
+            await check(bytes, { 0: { B1: 2, B2: 3, B3: 2, B4: 1, B5: 2, B6: 1, B7: 1, B8: 1, B9: 2, B10: 2 } });
+        }
+        const sheet = ZipPackage.open(raw).read('/xl/worksheets/sheet1.xml')!;
+        const result = apply_worksheet_edits({
+            worksheet_xml: sheet, relationships_xml: null, cell_edits: [{ row: 0, col: 2, value: '9' }],
+            write_options: { datemode: 0, is_date_style: () => false, sheet_name: 'Data' },
+        });
+        expect(new TextDecoder().decode(result.worksheet_xml).match(/<\/f><v>/g)).toHaveLength(11);
+        // MAKEARRAY only reads its own row and column parameters.
+        expect(compile(await sheets(raw)).invalidatedBy(roots).size).toBe(10);
+    });
+
+    it('resolves index-zero sheet qualifiers in formulas and aliases and exempts only local calls', async () => {
+        const raw = fixture('qualifiers');
+        for (const bytes of await writes(raw, 0, 0, 0, '1')) {
+            await check(bytes, { 1: { B1: null, B2: 2, B3: 3, B4: null, B5: 2, B6: 10,
+                B7: null, B8: 6, B9: null, B10: null } });
+        }
+    });
+
+    it('binds a quoted index-zero sheet in a reader and in an alias', async () => {
+        for (const bytes of await writes(fixture('qualifiers'), 0, 1, 0, '2')) {
+            await check(bytes, { 1: { B1: 1, B2: null, B3: 3, B4: 1, B5: null, B6: 10 } });
+        }
+    });
+
+    it('binds non-ASCII name starts and continuations and seeds unreadable identifiers', async () => {
+        // The allowed generators reject symbol-only names such as €.
+        const raw = build_fixture_xlsx({
+            definedNames: '<definedName name="€">Data!$A$1</definedName>'
+                + '<definedName name="A1€">€</definedName><definedName name="💡Rate">3</definedName>',
+            sheets: [{ name: 'Data', body: '<sheetData>' + row(1, [cell('A1', 5),
+                cell('B1', { f: '€', v: 5 }), cell('C1', { f: 'A1€', v: 5 }),
+                cell('D1', { f: '💡Rate', v: 3 }), cell('E1', { f: 'B1+1', v: 6 }),
+                cell('F1', { f: 'Data!~', v: 4 }), cell('G1', 7)]) + '</sheetData>' }],
+        });
+        for (const bytes of await writes(raw, 0, 0, 0, '5')) {
+            await check(bytes, { 0: { B1: null, C1: null, D1: 3, E1: null, F1: null } });
+        }
+        await check(save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 6, value: '0' }] }]),
+            { 0: { B1: 5, C1: 5, D1: 3, E1: 6, F1: null } });
+    });
+
     it('clears direct, alias, cyclic, relative and local readers while preserving an unrelated global', async () => {
         for (const bytes of await writes(fixture('basic'), 0, 2, 0, '5')) {
             await check(bytes, {
@@ -85,6 +132,27 @@ describe('workbook and worksheet names', () => {
         }
     });
 
+    it('keeps a legacy plan’s ordinary result when the only name is a print area', async () => {
+        const raw = fixture('lexical');
+        const legacy = (await sheets(raw)).map(({ formulaCache, ...rest }) => rest);
+        const prior = create_xlsx_formula_write_plan(plan(legacy, roots),
+            [{ sheetIndex: 0, row: 0, column: 3, value: '9' }], true);
+        await check(save(raw, edits, { formulaWritePlan: prior }), { 0: { D1: 9 } });
+    });
+
+    it('filters only the affected and unresolved name paths out of a mixed legacy plan', async () => {
+        const raw = fixture('legacy');
+        const legacy = (await sheets(raw)).map(({ formulaCache, ...rest }) => rest);
+        const results = ['13', '9', '10', '13', '14', '13'].map((value, i) => ({
+            sheetIndex: 0, row: 0, column: i + 2, value,
+        }));
+        const prior = create_xlsx_formula_write_plan(plan(legacy, roots), results, true);
+        for (const bytes of [save(raw, edits, { formulaWritePlan: prior }),
+            run(structuredClone(job(raw, edits, { formulaWritePlan: prior })))]) {
+            await check(bytes, { 0: { B1: null, C1: null, D1: 9, E1: 10, F1: null, G1: null, H1: null } });
+        }
+    });
+
     it('carries coverage across structured clone and rejects an older plan’s stale C1 result', async () => {
         const raw = fixture('plans');
         const source = await sheets(raw);
@@ -100,6 +168,24 @@ describe('workbook and worksheet names', () => {
             await check(bytes, { 0: { B1: null, C1: null, D1: 2 } });
         }
     });
+
+    it.each(['ISO-8859-1', 'windows-1252', 'unknown-encoding'])(
+        'limits cache-only edits on a %s sheet to safe byte deletions', async encoding => {
+            // XlsxWriter emits only UTF-8 parts. Keep a real non-ASCII byte
+            // next to the edited caches to catch accidental re-encoding.
+            const zip = ZipPackage.open(fixture('basic'));
+            const path = '/xl/worksheets/sheet2.xml';
+            const xml = zip.read_text(path)!.replace('encoding="UTF-8"', 'encoding="' + encoding + '"')
+                .replace('<sheetData>', '<!-- café --><sheetData>');
+            zip.replace(path, Buffer.from(xml, 'latin1'));
+            const raw = zip.write();
+            const expected = encoding === 'unknown-encoding' ? xml : xml.replace(/<v>\d+<\/v>/g, '');
+            for (const bytes of await writes(raw, 0, 2, 0, '5')) {
+                expect(Buffer.from(ZipPackage.open(bytes).read(path)!).toString('latin1')).toBe(expected);
+                if (encoding !== 'unknown-encoding') await check(bytes, { 1: { B1: null, B2: null, B3: null } });
+            }
+            expect(() => save(raw, [{ sheetIndex: 1, edits: edits[0].edits }])).toThrow(/encoded as/);
+        });
 
     it('accepts legacy hints and plans when an unrelated target part is absent', async () => {
         // No producer writes a worksheet relationship with a missing target.
@@ -210,6 +296,21 @@ describe('binding, traversal and admission', () => {
         expect(cache.onEdit).toEqual([1, 2]);
     });
 
+    it('isolates a broken definition from ordinary formulas, built-in names and other bindings', () => {
+        const names = catalogue('<definedName>9</definedName>' + def('Broken', '1')
+            + '<definedName name="Broken" localSheetId="bad">2</definedName>'
+            + '<definedName name="_xlnm.Print_Area" localSheetId="0">Data!$A$1</definedName>'
+            + def('Units', 'Data!$A$1') + def('BrokenAlias', 'Broken'));
+        const cache = metadata(names).formulaCache;
+        for (const [row, text] of ['=1+1', '=Broken', '=Units', '=_xlnm.Print_Area', '=BrokenAlias'].entries()) {
+            collect_formula_dependencies(create_workbook_budget(), text, row, 2, 0, ['Data'], [], [], cache, names);
+        }
+        const graph = compile([{ formulaCache: cache }]);
+        const other = graph.invalidatedBy([{ sheetIndex: 0, row: 1, column: 0 }]);
+        expect([...other.forSheet(0).keys()].sort()).toEqual(['1:2', '4:2']);
+        expect(graph.invalidatedBy(roots).size).toBe(4);
+    });
+
     it('reads live XML character data and treats duplicate or invalid bindings as uncertain', () => {
         const names = catalogue(def('ValueName', 'Da<!-- comment -->ta!<![CDATA[$A]]>&#36;1')
             + def('Dup', '1') + def('DUP', '2'));
@@ -221,6 +322,20 @@ describe('binding, traversal and admission', () => {
             '<definedName name="&#x110000;">5</definedName>', '<definedName name="Invalid">']) {
             expect(catalogue(xml).collect('=Invalid', 0, 0, 1, {})).toBe(true);
         }
+    });
+
+    it('scopes nested parameters after initializers and restores outer bindings after each call', () => {
+        const names = catalogue(def('Qty', 'Data!$A$1') + def('Extra', 'Data!$B$1')
+            + def('Compute', '_xlfn.LAMBDA(qty,LET(val,qty+Extra,val+qty))'));
+        for (const [row, text] of [
+            '=LET(qty,Qty,other,qty+1,other)', '=LET(qty,5,qty)+Qty', '=Compute(3)',
+            '=LET(qty,4,MAP({1,2},LAMBDA(qty,qty+1))+qty)', '=LAMBDA(x,Data!Qty+x)(2)',
+            '=LET(qty,42,LAMBDA(qty,qty+1)(qty))+Extra', '=_xlfn.LET(qty,4,qty)',
+        ].entries()) expect(names.collect(text, 0, row, 5, {})).toBe(false);
+        const graph = compile([metadata(names)]);
+        expect([...graph.invalidatedBy(roots).forSheet(0).keys()].sort()).toEqual(['0:5', '1:5', '4:5']);
+        const extra = graph.invalidatedBy([{ sheetIndex: 0, row: 0, column: 1 }]);
+        expect([...extra.forSheet(0).keys()].sort()).toEqual(['2:5', '5:5']);
     });
 
     it('widens only relative axes, including a mixed range with wrapping coordinates', () => {

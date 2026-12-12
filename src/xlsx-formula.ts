@@ -2546,9 +2546,21 @@ export interface FormulaNameUse {
     readonly sheet?: string;
     readonly workbook: boolean;
     readonly call?: string;
+    /** Opening parenthesis ordinal, unchanged by shared A1 translation. */
+    readonly site?: number;
+}
+
+interface BindingFrame {
+    kind: 'LET' | 'LAMBDA';
+    argument: number;
+    start: number;
+    pending?: string;
+    bound: string[];
 }
 
 export interface FormulaNameScan {
+    readonly localCalls?: number[];
+    readonly unreadable?: boolean;
     readonly uses: FormulaNameUse[];
     readonly references: FormulaReferenceToken[];
     readonly unsupported: boolean;
@@ -2563,20 +2575,49 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
     const uses: FormulaNameUse[] = [];
     const references: FormulaReferenceToken[] = [];
     let unsupported = false;
-    const word = /[\p{L}_\\][\p{L}\p{M}\p{N}_.\\?]*/uy;
+    // MS-XLSX names allow any non-ASCII character, including symbols.
+    const word = /[A-Za-z_\\\u0080-\uFFFF][A-Za-z0-9_.\\?\u0080-\uFFFF]*/y;
     const number = /(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?/y;
-    const parameters = new Set<string>();
-    // A simple named LAMBDA may contain parameter identifiers, which
-    // belong to this call alone. Complex bindings can fall back on edit.
-    const lambda = definition && /^=?\s*(?:_xlfn\.)?LAMBDA\s*\(/i.exec(formula);
-    if (lambda) {
-        const parameter = /\s*([\p{L}_\\][\p{L}\p{M}\p{N}_.\\?]*)\s*,/uy;
-        parameter.lastIndex = lambda[0].length;
-        for (let match; (match = parameter.exec(formula));) parameters.add(sheet_name_key(match[1]));
-    }
+    const bindings = new Map<string, number>();
+    const frames: (BindingFrame | undefined)[] = [];
+    const localCalls: number[] = [];
+    let unreadable = false;
+    let site = 0;
+    let next: BindingFrame | undefined;
     let i = formula.startsWith('=') ? 1 : 0;
     while (i < formula.length) {
         const char = formula[i];
+        // Grouping, arrays and nested calls shield their separators from
+        // outer bindings. A LET variable enters scope after its initializer.
+        if (char === '(' || char === '{') {
+            if (char === '(') site++;
+            frames.push(next);
+            next = undefined;
+            i++;
+            continue;
+        }
+        if (char === ')' || char === '}') {
+            const closing = frames.pop();
+            if (closing) for (const key of closing.bound) {
+                const count = bindings.get(key)!;
+                if (count === 1) bindings.delete(key);
+                else bindings.set(key, count - 1);
+            }
+            i++;
+            continue;
+        }
+        const frame = frames.at(-1);
+        if (char === ',' && frame) {
+            if (frame.pending && (frame.kind === 'LAMBDA' || frame.argument % 2 === 1)) {
+                const key = frame.pending;
+                bindings.set(key, (bindings.get(key) ?? 0) + 1);
+                frame.bound.push(key);
+                frame.pending = undefined;
+            }
+            frame.argument++;
+            frame.start = past_space(formula, ++i);
+            continue;
+        }
         if (char === '"') {
             i = opaque_span_end_at(formula, i)!;
             continue;
@@ -2589,7 +2630,8 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
             continue;
         }
         const workbook = formula.startsWith('[0]!', i);
-        if (char === '[' && !workbook) {
+        const currentSheet = formula.startsWith('[0]', i) && sheet_prefix_at(formula, i + 3).prefix;
+        if (char === '[' && !workbook && !currentSheet) {
             // A structured reference inside a definition is opaque. A
             // positive book index qualifies a foreign name or cell.
             const end = opaque_span_end_at(formula, i)!;
@@ -2605,12 +2647,14 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
             continue;
         }
         if (workbook) i += 4;
+        else if (currentSheet) i += 3;
         // Excel also stores current-sheet operands as !A1 or !$A1.
         if (!workbook && char === '!') i++;
         const start = i;
         const prefix = sheet_prefix_at(formula, start).prefix;
         const ref = lexed_reference_at(formula, start, undefined, true);
-        if (ref) {
+        // A1€ is a single name even though the A1 scanner accepts its prefix.
+        if (ref && !/[?\u0080-\uFFFF]/.test(formula[ref.corners.at(-1)!.end] ?? '')) {
             const [first, last] = ref.corners;
             const sheetName = first.sheet?.name;
             i = (last ?? first).end;
@@ -2637,17 +2681,34 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
                 continue;
             }
             const key = sheet_name_key(name);
-            if (!prefix && !workbook && (key === 'true' || key === 'false' || parameters.has(key))) continue;
-            const call = formula[past_space(formula, i)] === '(' ? name.toUpperCase() : undefined;
-            uses.push({ key, sheet: prefix?.name, workbook, call });
+            const after = past_space(formula, i);
+            const call = formula[after] === '(' ? name.toUpperCase() : undefined;
+            if (!prefix && !workbook && char !== '!') {
+                // The last argument is the body, even if just a name.
+                if (frame && frame.start === start && formula[after] === ','
+                    && (frame.kind === 'LAMBDA' || frame.argument % 2 === 0)) {
+                    frame.pending = key;
+                    continue;
+                }
+                if (key.startsWith('_xlpm.') || bindings.has(key)) {
+                    if (call) localCalls.push(site);
+                    continue;
+                }
+                if (key === 'true' || key === 'false') continue;
+                const kind = call?.replace(/^(?:_XLFN\.|_XLWS\.)+/, '');
+                if (kind === 'LET' || kind === 'LAMBDA') {
+                    next = { kind, argument: 0, start: past_space(formula, after + 1), bound: [] };
+                }
+            }
+            uses.push({ key, sheet: prefix?.name, workbook, call, site: call ? site : undefined });
             continue;
         }
         if (prefix || workbook || char === '!') {
-            unsupported = true;
+            unreadable = unsupported = true;
             continue;
         }
         if (char === "'") {
-            unsupported = true;
+            unreadable = unsupported = true;
             i = opaque_span_end_at(formula, i)!;
             continue;
         }
@@ -2655,9 +2716,12 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
         const numeric = number.exec(formula);
         if (numeric) i += numeric[0].length;
         else {
-            if (!formula_space(char) && !'+-*/^%&=<>(),;{}@'.includes(char)) unsupported = true;
+            if (!formula_space(char) && !'+-*/^%&=<>(),;{}@'.includes(char)) {
+                unsupported = true;
+                if (char !== ':') unreadable = true;
+            }
             i++;
         }
     }
-    return { uses, references, unsupported };
+    return { uses, references, unsupported, unreadable, localCalls };
 }

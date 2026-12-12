@@ -50,11 +50,16 @@ export function defined_name_collector(
         const entries = workbook_defined_name_elements(raw, MAX_WORKBOOK_FORMULA_REFERENCES);
         for (const { element } of entries) {
             const open = opening_tag_text(raw, element);
-            const name = get_attr(open, 'name');
-            const id = get_attr(open, 'localSheetId');
-            if (!name || (id !== null && (!/^\d+$/.test(id) || tabs[Number(id)] === undefined))) {
-                collector.incomplete = true;
-                break;
+            let name: string | null;
+            try { name = get_attr(open, 'name'); } catch { continue; }
+            if (!name) continue;
+            let id: string | null;
+            try { id = get_attr(open, 'localSheetId'); } catch { id = ''; }
+            if (id !== null && (!/^\d+$/.test(id) || tabs[Number(id)] === undefined)) {
+                // An unreadable scope may shadow a valid binding of this
+                // spelling. Other names and ordinary formulas are unaffected.
+                collector.invalidScopes.add(sheet_name_key(name));
+                continue;
             }
             // localSheetId counts chart sheets and unresolved relationships, too.
             const scope = id === null ? -1 : find_sheet_index(sheets, tabs[Number(id)]);
@@ -69,7 +74,10 @@ export function defined_name_collector(
 
 export class DefinedNameCollector {
     readonly graph: DefinedNameGraph = { count: 0, sources: [], aliases: [], readers: [], onEdit: [] };
+    /** Collected only while checking an older plan without name coverage. */
+    unresolvedReaders?: import('./formula-dependencies').WorkbookCellAddress[];
     incomplete = false;
+    readonly invalidScopes = new Set<string>();
     private readonly global = new Map<string, Definition>();
     private readonly local = new Map<string, Map<number, Definition>>();
     private readonly shared = new Map<string, FormulaNameScan>();
@@ -107,9 +115,9 @@ export class DefinedNameCollector {
             const scan = formula_name_uses(text, true);
             this.remaining -= scan.uses.length + scan.references.length;
             if (this.remaining < 0) return opaque;
-            const calls = new Set<string>();
-            for (const use of scan.uses) if (use.call && !builtin(use)) calls.add(use.call);
-            const policy: { boundCalls: Set<string>; resizeCalls?: number[] } = { boundCalls: calls };
+            const calls = new Set(scan.localCalls);
+            for (const use of scan.uses) if (use.site !== undefined && !builtin(use)) calls.add(use.site);
+            const policy: { boundCalls: Set<number>; resizeCalls?: number[] } = { boundCalls: calls };
             // A conditional read inside a definition may extend beyond its
             // third argument, including after relative-axis translation.
             if (scan.unsupported || recalculates_on_edit(text, policy) || policy.resizeCalls) return opaque;
@@ -156,6 +164,7 @@ export class DefinedNameCollector {
     }
 
     private resolve(use: FormulaNameUse, sheet: number): number | undefined {
+        if (this.incomplete || this.invalidScopes.has(use.key)) return undefined;
         const context = use.sheet === undefined ? sheet : find_sheet_index(this.sheets, use.sheet);
         if (context < 0) return undefined;
         const def = (!use.workbook ? this.local.get(use.key)?.get(context) : undefined) ?? this.global.get(use.key);
@@ -203,30 +212,30 @@ export class DefinedNameCollector {
     /** Return true if this cell must be seeded independently of the graph. */
     collect(
         formula: string, sheet: number, row: number, column: number,
-        policy: { boundCalls?: Set<string> }, master?: string,
+        policy: { boundCalls?: Set<number> }, master?: string,
     ): boolean {
-        if (this.incomplete) return true;
         try {
             let parsed = master === undefined ? undefined : this.shared.get(master);
             if (!parsed) {
                 const text = master ?? formula;
                 // Numeric and short direct-A1 expressions cannot contain a name.
-                const skip = !/[\p{L}_\\]/u.test(text)
+                const skip = !/[^0-9=+\-*/^%&.(),;{}<>\t\r\n ]/.test(text)
                     || /^=?\$?[A-Za-z]{1,2}\$?[1-9]\d{0,4}(?:[-+*/:]\$?[A-Za-z]{1,2}\$?[1-9]\d{0,4})*$/.test(text);
                 parsed = skip ? { uses: [], references: [], unsupported: false } : formula_name_uses(text);
                 if (master !== undefined) this.shared.set(master, parsed);
             }
+            if (parsed.unreadable) return true;
+            if (parsed.localCalls?.length) policy.boundCalls = new Set(parsed.localCalls);
             for (const use of parsed.uses) {
                 if (builtin(use)) continue;
                 const id = this.resolve(use, sheet);
                 if (id === undefined || --this.remaining < 0) return true;
-                if (use.call) (policy.boundCalls ??= new Set()).add(use.call);
+                if (use.site !== undefined) (policy.boundCalls ??= new Set()).add(use.site);
                 this.graph.readers.push(id, sheet, row, column);
                 this.expand();
             }
             return false;
         } catch {
-            this.incomplete = true;
             return true;
         }
     }

@@ -126,3 +126,48 @@ for depth in (8, 65):
             calc.write_number(0, 2*i+2, 10)
         calc.write_formula('A2', '=' + xl_col_to_name(2*depth) + '1+1', None, 11)
         calc.write_formula('B2', '=1+1', None, 2)
+
+with book('lexical') as w:
+    data = w.add_worksheet('Data')
+    data.print_area('A1:C10')
+    data.write('A1', 1)
+    data.write('C1', 5)
+    for i, (formula, value) in enumerate([
+        ('LET(qty,A1,qty+1)', 2), ('B1+1', 3),
+        ('LAMBDA(qty,qty+1)(A1)', 2), ('BYROW(A1,LAMBDA(x,SUM(x)))', 1),
+        ('MAP(A1,LAMBDA(_xlpm.x,_xlpm.x+1))', 2), ('BYCOL(A1,LAMBDA(x,SUM(x)))', 1),
+        ('REDUCE(0,A1,LAMBDA(acc,x,acc+x))', 1), ('SCAN(0,A1,LAMBDA(acc,x,acc+x))', 1),
+        ('MAKEARRAY(1,1,LAMBDA(rr,cc,rr+cc))', 2), ('LET(f,LAMBDA(x,x+1),f(A1))', 2),
+    ]):
+        data.write_formula(i, 1, '=' + formula, None, value)
+    data.write_formula('D1', '=A1+1', None, 2)
+
+with book('qualifiers') as w:
+    data = w.add_worksheet('Data')
+    sheet = w.add_worksheet('My Sheet')
+    data.write_column('A1', [1, 2, 3])
+    w.define_name('Units', '=Data!$A$3')
+    w.define_name('Data!Units', '=Data!$A$1')
+    w.define_name('My Sheet!Units', '=Data!$A$2')
+    w.define_name('AliasOne', '=[0]Data!Units')
+    w.define_name('AliasTwo', "=[0]'My Sheet'!Units")
+    w.define_name('Stable', '=_xlfn.LAMBDA(_xlpm.x,_xlpm.x*2)')
+    w.define_name('MixedCall', '=Data!Stable(1)+[1]!Stable(2)')
+    for i, (formula, value) in enumerate([
+        ('[0]Data!Units', 1), ("[0]'My Sheet'!Units", 2), ('[0]!Units', 3),
+        ('AliasOne', 1), ('AliasTwo', 2), ('[1]Data!Units', 10),
+        ('Stable(1)+[1]!Stable(2)', 9), ('Stable(1)+Data!Stable(2)', 6),
+        ('MixedCall', 9), ('[1]Data!Stable(1)+Stable(2)', 8),
+    ]):
+        sheet.write_formula(i, 1, '=' + formula, None, value)
+
+with book('legacy') as w:
+    data = w.add_worksheet('Data')
+    data.write_column('A1', [5, 2])
+    w.define_name('Units', '=Data!$A$1')
+    w.define_name('Rate', '=Data!$A$2')
+    for i, (formula, value) in enumerate([
+        ('Units', 5), ('B1+A1', 10), ('A1+1', 6), ('Rate+A1', 7),
+        ('UnknownName+A1', 10), ('F1+1', 11), ('Units+A1', 10),
+    ]):
+        data.write_formula(0, i+1, '=' + formula, None, value)
