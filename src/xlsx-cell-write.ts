@@ -2214,10 +2214,19 @@ function worksheet_formula_state(
     sheet_names: readonly string[] = [sheet_name ?? ''],
     formula_budget: WorkbookBudget = create_workbook_budget(),
     names?: DefinedNameCollector,
+    replacements?: readonly XlsxCellEdit[],
 ): WorksheetFormulaState {
     const formulas: WorksheetFormulaCell[] = [];
+    // A legacy plan calculated the edited workbook. Replace its input
+    // formulas before collecting any ordinary or named edges, including
+    // formulas written to previously empty cells. Last edit wins.
+    const pending = replacements?.length
+        ? new Map(replacements.map(edit => [edit.row * 16_384 + edit.col, edit]))
+        : undefined;
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         on_cell: (row, col, cell) => {
+            const edit = pending?.get(row * 16_384 + col);
+            if (edit && (!edit.preserve_formula_group || !is_xlsx_formula_edit(edit))) return;
             const formula = find_first_element(
                 xml,
                 'f',
@@ -2227,7 +2236,8 @@ function worksheet_formula_state(
             if (!formula) return;
             assert_safe_formula_cells(formula_budget, 1);
             assert_safe_xlsx_formula_xml_bytes(formula.inner_end - formula.inner_start);
-            const text = xml_character_data(xml, formula.inner_start, formula.inner_end);
+            const text = edit ? edit.value.slice(1) : xml_character_data(xml, formula.inner_start, formula.inner_end);
+            if (edit) pending?.delete(row * 16_384 + col);
             if (text !== '') assert_safe_xlsx_formula_text(text);
             const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
             formulas.push({
@@ -2251,6 +2261,14 @@ function worksheet_formula_state(
             });
         },
     });
+    if (pending) for (const edit of pending.values()) {
+        if (!is_xlsx_formula_edit(edit)) continue;
+        assert_safe_formula_cells(formula_budget, 1);
+        formulas.push({
+            row: edit.row, col: edit.col, text: edit.value.slice(1),
+            type: null, reference: null, sharedIndex: null, dataTableInputs: [],
+        });
+    }
     // Followers translate their master's text here and again in each caller's
     // loop over these formulas; charge the expansion before any of it.
     charge_shared_formula_expansion(formula_budget, shared_formula_expansion(formulas));
@@ -2324,10 +2342,11 @@ export function worksheet_formula_dependencies(
     formula_budget: WorkbookBudget = create_workbook_budget(),
     sheet_data = scan_worksheet_structure(xml).sheet_data,
     names?: DefinedNameCollector,
+    replacements?: readonly XlsxCellEdit[],
 ) {
     if (!sheet_data) return {};
     const state = worksheet_formula_state(
-        xml, sheet_data, sheet_names[sheet_index], sheet_index, sheet_names, formula_budget, names,
+        xml, sheet_data, sheet_names[sheet_index], sheet_index, sheet_names, formula_budget, names, replacements,
     );
     // Keep formulas without dependencies too. A grouped fallback needs all
     // anchors, even on other sheets. The XML need not be in coordinate order.

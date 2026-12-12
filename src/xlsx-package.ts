@@ -2649,6 +2649,7 @@ export function write_xlsx_workbook_cell_edits(
         const nameReaders: WorkbookCellAddress[] | undefined = unchecked_names && !discard_results
             && formula_write_plan.results.length ? [] : undefined;
         if (names) names.unresolvedReaders = nameReaders;
+        const edits_by_sheet = nameReaders ? new Map(active.map(sheet => [sheet.sheetIndex, sheet.edits])) : undefined;
         const dependency_sheets: FormulaDependencySheet[] = parts.map((part, sheet_index) => {
             const supplied = hint?.[sheet_index];
             if (supplied && !names) return supplied;
@@ -2662,7 +2663,7 @@ export function write_xlsx_workbook_cell_edits(
                 worksheet_bytes.set(sheet_index, bytes);
                 xml = worksheet_scan_input(bytes);
                 const scanned = worksheet_formula_dependencies(xml, sheet_index, sheet_names, formula_budget,
-                    undefined, names);
+                    undefined, names, edits_by_sheet?.get(sheet_index));
                 if (!supplied) return scanned;
                 // Retain the accepted hint, including Header Row information.
                 const cache = supplied.formulaCache;

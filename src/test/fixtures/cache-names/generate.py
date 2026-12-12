@@ -171,3 +171,35 @@ with book('legacy') as w:
         ('UnknownName+A1', 10), ('F1+1', 11), ('Units+A1', 10),
     ]):
         data.write_formula(0, i+1, '=' + formula, None, value)
+
+with book('quoted-book') as w:
+    data = w.add_worksheet('My Sheet')
+    summary = w.add_worksheet('Summary')
+    data.write_column('A1', [5, 8])
+    w.define_name('Units', "='My Sheet'!$A$2")
+    w.define_name('My Sheet!Units', "='My Sheet'!$A$1")
+    w.define_name('Alias', "='[0]My Sheet'!Units")
+    w.define_name('DirectAlias', "='[0]My Sheet'!$A$1")
+    w.define_name('ForeignAlias', "='[1]My Sheet'!Units")
+    for i, (formula, value) in enumerate([
+        ("'[0]My Sheet'!Units", 5), ('Alias', 5), ('DirectAlias', 5),
+        ("'[1]My Sheet'!Units", 12), ('ForeignAlias', 12), ('Units', 8), ('A1+1', 6),
+    ]):
+        summary.write_formula(0, i, '=' + formula, None, value)
+
+with book('error-operands') as w:
+    data = w.add_worksheet('Data')
+    data.print_area('A1:D1')
+    data.write('A1', 5)
+    data.write_formula('B1', '=IFERROR(Data!#REF!,42)', None, 42)
+    data.write_formula('C1', "=IFERROR('Data'!#REF!,A1)", None, 5)
+    data.write_formula('D1', "=IFERROR('[0]Data'!#REF!,42)", None, 42)
+
+with book('replace-reader') as w:
+    data = w.add_worksheet('Data')
+    w.define_name('Units', '=Data!$A$1')
+    data.write('A1', 5)
+    data.write_formula('B1', '=Units', None, 5)
+    data.write_formula('C1', '=B1+1', None, 6)
+    data.write_formula('D1', '=A1+1', None, 6)
+    data.write_formula('E1', '=D1+1', None, 7)

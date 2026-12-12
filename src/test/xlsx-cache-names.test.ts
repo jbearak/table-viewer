@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XlsxDataSource } from '../data-source/xlsx-source';
+import { calculate_workbook_formulas_bounded as calculate } from '../formula-calculation';
 import { compile_workbook_formula_graph as compile, plan_workbook_formula_recalculation as plan } from '../formula-dependencies';
 import { apply_worksheet_edits } from '../ooxml-surgery/worksheet-edit';
 import { parse_xlsx } from '../parse-xlsx';
@@ -34,6 +35,48 @@ const edits = [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '8' }] }];
 const roots = [{ sheetIndex: 0, row: 0, column: 0, value: '8', writesFormula: false }];
 
 describe('workbook and worksheet names', () => {
+    it('resolves [0] inside a quoted sheet qualifier for names, aliases and their cell references', async () => {
+        for (const bytes of await writes(fixture('quoted-book'), 0, 0, 0, '5')) {
+            await check(bytes, { 1: { A1: null, B1: null, C1: null, D1: 12, E1: 12, F1: 8, G1: null } });
+        }
+    });
+
+    it('keeps a qualified error literal independent while tracking a live IFERROR fallback', async () => {
+        for (const bytes of await writes(fixture('error-operands'), 0, 0, 0, '5')) {
+            await check(bytes, { 0: { B1: 42, C1: null, D1: 42 } });
+        }
+    });
+
+    it('verifies legacy results against replacement formulas instead of their old named inputs', async () => {
+        const raw = fixture('replace-reader');
+        const legacy = (await sheets(raw)).map(({ formulaCache, ...rest }) => rest);
+        const changes = [{ sheetIndex: 0, edits: [...edits[0].edits, { row: 0, col: 1, value: '=A1+1' }] }];
+        const inputs = [...roots, { sheetIndex: 0, row: 0, column: 1, value: '=A1+1', writesFormula: true }];
+        const planned = plan(legacy, inputs);
+        const results = calculate(await XlsxDataSource.create(raw), { edits: inputs, targets: planned.targets });
+        const prior = create_xlsx_formula_write_plan(planned, results, true);
+        for (const bytes of [save(raw, changes, { formulaWritePlan: prior }),
+            run(structuredClone(job(raw, changes, { formulaWritePlan: prior })))]) {
+            await check(bytes, { 0: { B1: 9, C1: 10, D1: 9, E1: 10 } });
+        }
+    });
+
+    it('rejects stale results when a replacement introduces a named input or a downstream edge', async () => {
+        const raw = fixture('replace-reader');
+        const legacy = (await sheets(raw)).map(({ formulaCache, ...rest }) => rest);
+        const changes = [{ sheetIndex: 0, edits: [...edits[0].edits,
+            { row: 0, col: 3, value: '=Units' }, { row: 0, col: 2, value: '=D1+1' },
+            { row: 0, col: 5, value: '=Units' }, { row: 0, col: 6, value: '=F1+1' }] }];
+        const inputs = changes[0].edits.map(({ row, col, value }) => ({
+            sheetIndex: 0, row, column: col, value, writesFormula: value.startsWith('='),
+        }));
+        const results = [2, 3, 4, 5, 6].map(column => ({ sheetIndex: 0, row: 0, column, value: '99' }));
+        const prior = create_xlsx_formula_write_plan(plan(legacy, inputs), results, true);
+        await check(save(raw, changes, { formulaWritePlan: prior }), {
+            0: { B1: null, C1: null, D1: null, E1: null, F1: null, G1: null },
+        });
+    });
+
     it('keeps LET and LAMBDA locals in print-area workbooks and standalone edits', async () => {
         const raw = fixture('lexical');
         expect(part_text(raw, 'xl/workbook.xml')).toContain('_xlnm.Print_Area');

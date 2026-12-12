@@ -1560,13 +1560,19 @@ export function formula_reference_tokens(
     return { references, issues };
 }
 
+// A quoted qualifier can include the current workbook index inside
+// its quotes. Leave other indices intact so foreign references stay external.
+function local_sheet_qualifier(name: string): string {
+    return name.startsWith('[0]') ? name.slice(3) : name;
+}
+
 /** Chart operands use the formula lexer's original UTF-16 offsets. A chart
  * writer may explicitly qualify this workbook with [0], or omit quotes on
  * a sheet that isn't an identifier. Accept the latter only for a real tab. */
 function chart_sheet_at(text: string, start: number, sheets: readonly string[]): FormulaReferenceSheet | undefined {
     const offset = text.startsWith('[0]', start) ? start + 3 : start;
     const sheet = sheet_qualifier_at(text, offset);
-    if (sheet) return { ...sheet, start, name: sheet.name.startsWith('[0]') ? sheet.name.slice(3) : sheet.name };
+    if (sheet) return { ...sheet, start, name: local_sheet_qualifier(sheet.name) };
     // Only a quoted qualifier can cross a union delimiter. Limit this
     // fallback to one operand, allowing two UTF-16 units per sheet-name character (31 max).
     const limit = Math.min(text.length, offset + 63);
@@ -2622,13 +2628,6 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
             i = opaque_span_end_at(formula, i)!;
             continue;
         }
-        if (char === '#') {
-            ERROR_LITERAL.lastIndex = i;
-            const literal = ERROR_LITERAL.exec(formula);
-            if (!literal) unsupported = true;
-            i += literal?.[0].length ?? 1;
-            continue;
-        }
         const workbook = formula.startsWith('[0]!', i);
         const currentSheet = formula.startsWith('[0]', i) && sheet_prefix_at(formula, i + 3).prefix;
         if (char === '[' && !workbook && !currentSheet) {
@@ -2656,11 +2655,12 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
         // A1€ is a single name even though the A1 scanner accepts its prefix.
         if (ref && !/[?\u0080-\uFFFF]/.test(formula[ref.corners.at(-1)!.end] ?? '')) {
             const [first, last] = ref.corners;
-            const sheetName = first.sheet?.name;
+            const sheetName = first.sheet && local_sheet_qualifier(first.sheet.name);
             i = (last ?? first).end;
             if (sheetName?.includes('[')) continue;
-            if (sheetName?.includes(':') || formula[i] === '!' || (last?.sheet
-                && (!sheetName || !same_sheet_name(sheetName, last.sheet.name)))) unsupported = true;
+            const lastSheet = last?.sheet && local_sheet_qualifier(last.sheet.name);
+            if (sheetName?.includes(':') || formula[i] === '!' || (lastSheet !== undefined
+                && (!sheetName || !same_sheet_name(sheetName, lastSheet)))) unsupported = true;
             if (definition) references.push({ start, end: i, ...ref, ...(sheetName ? { sheetName } : {}) });
             continue;
         }
@@ -2671,11 +2671,23 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
             continue;
         }
         if (prefix) i += prefix.length;
+        // A qualifier can precede an error operand, e.g. IFERROR(Data!#REF!,42).
+        if (formula[i] === '#') {
+            ERROR_LITERAL.lastIndex = i;
+            const literal = ERROR_LITERAL.exec(formula);
+            if (!literal) {
+                unsupported = true;
+                if (prefix || workbook || char === '!') unreadable = true;
+            }
+            i += literal?.[0].length ?? 1;
+            continue;
+        }
         word.lastIndex = i;
         const name = word.exec(formula)?.[0];
         if (name) {
             i += name.length;
-            if (prefix?.name.includes('[')) continue;
+            const sheet = prefix && local_sheet_qualifier(prefix.name);
+            if (sheet?.includes('[')) continue;
             if (formula[i] === '[') {
                 unsupported = true;
                 continue;
@@ -2700,7 +2712,7 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
                     next = { kind, argument: 0, start: past_space(formula, after + 1), bound: [] };
                 }
             }
-            uses.push({ key, sheet: prefix?.name, workbook, call, site: call ? site : undefined });
+            uses.push({ key, sheet, workbook, call, site: call ? site : undefined });
             continue;
         }
         if (prefix || workbook || char === '!') {
