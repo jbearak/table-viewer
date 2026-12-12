@@ -91,7 +91,7 @@ describe('legacy note readers', () => {
 
 describe('a cut moves its notes', () => {
     const raw = new Uint8Array(readFileSync('src/test/fixtures/notes.xlsx'));
-    const save = (edits: XlsxCellEdit[], workbook = raw) => ZipPackage.open(
+    const save = (edits: XlsxCellEdit[], workbook: Uint8Array = raw) => ZipPackage.open(
         write_xlsx_workbook_cell_edits(workbook, [{ sheetIndex: 0, edits }]),
     );
     const text = (saved: ZipPackage, path: string) => Buffer.from(saved.read(path)!).toString('utf8');
