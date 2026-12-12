@@ -380,8 +380,13 @@ function number_attr(tag: string, name: string, fallback: number): number {
  * `<sheetData>` `<row>` with its own height or hidden. Undefined when the
  * worksheet's tags don't pair.
  */
-function geometry_tags(xml: Uint8Array): { format?: string; cols: string[]; rows: string[] } | undefined {
-    const out: { format?: string; cols: string[]; rows: string[] } = { cols: [], rows: [] };
+function geometry_tags(xml: Uint8Array): {
+    format?: string;
+    cols: string[];
+    rows: { number: number; tag: string }[];
+} | undefined {
+    const out: { format?: string; cols: string[]; rows: { number: number; tag: string }[] } = { cols: [], rows: [] };
+    let row_number = 0;
     const root = shallow_tree(xml, 3, {
         keep: (local, namespace, depth, parent, tag) => {
             if (!SPREADSHEETML.has(namespace)) return false;
@@ -392,8 +397,11 @@ function geometry_tags(xml: Uint8Array): { format?: string; cols: string[]; rows
             }
             if (parent?.local === 'cols' && local === 'col') out.cols.push(tag());
             else if (parent?.local === 'sheetData' && local === 'row') {
+                // A row without `r` follows the one before it.
                 const text = tag();
-                if (/\s(?:ht|hidden)\s*=/.test(text)) out.rows.push(text);
+                const r = number_attr(text, 'r', NaN);
+                row_number = Number.isInteger(r) ? r : row_number + 1;
+                if (/\s(?:ht|hidden)\s*=/.test(text)) out.rows.push({ number: row_number, tag: text });
             }
             return false;
         },
@@ -416,8 +424,10 @@ export function worksheet_geometry_reader(xml: Uint8Array): ((digit_width: numbe
     const base_width = number_attr(format, 'baseColWidth', 8);
     const default_height_points = number_attr(format, 'defaultRowHeight', 15);
     const point_pixels = (points: number) => Math.round((points * 96) / 72);
-    const default_row = Number.isFinite(default_height_points) && default_height_points >= 0
-        ? point_pixels(default_height_points) : 20;
+    // `zeroHeight`: rows are hidden unless a row says otherwise.
+    const default_row = /^(1|true)$/.test(get_attr(format, 'zeroHeight') ?? '') ? 0
+        : Number.isFinite(default_height_points) && default_height_points >= 0
+            ? point_pixels(default_height_points) : 20;
     const columns = tags.cols.flatMap((tag) => {
         const min = number_attr(tag, 'min', NaN);
         const max = number_attr(tag, 'max', NaN);
@@ -433,8 +443,7 @@ export function worksheet_geometry_reader(xml: Uint8Array): ((digit_width: numbe
     // Rows: only those with their own height or hidden, sorted. Row heights
     // are in points, whatever the font.
     const custom: { row: number; height: number }[] = [];
-    for (const tag of tags.rows) {
-        const r = number_attr(tag, 'r', NaN);
+    for (const { number: r, tag } of tags.rows) {
         if (!Number.isInteger(r) || r < 1 || r > LAST_ROW + 1) continue;
         const hidden = /^(1|true)$/.test(get_attr(tag, 'hidden') ?? '');
         const ht = number_attr(tag, 'ht', NaN);

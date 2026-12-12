@@ -40,6 +40,20 @@ describe('legacy note readers', () => {
         }
     });
 
+    it('counts a row with no number after the one before it, and rows hidden by default', () => {
+        const sheet = (format: string, rows: string) => Buffer.from(
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            + `<sheetFormatPr defaultRowHeight="15"${format}/><sheetData>${rows}</sheetData></worksheet>`);
+        // Row 3 (no `r`) is 40 pt, 53 px.
+        const unnumbered = worksheet_geometry(sheet('', '<row r="2"/><row ht="40" customHeight="1"/>'));
+        expect(unnumbered.row_y(3) - unnumbered.row_y(2)).toBe(53);
+        expect(unnumbered.row_y(2)).toBe(40);
+        // Only rows with their own height show.
+        const zero = worksheet_geometry(sheet(' zeroHeight="1"', '<row r="3" ht="30"/>'));
+        expect([zero.row_y(2), zero.row_y(3), zero.row_y(100)]).toEqual([0, 40, 40]);
+        expect(zero.row_at(10)).toEqual({ row: 2, offset: 10 });
+    });
+
     it('moves a box by pixels, keeping its size, and slides it inside the sheet', () => {
         const geometry = worksheet_geometry(part('/xl/worksheets/sheet1.xml'));
         const [a1] = scan_vml_notes(part('/xl/drawings/vmlDrawing1.vml'))!;
