@@ -571,7 +571,10 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
             else high = middle - 1;
         }
         while (low < LAST_ROW && height_of(low) === 0) low += 1;
-        return { row: low, offset: Math.max(0, Math.min(y - row_y(low), Math.max(0, height_of(low) - 1))) };
+        // Inside the row the offset is exact, fractions included; past the
+        // sheet's end it is the last pixel.
+        const offset = y < row_y(low + 1) ? y - row_y(low) : height_of(low) - 1;
+        return { row: low, offset: Math.max(0, offset) };
     };
 
     const geometries = new Map<number, SheetGeometry>();
@@ -625,7 +628,8 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
                     }
                     // A zero-width column holds no pixel: skip to the next with width.
                     while (low < LAST_COLUMN && widths[low] === 0) low += 1;
-                    return { col: low, offset: Math.max(0, Math.min(x - column_edges[low], Math.max(0, widths[low] - 1))) };
+                    const offset = x < column_edges[low + 1] ? x - column_edges[low] : widths[low] - 1;
+                    return { col: low, offset: Math.max(0, offset) };
                 },
                 row_at,
                 width: column_edges[LAST_COLUMN + 1],
@@ -821,11 +825,17 @@ function pixel_move(
     const size = edge(end_cell) + end_off - start;
     if (size < 0) return undefined;
     const moved = Math.max(0, Math.min(edge(start_cell + cells) + start_off, extent - 1 - size));
-    const [first, first_off] = at(moved);
-    const [last, last_off] = at(moved + size);
+    // Offsets are written to a millionth of a pixel, as the anchor reader
+    // reads them back, with no rounding noise from the subtraction.
+    const micro = (value: number) => Math.round(value * 1e6) / 1e6;
+    const [first, raw_first_off] = at(moved);
+    const [last, raw_last_off] = at(moved + size);
+    const first_off = micro(raw_first_off);
+    const last_off = micro(raw_last_off);
     const placed = edge(first) + first_off;
-    if (placed !== moved || edge(last) + last_off - placed !== size) return undefined;
-    return { values: [first, first_off, last, last_off], delta: placed - start };
+    const close = (left: number, right: number) => Math.abs(left - right) < 1e-6;
+    if (!close(placed, moved) || !close(edge(last) + last_off - placed, size)) return undefined;
+    return { values: [first, first_off, last, last_off], delta: micro(placed - start) };
 }
 
 /** Pixels in each unit a VML style may give a margin in. */

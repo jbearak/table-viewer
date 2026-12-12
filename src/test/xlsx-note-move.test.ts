@@ -523,8 +523,9 @@ describe('a cut moves its notes', () => {
             fractional, [{ sheetIndex: 0, edits: cut([1, 1], to, 'x') }])), '/xl/drawings/vmlDrawing1.vml'))![1];
         // Sideways, as XlsxWriter places its own C2 note.
         expect(anchor([1, 2])).toBe('3, 15, 0, 10, 5, 15, 4, 3.5');
-        // Down a row, past the 20.5-pixel row, keeping its size.
-        expect(anchor([2, 1]).split(', ').slice(0, 3)).toEqual(['2', '15', '1']);
+        // Down a row, past the 20.5-pixel row, as XlsxWriter places its own
+        // B3 note.
+        expect(anchor([2, 1])).toBe('2, 15, 1, 10, 4, 15, 5, 3.5');
     });
 
     it('keeps an openpyxl box on the sheet when its note moves to A1', () => {
@@ -539,5 +540,39 @@ describe('a cut moves its notes', () => {
         expect(worksheet_layout(SHEET(`<cols><col min="1" max="1" width="${digits}x"/></cols><sheetData/>`))).toBeUndefined();
         expect(moved_shape_style(`margin-left:${digits}pt!`, 64, 0)).toBeUndefined();
         expect(performance.now() - started).toBeLessThan(1_000);
+    });
+    it('replays a chain of cuts gesture by gesture, the box clamped where a cut clamped it', () => {
+        const g7 = (edits: XlsxCellEdit[]) => shapes(save(edits))[4];
+        // G7 to G1 slides the box down onto the sheet; G1 to G3 then moves
+        // that box two rows, not the one row a direct G7 to G3 would.
+        expect(g7(cut([6, 6], [0, 6], 'x'))).toMatchObject({ anchor: '7, 15, 0, 10, 9, 15, 4, 4', top: '7.5' });
+        expect(g7([
+            { row: 6, col: 6, value: '' },
+            { row: 0, col: 6, value: '', valueEditOrder: 2, movedFrom: { row: 6, col: 6, order: 1 } },
+            { row: 2, col: 6, value: 'x', valueEditOrder: 2, movedFrom: { row: 0, col: 6, order: 2 } },
+        ])).toMatchObject({ anchor: '7, 15, 2, 10, 9, 15, 6, 4', row: '2', top: '37.5' });
+        expect(g7(cut([6, 6], [2, 6], 'x'))).toMatchObject({ anchor: '7, 15, 1, 10, 9, 15, 5, 4' });
+    });
+
+    it('counts every link to a notes part, a repeated Id included', () => {
+        const shared = ZipPackage.open(raw);
+        shared.add('/xl/worksheets/_rels/sheet2.xml.rels', Buffer.from(
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/>'
+            + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/x.png"/>'
+            + '</Relationships>'));
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), shared.write())).toThrow(/another worksheet shares/);
+    });
+
+    it('keeps fractional offsets inside a cell and writes them as the reader reads them', () => {
+        const geometry = worksheet_geometry(SHEET('<sheetData/>'));
+        expect(geometry.row_at(39.5)).toEqual({ row: 1, offset: 19.5 });
+        expect(geometry.column_at(127.25)).toEqual({ col: 1, offset: 63.25 });
+        // Across the narrow column E by pixels: offsets of 0.1 and 1.1 stay
+        // within a millionth.
+        const narrow = worksheet_layout(SHEET('<cols><col min="5" max="5" width="2.7109375" customWidth="1"/></cols><sheetData/>'))!;
+        const box = moved_note_box([1, 0.1, 0, 2, 3, 1.1, 3, 16], narrow, 7, { row: 0, col: 0 }, { row: 0, col: 3 }) as MovedNoteBox;
+        for (const value of box.values) expect(String(value)).toMatch(/^\d+(\.\d{1,6})?$/);
+        expect(box.values).toEqual([4, 0.1, 0, 2, 6, 46.1, 3, 16]);
     });
 });

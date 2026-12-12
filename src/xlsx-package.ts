@@ -682,9 +682,13 @@ function worksheet_part_sources(
     for (const part of parts) {
         const text = read_part_text(zip, `/${rels_path_for_part(part.path)}`);
         if (text === null) continue;
-        for (const relationship of parse_relationships(text).values()) {
-            if (relationship.external) continue;
-            const identity = part_identity(resolve_target(part.path, relationship.target));
+        // Every link, read element by element: a repeated Id can't hide one.
+        const document = scan_relationships_document(text);
+        if (document === undefined) continue;
+        for (const { openTag } of document.relationships) {
+            const target = get_xml_attr(openTag, 'Target');
+            if (target === null || get_xml_attr(openTag, 'TargetMode') === 'External') continue;
+            const identity = part_identity(resolve_target(part.path, target));
             const list = sources.get(identity);
             if (list === undefined) sources.set(identity, [part.path]);
             else list.push(part.path);
@@ -769,6 +773,8 @@ function moved_note_parts(
         if (at.has(cell_key)) repeated.add(cell_key);
         at.set(cell_key, cell_key);
     }
+    // Each note's cells, gesture by gesture, by the cell it started on.
+    const paths = new Map<string, string[]>();
     const gestures = new Map<number, XlsxFormulaCellMove[]>();
     for (const move of moves) {
         const gesture = gestures.get(move.order ?? 0) ?? [];
@@ -791,6 +797,9 @@ function moved_note_parts(
             // deletes one.
             if (at.has(destination)) refuse(origin, `would land on ${a1(destination)}, which has a note of its own`);
             at.set(destination, origin);
+            const path = paths.get(origin);
+            if (path === undefined) paths.set(origin, [origin, destination]);
+            else path.push(destination);
         }
     }
     const moved = new Map<string, string>();
@@ -912,13 +921,25 @@ function moved_note_parts(
             continue;
         }
         if (!note.anchor.valid) unreadable(origin, 'a drawing');
-        const box = moved_note_box(note.anchor.values, sheet_layout(), sheet_font().digit_width, from, to);
-        if (box === 'font') {
-            refuse(origin, `can't be placed on ${a1(destination)}: Table Viewer doesn't know how wide columns are `
-                + `in the workbook's font, ${sheet_font().font}`);
+        // Gesture by gesture, each starting from the box the last one left,
+        // as saving after each cut would.
+        let values: readonly number[] = note.anchor.values;
+        let dx: number | undefined = 0;
+        let dy = 0;
+        const path = paths.get(origin) ?? [origin, destination];
+        for (let hop = 1; hop < path.length; hop += 1) {
+            if (path[hop] === path[hop - 1]) continue;
+            const box = moved_note_box(values, sheet_layout(), sheet_font().digit_width, cell_of(path[hop - 1]), cell_of(path[hop]));
+            if (box === 'font') {
+                refuse(origin, `can't be placed on ${a1(path[hop])}: Table Viewer doesn't know how wide columns are `
+                    + `in the workbook's font, ${sheet_font().font}`);
+            }
+            if (box === undefined) unreadable(origin, 'a drawing');
+            const moved_box = box as MovedNoteBox;
+            values = moved_box.values;
+            dx = dx === undefined || moved_box.dx === undefined ? undefined : dx + moved_box.dx;
+            dy += moved_box.dy;
         }
-        if (box === undefined) unreadable(origin, 'a drawing');
-        const { values, dx, dy } = box as MovedNoteBox;
         const original = utf8_text(vml_bytes, note.anchor.start, note.anchor.end);
         vml_edits.push({ start: note.anchor.start, end: note.anchor.end, text: anchor_text(original, values) });
         if (note.style !== undefined) {
