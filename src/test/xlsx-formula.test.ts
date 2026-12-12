@@ -174,6 +174,11 @@ describe('translate_a1_formula', () => {
         )).toBe('SUM(B:D)+SUM($D:G)+SUM(3:5)+SUM($5:8)');
     });
 
+    it('translates shared whole axes with spacing and repeated qualifiers', () => {
+        expect(translate_a1_formula("SUM(2 : $4,Data!$A:Data!C,'Q 1'!B : 'Q 1'!D)", 1, 2))
+            .toBe("SUM(3 : $4,Data!$A:Data!E,'Q 1'!D : 'Q 1'!F)");
+    });
+
     it('does not translate quoted text, sheet names, brackets, or function names', () => {
         expect(translate_a1_formula(
             '"A1"&\'Sheet A1\'!B2+[Book1]Sheet1!C3+LOG10(A1)',

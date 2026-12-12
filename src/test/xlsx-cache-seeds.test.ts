@@ -37,7 +37,7 @@ function stored(xml: string, ref: string) {
 
 describe('calls that invalidate on a workbook edit', () => {
     it('recognizes the built-in catalogue independently of calculator support', () => {
-        const volatile = new Set('INDIRECT OFFSET TODAY NOW RAND RANDBETWEEN RANDARRAY CELL INFO RTD WEBSERVICE STOCKHISTORY'.split(' '));
+        const volatile = new Set('INDIRECT OFFSET TODAY NOW RAND RANDBETWEEN RANDARRAY CELL INFO RTD WEBSERVICE STOCKHISTORY SUMIF AVERAGEIF COUNTIFS'.split(' '));
         expect(EXCEL_FUNCTIONS.size).toBe(535);
         for (const name of EXCEL_FUNCTIONS) {
             expect(recalculates_on_edit('=_xlfn.' + name + '()'), name).toBe(volatile.has(name));

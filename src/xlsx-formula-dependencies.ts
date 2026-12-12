@@ -1,0 +1,153 @@
+import {
+    MAX_WORKBOOK_FORMULA_RANGES,
+    MAX_WORKBOOK_FORMULA_REFERENCES,
+    assert_safe_formula_ranges,
+    assert_safe_formula_references,
+    type WorkbookBudget,
+} from './spreadsheet-safety';
+import {
+    a1_formula_references,
+    find_sheet_index,
+    formula_reference_tokens,
+    resolve_3d_references,
+    three_d_formula_issues,
+    workbook_a1_formula_references,
+    workbook_range_reference,
+    workbook_reference_key,
+    type WorkbookA1FormulaReference,
+} from './xlsx-formula';
+import { recalculates_on_edit, type FormulaCacheDependencies } from './xlsx-formula-cache';
+
+const STRIDE = 7;
+
+function append(out: number[], row: number, column: number, ref: WorkbookA1FormulaReference): void {
+    out.push(row, column, ref.sourceSheetIndex, ref.firstRow, ref.firstColumn, ref.lastRow, ref.lastColumn);
+}
+
+/** One collection path for both readers and the unplanned worksheet writer.
+ * Only the original A1 records count towards open and Save admission. */
+export function collect_formula_dependencies(
+    budget: WorkbookBudget, formula: string, row: number, column: number,
+    sheet_index: number, sheet_names: readonly string[],
+    ordinary: number[], three_d: number[], cache: FormulaCacheDependencies,
+): void {
+    const scan = formula.includes(':') ? { needsRangeTokens: false } : undefined;
+    const direct = workbook_a1_formula_references(formula, sheet_index, sheet_names, scan);
+    for (const ref of direct) {
+        assert_safe_formula_references(budget, 1);
+        if (ref.firstRow !== ref.lastRow || ref.firstColumn !== ref.lastColumn) assert_safe_formula_ranges(budget, 1);
+        append(ordinary, row, column, ref);
+    }
+    // Without a workbook a qualified reference might name the sheet itself.
+    const unknown_sheet = !sheet_names[sheet_index] && formula.includes('!')
+        && a1_formula_references(formula).some(ref => ref.sheetName !== undefined);
+    if (unknown_sheet || recalculates_on_edit(formula)) cache.onEdit.push(row, column);
+    if (!scan?.needsRangeTokens) return;
+
+    const lex = formula_reference_tokens(formula, { cacheOnly: true });
+    const seen = new Set(direct.map(workbook_reference_key));
+    const spans = three_d_formula_issues(formula, lex);
+    if (spans.length) {
+        if (budget.collected_3d_references >= MAX_WORKBOOK_FORMULA_REFERENCES) {
+            cache.onEdit.push(row, column);
+            return;
+        }
+        collect_3d_formula_dependencies(budget, resolve_3d_references(formula, sheet_names, spans, seen),
+            row, column, three_d, cache.onEdit);
+    }
+    // A function, name or parenthesis can supply either end. Knowing the
+    // points inside the operands does not cover the area between them.
+    if (lex.issues.some(issue => issue.kind === 'rangeOperand'
+        || (issue.kind === 'mixedSheets' && (issue.worksheets.length !== 3
+            || find_sheet_index(sheet_names, issue.worksheets[1]!) < 0)))) {
+        cache.onEdit.push(row, column);
+        return;
+    }
+    for (const token of lex.references) {
+        if (token.corners.length !== 2) continue;
+        const sheet = token.sheetName === undefined ? sheet_index : find_sheet_index(sheet_names, token.sheetName);
+        if (sheet < 0) {
+            cache.onEdit.push(row, column);
+            return;
+        }
+        const ref = workbook_range_reference(token, sheet);
+        const key = workbook_reference_key(ref);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (budget.collected_supplemental_ranges >= MAX_WORKBOOK_FORMULA_RANGES) {
+            cache.onEdit.push(row, column);
+            return;
+        }
+        budget.collected_supplemental_ranges++;
+        append(cache.ranges ??= [], row, column, ref);
+    }
+}
+
+function collect_3d_formula_dependencies(
+    budget: WorkbookBudget, references: readonly WorkbookA1FormulaReference[],
+    row: number, column: number, out: number[], on_edit: number[],
+): void {
+    const ranges = references.filter((reference) =>
+        reference.firstRow !== reference.lastRow
+        || reference.firstColumn !== reference.lastColumn).length;
+    // A formula past either cap could never be admitted. Skipped, it takes
+    // no room from a later one that could.
+    if (
+        budget.collected_3d_references + references.length > MAX_WORKBOOK_FORMULA_REFERENCES
+        || budget.collected_3d_ranges + ranges > MAX_WORKBOOK_FORMULA_RANGES
+    ) {
+        on_edit.push(row, column);
+        return;
+    }
+    budget.collected_3d_references += references.length;
+    budget.collected_3d_ranges += ranges;
+    for (const reference of references) append(out, row, column, reference);
+}
+
+/**
+ * Drop, in place, each formula's optional records that cannot fit beside
+ * every ordinary A1 reference the workbook's budget charged, so the metadata
+ * carries only what the formula graph could keep. Each formula is checked on
+ * its own: which of several fit together depends on the Header Row, so the
+ * graph decides that. Structured references are
+ * left out of that count: the graph keeps them only under an active Header
+ * Row, which can change after open. The graph checks again when it compiles;
+ * this only spares a snapshot the records it could never keep.
+ */
+export function prune_optional_formula_dependencies(
+    budget: WorkbookBudget,
+    sheets: readonly number[][],
+    on_edit: readonly number[][],
+): void {
+    const references_left = MAX_WORKBOOK_FORMULA_REFERENCES
+        - (budget.total_formula_references - budget.structured_references);
+    const ranges_left = MAX_WORKBOOK_FORMULA_RANGES
+        - (budget.total_formula_ranges - budget.structured_ranges);
+    for (const [sheet, records] of sheets.entries()) {
+        let kept = 0;
+        let offset = 0;
+        while (offset < records.length) {
+            let end = offset;
+            let references = 0;
+            let ranges = 0;
+            while (
+                end < records.length
+                && records[end] === records[offset]
+                && records[end + 1] === records[offset + 1]
+            ) {
+                references += 1;
+                if (records[end + 3] !== records[end + 5] || records[end + 4] !== records[end + 6]) {
+                    ranges += 1;
+                }
+                end += STRIDE;
+            }
+            if (references <= references_left && ranges <= ranges_left) {
+                for (let index = offset; index < end; index += 1) records[kept++] = records[index];
+            } else {
+                on_edit[sheet].push(records[offset], records[offset + 1]);
+            }
+            offset = end;
+        }
+        records.length = kept;
+    }
+}

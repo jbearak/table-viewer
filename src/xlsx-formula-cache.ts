@@ -5,6 +5,8 @@ import { a1_formula_reference_at, opaque_span_end_at, type A1FormulaReference } 
 const RECALCULATE_ON_EDIT = new Set([
     'INDIRECT', 'OFFSET', 'TODAY', 'NOW', 'RAND', 'RANDBETWEEN', 'RANDARRAY',
     'CELL', 'INFO', 'RTD', 'WEBSERVICE', 'STOCKHISTORY',
+    // These calls can read beyond the written endpoints of an argument.
+    'SUMIF', 'AVERAGEIF', 'COUNTIFS',
 ]);
 
 /** A volatile call or a function whose inputs we can't know (including add-ins). */
@@ -38,6 +40,8 @@ export function recalculates_on_edit(formula: string): boolean {
 export interface FormulaCacheDependencies {
     /** Row/column pairs, including owners of 3D records that couldn't fit. */
     readonly onEdit: number[];
+    /** Supplemental range records, admitted after ordinary, Header Row and 3D reads. */
+    ranges?: number[];
     /** Array and what-if outputs, including the top-left anchor. */
     readonly outputs: A1FormulaReference[];
     /** Accumulated during collection so unrelated reads need no index. */

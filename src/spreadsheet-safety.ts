@@ -76,6 +76,8 @@ export interface WorkbookBudget {
     collected_3d_references: number;
     /** The ranges among `collected_3d_references`. */
     collected_3d_ranges: number;
+    /** Additional range spellings cannot displace a later 3D record. */
+    collected_supplemental_ranges: number;
     /**
      * Structured references among the charged totals. The formula graph keeps
      * one only while its sheet's Header Row is on, so pruning 3D records
@@ -106,6 +108,7 @@ export function create_workbook_budget(): WorkbookBudget {
         total_merged_cells: 0,
         collected_3d_references: 0,
         collected_3d_ranges: 0,
+        collected_supplemental_ranges: 0,
         structured_references: 0,
         structured_ranges: 0,
     };

@@ -38,13 +38,11 @@ import {
 } from './formula-dependencies';
 import {
     a1_formula_reference_at,
-    a1_formula_references,
     is_xlsx_formula_text,
     compile_a1_formula_move_retargeter,
     formula_delimiters_balanced,
     retarget_renamed_structured_formula,
     translate_a1_formula,
-    workbook_a1_formula_references,
     type XlsxFormulaCellMove,
     type StructuredFormulaColumnRename,
 } from './xlsx-formula';
@@ -57,8 +55,6 @@ import {
 } from './xlsx-cell-value';
 import {
     assert_safe_formula_cells,
-    assert_safe_formula_ranges,
-    assert_safe_formula_references,
     assert_safe_xlsx_cell_text_length,
     assert_safe_xlsx_formula_text,
     assert_safe_xlsx_formula_xml_bytes,
@@ -71,8 +67,8 @@ import {
     shared_formula_expansion,
 } from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
-import { collect_formula_output, recalculates_on_edit, type FormulaCacheDependencies } from './xlsx-formula-cache';
-import { collect_3d_formula_dependencies } from './three-d-formula-dependencies';
+import { collect_formula_output, type FormulaCacheDependencies } from './xlsx-formula-cache';
+import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
 export { iso_to_serial } from './xlsx-cell-value';
 
@@ -2296,40 +2292,9 @@ function worksheet_formula_state(
             ...formula.dataTableInputs,
         ]) {
             assert_safe_xlsx_formula_text(formula_text);
-            for (const reference of workbook_a1_formula_references(
-                formula_text,
-                sheet_index,
-                sheet_names,
-            )) {
-                assert_safe_formula_references(formula_budget, 1);
-                if (
-                    reference.firstRow !== reference.lastRow
-                    || reference.firstColumn !== reference.lastColumn
-                ) assert_safe_formula_ranges(formula_budget, 1);
-                dependencies.push(
-                    formula.row,
-                    formula.col,
-                    reference.sourceSheetIndex,
-                    reference.firstRow,
-                    reference.firstColumn,
-                    reference.lastRow,
-                    reference.lastColumn,
-                );
-            }
-            // A standalone part has no workbook from which to look up its
-            // name. Any qualified reference might point back to this sheet.
-            const unknown_sheet = !sheet_name && formula_text.includes('!')
-                && a1_formula_references(formula_text).some(ref => ref.sheetName !== undefined);
-            if (unknown_sheet || recalculates_on_edit(formula_text)) formulaCache.onEdit.push(formula.row, formula.col);
-            collect_3d_formula_dependencies(
-                formula_budget,
-                formula_text,
-                formula.row,
-                formula.col,
-                sheet_index,
-                sheet_names,
-                three_d,
-                formulaCache.onEdit,
+            collect_formula_dependencies(
+                formula_budget, formula_text, formula.row, formula.col, sheet_index, sheet_names,
+                dependencies, three_d, formulaCache,
             );
         }
     }
