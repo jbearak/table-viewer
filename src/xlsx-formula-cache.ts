@@ -86,7 +86,7 @@ export function collect_formula_output(
     }
 }
 
-/** Only newly typed formulas need a shape guess. Arithmetic on scalar
+/** Newly typed and uncached formulas need a shape guess. Arithmetic on scalar
  * operands and reductions with scalar results cannot spill. Anything
  * else (including names, UDFs and XLOOKUP) may return a rectangle. */
 export function spill_formula(text: string): boolean {

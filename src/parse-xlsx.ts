@@ -1,7 +1,7 @@
 import { defined_name_collector, type DefinedNameCollector } from './xlsx-defined-names';
 import type { FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { PENDING_SPILL, collect_group, group_context, type GroupContext } from './xlsx-formula-groups';
+import { collect_group, group_context, type GroupContext } from './xlsx-formula-groups';
 import { ZipPackage, ZipPackageError } from './zip-package';
 import {
     assert_safe_sheet_count,
@@ -88,7 +88,6 @@ import {
     is_tag_boundary,
     live_tags,
     scan_rows,
-    starts_with_bytes,
     too_many_children_message,
     utf8_text,
     worksheet_scan_input,
@@ -982,11 +981,10 @@ function parse_worksheet_core(
                         effective_formula = `=${text}`;
                     }
                     if (type === 'shared') shared_text = translated_master ?? text;
-                    collect_group(formula_cache, sheet_index, row, col, type, reference,
+                    collect_group(formula_cache, sheet_index, row, col, type, reference, effective_formula ?? '',
                         get_tag_attr(xml, cell_span.start, cell_span.inner_start, 'cm'),
                         v_bytes?.length ? (v_bytes.length > 64 ? 'cached' : utf8_text(v_bytes)) : undefined,
-                        key => get_tag_attr(xml, formula.start, formula.inner_start, key), groups,
-                        !v_bytes && starts_with_bytes(xml, PENDING_SPILL, formula.start - PENDING_SPILL.length));
+                        key => get_tag_attr(xml, formula.start, formula.inner_start, key), groups);
                     if (type === 'dataTable') {
                         formula_is_data_table = true;
                         opaque_formula_cells.add(`${row}:${col}`);

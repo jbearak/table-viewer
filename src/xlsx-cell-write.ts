@@ -70,7 +70,7 @@ import {
 import { display_date_to_serial } from './spreadsheet-format';
 import { spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { PENDING_SPILL, collect_group, type GroupContext } from './xlsx-formula-groups';
+import { collect_group, type GroupContext } from './xlsx-formula-groups';
 import { DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
@@ -335,8 +335,7 @@ function build_cell_xml(
         const cached = formula_result === undefined
             ? ''
             : `<${q('v')}>${encode_xml(formula_result)}</${q('v')}>`;
-        const pending = !cached && (edit.renamed_spill ?? spill_formula(value)) ? PENDING_SPILL : '';
-        return `<${q('c')} r="${ref}"${style_attr}>${pending}<${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
+        return `<${q('c')} r="${ref}"${style_attr}><${q('f')}>${encode_xml(value.slice(1))}</${q('f')}>${cached}</${q('c')}>`;
     }
     if (edit.carried !== undefined) {
         const { name, attributes, inner } = edit.carried;
@@ -1762,6 +1761,8 @@ interface WorksheetFormulaCell {
     readonly sharedIndex: string | null;
     readonly text: string;
     readonly dataTableInputs: readonly string[];
+    /** An uncached shared follower has no text until its master is translated. */
+    readonly uncachedSharedCm?: string | null;
 }
 
 interface WorksheetFormulaState {
@@ -2259,12 +2260,13 @@ function worksheet_formula_state(
             const attr = (key: string) => get_tag_attr(xml, formula.start, formula.inner_start, key);
             const reference = attr('ref');
             const value = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
-            collect_group(formulaCache, sheet_index, row, col, type, reference,
-                get_tag_attr(xml, cell.start, cell.inner_start, 'cm'),
-                value && value.inner_end - value.inner_start <= 64
-                    ? xml_character_data(xml, value.inner_start, value.inner_end) : value ? 'cached' : undefined,
-                attr, groups, !value && starts_with_bytes(xml, PENDING_SPILL, formula.start - PENDING_SPILL.length));
+            const cached = value && value.inner_end - value.inner_start <= 64
+                ? xml_character_data(xml, value.inner_start, value.inner_end) : value ? 'cached' : undefined;
+            const cm = get_tag_attr(xml, cell.start, cell.inner_start, 'cm');
+            const defer = !cached && type === 'shared' && reference === null;
+            if (!defer) collect_group(formulaCache, sheet_index, row, col, type, reference, text, cm, cached, attr, groups);
             formulas.push({
+                ...(defer ? { uncachedSharedCm: cm } : {}),
                 row,
                 col,
                 type,
@@ -2332,6 +2334,10 @@ function worksheet_formula_state(
             }
         } else if (formula.text !== '') {
             effective = `=${formula.text}`;
+        }
+        if (formula.uncachedSharedCm !== undefined) {
+            collect_group(formulaCache, sheet_index, formula.row, formula.col, 'shared', null, effective ?? '',
+                formula.uncachedSharedCm, undefined, () => null, groups);
         }
         if (!tables && effective?.includes('[')) formulaCache.onEdit.push(formula.row, formula.col);
         for (const formula_text of [

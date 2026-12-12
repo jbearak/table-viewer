@@ -67,6 +67,7 @@ it('publishes a typed spill before planning or calculating a downstream target a
     for (const bytes of [save(raw, changes), save(raw, changes, { formulaDependencies: sheets }),
         run(structuredClone(job(raw, changes, { formulaWritePlan: stale })))]) {
         await check(bytes, { 0: { E1: null, F1: null } });
+        expect(part_text(bytes, 'xl/worksheets/sheet1.xml')).toContain('<c r="D1"><f>_xlfn.SEQUENCE(4)</f></c>');
     }
 });
 
@@ -327,6 +328,7 @@ it.each(['=_xlfn.XLOOKUP(A1,A1:A2,B1:C2)', '=IFERROR(B1#,{1,2})', '=B1:C1', '=My
             '0:4': { value: formula, base: '' }, '0:0': { value: '3', base: '1' },
         } }])).success).toBe(true);
         await check(viewer.file.bytes, { 0: { G1: null } });
+        expect(part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')).not.toContain('<!--');
         const reopened = await XlsxDataSource.create(viewer.file.bytes);
         expect(calculate(reopened, { edits: [], targets: [address(6)] })[0]?.value).toBeUndefined();
         const replaced = save(viewer.file.bytes, [{ sheetIndex: 0, edits: [{ row: 0, col: 4, value: '7' }] }]);
@@ -354,7 +356,7 @@ it('does not classify stored scalar formulas by nested array calls', async () =>
     // The generators automatically mark these functions as array formulas.
     for (const f of ['SUM(TRANSPOSE(A2:A5))', 'INDEX(LINEST(A2:A5,A2:A5),1)', 'SUM(_xlfn.FILTER(A2:A5,A2:A5>0))']) {
         const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
-            + row(1, [cell('B1', { f, v: 5 }), cell('D1', { f: '_xlfn.SEQUENCE(2)' })]) + row(2, [cell('A2', 5)])
+            + row(1, [cell('B1', { f, v: 5 }), cell('D1', { f: '_xlfn.SEQUENCE(2)', v: 1 })]) + row(2, [cell('A2', 5)])
             + row(3, [cell('B3', { f: 'A2+1', v: 6 }), cell('C3', { f: 'B3+1', v: 7 })])
             + row(4, [cell('B4', { f: '2+2', v: 4 }), cell('C4', { f: 'B4+1', v: 5 })]) + '</sheetData>' }] });
         const data = await XlsxDataSource.create(raw);
@@ -364,6 +366,34 @@ it('does not classify stored scalar formulas by nested array calls', async () =>
         expect(bounded(data, { edits, targets: [address(2, 3)] })[0]?.value).toBe('5');
         await check(save(raw, [{ sheetIndex: 0, edits: [{ row: 1, col: 0, value: '6' }] }]),
             { 0: { B1: null, B3: null, C3: null, C4: 5 } });
+    }
+});
+
+it.each(['', '<v/>', '<v></v>'])('recognizes an uncached spill with %s and preserves scalar reductions', async value => {
+    // The generators cannot mix uncached plain spills with chosen cached results.
+    const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
+        + row(1, [cell('A1', 5), cell('B1', { f: 'SUM(TRANSPOSE(A1:A2))' }),
+            `<c r="D1"><f>_xlfn.SEQUENCE(2)</f>${value}</c>`,
+            cell('F1', { f: 'D2+1', v: 1 }), cell('G1', { f: 'B2+1', v: 1 })])
+        + row(2, [cell('A2', 1)]) + '</sheetData>' }] });
+    const data = await XlsxDataSource.create(raw);
+    for (const sheets of [data.meta().sheets, (await parse_xlsx(raw)).data.sheets]) {
+        expect(sheets[0].formulaCache?.dynamic).toEqual([{ firstRow: 0, lastRow: 0, firstColumn: 3, lastColumn: 3 }]);
+    }
+    expect(calculate(data, { edits: [], targets: [address(5)] })[0]?.value).toBeUndefined();
+    for (const bytes of await writes(raw, 0, 0, 0, '5')) {
+        await check(bytes, { 0: { D1: null, F1: null, G1: 1 } });
+    }
+});
+
+it('checks an uncached shared follower after translating its cached master', async () => {
+    // Neither generator creates this mix of cached and uncached shared formulas.
+    const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
+        + row(1, [cell('A1', 5), cell('B1', { f: '_xlfn.SEQUENCE(2)', shared: { si: 0, ref: 'B1:C1' }, v: 1 }),
+            cell('C1', { f: '', shared: { si: 0 } }), cell('F1', { f: 'C2+1', v: 1 }),
+            cell('G1', { f: 'B2+1', v: 1 })]) + '</sheetData>' }] });
+    for (const bytes of await writes(raw, 0, 0, 0, '5')) {
+        await check(bytes, { 0: { B1: 1, C1: null, F1: null, G1: 1 } });
     }
 });
 
