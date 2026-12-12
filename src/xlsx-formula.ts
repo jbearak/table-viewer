@@ -2235,6 +2235,25 @@ function metadata_area_shift(
         : { rowDelta: current.firstRow - bounds.firstRow, columnDelta: current.firstColumn - bounds.firstColumn };
 }
 
+/** Excel's limit on nested levels in one formula. */
+const MAX_EXCEL_NESTING = 64;
+
+/** Whether parentheses outside strings and quoted names nest deeper than `limit`. */
+function parenthesis_depth_exceeds(formula: string, limit: number): boolean {
+    let depth = 0;
+    for (let index = 0; index < formula.length;) {
+        const char = formula[index];
+        if (char === '"' || char === "'") {
+            index = opaque_span_end_at(formula, index) ?? formula.length;
+            continue;
+        }
+        if (char === '(' && ++depth > limit) return true;
+        if (char === ')' && depth > 0) depth -= 1;
+        index += 1;
+    }
+    return false;
+}
+
 /**
  * Retarget a defined name, or an Excel table's calculated column formula,
  * after a cut, and return the very same string when nothing moved.
@@ -2270,6 +2289,13 @@ export function retarget_moved_metadata_formula(
     options: { readonly patternRows?: number; readonly onStranded?: () => void } = {},
 ): string {
     if (index.bySheet.size === 0) return formula;
+    // Excel nests formulas at most 64 levels deep. Past that, lexing range
+    // operands costs time quadratic in the depth, so such a formula is only
+    // checked: refused if a cell's formula would change, as before.
+    if (parenthesis_depth_exceeds(formula, MAX_EXCEL_NESTING)) {
+        if (index.retargetCellFormula(formula, formula_sheet_index) !== formula) options.onStranded?.();
+        return formula;
+    }
     const { references, issues } = formula_reference_tokens(formula);
     // Issues can nest or overlap (`((C1):D1):D1`): their union is checked,
     // each stretch once.

@@ -2088,29 +2088,20 @@ export function write_xlsx_workbook_cell_edits(
         // Each scan below reads every formula once, so each has its own budget.
         const reader_budget = create_workbook_budget();
         const dependency_budget = create_workbook_budget();
-        const readers: { sheetIndex: number; row: number; column: number }[] = [];
-        const seeds: { sheetIndex: number; row: number; column: number }[] = [];
+        type Address = { sheetIndex: number; row: number; column: number };
+        const readers: Address[] = [];
+        // Every array formula's output range, by its anchor: what reads one
+        // of those cells depends on the array, which the graph doesn't know.
+        const arrays = new Map<string, NonNullable<ReturnType<typeof parse_cell_area>>>();
         const dependency_sheets = parts.map((_part, sheet_index) => {
             const xml = read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save');
             for (const cell of worksheet_formula_cell_texts(worksheet_scan_input(xml), sheet_index, sheet_names, reader_budget)) {
+                const area = cell.arrayRef === undefined ? undefined : parse_cell_area(cell.arrayRef);
+                if (area !== undefined) arrays.set(`${sheet_index}:${cell.row}:${cell.col}`, area);
                 // `INDIRECT` can name a defined name in text, so it may read one.
                 const { identifiers } = formula_targets(cell.text);
                 if (!identifiers.has('indirect') && ![...identifiers].some((identifier) => reading.has(identifier))) continue;
-                const reader = { sheetIndex: sheet_index, row: cell.row, column: cell.col };
-                readers.push(reader);
-                seeds.push(reader);
-                // What reads an array formula reads the cells it fills.
-                const area = cell.arrayRef === undefined ? undefined : parse_cell_area(cell.arrayRef);
-                if (area === undefined) continue;
-                // A range past the budget is left to its own formula's
-                // invalidation, which the writer spreads over the range.
-                const size = (area.last_row - area.first_row + 1) * (area.last_col - area.first_col + 1);
-                if (seeds.length + size > MAX_ARRAY_SEED_CELLS) continue;
-                for (let row = area.first_row; row <= area.last_row; row += 1) {
-                    for (let column = area.first_col; column <= area.last_col; column += 1) {
-                        if (row !== cell.row || column !== cell.col) seeds.push({ sheetIndex: sheet_index, row, column });
-                    }
-                }
+                readers.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
             }
             const { dependencies, threeD } = worksheet_formula_dependencies(
                 worksheet_scan_input(xml),
@@ -2121,12 +2112,53 @@ export function write_xlsx_workbook_cell_edits(
             return { formulaDependencies: dependencies, optionalFormulaDependencies: threeD };
         });
         if (readers.length > 0) {
-            const impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(seeds);
+            const graph = compile_workbook_formula_graph(dependency_sheets);
+            const invalidated = new Set<string>();
+            const found: Address[] = [];
+            let seeded = 0;
+            // An invalidated array formula invalidates the cells it fills, and
+            // so what reads them: repeat until no new array is reached. Each
+            // array's range is seeded once, within one budget for the Save.
+            const fills = (cells: readonly Address[]): Address[] => cells.flatMap((cell) => {
+                const area = arrays.get(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
+                if (area === undefined) return [];
+                arrays.delete(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
+                const size = (area.last_row - area.first_row + 1) * (area.last_col - area.first_col + 1);
+                if (seeded + size > MAX_ARRAY_SEED_CELLS) return [];
+                seeded += size;
+                const out: Address[] = [];
+                for (let row = area.first_row; row <= area.last_row; row += 1) {
+                    for (let column = area.first_col; column <= area.last_col; column += 1) {
+                        if (row !== cell.row || column !== cell.column) out.push({ sheetIndex: cell.sheetIndex, row, column });
+                    }
+                }
+                return out;
+            });
+            const record = (cell: Address): boolean => {
+                const key = `${cell.sheetIndex}:${cell.row}:${cell.column}`;
+                if (invalidated.has(key)) return false;
+                invalidated.add(key);
+                found.push(cell);
+                return true;
+            };
+            readers.forEach(record);
+            for (let batch = [...readers, ...fills(readers)]; batch.length > 0;) {
+                const impact = graph.invalidatedBy(batch);
+                const reached: Address[] = [];
+                for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
+                    for (const cell of impact.forSheet(sheet_index).cells()) {
+                        const address = { sheetIndex: sheet_index, row: cell.row, column: cell.column };
+                        if (record(address)) reached.push(address);
+                    }
+                }
+                batch = fills(reached);
+            }
             for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
+                const cells = found.filter((cell) => cell.sheetIndex === sheet_index);
+                if (cells.length === 0) continue;
                 const sheet = formula_invalidations_by_sheet.get(sheet_index) ?? [];
-                sheet.push(...readers.filter((reader) => reader.sheetIndex === sheet_index));
-                sheet.push(...impact.forSheet(sheet_index).cells());
-                if (sheet.length > 0) formula_invalidations_by_sheet.set(sheet_index, sheet);
+                sheet.push(...cells);
+                formula_invalidations_by_sheet.set(sheet_index, sheet);
             }
         }
     }

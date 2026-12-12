@@ -720,6 +720,60 @@ describe('parts not encoded as UTF-8', () => {
         expect(t).toContain('<c r="F1"><f>1+1</f><v>2</v></c>');
     });
 
+    it('drops caches past an array formula that reads a moved name, through chained arrays', () => {
+        const raw = build_fixture_xlsx({
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + `${cell('A1', { f: 'NamedTotal', v: 10 })}`
+                    + '<c r="B1"><f t="array" ref="B1:C1">A1*{1,2}</f><v>10</v></c><c r="C1"><v>20</v></c>'
+                    + '<c r="D1"><f t="array" ref="D1:E1">C1*{1,1}</f><v>20</v></c><c r="E1"><v>20</v></c>'
+                    + `${cell('F1', { f: 'E1+1', v: 21 })}${cell('G1', { f: '1+1', v: 2 })}</row></sheetData>` },
+            ],
+            definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>',
+        });
+        const t = part_text(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="F1"><f>E1+1</f></c>');
+        expect(t).toContain('<c r="G1"><f>1+1</f><v>2</v></c>');
+    });
+
+    it('saves an unrelated cut in linear time past names nested beyond Excel\'s limit', () => {
+        const nested = (depth: number) => {
+            let text = 'S!$D$1';
+            for (let level = 0; level < depth; level += 1) text = `(${text}:S!$D$1)`;
+            return text;
+        };
+        const time = (depth: number) => {
+            const raw = build_fixture_xlsx({
+                sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` }],
+                definedNames: Array.from({ length: 10 }, (_, index) => `<definedName name="N${index}">${nested(depth)}</definedName>`).join(''),
+            });
+            const started = performance.now();
+            write_xlsx_workbook_cell_edits(raw, [{
+                sheetIndex: 0,
+                edits: [{ row: 0, col: 0, value: '' }, { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } }],
+            }]);
+            return performance.now() - started;
+        };
+        time(400);
+        expect(time(800)).toBeLessThan(250);
+        // Past the limit, a name the cut would change is refused, as before.
+        const deep = build_fixture_xlsx({
+            sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` }],
+            definedNames: `<definedName name="Deep">${'('.repeat(70)}S!$A$1${')'.repeat(70)}</definedName>`,
+        });
+        expect(() => write_xlsx_workbook_cell_edits(deep, [{
+            sheetIndex: 0,
+            edits: [{ row: 0, col: 0, value: '' }, { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } }],
+        }])).toThrow(/defined name "Deep" refers to cells it moves/);
+    });
+
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {
         const raw = build_fixture_xlsx({
             sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],
