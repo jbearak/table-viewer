@@ -1514,17 +1514,30 @@ function defined_names(zip: ZipPackage): DefinedName[] {
     return raw === null ? [] : workbook_defined_names(raw);
 }
 
+/**
+ * The workbook's own SpreadsheetML `<definedName>` elements: those of the
+ * first `<definedNames>` child of `<workbook>` in SpreadsheetML's namespace.
+ * A section inside an extension or alternate content, or another
+ * vocabulary's element of the same name (kept for an `mc:Ignorable`
+ * prefix, say), is not one Excel reads as the workbook's names.
+ */
+export function workbook_defined_name_elements(raw: Uint8Array): QualifiedElementSpan[] {
+    const root = find_first_element_by_local_name(raw, 'workbook');
+    if (root === null) return [];
+    const root_open = opening_tag_text(raw, root.element);
+    const root_declarations = namespace_declarations(root_open);
+    const section = direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames'
+        && is_spreadsheetml(child_namespace(child.name, opening_tag_text(raw, child.element), root.name, root_declarations)));
+    if (section === undefined) return [];
+    const section_open = opening_tag_text(raw, section.element);
+    const section_declarations = new Map([...root_declarations, ...namespace_declarations(section_open)]);
+    return children_named(raw, section.element, 'definedName').filter((child) => is_spreadsheetml(
+        child_namespace(child.name, opening_tag_text(raw, child.element), section.name, section_declarations)));
+}
+
 /** The defined names in workbook XML, as the structural scan reads them. */
 export function workbook_defined_names(raw: Uint8Array): DefinedName[] {
-    // Only the workbook's own `<definedNames>` child: a section inside an
-    // extension or alternate content is not one the writer renders, so the
-    // backstop reads it instead.
-    const root = find_first_element_by_local_name(raw, 'workbook');
-    const section = root === null
-        ? undefined
-        : direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames');
-    if (section === undefined) return [];
-    return children_named(raw, section.element, 'definedName').flatMap((child) => {
+    return workbook_defined_name_elements(raw).flatMap((child) => {
         const open = opening_tag_text(raw, child.element);
         const name = get_attr(open, 'name');
         if (name === null) return [];
@@ -1571,13 +1584,8 @@ export function rewrite_workbook_defined_names(
         readonly rewritable: boolean;
     }) => string,
 ): Uint8Array | undefined {
-    const root = find_first_element_by_local_name(raw, 'workbook');
-    const section = root === null
-        ? undefined
-        : direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'definedNames');
-    if (section === undefined) return undefined;
     const splices: { start: number; end: number; text: string }[] = [];
-    for (const child of children_named(raw, section.element, 'definedName')) {
+    for (const child of workbook_defined_name_elements(raw)) {
         const open = opening_tag_text(raw, child.element);
         const name = get_attr(open, 'name');
         if (name === null || child.element.inner_start === child.element.end) continue;

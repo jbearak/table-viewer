@@ -861,6 +861,34 @@ describe('retarget_moved_metadata_formula', () => {
         expect(retarget_moved_metadata_formula('S!$A$1:$A$4', -1, column, 'absolute')).toBe('S!$A$1:$A$4');
     });
 
+    it('reads a second qualifier named like a cell as a qualifier', () => {
+        const named_like_cells = ['S1'];
+        const column = compile_metadata_move_index(named_like_cells, [
+            move([0, 0], [0, 4]), move([1, 0], [1, 4]), move([2, 0], [2, 4]),
+        ]);
+        expect(retarget_moved_metadata_formula('S1!$A$1:S1!$A$3', 0, column, 'absolute')).toBe('S1!$E$1:S1!$E$3');
+        expect(retarget_moved_a1_formula('=SUM(S1!$A$1:S1!$A$3)', 0, named_like_cells, [
+            move([0, 0], [0, 4]), move([1, 0], [1, 4]), move([2, 0], [2, 4]),
+        ])).toBe('=SUM(S1!$E$1:S1!$E$3)');
+    });
+
+    it('reads a name ending in a combining mark outside the BMP as one name', () => {
+        let reported = false;
+        expect(retarget_moved_metadata_formula('Cost\u{1D185}A1', 0, a1_to_h8, 'absolute', { onStranded: () => { reported = true; } }))
+            .toBe('Cost\u{1D185}A1');
+        expect(reported).toBe(false);
+    });
+
+    it('checks nested range operands once, however many cuts there are', () => {
+        let nested = 'S!$C$1';
+        for (let depth = 0; depth < 1_280; depth += 1) nested = `(${nested}):S!$D$1`;
+        const cuts = compile_metadata_move_index(sheets, Array.from({ length: 12 }, (_, order) => move([100 + order, 0], [100 + order, 1], order)));
+        const started = performance.now();
+        retarget_moved_metadata_formula(nested, 0, cuts, 'absolute');
+        // The lexer's own reporting of nested operands is the floor here.
+        expect(performance.now() - started).toBeLessThan(2_000);
+    });
+
     it('follows chained cuts in order, on the right sheet', () => {
         const chained = compile_metadata_move_index(sheets, [
             move([0, 0], [0, 1], 1),

@@ -77,6 +77,7 @@ import {
     element_character_data,
     element_formula_text,
     formula_targets,
+    workbook_defined_name_elements,
     type FormulaTargets,
     type StructuralFormulaLocation,
 } from '../xlsx-structural-support';
@@ -873,12 +874,13 @@ class Stage {
         const xml = this.request.workbook_xml;
         const root = find_first_element_by_local_name(xml, 'workbook');
         if (root === null) throw new Error('Workbook has no workbook element');
-        const section = children(xml, root.element, 'definedNames')[0];
-        if (section === undefined) return { names: [] };
+        // The names Save's other readers and writers take as the workbook's.
+        const elements = workbook_defined_name_elements(xml);
+        if (elements.length === 0) return { names: [] };
         const sheets = parse_workbook_xml(utf8_text(xml)).sheets;
         const names: { name: string; text: string }[] = [];
         const splices: Splice[] = [];
-        for (const child of children(xml, section.element, 'definedName')) {
+        for (const child of elements) {
             const open = opening_tag_text(xml, child.element);
             const name = get_attr(open, 'name') ?? '';
             // Character data only, as Save's other readers take it: comments

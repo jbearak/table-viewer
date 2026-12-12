@@ -2552,6 +2552,17 @@ describe('write_xlsx_cell_edits', () => {
         // change is refused, as before.
         expect(() => write_xlsx_workbook_cell_edits(with_names('<definedName name="Odd">People!$A$1<x/></definedName>'), cut))
             .toThrow(/defined name "Odd" refers to cells it moves/);
+        // Another vocabulary's section of the same name, kept for an
+        // ignorable prefix, is neither read nor rewritten.
+        const vendor = patched_basic([[
+            '/xl/workbook.xml',
+            '</sheets>',
+            '</sheets><v:definedNames xmlns:v="urn:vendor"><v:definedName name="RateInput">People!$A$1</v:definedName></v:definedNames>'
+                + '<definedNames><definedName name="RateInput">People!$A$1</definedName></definedNames>',
+        ]]);
+        const vendor_saved = part(write_xlsx_workbook_cell_edits(vendor, cut), '/xl/workbook.xml')!.toString('utf8');
+        expect(vendor_saved).toContain('<v:definedName name="RateInput">People!$A$1</v:definedName>');
+        expect(vendor_saved).toContain('<definedName name="RateInput">People!$B$1</definedName>');
         // With no name moved, the workbook part is byte-for-byte as stored.
         const untouched = with_names('<definedName name="Other">Inventory!$A$1</definedName>');
         expect(part(write_xlsx_workbook_cell_edits(untouched, cut), '/xl/workbook.xml'))

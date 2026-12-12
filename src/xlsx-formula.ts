@@ -1180,6 +1180,12 @@ function lexed_reference_at(formula: string, offset: number): LexedReference | u
     const column = reference_axis_at(formula, start, parse_a1_column_at)!;
     const row = reference_axis_at(formula, column.end, parse_a1_row_at)!;
     const first = first_corner({ row, column }, row.end);
+    if (row.end < end && formula[end] === '!' && sheet !== undefined) {
+        // `S1!A1:S1!A3`: the base grammar took the second qualifier, named
+        // like a cell, for the far corner. A qualified corner reads first.
+        const second = second_corner_at(formula, row.end + 1, 'cell');
+        if (second?.sheet !== undefined) return { kind: 'range', corners: [first, second] };
+    }
     if (row.end < end) {
         const last_column = reference_axis_at(formula, row.end + 1, parse_a1_column_at)!;
         const last_row = reference_axis_at(formula, last_column.end, parse_a1_row_at)!;
@@ -1435,7 +1441,9 @@ export function formula_reference_tokens(formula: string): FormulaReferenceLex {
             continue;
         }
         const previous = formula[index - 1];
-        if (identifier_character(previous) || previous === ']' || previous === '!') {
+        // By code point: a combining mark outside the BMP (`Cost𝆅A1`) still
+        // continues the name before it.
+        if (identifier_character(code_point_before(formula, index)) || previous === ']' || previous === '!') {
             index = span_end ?? index + 1;
             continue;
         }
@@ -2263,8 +2271,16 @@ export function retarget_moved_metadata_formula(
 ): string {
     if (index.bySheet.size === 0) return formula;
     const { references, issues } = formula_reference_tokens(formula);
-    for (const issue of issues) {
-        const text = formula.slice(issue.start, issue.end);
+    // Issues can nest or overlap (`((C1):D1):D1`): their union is checked,
+    // each stretch once.
+    const spans: { start: number; end: number }[] = [];
+    for (const issue of [...issues].sort((left, right) => left.start - right.start)) {
+        const last = spans[spans.length - 1];
+        if (last !== undefined && issue.start < last.end) last.end = Math.max(last.end, issue.end);
+        else spans.push({ start: issue.start, end: issue.end });
+    }
+    for (const span of spans) {
+        const text = formula.slice(span.start, span.end);
         if (index.retargetCellFormula(text, formula_sheet_index) !== text) options.onStranded?.();
     }
     let out = '';
