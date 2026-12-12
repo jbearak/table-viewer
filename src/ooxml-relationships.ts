@@ -135,3 +135,17 @@ export function rels_path_for_part(part_path: string): string {
     const base = slash === -1 ? part_path : part_path.slice(slash + 1);
     return `${dir}_rels/${base}.rels`;
 }
+
+/** Resolve a relationship target against the part that owns the `.rels`. */
+export function resolve_target(source_part: string, target: string): string {
+    const base = target.startsWith('/')
+        ? []
+        : source_part.split('/').slice(0, -1);
+    const out = [...base];
+    for (const segment of target.split('/')) {
+        if (segment === '' || segment === '.') continue;
+        if (segment === '..') { out.pop(); continue; }
+        out.push(segment);
+    }
+    return out.join('/');
+}

@@ -68,7 +68,9 @@ import {
     shared_formula_expansion,
 } from './shared-formula-budget';
 import { display_date_to_serial } from './spreadsheet-format';
-import { collect_formula_output, type FormulaCacheDependencies } from './xlsx-formula-cache';
+import type { FormulaCacheDependencies } from './xlsx-formula-cache';
+import { TableDependencies } from './xlsx-table-dependencies';
+import { collect_group, type GroupContext } from './xlsx-formula-groups';
 import { DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
@@ -1980,6 +1982,8 @@ function owned_grouped_ranges(
         if (start_row !== row || start_col !== col) return;
         const end_col = ref[3] !== undefined ? letter_to_index(upper_letters(ref[3])) : start_col;
         const end_row = ref[4] !== undefined ? Number(ref[4]) - 1 : start_row;
+        if (end_row < row || end_col < col || end_row >= GROUPED_RANGE_ROW_BASE
+            || end_col > GROUPED_RANGE_LAST_COLUMN) return;
         // Each range is confirmed once, however many tags repeat it.
         const key = range_key(kind, start_row, start_col, end_row, end_col);
         if (confirmed.has(key)) return;
@@ -2002,6 +2006,12 @@ function owned_grouped_ranges(
             // Children whose tags don't pair leave the cell's formula unknown,
             // so it confirms nothing (its followers keep their caches).
             if (children === undefined) return;
+            const cached = children.find(c => c.name.split(':').at(-1) === 'v')?.element;
+            // A blocked formula can describe the attempted extent. After
+            // clearing its error the pending anchor still proves no ownership.
+            if (!cached && get_tag_attr(xml, cell.start, cell.inner_start, 'cm') !== null) return;
+            if (cached && cached.inner_end - cached.inner_start <= 64
+                && xml_character_data(xml, cached.inner_start, cached.inner_end) === '#SPILL!') return;
             const own_formula = children.find((child) =>
                 child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
                 && is_spreadsheetml_namespace(element_namespace_from_state(
@@ -2215,8 +2225,11 @@ function worksheet_formula_state(
     formula_budget: WorkbookBudget = create_workbook_budget(),
     names?: DefinedNameCollector,
     replacements?: readonly XlsxCellEdit[],
+    tables?: TableDependencies, groups?: GroupContext,
 ): WorksheetFormulaState {
     const formulas: WorksheetFormulaCell[] = [];
+    const formulaCache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
+    tables?.register(sheet_index, xml, formulaCache);
     // A legacy plan calculated the edited workbook. Replace its input
     // formulas before collecting any ordinary or named edges, including
     // formulas written to previously empty cells. Last edit wins.
@@ -2240,11 +2253,19 @@ function worksheet_formula_state(
             if (edit) pending?.delete(row * 16_384 + col);
             if (text !== '') assert_safe_xlsx_formula_text(text);
             const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
+            const attr = (key: string) => get_tag_attr(xml, formula.start, formula.inner_start, key);
+            const reference = attr('ref');
+            const value = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+            collect_group(formulaCache, sheet_index, row, col, type, reference, text,
+                get_tag_attr(xml, cell.start, cell.inner_start, 'cm'),
+                value && value.inner_end - value.inner_start <= 64
+                    ? xml_character_data(xml, value.inner_start, value.inner_end) : value ? 'cached' : undefined,
+                attr, groups);
             formulas.push({
                 row,
                 col,
                 type,
-                reference: get_tag_attr(xml, formula.start, formula.inner_start, 'ref'),
+                reference,
                 sharedIndex: get_tag_attr(xml, formula.start, formula.inner_start, 'si'),
                 text,
                 dataTableInputs: type === 'dataTable'
@@ -2264,6 +2285,8 @@ function worksheet_formula_state(
     if (pending) for (const edit of pending.values()) {
         if (!is_xlsx_formula_edit(edit)) continue;
         assert_safe_formula_cells(formula_budget, 1);
+        collect_group(formulaCache, sheet_index, edit.row, edit.col, null, null, edit.value, null,
+            undefined, () => null, groups);
         formulas.push({
             row: edit.row, col: edit.col, text: edit.value.slice(1),
             type: null, reference: null, sharedIndex: null, dataTableInputs: [],
@@ -2290,9 +2313,7 @@ function worksheet_formula_state(
 
     const dependencies: number[] = [];
     const three_d: number[] = [];
-    const formulaCache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
     for (const formula of formulas) {
-        collect_formula_output(formulaCache, formula.type, formula.reference, formula.row, formula.col);
         let effective: string | undefined;
         let translated_master: string | undefined;
         if (formula.type === 'shared' && formula.reference === null) {
@@ -2310,6 +2331,11 @@ function worksheet_formula_state(
         } else if (formula.text !== '') {
             effective = `=${formula.text}`;
         }
+        if (effective) {
+            if (!tables && effective.includes('[')) formulaCache.onEdit.push(formula.row, formula.col);
+            if (translated_master) collect_group(formulaCache, sheet_index, formula.row, formula.col,
+                'shared', null, effective, null, 'cached', () => null, groups);
+        }
         for (const formula_text of [
             ...(effective === undefined ? [] : [effective]),
             ...formula.dataTableInputs,
@@ -2319,7 +2345,7 @@ function worksheet_formula_state(
             collect_formula_dependencies(
                 formula_budget, formula_text, formula.row, formula.col, sheet_index, sheet_names,
                 dependencies, three_d, formulaCache, names,
-                formula.type === 'shared' ? translated_master ?? formula.text : undefined,
+                formula.type === 'shared' ? translated_master ?? formula.text : undefined, tables,
             );
         }
     }
@@ -2343,10 +2369,11 @@ export function worksheet_formula_dependencies(
     sheet_data = scan_worksheet_structure(xml).sheet_data,
     names?: DefinedNameCollector,
     replacements?: readonly XlsxCellEdit[],
+    tables?: TableDependencies, groups?: GroupContext,
 ) {
     if (!sheet_data) return {};
     const state = worksheet_formula_state(
-        xml, sheet_data, sheet_names[sheet_index], sheet_index, sheet_names, formula_budget, names, replacements,
+        xml, sheet_data, sheet_names[sheet_index], sheet_index, sheet_names, formula_budget, names, replacements, tables, groups,
     );
     // Keep formulas without dependencies too. A grouped fallback needs all
     // anchors, even on other sheets. The XML need not be in coordinate order.
@@ -2760,6 +2787,7 @@ function apply_cell_edits_bytes(
                     sheetIndex: 0,
                     row: edit.row,
                     column: edit.col,
+                    writesFormula: is_xlsx_formula_edit(edit), value: edit.value,
                 }))).forSheet(0).keys())
                 : new Set((options.formula_result_invalidations ?? []).map(
                     ({ row, column }) => `${row}:${column}`,

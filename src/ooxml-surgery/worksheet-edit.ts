@@ -5,6 +5,7 @@ import {
     col_index_to_letter,
     formula_count,
     formula_tag_summary,
+    is_xlsx_formula_edit,
     set_dimension_row_extent,
     update_formula_cached_values,
     writable_worksheet_sheet_data,
@@ -192,7 +193,9 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
     if (options.formula_result_invalidations === undefined && (structurally_changed || hyperlink_edits.length)) {
         const sheet = standalone_formula_dependencies(structural_xml, options.sheet_name ?? '');
         const address = ({ row, col }: { row: number; col: number }) => ({ sheetIndex: 0, row, column: col });
-        const impact = compile_workbook_formula_graph([sheet]).invalidatedBy(cell_edits.map(address), {
+        const impact = compile_workbook_formula_graph([sheet]).invalidatedBy(cell_edits.map(edit => ({
+            ...address(edit), value: edit.value, writesFormula: is_xlsx_formula_edit(edit),
+        })), {
             contentChanged: true,
             links: hyperlink_edits.map(address),
             removedRows: [...removed_rows].map(row => ({ sheetIndex: 0, row })),

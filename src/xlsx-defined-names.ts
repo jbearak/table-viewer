@@ -213,6 +213,7 @@ export class DefinedNameCollector {
     collect(
         formula: string, sheet: number, row: number, column: number,
         policy: { boundCalls?: Set<number> }, master?: string,
+        table?: (key: string) => void,
     ): boolean {
         try {
             let parsed = master === undefined ? undefined : this.shared.get(master);
@@ -229,6 +230,10 @@ export class DefinedNameCollector {
             for (const use of parsed.uses) {
                 if (builtin(use)) continue;
                 const id = this.resolve(use, sheet);
+                if (id === undefined && table && !use.sheet && !use.workbook && !use.call) {
+                    table(use.key);
+                    continue;
+                }
                 if (id === undefined || --this.remaining < 0) return true;
                 if (use.site !== undefined) (policy.boundCalls ??= new Set()).add(use.site);
                 this.graph.readers.push(id, sheet, row, column);

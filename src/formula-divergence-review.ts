@@ -18,7 +18,7 @@
 import { read_source_columns, type DataSource } from './data-source/interface';
 import { formula_error_catching, formula_ref_error_count, workbook_a1_formula_references } from './xlsx-formula';
 import {
-    calculate_workbook_formula_steps,
+    calculate_workbook_formula_steps, output_visit_budget,
     formula_calculation_workbook,
     type FormulaCalculationAddress,
     type FormulaCalculationEdit,
@@ -335,6 +335,7 @@ function* dependent_steps(
     let targets: FormulaCalculationAddress[] = [];
     let calculated = new Map<string, FormulaCalculationResult>();
     let from_graph = 0;
+    const output_budget = output_visit_budget();
     while (true) {
         const used = new Map<string, FormulaCalculationAddress>();
         if (graph !== undefined && roots.size > 0) {
@@ -361,7 +362,7 @@ function* dependent_steps(
         yield;
         targets = [...used.values(), ...pending];
         from_graph = used.size;
-        calculated = new Map((yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts }))
+        calculated = new Map((yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts }, undefined, output_budget))
             .map((result) => [address_key(result), result]));
         // A pending formula that breaks passes it on to the source formulas that use its cell.
         let grew = false;

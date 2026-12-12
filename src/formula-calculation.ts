@@ -47,7 +47,7 @@ import {
     type ColumnLayout,
     type RowLayout,
 } from './worksheet-layout';
-import { reads_grouped_output } from './xlsx-formula-cache';
+import { reads_grouped_output, spill_formula, spill_origin, table_owner } from './xlsx-formula-cache';
 import { is_plain_record } from './plain-record';
 
 const MAX_RANGE_CELLS_PER_READ = 8_192;
@@ -452,6 +452,10 @@ export function formula_calculation_workbook(
     })));
 }
 
+export function output_visit_budget(): { remaining: number } {
+    return { remaining: MAX_SYNCHRONOUS_CALCULATION_WORK };
+}
+
 /**
  * Calculate selected formulas against canonical workbook coordinates.
  *
@@ -468,6 +472,7 @@ export function* calculate_workbook_formula_steps(
     source: DataSource,
     request: FormulaCalculationRequest,
     max_work?: number,
+    output_budget = output_visit_budget(),
 ): CalculationSteps<readonly FormulaCalculationResult[]> {
     const sheets = source.meta().sheets;
     const layouts = request.layouts !== undefined && request.layouts.length === sheets.length
@@ -518,10 +523,16 @@ export function* calculate_workbook_formula_steps(
         if (!sheet_lookup.has(key)) sheet_lookup.set(key, index);
     });
     const edits = new Map<string, FormulaCalculationEdit>();
+    const typed = new Map<number, A1FormulaReference[]>();
     // A request can carry a hundred thousand edits: index them in slices.
     for (let index = 0; index < request.edits.length; index += 1) {
         const edit = request.edits[index];
         edits.set(address_key(edit), edit);
+        if (edit.writesFormula && spill_formula(edit.value)) {
+            const regions = typed.get(edit.sheetIndex) ?? [];
+            regions.push(spill_origin(edit.row, edit.column));
+            typed.set(edit.sheetIndex, regions);
+        }
         if ((index + 1) % EDITS_PER_CHECKPOINT === 0) yield;
     }
     const pending_header_names = new Map<string, string>();
@@ -578,12 +589,28 @@ export function* calculate_workbook_formula_steps(
     // A grouped follower has no formula text. Its stored number may be stale,
     // and once cleared it must not turn into a zero on the next open. Test
     // ranges before clipping them to the sheet or skipping unpopulated rows.
-    const reads_output = (sheet: number, box: A1FormulaReference): boolean => {
+    // Partial target lists can omit an intermediate with a stale cache.
+    // Follow its actual formula down to the protected input in these books.
+    const check_intermediates = typed.size > 0 || sheets.some(({ formulaCache: c }) =>
+        c && (c.unknownOutput || c.outputs.length || c.dynamic || c.tables || c.tableOwners || c.tablesUnknown));
+    const charge_output = (units: number) => {
+        if ((output_budget.remaining -= units) < 0) throw CALCULATION_WORK_EXHAUSTED;
+        consume_work(units);
+    };
+    const reads_output = (sheet: number, box: A1FormulaReference, target = false): boolean => {
         const cache = sheets[sheet]?.formulaCache;
-        if (!cache?.outputs.length) return false;
+        if (cache?.unknownOutput) return true;
+        const added = typed.get(sheet);
+        if (!added && !cache?.dynamic && !cache?.outputs.length) return false;
         const layout = workbook?.worksheets[sheet];
         if (layout?.rows.hasLiveChange || layout?.columns.hasLiveChange) return true;
-        return reads_grouped_output(cache, box, consume_work);
+        // An existing formula can obstruct growth, so its own position
+        // alone doesn't make its result opaque. A read, even of a blank,
+        // can be reached by every spill origin above and to its left.
+        const origins = !target && (added || cache?.dynamic) ? { ...box, firstRow: 0, firstColumn: 0 } : box;
+        if (added && reads_grouped_output({ outputs: added }, origins, charge_output)) return true;
+        if (cache?.dynamic && reads_grouped_output({ outputs: cache.dynamic }, origins, charge_output)) return true;
+        return !!cache && reads_grouped_output(cache, box, charge_output);
     };
     /**
      * Per sheet, the prospective rows a range aggregate must visit, ascending.
@@ -1136,9 +1163,24 @@ export function* calculate_workbook_formula_steps(
         if (visiting.has(key)) return CYCLE;
 
         const edit = edits.get(key);
-        if (!edit && sheets[address.sheetIndex]?.formulaCache?.outputs.length && reads_output(address.sheetIndex, {
+        if (!edit && check_intermediates && reads_output(address.sheetIndex, {
             firstRow: address.row, lastRow: address.row, firstColumn: address.column, lastColumn: address.column,
-        })) return UNSUPPORTED_FUNCTION;
+        }, targets.has(key))) return UNSUPPORTED_FUNCTION;
+        const cache = sheets[address.sheetIndex]?.formulaCache;
+        if (cache?.tableOwners) {
+            const row = source_row_of(address.sheetIndex, address.row);
+            const column = workbook ? source_columns[address.sheetIndex]?.[address.column] : address.column;
+            if (!edit && row !== undefined && column !== undefined && table_owner(cache, row, column)) {
+                return UNSUPPORTED_FUNCTION;
+            }
+        }
+        // Typed references have no source owner record yet.
+        if (edit?.writesFormula && edit.value.includes('[') && cache && (cache.tablesUnknown || cache.tables)) {
+            const point = { firstRow: address.row, lastRow: address.row, firstColumn: address.column, lastColumn: address.column };
+            if (cache.tablesUnknown || workbook || reads_grouped_output({ outputs: cache.tables! }, point, charge_output)) {
+                return UNSUPPORTED_FUNCTION;
+            }
+        }
         const cell = supplied === undefined ? read_cell(address) : supplied;
         const stored_formula = edit?.writesFormula === true
             ? edit.value
@@ -1160,7 +1202,7 @@ export function* calculate_workbook_formula_steps(
             return UNSUPPORTED_FUNCTION;
         }
         const evaluates_formula = formula !== undefined
-            && (edit !== undefined || targets.has(key) || cell?.formulaResultPending === true);
+            && (check_intermediates || edit !== undefined || targets.has(key) || cell?.formulaResultPending === true);
         if (evaluates_formula) {
             visiting.add(key);
             const value = yield* new Parser(formula, address.sheetIndex, address.row).parse();

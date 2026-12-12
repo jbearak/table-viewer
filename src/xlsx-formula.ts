@@ -2577,7 +2577,9 @@ export interface FormulaNameScan {
  * definition also retain A1 corners (the $ flags matter) and flag grammar
  * we cannot bind. In a cell the ordinary dependency scans handle those.
  */
-export function formula_name_uses(formula: string, definition = false): FormulaNameScan {
+export function formula_name_uses(
+    formula: string, definition = false, structured?: (selector: string, name?: string) => void,
+): FormulaNameScan {
     const uses: FormulaNameUse[] = [];
     const references: FormulaReferenceToken[] = [];
     let unsupported = false;
@@ -2640,6 +2642,7 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
                 word.lastIndex = i;
                 i += word.exec(formula)?.[0].length ?? 0;
             } else {
+                structured?.(formula.slice(i, end));
                 unsupported = true;
                 i = end;
             }
@@ -2689,6 +2692,11 @@ export function formula_name_uses(formula: string, definition = false): FormulaN
             const sheet = prefix && local_sheet_qualifier(prefix.name);
             if (sheet?.includes('[')) continue;
             if (formula[i] === '[') {
+                if (structured) {
+                    const end = opaque_span_end_at(formula, i)!;
+                    structured(formula.slice(i, end), sheet_name_key(name));
+                    i = end;
+                }
                 unsupported = true;
                 continue;
             }
