@@ -2120,9 +2120,11 @@ export function write_xlsx_workbook_cell_edits(
             const found = new Map<number, Address[]>();
             let seeded = 0;
             // Each round walks the graph afresh, so the cells walked are
-            // budgeted; past it, every formula's cache is dropped instead.
+            // budgeted, as are the array cells seeded; past either, every
+            // formula's cache is dropped instead.
             let walked = 0;
             let exhausted = false;
+
             // An invalidated array formula invalidates the cells it fills, and
             // so what reads them: repeat until no new array is reached. Each
             // array's range is seeded once, within one budget for the Save.
@@ -2131,7 +2133,11 @@ export function write_xlsx_workbook_cell_edits(
                 if (area === undefined) return [];
                 arrays.delete(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
                 const size = (area.last_row - area.first_row + 1) * (area.last_col - area.first_col + 1);
-                if (seeded + size > MAX_ARRAY_SEED_CELLS) return [];
+                // Past the budget, every cache is dropped instead (below).
+                if (seeded + size > MAX_ARRAY_SEED_CELLS) {
+                    exhausted = true;
+                    return [];
+                }
                 seeded += size;
                 const out: Address[] = [];
                 for (let row = area.first_row; row <= area.last_row; row += 1) {
@@ -2151,7 +2157,7 @@ export function write_xlsx_workbook_cell_edits(
                 return true;
             };
             readers.forEach(record);
-            for (let batch = [...readers, ...fills(readers)]; batch.length > 0;) {
+            for (let batch = [...readers, ...fills(readers)]; batch.length > 0 && !exhausted;) {
                 const impact = graph.invalidatedBy(batch);
                 walked += impact.size;
                 if (walked > MAX_ARRAY_INVALIDATION_WALK) {

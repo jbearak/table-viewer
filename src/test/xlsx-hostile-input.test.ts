@@ -743,6 +743,27 @@ describe('parts not encoded as UTF-8', () => {
         expect(t).toContain('<c r="G1"><f>1+1</f><v>2</v></c>');
     });
 
+    it('drops every formula cache when an array that reads a moved name is too large to follow', () => {
+        const raw = build_fixture_xlsx({
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + '<c r="A1"><f t="array" ref="A1:XFD100">NamedTotal*1</f><v>10</v></c>'
+                    + `</row><row r="200">${cell('A200', { f: 'B50+1', v: 11 })}${cell('B200', { f: '1+1', v: 2 })}</row></sheetData>` },
+            ],
+            definedNames: '<definedName name="NamedTotal">S!$A$1+SUM(S!$B$1:$B$2)</definedName>',
+        });
+        const t = part_text(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="A200"><f>B50+1</f></c>');
+        expect(t).toContain('<c r="B200"><f>1+1</f></c>');
+    });
+
     it('saves an unrelated cut in linear time past names nested beyond Excel\'s limit', () => {
         const nested = (depth: number) => {
             let text = 'S!$D$1';
