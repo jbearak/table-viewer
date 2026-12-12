@@ -3207,6 +3207,10 @@ describe('write_xlsx_cell_edits', () => {
         expect(() => write_xlsx_workbook_cell_edits(tabled(
             '<calculatedColumnFormula>$F$1<x/></calculatedColumnFormula>',
         ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
+        // One there that the cut leaves alone doesn't stop it.
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            `<mc:AlternateContent ${mc}><mc:Fallback><calculatedColumnFormula>$G$1</calculatedColumnFormula></mc:Fallback></mc:AlternateContent>`,
+        ), cut({ row: 0, col: 5 }, ''))).not.toThrow();
         // A formula kept where the rewrite doesn't read it still refuses.
         expect(() => write_xlsx_workbook_cell_edits(tabled(
             '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x">'
