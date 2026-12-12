@@ -1769,8 +1769,7 @@ export function write_xlsx_workbook_cell_edits(
                 });
                 // A formula the table keeps somewhere the rewrite doesn't read
                 // can't be moved; refuse only when it names a moved cell.
-                if (result.formulas !== table.formulas.length && table.formulas.some((formula) =>
-                    retarget_formula(formula, sheet_index) !== formula)) {
+                if (result.skipped.some((formula) => retarget_formula(formula, sheet_index) !== formula)) {
                     throw new Error(
                         `Can't save this cut: the formula of ${what} refers to cells it moves, `
                         + 'and Table Viewer can\'t read where the table keeps it. Undo the cut, or move the cells in Excel.',
@@ -2049,39 +2048,61 @@ export function write_xlsx_workbook_cell_edits(
     // dependency graph does not follow names, so its readers are found here.
     const changed_names = new Set(moved_name_keys.filter((key) => key !== ''));
     if (changed_names.size > 0 && workbook_bytes !== undefined) {
+        // Names that read a changed name, closed over aliases by walking an
+        // index of which names each name reads.
         const reading = new Set(changed_names);
-        const name_targets = workbook_defined_names(workbook_bytes);
-        for (let grew = true; grew;) {
-            grew = false;
-            for (const { key, targets } of name_targets) {
-                if (reading.has(key)) continue;
-                if ([...targets.identifiers].some((identifier) => reading.has(identifier))) {
-                    reading.add(key);
-                    grew = true;
-                }
+        const read_by = new Map<string, string[]>();
+        for (const { key, targets } of workbook_defined_names(workbook_bytes)) {
+            for (const identifier of targets.identifiers) {
+                const list = read_by.get(identifier) ?? [];
+                list.push(key);
+                read_by.set(identifier, list);
             }
         }
-        const formula_budget = create_workbook_budget();
+        for (const queue = [...changed_names]; queue.length > 0;) {
+            for (const key of read_by.get(queue.pop()!) ?? []) {
+                if (reading.has(key)) continue;
+                reading.add(key);
+                queue.push(key);
+            }
+        }
+        // Each scan below reads every formula once, so each has its own budget.
+        const reader_budget = create_workbook_budget();
+        const dependency_budget = create_workbook_budget();
         const readers: { sheetIndex: number; row: number; column: number }[] = [];
+        const seeds: { sheetIndex: number; row: number; column: number }[] = [];
         const dependency_sheets = parts.map((_part, sheet_index) => {
             const xml = read_worksheet_bytes(sheet_index, 'Could not read a worksheet to save');
-            for (const cell of worksheet_formula_cell_texts(worksheet_scan_input(xml), sheet_index, sheet_names, formula_budget)) {
+            for (const cell of worksheet_formula_cell_texts(worksheet_scan_input(xml), sheet_index, sheet_names, reader_budget)) {
                 // `INDIRECT` can name a defined name in text, so it may read one.
                 const { identifiers } = formula_targets(cell.text);
-                if (identifiers.has('indirect') || [...identifiers].some((identifier) => reading.has(identifier))) {
-                    readers.push({ sheetIndex: sheet_index, row: cell.row, column: cell.col });
+                if (!identifiers.has('indirect') && ![...identifiers].some((identifier) => reading.has(identifier))) continue;
+                const reader = { sheetIndex: sheet_index, row: cell.row, column: cell.col };
+                readers.push(reader);
+                seeds.push(reader);
+                // What reads an array formula reads the cells it fills.
+                const area = cell.arrayRef === undefined ? undefined : parse_cell_area(cell.arrayRef);
+                if (area === undefined) continue;
+                // A range past the budget is left to its own formula's
+                // invalidation, which the writer spreads over the range.
+                const size = (area.last_row - area.first_row + 1) * (area.last_col - area.first_col + 1);
+                if (seeds.length + size > MAX_ARRAY_SEED_CELLS) continue;
+                for (let row = area.first_row; row <= area.last_row; row += 1) {
+                    for (let column = area.first_col; column <= area.last_col; column += 1) {
+                        if (row !== cell.row || column !== cell.col) seeds.push({ sheetIndex: sheet_index, row, column });
+                    }
                 }
             }
             const { dependencies, threeD } = worksheet_formula_dependencies(
                 worksheet_scan_input(xml),
                 sheet_index,
                 sheet_names,
-                formula_budget,
+                dependency_budget,
             );
             return { formulaDependencies: dependencies, optionalFormulaDependencies: threeD };
         });
         if (readers.length > 0) {
-            const impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(readers);
+            const impact = compile_workbook_formula_graph(dependency_sheets).invalidatedBy(seeds);
             for (let sheet_index = 0; sheet_index < parts.length; sheet_index += 1) {
                 const sheet = formula_invalidations_by_sheet.get(sheet_index) ?? [];
                 sheet.push(...readers.filter((reader) => reader.sheetIndex === sheet_index));
@@ -2228,6 +2249,24 @@ export function write_xlsx_workbook_cell_edits(
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
     return zip.write();
+}
+
+/** The most array-range cells one Save seeds as changed because their formula reads a moved name. */
+const MAX_ARRAY_SEED_CELLS = 1_048_576;
+
+/** `A1:C3` (or `B2`) as 0-based bounds, or undefined. */
+function parse_cell_area(ref: string): { first_row: number; last_row: number; first_col: number; last_col: number } | undefined {
+    const match = ref.trim().match(/^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/);
+    if (!match) return undefined;
+    const rows = [Number(match[2]) - 1, Number(match[4] ?? match[2]) - 1];
+    const cols = [column_number(match[1]), column_number(match[3] ?? match[1])];
+    if (rows.some((row) => row < 0 || row >= 1_048_576) || cols.some((col) => col < 0 || col >= 16_384)) return undefined;
+    return {
+        first_row: Math.min(...rows),
+        last_row: Math.max(...rows),
+        first_col: Math.min(...cols),
+        last_col: Math.max(...cols),
+    };
 }
 
 const RELATIONSHIP_NAMESPACES: ReadonlySet<string> = new Set([

@@ -1584,33 +1584,41 @@ export function rewrite_workbook_defined_names(
  * Rewrite an Excel table part's calculated-column and totals-row formulas
  * (direct children of `tableColumns/tableColumn`) through `rewrite`. Returns
  * the new part, with every byte outside a changed formula as stored, or
- * undefined when none changed, and how many formulas it read, so a caller can
- * tell when the part keeps one somewhere else.
+ * undefined when none changed, and the text of every other formula element
+ * in the part (under a compatibility branch, say), which it leaves alone.
  */
 export function rewrite_excel_table_formulas(
     raw: Uint8Array,
     rewrite: (kind: 'calculated' | 'totals', text: string) => string,
-): { readonly bytes: Uint8Array | undefined; readonly formulas: number } {
+): { readonly bytes: Uint8Array | undefined; readonly skipped: readonly string[] } {
     const root = find_first_element_by_local_name(raw, 'table');
-    const columns = root === null
-        ? undefined
-        : direct_child_elements(raw, root.element).find((child) => local_name(child.name) === 'tableColumns');
-    if (columns === undefined) return { bytes: undefined, formulas: 0 };
+    if (root === null) return { bytes: undefined, skipped: [] };
     const splices: { start: number; end: number; text: string }[] = [];
-    let formulas = 0;
-    for (const column of children_named(raw, columns.element, 'tableColumn')) {
-        for (const child of direct_child_elements(raw, column.element)) {
+    const skipped: string[] = [];
+    // One walk over every element, without recursion: a formula element
+    // counts as a column's only where the schema puts it.
+    const stack: { element: Span; path: string }[] = [{ element: root.element, path: 'table' }];
+    while (stack.length > 0) {
+        const { element, path } = stack.pop()!;
+        for (const child of direct_child_elements(raw, element)) {
             const local = local_name(child.name);
-            if (local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula') continue;
+            if (local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula') {
+                stack.push({ element: child.element, path: `${path}/${local}` });
+                continue;
+            }
             const text = element_formula_text(raw, child.element);
-            if (text === undefined || text.trim() === '') continue;
-            formulas += 1;
+            if (path !== 'table/tableColumns/tableColumn' || text === undefined) {
+                if (text !== undefined && text.trim() !== '') skipped.push(text);
+                else if (text === undefined) skipped.push(xml_character_data(raw, child.element.inner_start, child.element.inner_end));
+                continue;
+            }
+            if (text.trim() === '') continue;
             const next = rewrite(local === 'calculatedColumnFormula' ? 'calculated' : 'totals', text);
             if (next === text) continue;
             splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
         }
     }
-    return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), formulas };
+    return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), skipped };
 }
 
 let reference_texts_checked = 0;

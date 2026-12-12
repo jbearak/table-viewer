@@ -1653,6 +1653,27 @@ function moved_reference_token(
  * Excel keeps the markers but changes the address so the reference continues
  * to identify the moved cells.
  */
+/** A lexed cell or range reference's text with every corner shifted. */
+function shifted_reference_text(
+    formula: string,
+    token: FormulaReferenceToken,
+    row_delta: number,
+    column_delta: number,
+): string {
+    let out = '';
+    let written = token.start;
+    for (const corner of token.corners) {
+        const column = corner.column!;
+        const row = corner.row!;
+        out += formula.slice(written, column.start)
+            + column_letters(column.value + column_delta)
+            + formula.slice(column.end, row.start)
+            + String(row.value + row_delta);
+        written = row.end;
+    }
+    return out + formula.slice(written, token.end);
+}
+
 function retarget_moved_a1_formula_with_map(
     formula: string,
     formula_sheet_index: number,
@@ -1660,10 +1681,38 @@ function retarget_moved_a1_formula_with_map(
     rectangles: readonly XlsxFormulaMoveRectangle[],
 ): string {
     if (rectangles.length === 0) return formula;
+    // A range is one reference however it is spelled (`A1:A3`, `A1 : A3`,
+    // `S!A1:S!A3`): it moves only when its whole area moved, and then both
+    // corners move together, never just the one the scan below would see.
+    const ranges = formula.includes(':')
+        ? new Map(formula_reference_tokens(formula).references
+            .filter((token) => token.kind !== 'cell')
+            .map((token) => [token.start, token]))
+        : undefined;
     let out = '';
     let index = 0;
     while (index < formula.length) {
         const char = formula[index];
+        const range = ranges?.get(index);
+        if (range !== undefined) {
+            const sheet_index = range.sheetName === undefined
+                ? formula_sheet_index
+                : find_sheet_index(sheet_names, range.sheetName);
+            const corners = range.corners;
+            // Whole rows and columns never follow a finite move.
+            const rectangle = range.kind !== 'range' || sheet_index < 0
+                ? undefined
+                : rectangles.find((move) => move.sheetIndex === sheet_index
+                    && corners.every((corner) => corner.row!.value - 1 >= move.firstRow
+                        && corner.row!.value - 1 <= move.lastRow
+                        && corner.column!.value - 1 >= move.firstColumn
+                        && corner.column!.value - 1 <= move.lastColumn));
+            out += rectangle === undefined
+                ? formula.slice(index, range.end)
+                : shifted_reference_text(formula, range, rectangle.rowDelta, rectangle.columnDelta);
+            index = range.end;
+            continue;
+        }
         if (char === '"') {
             const start = index++;
             while (index < formula.length) {
@@ -2096,9 +2145,18 @@ function metadata_area_shift(
     let after = Number.NEGATIVE_INFINITY;
     for (;;) {
         let next: MetadataMoveCandidate | undefined;
-        for (const candidate of cells.get(`${current.firstRow}:${current.firstColumn}`) ?? []) {
+        const candidates = cells.get(`${current.firstRow}:${current.firstColumn}`) ?? [];
+        // The first gesture after the last one applied, by binary search:
+        // cuts back and forth through one cell would otherwise rescan them all.
+        let low = 0;
+        for (let high = candidates.length; low < high;) {
+            const middle = (low + high) >>> 1;
+            if (candidates[middle].order <= after) low = middle + 1;
+            else high = middle;
+        }
+        for (let position = low; position < candidates.length; position += 1) {
+            const candidate = candidates[position];
             metadata_move_lookups += 1;
-            if (candidate.order <= after) continue;
             const area = candidate.rectangle;
             if (current.lastRow <= area.lastRow && current.lastColumn <= area.lastColumn) {
                 next = candidate;
@@ -2196,15 +2254,9 @@ export function retarget_moved_metadata_formula(
         if (pattern && pattern_rows < 1) continue;
         const shift = metadata_area_shift(cells, bounds(pattern ? pattern_rows - 1 : 0));
         if (shift === undefined) continue;
-        for (const corner of corners) {
-            const column = corner.column!;
-            const row = corner.row!;
-            out += formula.slice(written, column.start)
-                + column_letters(column.value + shift.columnDelta)
-                + formula.slice(column.end, row.start)
-                + String(row.value + shift.rowDelta);
-            written = row.end;
-        }
+        out += formula.slice(written, token.start)
+            + shifted_reference_text(formula, token, shift.rowDelta, shift.columnDelta);
+        written = token.end;
     }
     return written === 0 ? formula : out + formula.slice(written);
 }

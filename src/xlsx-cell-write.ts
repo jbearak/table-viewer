@@ -2211,14 +2211,14 @@ export function worksheet_formula_dependencies(
 /**
  * Every formula cell of a worksheet with the formula text it computes: a
  * shared formula's followers get their master's text, which names the same
- * defined names.
+ * defined names. An array formula carries the range it fills.
  */
 export function worksheet_formula_cell_texts(
     xml: Uint8Array,
     sheet_index: number,
     sheet_names: readonly string[],
     formula_budget: WorkbookBudget = create_workbook_budget(),
-): { readonly row: number; readonly col: number; readonly text: string }[] {
+): { readonly row: number; readonly col: number; readonly text: string; readonly arrayRef?: string }[] {
     const sheet_data = scan_worksheet_structure(xml).sheet_data;
     if (!sheet_data) return [];
     const { formulas } = worksheet_formula_state(
@@ -2239,7 +2239,10 @@ export function worksheet_formula_cell_texts(
         const text = formula.text !== ''
             ? formula.text
             : formula.sharedIndex === null ? undefined : masters.get(formula.sharedIndex);
-        return text === undefined ? [] : [{ row: formula.row, col: formula.col, text }];
+        if (text === undefined) return [];
+        return formula.type === 'array' && formula.reference !== null
+            ? [{ row: formula.row, col: formula.col, text, arrayRef: formula.reference }]
+            : [{ row: formula.row, col: formula.col, text }];
     });
 }
 

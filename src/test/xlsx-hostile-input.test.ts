@@ -686,6 +686,33 @@ describe('parts not encoded as UTF-8', () => {
         expect(t).toContain('<c r="C1"><f>1+1</f><v>2</v></c>');
     });
 
+    it('drops caches that read a moved name through an alias chain or an array formula', () => {
+        // Alias_N reads Alias_(N-1), stored in reverse; only Alias_1 moves.
+        const aliases = Array.from({ length: 2_000 }, (_, index) => 2_000 - index).map((number) => number === 1
+            ? '<definedName name="Alias_1">S!$A$1</definedName>'
+            : `<definedName name="Alias_${number}">Alias_${number - 1}</definedName>`).join('');
+        const raw = build_fixture_xlsx({
+            sheets: [
+                { name: 'S', body: `<sheetData><row r="1">${cell('A1', 10)}</row></sheetData>` },
+                { name: 'T', body: '<sheetData><row r="1">'
+                    + `${cell('A1', { f: 'Alias_2000', v: 10 })}`
+                    + '<c r="C1"><f t="array" ref="C1:D1">Alias_1*{1,2}</f><v>10</v></c><c r="D1"><v>20</v></c>'
+                    + `${cell('E1', { f: 'D1+1', v: 21 })}${cell('F1', { f: '1+1', v: 2 })}</row></sheetData>` },
+            ],
+            definedNames: aliases,
+        });
+        const t = part_text(write_xlsx_workbook_cell_edits(raw, [{
+            sheetIndex: 0,
+            edits: [
+                { row: 0, col: 0, value: '' },
+                { row: 0, col: 1, value: '10', movedFrom: { row: 0, col: 0 } },
+            ],
+        }]), '/xl/worksheets/sheet2.xml')!;
+        expect(t).toContain('<c r="A1"><f>Alias_2000</f></c>');
+        expect(t).toContain('<c r="E1"><f>D1+1</f></c>');
+        expect(t).toContain('<c r="F1"><f>1+1</f><v>2</v></c>');
+    });
+
     it('refuses to rewrite content types holding a byte that is not UTF-8 under no declared encoding', () => {
         const raw = build_fixture_xlsx({
             sheets: [{ name: 'S', body: `<sheetData><row r="1">${cell('A1', 1)}${cell('B1', { f: 'A1*2', v: 2 })}</row></sheetData>` }],

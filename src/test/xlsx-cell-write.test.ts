@@ -3143,6 +3143,18 @@ describe('write_xlsx_cell_edits', () => {
         // The totals row formula moves as its cell's formula does.
         expect(table_after(tabled('', 'SUM($F$1,B2)'), cut({ row: 0, col: 5 }, '')))
             .toContain('<totalsRowFormula>SUM($H$8,B2)</totalsRowFormula>');
+        // Both formula kinds as direct children move, whatever their prefix.
+        expect(table_after(tabled(
+            '<x:calculatedColumnFormula xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">1</x:calculatedColumnFormula>'
+            + '<totalsRowFormula>$F$1</totalsRowFormula>',
+        ), cut({ row: 0, col: 5 }, ''))).toContain('<totalsRowFormula>$H$8</totalsRowFormula>');
+        // A formula under a compatibility branch can't be moved: refused,
+        // even when another formula makes the counts match.
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            '<x:calculatedColumnFormula xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">1</x:calculatedColumnFormula>'
+            + '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Fallback>'
+            + '<totalsRowFormula>$F$1</totalsRowFormula></mc:Fallback></mc:AlternateContent>',
+        ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
         // A formula kept where the rewrite doesn't read it still refuses.
         expect(() => write_xlsx_workbook_cell_edits(tabled(
             '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x">'

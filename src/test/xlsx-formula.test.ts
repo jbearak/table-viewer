@@ -820,6 +820,11 @@ describe('retarget_moved_metadata_formula', () => {
         for (const text of ['=[1]S!$A$1', '=[1]S!A1:B2', "='[Book.xlsx]S'!$A$1", '=Table1[Name]+[@Age]']) {
             expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(text);
         }
+        // A range moves whole however it is spelled, or not at all.
+        const f1_f2 = [move([0, 5], [7, 7]), move([1, 5], [8, 7])];
+        expect(retarget_moved_a1_formula('=SUM(S!$F$1 : $F$2)', 1, sheets, f1_f2)).toBe('=SUM(S!$H$8 : $H$9)');
+        expect(retarget_moved_a1_formula('=SUM(S!$F$1:S!$F$2)+F1', 0, sheets, f1_f2)).toBe('=SUM(S!$H$8:S!$H$9)+H8');
+        expect(retarget_moved_a1_formula('=SUM(S!$F$1 : $F$2)', 1, sheets, [move([0, 5], [7, 7])])).toBe('=SUM(S!$F$1 : $F$2)');
         // Past a structured reference, a cell reference still moves.
         for (const [text, moved] of [['=Table1[a]+A1', '=Table1[a]+H8'], ["=T[[#This Row],[x ']y]]+A1", "=T[[#This Row],[x ']y]]+H8"]]) {
             expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(moved);
@@ -885,5 +890,12 @@ describe('retarget_moved_metadata_formula', () => {
             move([0, 1], [0, 2], 6_001),
         ]);
         expect(retarget_moved_metadata_formula('S!$A$1', -1, chained, 'absolute')).toBe('S!$C$1');
+        // Cutting back and forth through one cell: each hop finds its next
+        // gesture without rescanning the earlier ones.
+        const back_and_forth = compile_metadata_move_index(sheets, Array.from({ length: 4_000 }, (_, order) =>
+            order % 2 === 0 ? move([0, 0], [0, 1], order) : move([0, 1], [0, 0], order)));
+        const hops = metadata_move_lookups_for_tests();
+        expect(retarget_moved_metadata_formula('S!$A$1', -1, back_and_forth, 'absolute')).toBe('S!$A$1');
+        expect(metadata_move_lookups_for_tests() - hops).toBeLessThanOrEqual(4_001);
     });
 });
