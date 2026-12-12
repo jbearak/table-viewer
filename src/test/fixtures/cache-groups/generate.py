@@ -101,3 +101,25 @@ with book('selectors') as w:
     c.write_formula('A1', '=SUM(Sales[#Data])', None, 33)
     c.write_formula('B1', "=SUM(Sales['#Data])", None, 3)
     c.write_formula('C1', '=SUM(Sales[#All])', None, 33)
+
+with book('selector-collision') as w:
+    c = w.add_worksheet('Calc')
+    s = w.add_worksheet('Data')
+    s.add_table('A1:C3', {'name': 'Sales', 'columns': [{'header': 'Qty'}, {'header': 'Price'},
+                                                       {'header': 'Qty]:[Price'}],
+                          'data': [[1, 10, 90], [2, 20, 99]]})
+    c.write_formula('A1', '=SUM(Sales[[Qty]:[Price]])', None, 33)
+    c.write_formula('B1', "=SUM(Sales[Qty']:'[Price])", None, 189)
+
+with book('sumproduct') as w:
+    s = w.add_worksheet('Data')
+    s.write_column('A1', [2, 3, 0])
+    s.write_formula('B1', '=SUMPRODUCT(A1:A2,A1:A2)', None, 13)
+    s.write('C1', 6)
+    s.write_formula('D1', '=C1+1', None, 7)
+
+with book('spill-result-string') as w:
+    s = w.add_worksheet('Data')
+    s.write_column('A1', [1, 0])
+    s.write_dynamic_array_formula('B1:B2', '=IF(A1:A2>0,"#SPILL!",2)', None, '#SPILL!')
+    s.write('B2', 2)

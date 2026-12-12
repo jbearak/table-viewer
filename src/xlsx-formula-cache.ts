@@ -86,7 +86,98 @@ export function collect_formula_output(
     }
 }
 
-/** Newly typed and uncached formulas need a shape guess. Arithmetic on scalar
+const ARRAY_RESULTS = new Set((
+    'FILTER SORT SORTBY UNIQUE SEQUENCE RANDARRAY XLOOKUP TRANSPOSE MMULT MUNIT MINVERSE FREQUENCY '
+    + 'TEXTSPLIT VSTACK HSTACK TAKE DROP CHOOSECOLS CHOOSEROWS EXPAND TOCOL TOROW WRAPROWS WRAPCOLS '
+    + 'LAMBDA MAP BYROW BYCOL MAKEARRAY SCAN ANCHORARRAY LINEST LOGEST TREND GROWTH STOCKHISTORY'
+).split(' '));
+const ELEMENTWISE = new Set('IF IFERROR IFNA IFS CHOOSE SWITCH ROUND ABS ISERROR ISBLANK TRIM TEXT'.split(' '));
+
+/** An invalidated formula reopens without <v>. Do not turn a scalar
+ * reduction or lookup into a new spill seed just because it reads an
+ * array. Track the result of each call separately, without recursion or
+ * rescanning nested arguments. A named function may itself be a LAMBDA. */
+export function stored_spill_formula(text: string): boolean {
+    const frame = (name: string, start: number) => ({
+        name, start, arg: 0, array: false,
+        result: !!name && (ARRAY_RESULTS.has(name) || !EXCEL_FUNCTIONS.has(name)),
+    });
+    let current = frame('', 0);
+    const stack: typeof current[] = [];
+    const word = /[a-z_\\\u0080-\uffff][\w.\\?\u0080-\uffff]*/iy;
+    const literal = /(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?|#(?:REF!|N\/A|VALUE!|DIV\/0!|NAME\?|NUM!|NULL!|SPILL!)/iy;
+    for (let i = text.startsWith('=') ? 1 : 0; i < text.length;) {
+        const ch = text[i];
+        if (ch === ')' || ch === ',') {
+            const { name, start, arg, array } = current;
+            if (!name || ELEMENTWISE.has(name)) current.result ||= array;
+            else if (name === 'INDEX' && (arg === 1 || arg === 2)) {
+                const axis = text.slice(start, i).trim();
+                current.result ||= array || axis === '' || /^0+(?:\.0*)?$/.test(axis);
+            } else if (name === 'XMATCH' && arg === 0) current.result ||= array;
+            else if (name === 'OFFSET' && (arg === 0 || arg === 3 || arg === 4)) {
+                current.result ||= arg === 0 ? array : !/^\s*1\s*$/.test(text.slice(start, i));
+            } else if (name === 'INDIRECT' && arg === 0) {
+                current.result = !/^\s*"\$?[a-z]{1,3}\$?[1-9]\d*"\s*$/i.test(text.slice(start, i));
+            } else if (name === 'LET') current.result = array; // last argument
+            if (ch === ',' || !stack.length) {
+                current.start = i + 1;
+                current.arg++;
+                current.array = false;
+            } else {
+                const result = current.result;
+                current = stack.pop()!;
+                current.array ||= result;
+            }
+            i++;
+            continue;
+        }
+        if (/[\s+*/%&^=<>-]/.test(ch)) { i++; continue; }
+        if (ch === '"') { i = opaque_span_end_at(text, i)!; continue; }
+        if (ch === '{') {
+            // Commas in an array constant do not start new arguments.
+            current.array = true;
+            while (++i < text.length && text[i] !== '}') {
+                if (text[i] === '"') i = opaque_span_end_at(text, i)! - 1;
+            }
+            i++;
+            continue;
+        }
+        literal.lastIndex = i;
+        if (literal.test(text)) { i = literal.lastIndex; continue; }
+        word.lastIndex = i;
+        const match = word.exec(text);
+        let next = match ? word.lastIndex : i;
+        while (next < text.length && /\s/.test(text[next])) next++;
+        if (text[next] === '(') {
+            stack.push(current);
+            current = frame(match ? match[0].toUpperCase().replace(/^(?:_XLFN\.|_XLWS\.)+/, '') : '', next + 1);
+            i = next + 1;
+            continue;
+        }
+        const cell = a1_formula_reference_at(text, i);
+        if (cell && (!match || i + cell.length >= word.lastIndex)) {
+            const ref = cell.reference;
+            current.array ||= ref.firstRow !== ref.lastRow || ref.firstColumn !== ref.lastColumn;
+            i += cell.length;
+            continue;
+        }
+        const selector = match ? word.lastIndex : i;
+        if (text[selector] === '[') {
+            current.array ||= text[selector + 1] !== '@';
+            i = opaque_span_end_at(text, selector)!;
+        } else if (match) {
+            current.array ||= !/^(TRUE|FALSE)$/i.test(match[0]);
+            i = word.lastIndex;
+        } else {
+            current.array ||= ch === '#' || ch === ':';
+            i = opaque_span_end_at(text, i) ?? i + 1;
+        }
+    }
+    return current.result || current.array;
+}
+
+/** Newly typed formulas need a shape guess. Arithmetic on scalar
  * operands and reductions with scalar results cannot spill. Anything
  * else (including names, UDFs and XLOOKUP) may return a rectangle. */
 export function spill_formula(text: string): boolean {

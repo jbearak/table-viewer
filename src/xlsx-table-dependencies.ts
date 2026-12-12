@@ -192,6 +192,9 @@ function table_area({ box, body, columns }: Table, row: number, selector?: strin
     const current = /^\[(?:@|\[#This Row\],)/i.test(selector);
     let label = selector.slice(1, -1).replace(/^(?:@|\[#(?:This Row|Data)\],)/i, '');
     if (label.startsWith('[') && label.endsWith(']')) label = label.slice(1, -1);
+    // Unescaped inner brackets separate selectors, e.g. [Qty]:[Price].
+    // Only an escaped bracket can be part of a single column's name.
+    if (/[\[\]]/.test(label.replace(/'[@#'\[\]]/g, ''))) return box;
     const column = columns.get(sheet_name_key(label.replace(/'([@#'\[\]])/g, '$1')));
     if (column === undefined || (current && (row < body.firstRow || row > body.lastRow))) return box;
     return { firstRow: current ? row : body.firstRow, lastRow: current ? row : body.lastRow,

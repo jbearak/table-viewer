@@ -1,7 +1,7 @@
 import { parse_relationships, resolve_internal_target } from './ooxml-relationships';
 import { direct_child_elements, find_first_element_by_local_name, get_tag_attr, type Span } from './ooxml-worksheet-scan';
 import { a1_formula_reference_at } from './xlsx-formula';
-import { collect_formula_output, spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
+import { collect_formula_output, stored_spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import type { ZipPackage } from './zip-package';
 
 export interface GroupContext {
@@ -59,17 +59,21 @@ function dynamic_records(zip: ZipPackage): boolean[] {
 
 export function collect_group(
     cache: FormulaCacheDependencies, sheet: number, row: number, column: number,
-    type: string | null, ref: string | null, text: string, cm: string | null, value: string | undefined,
+    type: string | null, ref: string | null, text: string, cm: string | null,
+    cellType: string | null, value: string | undefined,
     attr: (name: string) => string | null, context?: GroupContext,
 ): void {
-    const blocked = value === '#SPILL!';
-    // Missing and empty <v> both leave the result shape unknown. A
-    // cached plain formula needs no text scan, even if it calls FILTER.
+    const blocked = cellType === 'e' && value === '#SPILL!';
+    // Excel stores a formula returning "" with an empty <v>. Only an
+    // absent element leaves the shape of a plain formula unknown.
+    const missing = value === undefined;
     const dynamic = blocked || (cm !== null && (context?.dynamic(cm) ?? true))
-        || (!value && (type === 'array' || (type !== 'dataTable' && spill_formula(text))));
+        || (missing && (type === 'array' || (type !== 'dataTable' && stored_spill_formula(text))));
     if (dynamic) {
         (cache.dynamic ??= []).push(spill_origin(row, column));
-        if (blocked || !value) cache.onEdit.push(row, column);
+        // Clearing a blocker can change the result without touching any
+        // named precedent. The attempted spill extent may be absent.
+        if (blocked || missing) cache.onEdit.push(row, column);
     }
     if (type !== 'array' && type !== 'dataTable') return;
     if (blocked) return;

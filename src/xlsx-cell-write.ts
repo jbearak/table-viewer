@@ -2015,6 +2015,7 @@ function owned_grouped_ranges(
             // clearing its error the pending anchor still proves no ownership.
             if (!cached && get_tag_attr(xml, cell.start, cell.inner_start, 'cm') !== null) return;
             if (cached && cached.inner_end - cached.inner_start <= 64
+                && get_tag_attr(xml, cell.start, cell.inner_start, 't') === 'e'
                 && xml_character_data(xml, cached.inner_start, cached.inner_end) === '#SPILL!') return;
             const own_formula = children.find((child) =>
                 child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
@@ -2263,8 +2264,9 @@ function worksheet_formula_state(
             const cached = value && value.inner_end - value.inner_start <= 64
                 ? xml_character_data(xml, value.inner_start, value.inner_end) : value ? 'cached' : undefined;
             const cm = get_tag_attr(xml, cell.start, cell.inner_start, 'cm');
-            const defer = !cached && type === 'shared' && reference === null;
-            if (!defer) collect_group(formulaCache, sheet_index, row, col, type, reference, text, cm, cached, attr, groups);
+            const defer = cached === undefined && type === 'shared' && reference === null;
+            if (!defer) collect_group(formulaCache, sheet_index, row, col, type, reference, text, cm,
+                get_tag_attr(xml, cell.start, cell.inner_start, 't'), cached, attr, groups);
             formulas.push({
                 ...(defer ? { uncachedSharedCm: cm } : {}),
                 row,
@@ -2337,7 +2339,7 @@ function worksheet_formula_state(
         }
         if (formula.uncachedSharedCm !== undefined) {
             collect_group(formulaCache, sheet_index, formula.row, formula.col, 'shared', null, effective ?? '',
-                formula.uncachedSharedCm, undefined, () => null, groups);
+                formula.uncachedSharedCm, null, undefined, () => null, groups);
         }
         if (!tables && effective?.includes('[')) formulaCache.onEdit.push(formula.row, formula.col);
         for (const formula_text of [

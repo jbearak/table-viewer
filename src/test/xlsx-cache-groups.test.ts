@@ -7,6 +7,7 @@ import { calculate_workbook_formulas as calculate, calculate_workbook_formulas_b
 import { compile_workbook_formula_graph as compile, plan_workbook_formula_recalculation as plan } from '../formula-dependencies';
 import { apply_worksheet_edits } from '../ooxml-surgery/worksheet-edit';
 import * as formulas from '../xlsx-formula';
+import { spill_formula, stored_spill_formula } from '../xlsx-formula-cache';
 import { parse_xlsx } from '../parse-xlsx';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
@@ -27,7 +28,15 @@ afterEach(() => {
     simulate_process_restart_for_tests();
 });
 
-const fixture = (name: string) => readFileSync(join(__dirname, 'fixtures', 'cache-groups', name + '.xlsx'));
+function fixture(name: string) {
+    const raw = readFileSync(join(__dirname, 'fixtures', 'cache-groups', name + '.xlsx'));
+    if (name !== 'blocked' && name !== 'header-spill') return raw;
+    // XlsxWriter encodes #SPILL! as text. Only the blocked fixtures need Excel's error type.
+    const zip = ZipPackage.open(raw);
+    const path = '/xl/worksheets/sheet1.xml';
+    zip.replace(path, Buffer.from(zip.read_text(path)!.replace('t="str"', 't="e"')));
+    return Buffer.from(zip.write());
+}
 const address = (column: number, row = 0, sheetIndex = 0) => ({ sheetIndex, row, column });
 const edit = (column: number, value: string, row = 0, sheet = 0) =>
     ({ ...address(column, row, sheet), value, writesFormula: value.startsWith('=') });
@@ -240,7 +249,7 @@ it('uses one-based cm and t, zero-based v and a relocated metadata relationship'
 it('keeps a blocker in the attempted extent of an error-typed spill', async () => {
     const zip = ZipPackage.open(fixture('blocked'));
     const path = '/xl/worksheets/sheet1.xml';
-    zip.replace(path, Buffer.from(zip.read_text(path)!.replace('t="str"', 't="e"').replace('ref="D1"', 'ref="D1:D4"')));
+    zip.replace(path, Buffer.from(zip.read_text(path)!.replace('ref="D1"', 'ref="D1:D4"')));
     const bytes = save(zip.write(), [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '7' }] }]);
     await check(bytes, { 0: { D1: null, E1: null } });
     const again = save(bytes, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '8' }] }]);
@@ -369,11 +378,11 @@ it('does not classify stored scalar formulas by nested array calls', async () =>
     }
 });
 
-it.each(['', '<v/>', '<v></v>'])('recognizes an uncached spill with %s and preserves scalar reductions', async value => {
+it('recognizes a missing cache on a spill and preserves scalar reductions', async () => {
     // The generators cannot mix uncached plain spills with chosen cached results.
     const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>'
         + row(1, [cell('A1', 5), cell('B1', { f: 'SUM(TRANSPOSE(A1:A2))' }),
-            `<c r="D1"><f>_xlfn.SEQUENCE(2)</f>${value}</c>`,
+            cell('D1', { f: '_xlfn.SEQUENCE(2)' }),
             cell('F1', { f: 'D2+1', v: 1 }), cell('G1', { f: 'B2+1', v: 1 })])
         + row(2, [cell('A2', 1)]) + '</sheetData>' }] });
     const data = await XlsxDataSource.create(raw);
@@ -507,4 +516,69 @@ it('reuses the large-output index across a chain and caps cumulative visits', ()
     }
     const small = visits(256);
     expect(visits(1024)).toBeLessThan(small * 6);
+});
+
+it.each(['<v/>', '<v></v>'])('preserves cached empty strings written as %s on unrelated edits', async value => {
+    // The generators cannot combine a chosen empty string encoding with cached readers.
+    const rows = Array.from({ length: 30 }, (_, i) => {
+        const n = i + 1;
+        return row(n, [cell('A' + n, n),
+            ...(n === 1 ? ['<c r="B1" t="str"><f>IFERROR(VLOOKUP(A1,$A$2:$B$9,2,0),"")</f>' + value + '</c>'] : []),
+            // This lookup would be a possible spill if its value were missing.
+            ...(n === 2 ? ['<c r="B2" t="str"><f>_xlfn.XLOOKUP(A2,A3:A9,C3:C9,"")</f>' + value + '</c>'] : []),
+            cell('C' + n, { f: 'A' + n + '*2', v: 2 * n }), cell('D' + n, { f: 'C' + n + '+1', v: 2 * n + 1 }),
+            cell('E' + n, { f: 'B' + n + '+1', v: 1 })]);
+    });
+    const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData>' + rows.join('') + '</sheetData>' }] });
+    const data = await XlsxDataSource.create(raw);
+    for (const sheets of [data.meta().sheets, (await parse_xlsx(raw)).data.sheets]) {
+        expect(sheets[0].formulaCache?.dynamic).toBeUndefined();
+        expect(plan(sheets, [edit(0, '100', 19)]).impact.size).toBe(2);
+    }
+    for (const bytes of await writes(raw, 0, 19, 0, '20')) {
+        const xml = part_text(bytes, 'xl/worksheets/sheet1.xml')!;
+        expect(xml.split('</f>' + value + '</c>')).toHaveLength(3);
+        expect(xml.match(/<\/f><\/c>/g)?.length ?? 0).toBeLessThanOrEqual(2);
+        await check(bytes, { 0: { D1: 3, E1: 1, D30: 61, E30: 1 } });
+    }
+});
+
+it('does not turn invalidated SUMPRODUCT into a spill on a later Save', async () => {
+    const first = save(fixture('sumproduct'), [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '4' }] }]);
+    await check(first, { 0: { B1: null, D1: 7 } });
+    for (const bytes of await writes(first, 0, 2, 0, '0')) {
+        await check(bytes, { 0: { B1: null, D1: 7 } });
+    }
+});
+
+it('uses the outer result of an uncached expression, while newly typed calls remain conservative', () => {
+    for (const text of ['SUMPRODUCT(A1:A2,B1:B2)', 'SUM(_xlfn.SEQUENCE(2))', 'AVERAGEIF(A:A,1,B:B)',
+        'COUNTIFS(A:A,1)', 'AND(A1:A2)', 'OR(A1:A2)', 'CONCAT(A1:A2)', 'TEXTJOIN(",",1,A1:A2)',
+        'IFERROR(VLOOKUP(A1,$A$2:$B$9,2,0),"")', 'HLOOKUP(A1,A1:C2,2)', 'MATCH(A1,A1:A4,0)',
+        'INDEX(A:A,1)', 'INDEX({1,2;3,4},1,1)', 'INDEX(A1:A2,MATCH(A1,A1:A2,0))', '_xlfn.XMATCH(A1,A1:A4)',
+        'INDIRECT("B1")', 'OFFSET(A1,1,0)', 'A1+SUM(B1:B3)', '"FILTER(A1:A2)"']) {
+        expect(stored_spill_formula(text), text).toBe(false);
+    }
+    expect(spill_formula('=SUMPRODUCT(A1:A2,B1:B2)')).toBe(true);
+    for (const text of ['_xlfn._xlws.FILTER(A1:A4,A1:A4>0)', '_xlfn.XLOOKUP(A1,A1:A2,B1:C2)',
+        'IFERROR(B1#,{1,2})', 'TRANSPOSE(A1:A2)', 'INDEX(A1:B4,0,2)', 'INDEX(A1:B4,2,0)',
+        'XMATCH(A1:A2,A1:A4)', 'OFFSET(A1,0,0,2)', 'INDIRECT("B1:B2")', 'A1:B3', 'MyRange',
+        '2*Sheet1!A1:A4', '(A1:A3>0)', 'A1+SEQUENCE(3)', 'MAP(A1:A4,LAMBDA(x,x*2))']) {
+        expect(stored_spill_formula(text), text).toBe(true);
+    }
+});
+
+it('distinguishes a table span from a column with the same bracketed spelling', async () => {
+    for (const bytes of await writes(fixture('selector-collision'), 1, 1, 1, '10')) {
+        await check(bytes, { 0: { A1: null, B1: 189 } });
+    }
+});
+
+it('clears numeric followers of an array returning the text "#SPILL!"', async () => {
+    const raw = fixture('spill-result-string');
+    expect(part_text(raw, 'xl/worksheets/sheet1.xml')).toContain('<c r="B1" cm="1" t="str">');
+    for (const bytes of await writes(raw, 0, 1, 0, '0')) {
+        await check(bytes, { 0: { B1: null } });
+        expect(part_text(bytes, 'xl/worksheets/sheet1.xml')).not.toContain('<c r="B2"><v>2</v></c>');
+    }
 });

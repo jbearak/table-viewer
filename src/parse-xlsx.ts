@@ -983,7 +983,7 @@ function parse_worksheet_core(
                     if (type === 'shared') shared_text = translated_master ?? text;
                     collect_group(formula_cache, sheet_index, row, col, type, reference, effective_formula ?? '',
                         get_tag_attr(xml, cell_span.start, cell_span.inner_start, 'cm'),
-                        v_bytes?.length ? (v_bytes.length > 64 ? 'cached' : utf8_text(v_bytes)) : undefined,
+                        t, v_bytes === null ? undefined : v_bytes.length > 64 ? 'cached' : utf8_text(v_bytes),
                         key => get_tag_attr(xml, formula.start, formula.inner_start, key), groups);
                     if (type === 'dataTable') {
                         formula_is_data_table = true;
