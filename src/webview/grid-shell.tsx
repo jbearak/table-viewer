@@ -187,6 +187,7 @@ import {
 import { row_fit_targets, rows_hold_fit_target } from './row-fit-targets';
 import { parse_http_external_url } from '../external-url';
 import type { CellHyperlink } from '../cell-content';
+import { capture_cut_links, replay_grid_links, visible_link } from './cut-links';
 import { HyperlinkDialog, type HyperlinkDialogHandle } from './hyperlink-dialog';
 import { RenameColumnDialog } from './rename-column-dialog';
 import { committed_column_name, vacated_column_names } from '../column-name';
@@ -230,7 +231,7 @@ import {
     xlsx_runs_require_inline_string,
     xlsx_number_read_back,
 } from '../xlsx-cell-value';
-import { UNKNOWN_XLSX_FORMULA_RESULT } from '../xlsx-formula';
+import { UNKNOWN_XLSX_FORMULA_RESULT, type XlsxFormulaCellMove } from '../xlsx-formula';
 import {
     type FormulaSheetImpact,
 } from '../formula-dependencies';
@@ -1644,6 +1645,7 @@ export interface GridShellProps {
     formula_results?: ReadonlyMap<string, string>;
     /** Source-pending results retained beneath the current edit overlay. */
     source_formula_results?: ReadonlyMap<string, string>;
+    cell_moves?: readonly XlsxFormulaCellMove[];
     /** Ordered unsaved cell moves, applied to formula source before display/edit. */
     formula_move_retargeter?: (
         formula: string,
@@ -2057,6 +2059,7 @@ export function GridShell({
     formula_results,
     source_formula_results,
     formula_move_retargeter,
+    cell_moves,
     formula_reference_bases,
     formula_anchor_workbook,
     formula_results_prospective = false,
@@ -3448,10 +3451,13 @@ export function GridShell({
             [version, edit_syntax],
         ),
     });
+    // Paste can acquire an edit session and replace the idle empty map
+    // with another empty map. No cell changed in that transition.
+    const cut_source_cells = dirty_cells.size === 0 ? null : dirty_cells;
     const cut_validation_key = useMemo(() => Object.freeze({
-        sourceCells: dirty_cells,
+        sourceCells: cut_source_cells,
         pendingPayloadRevision: pending_payload_revision,
-    }), [dirty_cells, pending_payload_revision]);
+    }), [cut_source_cells, pending_payload_revision]);
     const pending_cells_envelope_ref = useRef<{
         readonly snapshot: ReadonlyMap<string, DirtyEntry>;
         readonly cells: CsvDirtyMap;
@@ -8128,12 +8134,14 @@ export function GridShell({
         }
         const cell: PendingRowCell | undefined = parsed.text === ''
             && parsed.rich === undefined
-            && current?.link == null
+            && current?.link === undefined
+            && current?.movedFrom === undefined
             ? undefined
             : {
                 value: parsed.text,
                 ...(parsed.rich === undefined ? {} : { valueRuns: parsed.rich }),
                 ...(current?.link === undefined ? {} : { link: current.link }),
+                ...(current?.movedFrom === undefined ? {} : { movedFrom: without_move_content(current.movedFrom) }),
                 valueEditOrder: issue_value_edit_order(),
                 ...committed_formula_cell_fields(formula_fields),
             };
@@ -8789,6 +8797,11 @@ export function GridShell({
         [ensure_measure_ctx, font_family, font_size_px, show_formatting],
     );
 
+    const retained_rows = sheet_meta.sourceRowCount - pending_rows.tailRemovals.length;
+    const moved_links = useMemo(() => replay_grid_links(
+        store, cell_moves ?? [], sheet_index, retained_rows, get_cell_for_source_ref.current, sheet_meta.hyperlinkRanges,
+    ), [store, cell_moves, sheet_index, retained_rows, version, sheet_meta.hyperlinkRanges]);
+
     /** The cell's *effective* hyperlink at display coordinates: a pending link
      *  edit if one exists, otherwise the loaded cell's own link. Everything
      *  link-aware (tooltip, Ctrl/Cmd+click, the menu items, the dialog's
@@ -8802,7 +8815,10 @@ export function GridShell({
             if (source_column === undefined) return undefined;
             const projected = pending_projection.row_at(row);
             if (projected?.kind === 'pending' || projected?.kind === 'replacement') {
-                return projected.row.cells[source_column]?.link ?? undefined;
+                return visible_link(
+                    projected.row.cells[source_column]?.link,
+                    moved_links.get(cell_key(projected.intendedPhysicalRow, source_column)),
+                );
             }
             if (projected?.kind === 'removal') {
                 return projected.removal.savedRow.cells[source_column]?.link ?? undefined;
@@ -8816,12 +8832,14 @@ export function GridShell({
                 : get_source_row(source_display_row);
             if (source_row !== undefined) {
                 // `link: null` is a pending *clear* — a real answer, not a miss.
-                const pending = store.get(cell_key(source_row, source_column))?.link;
-                if (pending !== undefined) return pending ?? undefined;
+                const key = cell_key(source_row, source_column);
+                return visible_link(
+                    store.get(key)?.link, moved_links.get(key), get_row(source_display_row)?.[source_column]?.hyperlink,
+                );
             }
             return get_row(source_display_row)?.[source_column]?.hyperlink;
         },
-        [get_row, get_source_row, pending_projection, source_column_for_display, store],
+        [get_row, get_source_row, moved_links, pending_projection, source_column_for_display, store],
     );
 
     const font_flags_for_cell = useCallback(
@@ -9455,6 +9473,7 @@ export function GridShell({
                 const pending_editable = editable && pending_unrenderable === undefined;
                 const overlay: CellEditOverlay = {
                     editable: pending_editable,
+                    hyperlink: cell_hyperlink(display_column, row) ?? null,
                     refused: editable_cells
                         && (is_removal || column_removed || pending_unrenderable !== undefined),
                     bg: pending_highlight === undefined
@@ -9671,6 +9690,9 @@ export function GridShell({
                         && (source_row === undefined || pending_removal || layout_removal
                             || formula_unrenderable),
                     ...value_overlay,
+                    ...(key === undefined || (dirty?.link === undefined && !moved_links.has(key))
+                        ? {}
+                        : { hyperlink: cell_hyperlink(display_column, row) ?? null }),
                     // Compare's before-text rides the Diff toggle's channel; no
                     // dirty_value, so the "after" side is the cell's own text.
                     ...(compare_base !== undefined ? { diff_base: compare_base } : {}),
@@ -9754,6 +9776,8 @@ export function GridShell({
         // version: bumps when a page lands so the closure (and the redraw effect) refresh.
         [
             link_modifier_held,
+            cell_hyperlink,
+            moved_links,
             get_row,
             show_formatting,
             version,
@@ -10058,6 +10082,19 @@ export function GridShell({
                 ? issue_value_edit_order()
                 : undefined;
             let pending_gesture_order = explicit_gesture_order;
+            const cut_sources: { row: number; col: number }[] = [];
+            // The file link travels via move provenance. Only the source's
+            // unsaved override travels as an explicit link edit.
+            const cut_link = (
+                identity: RowIdentity | undefined,
+                from: { row: number; col: number } | undefined,
+            ): CellHyperlink | null | undefined => {
+                if (from === undefined) return undefined;
+                cut_sources.push(from);
+                return identity?.kind === 'pending'
+                    ? live_pending_row_by_id(identity.pendingRowId)?.cells[from.col]?.link
+                    : dirty_before.get(cell_key(from.row, from.col))?.link;
+            };
             const damaged: { cell: Item }[] = [];
             const grown_rows = new Set<number>();
             const growth_requests: Array<{
@@ -10150,6 +10187,7 @@ export function GridShell({
                                     col: movedFrom[0],
                                 };
                             })();
+                    const link = move_gesture ? cut_link(movedFromRowIdentity, moved_source) : existing?.link;
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
                     const parsed = origin?.parsed
                         ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom) ?? false);
@@ -10163,7 +10201,8 @@ export function GridShell({
                     }
                     const next: PendingRowCell | undefined = parsed.text === ''
                         && parsed.rich === undefined
-                        && existing?.link == null
+                        && link === undefined
+                        && moved_source === undefined
                         && existing?.movedFrom === undefined
                         // A stored value that shows as blank still moves.
                         && origin === undefined
@@ -10171,7 +10210,7 @@ export function GridShell({
                         : {
                             value: parsed.text,
                             ...(parsed.rich === undefined ? {} : { valueRuns: parsed.rich }),
-                            ...(existing?.link === undefined ? {} : { link: existing.link }),
+                            ...(link === undefined ? {} : { link }),
                             valueEditOrder: pending_gesture_order,
                             ...committed_formula_cell_fields(formula_fields),
                             ...(moved_source === undefined
@@ -10281,7 +10320,7 @@ export function GridShell({
                             ? {}
                             : { editOrder: explicit_gesture_order }
                     ),
-                    ...(movedFrom === undefined ? {} : (() => {
+                    ...(movedFrom === undefined ? (move_gesture ? { cutLink: {} } : {}) : (() => {
                         const moved_source_row = movedFromRowIdentity === undefined
                             ? movedFrom[1]
                             : movedFromRowIdentity.kind === 'source'
@@ -10303,6 +10342,9 @@ export function GridShell({
                             text,
                         );
                         return {
+                            ...(move_gesture ? {
+                                cutLink: { link: cut_link(movedFromRowIdentity, { row: moved_source_row, col: movedFrom[0] }) },
+                            } : {}),
                             movedFrom: {
                                 source_row: moved_source_row,
                                 source_col: movedFrom[0],
@@ -10347,6 +10389,11 @@ export function GridShell({
                 damaged.push({ cell: [display_column, target_display_row] });
             }
 
+            if (cut_sources.length > 0 && explicit_gesture_order !== undefined) {
+                capture_cut_links(
+                    store, explicit_gesture_order, cut_sources, moved_links, retained_rows, get_cell_for_source_ref.current, sheet_meta.hyperlinkRanges,
+                );
+            }
             const envelope_refusal_before = envelope_refusal_sequence_ref.current;
             let pending_changed = false;
             const deferred_paste = pending_paste_history_ref.current;
@@ -10622,6 +10669,10 @@ export function GridShell({
         [
             auto_grow_row_for_text,
             can_capture_edits,
+            live_pending_row_by_id,
+            moved_links,
+            sheet_meta.hyperlinkRanges,
+            retained_rows,
             commit_edits_result,
             commit_formula_fields,
             display_column_count,
@@ -12516,6 +12567,10 @@ export function GridShell({
                         { kind: 'source' }
                     >).sourceRow,
                     source_col: target.source_col,
+                    movedLink: moved_links.get(cell_key(
+                        (target.row_identity as Extract<RowIdentity, { kind: 'source' }>).sourceRow,
+                        target.source_col,
+                    )),
                     value: next,
                 }])
                 : (() => {
@@ -12566,6 +12621,7 @@ export function GridShell({
         },
         [
             commit_hyperlinks,
+            moved_links,
             display_column_for_source,
             edit_admission_is_fenced,
             gestures_admitted,

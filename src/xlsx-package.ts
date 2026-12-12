@@ -74,7 +74,7 @@ import { parse_relationships, rels_path_for_part, scan_relationships_document } 
 import { resolve_target, workbook_defined_names, xml_byte_encoding } from './xlsx-structural-support';
 import {
     remove_hyperlink_relationships,
-    scan_worksheet_hyperlinks,
+    replay_worksheet_links,
     type XlsxHyperlinkEdit,
 } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
@@ -1477,6 +1477,7 @@ export function write_xlsx_workbook_cell_edits(
         validated_sources.add(source_key);
         validated_destinations.add(destination_key);
     }
+    const moves_by_sheet = new Map<number, XlsxFormulaCellMove[]>();
     if (moves.length > 0) {
         const edits_by_address = new Map<string, XlsxCellEdit>();
         for (const worksheet of active) {
@@ -1486,7 +1487,7 @@ export function write_xlsx_workbook_cell_edits(
         }
         const content_sources = new Set<string>();
         const blank_sources = new Set<string>();
-        const moves_by_sheet = new Map<number, XlsxFormulaCellMove[]>();
+
         for (const move of moves) {
             const sheet_moves = moves_by_sheet.get(move.sheetIndex) ?? [];
             sheet_moves.push(move);
@@ -1690,38 +1691,6 @@ export function write_xlsx_workbook_cell_edits(
                 throw new Error(
                     `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
                     + ` on "${part.name}" has a note, and Table Viewer can't move notes. `
-                    + 'Undo the cut, or move the cells in Excel.',
-                );
-            }
-        }
-        // A hyperlink belongs to its cell's address, and this save moves only
-        // values, so the link would stay on the emptied source and the moved
-        // text would lose it. Pasted back onto its own cell, the link stays.
-        // The links checked are the ones this save leaves: a link edit
-        // replaces or removes the link whose ref is exactly its cell.
-        for (const [sheet_index, sheet_moves] of moves_by_sheet) {
-            const part = parts[sheet_index];
-            if (part === undefined) continue;
-            const link_edits = new Map<string, XlsxHyperlinkEdit>();
-            for (const edit of active.find((entry) => entry.sheetIndex === sheet_index)?.link_edits ?? []) {
-                link_edits.set(`${a1_column_letters(edit.col + 1)}${edit.row + 1}`, edit);
-            }
-            const linked = scan_worksheet_hyperlinks(read_worksheet_bytes(
-                sheet_index,
-                'Could not read a worksheet to validate a move',
-            )).filter((link) => !link_edits.has(link.ref))
-                .map((link) => link.ref)
-                .concat([...link_edits].filter(([, edit]) => edit.link !== null).map(([ref]) => ref))
-                .map(parse_a1_area)
-                .filter((area) => area !== null);
-            if (linked.length === 0) continue;
-            for (const move of sheet_moves) {
-                if (move.sourceRow === move.destinationRow && move.sourceColumn === move.destinationColumn) continue;
-                if (!linked.some((area) => move.sourceRow >= area.first_row && move.sourceRow <= area.last_row
-                    && move.sourceColumn >= area.first_col && move.sourceColumn <= area.last_col)) continue;
-                throw new Error(
-                    `Can't save this cut: ${a1_column_letters(move.sourceColumn + 1)}${move.sourceRow + 1}`
-                    + ` on "${part.name}" has a link, and Table Viewer can't move links. `
                     + 'Undo the cut, or move the cells in Excel.',
                 );
             }
@@ -2044,9 +2013,14 @@ export function write_xlsx_workbook_cell_edits(
         const sheet_xml = worksheet_scan_input(sheet_content);
 
         const rels_path = `/${rels_path_for_part(part.path)}`;
-        const rels_xml = link_edits && link_edits.length > 0
+        const sheet_moves = moves_by_sheet.get(sheetIndex);
+        const clear_rows = active_entry?.row_changes?.removeRows;
+        const rels_xml = link_edits?.length
             ? read_rels_text(rels_path)
             : null;
+        const replay = replay_worksheet_links(sheet_xml, () => rels_xml ?? read_rels_text(rels_path), {
+            moves: sheet_moves, clear_rows, sheet_name: part.name,
+        });
         const invalidations = formula_invalidations_by_sheet.get(sheetIndex) ?? [];
         const formula_result_updates = formula_results_by_sheet.get(sheetIndex) ?? [];
         const result = active_entry === undefined
@@ -2060,8 +2034,8 @@ export function write_xlsx_workbook_cell_edits(
                 calculation_chain_stale: false,
             }
             : apply_worksheet_edits({
-                worksheet_xml: sheet_xml,
-                relationships_xml: rels_xml,
+                worksheet_xml: replay.sheet_xml,
+                relationships_xml: replay.rels_xml ?? rels_xml,
                 cell_edits: edits,
                 hyperlink_edits: link_edits,
                 row_changes: active_entry.row_changes,
@@ -2076,12 +2050,13 @@ export function write_xlsx_workbook_cell_edits(
                     formula_result_updates,
                 },
             });
-        if (result.relationships_xml !== null) {
+        const final_rels = result.relationships_xml ?? replay.rels_xml;
+        if (final_rels !== null) {
             replacements.push({
                 path: rels_path,
-                text: result.relationships_xml,
+                text: final_rels,
                 // A sheet that had no `.rels` part gets one created.
-                created: rels_xml === null,
+                created: rels_xml === null && replay.rels_xml === null,
             });
             rels_overrides.delete(rels_path);
         }
@@ -2221,20 +2196,6 @@ interface ExcelTableRectangle {
 /** A table's display name from its opening `<table>` tag, or ''. */
 function excel_table_name(open: string): string {
     return get_xml_attr(open, 'displayName') ?? get_xml_attr(open, 'name') ?? '';
-}
-
-/** The rows and columns of an A1 cell or range reference, 0-based, or null. */
-function parse_a1_area(ref: string): { first_row: number; last_row: number; first_col: number; last_col: number } | null {
-    const match = /^\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/.exec(ref.trim().toUpperCase());
-    if (!match) return null;
-    const rows = [Number(match[2]) - 1, Number(match[4] ?? match[2]) - 1];
-    const cols = [column_number(match[1]), column_number(match[3] ?? match[1])];
-    return {
-        first_row: Math.min(...rows),
-        last_row: Math.max(...rows),
-        first_col: Math.min(...cols),
-        last_col: Math.max(...cols),
-    };
 }
 
 const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;

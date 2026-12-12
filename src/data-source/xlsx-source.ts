@@ -20,6 +20,7 @@ import type {
     IndexedRows,
     RowWindow,
     WorkbookMeta,
+    SheetMeta,
 } from './interface';
 import type { MergeRange } from '../types';
 import { create_xlsx_append_style_dependency_fingerprinter } from '../xlsx-package';
@@ -28,6 +29,7 @@ import type { RenderedCell } from './interface';
 import { SparseRowStoreBuilder, type SheetStore } from './sparse-row-store';
 
 interface SheetEntry {
+    hyperlinkRanges?: SheetMeta['hyperlinkRanges'];
     name: string;
     worksheetId?: string;
     rowCount: number;
@@ -71,6 +73,7 @@ export class XlsxDataSource implements DataSource {
                 sourceRowCount: s.rowCount,
                 columnCount: s.columnCount,
                 merges: s.merges,
+                ...(s.hyperlinkRanges?.length ? { hyperlinkRanges: s.hyperlinkRanges } : {}),
                 hasFormatting: s.hasFormatting,
                 ...(s.formulaDependencies?.length
                     ? { formulaDependencies: s.formulaDependencies }
@@ -113,6 +116,7 @@ export class XlsxDataSource implements DataSource {
                 rowCount: s.rowCount,
                 columnCount: s.columnCount,
                 merges: s.merges,
+                ...(s.hyperlinkRanges?.length ? { hyperlinkRanges: s.hyperlinkRanges } : {}),
                 // workbook-level flag; parse_xlsx exposes no per-sheet formatting granularity
                 hasFormatting: has_formatting,
                 ...(s.formulaDependencies?.length

@@ -1626,6 +1626,61 @@ describe('use_editing — hyperlink capture', () => {
         return change.delta;
     }
 
+    it('keeps a deliberate clear when a cut left an unknown link or replaced a blank link', async () => {
+        await render_linked();
+        await act(async () => {
+            hook_result!.commit_hyperlinks([
+                { source_row: 0, source_col: 0, value: site, movedLink: other },
+                { source_row: 0, source_col: 1, value: null, movedLink: 'unknown' },
+            ]);
+        });
+        expect(link_store!.get('0:0')).toMatchObject({ link: site, baseLink: site });
+        expect(link_store!.get('0:1')).toMatchObject({ link: null, baseLink: null });
+        await act(async () => {
+            hook_result!.commit_hyperlinks([
+                { source_row: 0, source_col: 0, value: other, movedLink: other },
+            ]);
+        });
+        expect(link_store!.get('0:0')).toBeUndefined();
+    });
+
+    it('undoes and redoes a cut carrying an unsaved link removal in one action', async () => {
+        await render_linked();
+        await act(async () => { hook_result!.commit_hyperlink(0, 0, null); });
+        await act(async () => {
+            hook_result!.commit_edits([
+                { source_row: 0, source_col: 0, value: '', editOrder: 2, cutLink: {} },
+                {
+                    source_row: 0, source_col: 1, value: 'site', editOrder: 2,
+                    movedFrom: { source_row: 0, source_col: 0 }, cutLink: { link: null },
+                },
+            ]);
+        });
+        const action = history!.snapshot().undoStack.at(-1)!.action;
+        const entries = new Map(link_store!.snapshot());
+        const replay = (direction: 'undo' | 'redo') => {
+            const plan = plan_history_replay(action, direction, (_, row, column) => {
+                const entry = entries.get(row + ':' + column);
+                return {
+                    overlay: entry === undefined ? { kind: 'absent' } : overlay_state_from_dirty_entry(entry),
+                    persisted: history_value(column === 0 ? 'site' : 'plain'),
+                    persistedHyperlink: column === 0 ? site : null,
+                };
+            });
+            if (plan.kind !== 'plan') throw new Error('could not ' + direction);
+            for (const { key, entry } of plan.writes) {
+                if (entry === undefined) entries.delete(key);
+                else entries.set(key, entry);
+            }
+        };
+        replay('undo');
+        expect(entries.get('0:0')).toMatchObject({ value: 'site', link: null, baseLink: site });
+        expect(entries.has('0:1')).toBe(false);
+        replay('redo');
+        expect(entries.get('0:0')?.link).toBeUndefined();
+        expect(entries.get('0:1')).toMatchObject({ value: 'site', link: null, baseLink: null });
+    });
+
     it('records a link attached to an unedited cell without touching its value', async () => {
         await render_linked();
         await act(async () => { hook_result!.commit_hyperlink(0, 1, site); });

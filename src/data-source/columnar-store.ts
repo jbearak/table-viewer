@@ -13,6 +13,7 @@ const TYPE_STRING = 1, TYPE_NUMBER = 2, TYPE_BOOLEAN = 3, TYPE_EMPTY = 4, TYPE_D
 interface CellExtras {
     richText?: RichText;
     hyperlink?: CellHyperlink;
+    hyperlinkRangeOffset?: number;
     formula?: string;
 }
 
@@ -121,6 +122,7 @@ export class ColumnarStore {
             const extras = this.extras.get(index);
             if (extras?.richText) cell.richText = extras.richText;
             if (extras?.hyperlink) cell.hyperlink = extras.hyperlink;
+            if (extras?.hyperlinkRangeOffset) cell.hyperlinkRangeOffset = extras.hyperlinkRangeOffset;
             if (extras?.formula) cell.formula = extras.formula;
         }
         return cell;
@@ -199,6 +201,7 @@ export class ColumnarStore {
                 const extras: CellExtras = {};
                 if (cell.richText) extras.richText = cell.richText;
                 if (cell.hyperlink) extras.hyperlink = cell.hyperlink;
+                if (cell.hyperlinkRangeOffset) extras.hyperlinkRangeOffset = cell.hyperlinkRangeOffset;
                 if (cell.formula) extras.formula = cell.formula;
                 this.extras.set(i, extras);
                 flags |= HAS_EXTRAS;

@@ -60,6 +60,7 @@ export interface ExcelHeaderPlanningSheet {
     readonly formulaDependencies?: PackedFormulaDependencies;
     readonly optionalFormulaDependencies?: PackedFormulaDependencies;
     readonly structuredFormulaReferences?: PackedStructuredFormulaReferences;
+    readonly hyperlinkRanges?: SheetMeta['hyperlinkRanges'];
     readonly formulaCells?: SheetMeta['formulaCells'];
     readonly pendingFormulaCells?: PackedPendingFormulaCells;
     readonly columnNames: readonly string[];
@@ -271,6 +272,7 @@ export class ExcelHeaderDataSource implements DataSource {
                     formulaDependencies: sheet.physical.formulaDependencies,
                     optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
                     structuredFormulaReferences: sheet.physical.structuredFormulaReferences,
+                    hyperlinkRanges: sheet.physical.hyperlinkRanges,
                     formulaCells: sheet.physical.formulaCells,
                     pendingFormulaCells: sheet.physical.pendingFormulaCells,
                     columnNames: Object.freeze([...sheet.firstRowColumnNames]),
@@ -606,6 +608,7 @@ function project_sheet(
         formulaDependencies: sheet.physical.formulaDependencies,
         optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
         structuredFormulaReferences: sheet.physical.structuredFormulaReferences,
+        hyperlinkRanges: sheet.physical.hyperlinkRanges,
         formulaCells: sheet.physical.formulaCells,
         pendingFormulaCells: sheet.physical.pendingFormulaCells,
         columnNames: sheet.firstRowColumnNames,
@@ -664,6 +667,7 @@ export function project_excel_header_sheet(
             ? project_header_merges(sheet.merges, header_row)
             : sheet.merges.map((merge) => ({ ...merge })),
         hasFormatting: sheet.hasFormatting,
+        ...(sheet.hyperlinkRanges?.length ? { hyperlinkRanges: sheet.hyperlinkRanges } : {}),
         ...(sheet.formulaDependencies?.length
             ? { formulaDependencies: sheet.formulaDependencies }
             : {}),

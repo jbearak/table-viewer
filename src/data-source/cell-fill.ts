@@ -23,6 +23,7 @@ import type {
     PackedFormulaCells,
     PackedPendingFormulaCells,
     RenderedCell,
+    SheetMeta,
 } from './interface';
 
 /**
@@ -32,6 +33,7 @@ import type {
  * .xls parsers produce this exact shape.
  */
 export interface WorkingSet {
+    hyperlinkRanges?: SheetMeta['hyperlinkRanges'];
     cells: Map<string, CellData>;
     /**
      * The cells a merge covers without anchoring: either their "r:c" keys, or
@@ -101,6 +103,7 @@ export interface SparseCellSink extends CellSink {
  * uses, so the resulting store is byte-identical to the legacy output.
  */
 export interface StreamingSheet {
+    hyperlinkRanges?: SheetMeta['hyperlinkRanges'];
     name: string;
     /** Stable format-neutral worksheet identity when the source exposes one. */
     worksheetId?: string;
@@ -198,6 +201,7 @@ function render_cell(cell: CellData): RenderedCell {
     if (cell.xlsxIsoDate) rendered.xlsxIsoDate = true;
     if (cell.richText) rendered.richText = cell.richText;
     if (cell.hyperlink) rendered.hyperlink = cell.hyperlink;
+    if (cell.hyperlinkRangeOffset) rendered.hyperlinkRangeOffset = cell.hyperlinkRangeOffset;
     return rendered;
 }
 
@@ -286,6 +290,7 @@ export function make_streaming_sheet(
         rowCount: working.row_count,
         columnCount: working.col_count,
         merges,
+        ...(working.hyperlinkRanges?.length ? { hyperlinkRanges: working.hyperlinkRanges } : {}),
         ...(formulaDependencies?.length ? { formulaDependencies } : {}),
         ...(optionalFormulaDependencies?.length ? { optionalFormulaDependencies } : {}),
         ...(structuredFormulaReferences?.references.length

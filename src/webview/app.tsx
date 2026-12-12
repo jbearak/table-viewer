@@ -15186,6 +15186,7 @@ export function App(): React.JSX.Element {
             pending_formula_impact={formula_impact.forSheet(active_sheet_index)}
             formula_results={active_formula_results}
             source_formula_results={active_source_formula_results}
+            cell_moves={formula_moves}
             formula_move_retargeter={formula_move_retargeter}
             formula_reference_bases={formula_reference_bases}
             formula_anchor_workbook={formula_anchor_workbook}
