@@ -8,7 +8,7 @@ import {
 } from './ooxml-worksheet-scan';
 import { encode_xml_attr, get_attr, namespace_declarations } from './ooxml-xml';
 import { apply_utf8_splices, encode_xml } from './xlsx-cell-write';
-import { element_character_data, element_formula_text } from './xlsx-structural-support';
+import { element_character_data, element_formula_text, NUMERIC_LITERAL } from './xlsx-structural-support';
 import { parse_rule_sqref, rule_sqref_text, type RuleCellRange } from './formula-rule-split';
 import { type RuleGroup, RuleMoves } from './xlsx-rule-move';
 
@@ -113,62 +113,94 @@ function coveredTogether(a: RuleGroup, b: RuleGroup): boolean {
         && x.firstRow <= y.lastRow && x.lastRow >= y.firstRow));
 }
 
-/** Leave ranks alone when possible. A split copy may go at the end if no
- * lower-priority rule can see any of its cells. Otherwise use adjacent ranks,
- * keeping the order across all CF sections, including standalone extensions. */
+/** A Choice and its Fallback can reuse a priority. Independent
+ * AlternateContent blocks, or a rule outside the choice, can coexist. */
+function activeTogether(a: Rule, b: Rule): boolean {
+    for (let branch = a.node.parent; branch; branch = branch.parent) {
+        const alt = branch.parent;
+        if (alt?.ns !== MC || alt.local !== 'AlternateContent') continue;
+        for (let other = b.node.parent; other; other = other.parent) {
+            if (other.parent === alt && other !== branch) return false;
+        }
+    }
+    return true;
+}
+
+/** Give mutually exclusive alternatives the same slots. Within each
+ * alternative, only copies overlapping a later rule need to precede it. */
 function priorities(moves: RuleMoves, rules: Rule[]): void {
     const split = rules.find(r => r.groups.length > 1);
     if (!split) return;
     moves.at(split.location);
-    const ranked = rules.filter(r => r.groups.length && (r.priority || !r.id));
-    const rank = (r: Rule) => Number(r.priority?.text);
-    ranked.sort((a, b) => rank(a) - rank(b));
     const max = 2_147_483_647;
-    let last = 0;
-    for (const rule of ranked) {
-        const n = rank(rule);
-        if (!Number.isInteger(n) || n <= last || n > max) moves.refuse('cannot split while conditional formatting priorities are ambiguous');
-        last = n;
+    const byRank = new Map<number, Rule[]>();
+    for (const rule of rules) {
+        if (!rule.groups.length || (!rule.priority && rule.id)) continue;
+        const rank = Number(rule.priority?.text);
+        const peers = byRank.get(rank) ?? [];
+        moves.charge(peers.length);
+        if (!Number.isInteger(rank) || rank < 1 || rank > max || peers.some(other => activeTogether(rule, other))) {
+            moves.refuse('cannot split while conditional formatting priorities are ambiguous');
+        }
+        peers.push(rule);
+        byRank.set(rank, peers);
     }
-    const counts = ranked.map(r => r.groups.length);
-    let deferred = 0;
-    for (let i = 0; i < ranked.length; i++) {
-        const rule = ranked[i];
-        const gap = (ranked[i + 1] ? rank(ranked[i + 1]) : max + 1) - rank(rule);
-        while (counts[i] > gap && last < max) {
-            const copy = rule.groups[counts[i] - 1];
-            let overlaps = false;
-            for (let j = i + 1; j < ranked.length && !overlaps; j++) {
-                for (const group of ranked[j].groups) {
+    const ranked = [...byRank].sort(([a], [b]) => a - b);
+    const overlapsLater = (rule: Rule, copy: RuleGroup, i: number) => {
+        for (let j = i + 1; j < ranked.length; j++) {
+            for (const later of ranked[j][1]) {
+                moves.charge();
+                if (!activeTogether(rule, later)) continue;
+                for (const group of later.groups) {
                     moves.charge(copy.cells.length * group.cells.length);
-                    if (coveredTogether(copy, group)) { overlaps = true; break; }
+                    if (coveredTogether(copy, group)) return true;
                 }
             }
-            if (overlaps) break;
-            counts[i]--;
-            deferred++;
         }
-    }
-    // Pack each run between fixed pivot priorities, borrowing gaps before
-    // the split as well as after it if necessary.
+        return false;
+    };
+
+    let deferred = 0;
+    const runs = ranked.map(([rank, peers], i) => {
+        const gap = (ranked[i + 1]?.[0] ?? max + 1) - rank;
+        let count = 1, extra = 0;
+        const copies = peers.map(rule => {
+            const here: number[] = [], end: number[] = [];
+            for (let n = rule.groups.length - 1; n >= 0; n--) {
+                if (rule.groups.length - end.length > gap && !overlapsLater(rule, rule.groups[n], i)) end.push(n);
+                else here.push(n);
+            }
+            count = Math.max(count, here.length);
+            extra = Math.max(extra, end.length);
+            return { rule, here: here.reverse(), end: end.reverse() };
+        });
+        deferred += extra;
+        return { rank, count, extra, copies, pinned: peers.some(rule => rule.pivot), limit: max };
+    });
+    // Borrow gaps before a split as well as after it, keeping pivots fixed.
     let ceiling = max - deferred;
-    const limits: number[] = [];
-    for (let i = ranked.length - 1; i >= 0; i--) {
-        if (ranked[i].pivot) ceiling = Math.min(ceiling, rank(ranked[i]));
-        limits[i] = ceiling - counts[i] + 1;
-        ceiling = limits[i] - 1;
+    for (let i = runs.length - 1; i >= 0; i--) {
+        const run = runs[i];
+        run.limit = Math.min(run.pinned ? run.rank : max, ceiling - run.count + 1);
+        ceiling = run.limit - 1;
     }
     let previous = 0;
-    for (const [i, rule] of ranked.entries()) {
-        const start = Math.max(previous + 1, Math.min(rank(rule), limits[i]));
-        if (rule.pivot && start !== rank(rule)) moves.refuse('would change a PivotTable-linked priority');
-        previous = start + counts[i] - 1;
+    for (const run of runs) {
+        const start = Math.max(previous + 1, Math.min(run.rank, run.limit));
+        if (run.pinned && start !== run.rank) moves.refuse('would change a PivotTable-linked priority');
+        previous = start + run.count - 1;
         if (previous > max - deferred) moves.refuse('would exceed Excel’s conditional formatting priority limit');
-        rule.ranks ??= [];
-        for (let n = 0; n < counts[i]; n++) rule.ranks[n] = start + n;
+        for (const { rule, here } of run.copies) {
+            const ranks: number[] = [];
+            here.forEach((index, offset) => { ranks[index] = start + offset; });
+            rule.ranks = ranks;
+        }
     }
-    for (const rule of ranked) {
-        while (rule.ranks!.length < rule.groups.length) rule.ranks!.push(++previous);
+    for (const run of runs) {
+        for (const { rule, end } of run.copies) {
+            end.forEach((index, offset) => { rule.ranks![index] = previous + 1 + offset; });
+        }
+        previous += run.extra;
     }
 }
 
@@ -184,10 +216,15 @@ function formulas(node: Element, validation: boolean): Slot[] {
             slots.push(child.text());
         } else if (!validation && child.ns === node.ns && ['colorScale', 'iconSet', 'dataBar'].includes(child.local)) {
             for (const value of child.named('cfvo')) {
-                if (get_attr(value.open, 'type') !== 'formula') continue;
+                // Excel also accepts references in the Number, Percent
+                // and Percentile boxes. Only the automatic bounds lack a value.
+                if (/^(?:min|max|autoMin|autoMax)$/.test(get_attr(value.open, 'type') ?? '')) continue;
                 const attr = value.attr('val');
-                if (attr) slots.push(attr);
-                slots.push(...value.named('f', XM).map(f => f.text()));
+                if (attr && !NUMERIC_LITERAL.test(attr.text.trim())) slots.push(attr);
+                for (const f of value.named('f', XM)) {
+                    const slot = f.text();
+                    if (!NUMERIC_LITERAL.test(slot.text.trim())) slots.push(slot);
+                }
             }
         } else if (child.ns === MC && child.local === 'AlternateContent') {
             // The x12ac:list choice is literal, including embedded commas.
@@ -253,7 +290,10 @@ function plan(moves: RuleMoves, sheet: number, node: Element, validation: boolea
 function checkLinks(moves: RuleMoves, rules: Rule[]): void {
     const ids = new Map<string, Rule[]>();
     for (const rule of rules) {
-        const id = rule.id ?? rule.fallback;
+        // A ranked x14 rule is independent. Only an unranked data
+        // bar extends a legacy rule through its ID.
+        const id = rule.fallback ?? (!rule.priority && get_attr(rule.node.open, 'type') === 'dataBar'
+            ? rule.id : undefined);
         if (id) {
             const key = id.text.toUpperCase();
             const list = ids.get(key) ?? [];
@@ -265,8 +305,6 @@ function checkLinks(moves: RuleMoves, rules: Rule[]): void {
         const changed = list.find(r => r.changed);
         if (!changed) continue;
         moves.at(changed.location);
-        const linked = list.some(r => r.fallback || !r.priority);
-        if (!linked && list.length === 1) continue;
         if (list.length !== 2 || !list.some(r => r.fallback) || !list.some(r => r.id)
             || list[0].groups.length !== list[1].groups.length
             || list[0].groups.some((g, i) => !moves.sameCoverage(g.cells, list[1].groups[i].cells))) {
@@ -291,8 +329,10 @@ function copies(section: Section, moves: RuleMoves, ids: Map<string, string>): s
         }
     }
     const out: string[] = [];
+    // Deduct the original once. Each rendered copy contains only the
+    // siblings kept in that copy, plus the surrounding section markup.
+    let originalBytes = node.span.end - node.span.start;
     for (const [sqref, members] of copies) {
-        if (out.length) moves.reserve(node.span.end - node.span.start);
         moves.charge(rules.length);
         const edits: Edit[] = [];
         if (sqref !== range.text) edits.push(edit(range, sqref));
@@ -327,7 +367,10 @@ function copies(section: Section, moves: RuleMoves, ids: Map<string, string>): s
                 }
             }
         }
-        for (const e of edits) moves.reserve(Math.max(0, Buffer.byteLength(e.text) - (e.end - e.start)));
+        const bytes = edits.reduce((n, e) => n + Buffer.byteLength(e.text) - (e.end - e.start),
+            node.span.end - node.span.start);
+        moves.reserve(Math.max(0, bytes - originalBytes));
+        originalBytes = Math.max(0, originalBytes - bytes);
         out.push(render(node, edits));
     }
     return out.join('');

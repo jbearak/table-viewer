@@ -354,3 +354,123 @@ it('matches a per-cell replay of small rectangular cuts, including wrap, swaps o
         expect(actual, 'trial ' + trial).toEqual(expected);
     }
 });
+
+describe('rule coverage and operand bounds', () => {
+    it('moves whole-row operands in CF and DV only when the full row travels', () => {
+        const moves = Array.from({ length: 16_384 }, (_, col) => cut(0, col, 1, col));
+        const formula = 'SUM($1:$1)+SUM(1:1)&gt;0';
+        const xml = sheet(cf('J5', formula, 1) + '<dataValidations count="1">' + dv('J5', formula) + '</dataValidations>');
+        expect(rewrite(xml, moves)).toBe(xml.toString().replaceAll(formula, 'SUM($2:$2)+SUM(2:2)&gt;0'));
+        expect(rewrite(xml, moves.slice(1))).toBe(xml.toString());
+    });
+
+    it('moves whole-column operands only when the last row travels too', () => {
+        const moves = Array.from({ length: 1_048_576 }, (_, row) => cut(row, 0, row, 1));
+        const formula = 'SUM($A:$A)+SUM(A:A)';
+        expect(groups('J5', formula, moves)).toEqual([['J5', 'SUM($B:$B)+SUM(B:B)']]);
+        moves.pop();
+        expect(groups('J5', formula, moves)).toEqual([['J5', formula]]);
+    });
+
+    it('accepts whole-axis coverage, retaining the original spelling on unrelated cuts', () => {
+        const xml = sheet(cf('A:A', '1', 1) + '<dataValidations count="1">' + dv('1:3', '1') + '</dataValidations>');
+        expect(rewrite(xml, [cut(5, 4, 6, 4)])).toBe(xml.toString());
+        const out = rewrite(xml, [a1]);
+        expect(out).toContain('sqref="A2:A1048576 D4"');
+        expect(out).toContain('sqref="A2:XFD3 B1:XFD1 D4"');
+    });
+
+    it('preserves a disjoint absolute 3D operand but refuses a cut that would change it', () => {
+        const xml = sheet(cf('J5', 'SUM(Data:Other!$Z$100)&gt;0', 1));
+        expect(rewrite(xml, [a1])).toBe(xml.toString());
+        expect(() => rewrite(xml, [cut(99, 25, 100, 25)])).toThrow(/formula reference/);
+    });
+
+    it('rejects unrelated gestures before visiting 20,000 scattered cells', () => {
+        const cells = parse_rule_sqref(Array.from({ length: 20_000 }, (_, i) => 'A' + (2 * i + 1)).join(' '))!;
+        const index = new RuleMoves(['Data'], Array.from({ length: 50 }, (_, i) => cut(i, 25, i, 26, i)));
+        expect(index.move({ worksheet: 0, cells, formulas: ['$B1>0'] })).toBeUndefined();
+        expect(index.operations).toBeLessThan(1000);
+        expect(index.peakPieces).toBe(0);
+    });
+
+    it('skips owners and fixed sources between the two ends of 1,000 round trips', () => {
+        const index = new RuleMoves(['Data'], Array.from({ length: 1000 }, (_, i) => [
+            cut(0, 0, 2999, 0, 2 * i), cut(2999, 0, 0, 0, 2 * i + 1),
+        ]).flat());
+        const xml = sheet('<dataValidations count="4000">' + Array.from({ length: 2000 }, (_, i) =>
+            `<dataValidation type="list" sqref="A${i + 2}"><formula1>"a,b"</formula1></dataValidation>`
+            + `<dataValidation type="list" sqref="B${i + 2}"><formula1>$A$${i + 2}</formula1></dataValidation>`
+        ).join('') + '</dataValidations>');
+        expect(move_worksheet_rules(xml, 0, () => index)).toBe(xml);
+        expect(index.candidates).toBe(0);
+        expect(index.operations).toBeLessThan(20_000);
+    });
+});
+
+describe('conditional formatting copies and compatibility branches', () => {
+    it('follows formulas in nonautomatic classic and x14 thresholds, retaining numbers', () => {
+        const thresholds = [['num', '$B$2'], ['percentile', '$B$3'], ['percent', '5.0E+1']];
+        const xml = sheet('<conditionalFormatting sqref="J1:J5"><cfRule type="colorScale" priority="1"><colorScale>'
+            + thresholds.map(([type, val]) => `<cfvo type="${type}" val="${val}"/>`).join('')
+            + '</colorScale></cfRule></conditionalFormatting>'
+            + extended('<x14:conditionalFormattings><x14:conditionalFormatting>'
+                + `<x14:cfRule type="colorScale" priority="2" id="${id}"><x14:colorScale>`
+                + thresholds.map(([type, val]) => `<x14:cfvo type="${type}"><xm:f>${val}</xm:f></x14:cfvo>`).join('')
+                + '</x14:colorScale></x14:cfRule><xm:sqref>K1:K5</xm:sqref>'
+                + '</x14:conditionalFormatting></x14:conditionalFormattings>'));
+        expect(rewrite(xml, [b2, cut(2, 1, 8, 5)])).toBe(xml.toString().replaceAll('$B$2', '$F$8').replaceAll('$B$3', '$F$9'));
+    });
+
+    const alternate = (choice: string, fallback: string) =>
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        + ' xmlns:x12ac="http://schemas.microsoft.com/office/spreadsheetml/2011/1/ac">'
+        + `<mc:Choice Requires="x12ac">${choice}</mc:Choice><mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent>`;
+
+    it('moves both validation alternatives when one contains its own literal-list choice', () => {
+        const literal = '<formula1>"red,blue"</formula1>';
+        const list = (body: string) => '<dataValidations count="1"><dataValidation type="list" sqref="A1">'
+            + body + '</dataValidation></dataValidations>';
+        const xml = sheet(alternate(list(alternate('<x12ac:list>red_x0000_blue</x12ac:list>', literal)), list(literal)));
+        expect(rewrite(xml, [a1])).toBe(xml.toString().replaceAll('sqref="A1"', 'sqref="D4"'));
+    });
+
+    it('lets mutually exclusive branches share priorities while preserving common rule order', () => {
+        const rule = cf('A1:A3', '$B1', 1);
+        const out = rewrite(sheet(alternate(rule, rule) + cf('A1:A3', '1', 2)), [b2]);
+        expect(out.match(/sqref="A2"/g)).toHaveLength(2);
+        expect(out.match(/priority="1"/g)).toHaveLength(2);
+        expect(out.match(/priority="2"/g)).toHaveLength(2);
+        expect(out).toContain(cf('A1:A3', '1', 3));
+        expect(() => rewrite(sheet(alternate(rule, rule) + cf('C1', '1', 1)), [b2])).toThrow(/priorities/);
+    });
+
+    it('defers only the split copy that can pass a pinned pivot priority', () => {
+        const pivot = cf('A1', '1', 2, true);
+        const out = rewrite(sheet(cf('A1:A3', '$B1', 1) + pivot), [b2]);
+        expect(out).toContain(cf('A1 A3', '$B1', 1));
+        expect(out).toContain(pivot);
+        expect(out).toContain(cf('A2', '$F8', 3));
+    });
+
+    it('ignores a shared ID on independently ranked x14 rules', () => {
+        const record = (range: string, priority: number) => '<x14:conditionalFormatting>'
+            + `<x14:cfRule type="expression" priority="${priority}" id="${id}"><xm:f>1</xm:f></x14:cfRule>`
+            + `<xm:sqref>${range}</xm:sqref></x14:conditionalFormatting>`;
+        const xml = sheet(extended('<x14:conditionalFormattings>' + record('A1', 1) + record('J1', 2)
+            + '</x14:conditionalFormattings>'));
+        expect(rewrite(xml, [a1])).toBe(xml.toString().replace('>A1<', '>D4<'));
+    });
+
+    it('counts the retained siblings of each split copy toward worksheet growth', () => {
+        // XlsxWriter, one short expression alongside 610 large unchanged rules.
+        const raw = readFileSync('src/test/fixtures/cut-rules-growth.xlsx');
+        const output = write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: Array.from({ length: 65 }, (_, row) => [
+            { row, col: 1, value: '' },
+            { row: 100 + row * 2, col: 5, value: String(row + 1), movedFrom: { row, col: 1, order: 1 } },
+        ]).flat() }]);
+        const out = part(output);
+        expect(out.match(/<cfRule /g)).toHaveLength(610 + 66);
+        expect(out.length - part(raw).length).toBeLessThan(100_000);
+    });
+});

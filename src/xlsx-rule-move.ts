@@ -1,7 +1,7 @@
 /** Cell cuts act on two independent things: the cells a rule covers, and the
  * cells its formulas read. All reads and writes in one gesture are simultaneous. */
 import {
-    a1_column_letters, find_sheet_index, formula_reference_tokens, parenthesis_depth_exceeds,
+    a1_column_letters, a1_formula_reference_at, find_sheet_index, formula_reference_tokens, parenthesis_depth_exceeds,
     type FormulaReferenceAxis, type XlsxFormulaCellMove,
 } from './xlsx-formula';
 import { type RuleCellRange as Box, type RelativeRule } from './formula-rule-split';
@@ -87,7 +87,7 @@ interface Window {
     source: Box;
     height: number;
     width: number;
-    blocks?: Block[];
+    block?: Block;
     children?: Window[];
 }
 
@@ -99,6 +99,20 @@ function windows(entries: Window[], start = 0, end = entries.length): Window {
         lastOrder: b.lastOrder, source: bounds([a.source, b.source]),
         height: Math.max(a.height, b.height), width: Math.max(a.width, b.width), children: [a, b],
     };
+}
+
+// One rectangular cut needs only its own bounds. For multiple cuts,
+// look up the history of the top-left cell of each fixed operand.
+type History = Map<number, Window | Window[]>;
+
+function sourceWindow(index: Window | History, box: Box): Window | undefined {
+    if (!(index instanceof Map)) return index;
+    const key = box.firstRow * COLS + box.firstColumn;
+    const history = index.get(key);
+    if (!Array.isArray(history)) return history;
+    const tree = windows(history);
+    index.set(key, tree);
+    return tree;
 }
 
 interface Coordinate {
@@ -126,8 +140,10 @@ export interface RuleGroup {
 /** A coordinate in values is an absolute index or an offset from the cell
  * evaluating the rule. Both use zero-based, wrapped worksheet coordinates. */
 function positions(
-    axes: Coordinate[], values: number[], lo: number, hi: number, from: number, to: number, overlap: boolean,
+    axes: Coordinate[], values: number[], lo: number, hi: number, from: number, to: number, overlap: boolean, extent: number,
 ): [number, number][] {
+    // A whole row or column covers every coordinate on its omitted axis.
+    if (!axes.length) return overlap || (from === 0 && to === extent - 1) ? [[lo, hi]] : [];
     // Membership changes only as a corner passes an edge, including wrap.
     const cuts = [lo, hi + 1];
     for (const { axis, size, slot } of axes) {
@@ -153,17 +169,16 @@ function positions(
  * whose evaluated operand lies inside it (or intersects a sparse hole). */
 function readers(piece: Piece, ref: Operand, source: Box, overlap = false): Box[] {
     const { box, values } = piece;
-    const rows = positions(ref.rows, values, box.firstRow, box.lastRow, source.firstRow, source.lastRow, overlap);
-    const cols = positions(ref.cols, values, box.firstColumn, box.lastColumn, source.firstColumn, source.lastColumn, overlap);
+    const rows = positions(ref.rows, values, box.firstRow, box.lastRow, source.firstRow, source.lastRow, overlap, ROWS);
+    const cols = positions(ref.cols, values, box.firstColumn, box.lastColumn, source.firstColumn, source.lastColumn, overlap, COLS);
     return rows.flatMap(([firstRow, lastRow]) => cols.map(([firstColumn, lastColumn]) =>
         ({ firstRow, lastRow, firstColumn, lastColumn })));
 }
 
 export class RuleMoves {
     private readonly gestures: Map<number, Block[]>[] = [];
-    private readonly sources = new Map<number, Window>();
-    private readonly affected = new Map<number, Box>();
-    private readonly columns = new Map<number, Uint8Array>();
+    private readonly sources = new Map<number, Window | History>();
+    private readonly affected = new Map<number, { bounds: Box; areas: Box[] }>();
     private readonly fixed = new Map<string, Delta>();
     private growth = 0;
     private location = '';
@@ -183,7 +198,7 @@ export class RuleMoves {
             group.push(m);
             groups.set(key, group);
         }
-        const leaves = new Map<number, Window[]>();
+        const touched = new Map<number, Box[]>();
         for (const [order, groups] of [...orders].sort(([a], [b]) => a - b)) {
             const bySheet = new Map<number, Block[]>();
             for (const group of groups.values()) {
@@ -204,28 +219,36 @@ export class RuleMoves {
                         firstColumn: cell.sourceColumn, lastColumn: cell.sourceColumn,
                     })));
                 const blocks = bySheet.get(sheet) ?? [];
-                blocks.push({ row, col, source, cells });
+                const block = { row, col, source, cells };
+                blocks.push(block);
                 bySheet.set(sheet, blocks);
-                const touched = this.columns.get(sheet) ?? new Uint8Array(COLS);
-                for (const cell of cells) {
-                    touched.fill(1, cell.firstColumn, cell.lastColumn + 1);
-                    touched.fill(1, cell.firstColumn + col, cell.lastColumn + col + 1);
+                const areas = touched.get(sheet) ?? [];
+                for (const cell of cells) areas.push(cell, shift(cell, block));
+                touched.set(sheet, areas);
+
+                const entry: Window = {
+                    lastOrder: order, source, block,
+                    height: lastRow - firstRow + 1, width: lastColumn - firstColumn + 1,
+                };
+                if (orders.size === 1 && groups.size === 1) {
+                    this.sources.set(sheet, entry);
+                } else {
+                    const existing = this.sources.get(sheet);
+                    const index: History = existing instanceof Map ? existing : new Map();
+                    for (const cell of group) {
+                        const key = cell.sourceRow * COLS + cell.sourceColumn;
+                        const previous = index.get(key);
+                        if (Array.isArray(previous)) previous.push(entry);
+                        else index.set(key, previous ? [previous, entry] : entry);
+                    }
+                    this.sources.set(sheet, index);
                 }
-                this.columns.set(sheet, touched);
-                this.affected.set(sheet, bounds([this.affected.get(sheet) ?? source, source, shift(source, { row, col })]));
             }
             this.gestures.push(bySheet);
-            for (const [sheet, blocks] of bySheet) {
-                const entries = leaves.get(sheet) ?? [];
-                const source = bounds(blocks.map(b => b.source));
-                entries.push({
-                    lastOrder: order, source, blocks,
-                    height: source.lastRow - source.firstRow + 1, width: source.lastColumn - source.firstColumn + 1,
-                });
-                leaves.set(sheet, entries);
-            }
         }
-        for (const [sheet, entries] of leaves) this.sources.set(sheet, windows(entries));
+        for (const [sheet, areas] of touched) {
+            this.affected.set(sheet, { bounds: bounds(areas), areas: coalesce(areas) });
+        }
     }
 
     refuse(reason: string): never {
@@ -262,15 +285,13 @@ export class RuleMoves {
             const match = this.next(child, b, after);
             if (match) return match;
         }
-        for (const block of node.blocks ?? []) {
-            this.charge();
-            this.candidates++;
-            if (!contains(block.source, b)) continue;
-            let rest = [b];
-            for (const cell of block.cells) {
-                rest = this.subtract(rest, cell);
-                if (!rest.length) return { order: node.lastOrder, block };
-            }
+        const block = node.block;
+        if (!block) return;
+        this.candidates++;
+        let rest = [b];
+        for (const cell of block.cells) {
+            rest = this.subtract(rest, cell);
+            if (!rest.length) return { order: node.lastOrder, block };
         }
     }
 
@@ -282,7 +303,9 @@ export class RuleMoves {
         if (cached) return cached;
         let current = b, after = -1;
         for (;;) {
-            const hit = this.next(root, current, after);
+            const node = sourceWindow(root, current);
+            if (!node) { this.charge(); break; }
+            const hit = this.next(node, current, after);
             if (!hit) break;
             after = hit.order;
             current = shift(current, hit.block);
@@ -361,19 +384,36 @@ export class RuleMoves {
         if (count > MAX_WORKBOOK_FORMULA_RANGES) this.refuse('would create too many rule fragments');
     }
 
-    private replay(rule: RelativeRule, values: number[], relative: Operand[]): Piece[] {
-        let pieces = rule.cells.map(box => ({ box, values }));
-        const ownerBounds = this.affected.get(rule.worksheet);
-        // A1 → G1 and back never touches the dropdowns in column B,
-        // even though they are inside the combined bounding box.
-        const moveOwner = ownerBounds && rule.cells.some(b => intersection(ownerBounds, b)
-            && this.columns.get(rule.worksheet)!.subarray(b.firstColumn, b.lastColumn + 1).includes(1));
-        if (!moveOwner && relative.length === 0) return pieces;
+    private replay(rule: RelativeRule, base: Box, values: number[], relative: Operand[]): Piece[] | undefined {
+        // Keep the actual footprints separate. A cut from A1 to A3000
+        // cannot move any of the 2,998 validations between the two.
+        const touched = this.affected.get(rule.worksheet);
+        const moveOwner = touched && intersection(base, touched.bounds) && touched.areas.some(area => {
+            this.charge();
+            return intersection(base, area) && rule.cells.some(box => {
+                this.charge();
+                return intersection(box, area);
+            });
+        });
+        if (!moveOwner && !relative.length) return;
+        let pieces: Piece[] | undefined;
+        let envelopes = [{ box: base, values }];
         for (const bySheet of this.gestures) {
             this.charge(1 + relative.length);
-            const blocks = moveOwner ? bySheet.get(rule.worksheet) ?? [] : [];
-            const targets = relative.filter(ref => bySheet.has(ref.sheet));
+            const blocks = moveOwner ? (bySheet.get(rule.worksheet) ?? []).filter(block => {
+                const dest = shift(block.source, block);
+                return envelopes.some(({ box }) => {
+                    this.charge();
+                    return intersection(box, block.source) || intersection(box, dest);
+                });
+            }) : [];
+            const targets = relative.filter(ref => bySheet.get(ref.sheet)?.some(block =>
+                envelopes.some(piece => {
+                    this.charge();
+                    return readers(piece, ref, block.source).length > 0;
+                })));
             if (!blocks.length && !targets.length) continue;
+            pieces ??= rule.cells.map(box => ({ box, values }));
             const next: Piece[] = [];
             for (const piece of pieces) {
                 this.charge(1 + blocks.length);
@@ -389,6 +429,15 @@ export class RuleMoves {
             }
             pieces = next;
             if (!pieces.length) break;
+            // A split can change the relative offsets. Test subsequent
+            // gestures against one envelope per distinct set of offsets.
+            const areas = new Map<number[], Box[]>();
+            for (const { box, values } of pieces) {
+                const boxes = areas.get(values) ?? [];
+                boxes.push(box);
+                areas.set(values, boxes);
+            }
+            envelopes = Array.from(areas, ([values, boxes]) => ({ box: bounds(boxes), values }));
         }
         return pieces;
     }
@@ -399,7 +448,7 @@ export class RuleMoves {
         const base = bounds(rule.cells);
         const values: number[] = [];
         const relative: Operand[] = [];
-        let opaque = false, mayReadCut = false;
+        let opaque = false, mayReadCut = false, fixedChanged = false;
         const coordinates = rule.formulas.map(text => {
             const slots: Coordinate[] = [];
             if (text.length > MAX_XLSX_FORMULA_CHARACTERS + 1 || parenthesis_depth_exceeds(text)) {
@@ -409,15 +458,21 @@ export class RuleMoves {
             const { references, issues } = formula_reference_tokens(text, { includeSpillAnchors: true });
             const resolve = (name?: string) => name === undefined ? rule.worksheet : find_sheet_index(this.names, name);
             for (const issue of issues) {
-                opaque = true;
                 const sheets = issue.worksheets.map(resolve);
-                if (!sheets.length || sheets.some(s => this.hasMoves(s))) mayReadCut = true;
                 if (issue.kind === 'threeDimensional') {
                     const [a, b] = sheets;
-                    if (a < 0 || b < 0 || [...this.sources.keys()].some(s => s >= Math.min(a, b) && s <= Math.max(a, b))) {
-                        mayReadCut = true;
-                    }
-                }
+                    const affected = [...this.sources.keys()].filter(s =>
+                        a < 0 || b < 0 || (s >= Math.min(a, b) && s <= Math.max(a, b)));
+                    // An absolute area cannot drift when its rule moves.
+                    const tail = text.slice(issue.start, issue.end).split('!').at(-1)!;
+                    const area = /^\$[A-Z]+\$\d+(?::\$[A-Z]+\$\d+)?$/i.test(tail) && a1_formula_reference_at(tail, 0);
+                    if (area && area.length === tail.length && affected.every(sheet => {
+                        const delta = this.absolute(sheet, area.reference);
+                        return !delta.row && !delta.col;
+                    })) continue;
+                    if (affected.length) mayReadCut = true;
+                } else if (!sheets.length || sheets.some(s => this.hasMoves(s))) mayReadCut = true;
+                opaque = true;
             }
             for (const token of references) {
                 const ref: Operand = { sheet: resolve(token.sheetName), rows: [], cols: [] };
@@ -432,23 +487,28 @@ export class RuleMoves {
                     add(corner.column, COLS, base.firstColumn, ref.cols);
                     add(corner.row, ROWS, base.firstRow, ref.rows);
                 }
-                if (!ref.rows.length || !ref.cols.length || !this.hasMoves(ref.sheet)) continue;
+                if (!this.hasMoves(ref.sheet)) continue;
                 if ([...ref.rows, ...ref.cols].some(c => !c.axis.absolute)) {
                     relative.push(ref);
                     continue;
                 }
                 const rows = ref.rows.map(c => values[c.slot]), cols = ref.cols.map(c => values[c.slot]);
+                if (!rows.length) rows.push(0, ROWS - 1);
+                if (!cols.length) cols.push(0, COLS - 1);
                 const delta = this.absolute(ref.sheet, {
                     firstRow: Math.min(...rows), lastRow: Math.max(...rows),
                     firstColumn: Math.min(...cols), lastColumn: Math.max(...cols),
                 });
+                if (delta.row || delta.col) fixedChanged = true;
                 for (const c of ref.rows) values[c.slot] += delta.row;
                 for (const c of ref.cols) values[c.slot] += delta.col;
             }
             return slots;
         });
 
-        const pieces = this.replay(rule, values, relative);
+        const replayed = this.replay(rule, base, values, relative);
+        if (!replayed && !mayReadCut && !fixedChanged) return;
+        const pieces = replayed ?? rule.cells.map(box => ({ box, values }));
         if (!pieces.length) return [];
         const groups = new Map<string, { cells: Box[]; values: number[] }>();
         for (const piece of pieces) {
