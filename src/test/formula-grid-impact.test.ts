@@ -1,8 +1,34 @@
 import { describe, expect, it } from 'vitest';
-import { all_workbook_formula_cells_impact } from '../formula-dependencies';
+import { LayoutFormulaGraph, layout_affected_sheets } from '../formula-layout-impact';
+import { all_workbook_formula_cells_impact, plan_workbook_suffix_change } from '../formula-dependencies';
 import { grid_formula_impact, tail_link_roots } from '../webview/formula-grid-impact';
 
 describe('grid output masks', () => {
+    it('uses the same whole-workbook plan for a shorter tail or a replacement of equal length', () => {
+        const sheets = [{ sourceRowCount: 3 }, { sourceRowCount: 1, formulaCells: [0, 1] }];
+        const removed = [{ sheetIndex: 0, row: 2 }];
+        expect(plan_workbook_suffix_change(sheets, [3, 1], [])).toBeUndefined();
+        for (const rows of [2, 3]) {
+            const plan = plan_workbook_suffix_change(sheets, [rows, 1], removed);
+            expect(plan?.impact.forSheet(1).has(0, 1)).toBe(true);
+            expect(plan?.targets).toEqual([]);
+        }
+    });
+
+    it('closes worksheet reads over 3D ranges, INDIRECT and forward names without following quoted text', () => {
+        const graph = new LayoutFormulaGraph(['Data', 'Alias', 'ThreeD', 'Indirect', 'Literal']);
+        graph.define('Units', 'Quantity');
+        graph.define('Quantity', 'Units + Data!A1');
+        graph.formula(1, 'Units');
+        graph.formula(2, 'SUM(Alias:Indirect!A1)');
+        graph.formula(3, 'INDIRECT("A1")');
+        graph.formula(4, '"INDIRECT(Data!A1)"');
+        const edges = graph.edges();
+        expect(layout_affected_sheets([], edges).size).toBe(0);
+        const affected = layout_affected_sheets([0], edges);
+        expect([0, 1, 2, 3, 4].filter(i => affected.has(i))).toEqual([0, 1, 2, 3]);
+    });
+
     it('covers the last cell of a worksheet-sized output with only one calculation target', () => {
         const owners = all_workbook_formula_cells_impact([{ formulaCells: [0, 0] }]).forSheet(0);
         const impact = grid_formula_impact(owners, {
@@ -30,6 +56,18 @@ describe('grid output masks', () => {
                 expect(impact.follower?.(row, column)).toBe(covered && !owners.has(row, column));
             }
         }
+    });
+
+    it('keeps singletons between separate removal runs and after a cut', () => {
+        const link = { kind: 'internal' as const, location: 'Data!B1' };
+        const sheets = [{ hyperlinkRanges: [{ firstRow: 0, lastRow: 6, firstColumn: 2, lastColumn: 2, link }] }];
+        const removed = [4, 2, 1].map(row => ({ sheetIndex: 0, row }));
+        expect(tail_link_roots(sheets, removed)).toEqual([
+            { sheetIndex: 0, row: 0, column: 2 }, { sheetIndex: 0, row: 3, column: 2 },
+        ]);
+        expect(tail_link_roots(sheets, [], [{
+            sheetIndex: 0, sourceRow: 1, sourceColumn: 2, destinationRow: 1, destinationColumn: 5,
+        }])).toContainEqual({ sheetIndex: 0, row: 0, column: 2 });
     });
 
     it('finds single-cell link remnants on both sides of the tail without expanding ranges', () => {

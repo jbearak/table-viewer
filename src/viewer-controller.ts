@@ -76,6 +76,7 @@ import {
     FORMULA_DEPENDENCY_STRIDE,
     STRUCTURED_REFERENCE_STRIDE,
     plan_workbook_formula_recalculation,
+    plan_workbook_suffix_change,
 } from './formula-dependencies';
 import {
     calculate_workbook_formulas_bounded,
@@ -2081,25 +2082,18 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 };
             }),
         );
-        const has_structural_removals = planned.some(
-            (worksheet) => worksheet.structural.tailRemovals.length > 0,
-        );
-        const has_structural_appends = planned.some(
-            (worksheet) => appended_rows(worksheet.structural).length > 0,
-        );
         const links = planned.flatMap(({ sheetIndex, link_edits }) =>
             link_edits.map(link => ({ sheetIndex, row: link.row, column: link.col })));
         const formula_plan = too_many_calculation_edits
             || structured_column_renames.length > 0
-            || has_structural_removals
-            || has_structural_appends
             ? {
                 sheetCount: prospective_sheets.length,
                 impact: all_workbook_formula_cells_impact(prospective_sheets),
                 targets: [],
                 formulaLimitExceeded: false,
             }
-            : plan_workbook_formula_recalculation(prospective_sheets, calculation_edits, { links });
+            : plan_workbook_suffix_change(sheets, prospective_row_counts, removed_rows)
+                ?? plan_workbook_formula_recalculation(prospective_sheets, calculation_edits, { links });
         if (formula_plan.formulaLimitExceeded) {
             throw new Error('Workbook would contain too many formulas to save safely.');
         }

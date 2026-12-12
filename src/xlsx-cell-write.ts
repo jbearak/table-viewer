@@ -70,7 +70,7 @@ import {
 import { display_date_to_serial } from './spreadsheet-format';
 import { spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { collect_group, type GroupContext } from './xlsx-formula-groups';
+import { collect_group, owns_cached_followers, type GroupContext } from './xlsx-formula-groups';
 import { DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
@@ -2011,12 +2011,10 @@ function owned_grouped_ranges(
             // so it confirms nothing (its followers keep their caches).
             if (children === undefined) return;
             const cached = children.find(c => c.name.split(':').at(-1) === 'v')?.element;
-            // A blocked formula can describe the attempted extent. After
-            // clearing its error the pending anchor still proves no ownership.
-            if (!cached && get_tag_attr(xml, cell.start, cell.inner_start, 'cm') !== null) return;
-            if (cached && cached.inner_end - cached.inner_start <= 64
-                && get_tag_attr(xml, cell.start, cell.inner_start, 't') === 'e'
-                && xml_character_data(xml, cached.inner_start, cached.inner_end) === '#SPILL!') return;
+            const value = !cached ? undefined : cached.inner_end - cached.inner_start > 64
+                ? 'cached' : xml_character_data(xml, cached.inner_start, cached.inner_end);
+            if (!owns_cached_followers(get_tag_attr(xml, cell.start, cell.inner_start, 'cm'),
+                get_tag_attr(xml, cell.start, cell.inner_start, 't'), value)) return;
             const own_formula = children.find((child) =>
                 child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
                 && is_spreadsheetml_namespace(element_namespace_from_state(

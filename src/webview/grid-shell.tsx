@@ -9163,11 +9163,15 @@ export function GridShell({
                 const loaded = row[source_column] ?? null;
                 const measurable = measurable_from_rendered(loaded, show_formatting);
                 visible_cells[source_column] = measurable;
-                // Only an edit or a formula paints other than the loaded text.
-                if (source_row === undefined || (loaded?.formula === undefined && !has_edits)) continue;
+                if (source_row === undefined) continue;
+                // Output followers and what-if anchors can paint a
+                // pending result without formula text or a local edit.
+                const impact = pending_formula_impact_ref.current;
+                const formula = loaded?.formula !== undefined || (impact?.size && impact.has(source_row, source_column));
+                if (!formula && !has_edits) continue;
                 const key = cell_key(source_row, source_column);
                 const dirty = has_edits ? store.get(key) : undefined;
-                if (loaded?.formula === undefined && dirty === undefined) continue;
+                if (!formula && dirty === undefined) continue;
                 const overlay = value_overlay_for_cell(source_row, source_column, key, loaded, dirty);
                 if (overlay === undefined) continue;
                 // What the cell paints: an edit through its number format, or

@@ -1,3 +1,5 @@
+import { replay_rectangle_links, split_link_rows } from '../cut-link-replay';
+import type { XlsxFormulaCellMove } from '../xlsx-formula';
 import type { SheetMeta } from '../data-source/interface';
 import type { FormulaSheetImpact, WorkbookCellAddress } from '../formula-dependencies';
 
@@ -34,7 +36,7 @@ export function grid_formula_impact(
     cache: SheetMeta['formulaCache'],
 ): GridFormulaImpact {
     if (!owners.size || !cache?.outputs.length) return owners;
-    const groups = cache.outputs.filter(box => owners.has(box.firstRow, box.firstColumn));
+    const groups = cache.outputs.filter(box => !box.unowned && owners.has(box.firstRow, box.firstColumn));
     if (!groups.length) return owners;
     const nodes = new Map<number, number[]>();
     const add = (node: number, start: number, end: number) => {
@@ -76,29 +78,38 @@ export function grid_formula_impact(
     };
 }
 
-/** Removing a contiguous tail can split a vertical hyperlink range.
- * A one-cell remnant can supply a display value to a formerly blank
- * cell. Like explicit link edits these are roots, never guessed values. */
+/** A cut or row removal may leave a single link whose display becomes
+ * the value of a blank cell. Replay the same rectangles Save will write. */
 export function tail_link_roots(
     sheets: readonly Pick<SheetMeta, 'hyperlinkRanges'>[],
     removed: readonly { sheetIndex: number; row: number }[],
+    moves: readonly XlsxFormulaCellMove[] = [],
 ): WorkbookCellAddress[] {
-    const tails = new Map<number, { first: number; last: number }>();
-    for (const { sheetIndex, row } of removed) {
-        const tail = tails.get(sheetIndex);
-        if (!tail) tails.set(sheetIndex, { first: row, last: row });
-        else {
-            tail.first = Math.min(tail.first, row);
-            tail.last = Math.max(tail.last, row);
+    const by_sheet = new Map<number, { rows: number[]; cuts: XlsxFormulaCellMove[] }>();
+    const changes = (sheetIndex: number) => {
+        let sheet = by_sheet.get(sheetIndex);
+        if (!sheet) {
+            sheet = { rows: [], cuts: [] };
+            by_sheet.set(sheetIndex, sheet);
         }
-    }
+        return sheet;
+    };
+    for (const { sheetIndex, row } of removed) changes(sheetIndex).rows.push(row);
+    for (const move of moves) changes(move.sheetIndex).cuts.push(move);
     const roots: WorkbookCellAddress[] = [];
-    for (const [sheetIndex, { first, last }] of tails) {
-        for (const range of sheets[sheetIndex]?.hyperlinkRanges ?? []) {
-            const { firstRow, lastRow, firstColumn: column, lastColumn } = range;
-            if (column !== lastColumn || firstRow > last || lastRow < first) continue;
-            if (firstRow === first - 1) roots.push({ sheetIndex, row: firstRow, column });
-            if (lastRow === last + 1) roots.push({ sheetIndex, row: lastRow, column });
+    for (const [sheetIndex, { rows, cuts }] of by_sheet) {
+        const ranges = sheets[sheetIndex]?.hyperlinkRanges;
+        if (!ranges?.length) continue;
+        const split = split_link_rows(rows);
+        const starting = ranges.map(area => ({ rects: split(area) }));
+        const { links } = replay_rectangle_links(starting, cuts);
+        for (const { origin, changed, rects } of links) {
+            if (!changed && starting[origin].rects[0] === ranges[origin]) continue;
+            for (const rect of rects) {
+                if (rect.firstRow === rect.lastRow && rect.firstColumn === rect.lastColumn) {
+                    roots.push({ sheetIndex, row: rect.firstRow, column: rect.firstColumn });
+                }
+            }
         }
     }
     return roots;

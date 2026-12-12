@@ -8121,6 +8121,79 @@ describe('editing session save and release', () => {
         expect(request?.targets).toEqual([{ sheetIndex: 0, row: 0, column: 0 }]);
     });
 
+    it('preserves an unrelated array follower when cutting cells', async () => {
+        const { write_xlsx_workbook_cell_edits } = await import('../xlsx-package');
+        const raw = write_xlsx_workbook_cell_edits(readFileSync('src/test/fixtures/cache-groups/transpose.xlsx'),
+            [{ sheetIndex: 0, edits: [
+                { row: 3, col: 1, value: '4' }, { row: 0, col: 5, value: '=B4*2' }, { row: 0, col: 6, value: '=F1+1' },
+            ] }]);
+        const meta = (await XlsxDataSource.create(raw)).meta();
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' },
+        }));
+        await acquire_editing_session(post_message, 'cut');
+        const props = () => grid_shell_mock.latest_props as unknown as GridShellProps;
+        expect(props().pending_formula_impact?.has(0, 3)).toBe(false);
+        await act(async () => {
+            props().edit_session!.commit('cut', '3:1', { value: '', base: '4', valueEditOrder: 1 });
+            props().edit_session!.commit('cut', '3:2', {
+                value: '4', base: '', valueEditOrder: 1,
+                movedFrom: { row: 3, col: 1, order: 1, content: { row: 3, col: 1 } },
+            });
+        });
+        expect(props().cell_moves).toHaveLength(1);
+        const impact = props().pending_formula_impact;
+        expect(impact?.has(0, 3)).toBe(false);
+        expect(impact?.has(0, 5)).toBe(true); // F1 will be rewritten to =C4*2
+        expect(impact?.has(0, 6)).toBe(true); // G1 reads F1
+    });
+
+    it('masks unrelated array followers when the controller clears caches for an append', async () => {
+        const meta = (await XlsxDataSource.create(readFileSync('src/test/fixtures/cache-groups/transpose.xlsx'))).meta();
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown', csvEditSessionId: 'append' },
+            state: { pendingEdits: [{
+                sheetName: 'Data', cells: {}, conflicts: [], tailRemovals: [],
+                formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                appendedRows: [{ id: 'append-a', cells: { 0: { value: '10' } }, formatTemplateId: 'plain', createdOrder: 1 }],
+                appendBasis: { sourceRowCount: 4, columnCount: 5, schemaFingerprint: transform_schema_for_sheet(meta.sheets[0]) },
+            }] },
+        }));
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        expect(props.pending_row_store?.snapshot().appendedRows).toHaveLength(1);
+        expect(props.pending_formula_impact?.has(0, 3)).toBe(true);
+        expect(post_message.mock.calls.some(([m]) => m.type === 'requestFormulaCalculation')).toBe(false);
+    });
+
+    it('masks the entire INDIRECT worksheet when deleting a row on another sheet', async () => {
+        const raw = readFileSync('src/test/fixtures/cache-groups/indirect-layout.xlsx');
+        const meta = (await XlsxDataSource.create(raw)).meta();
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown', csvEditSessionId: 'delete' },
+            state: { pendingEdits: [{
+                sheetName: 'Data', cells: {}, conflicts: [], formatTemplates: [], appendedRows: [], tailRemovals: [],
+                rowLayout: {
+                    runs: [{ kind: 'source', start: 0, count: 2 }],
+                    removedSourceRows: [{ start: 0, count: 1 }], discardedPendingRows: [],
+                },
+                structuralBasis: { kind: 'xlsx', worksheetPartDigest: 'sheet', sharedStringsDigest: null,
+                    stylesDigest: 'styles', workbookDigest: 'workbook', sourceRowCount: 2, sourceColumnCount: 1 },
+            }] },
+        }));
+        await click_sheet_tab('Calc');
+        const impact = (grid_shell_mock.latest_props as unknown as GridShellProps).pending_formula_impact;
+        expect(impact?.has(0, 0)).toBe(true);
+        expect(impact?.has(0, 1)).toBe(true);
+        expect(impact?.has(0, 2)).toBe(true);
+        const request = post_message.mock.calls.map(([m]) => m).find(m => m.type === 'requestFormulaCalculation' && m.layouts);
+        expect(request?.targets).toEqual([
+            { sheetIndex: 1, row: 0, column: 0 }, { sheetIndex: 1, row: 0, column: 1 },
+        ]);
+    });
+
     it('hides the cached COUNTA when a tail removal leaves a singleton hyperlink', async () => {
         const { build_fixture_xlsx, row, cell } = await import('./helpers/xlsx-structure-fixture');
         // The generators also write the linked cell, preventing the display from supplying its value.

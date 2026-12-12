@@ -43,6 +43,7 @@ const opaque: FormulaNameScan = { unsupported: true, uses: [], references: [] };
 /** No additional open/Save checks. Incomplete optional coverage seeds the reader instead. */
 export function defined_name_collector(
     raw: Uint8Array, tabs: readonly string[], sheets: readonly string[],
+    layout?: import('./formula-layout-impact').LayoutFormulaGraph,
 ): DefinedNameCollector {
     const collector = new DefinedNameCollector(raw, sheets);
     try {
@@ -53,6 +54,15 @@ export function defined_name_collector(
             let name: string | null;
             try { name = get_attr(open, 'name'); } catch { continue; }
             if (!name) continue;
+            if (layout) {
+                // An unreadable definition may depend on any worksheet.
+                let text: string | undefined;
+                if (element.inner_end - element.inner_start <= MAX_XLSX_FORMULA_XML_BYTES) {
+                    try { text = xml_character_data(raw, element.inner_start, element.inner_end); }
+                    catch { /* retain unknown coverage for this name */ }
+                }
+                layout.define(name, text);
+            }
             let id: string | null;
             try { id = get_attr(open, 'localSheetId'); } catch { id = ''; }
             if (id !== null && (!/^\d+$/.test(id) || tabs[Number(id)] === undefined)) {

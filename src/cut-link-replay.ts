@@ -119,6 +119,34 @@ export function subtract_cell(
     return out;
 }
 
+/** Split worksheet links at the same removed rows for Save and preview.
+ * Coalesce adjacent rows once. A long tail is a single interval. */
+export function split_link_rows(rows: readonly number[]): (area: LinkRectangle) => LinkRectangle[] {
+    const runs: { first: number; last: number }[] = [];
+    for (const row of [...new Set(rows)].sort((a, b) => a - b)) {
+        const run = runs.at(-1);
+        if (run && run.last + 1 === row) run.last = row;
+        else runs.push({ first: row, last: row });
+    }
+    return area => {
+        let lo = 0, hi = runs.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (runs[mid].last < area.firstRow) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo === runs.length || runs[lo].first > area.lastRow) return [area];
+        const rects: LinkRectangle[] = [];
+        let firstRow = area.firstRow;
+        for (; lo < runs.length && runs[lo].first <= area.lastRow; lo++) {
+            if (runs[lo].first > firstRow) rects.push({ ...area, firstRow, lastRow: runs[lo].first - 1 });
+            firstRow = runs[lo].last + 1;
+        }
+        if (firstRow <= area.lastRow) rects.push({ ...area, firstRow });
+        return rects;
+    };
+}
+
 /** One link after the replay. */
 export interface ReplayedRectangleLink {
     /** The index of the input element whose link this is. */

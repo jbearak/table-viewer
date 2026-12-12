@@ -13,6 +13,7 @@
  * before.
  */
 
+import { layout_affected_sheets } from '../formula-layout-impact';
 import { spill_formula } from '../xlsx-formula-cache';
 import {
     anchor_worksheet,
@@ -433,14 +434,9 @@ export function layout_affected_formula_cells(
     workbook: FormulaAnchorWorkbook,
     sheets: readonly FormulaDependencySheet[],
 ): readonly WorkbookCellAddress[] {
-    // The structural writer invalidates at worksheet granularity. A
-    // reader of an affected sheet can itself have readers on another
-    // sheet, even through a different formula or a chain of names.
-    const affected = new Set<number>();
-    workbook.worksheets.forEach((worksheet, index) => {
-        if (worksheet.rows.hasLiveChange || worksheet.columns.hasLiveChange) affected.add(index);
-    });
-    if (!affected.size) return [];
+    const changed = workbook.worksheets.flatMap((sheet, i) =>
+        sheet.rows.hasLiveChange || sheet.columns.hasLiveChange ? [i] : []);
+    if (!changed.length) return [];
     const cells = new Map<string, WorkbookCellAddress>();
     const add = (sheetIndex: number, row: number, column: number) => {
         const worksheet = workbook.worksheets[sheetIndex];
@@ -448,46 +444,29 @@ export function layout_affected_formula_cells(
             || prospective_column_of(worksheet, { kind: 'source', sourceColumn: column }) === undefined) return;
         cells.set(`${sheetIndex}:${row}:${column}`, { sheetIndex, row, column });
     };
-    const edges = new Map<number, Set<number>>();
-    const link = (source: number, reader: number) => {
-        if (source === reader) return;
-        const readers = edges.get(source);
-        if (readers) readers.add(reader);
-        else edges.set(source, new Set([reader]));
-    };
-    sheets.forEach((sheet, index) => {
-        const read = (source: number, row: number, column: number) => {
-            link(source, index);
-            // Dependency-only snapshots need the individual addresses.
-            if (!sheet.formulaCells && affected.has(source)) add(index, row, column);
-        };
-        for (const packed of [sheet.formulaDependencies, sheet.optionalFormulaDependencies,
-            sheet.formulaCache?.ranges, sheet.formulaCache?.groupInputs]) {
-            if (!packed) continue;
-            for (let i = 0; i + 6 < packed.length; i += 7) read(packed[i + 2], packed[i], packed[i + 1]);
-        }
-        const structured = sheet.structuredFormulaReferences?.references ?? [];
-        for (let i = 0; i + 4 < structured.length; i += 5) read(structured[i + 2], structured[i], structured[i + 1]);
-    });
-    // Name nodes follow worksheet nodes. Walking the growing set visits
-    // each sheet or name once, including cycles and shared definitions.
-    const names = sheets[0]?.formulaCache?.names;
-    if (names) {
-        const { sources, aliases, readers } = names;
-        const name = (id: number) => sheets.length + id;
-        for (let i = 0; i < sources.length; i += 6) link(sources[i + 1], name(sources[i]));
-        for (let i = 0; i < aliases.length; i += 2) link(name(aliases[i]), name(aliases[i + 1]));
-        for (let i = 0; i < readers.length; i += 4) link(name(readers[i]), readers[i + 1]);
+    // Both XLSX readers supply the writer's worksheet and name edges.
+    // For dependency-only snapshots use the addresses they do carry.
+    const stored = sheets[0]?.formulaCache?.layoutEdges;
+    const edges = stored ?? [];
+    if (!stored) {
+        const direct = new Set(changed);
+        sheets.forEach((sheet, index) => {
+            const read = (packed: readonly number[] | undefined, stride: number) => {
+                if (!packed) return;
+                for (let i = 0; i + stride <= packed.length; i += stride) {
+                    const source = packed[i + 2];
+                    if (source !== index) edges.push(source, index);
+                    if (!sheet.formulaCells && direct.has(source)) add(index, packed[i], packed[i + 1]);
+                }
+            };
+            read(sheet.formulaDependencies, 7);
+            read(sheet.optionalFormulaDependencies, 7);
+            read(sheet.formulaCache?.ranges, 7);
+            read(sheet.formulaCache?.groupInputs, 7);
+            read(sheet.structuredFormulaReferences?.references, 5);
+        });
     }
-    for (const source of affected) for (const reader of edges.get(source) ?? []) affected.add(reader);
-    if (names) {
-        const { readers } = names;
-        for (let i = 0; i < readers.length; i += 4) {
-            if (affected.has(sheets.length + readers[i]) && !sheets[readers[i + 1]]?.formulaCells) {
-                add(readers[i + 1], readers[i + 2], readers[i + 3]);
-            }
-        }
-    }
+    const affected = layout_affected_sheets(changed, edges);
     sheets.forEach((sheet, index) => {
         if (!affected.has(index)) return;
         const packed = sheet.formulaCells ?? [];

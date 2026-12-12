@@ -1185,6 +1185,23 @@ export function compile_workbook_formula_graph(
     };
 }
 
+/** For a plain append or tail removal Save drops every formula cache.
+ * A replacement can leave the count unchanged. A live layout, in
+ * contrast, is handled by the structural writer's worksheet plan. */
+export function plan_workbook_suffix_change(
+    sheets: readonly { readonly sourceRowCount: number; readonly formulaCells?: readonly number[] }[],
+    prospectiveRowCounts: readonly number[],
+    removedRows: readonly { sheetIndex: number; row: number }[],
+): WorkbookFormulaPlan | undefined {
+    if (!removedRows.length && !sheets.some((s, i) => prospectiveRowCounts[i] !== s.sourceRowCount)) return undefined;
+    return {
+        sheetCount: sheets.length,
+        impact: all_workbook_formula_cells_impact(sheets),
+        targets: [],
+        formulaLimitExceeded: false,
+    };
+}
+
 /**
  * Name every formula whose displayed or saved cache must be recalculated.
  * Callers may reuse a compiled graph and root-only impact so ordinary typing

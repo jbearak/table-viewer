@@ -1,3 +1,4 @@
+import { LayoutFormulaGraph } from './formula-layout-impact';
 import { defined_name_collector, type DefinedNameCollector } from './xlsx-defined-names';
 import type { FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
@@ -773,7 +774,7 @@ function parse_worksheet_core(
     sheet_rels: Map<string, OoxmlRelationship>,
     sheet_index: number,
     sheet_names: readonly string[],
-    tables: TableDependencies, groups: GroupContext, names?: DefinedNameCollector,
+    tables: TableDependencies, groups: GroupContext, names?: DefinedNameCollector, layout?: LayoutFormulaGraph,
 ): WorksheetWorking {
     // Rich-run resolution cache: one shared string may be referenced by many
     // cells, but binding (run inheritance) depends only on the cell font, so
@@ -980,6 +981,7 @@ function parse_worksheet_core(
                     } else if (text !== '') {
                         effective_formula = `=${text}`;
                     }
+                    if (effective_formula) layout?.formula(sheet_index, effective_formula);
                     if (type === 'shared') shared_text = translated_master ?? text;
                     collect_group(formula_cache, sheet_index, row, col, type, reference, effective_formula ?? '',
                         get_tag_attr(xml, cell_span.start, cell_span.inner_start, 'cm'),
@@ -1350,6 +1352,7 @@ function col_letter_to_index(letters: string): number {
  * both paths (mirrors `open_workbook` on the .xls side).
  */
 interface OpenedXlsxWorkbook {
+    layout?: LayoutFormulaGraph;
     tables: TableDependencies;
     groups: GroupContext;
     names?: DefinedNameCollector;
@@ -1395,13 +1398,14 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
 
     const budget = create_workbook_budget();
 
+    const sheet_names = present_entries.map(s => s.entry.name);
+    const layout = sheet_names.length > 1 ? new LayoutFormulaGraph(sheet_names) : undefined;
     const names = workbook_xml.includes('definedName')
-        ? defined_name_collector(workbook_bytes, sheet_entries.map(s => s.name),
-            present_entries.map(s => s.entry.name))
+        ? defined_name_collector(workbook_bytes, sheet_entries.map(s => s.name), sheet_names, layout)
         : undefined;
     const groups = group_context(zip, workbook_bytes);
     const tables = new TableDependencies(zip, present_entries);
-    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables };
+    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables, layout };
 }
 
 /** Read and parse one worksheet's own `.rels` part (hyperlink targets live
@@ -1415,7 +1419,7 @@ function worksheet_rels(
 }
 
 export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookData; warnings: string[] }> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables, layout } =
         open_xlsx_workbook(buffer);
 
     // Parse each worksheet
@@ -1443,7 +1447,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, tables, groups, names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, tables, groups, names, layout,
         );
         workings.push(working);
 
@@ -1483,6 +1487,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
     if (sheets.length) {
         const first = sheets[0].formulaCache ??= { onEdit: [], outputs: [] };
         first.groupsCovered = true;
+        if (layout) first.layoutEdges = layout.edges();
         if (names) first.names = names.graph;
     }
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
@@ -1509,7 +1514,7 @@ function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | Streami
  * directly, eliminating the transient 2x representation peak (Task A7).
  */
 export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<StreamingWorkbook> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables, layout } =
         open_xlsx_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
@@ -1539,7 +1544,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, tables, groups, names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, tables, groups, names, layout,
         );
         has_formatting ||= working_has_formatting([working]);
         three_d.push(working.three_d_formula_dependencies);
@@ -1568,6 +1573,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     if (sheets.length) {
         const first = sheets[0].formulaCache ??= { onEdit: [], outputs: [] };
         first.groupsCovered = true;
+        if (layout) first.layoutEdges = layout.edges();
         if (names) first.names = names.graph;
     }
     return { sheets, hasFormatting: has_formatting, warnings: [] };

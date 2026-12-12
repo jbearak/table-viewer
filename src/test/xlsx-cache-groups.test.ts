@@ -11,7 +11,9 @@ import { spill_formula, stored_spill_formula } from '../xlsx-formula-cache';
 import { parse_xlsx } from '../parse-xlsx';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
-import { layout_affected_formula_cells, webview_formula_workbook } from '../webview/formula-anchor-model';
+import { source_column_layout } from '../worksheet-layout';
+import { layout_affected_formula_cells, webview_anchor_inputs, webview_formula_workbook } from '../webview/formula-anchor-model';
+import { grid_formula_impact } from '../webview/formula-grid-impact';
 import { delete_rows } from '../webview/pending-row-store';
 import { run_xlsx_workbook_write_job as run, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
 import { create_xlsx_formula_write_plan, write_xlsx_workbook_cell_edits as save } from '../xlsx-package';
@@ -151,6 +153,55 @@ it.each([false, true])('never binds a table operand to the projected Header Row,
     }
 });
 
+it('agrees with the structural writer about the array beside INDIRECT', async () => {
+    const raw = fixture('indirect-layout');
+    const sheets = (await XlsxDataSource.create(raw)).meta().sheets;
+    const rowLayout = {
+        runs: [{ kind: 'source' as const, start: 0, count: 2 }],
+        removedSourceRows: [{ start: 0, count: 1 }], discardedPendingRows: [],
+    };
+    const changes = (i: number) => i === 0 ? { ...EMPTY_PENDING_STRUCTURAL_CHANGES, rowLayout } : undefined;
+    const workbook = webview_formula_workbook(true, sheets, changes);
+    const roots = layout_affected_formula_cells(workbook, sheets);
+    expect(roots).toContainEqual(address(1, 0, 1));
+    const bytes = save(raw, [], { structure: {
+        anchors: webview_anchor_inputs(sheets, changes),
+        worksheets: [{
+            sheetIndex: 0, layout: { bodyStart: 0, rowLayout, columnLayout: source_column_layout(1) },
+            insertedRowFormats: new Map(), appendedRowFormats: [], insertedColumnFormats: new Map(),
+        }],
+    } });
+    await check(bytes, { 1: { A1: null, B1: null } });
+    expect(part_text(bytes, 'xl/worksheets/sheet2.xml')).not.toContain('<c r="C1"><v>3</v>');
+});
+
+it('keeps TRANSPOSE through an unrelated cut in the controller', async () => {
+    const raw = save(fixture('transpose'), [{ sheetIndex: 0, edits: [{ row: 3, col: 1, value: '4' }] }]);
+    const viewer = await open_xlsx(raw);
+    const result = await viewer.save([{ sheetIndex: 0, cells: {
+        '3:1': { value: '', base: '4', valueEditOrder: 1 },
+        '3:2': { value: '4', base: '', valueEditOrder: 1, movedFrom: { row: 3, col: 1, order: 1, content: { row: 3, col: 1 } } },
+    } }]);
+    expect(result.success).toBe(true);
+    await check(viewer.file.bytes, { 0: { C1: 2 } });
+    expect(part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')).toContain('<c r="D1"><v>3</v>');
+});
+
+it('clears the unrelated TRANSPOSE array on a plain append in the controller', async () => {
+    const viewer = await open_xlsx(fixture('transpose'));
+    const { rowIds, formatTemplate, appendBasis, granted } = await viewer.append('append', 1);
+    expect(granted).toBe(true);
+    const structural = {
+        appendBasis, formatTemplates: [formatTemplate!],
+        appendedRows: [{ id: rowIds![0], cells: { 0: { value: '10' } }, formatTemplateId: formatTemplate!.id, createdOrder: 1 }],
+    };
+    await viewer.settle('append', true);
+    expect(await viewer.publish(0, structural)).toBe(true);
+    expect((await viewer.save([{ sheetIndex: 0, structural }])).success).toBe(true);
+    await check(viewer.file.bytes, { 0: { C1: null } });
+    expect(part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')).not.toContain('<c r="D1"><v>3</v>');
+});
+
 it('publishes a named array after a layout-only deletion without making the follower a target', async () => {
     const sheets = (await source('layout')).meta().sheets;
     const deletion = delete_rows(EMPTY_PENDING_STRUCTURAL_CHANGES, {
@@ -246,12 +297,35 @@ it('uses one-based cm and t, zero-based v and a relocated metadata relationship'
     }
 });
 
+it('masks exactly the stored SEQUENCE followers that Save clears', async () => {
+    const sheets = (await source('sequence')).meta().sheets;
+    const impact = plan(sheets, [edit(0, '2')]).impact.forSheet(0);
+    const mask = grid_formula_impact(impact, sheets[0].formulaCache);
+    expect(mask.follower?.(1, 3)).toBe(true);
+    expect(mask.follower?.(2, 3)).toBe(true);
+    expect(mask.has(3, 3)).toBe(false);
+    const bytes = save(fixture('sequence'), [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '2' }] }]);
+    await check(bytes, { 0: { D1: null } });
+    const xml = part_text(bytes, 'xl/worksheets/sheet1.xml');
+    expect(xml).not.toContain('<c r="D2"><v>');
+    expect(xml).not.toContain('<c r="D3"><v>');
+    expect(xml).toContain('<c r="D4"><v>99</v>');
+});
+
 it('keeps a blocker in the attempted extent of an error-typed spill', async () => {
     const zip = ZipPackage.open(fixture('blocked'));
     const path = '/xl/worksheets/sheet1.xml';
     zip.replace(path, Buffer.from(zip.read_text(path)!.replace('ref="D1"', 'ref="D1:D4"')));
     const bytes = save(zip.write(), [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '7' }] }]);
     await check(bytes, { 0: { D1: null, E1: null } });
+    const data = await XlsxDataSource.create(bytes);
+    for (const sheets of [data.meta().sheets, (await parse_xlsx(bytes)).data.sheets]) {
+        const owners = compile(sheets).invalidatedBy([edit(0, '8')]).forSheet(0);
+        const mask = grid_formula_impact(owners, sheets[0].formulaCache);
+        expect(mask.has(0, 3)).toBe(true);
+        expect(mask.has(1, 3)).toBe(false);
+    }
+    expect(data.read_rows(0, 1, 1).rows[0][3]?.raw).toBe('99');
     const again = save(bytes, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '8' }] }]);
     for (const raw of [bytes, again]) expect(part_text(raw, path.slice(1))).toContain('<c r="D2"><v>99</v>');
 });

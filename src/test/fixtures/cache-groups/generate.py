@@ -130,3 +130,24 @@ with book('transpose') as w:
     s.write('D1', 3)
     s.write('E1', 4)
     s.write_column('A2', [2, 3, 4])
+
+with book('indirect-layout') as w:
+    data = w.add_worksheet('Data')
+    data.write_column('A1', [5, 6])
+    calc = w.add_worksheet('Calc')
+    calc.write_formula('A1', '=INDIRECT("Data!A1")', None, 5)
+    calc.write_array_formula('B1:C1', '=COLUMN(B1:C1)', None, 2)
+    calc.write('C1', 3)
+
+with book('moved-total') as w:
+    s = w.add_worksheet('Data')
+    s.write_column('A1', [5, 6])
+    s.write_formula('A3', '=SUM(A1:A2)', None, 11)
+    s.write_formula('B3', '=ROW()', None, 3)
+
+with book('sequence') as w:
+    s = w.add_worksheet('Data')
+    s.write('A1', 3)
+    s.write_dynamic_array_formula('D1:D3', '=SEQUENCE(A1)', None, 1)
+    s.write_column('D2', [2, 3])
+    s.write('D4', 99)

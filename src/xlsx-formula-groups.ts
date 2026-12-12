@@ -57,6 +57,12 @@ function dynamic_records(zip: ZipPackage): boolean[] {
     }));
 }
 
+/** A blocked spill can advertise its attempted extent. Once its error
+ * has been cleared, the missing cache still cannot establish ownership. */
+export function owns_cached_followers(cm: string | null, cellType: string | null, value: string | undefined): boolean {
+    return !(value === undefined && cm !== null) && !(cellType === 'e' && value === '#SPILL!');
+}
+
 export function collect_group(
     cache: FormulaCacheDependencies, sheet: number, row: number, column: number,
     type: string | null, ref: string | null, text: string, cm: string | null,
@@ -82,6 +88,11 @@ export function collect_group(
     if (cache.outputs.length === before) {
         if (type === 'dataTable') cache.onEdit.push(row, column);
         return;
+    }
+    // Keep the potential output for calculator read guards. Only a
+    // verified extent can hide a stored value in the live grid.
+    if (!owns_cached_followers(cm, cellType, value)) {
+        cache.outputs[before] = { ...cache.outputs[before], unowned: true };
     }
     if (type !== 'dataTable') return;
     const box = cache.outputs[before];

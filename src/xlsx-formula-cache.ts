@@ -45,6 +45,8 @@ export function recalculates_on_edit(formula: string, scan?: { resizeCalls?: num
 export interface FormulaCacheDependencies {
     /** Set on the first sheet only after all cross-sheet bindings finish. */
     groupsCovered?: true;
+    /** Workbook layout dependencies. Stored once on the first worksheet. */
+    layoutEdges?: number[];
     /** Attached once, to the first worksheet of a workbook with defined names. */
     names?: import('./xlsx-defined-names').DefinedNameGraph;
     /** Row/column pairs, including owners of 3D records that couldn't fit. */
@@ -64,7 +66,7 @@ export interface FormulaCacheDependencies {
     /** Inputs of tables and what-if groups. Same packing as ranges. */
     groupInputs?: number[];
     /** Array and what-if outputs, including the top-left anchor. */
-    readonly outputs: A1FormulaReference[];
+    readonly outputs: (A1FormulaReference & { readonly unowned?: true })[];
     /** Accumulated during collection so unrelated reads need no index. */
     outputBounds?: A1FormulaReference;
 }
