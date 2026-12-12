@@ -575,7 +575,10 @@ export function a1_formula_reference_at(
     offset: number,
 ): A1FormulaReferenceToken | undefined {
     if (!Number.isInteger(offset) || offset < 0 || offset >= formula.length) return undefined;
-    const prefix = sheet_prefix_at(formula, offset).prefix;
+    return a1_with_prefix(formula, offset, sheet_prefix_at(formula, offset).prefix);
+}
+
+function a1_with_prefix(formula: string, offset: number, prefix?: SheetPrefix): A1FormulaReferenceToken | undefined {
     const cell_start = offset + (prefix?.length ?? 0);
     const axis_range = parse_a1_axis_range_at(formula, cell_start);
     if (axis_range) {
@@ -1058,8 +1061,9 @@ function second_corner_at(
     formula: string,
     offset: number,
     kind: 'cell' | 'rows' | 'columns',
+    sheets?: readonly string[],
 ): FormulaReferenceCorner | undefined {
-    const sheet = sheet_qualifier_at(formula, offset);
+    const sheet = sheets ? chart_sheet_at(formula, offset, sheets) : sheet_qualifier_at(formula, offset);
     const start = sheet?.end ?? offset;
     if (kind === 'cell') {
         const cell = parse_a1_cell_at(formula, start);
@@ -1116,8 +1120,8 @@ interface LexedReference {
  * colon (`A2 : A5`). Each corner keeps its own span, so rendering keeps the
  * spacing as written.
  */
-function lexed_reference_at(formula: string, offset: number): LexedReference | undefined {
-    const sheet = sheet_qualifier_at(formula, offset);
+function lexed_reference_at(formula: string, offset: number, sheets?: readonly string[]): LexedReference | undefined {
+    const sheet = sheets ? chart_sheet_at(formula, offset, sheets) : sheet_qualifier_at(formula, offset);
     const start = sheet?.end ?? offset;
     const first_corner = (axes: Pick<FormulaReferenceCorner, 'row' | 'column'>, end: number) => ({
         start: offset,
@@ -1125,7 +1129,7 @@ function lexed_reference_at(formula: string, offset: number): LexedReference | u
         ...(sheet ? { sheet } : {}),
         ...axes,
     });
-    const base = a1_formula_reference_at(formula, offset);
+    const base = a1_with_prefix(formula, offset, sheet && { name: sheet.name, length: sheet.end - offset });
     if (base === undefined) {
         // Only a per-corner qualifier or a spaced colon can make a whole-row
         // or whole-column range unreadable to the base grammar:
@@ -1139,7 +1143,7 @@ function lexed_reference_at(formula: string, offset: number): LexedReference | u
             if (axis === undefined) continue;
             const colon = range_colon_at(formula, axis.end);
             if (colon === undefined) continue;
-            const second = second_corner_at(formula, past_space(formula, colon + 1), kind);
+            const second = second_corner_at(formula, past_space(formula, colon + 1), kind, sheets);
             if (second === undefined) continue;
             return {
                 kind,
@@ -1183,7 +1187,7 @@ function lexed_reference_at(formula: string, offset: number): LexedReference | u
     if (row.end < end && formula[end] === '!' && sheet !== undefined) {
         // `S1!A1:S1!A3`: the base grammar took the second qualifier, named
         // like a cell, for the far corner. A qualified corner reads first.
-        const second = second_corner_at(formula, row.end + 1, 'cell');
+        const second = second_corner_at(formula, row.end + 1, 'cell', sheets);
         if (second?.sheet !== undefined) return { kind: 'range', corners: [first, second] };
     }
     if (row.end < end) {
@@ -1198,7 +1202,7 @@ function lexed_reference_at(formula: string, offset: number): LexedReference | u
     // has its own qualifier or whitespace around the colon.
     const colon = range_colon_at(formula, end);
     if (colon !== undefined) {
-        const second = second_corner_at(formula, past_space(formula, colon + 1), 'cell');
+        const second = second_corner_at(formula, past_space(formula, colon + 1), 'cell', sheets);
         if (second !== undefined) return { kind: 'range', corners: [first, second] };
     }
     return { kind: 'cell', corners: [first] };
@@ -1523,6 +1527,80 @@ export function formula_reference_tokens(
         index = end;
     }
     return { references, issues };
+}
+
+/** Chart operands use the formula lexer's original UTF-16 offsets. A chart
+ * writer may explicitly qualify this workbook with [0], or omit quotes on
+ * a sheet that isn't an identifier. Accept the latter only for a real tab. */
+function chart_sheet_at(text: string, start: number, sheets: readonly string[]): FormulaReferenceSheet | undefined {
+    const offset = text.startsWith('[0]', start) ? start + 3 : start;
+    const sheet = sheet_qualifier_at(text, offset);
+    if (sheet) return { ...sheet, start, name: sheet.name.startsWith('[0]') ? sheet.name.slice(3) : sheet.name };
+    // Worksheet names are at most 31 characters. Bound the lookahead even
+    // on long unions of unqualified operands.
+    const bang = text.slice(offset, offset + 63).indexOf('!');
+    if (bang < 1) return;
+    const name = text.slice(offset, offset + bang);
+    if (find_sheet_index(sheets, name) >= 0) return { name, start, end: offset + bang + 1, quoted: false };
+}
+
+/** Chart sources are unions of references, names and opaque operands.
+ * Read strings, escaped qualifiers, structured references and A1 corners
+ * with the same primitives as formula_reference_tokens. */
+export function chart_formula_tokens(
+    formula: string, sheets: readonly string[], names: ReadonlySet<string>,
+): FormulaReferenceLex & { invalid: boolean } {
+    const references: FormulaReferenceToken[] = [], issues: FormulaReferenceIssue[] = [];
+    let invalid = false, needOperand = true;
+    let index = formula.startsWith('=') ? 1 : 0;
+    while (index < formula.length) {
+        const char = formula[index];
+        if (formula_space(char) || char === '(' || char === ')') { index++; continue; }
+        if (char === ',') {
+            invalid ||= needOperand;
+            needOperand = true;
+            index++;
+            continue;
+        }
+        invalid ||= !needOperand;
+        needOperand = false;
+        const start = index;
+        const sheet = chart_sheet_at(formula, start, sheets);
+        const body = sheet?.end ?? start;
+        index = body;
+        while (index < formula.length && !',()'.includes(formula[index])) {
+            index = opaque_span_end_at(formula, index) ?? index + 1;
+        }
+        const operand = formula.slice(body, index).trimEnd();
+        const end = body + operand.length;
+        if (!operand) { invalid = true; continue; }
+        if (sheet?.name.includes('[') || formula[start] === '[' && !sheet
+            || operand === '#REF!' || formula[body] === '"' && opaque_span_end_at(formula, body) === end
+            || names.has(sheet_name_key(operand))) continue;
+
+        const lexed = lexed_reference_at(formula, start, sheets);
+        const last = lexed?.corners.at(-1);
+        if (lexed && last && (last.end === end || last.end + 1 === end && formula[last.end] === '#')
+            && !sheet?.name.includes(':') && (!last.sheet || sheet && same_sheet_name(sheet.name, last.sheet.name))) {
+            references.push({ start, end: last.end, kind: lexed.kind, corners: lexed.corners, sheetName: sheet?.name });
+            continue;
+        }
+        // The general lexer diagnoses unsupported ranges, 3D and R1C1
+        // references so callers can still test whether the cut reaches them.
+        const parsed = formula_reference_tokens(formula.slice(start, end));
+        if (parsed.issues.length) {
+            for (const issue of parsed.issues) issues.push({ ...issue, start: start + issue.start, end: start + issue.end });
+            continue;
+        }
+        // Unresolved ordinary names and structured references are opaque.
+        let cursor = body;
+        for (const ch of operand) {
+            if (!identifier_character(ch) && ch !== '?') break;
+            cursor += ch.length;
+        }
+        if (cursor !== end && !(formula[cursor] === '[' && opaque_span_end_at(formula, cursor) === end)) invalid = true;
+    }
+    return { references, issues, invalid: invalid || needOperand };
 }
 
 /** Backward-compatible projection used by worksheet-only callers and tests. */

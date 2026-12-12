@@ -2408,6 +2408,7 @@ export function write_xlsx_workbook_cell_edits(
             zip, parts, index => read_worksheet_bytes(index, 'Could not read a worksheet to save'),
             get_rule_moves, assert_rewritable_utf8, {
                 sheets: workbook_sheets,
+                names: names_before,
                 hasCuts: moves.some(m => m.sourceRow !== m.destinationRow || m.sourceColumn !== m.destinationColumn),
             },
         )) {

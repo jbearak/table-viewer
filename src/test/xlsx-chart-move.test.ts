@@ -102,6 +102,9 @@ it('replays sparse subsets, swaps, overlaps, chains, and a return trip', () => {
 // shared hosts, cyclic user-shape links, ChartEx and damaged XML/relations.
 const drawingRels = '/xl/drawings/_rels/drawing1.xml.rels';
 const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const art = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const frame = (prefix: string, id: string) => `<${prefix}:graphicFrame><a:graphic><a:graphicData uri="${c}">`
+    + `<c:chart r:id="${id}"/></a:graphicData></a:graphic></${prefix}:graphicFrame>`;
 function variant(changes: Record<string, string | Buffer>) {
     const zip = ZipPackage.open(book);
     for (const [path, text] of Object.entries(changes)) zip.add(path, Buffer.from(text));
@@ -148,7 +151,9 @@ it('follows a chart user-shape drawing once through a cycle, folding case aliase
         '/xl/charts/_rels/chart1.xml.rels': part(book, drawingRels)
             .replace(rel + '/chart"', rel + '/chartUserShapes"').replace('../charts/chart1.xml', '../drawings/shapes.xml'),
         '/xl/drawings/shapes.xml': `<cdr:userShapes xmlns:cdr="http://schemas.openxmlformats.org/drawingml/2006/chartDrawing"`
-            + ` xmlns:c="${c}" xmlns:r="${rel}"><c:chart r:id="rId1"/><c:chart r:id="a"/><c:chart r:id="b"/></cdr:userShapes>`,
+            + ` xmlns:c="${c}" xmlns:r="${rel}" xmlns:a="${art}">`
+            + ['rId1', 'a', 'b'].map(id => `<cdr:relSizeAnchor>${frame('cdr', id)}</cdr:relSizeAnchor>`).join('')
+            + '</cdr:userShapes>',
         '/xl/drawings/_rels/shapes.xml.rels': part(book, drawingRels).replace('chart1.xml', 'CHART1.XML')
             .replace('</Relationships>', `<Relationship Id="a" Type="${rel}/chart" Target="..${path.slice(3)}"/>`
                 + `<Relationship Id="b" Type="${rel}/chart" TargetMode="External" Target="https://example.org/chart"/></Relationships>`),
@@ -159,11 +164,11 @@ it('follows a chart user-shape drawing once through a cycle, folding case aliase
     expect(part(out, chart1)).toBe(withShapes.replace('$B$2:$B$4', '$F$7:$F$9'));
 });
 
-it('refuses unreadable sources, ambiguous full ranges and malformed XML, while preserving inactive text', () => {
+it('refuses unreadable sources and malformed XML, while preserving inactive text', () => {
     const foreign = chart('<f xmlns="urn:foreign">Data!A1:</f>' + f('#REF!'));
     expect(rewrite(foreign, [a1])).toBe(foreign.toString());
     for (const invalid of [f('Data!A1:'), f("'Data!A1"), f('Data!A1:Other!B2'), f('A<x:bad/>1'), '<q:f/>',
-        '<q:numRef>' + f('A1') + '<x:fullRef>B1:B2</x:fullRef></q:numRef>', '<q:f>Data!A1']) {
+        '<q:f>Data!A1']) {
         expect(() => rewrite(chart(invalid), [a1])).toThrow(/chart1.xml/);
     }
     const long = chart(f('A1,' + 'N'.repeat(8189)));
@@ -394,10 +399,11 @@ it('visits a shared drawing once without copying every host into every chart', (
     for (let i = 0; i < count; i++) {
         zip.add(`/xl/worksheets/_rels/host${i}.xml.rels`, link);
         zip.add(`/xl/charts/shared${i}.xml`, chart(f('Data!B2:B4')));
-        refs.push(`<c:chart r:id="id${i}"/>`);
+        refs.push(`<xdr:absoluteAnchor>${frame('xdr', 'id' + i)}</xdr:absoluteAnchor>`);
         links.push(`<Relationship Id="id${i}" Type="${rel}/chart" Target="../charts/shared${i}.xml"/>`);
     }
-    zip.add(drawing, Buffer.from(`<wsDr xmlns:c="${c}" xmlns:r="${rel}">${refs.join('')}</wsDr>`));
+    zip.add(drawing, Buffer.from('<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"'
+        + ` xmlns:c="${c}" xmlns:r="${rel}" xmlns:a="${art}">${refs.join('')}</xdr:wsDr>`));
     zip.add(drawingRels, Buffer.from(part(book, drawingRels).replace(/<Relationship .+?\/>/, links.join(''))));
     const moves = new RuleMoves(['Data'], values);
     const add = vi.spyOn(Set.prototype, 'add');
@@ -409,4 +415,92 @@ it('visits a shared drawing once without copying every host into every chart', (
     } finally {
         add.mockRestore();
     }
+});
+
+// XlsxWriter emits the explicit current-book qualifier and unquoted emoji
+// sheet name verbatim. Both are valid spellings to retain on a coordinate edit.
+it.each([
+    ['current-book', "'[0]Sales (Q1)'"],
+    ['emoji-sheet', 'Sales💰'],
+])('updates the XlsxWriter %s source while preserving its qualifier', (fixture, qualifier) => {
+    const raw = readFileSync(`src/test/fixtures/cut-chart-${fixture}.xlsx`);
+    const before = part(raw, chart1);
+    expect(before).toContain(`<c:f>${qualifier}!$B$2:$B$4</c:f>`);
+    expect(part(save(values, raw), chart1)).toBe(before.replace('$B$2:$B$4', '$F$7:$F$9'));
+});
+
+it('uses the workbook definition for XlsxWriter’s sheet-local Revenue€ source', () => {
+    const raw = readFileSync('src/test/fixtures/cut-chart-euro-name.xlsx');
+    const out = save(values, raw);
+    expect(part(out, chart1)).toContain('<c:f>Data!Revenue€</c:f>');
+    expect(part(out, chart1)).toBe(part(raw, chart1));
+    expect(part(out, '/xl/workbook.xml')).toContain('name="Revenue€" localSheetId="0">Data!$F$7:$F$9</definedName>');
+});
+
+it('lexes each qualifier and corner independently of commas and parentheses inside quotes', () => {
+    const qualifier = "'[0]Q1, O''Brien (💰)'!";
+    const union = `(${qualifier}B2:${qualifier}B4,'[1]Q1, O''Brien (💰)'!B2,Sales💰!B2)`;
+    const xml = chart(f(union) + full('formulaRef', union) + `<cx:f xmlns:cx="${cx}">${union}</cx:f>`);
+    const moves = new RuleMoves(["Q1, O'Brien (💰)", 'Sales💰'], [...values, ...values.map(m => ({ ...m, sheetIndex: 1 }))]);
+    const out = move_chart_sources(xml, chart1, new Set([0]), moves);
+    expect(Buffer.from(out).toString()).toBe(xml.toString().replaceAll(qualifier + 'B2', qualifier + 'F7')
+        .replaceAll(qualifier + 'B4', qualifier + 'F9').replaceAll('Sales💰!B2', 'Sales💰!F7'));
+});
+
+it.each(['fullRef', 'formulaRef'])('moves an exact %s union member independently of its enclosing area', name => {
+    const source = '(Data!$B$2:$B$4,Data!$B$3)';
+    const xml = chart('<q:numRef>' + f(source) + full(name, source) + '</q:numRef>');
+    expect(rewrite(xml, [values[1]])).toBe(xml.toString().replaceAll(',Data!$B$3', ',Data!$F$8'));
+});
+
+it.each(['fullRef', 'formulaRef'])('preserves disjoint visible and %s sources without refusing a cut', name => {
+    for (const pair of [
+        '<q:numRef>' + f('A1') + full(name, 'B2:B4') + '</q:numRef>',
+        '<q:val><q:numRef>' + f('A1') + '</q:numRef><q:extLst><q:ext>' + full(name, 'B2:B4') + '</q:ext></q:extLst></q:val>',
+    ]) {
+        const xml = chart(pair + f('A1'));
+        expect(rewrite(xml, [a1])).toBe(chart(pair + f('D4')).toString());
+        expect(rewrite(xml, values)).toBe(xml.toString());
+    }
+});
+
+it('indexes exact matches and visible subsets across 1,000 full operands', () => {
+    for (const exact of [true, false]) {
+        const series = Array.from({ length: 1000 }, (_, i) => {
+            const range = `Data!B${3 * i + 1}:B${3 * i + 3}`;
+            return f(exact ? range : `Data!B${3 * i + 2}`) + full('fullRef', range);
+        });
+        const xml = chart('<q:numRef>' + series.join('') + '</q:numRef>');
+        const moves = new RuleMoves(['Data'], [a1]);
+        expect(move_chart_sources(xml, chart1, new Set([0]), moves)).toBe(xml);
+        expect(moves.operations).toBeLessThan(exact ? 4_000 : 30_000);
+    }
+});
+
+it('prunes equally sized overlapping full ranges after finding a containing operand', () => {
+    const xml = chart('<q:numRef>' + Array.from({ length: 500 }, (_, i) =>
+        f(`Data!B${501 + i}`) + full('fullRef', `Data!B${i + 1}:B${i + 1000}`)).join('') + '</q:numRef>');
+    const moves = new RuleMoves(['Data'], [a1]);
+    expect(move_chart_sources(xml, chart1, new Set([0]), moves)).toBe(xml);
+    expect(moves.operations).toBeLessThan(15_000);
+});
+
+it('follows live compatibility frames and ignores a backup chart under a vendor extension', () => {
+    const backup = '/xl/charts/vendor-backup.xml';
+    const mc = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+    const xml = part(book, drawing)
+        .replace(/(<xdr:cNvPr [^>]+)\/>/, '$1><a:extLst><a:ext uri="backup"><v:backup xmlns:v="urn:vendor">'
+            + `<c:chart xmlns:c="${c}" xmlns:r="${rel}" r:id="backup"/></v:backup></a:ext></a:extLst></xdr:cNvPr>`)
+        .replace('<xdr:graphicFrame ', `<mc:AlternateContent xmlns:mc="${mc}"><mc:Choice Requires="xdr"><xdr:graphicFrame `)
+        .replace('</xdr:graphicFrame>', '</xdr:graphicFrame></mc:Choice><mc:Fallback/></mc:AlternateContent>');
+    const raw = variant({
+        [drawing]: xml,
+        [drawingRels]: part(book, drawingRels).replace('</Relationships>',
+            `<Relationship Id="backup" Type="${rel}/chart" Target="../charts/vendor-backup.xml"/></Relationships>`),
+        [backup]: part(book, chart1),
+    });
+    const out = save(values, raw);
+    expect(part(out, chart1)).toContain('$F$7:$F$9');
+    expect(part(out, backup)).toBe(part(raw, backup));
+    expect(part(out, drawing)).toBe(xml);
 });
