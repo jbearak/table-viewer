@@ -835,6 +835,18 @@ describe('retarget_moved_metadata_formula', () => {
         expect(retarget_moved_a1_formula('=SUM(S1:S3)', 0, like_cells, s1_s3)).toBe('=SUM(H8:H10)');
         // `S1:Sheet3!A1` may be 3D from a sheet named S1: left whole.
         expect(retarget_moved_a1_formula('=SUM(S1:Sheet3!A1)', 0, ['S1', 'Sheet3'], [{ ...s1_s3[0] }])).toBe('=SUM(S1:Sheet3!A1)');
+        // ...with the range after it, whose far corner is no cell of this sheet.
+        const b2_h8 = [{ sheetIndex: 0, sourceRow: 1, sourceColumn: 1, destinationRow: 7, destinationColumn: 7 }];
+        expect(retarget_moved_a1_formula('=SUM(S1:Sheet3!$A$1:$B$2)', 0, ['S1', 'Sheet3'], b2_h8)).toBe('=SUM(S1:Sheet3!$A$1:$B$2)');
+        expect(retarget_moved_a1_formula('=SUM(S1:S3!$A$1:$B$2)+B2', 0, like_cells, b2_h8)).toBe('=SUM(S1:S3!$A$1:$B$2)+H8');
+        // Nested range operands are scanned once each.
+        let nested = 'C1';
+        for (let depth = 0; depth < 1_280; depth += 1) nested = `(${nested}):D1`;
+        const started = performance.now();
+        for (let copy = 0; copy < 10; copy += 1) {
+            retarget_moved_a1_formula(`=SUM(${nested})${' '.repeat(copy)}`, 0, sheets, [move([0, 2], [7, 7])]);
+        }
+        expect(performance.now() - started).toBeLessThan(500);
         // Past a structured reference, a cell reference still moves.
         for (const [text, moved] of [['=Table1[a]+A1', '=Table1[a]+H8'], ["=T[[#This Row],[x ']y]]+A1", "=T[[#This Row],[x ']y]]+H8"]]) {
             expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(moved);

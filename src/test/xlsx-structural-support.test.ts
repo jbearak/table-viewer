@@ -1290,6 +1290,19 @@ describe('rewrite_excel_table_formulas', () => {
             .toEqual(['calculated:A1&"</tableColumn>"']);
     });
 
+    it('leaves another vocabulary\'s element of the same name alone', () => {
+        expect(run(table('<v:calculatedColumnFormula xmlns:v="urn:vendor">A1</v:calculatedColumnFormula>')))
+            .toMatchObject({ seen: [], skipped: [], out: undefined });
+        expect(run(table('<calculatedColumnFormula xmlns="urn:vendor">A1</calculatedColumnFormula>')))
+            .toMatchObject({ seen: [], skipped: [], out: undefined });
+        // A foreign wrapper makes a SpreadsheetML formula inside it skipped.
+        expect(run(table('<v:wrap xmlns:v="urn:vendor"><calculatedColumnFormula>A1</calculatedColumnFormula></v:wrap>')))
+            .toMatchObject({ seen: [], skipped: ['A1'] });
+        // The binding ends with the element that declared it.
+        expect(run(table('<v:x xmlns:v="urn:vendor"/><v:y xmlns:v="' + MAIN + '"></v:y><calculatedColumnFormula>A1</calculatedColumnFormula>')).seen)
+            .toEqual(['calculated:A1']);
+    });
+
     it('leaves formulas with markup or elsewhere as skipped text', () => {
         expect(run(table('<calculatedColumnFormula>A1<x/></calculatedColumnFormula>'))).toMatchObject({ seen: [], skipped: ['A1'] });
         expect(run(table('<calculatedColumnFormula>B2<calculatedColumnFormula>B2</calculatedColumnFormula></calculatedColumnFormula>')))
@@ -1308,7 +1321,10 @@ describe('rewrite_excel_table_formulas', () => {
             expect(result.malformed, xml).toBe(true);
             expect(result.out).toBeUndefined();
         }
-        expect(run(table('<x:calculatedColumnFormula>$F$1</x:calculatedColumnFormula>', 'x').replace('</x:table>', '')).skipped[0])
+        expect(run(table('<x:calculatedColumnFormula>$F$1</x:calculatedColumnFormula>', 'x').replace('</x:table>', '')).skipped)
             .toContain('$F$1');
+        // Each run of text stands alone: `$A$1` and `2` never read as `$A$12`.
+        expect(run(table('<calculatedColumnFormula>$A$1</calculatedColumnFormula><totalsRowFormula>2</totalsRowFormula></x>')).skipped)
+            .toEqual(['$A$1', '2']);
     });
 });

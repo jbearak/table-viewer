@@ -1615,16 +1615,34 @@ export function rewrite_excel_table_formulas(
     const ranges = ignorable_ranges(raw, 0, raw.length);
     const stack: string[] = [];
     const locals: string[] = [];
+    // Whether each open element is SpreadsheetML's, with the namespace
+    // bindings in scope kept as one stack per prefix: linear however deep.
+    const spreadsheet: boolean[] = [];
+    const declared: string[][] = [];
+    const bindings = new Map<string, string[]>();
+    const namespace_of = (qname: string): string | undefined => {
+        const uris = bindings.get(qname_prefix(qname));
+        return uris === undefined || uris.length === 0 ? undefined : uris[uris.length - 1];
+    };
     let formula: { local: string; inner_start: number; depth: number; standard: boolean; markup: boolean } | undefined;
     const splices: { start: number; end: number; text: string }[] = [];
     const skipped: string[] = [];
-    // Unpaired tags: nothing is rewritten, and the part's whole text stands
-    // in for its formulas, so a cut that may touch any of them is refused.
-    const malformed = {
-        bytes: undefined,
-        skipped: [xml_character_data(raw, 0, raw.length)],
-        malformed: true,
-    } as const;
+    // Unpaired tags: nothing is rewritten, and every run of text between
+    // tags stands in for a formula, so a cut that may touch any is refused.
+    const malformed = () => {
+        const texts: string[] = [];
+        let position = 0;
+        for (;;) {
+            const at = indexOf_live(raw, '<', position, ranges, raw.length);
+            const text = xml_character_data(raw, position, at === -1 ? raw.length : at);
+            if (text.trim() !== '') texts.push(text);
+            if (at === -1) break;
+            const tag_end = find_tag_end(raw, at + 1, raw.length);
+            if (tag_end === -1) break;
+            position = tag_end + 1;
+        }
+        return { bytes: undefined, skipped: texts, malformed: true } as const;
+    };
     let position = 0;
     while (position < raw.length) {
         const at = indexOf_live(raw, '<', position, ranges, raw.length);
@@ -1636,10 +1654,12 @@ export function rewrite_excel_table_formulas(
         }
         if (first === 0x2f) { // `</`
             const tag_end = find_tag_end(raw, at + 2, raw.length);
-            if (tag_end === -1) return malformed;
+            if (tag_end === -1) return malformed();
             const name = utf8_text(raw, at + 2, tag_end).trim();
-            if (stack.pop() !== name) return malformed;
+            if (stack.pop() !== name) return malformed();
             locals.pop();
+            spreadsheet.pop();
+            for (const prefix of declared.pop()!) bindings.get(prefix)!.pop();
             if (formula !== undefined && stack.length === formula.depth) {
                 const text = xml_character_data(raw, formula.inner_start, at);
                 if (!formula.standard || formula.markup) {
@@ -1656,26 +1676,47 @@ export function rewrite_excel_table_formulas(
         let name_end = at + 1;
         while (name_end < raw.length && !is_tag_boundary(raw[name_end])) name_end += 1;
         const tag_end = find_tag_end(raw, name_end, raw.length);
-        if (tag_end === -1) return malformed;
+        if (tag_end === -1) return malformed();
         position = tag_end + 1;
         if (formula !== undefined) formula.markup = true;
         if (is_self_closing(raw, at, tag_end)) continue;
         const name = utf8_text(raw, at + 1, name_end);
         const local = local_name(name);
-        if (formula === undefined && (local === 'calculatedColumnFormula' || local === 'totalsRowFormula')) {
+        const prefixes: string[] = [];
+        if (index_of_bytes(raw, 'xmlns', name_end, tag_end) !== -1) {
+            for (const [prefix, uri] of namespace_declarations(utf8_text(raw, at, tag_end + 1))) {
+                const uris = bindings.get(prefix) ?? [];
+                uris.push(uri ?? '');
+                bindings.set(prefix, uris);
+                prefixes.push(prefix);
+            }
+        }
+        // An unprefixed name with no default namespace reads as
+        // SpreadsheetML, as the cell writer reads an undeclared worksheet.
+        const namespace = namespace_of(name);
+        const is_spreadsheet = namespace === undefined
+            ? qname_prefix(name) === ''
+            : namespace === SPREADSHEETML_NS || namespace === STRICT_SPREADSHEETML_NS;
+        // Another vocabulary's element of the same name is not a table
+        // formula, and stays as stored.
+        if (formula === undefined && is_spreadsheet
+            && (local === 'calculatedColumnFormula' || local === 'totalsRowFormula')) {
             formula = {
                 local,
                 inner_start: tag_end + 1,
                 depth: stack.length,
                 standard: locals.length === 3 && locals[0] === 'table'
-                    && locals[1] === 'tableColumns' && locals[2] === 'tableColumn',
+                    && locals[1] === 'tableColumns' && locals[2] === 'tableColumn'
+                    && spreadsheet.every(Boolean),
                 markup: false,
             };
         }
         stack.push(name);
         locals.push(local);
+        spreadsheet.push(is_spreadsheet);
+        declared.push(prefixes);
     }
-    if (stack.length > 0) return malformed;
+    if (stack.length > 0) return malformed();
     return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), skipped, malformed: false };
 }
 

@@ -1674,24 +1674,25 @@ function shifted_reference_text(
     return out + formula.slice(written, token.end);
 }
 
-let lexed_ranges_cache: { formula: string; ranges: ReadonlyMap<number, FormulaReferenceToken | number> } | undefined;
+
 /**
- * A formula's range tokens by start, and the end of each 3D or mixed-sheet
- * reference by its start. A formula is retargeted once per gesture and is usually
- * unchanged by most of them, so the last one lexed is kept.
+ * The end of every range operand chained with `:` after a reference that
+ * ends at `offset`, or `offset` when none follows.
  */
-function lexed_ranges(formula: string): ReadonlyMap<number, FormulaReferenceToken | number> {
-    if (lexed_ranges_cache?.formula === formula) return lexed_ranges_cache.ranges;
-    const lex = formula_reference_tokens(formula);
-    const ranges = new Map<number, FormulaReferenceToken | number>();
-    for (const token of lex.references) if (token.kind !== 'cell') ranges.set(token.start, token);
-    // `S1:Sheet3!A1` may be a 3D reference from a sheet named S1, so it is
-    // left whole as well.
-    for (const issue of lex.issues) {
-        if (issue.kind === 'threeDimensional' || issue.kind === 'mixedSheets') ranges.set(issue.start, issue.end);
+function range_operands_end(formula: string, offset: number): number {
+    let end = offset;
+    for (let colon = range_colon_at(formula, end); colon !== undefined; colon = range_colon_at(formula, end)) {
+        const next = lexed_reference_at(formula, past_space(formula, colon + 1));
+        if (next === undefined) return end;
+        end = next.corners[next.corners.length - 1].end;
     }
-    lexed_ranges_cache = { formula, ranges };
-    return ranges;
+    return end;
+}
+
+/** The end of the reference after a 3D qualifier that ends at `offset`, with its chained operands. */
+function three_d_reference_end(formula: string, offset: number): number {
+    const tail = lexed_reference_at(formula, offset);
+    return tail === undefined ? offset : range_operands_end(formula, tail.corners[tail.corners.length - 1].end);
 }
 
 function retarget_moved_a1_formula_with_map(
@@ -1701,41 +1702,11 @@ function retarget_moved_a1_formula_with_map(
     rectangles: readonly XlsxFormulaMoveRectangle[],
 ): string {
     if (rectangles.length === 0) return formula;
-    // A range is one reference however it is spelled (`A1:A3`, `A1 : A3`,
-    // `S!A1:S!A3`): it moves only when its whole area moved, and then both
-    // corners move together, never just the one the scan below would see.
-    // A 3D reference (`S1:S3!A1`) spans worksheets and never follows a cut,
-    // so it is copied whole too: its sheet names can look like cells.
-    const ranges = formula.includes(':') ? lexed_ranges(formula) : undefined;
+    const colons = formula.includes(':');
     let out = '';
     let index = 0;
     while (index < formula.length) {
         const char = formula[index];
-        const range = ranges?.get(index);
-        if (typeof range === 'number') {
-            out += formula.slice(index, range);
-            index = range;
-            continue;
-        }
-        if (range !== undefined) {
-            const sheet_index = range.sheetName === undefined
-                ? formula_sheet_index
-                : find_sheet_index(sheet_names, range.sheetName);
-            const corners = range.corners;
-            // Whole rows and columns never follow a finite move.
-            const rectangle = range.kind !== 'range' || sheet_index < 0
-                ? undefined
-                : rectangles.find((move) => move.sheetIndex === sheet_index
-                    && corners.every((corner) => corner.row!.value - 1 >= move.firstRow
-                        && corner.row!.value - 1 <= move.lastRow
-                        && corner.column!.value - 1 >= move.firstColumn
-                        && corner.column!.value - 1 <= move.lastColumn));
-            out += rectangle === undefined
-                ? formula.slice(index, range.end)
-                : shifted_reference_text(formula, range, rectangle.rowDelta, rectangle.columnDelta);
-            index = range.end;
-            continue;
-        }
         if (char === '"') {
             const start = index++;
             while (index < formula.length) {
@@ -1771,6 +1742,62 @@ function retarget_moved_a1_formula_with_map(
             out += char;
             index += 1;
             continue;
+        }
+        if (colons) {
+            // A range is one reference however it is spelled (`A1:A3`,
+            // `A1 : A3`, `S!A1:S!A3`): it moves only when its whole area
+            // moved, both corners together. A 3D reference (`S1:S3!A1`, whose
+            // sheet names can look like cells) or one whose corners name two
+            // sheets (`S1:Sheet3!A1`, maybe 3D from a sheet S1) spans
+            // worksheets and never follows a cut, so it is copied whole,
+            // with any range after it. One reference is lexed at a time, so
+            // the scan stays linear however operands nest.
+            const lexed = lexed_reference_at(formula, index);
+            const three_d = lexed === undefined ? unquoted_3d_prefix_at(formula, index) : undefined;
+            if (three_d !== undefined) {
+                const end = three_d_reference_end(formula, three_d.end);
+                out += formula.slice(index, end);
+                index = end;
+                continue;
+            }
+            if (lexed !== undefined && lexed.kind !== 'cell') {
+                const corners = lexed.corners;
+                const end = corners[corners.length - 1].end;
+                const first_sheet = corners[0].sheet?.name;
+                const second_sheet = corners[1]?.sheet?.name;
+                const spans_sheets = (second_sheet !== undefined
+                    && (first_sheet === undefined || !same_sheet_name(first_sheet, second_sheet)))
+                    || first_sheet?.includes(':') === true;
+                if (formula[end] === '!' || spans_sheets || first_sheet?.includes('[') === true) {
+                    const stop = formula[end] === '!'
+                        ? three_d_reference_end(formula, end + 1)
+                        : range_operands_end(formula, end);
+                    out += formula.slice(index, stop);
+                    index = stop;
+                    continue;
+                }
+                const sheet_index = first_sheet === undefined
+                    ? formula_sheet_index
+                    : find_sheet_index(sheet_names, first_sheet);
+                // Whole rows and columns never follow a finite move.
+                const rectangle = lexed.kind !== 'range' || sheet_index < 0
+                    ? undefined
+                    : rectangles.find((move) => move.sheetIndex === sheet_index
+                        && corners.every((corner) => corner.row!.value - 1 >= move.firstRow
+                            && corner.row!.value - 1 <= move.lastRow
+                            && corner.column!.value - 1 >= move.firstColumn
+                            && corner.column!.value - 1 <= move.lastColumn));
+                out += rectangle === undefined
+                    ? formula.slice(index, end)
+                    : shifted_reference_text(
+                        formula,
+                        { kind: lexed.kind, start: index, end, corners },
+                        rectangle.rowDelta,
+                        rectangle.columnDelta,
+                    );
+                index = end;
+                continue;
+            }
         }
         const parsed = a1_formula_reference_at(formula, index);
         if (!parsed) {
