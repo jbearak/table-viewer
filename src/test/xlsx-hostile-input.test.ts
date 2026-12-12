@@ -846,6 +846,22 @@ describe('parts not encoded as UTF-8', () => {
             }
         });
 
+        it('keeps the owned range when a stray tag names another one from the same anchor', () => {
+            const out = edit_a1(sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c>`
+                + '<c r="E1"><v>20</v></c><c r="F1"><v>42</v></c></row>',
+            '<extLst><ext uri="{x}"><f t="array" ref="D1:F1"/></ext></extLst>'));
+            expect(out).not.toContain('<v>20</v>');
+            expect(out).toContain('<c r="F1"><v>42</v></c>');
+        });
+
+        it('still clears a real data table\'s results', () => {
+            const out = edit_a1(sheet(`<row r="1">${cell('A1', 10)}</row><row r="3">`
+                + '<c r="B3"><f t="dataTable" ref="B3:B4" dt2D="0" dtr="0" r1="A1"/><v>7</v></c></row>'
+                + '<row r="4"><c r="B4"><v>8</v></c></row>'));
+            expect(out).not.toContain('<v>7</v>');
+            expect(out).not.toContain('<v>8</v>');
+        });
+
         it('still refuses an edit inside any range a tag names', () => {
             const raw = sheet(`<row r="1">${cell('A1', 10)}<c r="D1"><f t="array" ref="D1:E1">A1*{1,2}</f><v>10</v></c><c r="E1"><v>20</v></c></row>`);
             expect(() => write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 4, value: '5' }] }]))
