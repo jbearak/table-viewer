@@ -144,10 +144,15 @@ export class ZipPackage {
     private readonly eocd_comment: Uint8Array;
     private readonly inflated_entries = new Set<ZipEntry>();
     private inflated_bytes = 0;
+    /** Optional discovery must leave room for all ordinary reads, even
+     * when large opaque members were never going to be inflated. */
+    readonly canReadOptionalParts: boolean;
 
     private constructor(raw: Uint8Array, entries: ZipEntry[], eocd_comment: Uint8Array) {
         this.raw = raw;
         this.entries = entries;
+        this.canReadOptionalParts = entries.reduce((size, entry) => size + entry.uncompressed_size, 0)
+            <= MAX_TOTAL_INFLATED_BYTES;
         this.eocd_comment = eocd_comment;
         for (const entry of entries) {
             this.by_name.set(entry.name, entry);

@@ -18,7 +18,7 @@
 import { read_source_columns, type DataSource } from './data-source/interface';
 import { formula_error_catching, formula_ref_error_count, workbook_a1_formula_references } from './xlsx-formula';
 import {
-    calculate_workbook_formula_steps,
+    calculate_workbook_formula_steps, output_visit_budget,
     formula_calculation_workbook,
     type FormulaCalculationAddress,
     type FormulaCalculationEdit,
@@ -35,9 +35,8 @@ import {
     type FormulaAnchorWorkbook,
 } from './formula-anchor-layout';
 import {
-    compile_workbook_formula_graph,
+    formula_graph_of,
     type WorkbookCellAddress,
-    type WorkbookFormulaGraph,
 } from './formula-dependencies';
 import {
     formula_deleted_references,
@@ -209,22 +208,6 @@ const FORMULAS_PER_STEP = 256;
  */
 const UNCHECKED_ERRORS: ReadonlySet<FormulaCalculationError> = new Set(['unsupported function', 'parse error']);
 
-/** The source dependency graph of a workbook snapshot, compiled once per metadata. */
-const formula_graphs = new WeakMap<object, WorkbookFormulaGraph | null>();
-
-function formula_graph_of(sheets: ReturnType<DataSource['meta']>['sheets']): WorkbookFormulaGraph | undefined {
-    let graph = formula_graphs.get(sheets);
-    if (graph === undefined) {
-        try {
-            graph = compile_workbook_formula_graph(sheets);
-        } catch {
-            graph = null;
-        }
-        formula_graphs.set(sheets, graph);
-    }
-    return graph ?? undefined;
-}
-
 function address_key(address: FormulaCalculationAddress): string {
     return `${address.sheetIndex}:${address.row}:${address.column}`;
 }
@@ -335,10 +318,13 @@ function* dependent_steps(
     let targets: FormulaCalculationAddress[] = [];
     let calculated = new Map<string, FormulaCalculationResult>();
     let from_graph = 0;
+    const output_budget = output_visit_budget();
     while (true) {
         const used = new Map<string, FormulaCalculationAddress>();
         if (graph !== undefined && roots.size > 0) {
-            const impact = yield* graph.invalidatedBySteps(roots.values(), { dependenciesOnly: true });
+            const impact = yield* graph.invalidatedBySteps(roots.values(), {
+                dependenciesOnly: true, outputBudget: output_budget.walk,
+            });
             for (let sheetIndex = 0; sheetIndex < workbook.worksheets.length; sheetIndex += 1) {
                 const worksheet = workbook.worksheets[sheetIndex]!;
                 for (const cell of impact.forSheet(sheetIndex).cells()) {
@@ -361,7 +347,7 @@ function* dependent_steps(
         yield;
         targets = [...used.values(), ...pending];
         from_graph = used.size;
-        calculated = new Map((yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts }))
+        calculated = new Map((yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts }, undefined, output_budget))
             .map((result) => [address_key(result), result]));
         // A pending formula that breaks passes it on to the source formulas that use its cell.
         let grew = false;

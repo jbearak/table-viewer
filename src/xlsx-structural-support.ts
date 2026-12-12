@@ -31,6 +31,8 @@ import {
     qname_prefix, workbook_defined_name_elements,
 } from './ooxml-spreadsheetml';
 export { workbook_defined_name_elements } from './ooxml-spreadsheetml';
+import { resolve_target } from './ooxml-relationships';
+export { resolve_target };
 import { OoxmlRefusalError, type OoxmlRefusalCode } from './ooxml-refusal';
 import { get_attr, decode_xml, namespace_declarations } from './ooxml-xml';
 import {
@@ -835,20 +837,6 @@ function read_bytes(zip: ZipPackage, path: string): Uint8Array | null {
 function read_text(zip: ZipPackage, path: string): string | null {
     const bytes = read_bytes(zip, path);
     return bytes === null ? null : Buffer.from(bytes).toString('utf8');
-}
-
-/** Resolve a relationship target against the part that owns the `.rels`. */
-export function resolve_target(source_part: string, target: string): string {
-    const base = target.startsWith('/')
-        ? []
-        : source_part.split('/').slice(0, -1);
-    const out = [...base];
-    for (const segment of target.split('/')) {
-        if (segment === '' || segment === '.') continue;
-        if (segment === '..') { out.pop(); continue; }
-        out.push(segment);
-    }
-    return out.join('/');
 }
 
 interface PartRelationship {

@@ -1,3 +1,6 @@
+import { OutputReaders, output_walk_budget } from './formula-output-readers';
+import { spill_formula, spill_origin, table_owner } from './xlsx-formula-cache';
+import type { A1FormulaReference } from './xlsx-formula';
 import type {
     PackedFormulaDependencies,
     PackedStructuredFormulaReferences,
@@ -56,6 +59,7 @@ interface InvalidationOptions {
     readonly dependenciesOnly?: boolean;
     /** A cut that rewrote names will expand affected output groups in its fills pass. */
     readonly followsGroupOutputs?: boolean;
+    readonly outputBudget?: { remaining: number };
     /** Legacy write plans need the readers reached specifically through name edges. */
     readonly nameReaders?: WorkbookCellAddress[];
 }
@@ -79,6 +83,7 @@ export interface WorkbookFormulaEdit extends WorkbookCellAddress {
 }
 
 export interface WorkbookFormulaPlan {
+    readonly includesGroups?: boolean;
     readonly includesDefinedNames?: boolean;
     readonly sheetCount: number;
     readonly impact: WorkbookFormulaImpact;
@@ -658,6 +663,22 @@ function resolved_structured_dependencies(
     return dependencies;
 }
 
+/** The source dependency graph of a workbook snapshot, compiled once per metadata. */
+const formula_graphs = new WeakMap<object, WorkbookFormulaGraph | null>();
+
+export function formula_graph_of(sheets: readonly FormulaDependencySheet[]): WorkbookFormulaGraph | undefined {
+    let graph = formula_graphs.get(sheets);
+    if (graph === undefined) {
+        try {
+            graph = compile_workbook_formula_graph(sheets);
+        } catch {
+            graph = null;
+        }
+        formula_graphs.set(sheets, graph);
+    }
+    return graph ?? undefined;
+}
+
 /** Compile the packed topology once for one immutable workbook snapshot. */
 export function compile_workbook_formula_graph(
     sheets: readonly FormulaDependencySheet[],
@@ -673,9 +694,11 @@ export function compile_workbook_formula_graph(
     let formula_cell_count = 0;
     const header_index: HeaderColumnIndex = [];
     const on_edit = new Set<number>();
-    const grouped = new Set<number>();
-    const supplemental = new Set<number>();
+    const unknown_group = sheets.some(s => s.formulaCache?.unknownOutput);
     const all_cells = sheets.map(({ formulaCells }) => ({ formulaCells }));
+    const clear_all = () => ({ ...all_workbook_formula_cells_impact(all_cells), clearOnly: true });
+    const outputs = sheets.map(() => new Map<number, A1FormulaReference>());
+    const dynamic = sheets.map(() => new Map<number, A1FormulaReference>());
 
     const formula_ordinal = (sheet: number, row: number, column: number): number => {
         let by_cell = formula_ordinals.get(sheet);
@@ -715,7 +738,10 @@ export function compile_workbook_formula_graph(
         for (let offset = 0; offset < dependencies.length; offset += DEPENDENCY_STRIDE) {
             const replaced = superseded?.[next] === offset;
             if (replaced) next++;
-            add_dependency(formula_sheet, dependencies, offset, replaced);
+            const table = offset >= (sheet.formulaDependencies?.length ?? 0)
+                && dependencies[offset + 2] === formula_sheet
+                && table_owner(sheet.formulaCache, dependencies[offset], dependencies[offset + 1]);
+            add_dependency(formula_sheet, dependencies, offset, replaced || table);
         }
     });
     sheets.forEach((sheet, formula_sheet) => {
@@ -725,7 +751,10 @@ export function compile_workbook_formula_graph(
                 on_edit.add(formula_ordinal(formula_sheet, cache.onEdit[i], cache.onEdit[i + 1]));
             }
             for (const output of cache.outputs) {
-                grouped.add(formula_ordinal(formula_sheet, output.firstRow, output.firstColumn));
+                outputs[formula_sheet].set(cell_number(output.firstRow, output.firstColumn), output);
+            }
+            for (const area of cache.dynamic ?? []) {
+                dynamic[formula_sheet].set(cell_number(area.firstRow, area.firstColumn), area);
             }
         }
         if (sheet.optionalFormulaDependencies) admit_optional(formula_sheet, sheet.optionalFormulaDependencies);
@@ -733,10 +762,14 @@ export function compile_workbook_formula_graph(
     // Supplemental rectangles follow every sheet's 3D records. They can
     // never take a slot from an ordinary or active Header Row reference.
     sheets.forEach((sheet, formula_sheet) => {
-        if (sheet.formulaCache?.ranges) admit_optional(formula_sheet, sheet.formulaCache.ranges, true);
+        if (sheet.formulaCache?.ranges) admit_optional(formula_sheet, sheet.formulaCache.ranges);
     });
 
-    function admit_optional(formula_sheet: number, optional: readonly number[], extra = false): void {
+    sheets.forEach((sheet, index) => {
+        if (sheet.formulaCache?.groupInputs) admit_optional(index, sheet.formulaCache.groupInputs);
+    });
+
+    function admit_optional(formula_sheet: number, optional: readonly number[]): void {
         if (optional.length % DEPENDENCY_STRIDE !== 0) {
             throw new Error('Malformed packed formula dependencies');
         }
@@ -761,7 +794,6 @@ export function compile_workbook_formula_graph(
                 && range_count + ranges <= MAX_WORKBOOK_FORMULA_RANGES
             ) {
                 reference_count += references;
-                if (extra) supplemental.add(formula_ordinal(formula_sheet, optional[offset], optional[offset + 1]));
                 for (let record = offset; record < end; record += DEPENDENCY_STRIDE) {
                     add_dependency(formula_sheet, optional, record);
                 }
@@ -908,7 +940,19 @@ export function compile_workbook_formula_graph(
             queue.push(cell);
             return true;
         };
-        for (const cell of changed) enqueue_cell(cell);
+        const index = new Map<number, OutputReaders>();
+        const output_budget = options?.outputBudget ?? output_walk_budget();
+        let remaining = 1_048_576;
+        // Repeated edits have the writer's last-write-wins semantics.
+        const typed_spills = new Set<string>();
+        for (const cell of changed) {
+            enqueue_cell(cell);
+            if ('writesFormula' in cell) {
+                if (cell.writesFormula && 'value' in cell && typeof cell.value === 'string' && spill_formula(cell.value)) {
+                    typed_spills.add(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
+                } else if (typed_spills.size) typed_spills.delete(`${cell.sheetIndex}:${cell.row}:${cell.column}`);
+            }
+        }
         for (const cell of options?.links ?? []) enqueue_cell(cell);
         const removed = new Map<number, { first: number; last: number }>();
         for (const { sheetIndex, row } of options?.removedRows ?? []) {
@@ -919,9 +963,8 @@ export function compile_workbook_formula_graph(
             } else removed.set(sheetIndex, { first: row, last: row });
         }
         const edited = !options?.dependenciesOnly && (queue.length > 0 || removed.size > 0 || options?.contentChanged);
-        let has_extra_seeds = edited && (on_edit.size > 0 || removed.size > 0 || !!options?.links?.length);
-        let reached_group = false;
 
+        if (edited && unknown_group) return clear_all();
         const name_queue: number[] = [];
         let name_cursor = 0;
         const visited = new Uint8Array(formula_sheets_array.length + (names?.count ?? 0));
@@ -936,12 +979,9 @@ export function compile_workbook_formula_graph(
             if (visited[ordinal]) return;
             visited[ordinal] = 1;
             if (ordinal >= formula_sheets_array.length) {
-                if (edited) has_extra_seeds = true;
                 name_queue.push(ordinal - formula_sheets_array.length);
                 return;
             }
-            if (grouped.has(ordinal)) reached_group = true;
-            if (edited && supplemental.has(ordinal)) has_extra_seeds = true;
             affected_size += 1;
             const sheet = formula_sheets_array[ordinal];
             const row = formula_rows_array[ordinal];
@@ -1029,7 +1069,45 @@ export function compile_workbook_formula_graph(
                     yield;
                 }
                 const cell = queue[exact_cursor];
-                visit_exact(sources[cell.sheetIndex], cell);
+                const sheet = cell.sheetIndex;
+                const source = sources[sheet];
+                visit_exact(source, cell);
+                const key = cell_number(cell.row, cell.column);
+                const growth = typed_spills.size && typed_spills.has(`${sheet}:${cell.row}:${cell.column}`)
+                    ? spill_origin(cell.row, cell.column) : dynamic[sheet].get(key);
+                // Keep small groups on the point fast path. Oversized
+                // rectangles and spills query one shared, consumable index.
+                const box = growth
+                    ? { ...growth, lastRow: MAX_ROW - 1, lastColumn: MAX_COLUMN - 1 }
+                    : !options?.followsGroupOutputs && outputs[sheet].get(key);
+                if (box && (source.exact.length || source.ranges.length)) {
+                    const area = (box.lastRow - box.firstRow + 1) * (box.lastColumn - box.firstColumn + 1);
+                    if (growth || area > remaining) {
+                        let readers = index.get(sheet);
+                        if (!readers) {
+                            // Bound rebuilds across additional verification walks in one Save.
+                            const leaves = source.exact.length / EXACT_STRIDE + source.ranges.length / RANGE_STRIDE;
+                            if ((output_budget.remaining -= 2 * leaves - 1) < 0) return clear_all();
+                            readers = new OutputReaders(source, output_budget);
+                            index.set(sheet, readers);
+                            yield* readers.build();
+                        }
+                        if (!(yield* readers.visit(box, enqueue_formula))) return clear_all();
+                    } else {
+                        remaining -= area;
+                        const state = source.ranges.length
+                            ? range_index_states[sheet] ??= source.rangeIndex.createState() : undefined;
+                        for (let row = box.firstRow; row <= box.lastRow; row++) {
+                            for (let column = box.firstColumn; column <= box.lastColumn; column++) {
+                                if (row === cell.row && column === cell.column) continue;
+                                visit_exact(source, { sheetIndex: sheet, row, column });
+                                if (state) source.rangeIndex.visit(row, column, consumed_ranges[sheet], state,
+                                    id => visit_range(source, id));
+                                if (++since_yield >= CELLS_PER_INVALIDATION_STEP) { since_yield = 0; yield; }
+                            }
+                        }
+                    }
+                }
                 const points = points_by_sheet.get(cell.sheetIndex) ?? [];
                 points.push(cell);
                 points_by_sheet.set(cell.sheetIndex, points);
@@ -1058,10 +1136,6 @@ export function compile_workbook_formula_graph(
             }
             wave_start = wave_end;
         }
-
-        // The graph only knows the anchor. A reader of any follower can
-        // change too, so clear the entire workbook without replacing results.
-        if (has_extra_seeds && reached_group && !options?.followsGroupOutputs) return { ...all_workbook_formula_cells_impact(all_cells), clearOnly: true };
 
         const empty: FormulaSheetImpact = {
             size: 0,
@@ -1197,6 +1271,7 @@ export function plan_workbook_formula_recalculation(
     const impact = impact_with_added_cells(dependency_impact, edited_formula_cells);
     return {
         sheetCount: sheets.length,
+        ...(sheets[0]?.formulaCache?.groupsCovered && !options.impact && !options.graph ? { includesGroups: true } : {}),
         ...(sheets[0]?.formulaCache?.names && !options.impact && !options.graph ? { includesDefinedNames: true } : {}),
         impact,
         formulaLimitExceeded: target_limit_exceeded

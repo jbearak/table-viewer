@@ -38,9 +38,14 @@ export function collect_formula_dependencies(
     sheet_index: number, sheet_names: readonly string[],
     ordinary: number[], three_d: number[], cache: FormulaCacheDependencies,
     names?: import('./xlsx-defined-names').DefinedNameCollector, sharedMaster?: string,
+    tables?: import('./xlsx-table-dependencies').TableDependencies,
 ): void {
     const scan: { needsRangeTokens?: boolean; resizeCalls?: number[]; boundCalls?: Set<number> } = {};
-    if (names?.collect(formula, sheet_index, row, column, scan, sharedMaster)) {
+    if (tables && (!names || (sharedMaster ?? formula).includes('['))) {
+        tables.collect(cache, sheet_index, row, column, formula, !!names, sharedMaster);
+    }
+    if (names?.collect(formula, sheet_index, row, column, scan, sharedMaster,
+        tables && (key => tables.unresolved(cache, sheet_index, row, column, key, names.unresolvedReaders)))) {
         names.unresolvedReaders?.push({ sheetIndex: sheet_index, row, column });
         mark_on_edit(cache.onEdit, row, column);
     }

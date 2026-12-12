@@ -166,15 +166,15 @@ describe('range operators in formula cache dependencies', () => {
             .toEqual([{ sheetIndex: 0, row: 0, column: 5 }]);
     });
 
-    it('clears all caches only when the supplemental range reaches a grouped output', () => {
+    it('propagates a supplemental range through a grouped output without clearing independent caches', () => {
         const sheet = collect('=SUM(A2 : A4)');
         sheet.formulaCache.outputs.push({ firstRow: 0, firstColumn: 5, lastRow: 1, lastColumn: 5 });
         const graph = compile_workbook_formula_graph([
-            { ...sheet, formulaCells: [0, 5, 0, 6] }, { formulaCells: [1, 0] },
+            { ...sheet, formulaCells: [0, 5, 0, 6] }, { formulaCells: [1, 0], formulaDependencies: [1, 0, 0, 1, 5, 1, 5] },
         ]);
         const impact = graph.invalidatedBy([{ sheetIndex: 0, row: 2, column: 0 }]);
-        expect(impact.clearOnly).toBe(true);
-        expect(impact.size).toBe(3);
+        expect(impact.forSheet(1).has(1, 0)).toBe(true);
+        expect(impact.size).toBe(2);
         expect(graph.invalidatedBy([{ sheetIndex: 0, row: 4, column: 0 }]).size).toBe(0);
     });
 

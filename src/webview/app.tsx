@@ -1,3 +1,4 @@
+import { spill_formula, table_owner } from '../xlsx-formula-cache';
 import { cell_key, parse_cell_key } from '../cell-key';
 import { perf_mark } from './perf-marks';
 import { transform_states_equal } from '../transform-state-equality';
@@ -3696,11 +3697,13 @@ export function App(): React.JSX.Element {
         || has_formula_moves
         || formula_calculation_edits.length > 0;
     const uses_source_roots = has_formula_work && prospective_formula_state === undefined;
-    const dependency_root_signature = uses_source_roots
-        ? formula_root_signature
-        : 'no-formula-work';
-    // Changing the text of an already-dirty cell keeps the same dependency
-    // roots, so the common typing path avoids retraversing the graph.
+    // Changing a dirty cell's text can turn it into a spill, but most
+    // keystrokes leave the dependency roots unchanged.
+    const spill_roots = useMemo(() => formula_roots.filter(edit => edit.writesFormula && spill_formula(edit.value))
+        .map(edit => ':' + edit.sheetIndex + ':' + edit.row + ':' + edit.column).join(''),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [formula_calculation_edit_signature, formula_graph_key]);
+    const dependency_root_signature = uses_source_roots ? formula_root_signature + spill_roots : 'no-formula-work';
     const dependency_formula_impact = useMemo(
         () => has_formula_moves
             ? all_workbook_formula_cells_impact(meta?.sheets ?? [])
@@ -3731,6 +3734,7 @@ export function App(): React.JSX.Element {
                     offset + STRUCTURED_REFERENCE_STRIDE - 1 < packed.length;
                     offset += STRUCTURED_REFERENCE_STRIDE
                 ) {
+                    if (table_owner(sheet.formulaCache, packed[offset], packed[offset + 1])) continue;
                     const target = {
                         sheetIndex,
                         row: packed[offset],

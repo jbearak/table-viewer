@@ -1,5 +1,7 @@
 import { defined_name_collector, type DefinedNameCollector } from './xlsx-defined-names';
-import { collect_formula_output, type FormulaCacheDependencies } from './xlsx-formula-cache';
+import type { FormulaCacheDependencies } from './xlsx-formula-cache';
+import { TableDependencies } from './xlsx-table-dependencies';
+import { collect_group, group_context, type GroupContext } from './xlsx-formula-groups';
 import { ZipPackage, ZipPackageError } from './zip-package';
 import {
     assert_safe_sheet_count,
@@ -771,7 +773,7 @@ function parse_worksheet_core(
     sheet_rels: Map<string, OoxmlRelationship>,
     sheet_index: number,
     sheet_names: readonly string[],
-    names?: DefinedNameCollector,
+    tables: TableDependencies, groups: GroupContext, names?: DefinedNameCollector,
 ): WorksheetWorking {
     // Rich-run resolution cache: one shared string may be referenced by many
     // cells, but binding (run inheritance) depends only on the cell font, so
@@ -828,6 +830,7 @@ function parse_worksheet_core(
     const formula_dependencies: number[] = [];
     const three_d_formula_dependencies: number[] = [];
     const formula_cache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
+    tables.register(sheet_index, xml, formula_cache);
     const structured_formula_names: string[] = [];
     const structured_formula_name_indices = new Map<string, number>();
     const packed_structured_formula_references: number[] = [];
@@ -978,7 +981,10 @@ function parse_worksheet_core(
                         effective_formula = `=${text}`;
                     }
                     if (type === 'shared') shared_text = translated_master ?? text;
-                    collect_formula_output(formula_cache, type, reference, row, col);
+                    collect_group(formula_cache, sheet_index, row, col, type, reference, effective_formula ?? '',
+                        get_tag_attr(xml, cell_span.start, cell_span.inner_start, 'cm'),
+                        t, v_bytes === null ? undefined : v_bytes.length > 64 ? 'cached' : utf8_text(v_bytes),
+                        key => get_tag_attr(xml, formula.start, formula.inner_start, key), groups);
                     if (type === 'dataTable') {
                         formula_is_data_table = true;
                         opaque_formula_cells.add(`${row}:${col}`);
@@ -1085,7 +1091,7 @@ function parse_worksheet_core(
                         else assert_safe_xlsx_formula_text(formula_text);
                         collect_formula_dependencies(
                             budget, formula_text, row, col, sheet_index, sheet_names,
-                            formula_dependencies, three_d_formula_dependencies, formula_cache, names, shared_text,
+                            formula_dependencies, three_d_formula_dependencies, formula_cache, names, shared_text, tables,
                         );
                         for (const reference of structured_formula_references(formula_text)) {
                             const source_sheet_index = reference.sheetName === undefined
@@ -1344,6 +1350,8 @@ function col_letter_to_index(letters: string): number {
  * both paths (mirrors `open_workbook` on the .xls side).
  */
 interface OpenedXlsxWorkbook {
+    tables: TableDependencies;
+    groups: GroupContext;
     names?: DefinedNameCollector;
     zip: ZipPackage;
     present_entries: ResolvedWorksheet[];
@@ -1391,7 +1399,9 @@ function open_xlsx_workbook(buffer: Uint8Array): OpenedXlsxWorkbook {
         ? defined_name_collector(workbook_bytes, sheet_entries.map(s => s.name),
             present_entries.map(s => s.entry.name))
         : undefined;
-    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names };
+    const groups = group_context(zip, workbook_bytes);
+    const tables = new TableDependencies(zip, present_entries);
+    return { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables };
 }
 
 /** Read and parse one worksheet's own `.rels` part (hyperlink targets live
@@ -1405,7 +1415,7 @@ function worksheet_rels(
 }
 
 export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookData; warnings: string[] }> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables } =
         open_xlsx_workbook(buffer);
 
     // Parse each worksheet
@@ -1433,7 +1443,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, tables, groups, names,
         );
         workings.push(working);
 
@@ -1468,8 +1478,13 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
 
     prune_optional_formula_dependencies(budget, workings.map(w => w.three_d_formula_dependencies),
         workings.map(w => w.formula_cache.onEdit));
+    tables.finish();
     for (const sheet of sheets) finish_formula_cache(budget, sheet);
-    if (names && sheets.length) (sheets[0].formulaCache ??= { onEdit: [], outputs: [] }).names = names.graph;
+    if (sheets.length) {
+        const first = sheets[0].formulaCache ??= { onEdit: [], outputs: [] };
+        first.groupsCovered = true;
+        if (names) first.names = names.graph;
+    }
     return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
 }
 
@@ -1482,7 +1497,8 @@ function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | Streami
         prune_optional_formula_dependencies(budget, [cache.ranges], [cache.onEdit]);
         if (!cache.ranges.length) delete cache.ranges;
     }
-    if (!cache.onEdit.length && !cache.outputs.length && !cache.ranges && !cache.superseded) delete sheet.formulaCache;
+    if (!cache.onEdit.length && !cache.outputs.length && !cache.ranges && !cache.superseded
+        && !cache.unknownOutput && !cache.dynamic && !cache.tables && !cache.tablesUnknown && !cache.tableOwners && !cache.groupInputs) delete sheet.formulaCache;
 }
 
 // --- Streaming API (direct-to-builder; no densified intermediate) ---
@@ -1493,7 +1509,7 @@ function finish_formula_cache(budget: WorkbookBudget, sheet: SheetData | Streami
  * directly, eliminating the transient 2x representation peak (Task A7).
  */
 export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<StreamingWorkbook> {
-    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names } =
+    const { zip, present_entries, sst, fonts, xfs, format_map, datemode, budget, names, groups, tables } =
         open_xlsx_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
@@ -1523,7 +1539,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
 
         const working = parse_worksheet_core(
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
-            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, names,
+            worksheet_rels(zip, sheet_path), sheet_index, sheet_names, tables, groups, names,
         );
         has_formatting ||= working_has_formatting([working]);
         three_d.push(working.three_d_formula_dependencies);
@@ -1547,7 +1563,12 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     }
 
     prune_optional_formula_dependencies(budget, three_d, on_edit);
+    tables.finish();
     for (const sheet of sheets) finish_formula_cache(budget, sheet);
-    if (names && sheets.length) (sheets[0].formulaCache ??= { onEdit: [], outputs: [] }).names = names.graph;
+    if (sheets.length) {
+        const first = sheets[0].formulaCache ??= { onEdit: [], outputs: [] };
+        first.groupsCovered = true;
+        if (names) first.names = names.graph;
+    }
     return { sheets, hasFormatting: has_formatting, warnings: [] };
 }

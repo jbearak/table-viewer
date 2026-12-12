@@ -167,8 +167,8 @@ it('does not substitute a stored follower or a cleared blank when calculating a 
     const edit = { sheetIndex: 0, row: 2, column: 0, value: '7', writesFormula: false };
     const src = await XlsxDataSource.create(raw);
     const plan = plan_workbook_formula_recalculation(src.meta().sheets, [edit]);
-    expect(plan.impact.clearOnly).toBe(true);
-    expect(plan.targets).toEqual([]);
+    expect(plan.targets).toHaveLength(5);
+    expect(plan.impact.forSheet(1).has(0, 1)).toBe(false);
     const viewer = await open_xlsx(raw);
     expect((await viewer.save([{ sheetIndex: 0, cells: { '2:0': { value: '7', base: '5' } } }])).success).toBe(true);
     for (const bytes of [viewer.file.bytes, save(raw, [{ sheetIndex: 0, edits: [{ row: 2, col: 0, value: '7' }] }])]) {
@@ -176,13 +176,14 @@ it('does not substitute a stored follower or a cleared blank when calculating a 
         for (const ref of ['D2', 'D3', 'D4', 'E3', 'F3', 'G3']) expect(stored(xml, ref)).not.toContain('<v>');
         expect(stored(xml, 'D2')).toContain('t="array" ref="D2:D4"');
         expect(stored(xml, 'H3')).toContain('<v>80</v>');
-        expect(sheet(bytes, 2)).not.toContain('<v>');
+        expect(stored(sheet(bytes, 2), 'A1')).not.toContain('<v>');
+        expect(stored(sheet(bytes, 2), 'B1')).toContain('<v>2</v>');
         const reopened = await XlsxDataSource.create(bytes);
         const targets = pending_workbook_formula_targets(reopened.meta().sheets);
-        expect(targets).toHaveLength(6);
+        expect(targets).toHaveLength(5);
         for (const source of [src, reopened]) {
             const results = calculate_workbook_formulas(source, { edits: source === src ? [edit] : [], targets });
-            expect(results.filter(r => r.value !== undefined)).toEqual([{ sheetIndex: 1, row: 0, column: 1, value: '2' }]);
+            expect(results.filter(r => r.value !== undefined)).toEqual([]);
         }
     }
 });

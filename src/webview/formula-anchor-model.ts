@@ -13,6 +13,7 @@
  * before.
  */
 
+import { spill_formula } from '../xlsx-formula-cache';
 import {
     anchor_worksheet,
     formula_anchor_context,
@@ -350,7 +351,8 @@ export function prospective_formula_request(inputs: ProspectiveFormulaInputs): P
         const column = prospective_column_of(worksheet, { kind: 'source', sourceColumn: edit.column });
         if (row === undefined || column === undefined) continue;
         edits.push({ ...edit, row, column });
-        graph_roots.push({ sheetIndex: edit.sheetIndex, row: edit.row, column: edit.column });
+        graph_roots.push(edit.writesFormula && spill_formula(edit.value) ? edit
+            : { sheetIndex: edit.sheetIndex, row: edit.row, column: edit.column });
         if (edit.writesFormula) target(edit.sheetIndex, row, column);
     }
     for (const edit of inputs.pending_edits) {
@@ -362,7 +364,8 @@ export function prospective_formula_request(inputs: ProspectiveFormulaInputs): P
         if (row === undefined || column === undefined) continue;
         // An appended row's prospective row is its band row, as the graph numbers it.
         if ((worksheet.rows.position_of(identity) ?? -1) >= worksheet.rows.fullCount) {
-            graph_roots.push({ sheetIndex: edit.sheetIndex, row, column });
+            graph_roots.push(edit.writesFormula && spill_formula(edit.value) ? { ...edit, row, column }
+                : { sheetIndex: edit.sheetIndex, row, column });
         }
         edits.push({
             sheetIndex: edit.sheetIndex,
@@ -439,7 +442,11 @@ export function layout_affected_formula_cells(
         cells.set(`${sheetIndex}:${row}:${column}`, { sheetIndex, row, column });
     };
     sheets.forEach((sheet, sheetIndex) => {
-        for (const dependencies of [sheet.formulaDependencies, sheet.formulaCache?.ranges]) {
+        if (changed(sheetIndex)) {
+            for (const group of sheet.formulaCache?.outputs ?? []) add(sheetIndex, group.firstRow, group.firstColumn);
+            for (const group of sheet.formulaCache?.dynamic ?? []) add(sheetIndex, group.firstRow, group.firstColumn);
+        }
+        for (const dependencies of [sheet.formulaDependencies, sheet.formulaCache?.ranges, sheet.formulaCache?.groupInputs]) {
             if (!dependencies) continue;
             for (let offset = 0; offset + 6 < dependencies.length; offset += 7) {
                 if (changed(dependencies[offset + 2])) add(sheetIndex, dependencies[offset], dependencies[offset + 1]);
