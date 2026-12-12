@@ -28,7 +28,7 @@
  *     flag would promote the placeholder to a real base.
  *
  * This module is pure: no React, no Glide, no host protocol. Comparison is
- * delegated to the existing semantic helpers (`editable_values_equal`,
+ * delegated to the existing semantic helpers (`cell_edits_equal`,
  * `hyperlinks_equal`) rather than reimplemented, so history agrees with the
  * save path about what "changed" means.
  */
@@ -40,14 +40,8 @@ import {
     type RichText,
     type RichTextRun,
 } from '../cell-content';
-import {
-    editable_values_equal,
-    plain_value,
-    rich_value,
-    type EditableCellValue,
-    type PendingFormulaReferenceBasis,
-    type RowIdentity,
-} from '../pending-changes';
+import { cell_edits_equal } from '../cell-edit-model';
+import type { PendingFormulaReferenceBasis, RowIdentity } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
 import {
     dirty_entry_value_dimension_present,
@@ -65,7 +59,7 @@ export type HistoryDirtyEntry = CsvDirtyEntry & { readonly base_pending?: boolea
 
 /**
  * One side of the value dimension. `runs` is present only when that side
- * carries styles, mirroring `CsvDirtyEntry`'s optional run fields so a plain
+ * carries styles or marks literal = text, mirroring `CsvDirtyEntry` so a plain
  * edit round-trips through history in its exact legacy shape.
  */
 export interface HistoryValue {
@@ -77,17 +71,11 @@ export function history_value(text: string, runs?: RichText): HistoryValue {
     return runs === undefined ? { text } : { text, runs };
 }
 
-function as_editable(value: HistoryValue): EditableCellValue {
-    return value.runs === undefined ? plain_value(value.text) : rich_value(value.runs);
-}
-
-/**
- * Semantic value equality, delegated to the save path's comparison so a
- * formatting-only difference (same text, different runs) reads as a real
- * change here too.
- */
 export function history_values_equal(left: HistoryValue, right: HistoryValue): boolean {
-    return editable_values_equal(as_editable(left), as_editable(right));
+    return cell_edits_equal(
+        { text: left.text, rich: left.runs },
+        { text: right.text, rich: right.runs },
+    );
 }
 
 // --- Overlay state ---

@@ -92,7 +92,7 @@ import {
     base_validation_save_rejection,
     validate_dirty_bases,
 } from './csv-base-validation';
-import { cell_edit_base } from './cell-edit-model';
+import { cell_edit_base, type EditSyntax } from './cell-edit-model';
 import { get_raw_cell_text } from './cell-display';
 import { cell_key, parse_cell_key } from './cell-key';
 import type { CellHyperlink, RichText, RichTextRun } from './cell-content';
@@ -1119,6 +1119,7 @@ function harvest_source_bases(
     src: DataSource,
     sheet_index: number,
     wanted_bases: Iterable<string>,
+    syntax: EditSyntax,
 ): {
     texts: Map<string, string>;
     rich: Map<string, RichText>;
@@ -1126,7 +1127,7 @@ function harvest_source_bases(
 } {
     const observed_bases = new Map<string, string>();
     // The same cells' *effective* rich content (runs, or the cell font as one
-    // run), present only where it carries styles — the exact derivation the
+    // run), present for styles or literal = text — the exact derivation the
     // webview used to record `baseRuns`, so text-equal bases whose formatting
     // drifted read as conflicts rather than being silently overwritten.
     const observed_rich = new Map<string, RichText>();
@@ -1162,11 +1163,9 @@ function harvest_source_bases(
             const cell = row[col];
             if (cell === undefined) continue;
             const cell_key = `${source_row}:${col}`;
-            observed_bases.set(cell_key, cell === null ? '' : cell_edit_base(cell).text);
-            if (cell !== null) {
-                const rich = cell_edit_base(cell).rich;
-                if (rich) observed_rich.set(cell_key, rich);
-            }
+            const base = cell === null ? undefined : cell_edit_base(cell, syntax);
+            observed_bases.set(cell_key, base?.text ?? '');
+            if (base?.rich) observed_rich.set(cell_key, base.rich);
             observed_links.set(cell_key, cell?.hyperlink ?? null);
         }
     };
@@ -1224,6 +1223,7 @@ export interface MaterializedReplayCell {
  */
 function materialize_replay_cells(
     src: DataSource,
+    syntax: EditSyntax,
     requested: readonly { readonly sheet_index: number; readonly source_row: number; readonly source_column: number }[],
 ): Map<string, MaterializedReplayCell> {
     const wanted_by_sheet = new Map<number, Set<string>>();
@@ -1235,7 +1235,7 @@ function materialize_replay_cells(
     }
     const observed = new Map<string, MaterializedReplayCell>();
     for (const [sheet_index, wanted] of wanted_by_sheet) {
-        const { texts, rich, links } = harvest_source_bases(src, sheet_index, wanted);
+        const { texts, rich, links } = harvest_source_bases(src, sheet_index, wanted, syntax);
         for (const key of wanted) {
             // `links` records every OBSERVED cell, `null` included, so its
             // membership — not the text's emptiness — is what separates a blank
@@ -1349,7 +1349,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             texts: observed_bases,
             rich: observed_rich,
             links: observed_links,
-        } = harvest_source_bases(src, sheet_index, wanted_bases);
+        } = harvest_source_bases(src, sheet_index, wanted_bases, 'markdown');
         const cell_edits: XlsxCellEdit[] = [];
         const sheet_meta = src.meta().sheets[sheet_index];
         if (!sheet_meta) throw new Error('Could not locate a worksheet to save.');
@@ -3250,6 +3250,7 @@ export function attach_viewer(
      * file. Every edit gate below reads this, never profile.editing directly.
      */
     const editing_supported = profile.editing && !compare_mode && !options.readOnly;
+    const edit_syntax = editing_supported && profile.edit_syntax ? profile.edit_syntax : 'plain';
     let compare_unavailable_warned = false;
     /**
      * The unfetched Git LFS object one of this panel's sides turned out to be,
@@ -7956,6 +7957,7 @@ export function attach_viewer(
             src,
             sheet_index,
             Object.keys(dirty_edits),
+            edit_syntax,
         );
 
         const validation = validate_dirty_bases(
@@ -17622,6 +17624,7 @@ export function attach_viewer(
         // thousands, and an undo keypress must not walk the source once each.
         const materialized = materialize_replay_cells(
             src,
+            edit_syntax,
             resolved_cells.map(({ input, sheetIndex }) => ({
                 sheet_index: sheetIndex,
                 source_row: input.sourceRow,
@@ -18040,6 +18043,7 @@ export function attach_viewer(
         // change how a source row is reached.
         const materialized = materialize_replay_cells(
             src,
+            edit_syntax,
             payload.cells.map((cell) => ({
                 sheet_index: cell.resolvedSheetIndex,
                 source_row: cell.sourceRow,

@@ -47,6 +47,17 @@ describe('cell_edit_text', () => {
         expect(cell_edit_text({ raw: '2*3' }, 'markdown')).toBe('2\\*3');
     });
 
+    it.each(['=', '=1+2', '=2*3*4', '\\=x', '\\\\=x'])('escapes a literal prefix in %j only in XLSX', (raw) => {
+        const opened = cell_edit_text({ raw }, 'markdown');
+        expect(opened).toBe('\\' + raw.replaceAll('*', '\\*'));
+        const parsed = parse_cell_edit(opened, 'markdown');
+        expect(parsed).toEqual(cell_edit_base({ raw }));
+        expect(parsed.text).toBe(raw);
+        expect(edit_display_text(parsed, 'markdown')).toBe(opened);
+        expect(cell_edit_text({ raw }, 'plain')).toBe(raw);
+        expect(parse_cell_edit(raw, 'plain')).toEqual({ text: raw });
+    });
+
     it('uses a formula as the edit text and conflict base', () => {
         const cell = { raw: '58.5', formula: '=E5*F5' };
         expect(cell_edit_text(cell, 'markdown')).toBe('=E5*F5');

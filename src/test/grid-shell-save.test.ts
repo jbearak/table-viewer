@@ -909,7 +909,7 @@ describe('GridShell CSV save', () => {
 
     it.each([
         ['formatted text', 'bold x', { runs: [{ text: 'bold', style: { bold: true } }, { text: ' x' }] }],
-        // Plain runs keep a formula-looking string text; a reload reads no runs.
+        // A reload restores the plain runs marking a formula-looking string as text.
         ['a literal formula-looking string', '=1+1', { runs: [{ text: '=1+1' }] }],
     ] as [string, string, RichText][])('clears a saved cell holding %s observed before its success terminal', async (_kind, value, runs) => {
         // The loaded page still shows the cell as it was before the save, so
@@ -2119,7 +2119,8 @@ describe('GridShell edit order and move provenance', () => {
     });
 
     it('orders an explicit same-formula paste after a move but ignores an unchanged edit close', async () => {
-        grid_mock.text_for_source_row = () => ['source', 'destination', '=A1'];
+        grid_mock.text_for_source_row = () => ['source', 'destination', 'source'];
+        grid_mock.formula_for_source_cell = (row, col) => row === 0 && col === 2 ? '=A1' : undefined;
         const store = create_edit_session_store({ session_id: 'session-1' });
         await render_grid({
             visible_to_source: [0, 1, 2],
