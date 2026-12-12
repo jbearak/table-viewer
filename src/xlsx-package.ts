@@ -1809,6 +1809,16 @@ export function write_xlsx_workbook_cell_edits(
                 ? workbook_sheets[Number(name.localSheetId)]?.name
                 : undefined;
             const scope = local === undefined ? -1 : find_sheet_index(sheet_names, local);
+            const stranded_name = (): never => {
+                throw new Error(
+                    `Can't save this cut: the defined name "${name.name}" refers to cells it moves through a relative `
+                    + 'reference or a spelling Table Viewer can\'t move. Undo the cut, or move the cells in Excel.',
+                );
+            };
+            if (!name.rewritable) {
+                if (retarget_formula(name.text, scope) !== name.text) stranded_name();
+                return name.text;
+            }
             const next = retarget_moved_metadata_formula(name.text, scope, metadata_moves(), 'absolute', {
                 onStranded: () => {
                     throw new Error(
@@ -2057,6 +2067,15 @@ export function write_xlsx_workbook_cell_edits(
                 const list = read_by.get(identifier) ?? [];
                 list.push(key);
                 read_by.set(identifier, list);
+            }
+        }
+        // A name using `INDIRECT` may read any name, so it reads a changed one.
+        for (const [identifier, keys] of read_by) {
+            if (identifier !== 'indirect') continue;
+            for (const key of keys) {
+                if (reading.has(key)) continue;
+                reading.add(key);
+                changed_names.add(key);
             }
         }
         for (const queue = [...changed_names]; queue.length > 0;) {

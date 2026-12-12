@@ -825,6 +825,11 @@ describe('retarget_moved_metadata_formula', () => {
         expect(retarget_moved_a1_formula('=SUM(S!$F$1 : $F$2)', 1, sheets, f1_f2)).toBe('=SUM(S!$H$8 : $H$9)');
         expect(retarget_moved_a1_formula('=SUM(S!$F$1:S!$F$2)+F1', 0, sheets, f1_f2)).toBe('=SUM(S!$H$8:S!$H$9)+H8');
         expect(retarget_moved_a1_formula('=SUM(S!$F$1 : $F$2)', 1, sheets, [move([0, 5], [7, 7])])).toBe('=SUM(S!$F$1 : $F$2)');
+        // A 3D reference whose sheets are named like cells never moves.
+        const like_cells = ['S1', 'S2', 'S3'];
+        const s1_s3 = [move([0, 18], [7, 7]), move([1, 18], [8, 7]), move([2, 18], [9, 7])].map((cut) => ({ ...cut, sheetIndex: 0 }));
+        expect(retarget_moved_a1_formula('=SUM(S1:S3!A1)', 0, like_cells, s1_s3)).toBe('=SUM(S1:S3!A1)');
+        expect(retarget_moved_a1_formula('=SUM(S1:S3)', 0, like_cells, s1_s3)).toBe('=SUM(H8:H10)');
         // Past a structured reference, a cell reference still moves.
         for (const [text, moved] of [['=Table1[a]+A1', '=Table1[a]+H8'], ["=T[[#This Row],[x ']y]]+A1", "=T[[#This Row],[x ']y]]+H8"]]) {
             expect(retarget_moved_a1_formula(text, 0, sheets, [move([0, 0], [7, 7])]), text).toBe(moved);

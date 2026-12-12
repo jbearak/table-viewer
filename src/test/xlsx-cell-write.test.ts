@@ -2534,7 +2534,7 @@ describe('write_xlsx_cell_edits', () => {
             '<definedName name="There" localSheetId="1">$A$1</definedName>',
             '<definedName name="Constant">0.25</definedName>',
             '<definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">People!$A$1:$A$1</definedName>',
-            '<definedName name="Odd">People!$A$1<x/></definedName>',
+            '<definedName name="Odd">People!$B$2<x/></definedName>',
             '<definedName name="Book">[1]People!$A$1</definedName>',
         ]) {
             expect(saved_names(names), names).toBe(`<definedNames>${names}</definedNames>`);
@@ -2548,6 +2548,10 @@ describe('write_xlsx_cell_edits', () => {
             expect(() => write_xlsx_workbook_cell_edits(with_names(names), cut), names)
                 .toThrow(/defined name ".*" refers to cells it moves through a relative reference/);
         }
+        // A name holding markup can't be rewritten, so one the cut would
+        // change is refused, as before.
+        expect(() => write_xlsx_workbook_cell_edits(with_names('<definedName name="Odd">People!$A$1<x/></definedName>'), cut))
+            .toThrow(/defined name "Odd" refers to cells it moves/);
         // With no name moved, the workbook part is byte-for-byte as stored.
         const untouched = with_names('<definedName name="Other">Inventory!$A$1</definedName>');
         expect(part(write_xlsx_workbook_cell_edits(untouched, cut), '/xl/workbook.xml'))
@@ -2562,6 +2566,43 @@ describe('write_xlsx_cell_edits', () => {
                 { row: 99_999, col: 9_999, value: 'Name', movedFrom: { row: 0, col: 0 } },
             ],
         }])).toThrow(/defined name "Long" longer than Excel allows/);
+    });
+
+    it('moves a range in a cell formula whole, however it is spelled, or not at all', () => {
+        const raw = patched_basic([[
+            '/xl/worksheets/sheet1.xml',
+            '<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>',
+            '<c r="B2"><v>30</v></c><c r="C2" t="b"><v>1</v></c>'
+                + '<c r="F2"><f>SUM(B2:B3)</f><v>55</v></c>'
+                + '<c r="G2"><f>SUM(B2 : B3)</f><v>55</v></c>'
+                + '<c r="H2"><f>SUM(People!B2:People!B3)</f><v>55</v></c>',
+        ]]);
+        const sheet = (edits: Parameters<typeof write_xlsx_workbook_cell_edits>[1]) =>
+            part(write_xlsx_workbook_cell_edits(raw, edits), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        // B2:B3 cut to J2:J3: every spelling follows.
+        const whole = sheet([{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 2, col: 1, value: '' },
+                { row: 1, col: 9, value: '30', movedFrom: { row: 1, col: 1 } },
+                { row: 2, col: 9, value: '25', movedFrom: { row: 2, col: 1 } },
+            ],
+        }]);
+        expect(whole).toContain('<f>SUM(J2:J3)</f>');
+        expect(whole).toContain('<f>SUM(J2 : J3)</f>');
+        expect(whole).toContain('<f>SUM(People!J2:People!J3)</f>');
+        // Only B2 cut: no spelling widens or keeps half of the range.
+        const half = sheet([{
+            sheetIndex: 0,
+            edits: [
+                { row: 1, col: 1, value: '' },
+                { row: 1, col: 9, value: '30', movedFrom: { row: 1, col: 1 } },
+            ],
+        }]);
+        expect(half).toContain('<f>SUM(B2:B3)</f>');
+        expect(half).toContain('<f>SUM(B2 : B3)</f>');
+        expect(half).toContain('<f>SUM(People!B2:People!B3)</f>');
     });
 
     it('moves a name through chained cuts and keeps the part\'s byte-order mark', () => {
@@ -3154,6 +3195,17 @@ describe('write_xlsx_cell_edits', () => {
             '<x:calculatedColumnFormula xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">1</x:calculatedColumnFormula>'
             + '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Fallback>'
             + '<totalsRowFormula>$F$1</totalsRowFormula></mc:Fallback></mc:AlternateContent>',
+        ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
+        // Twice-nested branches can't hide one, nor can markup inside a
+        // formula in the usual place.
+        const mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"';
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            `<mc:AlternateContent ${mc}><mc:Fallback><mc:AlternateContent><mc:Fallback>`
+            + '<calculatedColumnFormula>$F$1</calculatedColumnFormula>'
+            + '</mc:Fallback></mc:AlternateContent></mc:Fallback></mc:AlternateContent>',
+        ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
+        expect(() => write_xlsx_workbook_cell_edits(tabled(
+            '<calculatedColumnFormula>$F$1<x/></calculatedColumnFormula>',
         ), cut({ row: 0, col: 5 }, ''))).toThrow(/can't read where the table keeps it/);
         // A formula kept where the rewrite doesn't read it still refuses.
         expect(() => write_xlsx_workbook_cell_edits(tabled(

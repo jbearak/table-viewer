@@ -1555,11 +1555,16 @@ export function element_formula_text(xml: Uint8Array, element: Span): string | u
  * Rewrite the workbook's defined names, as `workbook_defined_names` reads
  * them, through `rewrite`. Returns the new part, with every byte outside a
  * changed name's content as stored, or undefined when no name changed. A
- * name with an element inside is left alone.
+ * name with an element inside is left alone (`rewritable` false).
  */
 export function rewrite_workbook_defined_names(
     raw: Uint8Array,
-    rewrite: (name: { readonly name: string; readonly text: string; readonly localSheetId: string | null }) => string,
+    rewrite: (name: {
+        readonly name: string;
+        readonly text: string;
+        readonly localSheetId: string | null;
+        readonly rewritable: boolean;
+    }) => string,
 ): Uint8Array | undefined {
     const root = find_first_element_by_local_name(raw, 'workbook');
     const section = root === null
@@ -1571,9 +1576,13 @@ export function rewrite_workbook_defined_names(
         const open = opening_tag_text(raw, child.element);
         const name = get_attr(open, 'name');
         if (name === null || child.element.inner_start === child.element.end) continue;
-        const text = element_formula_text(raw, child.element);
-        if (text === undefined || text === '') continue;
-        const next = rewrite({ name, text, localSheetId: get_attr(open, 'localSheetId') });
+        const content = element_formula_text(raw, child.element);
+        // A name holding an element can't be rewritten; `rewrite` sees its
+        // character data, to refuse if the cut would have changed it.
+        const text = content ?? xml_character_data(raw, child.element.inner_start, child.element.inner_end);
+        if (text === '') continue;
+        const next = rewrite({ name, text, localSheetId: get_attr(open, 'localSheetId'), rewritable: content !== undefined });
+        if (content === undefined) continue;
         if (next === text) continue;
         splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
     }
@@ -1594,29 +1603,36 @@ export function rewrite_excel_table_formulas(
     const root = find_first_element_by_local_name(raw, 'table');
     if (root === null) return { bytes: undefined, skipped: [] };
     const splices: { start: number; end: number; text: string }[] = [];
-    const skipped: string[] = [];
-    // One walk over every element, without recursion: a formula element
-    // counts as a column's only where the schema puts it.
-    const stack: { element: Span; path: string }[] = [{ element: root.element, path: 'table' }];
-    while (stack.length > 0) {
-        const { element, path } = stack.pop()!;
-        for (const child of direct_child_elements(raw, element)) {
-            const local = local_name(child.name);
-            if (local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula') {
-                stack.push({ element: child.element, path: `${path}/${local}` });
-                continue;
+    const handled = new Set<number>();
+    // Down the one path the schema allows, each level scanned once.
+    for (const columns of direct_child_elements(raw, root.element)) {
+        if (local_name(columns.name) !== 'tableColumns') continue;
+        for (const column of children_named(raw, columns.element, 'tableColumn')) {
+            for (const child of direct_child_elements(raw, column.element)) {
+                const local = local_name(child.name);
+                if (local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula') continue;
+                const text = element_formula_text(raw, child.element);
+                if (text === undefined) continue;
+                handled.add(child.element.start);
+                if (text.trim() === '') continue;
+                const next = rewrite(local === 'calculatedColumnFormula' ? 'calculated' : 'totals', text);
+                if (next === text) continue;
+                splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
             }
-            const text = element_formula_text(raw, child.element);
-            if (path !== 'table/tableColumns/tableColumn' || text === undefined) {
-                if (text !== undefined && text.trim() !== '') skipped.push(text);
-                else if (text === undefined) skipped.push(xml_character_data(raw, child.element.inner_start, child.element.inner_end));
-                continue;
-            }
-            if (text.trim() === '') continue;
-            const next = rewrite(local === 'calculatedColumnFormula' ? 'calculated' : 'totals', text);
-            if (next === text) continue;
-            splices.push({ start: child.element.inner_start, end: child.element.inner_end, text: encode_xml(next) });
         }
+    }
+    // Every other live formula element, wherever it sits (a compatibility
+    // branch, say), found by a flat scan that no nesting can misdirect.
+    const skipped: string[] = [];
+    const ranges = ignorable_ranges(raw, 0, raw.length);
+    for (const tag of start_tags(raw, 0, raw.length, ranges)) {
+        if (handled.has(tag.start)) continue;
+        const name = utf8_text(raw, tag.start + 1, tag.nameEnd);
+        const local = local_name(name);
+        if ((local !== 'calculatedColumnFormula' && local !== 'totalsRowFormula')
+            || is_self_closing(raw, tag.start, tag.tagEnd)) continue;
+        const close = end_tag_after(raw, name, tag.tagEnd + 1, ranges, raw.length);
+        skipped.push(xml_character_data(raw, tag.tagEnd + 1, close === null ? raw.length : close[0]));
     }
     return { bytes: splices.length === 0 ? undefined : apply_utf8_splices(raw, splices), skipped };
 }

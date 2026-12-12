@@ -1674,6 +1674,22 @@ function shifted_reference_text(
     return out + formula.slice(written, token.end);
 }
 
+let lexed_ranges_cache: { formula: string; ranges: ReadonlyMap<number, FormulaReferenceToken | number> } | undefined;
+/**
+ * A formula's range tokens by start, and the end of each 3D reference by
+ * its start. A formula is retargeted once per gesture and is usually
+ * unchanged by most of them, so the last one lexed is kept.
+ */
+function lexed_ranges(formula: string): ReadonlyMap<number, FormulaReferenceToken | number> {
+    if (lexed_ranges_cache?.formula === formula) return lexed_ranges_cache.ranges;
+    const lex = formula_reference_tokens(formula);
+    const ranges = new Map<number, FormulaReferenceToken | number>();
+    for (const token of lex.references) if (token.kind !== 'cell') ranges.set(token.start, token);
+    for (const issue of lex.issues) if (issue.kind === 'threeDimensional') ranges.set(issue.start, issue.end);
+    lexed_ranges_cache = { formula, ranges };
+    return ranges;
+}
+
 function retarget_moved_a1_formula_with_map(
     formula: string,
     formula_sheet_index: number,
@@ -1684,16 +1700,19 @@ function retarget_moved_a1_formula_with_map(
     // A range is one reference however it is spelled (`A1:A3`, `A1 : A3`,
     // `S!A1:S!A3`): it moves only when its whole area moved, and then both
     // corners move together, never just the one the scan below would see.
-    const ranges = formula.includes(':')
-        ? new Map(formula_reference_tokens(formula).references
-            .filter((token) => token.kind !== 'cell')
-            .map((token) => [token.start, token]))
-        : undefined;
+    // A 3D reference (`S1:S3!A1`) spans worksheets and never follows a cut,
+    // so it is copied whole too: its sheet names can look like cells.
+    const ranges = formula.includes(':') ? lexed_ranges(formula) : undefined;
     let out = '';
     let index = 0;
     while (index < formula.length) {
         const char = formula[index];
         const range = ranges?.get(index);
+        if (typeof range === 'number') {
+            out += formula.slice(index, range);
+            index = range;
+            continue;
+        }
         if (range !== undefined) {
             const sheet_index = range.sheetName === undefined
                 ? formula_sheet_index
