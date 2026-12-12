@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { get_attr, remove_attr, replace_attr_value } from '../ooxml-xml';
+import { decode_xml, get_attr, remove_attr, replace_attr_value } from '../ooxml-xml';
 import {
     find_first_element,
     ignorable_end,
@@ -7,7 +7,22 @@ import {
     index_of_bytes,
     scan_cells,
     scan_rows,
+    xml_character_data,
 } from '../ooxml-worksheet-scan';
+
+describe('decode_xml', () => {
+    it('expands each reference once, including ampersands written as numbers', () => {
+        expect(decode_xml('R&#38;amp;D &#x26;amp; &amp;#60; &#38;lt;')).toBe('R&amp;D &amp; &#60; &lt;');
+        expect(get_attr('<c x="R&#38;amp;D"/>', 'x')).toBe('R&amp;D');
+        expect(decode_xml('&lt;&gt;&quot;&apos;&amp;&#65;&#x1f603;&#x110000;&other;'))
+            .toBe('<>"\'&A😃&#x110000;&other;');
+    });
+
+    it('normalizes line ends before expanding references and leaves CDATA literal', () => {
+        const xml = Buffer.from('R&#38;amp;D\r\n&#13;<![CDATA[&amp;\r]]>');
+        expect(xml_character_data(xml, 0, xml.length)).toBe('R&amp;D\n\r&amp;\n');
+    });
+});
 
 describe('get_attr', () => {
     it('reads a double-quoted attribute', () => {

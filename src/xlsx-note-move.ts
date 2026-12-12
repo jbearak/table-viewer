@@ -47,7 +47,12 @@ const EMPTY_SCOPE: ReadonlyMap<string, string> = new Map();
 
 interface TreeOptions {
     /** Count live records, including those hidden inside unsupported wrappers. */
-    readonly records?: { readonly name: string; readonly matches?: (tag: string) => boolean; count: number };
+    readonly records?: {
+        readonly name: string;
+        readonly namespaces: ReadonlySet<string>;
+        readonly matches?: (tag: string) => boolean;
+        count: number;
+    };
     /**
      * Whether an element within `max_depth` becomes a node (its descendants
      * then have no parent node and are dropped too). `tag` decodes its
@@ -85,6 +90,7 @@ function shallow_tree(xml: Uint8Array, max_depth: number, options: TreeOptions =
     let root: Node | undefined;
     let position = 0;
     let range = 0;
+    let extension_depth = 0;
     while (position < xml.length) {
         const at = index_of_bytes(xml, '<', position);
         if (at === -1) break;
@@ -108,6 +114,7 @@ function shallow_tree(xml: Uint8Array, max_depth: number, options: TreeOptions =
             }
             const frame = stack.pop();
             if (frame === undefined || frame.name !== name) return undefined;
+            if (stack.length < extension_depth) extension_depth = 0;
             unbind(frame.prefixes);
             if (frame.node !== undefined) frame.node.inner_end = at;
             position = tag_end + 1;
@@ -120,15 +127,13 @@ function shallow_tree(xml: Uint8Array, max_depth: number, options: TreeOptions =
         position = tag_end + 1;
         const name = utf8_text(xml, at + 1, name_end);
         const records = options.records;
-        if (records && name.slice(name.lastIndexOf(':') + 1) === records.name
-            && (!records.matches || records.matches(utf8_text(xml, at, tag_end + 1)))) {
-            if (++records.count > MAX_WORKSHEET_NOTES) return undefined;
-        }
         const self_closing = is_self_closing(xml, at, tag_end);
         const depth = stack.length + 1;
         const prefixes: string[] = [];
         let node: Node | undefined;
-        if (depth <= max_depth) {
+        // Track bindings even below the retained tree to detect live records
+        // inside wrappers. Extension payloads can contain arbitrary markup.
+        if (!extension_depth && (depth <= max_depth || records)) {
             const tag = utf8_text(xml, at, tag_end + 1);
             for (const [prefix, uri] of namespace_declarations(tag)) {
                 const uris = bindings.get(prefix) ?? [];
@@ -140,9 +145,15 @@ function shallow_tree(xml: Uint8Array, max_depth: number, options: TreeOptions =
             const uris = bindings.get(colon === -1 ? '' : name.slice(0, colon));
             const local = colon === -1 ? name : name.slice(colon + 1);
             const namespace = uris === undefined || uris.length === 0 ? '' : uris[uris.length - 1];
+            if (records?.namespaces.has(namespace)) {
+                if (local === 'extLst' && !self_closing) extension_depth = depth;
+                if (local === records.name && (!records.matches || records.matches(tag))) {
+                    if (++records.count > MAX_WORKSHEET_NOTES) return undefined;
+                }
+            }
             const parent = stack.length === 0 ? undefined : stack[stack.length - 1].node;
             const reachable = stack.length === 0 || parent !== undefined;
-            if (reachable && (options.keep?.(local, namespace, depth, parent, () => tag) ?? true)) {
+            if (depth <= max_depth && reachable && (options.keep?.(local, namespace, depth, parent, () => tag) ?? true)) {
                 node = {
                     local,
                     namespace,
@@ -227,7 +238,7 @@ function ref_span(node: Node, tag: string): RefSpan | undefined {
 /** MS-XLSX 2.3.7.3 ties a placeholder to a root by its author's tc= marker.
  * The banner is optional, and even a matching uid or cell isn't sufficient. */
 export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
-    const records = { name: 'comment', count: 0 };
+    const records = { name: 'comment', namespaces: SPREADSHEETML, count: 0 };
     const root = shallow_tree(xml, 4, {
         records,
         keep: (_, __, depth, parent) => depth < 4 || parent?.local === 'author',
@@ -267,7 +278,7 @@ export function scan_comment_refs(xml: Uint8Array): CommentRef[] | undefined {
 /** Keep identity even for a record with no usable ref. It can still be a
  * duplicate id, or a reply that would be stranded by moving its parent. */
 export function scan_threaded_comments(xml: Uint8Array): ThreadedComment[] | undefined {
-    const records = { name: 'threadedComment', count: 0 };
+    const records = { name: 'threadedComment', namespaces: new Set([THREADED_COMMENTS]), count: 0 };
     const root = shallow_tree(xml, 2, { records });
     if (root?.local !== 'ThreadedComments' || root.namespace !== THREADED_COMMENTS) return undefined;
     const out: ThreadedComment[] = [];
@@ -383,6 +394,7 @@ export interface VmlNote {
 export function scan_vml_notes(xml: Uint8Array, require_complete = false): VmlNote[] | undefined {
     const records = {
         name: 'ClientData',
+        namespaces: new Set([EXCEL_VML]),
         count: 0,
         matches: (tag: string) => get_attr(tag, 'ObjectType') === 'Note',
     };
@@ -958,28 +970,31 @@ export function replay_shape_style(
     const horizontal = steps.flatMap(({ dx }) => dx ? [dx] : []);
     const vertical = steps.flatMap(({ dy }) => dy ? [dy] : []);
     if (style.includes('&') && (horizontal.length || vertical.length)) return undefined;
-    let readable = true;
-    const moved = style.replace(/(^|;)(\s*)(margin-left|margin-top)(\s*:\s*)([^;]*)/gi, (
-        match, lead: string, space: string, name: string, colon: string, value: string,
-    ) => {
-        const shifts = name.toLowerCase() === 'margin-left' ? horizontal : vertical;
-        if (!shifts.length) return match;
+    // Only the last declaration on each axis takes effect. Keep earlier
+    // declarations verbatim, even when the shape moves through many cells.
+    const margins = new Map<string, { start: number; value: string }>();
+    for (const match of style.matchAll(/(?:^|;)\s*(margin-left|margin-top)\s*:\s*([^;]*)/gi)) {
+        const value = match[2];
+        margins.set(match[1].toLowerCase(), { start: match.index + match[0].length - value.length, value });
+    }
+    let moved = style;
+    for (const [name, { start, value }] of [...margins].sort((a, b) => b[1].start - a[1].start)) {
+        const shifts = name === 'margin-left' ? horizontal : vertical;
+        if (!shifts.length) continue;
         const parsed = /^(-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(\s*)([a-z]*)(\s*)$/i.exec(value);
         const unit = parsed === null ? undefined : UNIT_PER_PIXEL.get((parsed[3] || (Number(parsed[1]) === 0 ? 'px' : '')).toLowerCase());
-        if (parsed === null || unit === undefined) {
-            readable = false;
-            return match;
-        }
+        if (parsed === null || unit === undefined) return undefined;
         let next = Number(parsed[1]);
         for (const pixels of shifts) {
             next = Number(Math.max(Math.min(0, next), next + pixels * unit).toFixed(15));
-            if (!Number.isFinite(next)) readable = false;
+            if (!Number.isFinite(next)) return undefined;
         }
         // Fifteen decimals (a double's precision), never an exponent.
         const digits = next.toFixed(15).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '').replace(/^-0$/, '0');
-        return `${lead}${space}${name}${colon}${digits}${parsed[2]}${parsed[3] || 'px'}${parsed[4]}`;
-    });
-    return readable ? moved : undefined;
+        const replacement = `${digits}${parsed[2]}${parsed[3] || 'px'}${parsed[4]}`;
+        moved = moved.slice(0, start) + replacement + moved.slice(start + value.length);
+    }
+    return moved;
 }
 
 /** `values` written back into an `Anchor`'s text, keeping its separators. */

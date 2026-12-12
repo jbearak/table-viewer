@@ -270,7 +270,7 @@ describe('cut cells with threaded comments', () => {
         ]) {
             const zip = fixture();
             patch(zip, THREADS, from, to);
-            expect(() => save(zip)).toThrow(/ambiguous ids, parents or refs/);
+            expect(() => save(zip)).toThrow(from.startsWith('ref=') ? /unreadable ref/ : /ambiguous ids, parents or refs/);
             expect(text(save(zip, cut(g7)), THREADS)).toContain("ref='C10'");
         }
         const duplicate = fixture();
@@ -339,7 +339,159 @@ describe('cut cells with threaded comments', () => {
             .join('<!-- <tc:threadedComment ref="Z1"/> -->');
         zip.replace(THREADS, Buffer.from(records(content)));
         const saved = save(zip, ids.flatMap((_, i) => cut([i, 10], [i, 11])));
-        expect(text(saved, THREADS).match(/ref='L\d+'/g)).toHaveLength(2 * count);
-        expect(text(saved, THREADS).match(/ref='L3000'/g)).toHaveLength(2);
+        const expected = ids.map((id, i) => message(guid(i + count + 100), `L${i + 1}`, id))
+            .concat(ids.map((id, i) => message(id, `L${i + 1}`)))
+            .join('<!-- <tc:threadedComment ref="Z1"/> -->');
+        expect(text(saved, THREADS)).toBe(records(expected));
+    });
+
+    it('moves a thread while preserving an opaque extension whose local name matches a record', () => {
+        const zip = fixture();
+        const payload = '<tc:extLst><x:ext xmlns:x="' + MAIN + '" uri="urn:test">'
+            + '<add:threadedComment xmlns:add="urn:test">opaque</add:threadedComment><tc:threadedComment/></x:ext></tc:extLst>';
+        patch(zip, THREADS, '</tc:threadedComment>', payload + '</tc:threadedComment>');
+        const saved = save(zip);
+        expect(text(saved, THREADS)).toBe(text(zip, THREADS).replaceAll("ref='B2'", "ref='C10'"));
+    });
+
+    it('moves a proven secondary with a schema-optional missing ref on its original thread', () => {
+        const zip = fixture();
+        copy_to_d5(zip);
+        patch(zip, THREADS, " ref='B2'", '');
+        expect(() => save(zip)).toThrow(/ref/);
+        const saved = save(zip, cut([4, 3], [0, 1]));
+        expect(text(saved, COMMENTS)).toContain('ref="B1" authorId="1"');
+        expect(text(saved, THREADS)).toBe(text(zip, THREADS));
+    });
+
+    it('does not mistake different percent-encoded non-ASCII part names for aliases', () => {
+        const zip = fixture();
+        const upper = '/xl/threadedComments/%C3%89.xml';
+        const lower = '/xl/threadedComments/%C3%A9.xml';
+        zip.add(upper, zip.read(THREADS)!);
+        zip.remove(THREADS);
+        patch(zip, RELS, THREADS, upper);
+        patch(zip, TYPES, THREADS, upper);
+        const id = guid(8);
+        const secondComments = '/xl/comments2.xml';
+        other_sheet(zip, link(MS + '/threadedComment', lower)
+            + link('http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments', secondComments, 'rId100'));
+        zip.add(lower, Buffer.from(records(message(id, 'E9'))));
+        zip.add(secondComments, Buffer.from('<comments xmlns="' + MAIN + '"><authors><author>tc=' + id
+            + '</author></authors><commentList><comment ref="E9" authorId="0"><text><t>Copy</t></text>'
+            + '</comment></commentList></comments>'));
+        patch(zip, TYPES, '</Types>',
+            '<Override PartName="' + lower + '" ContentType="application/vnd.ms-excel.threadedcomments+xml"/>'
+            + '<Override PartName="' + secondComments + '" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/></Types>');
+        const saved = save(zip);
+        expect(text(saved, upper)).toContain("ref='C10'");
+        expect(text(saved, lower)).toBe(text(zip, lower));
+    });
+
+    it('checks a stray VML box on the intermediate landing just like a separate save', () => {
+        const zip = fixture();
+        patch(zip, VML, '<x:Row>4</x:Row><x:Column>3', '<x:Row>9</x:Row><x:Column>2');
+        expect(() => save(zip)).toThrow(/would land on C10.*note box/);
+        const edits: XlsxCellEdit[] = [
+            cut()[0],
+            { row: 9, col: 2, value: '', valueEditOrder: 2, movedFrom: { row: 1, col: 1, order: 1 } },
+            { row: 9, col: 3, value: 'hello', valueEditOrder: 2, movedFrom: { row: 9, col: 2, order: 2 } },
+        ];
+        expect(() => save(zip, edits)).toThrow(/would land on C10.*note box/);
+        edits[2] = { ...edits[2], row: 1, col: 1 };
+        expect(() => save(zip, edits)).toThrow(/would land on C10.*note box/);
+    });
+
+    it('updates only the effective margin per axis, once per hop', () => {
+        const zip = fixture();
+        const declarations = 100;
+        const hops = 100;
+        patch(zip, VML, 'margin-top:7.5pt;', 'margin-top:1px;'.repeat(declarations));
+        const edits: XlsxCellEdit[] = [{ row: 1, col: 1, value: '' }];
+        for (let order = 1; order <= hops; order++) {
+            edits.push({
+                row: order + 1,
+                col: 1,
+                value: order === hops ? 'hello' : '',
+                valueEditOrder: order + 1,
+                movedFrom: { row: order, col: 1, order },
+            });
+        }
+
+        const original = Number.prototype.toFixed;
+        let calls = 0;
+        Number.prototype.toFixed = function (digits) {
+            if (digits === 15) calls++;
+            return original.call(this, digits);
+        };
+        try {
+            const saved = save(zip, edits);
+            expect(text(saved, THREADS)).toContain("ref='B102'");
+            expect(text(saved, VML)).toContain('margin-top:1px;'.repeat(declarations - 1) + 'margin-top:2034px;');
+        } finally {
+            Number.prototype.toFixed = original;
+        }
+        expect(calls).toBeLessThanOrEqual(hops + 1);
+    });
+
+    it('ignores foreign records while detecting a live record hidden under a wrapper', () => {
+        const zip = fixture();
+        patch(zip, COMMENTS, '</comments>', '<extLst><ext uri="vendor"><comment xmlns="urn:vendor"/></ext></extLst></comments>');
+        patch(zip, THREADS, '</tc:ThreadedComments>',
+            '<wrapper xmlns:tc="urn:vendor"><tc:threadedComment/></wrapper></tc:ThreadedComments>');
+        expect(text(save(zip), THREADS)).toBe(text(zip, THREADS).replaceAll("ref='B2'", "ref='C10'"));
+        patch(zip, THREADS, '</tc:ThreadedComments>',
+            `<wrapper><nested>${message(guid(50), 'B2', root)}</nested></wrapper></tc:ThreadedComments>`);
+        expect(() => save(zip)).toThrow(/could not read/);
+    });
+
+    it('isolates an unmatched thread without a ref from unrelated cuts', () => {
+        const zip = fixture();
+        patch(zip, THREADS, '</tc:ThreadedComments>',
+            message(guid(50), 'A3').replace(" ref='A3'", '') + '</tc:ThreadedComments>');
+        expect(text(save(zip, cut([2, 2])), THREADS)).toBe(text(zip, THREADS));
+        expect(text(save(zip, cut(a1)), THREADS)).toBe(text(zip, THREADS));
+        expect(text(save(zip), THREADS)).toBe(text(zip, THREADS).replaceAll("ref='B2'", "ref='C10'"));
+    });
+
+    it('keeps self-contained copies of a thread independent across worksheets', () => {
+        const zip = fixture();
+        another_placeholder(zip);
+        patch(zip, '/xl/worksheets/_rels/sheet2.xml.rels', '</Relationships>',
+            link(`${MS}/threadedComment`, '../other.xml', 'rId100') + '</Relationships>');
+        zip.add('/xl/other.xml', Buffer.from(records(message(root, 'E9') + message(guid(4), 'E9', root))));
+        const saved = save(zip);
+        expect(text(saved, THREADS)).toBe(text(zip, THREADS).replaceAll("ref='B2'", "ref='C10'"));
+        expect(text(saved, '/xl/other.xml')).toBe(text(zip, '/xl/other.xml'));
+        expect(text(saved, '/xl/comments2.xml')).toBe(text(zip, '/xl/comments2.xml'));
+    });
+
+    it('leaves an unrelated corrupt threaded part alone when moving a local pair', () => {
+        const zip = fixture();
+        other_sheet(zip, link(`${MS}/threadedComment`, '../other.xml'));
+        zip.add('/xl/other.xml', Buffer.from('<broken>'));
+        const saved = save(zip);
+        expect(text(saved, THREADS)).toContain("ref='C10'");
+        expect(text(saved, '/xl/other.xml')).toBe('<broken>');
+    });
+
+    it('moves an unrelated legacy note without a usable author index', () => {
+        for (const author of ['', ' authorId="99"']) {
+            const zip = fixture();
+            patch(zip, COMMENTS, 'ref="A1" authorId="0"', 'ref="A1"' + author);
+            expect(text(save(zip, cut(a1)), COMMENTS)).toContain('ref="C10"' + author);
+        }
+    });
+
+    it('identifies both the worksheet and the missing or unreadable annotation part', () => {
+        for (const path of [COMMENTS, THREADS, VML]) {
+            for (const replacement of [null, Buffer.from('<broken>'), Buffer.from([0xff])]) {
+                const zip = fixture();
+                if (replacement === null) zip.remove(path);
+                else zip.replace(path, replacement);
+                expect(() => save(zip)).toThrow(/Notes/);
+                expect(() => save(zip)).toThrow(path);
+            }
+        }
     });
 });

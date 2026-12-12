@@ -678,18 +678,19 @@ function worksheet_note_cells(
 const VML_DRAWING_RELATIONSHIP_SUFFIX = '/relationships/vmlDrawing';
 
 /**
- * Each part a worksheet links to (by {@link part_identity}), with the
+ * Each part a worksheet links to (by {@link part_name_key}), with the
  * worksheet of every link to it, read once for all the worksheets a save
  * moves notes on; `unreadable` when some worksheet's relationships part
  * can't be read whole, so a link to a notes part could be hiding in it.
  */
 function worksheet_part_sources(
     zip: ZipPackage,
-    parts: readonly { readonly path: string }[],
+    parts: readonly { readonly path: string; readonly name: string }[],
 ) {
     const sources = new Map<string, string[]>();
-    const comments = new Map<string, string>();
-    const threads = new Map<string, string>();
+    const annotations: { name: string; comments: string[]; threads: string[] }[] = [];
+    const indexed = new Set<string>();
+    let has_threads = false;
     for (const part of parts) {
         const text = read_part_text(zip, `/${rels_path_for_part(part.path)}`);
         if (text === null) continue;
@@ -699,21 +700,34 @@ function worksheet_part_sources(
         if (document === undefined || document.relationships.length !== start_tags(text, 'Relationship')) {
             return 'unreadable';
         }
+        const comments: string[] = [];
+        const threads: string[] = [];
         for (const { openTag } of document.relationships) {
             const target = get_xml_attr(openTag, 'Target');
             const type = get_xml_attr(openTag, 'Type');
             if (!target || !type || !get_xml_attr(openTag, 'Id')) return 'unreadable';
             if (get_xml_attr(openTag, 'TargetMode') === 'External') continue;
             const path = `/${resolve_target(part.path, target)}`;
-            const identity = part_identity(path);
-            if (type === THREADED_COMMENT_RELATIONSHIP) threads.set(identity, path);
-            if (type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) comments.set(identity, path);
+            const identity = part_name_key(path);
+            // Scan each distinct annotation part once, but count every link
+            // below so sharing and aliases still prevent a rewrite.
+            if (!indexed.has(identity)) {
+                if (type === THREADED_COMMENT_RELATIONSHIP) {
+                    threads.push(path);
+                    indexed.add(identity);
+                } else if (type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) {
+                    comments.push(path);
+                    indexed.add(identity);
+                }
+            }
             const list = sources.get(identity);
             if (list === undefined) sources.set(identity, [part.path]);
             else list.push(part.path);
         }
+        if (threads.length) has_threads = true;
+        if (comments.length || threads.length) annotations.push({ name: part.name, comments, threads });
     }
-    return { sources, comments, threads };
+    return { sources, annotations, has_threads };
 }
 
 /**
@@ -732,17 +746,6 @@ function workbook_default_font(zip: ZipPackage): ReturnType<typeof default_font_
     return default_font_digit_width(bytes);
 }
 
-/** A package part's name compared as OPC compares them: decoded, any case. */
-function part_identity(path: string): string {
-    let decoded = path.replace(/^\/+/, '');
-    try {
-        decoded = decodeURIComponent(decoded);
-    } catch {
-        // A malformed escape is compared as written.
-    }
-    return decoded.toLowerCase();
-}
-
 interface NotePart<T> {
     readonly path: string;
     readonly bytes: Uint8Array;
@@ -758,13 +761,13 @@ function index_threads(parts: readonly NotePart<ThreadedComment>[]) {
     const parents = new Set<string>();
     const invalid = new Set<string>();
     for (const part of parts) {
-        for (const { id, parent, ref } of part.records) {
+        for (const { id, parent } of part.records) {
             if (parent) parents.add(parent);
             if (!id) {
                 if (parent) invalid.add(parent);
                 continue;
             }
-            if (ids.has(id) || !ref || parent === null) invalid.add(id);
+            if (ids.has(id) || parent === null) invalid.add(id);
             ids.add(id);
             if (parent === undefined) roots.set(id, part);
         }
@@ -779,54 +782,118 @@ function index_threads(parts: readonly NotePart<ThreadedComment>[]) {
     return { roots, invalid };
 }
 
+/** A failed scan is distinct from an empty part. It can be skipped while
+ * looking for independent copies on other worksheets, but when that sheet
+ * itself is cut the cached failure must be reported. */
+function annotation_reader<T>(zip: ZipPackage, scan: (bytes: Uint8Array) => T[] | undefined) {
+    const cache = new Map<string, NotePart<T> | Error>();
+    const load = (path: string): NotePart<T> | Error => {
+        let bytes: Uint8Array | null;
+        try {
+            bytes = read_part_bytes(zip, path);
+            if (bytes) assert_rewritable_utf8(bytes, path);
+        } catch (error) {
+            if (!(error instanceof Error)) throw error;
+            return error;
+        }
+        if (!bytes) return new Error('Missing part.');
+        const records = scan(bytes);
+        return records ? { path, bytes, records } : new Error('Invalid markup.');
+    };
+    const read = (path: string) => {
+        const key = part_name_key(path);
+        const cached = cache.get(key);
+        if (cached) return cached;
+        const part = load(path);
+        cache.set(key, part);
+        return part;
+    };
+    return {
+        required(path: string, sheet: string) {
+            const part = read(path);
+            if (part instanceof Error) {
+                throw new Error(`Table Viewer could not read the notes on "${sheet}" in ${path}. ${part.message}`);
+            }
+            return part;
+        },
+        read,
+    };
+}
+
 /** Cache annotation scans for one Save. Only moving a tc= author needs
  * other worksheets' comment records. Plain notes only need their links. */
-function note_move_reader(zip: ZipPackage, parts: readonly { path: string }[]) {
-    const reader = <T>(scan: (bytes: Uint8Array) => T[] | undefined) => {
-        const cache = new Map<string, NotePart<T>>();
-        return (path: string) => {
-            const key = part_identity(path);
-            const cached = cache.get(key);
-            if (cached) return cached;
-            const bytes = read_part_bytes(zip, path) ?? unreadable_notes();
-            assert_rewritable_utf8(bytes, path);
-            const records = scan(bytes) ?? unreadable_notes();
-            const part = { path, bytes, records };
-            cache.set(key, part);
-            return part;
-        };
-    };
-    const comments = reader(scan_comment_refs);
-    const threads = reader(scan_threaded_comments);
+function note_move_reader(zip: ZipPackage, parts: readonly { path: string; name: string }[]) {
+    const comments = annotation_reader(zip, scan_comment_refs);
+    const threads = annotation_reader(zip, scan_threaded_comments);
+    const drawings = annotation_reader(zip, (bytes) => scan_vml_notes(bytes, true));
     let links: ReturnType<typeof worksheet_part_sources> | undefined;
     const sources = () => links ??= worksheet_part_sources(zip, parts);
     const identities = () => {
         const all = sources();
         if (all === 'unreadable') return unreadable_notes();
-        const index = index_threads([...all.threads.values()].map(threads));
-        const first = new Set<string>();
-        const multiple_parts = new Set<string>();
+        const roots = new Set<string>();
+        const invalid = new Set<string>();
         const ambiguous = new Set<string>();
+        const multiple_parts = new Set<string>();
+        const unpaired = new Set<string>();
+        const copies = new Set<string>();
+        const member_of = new Map<string, string>();
         const seen = new Set<CommentRef['author']>();
-        for (const path of all.comments.values()) {
-            for (const ref of comments(path).records) {
-                if (ref.thread && !ref.secondary) {
-                    if (first.has(ref.thread)) multiple_parts.add(ref.thread);
-                    first.add(ref.thread);
+        for (const sheet of all.annotations) {
+            const files = sheet.threads.flatMap((path) => {
+                const file = threads.read(path);
+                return file instanceof Error ? [] : [file];
+            });
+            const local = index_threads(files);
+            for (const id of local.invalid) invalid.add(id);
+            for (const file of files) {
+                for (const { id, parent } of file.records) {
+                    if (!id) continue;
+                    const root = parent ?? id;
+                    const previous = member_of.get(id);
+                    if (previous && previous !== root) {
+                        invalid.add(previous);
+                        invalid.add(root);
+                    }
+                    member_of.set(id, root);
                 }
-                // A long author can be used by many comments.
-                if (ref.author && !seen.has(ref.author)) {
-                    seen.add(ref.author);
-                    if (ref.author.markers.size > 1) {
-                        for (const id of ref.author.markers) ambiguous.add(id);
+            }
+            const markers = new Set<string>();
+            for (const path of sheet.comments) {
+                for (const ref of comments.required(path, sheet.name).records) {
+                    if (ref.thread) {
+                        if (markers.has(ref.thread)) copies.add(ref.thread);
+                        markers.add(ref.thread);
+                    }
+                    // A long author can be used by many comments.
+                    if (ref.author && !seen.has(ref.author)) {
+                        seen.add(ref.author);
+                        if (ref.author.markers.size > 1) {
+                            for (const id of ref.author.markers) ambiguous.add(id);
+                        }
                     }
                 }
             }
+            // A copied worksheet can have its own root and placeholder with
+            // the same ids. Only a one-to-one pair on each sheet is independent.
+            for (const id of local.roots.keys()) {
+                if (roots.has(id)) multiple_parts.add(id);
+                roots.add(id);
+                if (!markers.has(id)) unpaired.add(id);
+            }
+            for (const id of markers) if (!local.roots.has(id)) unpaired.add(id);
         }
-        return { ...index, multiple_parts, ambiguous };
+        for (const id of multiple_parts) if (copies.has(id)) unpaired.add(id);
+        return { roots, invalid, ambiguous, unpaired };
     };
     let global: ReturnType<typeof identities> | undefined;
-    return { comments, threads, sources, identities: () => global ??= identities() };
+    return {
+        comments: comments.required,
+        threads: threads.required,
+        drawing: drawings.read,
+        sources,
+        identities: () => global ??= identities(),
+    };
 }
 
 /**
@@ -867,8 +934,8 @@ function moved_note_parts(
     const threaded = new Set<NotePart<ThreadedComment>>();
     for (const [, { type, target }] of internal) {
         const path = `/${resolve_target(part.path, target)}`;
-        if (type === THREADED_COMMENT_RELATIONSHIP) threaded.add(reader.threads(path));
-        else if (type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) comments.add(reader.comments(path));
+        if (type === THREADED_COMMENT_RELATIONSHIP) threaded.add(reader.threads(path, part.name));
+        else if (type.endsWith(COMMENTS_RELATIONSHIP_SUFFIX)) comments.add(reader.comments(path, part.name));
     }
 
     // MS-XLSX 2.3.7.3.1 uses the placeholder cell even when the stored
@@ -894,8 +961,9 @@ function moved_note_parts(
         for (const { id, parent, ref } of file.records) {
             const root = parent ?? id;
             if (root && placeholders.has(root) && local.roots.has(root) && !local.invalid.has(root)) continue;
-            if (!ref && root && placeholders.has(root)) continue;
-            if (!ref) return unreadable_notes();
+            // A ref-less orphan has no cell to reserve. Its id and parent
+            // still participate in membership checks above.
+            if (!ref) continue;
             const cell = key(ref.row, ref.col);
             at.set(cell, cell);
             if (!root || !local.roots.has(root) || local.invalid.has(root)) {
@@ -948,10 +1016,44 @@ function moved_note_parts(
         const destination = path[path.length - 1];
         if (destination !== origin) moved.set(origin, destination);
     }
-    if (moved.size === 0) return [];
+    if (paths.size === 0) return [];
     const unreadable = (origin: string, what: string): never =>
         refuse(origin, `is kept in ${what} Table Viewer can't read`);
-    const first = moved.keys().next().value as string;
+    const first = (moved.size ? moved : paths).keys().next().value as string;
+    // Excel draws each note's box from the worksheet's VML drawing; a notes
+    // part with no drawing has only its refs to move.
+    const legacy_ids = worksheet_legacy_drawing_ids(sheet_xml) ?? unreadable(first, 'a worksheet');
+    if (legacy_ids.length > 1) unreadable(first, 'a drawing');
+    const vml_relationship = legacy_ids.length === 0 ? undefined : relationships.get(legacy_ids[0]);
+    if (legacy_ids.length === 1 && (vml_relationship === undefined || vml_relationship.external
+        || !vml_relationship.type.endsWith(VML_DRAWING_RELATIONSHIP_SUFFIX))) unreadable(first, 'a drawing');
+    const vml_path = vml_relationship === undefined
+        ? undefined
+        : `/${resolve_target(part.path, vml_relationship.target)}`;
+    const drawing = vml_path === undefined ? undefined : reader.drawing(vml_path);
+    if (drawing instanceof Error) {
+        return refuse(first, `is kept in a drawing (${vml_path}) Table Viewer can't read. ${drawing.message.replace(/\.$/, '')}`);
+    }
+    const vml_bytes = drawing?.bytes;
+    const shapes = drawing?.records ?? [];
+    const shapes_at = new Map<string, (typeof shapes)[number][]>();
+    for (const shape of shapes) {
+        const cell = key(shape.row, shape.col);
+        const list = shapes_at.get(cell);
+        if (list) list.push(shape);
+        else shapes_at.set(cell, [shape]);
+    }
+    // An orphan box stays put. A box paired with a note travels with
+    // that note, whose occupancy was already checked gesture by gesture.
+    for (const [origin, path] of paths) {
+        for (let hop = 1; hop < path.length; hop++) {
+            const cell = path[hop];
+            if (shapes_at.has(cell) && !refs_at.has(cell)) {
+                refuse(origin, `would land on ${a1(cell)}, which has a note box of its own`);
+            }
+        }
+    }
+    if (moved.size === 0) return [];
     for (const origin of moved.keys()) {
         const problem = unresolved.get(origin);
         if (problem) refuse(origin, `can't move because ${problem}`);
@@ -964,50 +1066,38 @@ function moved_note_parts(
     const [{ path: comments_path, bytes: comments_bytes }] = comments;
     const links = reader.sources();
     if (links === 'unreadable') return refuse(first, "can't be moved while another worksheet's links can't be read");
-    const destinations = new Map<string, string>();
+    const destinations = new Map<string, { origin: string; text: string }>();
     const changed = new Set<NotePart<ThreadedComment>>();
-    if (links.threads.size) {
+    if (links.has_threads) {
         for (const [origin, destination] of moved) {
             const ref = refs_at.get(origin) ?? unreadable(origin, 'a notes part');
-            if (!ref.author || ref.author.markers.size > 1) refuse(origin, 'has an ambiguous comment author');
+            if (ref.author && ref.author.markers.size > 1) refuse(origin, 'has an ambiguous comment author');
             if (!ref.thread) continue;
             const index = reader.identities();
-            const root = index.roots.get(ref.thread) ?? refuse(origin, 'has no matching top-level threaded comment');
+            if (!index.roots.has(ref.thread)) refuse(origin, 'has no matching top-level threaded comment');
             if (index.ambiguous.has(ref.thread)) refuse(origin, 'has an ambiguous placeholder author');
             if (index.invalid.has(ref.thread)) refuse(origin, 'has a threaded comment with ambiguous ids, parents or refs');
             // An earlier match in this part proves this one is a copy,
             // regardless of how Excel orders the other worksheets.
             if (ref.secondary) continue;
-            if (index.multiple_parts.has(ref.thread)) refuse(origin, 'has matching placeholders on multiple worksheets');
-            if (!threaded.has(root)) refuse(origin, 'belongs to a threaded comment on another worksheet');
-            destinations.set(ref.thread, a1(destination));
+            const root = local.roots.get(ref.thread) ?? refuse(origin, 'belongs to a threaded comment on another worksheet');
+            if (index.unpaired.has(ref.thread)) refuse(origin, 'has matching placeholders on multiple worksheets');
+            destinations.set(ref.thread, { origin, text: a1(destination) });
             changed.add(root);
         }
     }
-    // Excel draws each note's box from the worksheet's VML drawing; a notes
-    // part with no drawing has only its refs to move.
-    const legacy_ids = worksheet_legacy_drawing_ids(sheet_xml) ?? unreadable(first, 'a worksheet');
-    if (legacy_ids.length > 1) unreadable(first, 'a drawing');
-    const vml_relationship = legacy_ids.length === 0 ? undefined : relationships.get(legacy_ids[0]);
-    if (legacy_ids.length === 1 && (vml_relationship === undefined || vml_relationship.external
-        || !vml_relationship.type.endsWith(VML_DRAWING_RELATIONSHIP_SUFFIX))) unreadable(first, 'a drawing');
-    const vml_path = vml_relationship === undefined
-        ? undefined
-        : `/${resolve_target(part.path, vml_relationship.target)}`;
-    const own = new Set([part_identity(comments_path)]);
+    const own = new Set([part_name_key(comments_path)]);
     if (vml_path !== undefined) {
-        if (own.has(part_identity(vml_path))) unreadable(first, 'a drawing');
-        own.add(part_identity(vml_path));
+        if (own.has(part_name_key(vml_path))) unreadable(first, 'a drawing');
+        own.add(part_name_key(vml_path));
     }
-    for (const file of changed) own.add(part_identity(file.path));
+    for (const file of changed) own.add(part_name_key(file.path));
     for (const identity of own) {
         const sources = links.sources.get(identity) ?? [];
         if (sources.some((source) => source !== part.path)) refuse(first, 'is kept in a part another worksheet shares');
         if (sources.length !== 1) refuse(first, 'is kept in a part linked twice');
     }
 
-    const vml_bytes = vml_path === undefined ? undefined : read_part_bytes(zip, vml_path) ?? unreadable(first, 'a drawing');
-    const shapes = vml_bytes === undefined ? [] : scan_vml_notes(vml_bytes, true) ?? unreadable(first, 'a drawing');
     // Any other VML drawing of the worksheet (one a markup-compatibility
     // wrapper hides, or a header's pictures) must hold no note: a box there
     // would stay behind.
@@ -1016,19 +1106,12 @@ function moved_note_parts(
         if (!relationship.type.endsWith(VML_DRAWING_RELATIONSHIP_SUFFIX) || id === legacy_ids[0]) continue;
         const path = `/${resolve_target(part.path, relationship.target)}`;
         // Each drawing once, however many links name it.
-        if (scanned.has(part_identity(path))) continue;
-        scanned.add(part_identity(path));
+        if (scanned.has(part_name_key(path))) continue;
+        scanned.add(part_name_key(path));
         const bytes = read_part_bytes(zip, path);
         if (bytes === null) continue;
         const notes = scan_vml_notes(bytes, true);
-        if (notes === undefined || notes.length > 0) unreadable(first, 'a drawing');
-    }
-    const shapes_at = new Map<string, typeof shapes>();
-    for (const shape of shapes) {
-        const cell = key(shape.row, shape.col);
-        const list = shapes_at.get(cell);
-        if (list) list.push(shape);
-        else shapes_at.set(cell, [shape]);
+        if (notes === undefined || notes.length > 0) unreadable(first, `a drawing (${path})`);
     }
     // Button-only drawings and notes without shapes are fine. A spare
     // shape with no unique owner could be a displaced box for this note.
@@ -1043,9 +1126,6 @@ function moved_note_parts(
     for (const [origin, destination] of moved) {
         const ref = refs_at.get(origin) ?? unreadable(origin, 'a notes part');
         const shape = shapes_at.get(origin);
-        if (shapes_at.has(destination) && !moved.has(destination)) {
-            refuse(origin, `would land on ${a1(destination)}, which has a note box of its own`);
-        }
         comment_edits.push({ start: ref.value_start, end: ref.value_end, text: a1(destination) });
         if (!shape && unclaimed) unreadable(origin, 'a drawing');
         if (!shape || !vml_bytes) continue;
@@ -1095,7 +1175,6 @@ function moved_note_parts(
     }
     const out = [{ path: comments_path, bytes: apply_utf8_splices(comments_bytes, comment_edits) }];
     if (vml_bytes && vml_path && vml_edits.length) {
-        assert_rewritable_utf8(vml_bytes, vml_path);
         out.push({ path: vml_path, bytes: apply_utf8_splices(vml_bytes, vml_edits) });
     }
     // One ordered pass per changed part, even for a block of many threads.
@@ -1103,9 +1182,10 @@ function moved_note_parts(
         const edits = [];
         for (const { parent, id, ref } of records) {
             const root = parent ?? id;
-            const text = root && destinations.get(root);
-            if (!text) continue;
-            if (!ref) return unreadable(first, 'a threaded comments part');
+            const target = root && destinations.get(root);
+            if (!target) continue;
+            const { origin, text } = target;
+            if (!ref) return refuse(origin, `has a threaded comment with an unreadable ref in ${path}`);
             if (utf8_text(bytes, ref.value_start, ref.value_end) !== text) {
                 edits.push({ start: ref.value_start, end: ref.value_end, text });
             }
