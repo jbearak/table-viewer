@@ -218,14 +218,13 @@ export function worksheet_legacy_drawing_ids(xml: Uint8Array): string[] | undefi
         if (child.local !== 'legacyDrawing' || !SPREADSHEETML.has(child.namespace)) continue;
         const tag = open_tag(xml, child);
         const found: string[] = [];
-        for (const match of tag.matchAll(/\s([^\s=:<>/]+):id\s*=\s*(["'])/g)) {
-            if (!outside_quotes(tag, match.index!)) continue;
-            const uri = child.scope.get(match[1]);
-            if (uri === undefined || !RELATIONSHIPS.has(uri)) continue;
-            const start = match.index! + match[0].length;
-            const end = tag.indexOf(match[2], start);
-            if (end === -1) return undefined;
-            found.push(decode_xml(tag.slice(start, end)));
+        const attributes = tag_attributes(tag);
+        if (attributes === undefined) return undefined;
+        for (const { name, start, end } of attributes) {
+            const colon = name.indexOf(':');
+            if (colon === -1 || name.slice(colon + 1) !== 'id') continue;
+            const uri = child.scope.get(name.slice(0, colon));
+            if (uri !== undefined && RELATIONSHIPS.has(uri)) found.push(decode_xml(tag.slice(start, end)));
         }
         if (found.length !== 1) return undefined;
         ids.push(found[0]);
@@ -233,30 +232,37 @@ export function worksheet_legacy_drawing_ids(xml: Uint8Array): string[] | undefi
     return ids;
 }
 
-/** The span of one exact (unprefixed) attribute's value in an opening tag. */
-function attribute_value_span(tag: string, name: string): { start: number; end: number } | undefined {
-    const pattern = new RegExp(`[\\s]${name}\\s*=\\s*(["'])`, 'g');
-    let found: { start: number; end: number } | undefined;
-    for (const match of tag.matchAll(pattern)) {
-        // Only a match outside every other attribute's quoted value counts.
-        if (!outside_quotes(tag, match.index!)) continue;
-        if (found !== undefined) return undefined;
-        const start = match.index! + match[0].length;
-        const end = tag.indexOf(match[1], start);
+/**
+ * Each attribute of an opening tag with its value's span in the tag, read
+ * left to right once (a quoted value is consumed whole, so nothing inside it
+ * reads as an attribute). Undefined when the tag isn't attributes alone.
+ */
+function tag_attributes(tag: string): { name: string; start: number; end: number }[] | undefined {
+    const out: { name: string; start: number; end: number }[] = [];
+    const name_end = /^<[^\s/>]+/.exec(tag);
+    if (name_end === null) return undefined;
+    const attribute = /\s*([^\s=/>]+)\s*=\s*(["'])/y;
+    let position = name_end[0].length;
+    for (;;) {
+        const rest = /\s*(\/?>)?/y;
+        rest.lastIndex = position;
+        const tail = rest.exec(tag)!;
+        if (tail[1] !== undefined || rest.lastIndex >= tag.length) return out;
+        attribute.lastIndex = position;
+        const match = attribute.exec(tag);
+        if (match === null) return undefined;
+        const start = attribute.lastIndex;
+        const end = tag.indexOf(match[2], start);
         if (end === -1) return undefined;
-        found = { start, end };
+        out.push({ name: match[1], start, end });
+        position = end + 1;
     }
-    return found;
 }
 
-function outside_quotes(tag: string, index: number): boolean {
-    let quote: string | undefined;
-    for (let at = 0; at < index; at += 1) {
-        const char = tag[at];
-        if (quote === undefined && (char === '"' || char === "'")) quote = char;
-        else if (char === quote) quote = undefined;
-    }
-    return quote === undefined;
+/** The span of one exact (unprefixed) attribute's value in an opening tag. */
+function attribute_value_span(tag: string, name: string): { start: number; end: number } | undefined {
+    const found = tag_attributes(tag)?.filter((attribute) => attribute.name === name);
+    return found?.length === 1 ? { start: found[0].start, end: found[0].end } : undefined;
 }
 
 export interface VmlNote {
@@ -299,7 +305,7 @@ export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
         if (get_attr(open_tag(xml, data[0]), 'ObjectType') !== 'Note') continue;
         const field = (local: string) => data[0].children.filter((child) => child.local === local && child.namespace === EXCEL_VML);
         const [rows, cols, anchors, visible] = [field('Row'), field('Column'), field('Anchor'), field('Visible')];
-        if (rows.length !== 1 || cols.length !== 1 || anchors.length > 1) return undefined;
+        if (rows.length !== 1 || cols.length !== 1) return undefined;
         const integer = (node: Node) => {
             const text = utf8_text(xml, node.tag_end + 1, node.inner_end);
             return /^\s*\d+\s*$/.test(text) ? Number(text) : undefined;
@@ -308,7 +314,10 @@ export function scan_vml_notes(xml: Uint8Array): VmlNote[] | undefined {
         const col = integer(cols[0]);
         if (row === undefined || col === undefined || row >= 1_048_576 || col >= 16_384) return undefined;
         let anchor: VmlNote['anchor'];
-        if (anchors.length === 1) {
+        if (anchors.length > 1) {
+            // Two boxes for one note: only this note can't move.
+            anchor = { start: anchors[0].tag_end + 1, end: anchors[0].inner_end, values: [0, 0, 0, 0, 0, 0, 0, 0], valid: false };
+        } else if (anchors.length === 1) {
             const start = anchors[0].tag_end + 1;
             const end = anchors[0].inner_end;
             const values = utf8_text(xml, start, end).split(',').map((part: string) => part.trim());
@@ -421,7 +430,16 @@ export interface SheetLayout {
     geometry(digit_width: number): SheetGeometry;
     /** A column's stored size: columns with equal keys are equally wide in any font. */
     column_key(col: number): string;
+    /** A row's stored height: rows with equal keys are equally tall. */
+    row_key(row: number): string;
 }
+
+/**
+ * The widest a column is stored: 255 characters plus the font's padding,
+ * under 184/256 of a character for every documented font (Calibri 11's is
+ * 182/256: 255.7109375).
+ */
+const MAX_STORED_WIDTH = 255 + 184 / 256;
 
 /** An attribute Table Viewer can't read as a number where one must be. */
 class UnreadableNumber extends Error {}
@@ -446,11 +464,11 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
     const tags = geometry_tags(xml);
     if (tags === undefined) return undefined;
     const format = tags.format ?? '';
-    // Excel's limits: 255 characters wide (stored with its padding, so up to
-    // 255.7109375 for Calibri 11), 409 points tall.
+    // Excel's limits: 255 characters wide (stored with its padding), 409
+    // points tall.
     const width_attr = (tag: string, name: string, fallback: number) => {
         const value = number_attr(tag, name, fallback);
-        if (value > 256 || value < 0) throw new UnreadableNumber();
+        if (value > MAX_STORED_WIDTH || value < 0) throw new UnreadableNumber();
         return value;
     };
     const height_attr = (tag: string, name: string, fallback: number) => {
@@ -497,20 +515,26 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
 
     // Rows: only those with their own height or hidden (every written one
     // under `zeroHeight`), sorted.
-    const custom: { row: number; height: number }[] = [];
+    const custom: { row: number; height: number; key: string }[] = [];
     for (const { number: r, tag } of tags.rows) {
         if (!Number.isInteger(r) || r < 1 || r > LAST_ROW + 1) throw new UnreadableNumber();
         const hidden = /^(1|true)$/.test(get_attr(tag, 'hidden') ?? '');
         const ht = height_attr(tag, 'ht', NaN);
         if (!hidden && Number.isNaN(ht) && default_row === shown_row) continue;
-        custom.push({ row: r - 1, height: hidden ? 0 : Number.isNaN(ht) ? shown_row : point_pixels(ht) });
+        custom.push({
+            row: r - 1,
+            height: hidden ? 0 : Number.isNaN(ht) ? shown_row : point_pixels(ht),
+            key: hidden ? 'hidden' : Number.isNaN(ht) ? 'written' : String(ht),
+        });
     }
     custom.sort((left, right) => left.row - right.row);
     const rows: number[] = [];
+    const keys: string[] = [];
     const extra: number[] = [0];
-    for (const { row, height } of custom) {
+    for (const { row, height, key } of custom) {
         if (rows.length > 0 && rows[rows.length - 1] === row) continue;
         rows.push(row);
+        keys.push(key);
         extra.push(extra[extra.length - 1] + height - default_row);
     }
     // How many custom rows lie before `row`.
@@ -524,6 +548,11 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
         return low;
     };
     const row_y = (row: number) => row * default_row + extra[before(row)];
+    // A row's stored height: its own in points, or the default.
+    const row_key = (row: number) => {
+        const index = before(row);
+        return rows[index] === row ? keys[index] : 'default';
+    };
     const height_of = (row: number) => row_y(row + 1) - row_y(row);
     const row_at = (y: number) => {
         let low = 0;
@@ -538,7 +567,11 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
 
     const geometries = new Map<number, SheetGeometry>();
     return {
-        column_key: (col) => column_hidden[col] === 1 ? 'hidden' : String(column_chars[col]),
+        // A column without its own width has the default's.
+        column_key: (col) => column_hidden[col] === 1 ? 'hidden'
+            : !Number.isNaN(column_chars[col]) ? String(column_chars[col])
+                : !Number.isNaN(default_width) ? String(default_width) : `base ${base_width}`,
+        row_key,
         geometry: (digit_width) => {
             const cached = geometries.get(digit_width);
             if (cached !== undefined) return cached;
@@ -618,7 +651,7 @@ export function default_font_digit_width(styles: Uint8Array | null): { font: str
     // The Normal style: the cell style with built-in id 0, naming its
     // `cellStyleXfs` entry; the first entry when none says.
     const normal_style = child(child(root, 'cellStyles')[0], 'cellStyle')
-        .find((style) => get_attr(open_tag(styles, style), 'builtinId') === '0');
+        .find((style) => Number(get_attr(open_tag(styles, style), 'builtinId') ?? NaN) === 0);
     const xf_id = normal_style === undefined ? 0 : Number(get_attr(open_tag(styles, normal_style), 'xfId') ?? 0);
     const normal = Number.isInteger(xf_id) ? child(child(root, 'cellStyleXfs')[0], 'xf')[xf_id] : undefined;
     const font_id = normal === undefined ? 0 : Number(get_attr(open_tag(styles, normal), 'fontId') ?? 0);
@@ -698,7 +731,7 @@ export function moved_note_box(
     if (rows !== 0) {
         const [top_row, top_off, bottom_row, bottom_off] = [values[2], values[3], values[6], values[7]];
         const same = top_row + rows >= 0 && bottom_row + rows <= LAST_ROW && bottom_row - top_row <= 65_536
-            && every_in(top_row, bottom_row, (row) => row_height(row) === row_height(row + rows));
+            && every_in(top_row, bottom_row, (row) => layout.row_key(row) === layout.row_key(row + rows));
         if (same) {
             out[2] = top_row + rows;
             out[6] = bottom_row + rows;
@@ -780,6 +813,9 @@ const UNIT_PER_PIXEL = new Map([['pt', 0.75], ['px', 1], ['in', 1 / 96], ['cm', 
  * or `dx` is undefined (unknown) and there is a left margin to move.
  */
 export function moved_shape_style(style: string, dx: number | undefined, dy: number): string | undefined {
+    // A style spelled with character references isn't read: its margin
+    // could hide behind one.
+    if (style.includes('&') && (dx !== 0 || dy !== 0)) return undefined;
     let readable = true;
     const moved = style.replace(/(^|;)(\s*)(margin-left|margin-top)(\s*:\s*)([^;]*)/gi, (
         match, lead: string, space: string, name: string, colon: string, value: string,
@@ -794,8 +830,8 @@ export function moved_shape_style(style: string, dx: number | undefined, dy: num
         }
         const next = Number(parsed[1]) + pixels * unit;
         if (!Number.isFinite(next)) readable = false;
-        // Ten decimals, never an exponent: well past any unit's precision.
-        const digits = next.toFixed(10).replace(/\.?0+$/, '').replace(/^-0$/, '0');
+        // Fifteen decimals (a double's precision), never an exponent.
+        const digits = next.toFixed(15).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '').replace(/^-0$/, '0');
         return `${lead}${space}${name}${colon}${digits}${parsed[2]}${parsed[3] || 'px'}${parsed[4]}`;
     });
     return readable ? moved : undefined;
@@ -804,5 +840,9 @@ export function moved_shape_style(style: string, dx: number | undefined, dy: num
 /** `values` written back into an `Anchor`'s text, keeping its separators. */
 export function anchor_text(original: string, values: readonly number[]): string {
     let index = 0;
-    return original.replace(/\d+/g, () => String(values[index++]));
+    // A value that didn't change keeps its spelling (`015` stays `015`).
+    return original.replace(/\d+/g, (token) => {
+        const value = values[index++];
+        return Number(token) === value ? token : String(value);
+    });
 }

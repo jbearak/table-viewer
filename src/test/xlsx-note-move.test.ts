@@ -127,7 +127,25 @@ describe('legacy note readers', () => {
         // as written.
         expect(moved_note_box([0, 15, 0, 10, 0, 90, 4, 4], worksheet_layout(SHEET('<sheetData/>'))!, 7, { row: 0, col: 0 }, { row: 3, col: 0 }))
             .toEqual({ values: [0, 15, 3, 10, 0, 90, 7, 4], dx: 0, dy: 60 });
-        expect(moved_shape_style('margin-left:0.00000000001pt', 0.0000000001, 0)).toBe('margin-left:0.0000000001pt');
+        expect(moved_shape_style('margin-left:0.00000000001pt', 0.0000000001, 0)).toBe('margin-left:0.000000000085pt');
+        // Stored sizes decide a whole-cell shift: 15.15 pt is not 15 pt,
+        // though both round to 20 px, and a column given the default's
+        // width is the default's width.
+        const rows_differ = worksheet_layout(SHEET(
+            '<sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1" ht="40"/><row r="15" ht="15.15"/></sheetData>'))!;
+        expect((moved_note_box([2, 15, 10, 2, 4, 15, 13, 16], rows_differ, 7, { row: 0, col: 0 }, { row: 1, col: 0 }) as MovedNoteBox).dy)
+            .toBe(53);
+        const same_width = worksheet_layout(SHEET(
+            '<sheetFormatPr defaultColWidth="9.140625" defaultRowHeight="15"/><cols><col min="1" max="1" width="2"/>'
+            + '<col min="3" max="3" width="9.140625"/></cols><sheetData/>'))!;
+        expect((moved_note_box([2, 15, 0, 2, 4, 15, 3, 16], same_width, 7, { row: 0, col: 0 }, { row: 0, col: 1 }) as MovedNoteBox).values)
+            .toEqual([3, 15, 0, 2, 5, 15, 3, 16]);
+        // Margins keep their precision and unit; one behind a character
+        // reference isn't read.
+        expect(moved_shape_style('margin-left:1in', 64, 0)).toBe('margin-left:1.666666666666667in');
+        expect(moved_shape_style('margin&#45;left:107.25pt', 64, 0)).toBeUndefined();
+        // An unchanged anchor value keeps its spelling.
+        expect(anchor_text('002, 015, 0, 10, 004, 15, 4, 4', [2, 15, 9, 10, 4, 15, 13, 4])).toBe('002, 015, 9, 10, 004, 15, 13, 4');
         // Margins move by the box's own shift, whatever convention they had.
         expect(moved_shape_style('position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:96pt', 64, 20))
             .toBe('position:absolute;margin-left:107.25pt;margin-top:16.5pt;width:96pt');
@@ -440,6 +458,35 @@ describe('a cut moves its notes', () => {
         const workbook = sheet.write();
         const started = performance.now();
         expect(() => save(cut([1, 1], [9, 2], 'hello'), workbook)).toThrow(/B2 on "Notes" is kept in/);
+        expect(performance.now() - started).toBeLessThan(2_000);
+    });
+    it('reads the Normal style however its id is spelled, refuses a missing styles part, and caps widths', () => {
+        const arial = ZipPackage.open(raw);
+        arial.replace('/xl/styles.xml', Buffer.from(text(arial, '/xl/styles.xml')
+            .replace('<fonts count="2">', '<fonts count="3">')
+            .replace('</fonts>', '<font><sz val="11"/><name val="Arial"/></font></fonts>')
+            .replace('<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>',
+                '<cellStyleXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0"/></cellStyleXfs>')
+            .replace('<cellStyle name="Normal" xfId="0" builtinId="0"/>', '<cellStyle name="Normal" xfId="1" builtinId="00"/>')));
+        expect(shapes(save(cut([1, 1], [9, 2], 'hello'), arial.write()))[2]).toMatchObject({ left: '161.25' });
+        const missing = patched('/xl/_rels/workbook.xml.rels', 'Target="styles.xml"', 'Target="gone/styles.xml"');
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), missing)).toThrow(/font, an unreadable font/);
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), patched('/xl/worksheets/sheet1.xml', '<cols>',
+            '<cols><col min="9" max="9" width="256" customWidth="1"/>'))).toThrow(/B2 on "Notes" is kept in a worksheet/);
+    });
+
+    it('keeps a duplicate box on another note from stopping this one, and reads long drawing links quickly', () => {
+        const doubled = patched('/xl/drawings/vmlDrawing1.vml', '<x:Anchor>7, 15, 5, 10, 9, 15, 7, 11</x:Anchor>',
+            '<x:Anchor>7, 15, 5, 10, 9, 15, 7, 11</x:Anchor><x:Anchor>7, 15, 5, 10, 9, 15, 7, 11</x:Anchor>');
+        expect(refs(save(cut([1, 1], [9, 2], 'hello'), doubled))).toContain('C10');
+        expect(() => save(cut([6, 6], [20, 6], 'x'), doubled)).toThrow(/G7 on "Notes" is kept in a drawing/);
+        const declarations = Array.from({ length: 20_000 }, (_, index) => ` xmlns:q${index}="urn:q${index}" q${index}:id="x"`).join('');
+        const sheet = ZipPackage.open(raw);
+        sheet.replace('/xl/worksheets/sheet1.xml', Buffer.from(text(sheet, '/xl/worksheets/sheet1.xml')
+            .replace('<legacyDrawing ', `<legacyDrawing${declarations} `)));
+        const workbook = sheet.write();
+        const started = performance.now();
+        expect(refs(save(cut([1, 1], [9, 2], 'hello'), workbook))).toContain('C10');
         expect(performance.now() - started).toBeLessThan(2_000);
     });
 });

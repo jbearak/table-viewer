@@ -669,6 +669,30 @@ function worksheet_note_cells(
 
 const VML_DRAWING_RELATIONSHIP_SUFFIX = '/relationships/vmlDrawing';
 
+/**
+ * Each part a worksheet links to (by {@link part_identity}), with the
+ * worksheet of every link to it: read once for all the worksheets a save
+ * moves notes on.
+ */
+function worksheet_part_sources(
+    zip: ZipPackage,
+    parts: readonly { readonly path: string }[],
+): Map<string, string[]> {
+    const sources = new Map<string, string[]>();
+    for (const part of parts) {
+        const text = read_part_text(zip, `/${rels_path_for_part(part.path)}`);
+        if (text === null) continue;
+        for (const relationship of parse_relationships(text).values()) {
+            if (relationship.external) continue;
+            const identity = part_identity(resolve_target(part.path, relationship.target));
+            const list = sources.get(identity);
+            if (list === undefined) sources.set(identity, [part.path]);
+            else list.push(part.path);
+        }
+    }
+    return sources;
+}
+
 /** A package part's name compared as OPC compares them: decoded, any case. */
 function part_identity(path: string): string {
     let decoded = path.replace(/^\/+/, '');
@@ -697,6 +721,7 @@ function moved_note_parts(
     sheet_index: number,
     sheet_xml: Uint8Array,
     sheet_moves: readonly XlsxFormulaCellMove[],
+    part_sources: () => ReadonlyMap<string, readonly string[]>,
 ): { path: string; bytes: Uint8Array }[] {
     const part = parts[sheet_index];
     const moves = sheet_moves.filter((move) =>
@@ -792,17 +817,10 @@ function moved_note_parts(
         own.set(part_identity(vml_path), 0);
     }
     // Every relationship, from every worksheet, to either part.
-    for (const other of parts) {
-        const text = read_part_text(zip, `/${rels_path_for_part(other.path)}`);
-        if (text === null) continue;
-        for (const relationship of parse_relationships(text).values()) {
-            if (relationship.external) continue;
-            const identity = part_identity(resolve_target(other.path, relationship.target));
-            const count = own.get(identity);
-            if (count === undefined) continue;
-            if (other.path !== part.path) refuse(first, 'is kept in a part another worksheet shares');
-            own.set(identity, count + 1);
-        }
+    for (const identity of own.keys()) {
+        const sources = part_sources().get(identity) ?? [];
+        if (sources.some((source) => source !== part.path)) refuse(first, 'is kept in a part another worksheet shares');
+        own.set(identity, sources.length);
     }
     if ([...own.values()].some((count) => count !== 1)) refuse(first, 'is kept in a part linked twice');
 
@@ -845,7 +863,10 @@ function moved_note_parts(
             !relationship.external && relationship.type.endsWith('/relationships/styles'));
         if (styles.length > 1) return font = { font: 'an unreadable font' };
         const path = styles.length === 0 ? '/xl/styles.xml' : `/${resolve_target('xl/workbook.xml', styles[0].target)}`;
-        return font = default_font_digit_width(read_part_bytes(zip, path));
+        const bytes = read_part_bytes(zip, path);
+        // Named but missing, the styles part says nothing of the font.
+        if (bytes === null && styles.length > 0) return font = { font: 'an unreadable font' };
+        return font = default_font_digit_width(bytes);
     };
     const comment_edits: { start: number; end: number; text: string }[] = [];
     const vml_edits: { start: number; end: number; text: string }[] = [];
@@ -1963,6 +1984,7 @@ export function write_xlsx_workbook_cell_edits(
         }
         // Excel moves a note with its cell. Structural edits are refused on
         // sheets with notes, so these are the moves' own coordinates.
+        let part_sources: Map<string, string[]> | undefined;
         for (const [sheet_index, sheet_moves] of moves_by_sheet) {
             if (parts[sheet_index] === undefined) continue;
             metadata_replacements.push(...moved_note_parts(
@@ -1971,6 +1993,7 @@ export function write_xlsx_workbook_cell_edits(
                 sheet_index,
                 read_worksheet_bytes(sheet_index, 'Could not read a worksheet to validate a move'),
                 sheet_moves,
+                () => part_sources ??= worksheet_part_sources(zip, parts),
             ));
         }
         const retarget_formula = compile_a1_formula_move_retargeter(sheet_names, moves);
