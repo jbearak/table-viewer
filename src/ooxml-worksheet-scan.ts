@@ -615,6 +615,24 @@ export interface QualifiedElementSpan {
     readonly element: Span;
 }
 
+/** Match a child even when it encloses another element of the same
+ * qualified name (e.g. a validation list inside mc:AlternateContent).
+ * Each search covers just the bytes up to the next live closing tag. */
+function matching_close(
+    xml: Uint8Array, name: string, from: number, ranges: IgnorableRangeIndex, to: number,
+): [number, number] | null {
+    let depth = 1;
+    for (;;) {
+        const close = end_tag_after(xml, name, from, ranges, to);
+        if (!close) return null;
+        for (const tag of live_tags(xml, name, from, close[0], ranges)) {
+            if (!is_self_closing(xml, tag.start, tag.end - 1)) depth++;
+        }
+        if (--depth === 0) return close;
+        from = close[1];
+    }
+}
+
 /** Complete direct child elements of `parent`, in document order. */
 export function direct_child_elements(
     xml: Uint8Array,
@@ -646,7 +664,7 @@ export function direct_child_elements(
             position = end;
             continue;
         }
-        const close = end_tag_after(xml, name, tag_end + 1, ranges, parent.inner_end);
+        const close = matching_close(xml, name, tag_end + 1, ranges, parent.inner_end);
         if (close === null) break;
         out.push({
             name,

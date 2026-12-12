@@ -1383,7 +1383,12 @@ function unquoted_3d_prefix_at(
  * reported. Formula Anchors, the structural support scan, and the writer
  * share this one reading of a formula.
  */
-export function formula_reference_tokens(formula: string): FormulaReferenceLex {
+export function formula_reference_tokens(
+    formula: string,
+    // A validation source like A1# follows the spill anchor on a cut.
+    // Structural callers still need to know that the spill extent is unknown.
+    options?: { readonly includeSpillAnchors: boolean },
+): FormulaReferenceLex {
     const references: FormulaReferenceToken[] = [];
     const issues: FormulaReferenceIssue[] = [];
     let index = formula.startsWith('=') ? 1 : 0;
@@ -1498,7 +1503,7 @@ export function formula_reference_tokens(formula: string): FormulaReferenceLex {
             report('threeDimensional', start, tail_end(end + 1), bounds);
             continue;
         }
-        if (formula[end] === '#') {
+        if (formula[end] === '#' && !(options?.includeSpillAnchors && lexed.kind === 'cell')) {
             report('spill', start, end + 1, [first_sheet]);
             continue;
         }
@@ -2241,7 +2246,7 @@ function metadata_area_shift(
 const MAX_EXCEL_NESTING = 64;
 
 /** Whether parentheses outside strings, quoted names and brackets nest deeper than `limit`. */
-function parenthesis_depth_exceeds(formula: string, limit: number): boolean {
+export function parenthesis_depth_exceeds(formula: string, limit = MAX_EXCEL_NESTING): boolean {
     let depth = 0;
     for (let index = 0; index < formula.length;) {
         const char = formula[index];

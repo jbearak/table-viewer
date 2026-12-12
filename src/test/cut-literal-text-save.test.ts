@@ -9,6 +9,7 @@
 // writes the file. Each text has to stay the text it was: no Markdown runs in
 // the grid, no `<f>` in the workbook, the exact field in the CSV.
 
+import { readFileSync } from 'node:fs';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -459,4 +460,42 @@ describe('a cut of literal text stays literal in the grid and the saved file', (
 
         expect(new TextDecoder().decode(viewer.file.bytes)).toBe(`name,note\n,${text}\n`);
     });
+});
+
+// openpyxl wrote B3:D5 with eight strings, one validation and one CF rule.
+// There is no <c> for the interior C4 or the destination C8.
+it('keeps a blank-to-blank move in the saved rectangle of rules', async () => {
+    const bytes = new Uint8Array(readFileSync('src/test/fixtures/cut-rules-empty.xlsx'));
+    const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Sheet1: 'off' } } });
+    const source = await build_source_from_buffer(bytes, 'blank.xlsx');
+    const store = create_edit_session_store({ session_id: SESSION });
+    await render_grid(source.read_rows(0, 0, 10).rows, 5, { edit_session: store });
+    const clears: GridItem[] = [], writes: GridItem[] = [];
+    for (let row = 2; row <= 4; row++) {
+        for (let col = 1; col <= 3; col++) {
+            const from = clipboard_data(col, row), to = clipboard_data(col, row + 4);
+            const text = grid_mock.props!.getCellContent!([col, row]).data!;
+            clears.push({
+                location: from.gridLocation, value: { kind: 'text', data: '' },
+                targetRowIdentity: from.rowIdentity, targetSourceColumn: col,
+            });
+            writes.push({
+                location: to.gridLocation, value: { kind: 'text', data: text },
+                targetRowIdentity: to.rowIdentity, targetSourceColumn: col,
+                movedFrom: from.location, movedFromRowIdentity: from.rowIdentity,
+                copiedFrom: { literal: from.literal },
+            });
+        }
+    }
+    await act(async () => {
+        expect(grid_mock.props!.onCellsEdited!([...clears, ...writes], 'paste')).not.toBe('refused');
+    });
+    const payload = collect_save_payload(store.snapshot());
+    if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+    expect(payload.dirtyEdits['7:2']).toMatchObject({ base: '', value: '', movedFrom: { row: 3, col: 2 } });
+    expect((await viewer.save([{ sheetIndex: 0, cells: payload.dirtyEdits as never }])).success).toBe(true);
+    const xml = part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')!;
+    expect(xml).toContain('<conditionalFormatting sqref="B7:D9">');
+    expect(xml).toContain('<formula>B7="red"</formula>');
+    expect(xml).toContain('<dataValidation sqref="B7:D9"');
 });

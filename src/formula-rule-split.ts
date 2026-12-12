@@ -53,6 +53,7 @@ import { index_column_layout, index_row_layout, type ColumnIdentity } from './wo
 import { find_sheet_index_by } from './xlsx-formula';
 import {
     a1_column_letters,
+    a1_formula_reference_at,
     formula_reference_tokens,
     type FormulaReferenceAxis,
     type FormulaReferenceIssue,
@@ -93,21 +94,10 @@ export interface RelativeRule {
 // sqref text
 // ---------------------------------------------------------------------------
 
-const SQREF_CELL_RE = /^\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})$/;
-
 function column_number(letters: string): number {
     let value = 0;
     for (const char of letters.toUpperCase()) value = value * 26 + char.charCodeAt(0) - 64;
     return value;
-}
-
-function parse_sqref_cell(text: string): { row: number; column: number } | undefined {
-    const match = SQREF_CELL_RE.exec(text);
-    if (match === null) return undefined;
-    const column = column_number(match[1]);
-    const row = Number(match[2]);
-    if (column > XLSX_EDGE_COLUMN || row > XLSX_EDGE_ROW) return undefined;
-    return { row: row - 1, column: column - 1 };
 }
 
 /** Parse a space-separated `sqref`, or `undefined` when any range is unreadable. */
@@ -116,17 +106,11 @@ export function parse_rule_sqref(text: string): RuleCellRange[] | undefined {
     if (parts.length === 0) return undefined;
     const ranges: RuleCellRange[] = [];
     for (const part of parts) {
-        const [first_text, last_text, extra] = part.split(':');
-        if (extra !== undefined) return undefined;
-        const first = parse_sqref_cell(first_text);
-        const last = last_text === undefined ? first : parse_sqref_cell(last_text);
-        if (first === undefined || last === undefined) return undefined;
-        ranges.push({
-            firstRow: Math.min(first.row, last.row),
-            firstColumn: Math.min(first.column, last.column),
-            lastRow: Math.max(first.row, last.row),
-            lastColumn: Math.max(first.column, last.column),
-        });
+        // The A1 lexer expands A:A and 1:3 to worksheet bounds. sqref
+        // requires one complete, unqualified range per token.
+        const token = a1_formula_reference_at(part, 0);
+        if (!token || token.length !== part.length || token.reference.sheetName !== undefined) return undefined;
+        ranges.push(token.reference);
     }
     return ranges;
 }
