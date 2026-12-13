@@ -41,6 +41,7 @@ import type {
 } from './history-replay-protocol';
 import {
     dirty_entries_equal,
+    dirty_entry_observed_base,
     dirty_entry_with_observed_file_base,
     make_dirty_entry,
     make_observed_file_base,
@@ -154,7 +155,9 @@ export function entry_from_wire_overlay(
             valueEditOrder: dimension.valueEditOrder,
             formulaReferenceBases: dimension.formulaReferenceBases,
             formulaAnchors: dimension.formulaAnchors,
-        } : { baseFormula: base.formula },
+        // As `dirty_entry_from_overlay_state`: a link-only entry keeps the
+        // stored kind of the text its link is attached to.
+        } : { baseFormula: base.formula, baseKind: base.kind },
     );
     return { kind: 'entry', entry };
 }
@@ -208,6 +211,10 @@ function entry_with_persisted_side(
     // it. A kind a Save observed under that same text (a number re-stored as
     // text, say) is still the file's, so it carries over rather than reading
     // as a change and refusing every replay of the cell until the next Save.
+    // Only the observed side is read here: an observation equal to the base
+    // collapses into baseKind, which the overlay carries and compares equal.
+    // The replay commit's carry reads dirty_entry_observed_base (observed side,
+    // else base); keep the two in step if that collapse ever changes.
     const observed_kind = stored.observedBase?.kind !== undefined
         && stored.observedBase.value === expectation.persisted.text
         ? stored.observedBase.kind
@@ -274,6 +281,42 @@ export interface ReplayCellWrite {
     readonly sourceRow: number;
     readonly sourceColumn: number;
     readonly entry: string | CsvDirtyEntry | null;
+}
+
+/**
+ * A replay's entry for a cell, keeping the stored kind the durable entry it
+ * replaces knows for the text the file shows now.
+ *
+ * History records what the user saw and did, not how the file stored it, so
+ * the entry a replay proposes carries text only on its file side. The durable
+ * entry it replaces may know more: a kind on its observed side (a number
+ * another program re-stored as text, which the user acknowledged), or on its
+ * base once that observation became the base. While the file still shows
+ * that text (`persisted`, the host's reading at commit), that kind is the
+ * file's, so the replayed entry records that file side with it, exactly as
+ * the next replay's compare (`entry_with_persisted_side`) expects. Dropped,
+ * Save would refuse an unchanged file, or let a later change of the value
+ * back to a number pass unseen. Anything else is returned unchanged.
+ */
+export function replay_entry_keeping_observed_kind(
+    stored: string | CsvDirtyEntry | undefined,
+    entry: string | CsvDirtyEntry | null,
+    persisted: WireHistoryValue,
+    persisted_hyperlink?: CellHyperlink | null,
+): string | CsvDirtyEntry | null {
+    if (entry === null || typeof entry === 'string') return entry;
+    if (stored === undefined || typeof stored === 'string') return entry;
+    const known = dirty_entry_observed_base(stored);
+    if (known.kind === undefined || known.value !== persisted.text) return entry;
+    if (entry.observedBase?.kind !== undefined) return entry;
+    if (entry.link !== undefined && persisted_hyperlink === undefined) return entry;
+    return dirty_entry_with_observed_file_base(entry, make_observed_file_base(
+        persisted.text,
+        persisted.runs,
+        entry.link !== undefined ? persisted_hyperlink : undefined,
+        persisted.formula,
+        known.kind,
+    ));
 }
 
 /**

@@ -362,6 +362,7 @@ import {
     prepared_content_unchanged,
     replay_cell_key,
     replay_cell_matches,
+    replay_entry_keeping_observed_kind,
     replay_highlight_matches,
     replay_highlight_patches,
     type ReplayCellWrite,
@@ -18229,6 +18230,11 @@ export function attach_viewer(
             payload.cells,
             current_content.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined),
         )) return refused('document-changed');
+        // What each written cell's file shows now, for the kind its durable
+        // entry already knows (`replay_entry_keeping_observed_kind`).
+        const content_by_ordinal = new Map(payload.cells.map(
+            (cell, index) => [cell.ordinal, current_content[index]] as const,
+        ));
 
         const highlight_patches = replay_highlight_patches(highlights.map((highlight) => ({
             sheetIndex: payload.highlightSheetIndices.get(highlight.ordinal) ?? -1,
@@ -18241,12 +18247,14 @@ export function attach_viewer(
             return refused('proposal-mismatch');
         }
 
-        const committed_cells = Object.freeze(writes.map((write) => Object.freeze({
+        const committed_cells_for = (cell_writes: typeof writes) => Object.freeze(cell_writes.map((write) => Object.freeze({
             ordinal: write.ordinal,
             resolvedSheetIndex: write.sheetIndex,
             key: write.key,
             entry: write.entry,
         })));
+        // Recomputed inside the compare-and-swap, against the entries it replaces.
+        let committed_cells = committed_cells_for(writes);
         // The row mapping is source-owned, not pending-state-owned, so resolving
         // it before the durable CAS is safe. Keeping the exact terminal material
         // available here lets the updater size the complete response before it
@@ -18305,9 +18313,38 @@ export function attach_viewer(
                 conflicted = true;
                 return current;
             }
+            // An acknowledged stored kind the replaced entry observed stays
+            // with the cell (`replay_entry_keeping_observed_kind`), and the
+            // renderer installs exactly what is stored.
+            const durable_by_sheet = new Map<number, SheetPendingEditCells | undefined>();
+            const kept_writes = writes.map((write) => {
+                const content = content_by_ordinal.get(write.ordinal);
+                if (content === undefined) return write;
+                if (!durable_by_sheet.has(write.sheetIndex)) {
+                    const sheet = identities[write.sheetIndex];
+                    durable_by_sheet.set(write.sheetIndex, pending_edits_for_sheet(
+                        current.pendingEdits,
+                        write.sheetIndex,
+                        sheet?.name,
+                        sheet?.worksheetId,
+                    ));
+                }
+                const cells = durable_by_sheet.get(write.sheetIndex);
+                const stored = cells !== undefined && Object.prototype.hasOwnProperty.call(cells, write.key)
+                    ? cells[write.key]
+                    : undefined;
+                const entry = replay_entry_keeping_observed_kind(
+                    stored,
+                    write.entry,
+                    content.persisted,
+                    content.persistedHyperlink,
+                );
+                return entry === write.entry ? write : { ...write, entry };
+            });
+            committed_cells = committed_cells_for(kept_writes);
             let next = current;
             const by_sheet = new Map<number, (typeof writes)[number][]>();
-            for (const write of writes) {
+            for (const write of kept_writes) {
                 const sheet_writes = by_sheet.get(write.sheetIndex);
                 if (sheet_writes === undefined) by_sheet.set(write.sheetIndex, [write]);
                 else sheet_writes.push(write);

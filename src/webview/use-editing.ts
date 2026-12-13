@@ -22,6 +22,7 @@ import {
     make_observed_file_base,
     type CsvDirtyEntry,
     type CsvObservedFileBase,
+    type StoredCellKind,
     type WorksheetTarget,
 } from '../types';
 import {
@@ -258,18 +259,45 @@ function planned(entry: DirtyEntry, intent: ValueDimensionIntent): PlannedOverla
 /** Attach the current persisted side only when it differs from an entry's
  * original side, adapting the optional link field to the dimensions the entry
  * now carries. Text and hyperlink planners both use this so adding/removing a
- * link cannot leave an invalid observedBase shape. */
+ * link cannot leave an invalid observedBase shape.
+ *
+ * The grid shows text, not how the file stores it. A stored kind a Save
+ * reported for that same text (`prior`'s observed side: a number another
+ * program re-stored as text, which the user has seen) is still the file's,
+ * so it carries over rather than being dropped and raised again. */
 function with_current_file_side(
     entry: CsvDirtyEntry,
     current: ParsedCellEdit,
     current_link: CellHyperlink | null,
+    prior: CsvDirtyEntry | undefined = entry,
 ): CsvDirtyEntry {
     return dirty_entry_with_observed_file_base(entry, make_observed_file_base(
         current.text,
         current.rich,
         entry.link !== undefined ? current_link : undefined,
         current.formula,
+        observed_side_kind(prior, entry, current.text),
     ));
+}
+
+/**
+ * The stored kind a newly observed file side showing `text` keeps. The grid
+ * shows text, not how the file stores it, so only a kind already known for
+ * that same text carries over: one the user acknowledged (`prior`'s observed
+ * side), else the base's own when the text is still the base. Without it,
+ * Save would raise the kind again (a conflict for nothing), or, once a
+ * number another program re-stored as text was acknowledged, let a later
+ * change back to a number pass unseen.
+ */
+function observed_side_kind(
+    prior: CsvDirtyEntry | undefined,
+    entry: CsvDirtyEntry,
+    text: string,
+): StoredCellKind | undefined {
+    if (prior?.observedBase?.kind !== undefined && prior.observedBase.value === text) {
+        return prior.observedBase.kind;
+    }
+    return text === entry.base ? entry.baseKind : undefined;
 }
 
 /**
@@ -421,6 +449,9 @@ function plan_value_write(
                 link_dimension?.link, link_dimension?.baseLink,
                 {
                     baseFormula: persisted.formula,
+                    // Back at the base the entry already had: how the file
+                    // stored it is still known.
+                    baseKind: before_entry?.base === persisted.text ? before_entry.baseKind : undefined,
                     formattingKnown: persisted_formatting_known
                         && (moved_from !== undefined || value_edit_order !== undefined)
                         ? true
@@ -431,6 +462,7 @@ function plan_value_write(
             ),
             persisted,
             persisted_link,
+            before_entry,
         ),
             link_dimension === undefined || moved_from !== undefined || value_edit_order !== undefined
                 ? 'in-overlay' : 'link-only',
@@ -474,6 +506,10 @@ function plan_value_write(
             {
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
                 baseFormula: original.formula,
+                // The base is the entry's own, so is how the file stored it:
+                // without it Save compares text alone, and another program's
+                // change of the number 42 to the text "42" is written over.
+                baseKind: before_entry?.baseKind,
                 formattingKnown: formatting_known,
                 movedFrom: moved_from,
                 valueEditOrder: value_edit_order,
@@ -483,6 +519,7 @@ function plan_value_write(
         ),
         persisted,
         persisted_link,
+        before_entry,
     ),
         'in-overlay',
     );
@@ -1232,6 +1269,7 @@ export function use_editing(
                 persisted.base.rich,
                 current_link,
                 persisted.base.formula,
+                observed_side_kind(entry, entry, persisted.base.text),
             ));
         }
         active_store.observe_file_bases(session_id, observations);

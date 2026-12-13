@@ -2048,3 +2048,167 @@ describe('the history-ordering reservation', () => {
         });
     });
 });
+
+// A replayed Undo over a value a Save wrote carries the kind the file stored it
+// as (`baseKind`). Typing or pasting over that entry keeps the same base, so it
+// must keep its kind: without it, Save compares text alone and writes over
+// another program's change of the number 42 to the text "42".
+describe('use_editing — stored kinds across a re-edit', () => {
+    let kind_store: EditSessionStore | null = null;
+    const kind_rows: (CellData | null)[][] = [
+        [cell('Name'), cell('Age')],
+        [cell('a'), cell('b')],
+        [cell('c'), cell('d')],
+        [cell('42'), cell('')],
+    ];
+
+    function KindHarness() {
+        hook_result = use_editing(make_get_cell_raw(kind_rows), 0, undefined, kind_store!);
+        return null;
+    }
+
+    async function render_with(entry: Record<string, unknown>) {
+        kind_store = create_edit_session_store({ session_id: undefined }, { '3:0': entry } as never);
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+            root!.render(React.createElement(KindHarness));
+        });
+    }
+
+    const replayed_undo = { value: '', base: '42', baseKind: 'n', formattingKnown: true };
+
+    it('keeps the base kind when the cell is typed into again', async () => {
+        await render_with(replayed_undo);
+        await act(async () => { hook_result!.commit_edit(3, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+        // What Save receives, so the host checks the kind on the verified bytes.
+        expect(collect_save_payload(hook_result!.dirty_cells)).toMatchObject({
+            status: 'ready',
+            edits: { '3:0': '81' },
+            dirtyEdits: { '3:0': { value: '81', base: '42', baseKind: 'n' } },
+        });
+    });
+
+    it('keeps the base kind when a paste covers the cell', async () => {
+        await render_with(replayed_undo);
+        await act(async () => {
+            hook_result!.commit_edits([
+                { source_row: 3, source_col: 0, value: '81' },
+                { source_row: 3, source_col: 1, value: 'x' },
+            ], 'Paste');
+        });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+        expect(hook_result!.dirty_cells.get('3:1')?.baseKind).toBeUndefined();
+    });
+
+    it('keeps the base kind when the typing goes back to the file value with a link pending', async () => {
+        await render_with({
+            ...replayed_undo,
+            link: { kind: 'external', target: 'https://example.com/' },
+            baseLink: null,
+        });
+        await act(async () => { hook_result!.commit_edit(3, 0, '42'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '42', base: '42', baseKind: 'n' });
+    });
+
+    it('keeps an acknowledged stored kind while the file still shows that value', async () => {
+        await render_with({ ...replayed_undo, observedBase: { value: '42', kind: 't' } });
+        await act(async () => { hook_result!.commit_edit(3, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({
+            value: '81',
+            base: '42',
+            baseKind: 'n',
+            observedBase: { value: '42', kind: 't' },
+        });
+    });
+
+    it('keeps both stored kinds when a link is added to the cell', async () => {
+        await render_with({ ...replayed_undo, observedBase: { value: '42', kind: 't' } });
+        await act(async () => {
+            hook_result!.commit_hyperlink(3, 0, { kind: 'external', target: 'https://example.com/' });
+        });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({
+            value: '',
+            base: '42',
+            baseKind: 'n',
+            observedBase: { value: '42', kind: 't' },
+        });
+    });
+
+    it('records no kind on a cell whose entry had none', async () => {
+        await render_with({ value: '', base: '42', formattingKnown: true });
+        await act(async () => { hook_result!.commit_edit(3, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toEqual({ value: '81', base: '42', formattingKnown: true });
+    });
+});
+
+// A refresh that only moves the cell's link records a new observed file side.
+// The text is the same, so a stored kind the user already acknowledged for it
+// (a number another program re-stored as text) still describes the file.
+describe('use_editing — acknowledged stored kind across a refresh', () => {
+    const site = { kind: 'external' as const, target: 'https://example.com/' };
+    const other = { kind: 'external' as const, target: 'https://other.example/' };
+    let refresh_store: EditSessionStore | null = null;
+
+    function RefreshHarness({ rows }: { rows: (CellData | null)[][] }) {
+        hook_result = use_editing(make_get_cell_raw(rows), 0, undefined, refresh_store!, {
+            syntax: 'markdown',
+            get_cell: (r, c) => rows[r]?.[c] ?? null,
+        });
+        return null;
+    }
+
+    async function render_refresh(entry: Record<string, unknown>, rows: (CellData | null)[][]) {
+        refresh_store = create_edit_session_store({ session_id: undefined }, { '0:0': entry } as never);
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+            root!.render(React.createElement(RefreshHarness, { rows }));
+        });
+    }
+
+    const acknowledged = {
+        value: '', base: '42', baseKind: 'n', formattingKnown: true,
+        link: site, baseLink: null,
+        observedBase: { value: '42', kind: 't', link: null },
+    };
+
+    it('keeps the kind when only the link changed in the file', async () => {
+        await render_refresh(acknowledged, [[{ raw: '42', formatted: '42', bold: false, italic: false, hyperlink: other }]]);
+        expect(hook_result!.dirty_cells.get('0:0')?.observedBase).toEqual({ value: '42', kind: 't', link: other });
+    });
+
+    it('records the base kind when only the link changed and nothing was acknowledged', async () => {
+        await render_refresh(
+            { value: '', base: '42', baseKind: 'n', formattingKnown: true, link: site, baseLink: null },
+            [[{ raw: '42', formatted: '42', bold: false, italic: false, hyperlink: other }]],
+        );
+        expect(hook_result!.dirty_cells.get('0:0')?.observedBase).toEqual({ value: '42', kind: 'n', link: other });
+        // A retype over it keeps that observed side whole.
+        await act(async () => { hook_result!.commit_edit(0, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('0:0')).toMatchObject({
+            value: '81', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 'n', link: other },
+        });
+    });
+
+    it('keeps an acknowledged kind when the value goes back to that text with a link pending', async () => {
+        await render_refresh(
+            { ...acknowledged, value: '81', observedBase: { value: '73', kind: 't', link: null } },
+            [[{ raw: '73', formatted: '73', bold: false, italic: false }]],
+        );
+        await act(async () => { hook_result!.commit_edit(0, 0, '73'); });
+        expect(hook_result!.dirty_cells.get('0:0')).toEqual({
+            value: '73', base: '73', baseKind: 't', link: site, baseLink: null,
+        });
+        await act(async () => { hook_result!.commit_edit(0, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('0:0')).toMatchObject({ value: '81', base: '73', baseKind: 't' });
+    });
+
+    it('drops the kind when the file text changed too', async () => {
+        await render_refresh(acknowledged, [[{ raw: '73', formatted: '73', bold: false, italic: false, hyperlink: other }]]);
+        expect(hook_result!.dirty_cells.get('0:0')?.observedBase).toEqual({ value: '73', link: other });
+    });
+});

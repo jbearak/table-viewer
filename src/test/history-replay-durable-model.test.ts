@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CellHyperlink, RichText } from '../cell-content';
 import {
     entry_from_wire_overlay,
+    replay_entry_keeping_observed_kind,
     pending_edits_with_replay_writes,
     prepared_content_unchanged,
     replay_cell_key,
@@ -609,5 +610,79 @@ describe('prepared_content_unchanged', () => {
 
     it('refuses when the cell count moved', () => {
         expect(prepared_content_unchanged([cell('a')], [cell('a'), cell('b')])).toBe(false);
+    });
+});
+
+describe('replay_entry_keeping_observed_kind', () => {
+    const acknowledged: CsvDirtyEntry = {
+        value: '81', base: '42', baseKind: 'n', formattingKnown: true, observedBase: { value: '42', kind: 't' },
+    };
+    const shows_42 = { text: '42' };
+
+    it('keeps the kind the replaced entry observed while the file shows that text', () => {
+        expect(replay_entry_keeping_observed_kind(
+            acknowledged,
+            { value: '', base: '42', baseKind: 'n', formattingKnown: true },
+            shows_42,
+        )).toEqual({ value: '', base: '42', baseKind: 'n', formattingKnown: true, observedBase: { value: '42', kind: 't' } });
+        expect(replay_entry_keeping_observed_kind(
+            acknowledged,
+            { value: '', base: '30', formattingKnown: true, observedBase: { value: '42' } },
+            shows_42,
+        )).toEqual({ value: '', base: '30', formattingKnown: true, observedBase: { value: '42', kind: 't' } });
+    });
+
+    it('keeps a kind the replaced entry holds on its base', () => {
+        expect(replay_entry_keeping_observed_kind(
+            { value: '82', base: '73', baseKind: 't' },
+            { value: '81', base: '73' },
+            { text: '73' },
+        )).toEqual({ value: '81', base: '73', baseKind: 't' });
+        expect(replay_entry_keeping_observed_kind(
+            { value: '73', base: '73', baseKind: 't' },
+            { value: '81', base: '42', baseKind: 'n' },
+            { text: '73' },
+        )).toEqual({ value: '81', base: '42', baseKind: 'n', observedBase: { value: '73', kind: 't' } });
+    });
+
+    it('leaves an entry alone when the file shows other text, or the entry has its own observed kind', () => {
+        const plain: CsvDirtyEntry = { value: '', base: '42', formattingKnown: true };
+        expect(replay_entry_keeping_observed_kind(acknowledged, plain, { text: '73' })).toBe(plain);
+        const own_kind: CsvDirtyEntry = { value: '', base: '42', observedBase: { value: '42', kind: 'b' } };
+        expect(replay_entry_keeping_observed_kind(acknowledged, own_kind, shows_42)).toBe(own_kind);
+        expect(replay_entry_keeping_observed_kind({ value: '1', base: '42' }, plain, shows_42)).toBe(plain);
+        expect(replay_entry_keeping_observed_kind('legacy', plain, shows_42)).toBe(plain);
+        expect(replay_entry_keeping_observed_kind(undefined, plain, shows_42)).toBe(plain);
+        expect(replay_entry_keeping_observed_kind(acknowledged, null, shows_42)).toBe(null);
+        expect(replay_entry_keeping_observed_kind(acknowledged, 'legacy', shows_42)).toBe('legacy');
+        const linked: CsvDirtyEntry = { ...plain, link: { kind: 'external', target: 'https://example.com/' }, baseLink: null };
+        expect(replay_entry_keeping_observed_kind(acknowledged, linked, shows_42)).toBe(linked);
+    });
+
+    it('keeps the kind as the base kind when the replayed base is the acknowledged text', () => {
+        const link = { kind: 'external' as const, target: 'https://example.com/' };
+        expect(replay_entry_keeping_observed_kind(
+            { value: '81', base: '42', baseKind: 'n', link, baseLink: null, observedBase: { value: '73', kind: 't', link: null } },
+            { value: '73', base: '73', link, baseLink: null },
+            { text: '73' },
+            null,
+        )).toEqual({ value: '73', base: '73', baseKind: 't', link, baseLink: null });
+    });
+});
+
+describe('stored kind on a link-only replay entry', () => {
+    it('matches a durable link-only entry whose text has a stored kind', () => {
+        const link = { kind: 'external' as const, target: 'https://example.com/' };
+        const stored = make_dirty_entry('42', '42', undefined, undefined, link, null, { baseKind: 'n' });
+        const overlay: WireCellOverlayState = {
+            kind: 'present',
+            value: { kind: 'untouched', anchor: { text: '42', kind: 'n' } },
+            hyperlink: { kind: 'present', value: link, base: null },
+        };
+        expect(entry_from_wire_overlay(overlay)).toEqual({ kind: 'entry', entry: stored });
+        expect(replay_cell_matches({ '3:0': stored }, {
+            sheetIndex: 0, sourceRow: 3, sourceColumn: 0, overlay,
+            persisted: { text: '42' }, persistedHyperlink: null,
+        })).toBe(true);
     });
 });
