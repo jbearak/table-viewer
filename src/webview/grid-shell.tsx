@@ -2055,6 +2055,10 @@ export interface GridShellProps {
     on_header_row_choice_change?: (choice: HeaderRowChoice | undefined) => void;
 }
 
+/** On a sheet of heavy rows (one-row pages, perhaps), the most merge anchors
+ * above the view kept resident with it; each holds one page. */
+export const MAX_HEAVY_VIEW_ANCHORS = 8;
+
 /**
  * Glide DataEditor wrapper (Phase D): virtualized rows fed by the paged loader,
  * lettered columns from sheet meta, VS Code theming, scroll-driven fetching,
@@ -13192,6 +13196,8 @@ export function GridShell({
         ],
     );
 
+    /** The source published a row weight, so its pages hold fewer than 100 rows. */
+    const heavy_rows = (sheet_meta.estimatedRowBytes ?? 0) > 0;
     /** Ask for the rows a view shows: its source intervals and the anchors
      * of merged blocks visible in it. */
     const load_view_rows = useCallback(
@@ -13210,24 +13216,37 @@ export function GridShell({
             // even when pages are a single row. One interval per distinct
             // anchor row, and only for merges actually on screen horizontally,
             // so a scroll event costs one pass over the (capped) merge list.
-            let anchor_rows: Set<number> | undefined;
+            // Each anchor row with the merged area on screen it paints.
+            let anchor_rows: Map<number, number> | undefined;
             for (const m of vertical_merged_ranges) {
                 if (m.y >= start || m.y + m.height <= start) continue;
                 if (m.x >= range.x + range.width || m.x + m.width <= range.x) continue;
-                (anchor_rows ??= new Set()).add(m.y);
+                const area = (Math.min(m.y + m.height - 1, end) - start + 1)
+                    * (Math.min(m.x + m.width, range.x + range.width) - Math.max(m.x, range.x));
+                anchor_rows ??= new Map();
+                anchor_rows.set(m.y, (anchor_rows.get(m.y) ?? 0) + area);
+            }
+            let anchor_list = anchor_rows === undefined ? [] : [...anchor_rows];
+            // Where row weight shrank the pages, each anchor holds a page of
+            // heavy rows resident: keep the anchors of the largest merged
+            // areas only. Ordinary sheets keep every anchor.
+            if (heavy_rows && anchor_list.length > MAX_HEAVY_VIEW_ANCHORS) {
+                anchor_list = anchor_list
+                    .sort(([left_row, left_area], [right_row, right_area]) =>
+                        right_area - left_area || right_row - left_row)
+                    .slice(0, MAX_HEAVY_VIEW_ANCHORS);
             }
             const anchors: { start: number; end: number }[] = [];
-            if (anchor_rows) {
-                for (const row of anchor_rows) {
-                    const projected = pending_projection.row_at(row);
-                    if (projected?.kind === 'source') {
-                        anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow });
-                    }
+            for (const [row] of anchor_list) {
+                const projected = pending_projection.row_at(row);
+                if (projected?.kind === 'source') {
+                    anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow });
                 }
             }
+            // The view's own rows first: the loader requests in this order.
             if (visible.length > 0 || anchors.length > 0) ensure_row_intervals([...visible, ...anchors]);
         },
-        [ensure_row_intervals, pending_projection, vertical_merged_ranges],
+        [ensure_row_intervals, heavy_rows, pending_projection, vertical_merged_ranges],
     );
 
     const on_visible_region_changed = useCallback(

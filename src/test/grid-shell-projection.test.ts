@@ -14083,3 +14083,44 @@ describe('GridShell header names the snapshot shortened', () => {
     });
 });
 
+describe('GridShell merge anchors above the view', () => {
+    const columns = 60;
+    const anchored = async (estimated_row_bytes?: number) => {
+        const indices = Array.from({ length: columns }, (_, column) => column);
+        await render_grid(props({
+            row_count: 3_000,
+            sheet_meta: {
+                ...props().sheet_meta,
+                rowCount: 3_000,
+                sourceRowCount: 3_000,
+                columnCount: columns,
+                columnNames: indices.map((column) => `Column ${column}`),
+                ...(estimated_row_bytes === undefined ? {} : { estimatedRowBytes: estimated_row_bytes }),
+            },
+            column_projection: { visible_to_source: indices, source_to_visible: indices, hidden_count: 0 },
+            // One tall merge per column, each anchored in its own row above the view.
+            merges: indices.map((column) => ({ startRow: column * 10, startCol: column, endRow: 2_000, endCol: column })),
+        }));
+        const on_visible_region_changed = grid_mock.props!.onVisibleRegionChanged as
+            (range: { x: number; y: number; width: number; height: number }) => void;
+        grid_mock.ensure_row_intervals.mockClear();
+        await act(async () => on_visible_region_changed({ x: 0, y: 1_000, width: columns, height: 40 }));
+        return grid_mock.ensure_row_intervals.mock.calls.at(-1)![0] as { start: number; end: number }[];
+    };
+
+    it('keeps every anchor resident with the view on an ordinary sheet', async () => {
+        const intervals = await anchored();
+        expect(intervals[0]).toEqual({ start: 1_000, end: 1_039 });
+        expect(intervals.slice(1)).toHaveLength(columns);
+    });
+
+    it('keeps the eight anchors of the largest merged areas on a sheet of heavy rows, after the view', async () => {
+        const { MAX_HEAVY_VIEW_ANCHORS } = await import('../webview/grid-shell');
+        const intervals = await anchored(33_577_984);
+        expect(intervals[0]).toEqual({ start: 1_000, end: 1_039 });
+        const anchors = intervals.slice(1);
+        expect(anchors).toHaveLength(MAX_HEAVY_VIEW_ANCHORS);
+        // Equal areas: the anchors nearest the view.
+        expect(anchors.map(({ start }) => start)).toEqual([590, 580, 570, 560, 550, 540, 530, 520]);
+    });
+});
