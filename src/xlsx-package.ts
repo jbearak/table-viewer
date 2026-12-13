@@ -74,6 +74,7 @@ import {
     iter_elements,
     iter_elements_markup,
 } from './ooxml-xml';
+import { shallow_tree } from './ooxml-element-tree';
 import { font_to_style, parse_xlsx_string_item } from './xlsx-rich-text';
 import { xlsx_runs_require_inline_string } from './xlsx-cell-value';
 import type { CellTextStyle } from './cell-content';
@@ -1996,6 +1997,51 @@ export interface XlsxWorkbookWriteOptions {
  * came from, following a cut of a cell an earlier cut filled back to that
  * cell, or 0 where a later cut took the formatting away.
  */
+/**
+ * The style an empty cell with no `<c>` shows, keyed `row:col`: its row's,
+ * where the row carries a custom format, else its column's, else the default.
+ */
+function default_cell_styles(
+    xml: Uint8Array,
+    cells: readonly { readonly row: number; readonly col: number }[],
+): Map<string, number> {
+    const wanted_rows = new Set(cells.map(({ row }) => row + 1));
+    const cols: { min: number; max: number; style: number }[] = [];
+    const row_styles = new Map<number, number>();
+    const index = (text: string | null | undefined): number | undefined =>
+        text !== null && text !== undefined && /^\s*\d{1,9}\s*$/.test(text) ? Number(text) : undefined;
+    let row_number = 0;
+    shallow_tree(xml, 3, {
+        keep: (local, namespace, depth, parent, tag) => {
+            if (!SPREADSHEETML_MAIN_NAMESPACES.has(namespace)) return false;
+            if (depth === 1) return local === 'worksheet';
+            if (depth === 2) return local === 'cols' || local === 'sheetData';
+            if (parent?.local === 'cols' && local === 'col') {
+                const text = tag();
+                const min = index(get_xml_attr(text, 'min'));
+                const max = index(get_xml_attr(text, 'max'));
+                const style = index(get_xml_attr(text, 'style'));
+                if (min !== undefined && max !== undefined && style !== undefined) cols.push({ min, max, style });
+            } else if (parent?.local === 'sheetData' && local === 'row') {
+                // A row without `r` follows the one before it.
+                const text = tag();
+                row_number = index(get_xml_attr(text, 'r')) ?? row_number + 1;
+                if (wanted_rows.has(row_number) && /^(1|true)$/.test(get_xml_attr(text, 'customFormat') ?? '')) {
+                    row_styles.set(row_number, index(get_xml_attr(text, 's')) ?? 0);
+                }
+            }
+            return false;
+        },
+    });
+    const styles = new Map<string, number>();
+    for (const { row, col } of cells) {
+        const style = row_styles.get(row + 1)
+            ?? cols.find(({ min, max }) => min <= col + 1 && col + 1 <= max)?.style;
+        if (style !== undefined) styles.set(`${row}:${col}`, style);
+    }
+    return styles;
+}
+
 function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]): Map<string, number> {
     type Step = { readonly row: number; readonly col: number; readonly order: number };
     const by_cell = new Map(edits.map((edit) => [`${edit.row}:${edit.col}`, edit]));
@@ -2035,14 +2081,22 @@ function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]):
         if (moved?.format !== true) continue;
         destinations.set(`${edit.row}:${edit.col}`, origin({ row: moved.row, col: moved.col, order: moved.order ?? 0 }));
     }
-    const stored = worksheet_cell_value_sources(worksheet_scan_input(content), destinations.values());
+    const origins = [...destinations.values()];
+    const stored = worksheet_cell_value_sources(worksheet_scan_input(content), origins);
+    // With no `<c>` of its own, an origin shows its row's or column's style.
+    const missing = origins.filter((from) => !stored.has(`${from.row}:${from.col}`));
+    const defaults = missing.length === 0 ? undefined : default_cell_styles(content, missing);
     const styles = new Map<string, number>();
     for (const edit of edits) {
         const key = `${edit.row}:${edit.col}`;
         const from = destinations.get(key);
         const filled = from === undefined ? -1 : edit.movedFrom!.order ?? 0;
         if ((left.get(key) ?? -1) > filled) styles.set(key, 0);
-        else if (from !== undefined) styles.set(key, stored.get(`${from.row}:${from.col}`)?.style ?? 0);
+        else if (from !== undefined) {
+            const origin = `${from.row}:${from.col}`;
+            const source = stored.get(origin);
+            styles.set(key, source !== undefined ? source.style ?? 0 : defaults?.get(origin) ?? 0);
+        }
     }
     return styles;
 }

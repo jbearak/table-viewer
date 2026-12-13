@@ -2810,6 +2810,28 @@ describe('write_xlsx_cell_edits', () => {
             '/xl/worksheets/sheet1.xml')!.toString('utf8'))).not.toContain('<v>');
     });
 
+    it('moves an empty cell\'s row or column style, as Excel shows it, when it has no <c>', () => {
+        // Column F has style 1; row 3 has style 1 as its custom format. F2 and
+        // G3 have no cell of their own; B2 has one with no style.
+        const styled = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<sheetData>',
+                '<cols><col min="6" max="6" width="9" style="1" customWidth="1"/></cols><sheetData>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3" spans="1:4"', '<row r="3" spans="1:4" s="1" customFormat="1"'],
+        ]);
+        const moved = (row: number, col: number, order: number) => ({ row, col, order, content: { row, col }, format: true as const });
+        const xml = part(write_xlsx_workbook_cell_edits(styled, [{ sheetIndex: 0, edits: [
+            { row: 4, col: 4, value: '', movedFrom: moved(1, 5, 1) },
+            { row: 5, col: 4, value: '', movedFrom: moved(2, 6, 2) },
+            { row: 1, col: 1, value: '' },
+            { row: 6, col: 4, value: '30', movedFrom: moved(1, 1, 3) },
+        ] }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        const open_tag = (ref: string) => new RegExp(`<c r="${ref}"[^>]*>`).exec(xml)?.[0] ?? '';
+        expect(open_tag('E5')).toContain(' s="1"');
+        expect(open_tag('E6')).toContain(' s="1"');
+        // A cell of its own with no style keeps the default style.
+        expect(open_tag('E7')).not.toContain(' s=');
+    });
+
     it('moves a link label as the text it shows', () => {
         // F2 has no cell: the first one-cell link the reader accepts there
         // gives its text. `B4:B4`-style refs count; a later link does not.
