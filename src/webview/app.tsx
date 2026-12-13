@@ -5371,6 +5371,13 @@ export function App(): React.JSX.Element {
                 wake_header_drain();
             }
 
+            // The file changed on disk under the source: a kept histogram
+            // counts its old values, so the next filter editor asks the host
+            // (which answers it with an error until the reload lands).
+            if (msg.type === 'rowData' && msg.unavailable === true) {
+                histogram_cache_ref.current.clear();
+            }
+
             if (msg.type === 'filterHistogram') {
                 const pending = pending_histogram_ref.current;
                 if (!pending || pending.requestId !== msg.requestId) return;

@@ -1481,6 +1481,12 @@ export class ViewerPanelCore {
             || this.receiver_epoch !== prepared.receiverEpoch
             || this._generation !== prepared.generation
         ) return false;
+        // Prepared over a file that has since changed: install no mapping of
+        // the old bytes. The reload reconciles the saved rules again.
+        if (this.source.file_changed?.() === true) {
+            this.report_source_changed();
+            return false;
+        }
         for (const change of prepared.changes) {
             const mapping_moved = mapping_change_moves_rows(
                 this.transform_indices.get(change.sheetIndex),
@@ -2119,6 +2125,9 @@ export class ViewerPanelCore {
                 !source_request_is_current()
                 || (msg.intent === 'restore' && !receiver_is_current())
             ) return;
+            // The file may have changed while the rules were saved: install no
+            // mapping of the old bytes. The reload applies the saved rules.
+            this.assert_source_readable();
 
             const mapping_moved = mapping_change_moves_rows(
                 this.transform_indices.get(msg.sheetIndex),

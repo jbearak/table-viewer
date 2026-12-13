@@ -11,6 +11,23 @@ import { transform_schema_for_sheet, type HostMessage } from '../types';
 
 const ROWS = 4096;
 
+/**
+ * When armed, the fstat of a read's own check after it (`assert_unchanged`)
+ * throws, as on a volume gone away; the checks before a read still pass.
+ */
+const fstat_fault = vi.hoisted(() => ({ armed: false, calls: 0 }));
+vi.mock('node:fs', async (import_original) => {
+    const real = await import_original<typeof import('node:fs')>();
+    const fstatSync = ((...args: Parameters<typeof real.fstatSync>) => {
+        if (fstat_fault.armed && new Error().stack?.includes('assert_unchanged') === true) {
+            fstat_fault.calls += 1;
+            throw Object.assign(new Error('EIO: i/o error, fstat'), { code: 'EIO' });
+        }
+        return real.fstatSync(...args);
+    }) as typeof real.fstatSync;
+    return { ...real, fstatSync, default: { ...real, fstatSync } };
+});
+
 function dataset(base: number) {
     return {
         variables: [
@@ -62,9 +79,14 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
         const source = await open(file);
         const posted: Posted[] = [];
         const changed = vi.fn();
+        /** Runs inside a sort's persistence await, when set. */
+        const commit_hook: { current?: () => Promise<void> } = {};
         const core = new ViewerPanelCore({
             webview: { postMessage: async (message: HostMessage) => { posted.push(message); return true; } },
-        } as never, source, { onSourceChanged: changed });
+        } as never, source, {
+            onSourceChanged: changed,
+            onTransformCommit: async () => { await commit_hook.current?.(); },
+        });
         let seq = 0;
         const reply = (request_id: string) => posted.find((message) => message.requestId === request_id);
         const rows = async (start: number) => {
@@ -102,18 +124,75 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
             core.dispose();
             source.close();
         };
-        return { file, opened_ctime, source, core, posted, changed, rows, histogram, sort, dispose };
+        return { file, opened_ctime, source, core, posted, changed, commit_hook, rows, histogram, sort, dispose };
     }
 
-    it('serves no window the source kept, to a caller that reads it directly', async () => {
+    it.each([
+        { entry: 'read_columns', read: (source: FileParquetDataSource) => source.read_columns(0, 20, 5, [0]), first: '100020' },
+        { entry: 'read_rows', read: (source: FileParquetDataSource) => source.read_rows(0, 0, 4), first: '100000' },
+    ])('serves no window the source kept to a direct $entry', async ({ read, first }) => {
+        // A source of its own per entry point: each finds the change itself,
+        // not through a latch another read set.
         const { file, source, dispose } = await setup();
         try {
-            expect(source.read_columns(0, 20, 5, [0]).rows[0][0]?.raw).toBe('100020');
-            expect(source.read_rows(0, 0, 4).rows[0][0]?.raw).toBe('100000');
+            expect(read(source as FileParquetDataSource).rows[0][0]?.raw).toBe(first);
             overwrite_in_place(file, write(200_000));
-            expect(() => source.read_columns(0, 20, 5, [0])).toThrow(SourceFileChangedError);
-            expect(() => source.read_rows(0, 0, 4)).toThrow(SourceFileChangedError);
+            expect(() => read(source as FileParquetDataSource)).toThrow(SourceFileChangedError);
             expect(source.file_changed()).toBe(true);
+        } finally {
+            dispose();
+        }
+    });
+
+    it('answers a read unavailable, and reloads, when the file cannot be looked at after it', async () => {
+        const { core, changed, rows, dispose } = await setup();
+        try {
+            Object.assign(fstat_fault, { armed: true, calls: 0 });
+            expect(await rows(3000)).toEqual({ first: undefined, unavailable: true });
+            expect(fstat_fault.calls).toBeGreaterThan(0);
+            fstat_fault.armed = false;
+            // Latched: not read on once the file can be looked at again.
+            expect(await rows(3000)).toEqual({ first: undefined, unavailable: true });
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
+        } finally {
+            fstat_fault.armed = false;
+            dispose();
+        }
+    });
+
+    it('installs no sort whose file changed while it was being saved', async () => {
+        const { file, core, changed, commit_hook, sort, rows, dispose } = await setup();
+        try {
+            expect(await sort('desc')).toBe('transformInstalled');
+            const generation = core.generation;
+            commit_hook.current = async () => {
+                commit_hook.current = undefined;
+                overwrite_in_place(file, write(200_000));
+            };
+            expect(await sort('asc')).toBe('transformRefused');
+            expect(core.generation).toBe(generation);
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
+            expect((await rows(0)).unavailable).toBe(true);
+        } finally {
+            dispose();
+        }
+    });
+
+    it('commits no prepared reconciliation once the file changed', async () => {
+        const { file, source, core, changed, dispose } = await setup();
+        try {
+            const prepared = await core.prepare_transform_reconciliation([{
+                sort: [{ colIndex: 0, direction: 'desc' }],
+                filters: [],
+                schema: transform_schema_for_sheet(source.meta().sheets[0]),
+            }], () => false);
+            expect(prepared?.changes).toHaveLength(1);
+            const generation = core.generation;
+            overwrite_in_place(file, write(200_000));
+            expect(core.commit_transform_reconciliation(prepared!)).toBe(false);
+            expect(core.generation).toBe(generation);
+            expect(core.installed_transform_state(0)).toBeUndefined();
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
         } finally {
             dispose();
         }

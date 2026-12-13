@@ -11597,6 +11597,28 @@ describe('GridShell find', () => {
         });
     });
 
+    it('stops a search when rows come back unavailable while it reads one loaded chunk', async () => {
+        let notice_queued = false;
+        grid_mock.get_row.mockImplementation(((row?: number) => {
+            if (row === 9_999 && !notice_queued) {
+                notice_queued = true;
+                // The unavailable reply lands while the scan yields.
+                queueMicrotask(() => { grid_mock.rows_unavailable = true; });
+            }
+            return [cell(row === 10_001 ? 'needle' : 'alpha'), cell('hidden'), cell('beta')];
+        }) as never);
+        grid_mock.ensure_rows_loaded.mockImplementation(async () => !grid_mock.rows_unavailable);
+        const ref = await render_find({}, 10_010);
+        expect(await find(ref, 'needle')).toEqual({ kind: 'stopped' });
+        expect(notice_queued).toBe(true);
+        expect(selected_cell()).toBeUndefined();
+        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning')).toEqual([[{
+            type: 'showWarning',
+            message: expect.stringMatching(/^The file changed on disk/u),
+        }]]);
+    });
+
     it('says once why a search stopped when the file changed on disk', async () => {
         rows_of([['alpha', 'x', 'beta']]);
         grid_mock.ensure_rows_loaded.mockImplementation(async () => {

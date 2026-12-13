@@ -5381,6 +5381,7 @@ export function GridShell({
                     return text;
                 },
                 is_stale,
+                is_unavailable: rows_unavailable,
                 yield_to_ui: () => new Promise((resolve) => setTimeout(resolve, 0)),
             });
             // Said once, at the search's end; not for one cancelled or superseded.
@@ -5400,6 +5401,7 @@ export function GridShell({
         plan_find_chunk,
         repage_count,
         report_rows_unavailable,
+        rows_unavailable,
         select_find_match,
         visible_source_columns.length,
     ]);

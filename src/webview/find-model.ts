@@ -60,6 +60,11 @@ export interface FindScanInput {
     readonly paging_revision?: () => number;
     readonly text_at: (position: FindPosition) => string;
     readonly is_stale: () => boolean;
+    /**
+     * Whether the loaded rows are outdated (the file changed on disk). Asked
+     * after each yield: a chunk already loaded is not read on from then.
+     */
+    readonly is_unavailable?: () => boolean;
     /** Lets the UI breathe; called every `yield_every` cells tested. */
     readonly yield_to_ui: () => Promise<void>;
     readonly yield_every?: number;
@@ -126,7 +131,7 @@ export async function scan_for_match(input: FindScanInput): Promise<FindScanResu
             if (++since_yield >= yield_every) {
                 since_yield = 0;
                 await input.yield_to_ui();
-                if (input.is_stale()) return { kind: 'stopped' };
+                if (input.is_stale() || input.is_unavailable?.() === true) return { kind: 'stopped' };
             }
         }
         return { kind: 'none' };
