@@ -2327,6 +2327,26 @@ export function stored_kind_change_detail(
     return `Type changed in the file (${STORED_CELL_KIND_NAMES[before]} → ${STORED_CELL_KIND_NAMES[after]}).`;
 }
 
+export const UNCONFIRMED_STORED_KIND_DETAIL =
+    'Table Viewer can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.';
+
+/**
+ * A conflict notice's line for a cell whose file side shows nothing that
+ * changed: the same text as the edit's base, read with a kind that
+ * `stored_kind_change_detail` cannot name as a change. Save refused it
+ * because the cell's stored type could not be trusted
+ * (`CsvDirtyEntry.fileKindUnknown`, or a base kind never checked); without
+ * this the notice would show two identical values and no reason. The caller
+ * shows it only when formatting and link did not change either.
+ */
+export function unconfirmed_stored_kind_detail(
+    entry: Pick<CsvDirtyEntry, 'base' | 'baseKind'>,
+    observed: Pick<CsvObservedFileBase, 'value' | 'kind'> | undefined,
+): string | undefined {
+    if (observed?.kind === undefined || observed.value !== entry.base) return undefined;
+    return stored_kind_change_detail(entry, observed) === undefined ? UNCONFIRMED_STORED_KIND_DETAIL : undefined;
+}
+
 /** The latest persisted side of a cell carrying a pending edit. */
 export interface CsvObservedFileBase {
     readonly formula?: true;

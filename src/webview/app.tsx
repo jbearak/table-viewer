@@ -66,6 +66,7 @@ import {
     type StructuralSaveUnresolvedNotice,
     receipt_has_structure,
     stored_kind_change_detail,
+    unconfirmed_stored_kind_detail,
     structure_row_mapper,
     type CsvSaveLifecycle,
     type CsvSaveOperation,
@@ -16180,6 +16181,12 @@ export function App(): React.JSX.Element {
                                             {stored_kind_change_detail(entry, observed) !== undefined && (
                                                 <div className="external-change-detail">
                                                     {stored_kind_change_detail(entry, observed)}
+                                                </div>
+                                            )}
+                                            {!formatting_changed && !link_changed
+                                                && unconfirmed_stored_kind_detail(entry, observed) !== undefined && (
+                                                <div className="external-change-detail">
+                                                    {unconfirmed_stored_kind_detail(entry, observed)}
                                                 </div>
                                             )}
                                             {formatting_changed && (

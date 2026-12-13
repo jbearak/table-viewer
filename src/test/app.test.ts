@@ -13621,6 +13621,51 @@ describe('editing session save and release', () => {
         expect(review_text).toContain('Type changed in the file (number → text).');
     });
 
+    it('gives a reason when the file shows the same value and type (r26: kind not trusted)', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(
+            initial_snapshot_message(make_meta(['Sheet1'], false), {
+                capabilities: { csvEditable: true, csvEditingSupported: true },
+            }),
+        );
+        await acquire_editing_session(post_message);
+        await report_grid_editing(true, true, ['0:0'], {
+            '0:0': {
+                value: '81',
+                base: '42',
+                baseKind: 'n',
+                formattingKnown: true,
+                observedBase: { value: '42', kind: 'n' },
+            },
+        });
+        await click_button('Review changes');
+        const review_text = container!
+            .querySelector('.external-change-review')?.textContent ?? '';
+        expect(review_text).toContain(
+            'Table Viewer can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.',
+        );
+        expect(review_text).not.toContain('Type changed in the file');
+    });
+
+    it('gives no such reason when the type change can be named', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(
+            initial_snapshot_message(make_meta(['Sheet1'], false), {
+                capabilities: { csvEditable: true, csvEditingSupported: true },
+            }),
+        );
+        await acquire_editing_session(post_message);
+        await report_grid_editing(true, true, ['0:0'], {
+            '0:0': {
+                value: '', base: '42', baseKind: 'n', formattingKnown: true, observedBase: { value: '42', kind: 't' },
+            },
+        });
+        await click_button('Review changes');
+        const review_text = container!
+            .querySelector('.external-change-review')?.textContent ?? '';
+        expect(review_text).not.toContain('can\'t confirm');
+    });
+
     it('omits Go to cell when the current projection cannot locate it', async () => {
         const { post_message } = await render_app();
         await dispatch_host_message(
