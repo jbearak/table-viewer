@@ -227,6 +227,25 @@ describe('sanitized_dirty_entry', () => {
 });
 
 describe('stored kinds on dirty entries', () => {
+    it('keeps an observed kind as the base kind when the observed side becomes the base', () => {
+        const link = { kind: 'external' as const, target: 'https://example.com/' };
+        // The user acknowledged the text "73", then put the value back to it
+        // with a link still pending: the observation matches the new base.
+        expect(dirty_entry_with_observed_file_base(
+            { value: '73', base: '73', link, baseLink: null },
+            { value: '73', kind: 't', link: null },
+        )).toEqual({ value: '73', base: '73', baseKind: 't', link, baseLink: null });
+        // A base that already knows its kind keeps it, and still records a different observed one.
+        expect(dirty_entry_with_observed_file_base(
+            { value: '', base: '42', baseKind: 'n' },
+            { value: '42', kind: 't' },
+        )).toEqual({ value: '', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' } });
+        // A kindless observation adds nothing.
+        expect(dirty_entry_with_observed_file_base({ value: '', base: '42' }, { value: '42' }))
+            .toEqual({ value: '', base: '42' });
+    });
+
+
     it('keeps a valid stored kind and drops anything else', () => {
         expect(sanitized_wire_dirty_entry({
             value: '', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' },

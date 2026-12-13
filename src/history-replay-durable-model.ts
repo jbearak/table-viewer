@@ -155,7 +155,9 @@ export function entry_from_wire_overlay(
             valueEditOrder: dimension.valueEditOrder,
             formulaReferenceBases: dimension.formulaReferenceBases,
             formulaAnchors: dimension.formulaAnchors,
-        } : { baseFormula: base.formula },
+        // As `dirty_entry_from_overlay_state`: a link-only entry keeps the
+        // stored kind of the text its link is attached to.
+        } : { baseFormula: base.formula, baseKind: base.kind },
     );
     return { kind: 'entry', entry };
 }

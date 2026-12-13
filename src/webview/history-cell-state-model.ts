@@ -380,7 +380,9 @@ export function dirty_entry_from_overlay_state(
             valueEditOrder: state.value.valueEditOrder,
             formulaReferenceBases: state.value.formulaReferenceBases,
             formulaAnchors: state.value.formulaAnchors,
-        } : { baseFormula: base.formula },
+        // A link-only entry's text is still a stored value: how the file
+        // stored it rides along, or a replay compares it as changed.
+        } : { baseFormula: base.formula, baseKind: base.kind },
     );
     const base_pending = state.value.kind === 'present' && state.value.basePending;
     return base_pending ? { ...entry, base_pending: true } : entry;

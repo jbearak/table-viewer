@@ -864,3 +864,13 @@ function snapshot_of(delta: CellHistoryDelta): CellHistoryDelta {
         persistedHyperlink: null,
     })!;
 }
+
+describe('stored kind on a link-only entry', () => {
+    it('round-trips the kind of the text a pending link is attached to', () => {
+        const link = { kind: 'external' as const, target: 'https://example.com/' };
+        const entry = make_dirty_entry('42', '42', undefined, undefined, link, null, { baseKind: 'n' });
+        const overlay = overlay_state_from_dirty_entry(entry);
+        expect(overlay.value.kind).toBe('untouched');
+        expect(dirty_entry_from_overlay_state(overlay)).toEqual(entry);
+    });
+});

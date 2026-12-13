@@ -2773,10 +2773,15 @@ export function dirty_entry_with_observed_file_base(
         // observations carry none, and an entry without one adopts the host's.
         observed.kind === undefined ? undefined : entry.baseKind ?? observed.kind,
     );
+    const collapsed = observed_file_bases_equal(owned_observed, original);
     return copy_dirty_entry(entry, {
-        observedBase: observed_file_bases_equal(owned_observed, original)
-            ? undefined
-            : owned_observed,
+        observedBase: collapsed ? undefined : owned_observed,
+        // An observed side that becomes the base takes its stored kind with
+        // it: dropped, an acknowledged number-to-text change would be
+        // forgotten and a later change back would pass Save unseen.
+        ...(collapsed && entry.baseKind === undefined && observed.kind !== undefined
+            ? { baseKind: observed.kind }
+            : {}),
     });
 }
 

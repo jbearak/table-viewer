@@ -642,11 +642,36 @@ describe('replay_entry_keeping_observed_kind', () => {
         expect(replay_entry_keeping_observed_kind(acknowledged, 'legacy')).toBe('legacy');
     });
 
+    it('keeps the kind as the base kind when the replayed base is the acknowledged text', () => {
+        const link = { kind: 'external' as const, target: 'https://example.com/' };
+        expect(replay_entry_keeping_observed_kind(
+            { value: '81', base: '42', baseKind: 'n', link, baseLink: null, observedBase: { value: '73', kind: 't', link: null } },
+            { value: '73', base: '73', link, baseLink: null },
+        )).toEqual({ value: '73', base: '73', baseKind: 't', link, baseLink: null });
+    });
+
     it('drops nothing when the kept kind matches the base the entry records', () => {
         // The observation equals the entry's own base side, so no observed side is stored.
         expect(replay_entry_keeping_observed_kind(
             { value: '1', base: '42', baseKind: 't', observedBase: { value: '42', kind: 't' } },
             { value: '', base: '42', baseKind: 't' },
         )).toEqual({ value: '', base: '42', baseKind: 't' });
+    });
+});
+
+describe('stored kind on a link-only replay entry', () => {
+    it('matches a durable link-only entry whose text has a stored kind', () => {
+        const link = { kind: 'external' as const, target: 'https://example.com/' };
+        const stored = make_dirty_entry('42', '42', undefined, undefined, link, null, { baseKind: 'n' });
+        const overlay: WireCellOverlayState = {
+            kind: 'present',
+            value: { kind: 'untouched', anchor: { text: '42', kind: 'n' } },
+            hyperlink: { kind: 'present', value: link, base: null },
+        };
+        expect(entry_from_wire_overlay(overlay)).toEqual({ kind: 'entry', entry: stored });
+        expect(replay_cell_matches({ '3:0': stored }, {
+            sheetIndex: 0, sourceRow: 3, sourceColumn: 0, overlay,
+            persisted: { text: '42' }, persistedHyperlink: null,
+        })).toBe(true);
     });
 });
