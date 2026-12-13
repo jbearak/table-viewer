@@ -2157,7 +2157,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                         older ? 'savedRowUnverifiable' : 'savedSuffixChanged',
                         older
                             ? 'A saved appended row was saved by an older version of Table Viewer, '
-                                + "which didn't record whether its values are numbers or text, so it can't be checked."
+                                + "and what it recorded can't show that the row is safe to remove."
                             : 'A saved appended row changed after it was saved.',
                         {
                             pendingRowIds: [],

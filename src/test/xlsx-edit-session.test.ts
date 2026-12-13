@@ -9037,6 +9037,53 @@ describe('xlsx edit sessions', () => {
                 });
                 expect(Buffer.from(bytes).equals(before)).toBe(true);
                 expect(link_element()).toContain('ref="B4:B4"');
+
+                // The conflict notice says why without blaming value types,
+                // and cancelling the removal lets an ordinary edit save.
+                const conflicts = [{
+                    reason: 'savedRowUnverifiable' as const,
+                    pendingRowIds: [],
+                    tailRemovalIds: [removal.appendHistoryId],
+                }];
+                const pending = create_pending_row_store({ session_id: 'webview' });
+                expect(commit_staged_transaction([pending.stage_replace('webview', pending.snapshot(), {
+                    ...pending.snapshot(), tailRemovals: [removal], conflicts,
+                })!])).toBe(true);
+                const [notice] = pending_change_notices({
+                    singleTable: false,
+                    activeSheetIndex: 0,
+                    worksheets: [{ name: 'People', columnNames: [] }],
+                    refusals: [],
+                    dismissed: new Set(),
+                    conflicts: { worksheetKey: 'People', items: pending.snapshot().conflicts, columnValuesLost: 0 },
+                });
+                expect(notice.sentences).toEqual([
+                    'A row to be removed was saved by an older version of Table Viewer, '
+                        + "and what it recorded can't show that the row is safe to remove.",
+                ]);
+                const cancel = notice.actions.find((action) => action.label === 'Cancel affected row removals')?.intent;
+                if (cancel?.kind !== 'cancelTailRemovals') throw new Error('Missing cancellation action');
+                expect(pending.replace_tail_removals('webview', tail_removals_after_cancellation(
+                    pending.snapshot().tailRemovals,
+                    new Set(cancel.tailRemovalIds),
+                )!)).toBe(true);
+                expect(pending.snapshot()).toMatchObject({ tailRemovals: [], conflicts: [] });
+                const keep_session = await request_edit_session_when_available(panel, 'onto-link-keep-edit');
+                await panel.__receive({
+                    type: 'saveCsv',
+                    operation: workbook_request(keep_session, 'onto-link-keep', save_worksheet({
+                        structuralChanges: pending.snapshot(),
+                    })),
+                });
+                const kept = () => save_results(panel).find((r) => (
+                    r.lifecycle?.operation?.saveRequestId
+                    ?? (r.lifecycle as { correlation?: { saveRequestId?: string } }).correlation?.saveRequestId
+                ) === 'onto-link-keep');
+                await wait_for_observable(() => kept() !== undefined);
+                expect(kept()?.success).toBe(true);
+                expect(sheet()).toContain('Alicia');
+                expect(sheet()).toContain('<row r="4"');
+                expect(link_element()).toContain('ref="B4:B4"');
             },
         );
     });

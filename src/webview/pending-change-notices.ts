@@ -224,7 +224,7 @@ const PENDING_ROW_CONFLICT_TEXT: Readonly<Record<string, string>> = Object.freez
     templateChanged: 'The row-format template changed.',
     savedSuffixChanged: 'The saved worksheet suffix changed.',
     savedRowUnverifiable: 'A row to be removed was saved by an older version of Table Viewer, '
-        + "which didn't record whether its values are numbers or text, so it can't be checked.",
+        + "and what it recorded can't show that the row is safe to remove.",
 });
 
 function is_layout_conflict(conflict: PendingStructuralConflict): boolean {

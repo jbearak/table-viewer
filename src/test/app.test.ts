@@ -19625,7 +19625,7 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         await vi.waitUntil(() => warnings().length > 0);
         expect(warnings()).toEqual([
             "Can't undo appended rows saved by an older version of Table Viewer: "
-                + "it didn't record whether their values are numbers or text, so they can't be checked."
+                + "what it recorded can't show that they are safe to remove."
                 + ' The rows were kept, and history moved past this step.',
         ]);
         expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();
