@@ -57,6 +57,7 @@ import {
     scan_rows,
     utf8_text,
     worksheet_scan_input,
+    xml_character_data,
 } from './ooxml-worksheet-scan';
 import {
     create_number_format_resolver,
@@ -1232,6 +1233,46 @@ function moved_note_parts(
  * that another program has since given a note is no longer the row that was
  * saved: removing it would leave the note behind for the next row there.
  */
+/**
+ * What a stored `<c>` is, as one letter: `f` for any formula (whatever the
+ * reader renders of it, a What-If data table or a shared formula without its
+ * master included), `t` text (shared, inline or a formula-less `str`), `b`
+ * boolean, `e` error, `i` an ISO date cell (`t="d"`), `n` a number. Null
+ * for a cell that holds nothing (no formula, value or inline string).
+ */
+function stored_cell_kind(type: string | null, has_formula: boolean, has_value: boolean): string | null {
+    if (has_formula) return 'f';
+    // A styled cell that holds nothing.
+    if (!has_value) return null;
+    switch (type) {
+        case 's':
+        case 'inlineStr':
+        case 'str': return 't';
+        case 'b': return 'b';
+        case 'e': return 'e';
+        case 'd': return 'i';
+        default: return 'n';
+    }
+}
+
+/**
+ * Whether the first `name` element in `[from, to)` (or, with `every`, any of
+ * them: each run of an inline string has its own `<t>`) holds character data.
+ * `<v/>`, `<v></v>` and `<v><!-- blank --></v>` hold none. Whitespace does
+ * count: Excel never writes `<v> </v>`, so such a cell is taken as holding a
+ * value, which can only refuse a removal, never allow one.
+ */
+function holds_text(xml: Uint8Array, name: string, from: number, to: number, every = false): boolean {
+    for (let position = from; position < to;) {
+        const element = find_first_element(xml, name, position, to);
+        if (element === null) return false;
+        if (xml_character_data(xml, element.inner_start, element.inner_end) !== '') return true;
+        if (!every) return false;
+        position = element.end;
+    }
+    return false;
+}
+
 export function xlsx_saved_append_row_reader(
     raw: Uint8Array,
     sheet_index: number,
@@ -1239,6 +1280,8 @@ export function xlsx_saved_append_row_reader(
 ): {
     readonly format_at: (index: number) => XlsxPendingRowFormat;
     readonly note_rows: () => ReadonlySet<number>;
+    /** Each stored cell's {@link stored_cell_kind}, by column, for the request's row; empty cells left out. */
+    readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
 } {
     if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
         throw new Error('Invalid worksheet append format request');
@@ -1277,7 +1320,7 @@ export function xlsx_saved_append_row_reader(
     });
     if (requests.length === 0) {
         const invalid = (): never => { throw new Error('Invalid worksheet append format request'); };
-        return { format_at: invalid, note_rows: invalid };
+        return { format_at: invalid, note_rows: invalid, kinds_at: invalid };
     }
 
     let zip: ZipPackage;
@@ -1299,7 +1342,7 @@ export function xlsx_saved_append_row_reader(
     // with their raw `s` attribute.
     const wanted_rows = new Set<number>();
     for (const row of template_rows) if (row !== null) wanted_rows.add(row);
-    const row_cells = new Map<number, { col: number; raw_style: string | null }[]>();
+    const row_cells = new Map<number, { col: number; raw_style: string | null; kind: string | null }[]>();
     const rows: ReturnType<typeof scan_rows> = wanted_rows.size === 0
         ? new Map()
         : scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
@@ -1313,6 +1356,23 @@ export function xlsx_saved_append_row_reader(
                 cells.push({
                     col,
                     raw_style: get_tag_attr(xml, cell.start, cell.inner_start, 's'),
+                    kind: cell.inner_end <= cell.inner_start
+                        ? null
+                        : stored_cell_kind(
+                            get_tag_attr(xml, cell.start, cell.inner_start, 't'),
+                            find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+                            holds_text(xml, 'v', cell.inner_start, cell.inner_end)
+                                || (() => {
+                                    const string_item = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
+                                    return string_item !== null && holds_text(
+                                        xml,
+                                        't',
+                                        string_item.inner_start,
+                                        string_item.inner_end,
+                                        true,
+                                    );
+                                })(),
+                        ),
                 });
             },
         });
@@ -1496,6 +1556,13 @@ export function xlsx_saved_append_row_reader(
     return {
         format_at,
         note_rows: () => note_rows ??= worksheet_note_rows(zip, part.path),
+        kinds_at: (index) => {
+            const row = template_rows[index];
+            if (row === undefined) throw new Error('Invalid worksheet append format request');
+            return new Map((row === null ? [] : row_cells.get(row) ?? []).flatMap(
+                ({ col, kind }) => kind === null ? [] : [[col, kind] as const],
+            ));
+        },
     };
 }
 

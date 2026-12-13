@@ -99,6 +99,7 @@ import {
     type PendingAppendBasis,
     type PendingStructuralChanges,
     type PendingStructuralConflict,
+    type PendingTailRemoval,
     pending_rows,
     appended_rows,
     pending_changes_carry_layout,
@@ -1213,6 +1214,12 @@ function history_header_sheet(
  * this view cannot follow the file.
  */
 type ReplayLanding = 'applied' | 'unstaged' | 'diverged';
+
+/** Why the host says a saved-row removal can't be made, and which one. */
+interface TailRemovalRefusal {
+    readonly reason: 'changed' | 'olderReceipt';
+    readonly tailRemovalId: string;
+}
 
 export function App(): React.JSX.Element {
     const [meta, set_meta] = useState<WorkbookMeta | null>(null);
@@ -3261,7 +3268,7 @@ export function App(): React.JSX.Element {
     const tail_removal_validation_seq_ref = useRef(0);
     const pending_tail_removal_validations_ref = useRef(new Map<string, {
         readonly sourceGeneration: number;
-        readonly resolve: (valid: boolean) => void;
+        readonly resolve: (valid: boolean | TailRemovalRefusal) => void;
     }>());
     const excel_header_request_seq_ref = useRef(0);
     const excel_header_request_prefix_ref = useRef(
@@ -9506,27 +9513,75 @@ export function App(): React.JSX.Element {
                         // The save planner repeats this against fresh file bytes and
                         // fingerprints; this immediate check keeps an obviously-grown
                         // worksheet from appearing to accept the undo meanwhile.
-                        const suffix_is_safe = planned.plans.every((plan) => {
-                            // Undoing a saved append on a worksheet with a layout
-                            // change is refused: both assume the source rows keep
-                            // their physical place.
-                            if (
-                                plan.next.tailRemovals.length > 0
-                                && has_live_layout_change(plan.next)
-                            ) return false;
+                        // Undoing a saved append on a worksheet with a layout
+                        // change is refused: both assume the source rows keep
+                        // their physical place. Discarding the layout change
+                        // lifts it, so the step stays.
+                        if (planned.plans.some((plan) => (
+                            plan.next.tailRemovals.length > 0
+                            && has_live_layout_change(plan.next)
+                        ))) {
+                            refuse_history_press(
+                                "Can't undo appended rows because the worksheet changed after they were saved.",
+                            );
+                            return;
+                        }
+                        const ends_worksheet = (
+                            plan: PendingRowHistoryPlan,
+                            removals: readonly PendingTailRemoval[],
+                        ): boolean => {
                             const sheet_index = worksheet_target_index(sheets, plan.worksheet);
                             if (sheet_index === undefined) return false;
                             const source_row_count = sheets[sheet_index]?.sourceRowCount;
                             if (source_row_count === undefined) return false;
-                            return plan.next.tailRemovals.every(
-                                (removal, index, removals) => removal.sourceRow
+                            return removals.every(
+                                (removal, index) => removal.sourceRow
                                     === source_row_count - removals.length + index,
                             );
-                        });
+                        };
+                        const suffix_is_safe = planned.plans.every(
+                            (plan) => ends_worksheet(plan, plan.next.tailRemovals),
+                        );
+                        // Removals earlier Undos staged that no longer end the
+                        // worksheet are theirs, not this step's: Save's conflict
+                        // notice offers to cancel them.
+                        const staged_is_safe = planned.plans.every(
+                            (plan) => ends_worksheet(plan, plan.expected.tailRemovals),
+                        );
+                        // The saved rows this step would remove, beyond those
+                        // earlier Undos already staged.
+                        const added_ids = new Set(planned.plans.flatMap((plan) => {
+                            const staged = new Set(plan.expected.tailRemovals.map(
+                                (removal) => removal.appendHistoryId,
+                            ));
+                            return plan.next.tailRemovals
+                                .map((removal) => removal.appendHistoryId)
+                                .filter((id) => !staged.has(id));
+                        }));
+                        /**
+                         * The file says this step's rows can't be removed, now or
+                         * on a later press: keep them and take their removal out
+                         * of the step, so it and earlier steps can still be undone.
+                         * A step whose other changes touch the rows stays as it was.
+                         */
+                        const skip_unremovable_rows = (said: string): void => {
+                            const outcome = history_store_ref.current?.skip_saved_row_removals(
+                                direction,
+                                current.entry,
+                                added_ids,
+                            ) ?? 'kept';
+                            refuse_history_press(said + (outcome === 'dropped'
+                                ? ' The rows were kept, and history moved past this step.'
+                                : outcome === 'stripped'
+                                    ? ' The rows were kept; undo again for the rest of this step.'
+                                    : ''));
+                        };
                         if (!suffix_is_safe) {
-                            refuse_history_press(
-                                "Can't undo appended rows because the worksheet changed after they were saved.",
-                            );
+                            // Rows another program added or removed: the saved
+                            // rows are no longer the worksheet's last.
+                            const said = "Can't undo appended rows because the worksheet changed after they were saved.";
+                            if (staged_is_safe) skip_unremovable_rows(said);
+                            else refuse_history_press(said);
                             return;
                         }
                         const removals_to_validate = planned.plans.flatMap((plan) => {
@@ -9557,7 +9612,7 @@ export function App(): React.JSX.Element {
                                 'tail-removal-validation',
                                 ++tail_removal_validation_seq_ref.current,
                             ].join(':');
-                            const valid = await new Promise<boolean>((resolve) => {
+                            const valid = await new Promise<boolean | TailRemovalRefusal>((resolve) => {
                                 pending_tail_removal_validations_ref.current.set(request_id, {
                                     sourceGeneration: source_generation,
                                     resolve,
@@ -9571,6 +9626,17 @@ export function App(): React.JSX.Element {
                                 });
                             });
                             if (history_document_ref.current !== replay_document) return;
+                            if (typeof valid === 'object') {
+                                const said = valid.reason === 'olderReceipt'
+                                    ? "Can't undo appended rows saved by an older version of Table Viewer: "
+                                        + "it didn't record whether their values are numbers or text, so they can't be checked."
+                                    : "Can't undo appended rows because the worksheet changed after they were saved.";
+                                // A removal an earlier Undo staged is that step's,
+                                // and Save's conflict notice offers to cancel it.
+                                if (added_ids.has(valid.tailRemovalId)) skip_unremovable_rows(said);
+                                else refuse_history_press(said);
+                                return;
+                            }
                             if (!valid) {
                                 refuse_history_press(
                                     "Can't undo appended rows because the worksheet changed after they were saved.",
@@ -12606,11 +12672,13 @@ export function App(): React.JSX.Element {
                 const pending = pending_tail_removal_validations_ref.current.get(msg.requestId);
                 if (pending === undefined) return;
                 pending_tail_removal_validations_ref.current.delete(msg.requestId);
-                pending.resolve(
-                    msg.valid
-                    && msg.sourceGeneration === pending.sourceGeneration
-                    && msg.sourceGeneration === source_generation_ref.current,
-                );
+                const current = msg.sourceGeneration === pending.sourceGeneration
+                    && msg.sourceGeneration === source_generation_ref.current;
+                pending.resolve(msg.valid
+                    ? current
+                    : current && msg.reason !== undefined && msg.tailRemovalId !== undefined
+                        ? { reason: msg.reason, tailRemovalId: msg.tailRemovalId }
+                        : false);
             } else if (msg.type === 'discardEditSessionResult') {
                 const pending = discard_cleanup_ref.current;
                 if (pending !== undefined && pending.session === msg.editSessionId) {

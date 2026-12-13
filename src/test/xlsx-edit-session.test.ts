@@ -29,6 +29,10 @@ import { HISTORY_REPLAY_LEASE_TTL_MS } from '../history-replay-protocol';
 import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
 import { sheet_cells } from './pending-edits-helper';
+import { saved_row_snapshot_fingerprint } from '../saved-append-row';
+import { create_pending_row_store } from '../webview/pending-row-store';
+import { tail_removals_after_cancellation } from '../webview/pending-row-history';
+import { commit_staged_transaction } from '../webview/staged-mutation';
 
 /**
  * The whole xlsx edit path, from the Edit button to the bytes on disk.
@@ -481,6 +485,7 @@ describe('xlsx edit sessions', () => {
     async function save_appended_row(
         panel: Awaited<ReturnType<typeof open_ready_xlsx>>,
         prefix: string,
+        value = `${prefix}-saved`,
     ) {
         await panel.__receive({
             type: 'requestEditSession',
@@ -512,7 +517,7 @@ describe('xlsx edit sessions', () => {
         });
         const original_row = {
             id: admission.rowIds![0],
-            cells: { 0: { value: `${prefix}-saved`, valueEditOrder: 1 } },
+            cells: { 0: { value, valueEditOrder: 1 } },
             formatTemplateId: admission.formatTemplate!.id,
             createdOrder: 1,
         };
@@ -8247,6 +8252,244 @@ describe('xlsx edit sessions', () => {
             },
         });
         expect(Buffer.from(bytes).equals(before_save)).toBe(true);
+    });
+
+    it('refuses to remove a saved appended row whose number another program stored as text', async () => {
+        // The number 42 and the text "42" look the same in General format, so
+        // a product ID corrected to text would have been deleted by Undo.
+        const panel = await open_ready_xlsx(file_path, versioned_state_store({}));
+        const opened = latest_snapshot(panel).sourceGeneration;
+        const assignment = await save_appended_row(panel, 'kind', '42');
+        await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened);
+        const people = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+        await panel.__receive({
+            type: 'retainedSavedAppendAuthoritiesChanged',
+            authorities: [{ ...people, appendHistoryIds: [assignment.pendingRowId], pendingRowIds: [] }],
+        });
+        const removal = {
+            appendHistoryId: assignment.pendingRowId,
+            sourceRow: assignment.sourceRow,
+            savedFingerprint: assignment.savedFingerprint,
+        };
+        const validate = async (request_id: string) => {
+            const session = await request_edit_session_when_available(panel, `${request_id}-edit`);
+            await panel.__receive({
+                type: 'validateTailRemovalReplay',
+                requestId: request_id,
+                editSessionId: session,
+                sourceGeneration: latest_snapshot(panel).sourceGeneration,
+                worksheets: [{ ...people, removals: [removal] }],
+            });
+            await panel.__receive({ type: 'releaseEditSession', editSessionId: session });
+            return (panel.__messages.find((message) => (
+                typeof message === 'object'
+                && message !== null
+                && (message as { type?: unknown }).type === 'tailRemovalReplayValidated'
+                && (message as { requestId?: unknown }).requestId === request_id
+            )) as { valid?: boolean } | undefined)?.valid;
+        };
+        expect(await validate('kind-saved')).toBe(true);
+
+        // Another program stores the same text as a string, in place, keeping
+        // the cell's style, so nothing else about the row changes.
+        const sheet_part = '/xl/worksheets/sheet1.xml';
+        const zip = ZipPackage.open(bytes);
+        const xml = Buffer.from(zip.read(sheet_part)!).toString('utf8');
+        const ref = `A${assignment.sourceRow + 1}`;
+        const changed = xml.replace(
+            new RegExp(`(<c r="${ref}"(?: s="\\d+")?)><v>42</v></c>`),
+            '$1 t="inlineStr"><is><t>42</t></is></c>',
+        );
+        expect(changed).not.toBe(xml);
+        zip.replace(sheet_part, Buffer.from(changed, 'utf8'));
+        const before_change = latest_snapshot(panel).sourceGeneration;
+        bytes = zip.write();
+        await vscode_mock.__getActiveWatchers()[0].__fireChange();
+        await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before_change);
+
+        expect(await validate('kind-text')).toBe(false);
+        const before_save = new Uint8Array(bytes);
+        const session = await request_edit_session_when_available(panel, 'kind-save-edit');
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: workbook_request(session, 'kind-save', save_worksheet({
+                edits: {},
+                dirtyEdits: {},
+                structuralChanges: {
+                    formatTemplates: [],
+                    appendedRows: [],
+                    tailRemovals: [{ ...removal, savedRow: assignment.savedRow! }],
+                    conflicts: [],
+                },
+            })),
+        });
+        await wait_for_observable(() => save_results(panel).some(
+            (result) => result.lifecycle.operation.saveRequestId === 'kind-save',
+        ));
+        const refused = save_results(panel).find(
+            (result) => result.lifecycle.operation.saveRequestId === 'kind-save',
+        )!;
+        expect(refused).toMatchObject({
+            success: false,
+            rejection: {
+                reason: 'structuralConflict',
+                structuralReason: 'savedSuffixChanged',
+                tailRemovalIds: [assignment.pendingRowId],
+            },
+        });
+        expect(Buffer.from(bytes).equals(before_save)).toBe(true);
+
+        // Not a dead end: the conflict notice's "Cancel affected row removals"
+        // (`cancel_tail_removals`) keeps the row, which drops the removal and
+        // the conflict naming it, and the remaining edit saves.
+        const pending = create_pending_row_store({ session_id: 'webview' });
+        expect(commit_staged_transaction([pending.stage_replace('webview', pending.snapshot(), {
+            ...pending.snapshot(),
+            tailRemovals: [{ ...removal, savedRow: assignment.savedRow! }],
+            conflicts: [{
+                reason: 'savedSuffixChanged',
+                pendingRowIds: [],
+                tailRemovalIds: [assignment.pendingRowId],
+            }],
+        })!])).toBe(true);
+        expect(pending.replace_tail_removals('webview', tail_removals_after_cancellation(
+            pending.snapshot().tailRemovals,
+            new Set([assignment.pendingRowId]),
+        )!)).toBe(true);
+        expect(pending.snapshot()).toMatchObject({ tailRemovals: [], conflicts: [] });
+        const keep_session = await request_edit_session_when_available(panel, 'kind-keep-edit');
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: workbook_request(keep_session, 'kind-keep', save_worksheet({
+                structuralChanges: pending.snapshot(),
+            })),
+        });
+        await wait_for_observable(() => save_results(panel).some(
+            (result) => result.lifecycle?.operation?.saveRequestId === 'kind-keep',
+        ));
+        expect(save_results(panel).find(
+            (result) => result.lifecycle?.operation?.saveRequestId === 'kind-keep',
+        )?.success).toBe(true);
+        const kept = Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
+        expect(kept).toContain('Alicia');
+        expect(kept).toMatch(new RegExp(`<c r="${ref}"[^>]*t="inlineStr"><is><t>42</t></is></c>`));
+    });
+
+    it('checks a saved row an older version recorded by what Save wrote its values as', async () => {
+        // Receipts from before value kinds keep each value's text. Save writes
+        // that text the way the writer classifies it, so most rows still
+        // verify; one whose kind depended on the version that saved it can't.
+        const people = { sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+        /** Save `value` as a new row, then Save its removal from a draft an older version left. */
+        const remove_with_older_receipt = async (prefix: string, value: string, retype = false) => {
+            const saving = await open_ready_xlsx(file_path, versioned_state_store({}));
+            const assignment = await save_appended_row(saving, prefix, value);
+            controller_of(saving).dispose();
+            await controller_of(saving).drain();
+            const { valueKinds: _, ...older_row } = assignment.savedRow!;
+            const removal = {
+                appendHistoryId: assignment.pendingRowId,
+                sourceRow: assignment.sourceRow,
+                savedFingerprint: saved_row_snapshot_fingerprint(older_row),
+                savedRow: older_row,
+            };
+            if (retype) {
+                const zip = ZipPackage.open(bytes);
+                const xml = Buffer.from(zip.read('/xl/worksheets/sheet1.xml')!).toString('utf8');
+                const changed = xml.replace(
+                    new RegExp(`(<c r="A${assignment.sourceRow + 1}"(?: s="\\d+")?)><v>${value}</v></c>`),
+                    `$1 t="inlineStr"><is><t>${value}</t></is></c>`,
+                );
+                expect(changed).not.toBe(xml);
+                zip.replace('/xl/worksheets/sheet1.xml', Buffer.from(changed, 'utf8'));
+                bytes = zip.write();
+            }
+            const panel = await open_ready_xlsx(file_path, versioned_state_store({
+                pendingEdits: [{
+                    ...people,
+                    cells: {},
+                    formatTemplates: [],
+                    appendedRows: [],
+                    tailRemovals: [removal],
+                }],
+            }));
+            const before = new Uint8Array(bytes);
+            // What Undo asks first, with the authority the draft carried.
+            const validation_session = await request_edit_session_when_available(panel, `${prefix}-validate-edit`);
+            await panel.__receive({
+                type: 'validateTailRemovalReplay',
+                requestId: `${prefix}-validate`,
+                editSessionId: validation_session,
+                sourceGeneration: latest_snapshot(panel).sourceGeneration,
+                worksheets: [{ sheetIndex: 0, ...people, removals: [{
+                    appendHistoryId: removal.appendHistoryId,
+                    sourceRow: removal.sourceRow,
+                    savedFingerprint: removal.savedFingerprint,
+                }] }],
+            });
+            await panel.__receive({ type: 'releaseEditSession', editSessionId: validation_session });
+            const validation = panel.__messages.find((message) => (
+                typeof message === 'object'
+                && message !== null
+                && (message as { type?: unknown }).type === 'tailRemovalReplayValidated'
+                && (message as { requestId?: unknown }).requestId === `${prefix}-validate`
+            )) as { valid?: boolean; reason?: string; tailRemovalId?: string } | undefined;
+            const session = await request_edit_session_when_available(panel, `${prefix}-remove-edit`);
+            await panel.__receive({
+                type: 'saveCsv',
+                operation: workbook_request(session, `${prefix}-remove`, save_worksheet({
+                    edits: {},
+                    dirtyEdits: {},
+                    structuralChanges: {
+                        formatTemplates: [],
+                        appendedRows: [],
+                        tailRemovals: [removal],
+                        conflicts: [],
+                    },
+                })),
+            });
+            await wait_for_observable(() => save_results(panel).some(
+                (result) => result.lifecycle?.operation?.saveRequestId === `${prefix}-remove`
+                    || (result.lifecycle as { correlation?: { saveRequestId?: string } }).correlation
+                        ?.saveRequestId === `${prefix}-remove`,
+            ));
+            const result = save_results(panel).at(-1)!;
+            controller_of(panel).dispose();
+            await controller_of(panel).drain();
+            return {
+                result,
+                unchanged: Buffer.from(bytes).equals(before),
+                validation: validation === undefined ? undefined : {
+                    valid: validation.valid,
+                    reason: validation.reason,
+                    tailRemovalId: validation.tailRemovalId === removal.appendHistoryId ? 'this row' : validation.tailRemovalId,
+                },
+            };
+        };
+
+        const number = await remove_with_older_receipt('older-number', '42');
+        expect(number.validation).toEqual({ valid: true, reason: undefined, tailRemovalId: undefined });
+        expect(number.result).toMatchObject({ success: true });
+        expect(number.unchanged).toBe(false);
+
+        // A number another program stored again as text is still a change.
+        const retyped = await remove_with_older_receipt('older-retyped', '42', true);
+        expect(retyped.validation).toEqual({ valid: false, reason: 'changed', tailRemovalId: 'this row' });
+        expect(retyped.result).toMatchObject({
+            success: false,
+            rejection: { reason: 'structuralConflict', structuralReason: 'savedSuffixChanged' },
+        });
+        expect(retyped.unchanged).toBe(true);
+
+        // 10^18 has 19 digits counting its zeros, which versions before
+        // 2026-11-14 wrote as text: what this one was can't be checked.
+        const long = await remove_with_older_receipt('older-long', '1000000000000000000');
+        expect(long.validation).toEqual({ valid: false, reason: 'olderReceipt', tailRemovalId: 'this row' });
+        expect(long.result).toMatchObject({
+            success: false,
+            rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
+        });
+        expect(long.unchanged).toBe(true);
     });
 
     it('keeps saved-row authority while its worksheet is temporarily absent', async () => {

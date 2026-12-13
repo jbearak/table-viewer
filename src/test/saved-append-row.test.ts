@@ -5,12 +5,16 @@ import { build_source_from_buffer } from '../data-source/from-buffer';
 import { ZipPackage } from '../zip-package';
 import {
     first_changed_saved_row,
+    first_unremovable_saved_row,
     persisted_saved_row_snapshot,
     physical_row_format,
+    physical_row_receipt_reader,
+    saved_row_snapshot_fingerprint,
     saved_row_unchanged,
     source_row_cells_for_fingerprint,
 } from '../saved-append-row';
 import type { DataSource } from '../data-source/interface';
+import { own_saved_appended_row_snapshot, type SavedAppendedRowSnapshot } from '../pending-changes';
 
 const enc = new TextEncoder();
 
@@ -21,11 +25,12 @@ function snapshot_of(
     xlsx_bytes: Uint8Array | undefined,
 ) {
     const cells = source_row_cells_for_fingerprint(source, 0, source_row);
-    return persisted_saved_row_snapshot(
-        { cells },
-        physical_row_format(source, 0, source_row, xlsx_bytes),
-        cells,
-    );
+    // A save reads kinds back only from a workbook.
+    if (xlsx_bytes === undefined) {
+        return persisted_saved_row_snapshot({ cells }, physical_row_format(source, 0, source_row, undefined), cells);
+    }
+    const reader = physical_row_receipt_reader(source, 0, [source_row], xlsx_bytes);
+    return persisted_saved_row_snapshot({ cells }, reader.format_at(0), cells, reader.value_kinds_at(0, cells));
 }
 
 const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
@@ -177,6 +182,265 @@ describe('saved appended rows', () => {
         expect(() => first_changed_saved_row(source, 0, saved, broken)).toThrow(/invalid height/);
         expect(first_changed_saved_row(source, 0, changed, broken)).toBe(1);
     });
+    describe('by what each stored cell is', () => {
+        const basic = new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'basic.xlsx')));
+        const SHEET = '/xl/worksheets/sheet1.xml';
+
+        /**
+         * `basic.xlsx` with worksheet row 3 (the last row) holding `cells`, as
+         * another program would store it, plus a rich shared string at index 11
+         * and a Text-formatted (`@`) cell style at index 2.
+         */
+        function with_last_row(cells: string, row_attributes = ''): Uint8Array {
+            const zip = ZipPackage.open(basic);
+            const sheet = Buffer.from(zip.read(SHEET)!).toString('utf8');
+            const row = sheet.replace(
+                /<row r="3" [^>]*>.*?<\/row>/u,
+                `<row r="3" spans="1:4"${row_attributes}>${cells}</row>`,
+            );
+            expect(row).not.toBe(sheet);
+            zip.replace(SHEET, Buffer.from(row, 'utf8'));
+            const sst = Buffer.from(zip.read('/xl/sharedStrings.xml')!).toString('utf8');
+            zip.replace('/xl/sharedStrings.xml', Buffer.from(sst
+                .replace('count="11" uniqueCount="11"', 'count="12" uniqueCount="12"')
+                .replace('</sst>', '<si><r><rPr><b/></rPr><t>Bob</t></r></si></sst>'), 'utf8'));
+            const styles = Buffer.from(zip.read('/xl/styles.xml')!).toString('utf8');
+            zip.replace('/xl/styles.xml', Buffer.from(styles
+                .replace('<cellXfs count="2">', '<cellXfs count="3">')
+                .replace('</cellXfs>', '<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'), 'utf8'));
+            return zip.write();
+        }
+
+        /** Whether the last row of `saved` still verifies once it reads as `now`. */
+        async function verifies(saved: string, now: string): Promise<boolean> {
+            const saved_bytes = with_last_row(saved);
+            const before = await build_source_from_buffer(saved_bytes, 'book.xlsx');
+            const savedRow = snapshot_of(before, 2, saved_bytes);
+            const now_bytes = with_last_row(now);
+            const after = await build_source_from_buffer(now_bytes, 'book.xlsx');
+            return saved_row_unchanged(after, 0, { sourceRow: 2, savedRow }, now_bytes);
+        }
+
+        it('counts a value stored again as another kind with the same text as changed', async () => {
+            const cases: readonly [saved: string, now: string][] = [
+                // A product ID corrected from a number to text.
+                ['<c r="A3"><v>42</v></c>', '<c r="A3" t="inlineStr"><is><t>42</t></is></c>'],
+                ['<c r="A3" t="inlineStr"><is><t>42</t></is></c>', '<c r="A3"><v>42</v></c>'],
+                ['<c r="A3" t="b"><v>1</v></c>', '<c r="A3" t="inlineStr"><is><t>true</t></is></c>'],
+                ['<c r="A3" t="e"><v>#N/A</v></c>', '<c r="A3" t="inlineStr"><is><t>#N/A</t></is></c>'],
+                ['<c r="A3"><f>1+1</f><v>2</v></c>', '<c r="A3" t="inlineStr"><is><t>=1+1</t></is></c>'],
+                ['<c r="A3" s="1"><v>45078</v></c>', '<c r="A3" s="1" t="inlineStr"><is><t>2023-06-01T00:00:00.000Z</t></is></c>'],
+                // A date serial and an ISO date cell show the same date.
+                ['<c r="A3" s="1"><v>45078</v></c>', '<c r="A3" s="1" t="d"><v>2023-06-01T00:00:00.000Z</v></c>'],
+                // The reader renders no formula for a What-If data table or a
+                // shared formula whose master is gone; the stored cell has one.
+                ['<c r="A3"><v>42</v></c>', '<c r="A3"><f t="dataTable" ref="A3" r1="A1"/><v>42</v></c>'],
+                ['<c r="A3"><v>42</v></c>', '<c r="A3"><f t="shared" si="9"/><v>42</v></c>'],
+                // A formula with no cached result, in a cell the row left blank.
+                ['<c r="A3"><v>42</v></c>', '<c r="A3"><v>42</v></c><c r="B3"><f t="dataTable" ref="B3" r1="A1"/></c>'],
+                ['<c r="A3"><v>42</v></c>', '<c r="A3"><v>42</v></c><c r="B3"><f t="shared" si="9"/></c>'],
+            ];
+            for (const [saved, now] of cases) {
+                expect(await verifies(saved, saved), saved).toBe(true);
+                expect(await verifies(saved, now), `${saved} -> ${now}`).toBe(false);
+            }
+        });
+
+        it('keeps a styled blank whose value element is empty', async () => {
+            for (const blank of [
+                '<c r="B3" s="1"><v/></c>',
+                '<c r="B3" s="1"><v></v></c>',
+                '<c r="B3" t="inlineStr"><is/></c>',
+                // A comment is no character data.
+                '<c r="B3" s="1"><v><!-- blank --></v></c>',
+                '<c r="B3" t="inlineStr"><is><t><!-- blank --></t></is></c>',
+            ]) {
+                const row = `<c r="A3"><v>42</v></c>${blank}`;
+                expect(await verifies(row, row), row).toBe(true);
+            }
+            // A zero is a value, and a stored blank another program fills is a change.
+            expect(await verifies('<c r="A3"><v>0</v></c>', '<c r="A3"><v>0</v></c>')).toBe(true);
+            expect(await verifies(
+                '<c r="A3"><v>42</v></c><c r="B3" s="1"><v><!-- blank --></v></c>',
+                '<c r="A3"><v>42</v></c><c r="B3" s="1"><f t="dataTable" ref="B3" r1="A1"/></c>',
+            )).toBe(false);
+        });
+
+        it('reads an inline string as text when any of its runs holds some', async () => {
+            const row = '<c r="A3" t="inlineStr"><is><r><t></t></r><r><rPr><b/></rPr><t>Bob</t></r></is></c>';
+            const bytes = with_last_row(row);
+            const source = await build_source_from_buffer(bytes, 'book.xlsx');
+            const savedRow = snapshot_of(source, 2, bytes);
+            expect(savedRow.valueKinds).toBe('t');
+            // As an older receipt records it, the text verifies.
+            const { valueKinds: _, ...older_row } = savedRow;
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow: older_row }, bytes)).toBe(true);
+            expect(await verifies(row, row)).toBe(true);
+            expect(await verifies(row, '<c r="A3"><v>42</v></c>')).toBe(false);
+        });
+
+        it('keeps text the same kind however it is stored', async () => {
+            expect(await verifies(
+                '<c r="A3" t="s"><v>5</v></c>',
+                '<c r="A3" t="inlineStr"><is><t>Bob</t></is></c>',
+            )).toBe(true);
+            expect(await verifies(
+                '<c r="A3" t="s"><v>5</v></c>',
+                '<c r="A3" t="str"><v>Bob</v></c>',
+            )).toBe(true);
+            expect(await verifies(
+                '<c r="A3" t="s"><v>11</v></c>',
+                '<c r="A3" t="inlineStr"><is><r><rPr><b/></rPr><t>Bob</t></r></is></c>',
+            )).toBe(true);
+        });
+
+        it('keeps a formula whose cached result alone changed', async () => {
+            // Excel's recalculation and the viewer's later saves rewrite or
+            // drop a cache without changing what the cell is.
+            const saved = '<c r="A3"><f>B3*2</f><v>50</v></c><c r="B3"><v>25</v></c>';
+            for (const now of [
+                '<c r="A3"><f>B3*2</f><v>60</v></c><c r="B3"><v>25</v></c>',
+                '<c r="A3"><f>B3*2</f></c><c r="B3"><v>25</v></c>',
+                '<c r="A3" t="str"><f>B3*2</f><v>fifty</v></c><c r="B3"><v>25</v></c>',
+                '<c r="A3" t="e"><f>B3*2</f><v>#VALUE!</v></c><c r="B3"><v>25</v></c>',
+            ]) {
+                expect(await verifies(saved, now), now).toBe(true);
+            }
+            expect(await verifies(saved, '<c r="A3"><f>B3*3</f><v>50</v></c><c r="B3"><v>25</v></c>'))
+                .toBe(false);
+        });
+
+        it('reads kinds the same way for a row the view does not show', async () => {
+            const saved_bytes = with_last_row('<c r="A3"><v>42</v></c>');
+            const before = await build_source_from_buffer(saved_bytes, 'book.xlsx');
+            const savedRow = snapshot_of(before, 2, saved_bytes);
+            const unprojected = async (bytes: Uint8Array) => Object.assign(
+                Object.create(await build_source_from_buffer(bytes, 'book.xlsx')) as DataSource,
+                { projected_row_index: () => undefined },
+            );
+            expect(saved_row_unchanged(await unprojected(saved_bytes), 0, { sourceRow: 2, savedRow }, saved_bytes))
+                .toBe(true);
+            const text = with_last_row('<c r="A3" t="inlineStr"><is><t>42</t></is></c>');
+            expect(saved_row_unchanged(await unprojected(text), 0, { sourceRow: 2, savedRow }, text))
+                .toBe(false);
+        });
+
+        describe('from a receipt an older version recorded, without kinds', () => {
+            /** How a removal of the last row reads when its receipt has no kinds. */
+            async function older(
+                saved: string,
+                now = saved,
+                change: (row: SavedAppendedRowSnapshot) => SavedAppendedRowSnapshot = (row) => row,
+                row_attributes = '',
+            ) {
+                const saved_bytes = with_last_row(saved, row_attributes);
+                const before = await build_source_from_buffer(saved_bytes, 'book.xlsx');
+                const { valueKinds: _, ...older_row } = snapshot_of(before, 2, saved_bytes);
+                const now_bytes = with_last_row(now, row_attributes);
+                const after = await build_source_from_buffer(now_bytes, 'book.xlsx');
+                return first_unremovable_saved_row(
+                    after,
+                    0,
+                    [{ sourceRow: 2, savedRow: change(older_row) }],
+                    now_bytes,
+                )?.reason ?? 'unchanged';
+            }
+
+            it('verifies only what every version of Save wrote the same way', async () => {
+                for (const row of [
+                    // A number in a General cell, and text that reads as nothing else.
+                    '<c r="A3"><v>42</v></c>',
+                    '<c r="A3"><v>-1.5</v></c>',
+                    '<c r="A3" t="s"><v>5</v></c>',
+                    '<c r="A3" t="s"><v>11</v></c>',
+                    '<c r="A3" t="inlineStr"><is><t>#N/A</t></is></c>',
+                    // A number starts it, but the whole value is text.
+                    '<c r="A3" t="inlineStr"><is><t>42 widgets</t></is></c>',
+                    '<c r="A3" s="1" t="inlineStr"><is><t>6 Main St</t></is></c>',
+                    // A styled cell that holds nothing beside a value.
+                    '<c r="A3"><v>42</v></c><c r="B3" s="1"/>',
+                    // Text that is no date or number under a Text or date format.
+                    '<c r="A3" s="2" t="inlineStr"><is><t>Bob</t></is></c>',
+                    '<c r="A3" s="1" t="inlineStr"><is><t>Bob</t></is></c>',
+                ]) {
+                    expect(await older(row), row).toBe('unchanged');
+                }
+            });
+
+            it('still sees a value stored again as another kind', async () => {
+                expect(await older('<c r="A3"><v>42</v></c>', '<c r="A3" t="inlineStr"><is><t>42</t></is></c>'))
+                    .toBe('changed');
+                expect(await older('<c r="A3"><v>42</v></c>', '<c r="A3"><f t="dataTable" ref="A3" r1="A1"/><v>42</v></c>'))
+                    .toBe('changed');
+                expect(await older(
+                    '<c r="A3"><v>42</v></c>',
+                    '<c r="A3"><v>42</v></c><c r="B3"><f t="dataTable" ref="B3" r1="A1"/></c>',
+                )).toBe('changed');
+                // Save writes #N/A typed into a new row as text.
+                expect(await older('<c r="A3" t="inlineStr"><is><t>#N/A</t></is></c>', '<c r="A3" t="e"><v>#N/A</v></c>'))
+                    .toBe('changed');
+            });
+
+            it('refuses, as saved by an older version, any value it can\u2019t be sure of', async () => {
+                for (const row of [
+                    // Number-, boolean-, date- or formula-like text.
+                    '<c r="A3" t="inlineStr"><is><t>00123</t></is></c>',
+                    '<c r="A3" t="inlineStr"><is><t>TRUE</t></is></c>',
+                    '<c r="A3" t="inlineStr"><is><t>2023-06-01</t></is></c>',
+                    '<c r="A3" s="1" t="inlineStr"><is><t>6/1/2023</t></is></c>',
+                    // A pasted literal `=1+1` is text, a typed one a formula.
+                    '<c r="A3" t="inlineStr"><is><t>=1+1</t></is></c>',
+                    '<c r="A3"><f>B3*2</f><v>50</v></c><c r="B3"><v>25</v></c>',
+                    // Anything stored under a date or Text format.
+                    '<c r="A3" s="1"><v>45078</v></c>',
+                    '<c r="A3" s="1"><v>-5</v></c>',
+                    '<c r="A3" s="1"><v>60</v></c>',
+                    '<c r="A3" s="2" t="inlineStr"><is><t>42</t></is></c>',
+                    '<c r="A3" s="2"><v>42</v></c>',
+                    // A boolean reads back as boolean-like text.
+                    '<c r="A3" t="b"><v>1</v></c>',
+                    // 10^18 has 19 digits counting its zeros: text before 2026-11-14.
+                    '<c r="A3"><v>1000000000000000000</v></c>',
+                ]) {
+                    expect(await older(row), row).toBe('olderReceipt');
+                }
+                // A number under a date style its row lends it.
+                expect(await older('<c r="A3"><v>42</v></c>', undefined, undefined, ' s="1" customFormat="1"'))
+                    .toBe('olderReceipt');
+                // A moved cell keeps the kind it had where it came from.
+                expect(await older('<c r="A3"><v>42</v></c>', undefined, (row) => ({
+                    ...row,
+                    cells: { ...row.cells, 0: { ...row.cells[0]!, movedFrom: { sourceRow: 1, sourceColumn: 1 } as never } },
+                }))).toBe('olderReceipt');
+            });
+
+            it('leaves CSV receipts, which never had kinds, as they were', async () => {
+                const csv = await build_source_from_buffer(enc.encode('name,qty\nadded,2\n'), 'table.csv');
+                const csv_last = csv.meta().sheets[0].sourceRowCount - 1;
+                const csv_row = snapshot_of(csv, csv_last, undefined);
+                expect(csv_row.valueKinds).toBeUndefined();
+                expect(saved_row_unchanged(csv, 0, { sourceRow: csv_last, savedRow: csv_row }, undefined))
+                    .toBe(true);
+            });
+        });
+
+        it('carries kinds through a stored receipt and its fingerprint', async () => {
+            const source = await build_source_from_buffer(basic, 'book.xlsx');
+            const savedRow = snapshot_of(source, 2, basic);
+            const stored = own_saved_appended_row_snapshot(JSON.parse(JSON.stringify(savedRow)));
+            expect(stored.valueKinds).toBe('tnbn');
+            expect(saved_row_snapshot_fingerprint(stored)).toBe(saved_row_snapshot_fingerprint(savedRow));
+            // A receipt whose kinds were stripped no longer matches its fingerprint.
+            const { valueKinds: _, ...stripped } = savedRow;
+            expect(saved_row_snapshot_fingerprint(stripped)).not.toBe(saved_row_snapshot_fingerprint(savedRow));
+            expect(() => own_saved_appended_row_snapshot({ ...savedRow, valueKinds: 'd' }))
+                .toThrow(/value kinds/u);
+            // One kind per stored cell.
+            expect(() => own_saved_appended_row_snapshot({ ...savedRow, valueKinds: 'tnb' }))
+                .toThrow(/value kinds/u);
+        });
+    });
+
     describe('with a note another program added', () => {
         const basic = new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'basic.xlsx')));
 

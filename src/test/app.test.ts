@@ -19551,6 +19551,188 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         expect(sent(post_message, 'showWarning')).toBeUndefined();
     });
 
+    it('says why Undo of a row an older version saved is refused, keeps the row, and moves past it', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true },
+        }));
+        await acquire_editing_session(post_message, 'older-receipt-session');
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        // An earlier step, which must stay reachable.
+        record_cell_edit(props.history_store!, 'earlier', 'base');
+        const removal = {
+            appendHistoryId: 'saved-row-id',
+            sourceRow: 0,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: {}, format: { kind: 'none' as const } },
+        };
+        const record = props.history_store!.stage_record({
+            label: 'Cancel row removal',
+            changes: [{
+                kind: 'tailRemoval',
+                delta: {
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    appendHistoryId: removal.appendHistoryId,
+                    before: removal,
+                    after: null,
+                    beforeIndex: 0,
+                    afterIndex: null,
+                },
+            }],
+        });
+        expect(record.commit()).toBe(true);
+        record.notify();
+        post_message.mockClear();
+
+        await undo_via_menu();
+        await vi.waitUntil(() => sent(post_message, 'validateTailRemovalReplay') !== undefined);
+        const validation = sent(post_message, 'validateTailRemovalReplay');
+        await dispatch_host_message({
+            type: 'tailRemovalReplayValidated',
+            requestId: validation.requestId,
+            sourceGeneration: validation.sourceGeneration,
+            valid: false,
+            reason: 'olderReceipt',
+            tailRemovalId: 'saved-row-id',
+        });
+        const warnings = () => post_message.mock.calls
+            .map(([message]) => message as { type?: string; message?: string })
+            .filter((message) => message.type === 'showWarning')
+            .map((message) => message.message);
+        await vi.waitUntil(() => warnings().length > 0);
+        expect(warnings()).toEqual([
+            "Can't undo appended rows saved by an older version of Table Viewer: "
+                + "it didn't record whether their values are numbers or text, so they can't be checked."
+                + ' The rows were kept, and history moved past this step.',
+        ]);
+        expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();
+        // Not stuck: the next Undo reaches the step before it.
+        expect(props.history_store!.snapshot().undoStack.map((entry) => entry.action.label))
+            .toEqual(['Edit cell']);
+        expect(props.history_store!.snapshot().redoStack).toEqual([]);
+    });
+
+    it('keeps a step when the rows an earlier Undo staged are what no longer end the worksheet', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true },
+        }));
+        await request_edit_session();
+        // An earlier Undo staged the removal of row 2; another program has
+        // since deleted that row, so the worksheet has one row.
+        await dispatch_host_message({
+            type: 'editSessionResult',
+            granted: true,
+            editSessionId: 'staged-suffix-session',
+            sheetIndex: 0,
+            pendingChanges: {
+                sheetIndex: 0,
+                sheetName: 'Sheet1',
+                cells: {},
+                formatTemplates: [],
+                appendedRows: [],
+                tailRemovals: [{
+                    appendHistoryId: 'staged-row-id',
+                    sourceRow: 1,
+                    savedFingerprint: 'fingerprint',
+                    savedRow: { cells: {}, format: { kind: 'none' } },
+                }],
+                conflicts: [],
+            },
+        });
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        const removal = {
+            appendHistoryId: 'saved-row-id',
+            sourceRow: 0,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: {}, format: { kind: 'none' as const } },
+        };
+        const record = props.history_store!.stage_record({
+            label: 'Cancel row removal',
+            changes: [{
+                kind: 'tailRemoval',
+                delta: {
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    appendHistoryId: removal.appendHistoryId,
+                    before: removal,
+                    after: null,
+                    beforeIndex: 0,
+                    afterIndex: null,
+                },
+            }],
+        });
+        expect(record.commit()).toBe(true);
+        record.notify();
+        post_message.mockClear();
+
+        await undo_via_menu();
+        const warnings = () => post_message.mock.calls
+            .map(([message]) => message as { type?: string; message?: string })
+            .filter((message) => message.type === 'showWarning')
+            .map((message) => message.message);
+        await vi.waitUntil(() => warnings().length > 0);
+        expect(warnings()).toEqual([
+            "Can't undo appended rows because the worksheet changed after they were saved.",
+        ]);
+        expect(props.history_store!.snapshot().undoStack.map((entry) => entry.action.label))
+            .toEqual(['Cancel row removal']);
+    });
+
+    it('keeps a step whose own rows are fine when a removal an earlier Undo staged fails', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true },
+        }));
+        await acquire_editing_session(post_message, 'staged-removal-session');
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        const removal = {
+            appendHistoryId: 'saved-row-id',
+            sourceRow: 0,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: {}, format: { kind: 'none' as const } },
+        };
+        const record = props.history_store!.stage_record({
+            label: 'Cancel row removal',
+            changes: [{
+                kind: 'tailRemoval',
+                delta: {
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    appendHistoryId: removal.appendHistoryId,
+                    before: removal,
+                    after: null,
+                    beforeIndex: 0,
+                    afterIndex: null,
+                },
+            }],
+        });
+        expect(record.commit()).toBe(true);
+        record.notify();
+        post_message.mockClear();
+
+        await undo_via_menu();
+        await vi.waitUntil(() => sent(post_message, 'validateTailRemovalReplay') !== undefined);
+        const validation = sent(post_message, 'validateTailRemovalReplay');
+        // The host names a removal this step doesn't add.
+        await dispatch_host_message({
+            type: 'tailRemovalReplayValidated',
+            requestId: validation.requestId,
+            sourceGeneration: validation.sourceGeneration,
+            valid: false,
+            reason: 'changed',
+            tailRemovalId: 'staged-earlier-row-id',
+        });
+        const warnings = () => post_message.mock.calls
+            .map(([message]) => message as { type?: string; message?: string })
+            .filter((message) => message.type === 'showWarning')
+            .map((message) => message.message);
+        await vi.waitUntil(() => warnings().length > 0);
+        expect(warnings()).toEqual([
+            "Can't undo appended rows because the worksheet changed after they were saved.",
+        ]);
+        expect(props.history_store!.snapshot().undoStack.map((entry) => entry.action.label))
+            .toEqual(['Cancel row removal']);
+    });
+
     /** Record one typed edit of A1, the way the grid records a committed cell. */
     function record_cell_edit(history: HistoryStore, text: string, base: string) {
         const delta = build_cell_history_delta({

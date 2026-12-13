@@ -12,6 +12,13 @@ import type {
     PendingRowFormat,
     SavedAppendedRowSnapshot,
 } from './pending-changes';
+import { display_date_to_serial, number_format_is_date, type DateMode } from './spreadsheet-format';
+import {
+    classify_xlsx_cell_value,
+    is_text_number_format,
+    iso_to_serial,
+    xlsx_number_read_back,
+} from './xlsx-cell-value';
 import { xlsx_saved_append_row_reader } from './xlsx-package';
 
 function content_digest(bytes: Uint8Array): string {
@@ -93,6 +100,7 @@ export function saved_row_snapshot_fingerprint(
     return content_digest(new TextEncoder().encode(JSON.stringify({
         cells,
         format: canonical_saved_row_format(row.format),
+        ...(row.valueKinds === undefined ? {} : { valueKinds: row.valueKinds }),
         ...(row.viewerRowHeight === undefined ? {} : {
             viewerRowHeight: row.viewerRowHeight,
         }),
@@ -121,6 +129,7 @@ export function persisted_saved_row_snapshot(
     >,
     format: PendingRowFormat,
     physical_cells: Readonly<Record<string, PendingRowCell>>,
+    value_kinds?: string,
 ): SavedAppendedRowSnapshot {
     const cells: Record<string, PendingRowCell> = {};
     const columns = new Set([
@@ -148,6 +157,7 @@ export function persisted_saved_row_snapshot(
     return Object.freeze({
         cells: Object.freeze(cells),
         format,
+        ...(value_kinds === undefined ? {} : { valueKinds: value_kinds }),
         ...(viewer_row_height === undefined ? {} : {
             viewerRowHeight: viewer_row_height,
         }),
@@ -196,6 +206,41 @@ export function source_row_cells_for_fingerprint(
 }
 
 /**
+ * {@link SavedAppendedRowSnapshot.valueKinds} for `cells` (as
+ * {@link source_row_cells_for_fingerprint} reads them) from the kinds stored
+ * in the package's row: a formula is a formula whatever the reader renders of
+ * it, and an ISO date cell is not a number under a date format. `x` marks a
+ * cell with no stored `<c>` (a link on an empty cell).
+ */
+function stored_value_kinds(
+    cells: Readonly<Record<string, PendingRowCell>>,
+    stored: ReadonlyMap<number, string>,
+): string {
+    return Object.keys(cells).map((column) => stored.get(Number(column)) ?? 'x').join('');
+}
+
+/**
+ * {@link physical_row_format_reader}, plus each row's
+ * {@link SavedAppendedRowSnapshot.valueKinds} from the same read of the
+ * package, for a save receipt. XLSX only.
+ */
+export function physical_row_receipt_reader(
+    source: DataSource,
+    sheet_index: number,
+    source_rows: readonly number[],
+    xlsx_bytes: Uint8Array,
+): {
+    readonly format_at: (index: number) => PendingRowFormat;
+    readonly value_kinds_at: (index: number, cells: Readonly<Record<string, PendingRowCell>>) => string;
+} {
+    const reader = physical_row_reader(source, sheet_index, source_rows, xlsx_bytes);
+    return {
+        format_at: reader.format_at,
+        value_kinds_at: (index, cells) => stored_value_kinds(cells, reader.kinds_at(index)),
+    };
+}
+
+/**
  * The format a worksheet row has on disk now: captured from the workbook
  * package for XLSX (`xlsx_bytes`), and `{ kind: 'none' }` for formats without
  * row presentation (CSV/TSV), which pass no bytes.
@@ -224,6 +269,7 @@ export function physical_row_format_reader(
 }
 
 const NO_NOTE_ROWS: ReadonlySet<number> = new Set();
+const NO_KINDS: ReadonlyMap<number, string> = new Map();
 
 /**
  * {@link physical_row_format_reader}, plus the worksheet rows that carry a
@@ -237,9 +283,14 @@ function physical_row_reader(
 ): {
     readonly format_at: (index: number) => PendingRowFormat;
     readonly note_rows: () => ReadonlySet<number>;
+    readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
 } {
     if (xlsx_bytes === undefined) {
-        return { format_at: () => ({ kind: 'none' }), note_rows: () => NO_NOTE_ROWS };
+        return {
+            format_at: () => ({ kind: 'none' }),
+            note_rows: () => NO_NOTE_ROWS,
+            kinds_at: () => NO_KINDS,
+        };
     }
     const sheet = source.meta().sheets[sheet_index];
     if (!sheet) throw new Error('A saved appended row lost its worksheet.');
@@ -259,22 +310,28 @@ function physical_row_reader(
 
 /**
  * Whether the worksheet row at `sourceRow` still holds exactly the cells and
- * physical format that were saved there, and no note. Viewer-only state (row
- * height, highlights) is not compared. `source` and `xlsx_bytes` must describe the
- * same verified file; CSV/TSV pass no bytes. Throws when the row cannot be
- * read at all.
+ * physical format that were saved there, and no note. In a workbook a cell's
+ * kind counts too: a number stored again as text is a change. Viewer-only
+ * state (row height, highlights) is not compared. `source` and `xlsx_bytes`
+ * must describe the same verified file; CSV/TSV pass no bytes. Throws when the
+ * row cannot be read at all.
  */
 export function saved_row_unchanged(
     source: DataSource,
     sheet_index: number,
     saved: {
         readonly sourceRow: number;
-        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>;
+        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format' | 'valueKinds'>;
     },
     xlsx_bytes: Uint8Array | undefined,
 ): boolean {
     return first_changed_saved_row(source, sheet_index, [saved], xlsx_bytes) === -1;
 }
+
+type SavedRowEntry = {
+    readonly sourceRow: number;
+    readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format' | 'valueKinds'>;
+};
 
 /**
  * {@link saved_row_unchanged} for every row of `saved`, reading the package
@@ -283,30 +340,124 @@ export function saved_row_unchanged(
 export function first_changed_saved_row(
     source: DataSource,
     sheet_index: number,
-    saved: readonly {
-        readonly sourceRow: number;
-        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>;
-    }[],
+    saved: readonly SavedRowEntry[],
     xlsx_bytes: Uint8Array | undefined,
 ): number {
-    if (saved.length === 0) return -1;
+    return first_unremovable_saved_row(source, sheet_index, saved, xlsx_bytes)?.index ?? -1;
+}
+
+/**
+ * The first row of `saved` that may not be removed, and why: it `changed`, or
+ * it was saved by an older version whose receipt can't show what its cells
+ * are (`olderReceipt`). Undefined when every row is unchanged.
+ */
+export function first_unremovable_saved_row(
+    source: DataSource,
+    sheet_index: number,
+    saved: readonly SavedRowEntry[],
+    xlsx_bytes: Uint8Array | undefined,
+): { readonly index: number; readonly reason: 'changed' | 'olderReceipt' } | undefined {
+    if (saved.length === 0) return undefined;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const { format_at, note_rows } = physical_row_reader(
+    const { format_at, note_rows, kinds_at } = physical_row_reader(
         source,
         sheet_index,
         saved.map((entry) => entry.sourceRow),
         xlsx_bytes,
     );
-    return saved.findIndex((entry, index) => {
+    for (const [index, entry] of saved.entries()) {
         const format = format_at(index);
         // A note another program attached to the row is not part of what was
         // saved there. Removing the row would leave the note behind, and the
         // next row written at that position would wear it.
-        if (note_rows().has(entry.sourceRow)) return true;
-        return saved_row_physical_fingerprint({
-            cells: source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow),
+        if (note_rows().has(entry.sourceRow)) return { index, reason: 'changed' };
+        const cells = source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow);
+        if (saved_row_physical_fingerprint({
+            cells,
             format,
-        }) !== saved_row_physical_fingerprint(entry.savedRow);
-    });
+        }) !== saved_row_physical_fingerprint(entry.savedRow)) return { index, reason: 'changed' };
+        if (xlsx_bytes === undefined) continue;
+        const stored = kinds_at(index);
+        // A stored cell the row doesn't show, such as a What-If data table
+        // with no cached result, holds something the receipt never saw.
+        for (const column of stored.keys()) {
+            if (cells[column] === undefined) return { index, reason: 'changed' };
+        }
+        const kinds = entry.savedRow.valueKinds ?? older_receipt_value_kinds(entry.savedRow, cells);
+        if (kinds === undefined) return { index, reason: 'olderReceipt' };
+        if (kinds !== stored_value_kinds(cells, stored)) return { index, reason: 'changed' };
+    }
+    return undefined;
+}
+
+/**
+ * For a receipt recorded before value kinds were, the kinds its values were
+ * saved as, where every version of the writer agrees: text that reads as
+ * nothing else, and a number in a General cell. Undefined for any other
+ * value, which only the version or the gesture that wrote it could tell: a
+ * number-, date-, boolean- or formula-like text (a pasted literal `=1+1` is
+ * text), anything under a date or Text format, a moved cell (it keeps the
+ * kind it had where it came from), or a link.
+ */
+function older_receipt_value_kinds(
+    saved: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>,
+    cells: Readonly<Record<string, PendingRowCell>>,
+): string | undefined {
+    const number_formats = saved.format.kind === 'xlsx' ? saved.format.cellNumberFormats : undefined;
+    let kinds = '';
+    for (const column of Object.keys(cells)) {
+        const cell = saved.cells[column];
+        if (cell === undefined || cell.movedFrom !== undefined || cell.link != null) return undefined;
+        // Read back, runs come only from a string cell.
+        if (cell.valueRuns !== undefined) {
+            kinds += 't';
+            continue;
+        }
+        const number_format = number_formats?.[Number(column)];
+        if (number_format === undefined) return undefined;
+        const text = cell.value.trim();
+        const general = number_format === null || number_format.code.toLowerCase() === 'general';
+        if (general && xlsx_number_read_back(text) !== undefined && fits_every_writer(text)) {
+            kinds += 'n';
+            continue;
+        }
+        const datemode: DateMode = number_format?.date1904 ? 1 : 0;
+        // The writer's own classification of the whole value, as each version
+        // ran it: Text format was ignored before 2026-12-10, and dates typed as
+        // the column shows them were text before 2026-11-14.
+        const context = {
+            datemode,
+            is_text_format: number_format !== null && is_text_number_format(number_format.code),
+            is_date_style: (serial: number) => number_format !== null && number_format_is_date(number_format, serial),
+        };
+        const today = number_format === null ? context : {
+            ...context,
+            display_date_serial: (value: string) => display_date_to_serial(value, number_format.code, datemode),
+        };
+        const classified_as_other = [
+            today,
+            { ...today, is_text_format: false },
+            { ...context, is_text_format: false },
+        ].some((variant) => classify_xlsx_cell_value(cell.value, variant).kind !== 'string');
+        const reads_as_other = text === ''
+            || text.startsWith('=')
+            || /^(true|false)$/iu.test(text)
+            || classified_as_other
+            || !Number.isNaN(Number(text))
+            || iso_to_serial(text, datemode) !== null
+            || (number_format !== null
+                && display_date_to_serial(text, number_format.code, datemode) !== null);
+        if (reads_as_other) return undefined;
+        kinds += 't';
+    }
+    return kinds;
+}
+
+/**
+ * Whether every version wrote this number text as a number: before
+ * 2026-11-14 the writer counted trailing zeros among its 15 digits.
+ */
+function fits_every_writer(text: string): boolean {
+    return text.replace(/[eE][+-]?\d+$/u, '').replace(/[^0-9]/gu, '').replace(/^0+/u, '').length <= 15;
 }

@@ -434,6 +434,17 @@ export interface PendingAppendedRow {
 export interface SavedAppendedRowSnapshot {
     readonly cells: Readonly<Record<string, PendingRowCell>>;
     readonly format: PendingRowFormat;
+    /**
+     * What each stored cell of an XLSX row is, which its text alone does not
+     * say (the number 42 and the text "42" read alike): one letter per
+     * non-empty cell, in column order, as the saved workbook stores it (see
+     * `stored_cell_kind`). Absent on CSV/TSV rows and on receipts recorded
+     * before it existed. For such an XLSX receipt the kinds are derived only
+     * where every writer version agrees (plain text, a number in a General
+     * cell); any other row is refused as saved by an older version, and never
+     * removed.
+     */
+    readonly valueKinds?: string;
     readonly viewerRowHeight?: number;
     readonly highlights?: Readonly<Record<string, CellHighlightColor>>;
 }
@@ -482,6 +493,11 @@ export type PendingStructuralConflictReason =
     | 'ambiguousColumns'
     | 'ambiguousPendingFormula'
     | 'savedSuffixChanged'
+    /**
+     * A saved row an Undo would remove was saved by an older version, whose
+     * receipt can't show whether its values are numbers or text.
+     */
+    | 'savedRowUnverifiable'
     /** The file changed under a worksheet's live layout change. */
     | 'structuralBasisChanged'
     /** An `.xlsx` worksheet gained a structure the structural writer cannot shift. */
@@ -496,6 +512,7 @@ export const PENDING_STRUCTURAL_CONFLICT_REASONS: ReadonlySet<PendingStructuralC
         'ambiguousColumns',
         'ambiguousPendingFormula',
         'savedSuffixChanged',
+        'savedRowUnverifiable',
         'structuralBasisChanged',
         'unsupportedStructure',
     ]);
@@ -1117,20 +1134,34 @@ function own_pending_highlights(
     return Object.freeze(highlights);
 }
 
+/** {@link SavedAppendedRowSnapshot.valueKinds}: the letters `saved-append-row.ts` writes. */
+const SAVED_VALUE_KINDS = /^[tnbeifx]*$/u;
+
 function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     if (
         !is_plain_record(value)
-        || !has_only_keys(value, ['cells', 'format', 'viewerRowHeight', 'highlights'])
+        || !has_only_keys(value, ['cells', 'format', 'valueKinds', 'viewerRowHeight', 'highlights'])
     ) pending_row_error('contain an invalid saved-row snapshot');
+    if (value.valueKinds !== undefined && !(
+        typeof value.valueKinds === 'string'
+        && value.valueKinds.length <= MAX_SHEET_COLUMNS
+        && SAVED_VALUE_KINDS.test(value.valueKinds)
+    )) pending_row_error('contain invalid saved-row value kinds');
     if (value.viewerRowHeight !== undefined && !(
         typeof value.viewerRowHeight === 'number'
         && Number.isFinite(value.viewerRowHeight)
         && value.viewerRowHeight > 0
     )) pending_row_error('contain an invalid saved-row height');
     const highlights = own_pending_highlights(value.highlights);
+    const cells = own_pending_cells(value.cells);
+    // One kind per stored cell: the cells the saved-row check compares.
+    if (value.valueKinds !== undefined && (value.valueKinds as string).length !== Object.values(cells)
+        .filter((cell) => cell.value !== '' || cell.valueRuns !== undefined || cell.link != null).length
+    ) pending_row_error('contain invalid saved-row value kinds');
     return Object.freeze({
-        cells: own_pending_cells(value.cells),
+        cells,
         format: own_pending_row_format(value.format),
+        ...(value.valueKinds !== undefined ? { valueKinds: value.valueKinds as string } : {}),
         ...(value.viewerRowHeight !== undefined
             ? { viewerRowHeight: value.viewerRowHeight as number }
             : {}),

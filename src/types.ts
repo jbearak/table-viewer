@@ -3891,7 +3891,19 @@ export type HostMessage =
         reason?: string;
     }
     | { type: 'restoreSavedRowsResult'; requestId: string; sourceGeneration: number; granted: boolean; appendHistoryIds?: readonly string[]; appendBasis?: PendingAppendBasis; reason?: string }
-    | { type: 'tailRemovalReplayValidated'; requestId: string; sourceGeneration: number; valid: boolean }
+    | {
+        type: 'tailRemovalReplayValidated';
+        requestId: string;
+        sourceGeneration: number;
+        valid: boolean;
+        /**
+         * Why it isn't, when the file says so for good: a saved row `changed`,
+         * or one recorded by an older version can't be checked (`olderReceipt`).
+         */
+        reason?: 'changed' | 'olderReceipt';
+        /** The removal that can't be made, with `reason`. */
+        tailRemovalId?: string;
+    }
     /**
      * A discard's host-side cleanup has settled.
      *
