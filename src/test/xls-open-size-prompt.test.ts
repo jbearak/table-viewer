@@ -115,20 +115,65 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         );
     });
 
-    it('reloads an admitted file on an external change without asking again', async () => {
+    it('reloads an admitted file without asking until its estimate passes twice the admitted one', async () => {
         vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
         const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
             .mockResolvedValue('Open Anyway' as never);
-        const panel = open_xls('/tmp/dense-reloaded.xls', DENSE);
+        // Every file is under 1 MiB on disk; only the estimate asks.
+        const [admitted, grown, doubled] = [200, 300, 500].map((rows) => dense_mulrk_workbook(rows, 255));
+        expect(doubled.byteLength).toBeLessThan(MIB);
+        const estimate = (sheet: Buffer) => estimate_xls_open_bytes(sheet) / estimate_xls_open_bytes(admitted);
+        expect(estimate(grown)).toBeGreaterThan(1.4);
+        expect(estimate(grown)).toBeLessThan(1.6);
+        expect(estimate(doubled)).toBeGreaterThan(2.4);
+        expect(estimate(doubled)).toBeLessThan(2.6);
+
+        const panel = open_xls('/tmp/dense-reloaded.xls', admitted);
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([200]));
+        expect(warning).toHaveBeenCalledOnce();
+
+        const change_to = async (sheet: Buffer, mtime: number, rows: number) => {
+            vscode_mock.__setStatImplementation(async () => ({ size: sheet.byteLength, mtime }));
+            vscode_mock.__setReadFileImplementation(async () => new Uint8Array(sheet));
+            await vscode_mock.__getWatchers()[0].__fireChange();
+            await vi.waitFor(() => expect(refresh_row_counts(panel)).toContain(rows));
+        };
+        await change_to(grown, 2, 300);
+        expect(warning).toHaveBeenCalledOnce();
+
+        await change_to(doubled, 3, 500);
+        expect(warning).toHaveBeenCalledTimes(2);
+        expect(warning).toHaveBeenLastCalledWith(
+            'This file exceeds the configured threshold for file size or estimated memory.',
+            expect.objectContaining({
+                detail: expect.stringContaining('but opening it may take up to about'),
+            }),
+            'Open Anyway',
+            'Change Limit',
+        );
+    });
+
+    it('keeps an .xls admitted for its file size from asking about its estimate', async () => {
+        // Admitted past a 0.25 MiB limit on its size, the file's estimate was
+        // never checked; it is taken on the admitted open, so the reload at
+        // the same size does not ask about it.
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 0.25);
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+            .mockResolvedValue('Open Anyway' as never);
+        const panel = open_xls('/tmp/dense-size-admitted.xls', DENSE);
         await panel.__receive({ type: 'ready' });
         await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([400]));
+        expect(warning).toHaveBeenCalledOnce();
+        expect(warning.mock.calls[0][1]).toMatchObject({
+            detail: expect.not.stringContaining('but opening it'),
+        });
 
-        const changed = dense_mulrk_workbook(401, 255);
-        vscode_mock.__setStatImplementation(async () => ({ size: changed.byteLength, mtime: 2 }));
-        vscode_mock.__setReadFileImplementation(async () => new Uint8Array(changed));
+        const same_size = dense_mulrk_workbook(401, 255);
+        vscode_mock.__setStatImplementation(async () => ({ size: same_size.byteLength, mtime: 2 }));
+        vscode_mock.__setReadFileImplementation(async () => new Uint8Array(same_size));
         await vscode_mock.__getWatchers()[0].__fireChange();
         await vi.waitFor(() => expect(refresh_row_counts(panel)).toContain(401));
-
         expect(warning).toHaveBeenCalledOnce();
     });
 

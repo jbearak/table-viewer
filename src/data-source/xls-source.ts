@@ -22,6 +22,8 @@ export interface XlsOpenOptions {
      * opening would hold more than this many bytes. Unset, nothing is checked.
      */
     readonly maxOpenBytes?: number;
+    /** Told the estimate, which is then taken even with no limit to check. */
+    readonly onOpenEstimate?: (bytes: number) => void;
 }
 
 interface SheetEntry {

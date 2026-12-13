@@ -1657,13 +1657,14 @@ export function parse_xls(buffer: Buffer): ParseResult {
  */
 export function parse_xls_streaming(
     buffer: Buffer,
-    options: { maxOpenBytes?: number } = {},
+    options: { maxOpenBytes?: number; onOpenEstimate?: (bytes: number) => void } = {},
 ): StreamingWorkbook {
     const wb = open_workbook(buffer);
-    if (options.maxOpenBytes !== undefined) {
+    if (options.maxOpenBytes !== undefined || options.onOpenEstimate !== undefined) {
         // Before any sheet is read: asked about, the user may not open it.
         const estimated = estimated_open_bytes(wb);
-        if (estimated > options.maxOpenBytes) {
+        options.onOpenEstimate?.(estimated);
+        if (options.maxOpenBytes !== undefined && estimated > options.maxOpenBytes) {
             throw new FileSizeLimitExceededError(buffer.length, options.maxOpenBytes, estimated);
         }
     }

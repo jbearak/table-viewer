@@ -171,9 +171,10 @@ describe('CSV reload races', () => {
     it('opens a file above the configured threshold when the user confirms once', async () => {
         let bytes = enc.encode('h\na\n');
         let mtime = 1;
+        let size = 2 * 1024 * 1024;
         let reads = 0;
         vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
-        vscode_mock.__setStatImplementation(async () => ({ size: 2 * 1024 * 1024, mtime }));
+        vscode_mock.__setStatImplementation(async () => ({ size, mtime }));
         vscode_mock.__setReadFileImplementation(async () => {
             reads += 1;
             return bytes;
@@ -199,13 +200,41 @@ describe('CSV reload races', () => {
         expect(reads).toBe(2);
 
         // The admission holds while the document is open: a change reloads
-        // without asking again.
+        // without asking again, the file grown to 1.5 times what was admitted.
         bytes = enc.encode('h\na\nb\n');
         mtime = 2;
+        size = 3 * 1024 * 1024;
         await vscode_mock.__getWatchers()[0].__fireChange();
         await vi.waitFor(() => expect(source_refresh_snapshots(panel).at(-1))
             .toMatchObject({ meta: { sheets: [{ rowCount: 2 }] } }));
         expect(warning).toHaveBeenCalledOnce();
+
+        // Past twice what was admitted (2.5 times), it asks again, and Open
+        // Anyway admits the new size.
+        bytes = enc.encode('h\na\nb\nc\n');
+        mtime = 3;
+        size = 5 * 1024 * 1024;
+        await vscode_mock.__getWatchers()[0].__fireChange();
+        await vi.waitFor(() => expect(source_refresh_snapshots(panel).at(-1))
+            .toMatchObject({ meta: { sheets: [{ rowCount: 3 }] } }));
+        expect(warning).toHaveBeenCalledTimes(2);
+        expect(warning).toHaveBeenLastCalledWith(
+            'This file exceeds the configured file-size threshold.',
+            expect.objectContaining({
+                detail: expect.stringMatching(/^The file is 5 MiB\. .* larger than 1 MiB\./),
+            }),
+            'Open Anyway',
+            'Change Limit',
+        );
+
+        // 1.5 times the new admission (7.5 MiB, past twice the first) reloads.
+        bytes = enc.encode('h\na\nb\nc\nd\n');
+        mtime = 4;
+        size = 7.5 * 1024 * 1024;
+        await vscode_mock.__getWatchers()[0].__fireChange();
+        await vi.waitFor(() => expect(source_refresh_snapshots(panel).at(-1))
+            .toMatchObject({ meta: { sheets: [{ rowCount: 4 }] } }));
+        expect(warning).toHaveBeenCalledTimes(2);
     });
 
     it('uses one admission and no whole-file read for a file-backed oversized source', async () => {

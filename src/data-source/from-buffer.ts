@@ -25,6 +25,8 @@ export interface FromBufferOptions {
      * that many times over. Unset, it opens.
      */
     readonly maxOpenBytes?: number;
+    /** Told what opening an .xls is estimated to hold. */
+    readonly onOpenEstimate?: (bytes: number) => void;
 }
 
 /** CSV/TSV files conventionally carry column names in their first row, so the
@@ -69,7 +71,7 @@ export async function build_source_from_buffer(
                 ? await XlsxDataSource.create(raw)
                 : await XlsDataSource.create(
                     Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength),
-                    { maxOpenBytes: options.maxOpenBytes },
+                    { maxOpenBytes: options.maxOpenBytes, onOpenEstimate: options.onOpenEstimate },
                 );
             return new ExcelHeaderDataSource(
                 physical,

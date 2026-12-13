@@ -657,6 +657,8 @@ export interface ViewerSourceBuildOptions {
      * before parsing its cells. Unset once the user chose Open Anyway.
      */
     readonly maxOpenBytes?: number;
+    /** Told what opening an .xls is estimated to hold, checked or not. */
+    readonly onOpenEstimate?: (bytes: number) => void;
     /** Observable cancellation for long-running file-backed opens. */
     readonly isCancelled?: () => boolean;
 }
@@ -1013,6 +1015,12 @@ type PhysicalAuthorityCommitResult =
     | { type: 'stale' }
     | { type: 'rejected' }
     | { type: 'advanced' };
+
+/** What an Open Anyway admitted: the file's size and, for an .xls, its estimated memory. */
+interface FileSizeAdmission {
+    readonly fileBytes: number;
+    readonly openBytes?: number;
+}
 
 interface PanelLoadRequest {
     readonly seq: number;
@@ -2545,6 +2553,7 @@ function excel_profile(format: TableFormat): ViewerProfile {
         build_source(raw, file_path, state, options) {
             return build_source_from_buffer(raw, file_path, {
                 maxOpenBytes: options?.maxOpenBytes,
+                onOpenEstimate: options?.onOpenEstimate,
                 excelHeaderOverrides: sanitize_excel_header_overrides(
                     state.excelFirstRowHeaders,
                 ),
@@ -9008,10 +9017,16 @@ export function attach_viewer(
     async function build_source(
         {
             bypassFileSizeLimit = false,
+            admission,
+            onOpenEstimate,
             includeCompareOriginal = true,
             load: load_request,
         }: {
             bypassFileSizeLimit?: boolean;
+            /** The user's earlier Open Anyway, which raises the limits to twice what it admitted. */
+            admission?: FileSizeAdmission;
+            /** Told what opening an .xls is estimated to hold. */
+            onOpenEstimate?: (bytes: number) => void;
             includeCompareOriginal?: boolean;
             /**
              * The load this build serves, so a superseded alignment can stop.
@@ -9026,7 +9041,17 @@ export function attach_viewer(
         const state = (await read_file_state()).state as PerFileState;
         const stat = await host.fs.stat(uri);
         const max_mib = host.config.max_file_size_mib();
-        if (!bypassFileSizeLimit) assert_safe_file_size(stat.size, max_mib);
+        const limit_bytes = file_size_limit_bytes(max_mib);
+        // Past an admission, only a file more than twice what the user
+        // admitted asks again. The dialog still names the configured limit.
+        const file_limit = Math.max(limit_bytes, 2 * (admission?.fileBytes ?? 0));
+        const open_limit = Math.max(limit_bytes, 2 * (admission?.openBytes ?? 0));
+        const assert_admitted_size = (size: number) => {
+            if (!bypassFileSizeLimit && size > file_limit) {
+                throw new FileSizeLimitExceededError(size, limit_bytes);
+            }
+        };
+        assert_admitted_size(stat.size);
         const fingerprint = `${stat.mtime}:${stat.size}`;
         const use_file_backed_source = uri.scheme.toLowerCase() === 'file'
             && profile.build_file_source !== undefined
@@ -9067,9 +9092,7 @@ export function attach_viewer(
             }
         } else {
             const read_raw_main = await host.fs.read_file(uri);
-            if (!bypassFileSizeLimit) {
-                assert_safe_file_size(read_raw_main.byteLength, max_mib);
-            }
+            assert_admitted_size(read_raw_main.byteLength);
             observation = {
                 fingerprint,
                 // Digests what was *read*, not what is parsed below: substituting
@@ -9121,7 +9144,8 @@ export function attach_viewer(
                 raw!, file_path, state,
                 {
                     ...(load_all_csv_rows ? { loadAllRows: true } : {}),
-                    ...(bypassFileSizeLimit ? {} : { maxOpenBytes: file_size_limit_bytes(max_mib) }),
+                    ...(bypassFileSizeLimit ? {} : { maxOpenBytes: open_limit }),
+                    ...(onOpenEstimate ? { onOpenEstimate } : {}),
                 },
             );
         } catch (error) {
@@ -9456,11 +9480,12 @@ export function attach_viewer(
     }
 
     /**
-     * Whether the user chose Open Anyway for this document. Kept while the
-     * panel stays open, so an external change to a file the user already
-     * admitted reloads without asking again.
+     * What the user's last Open Anyway for this document admitted. Kept while
+     * the panel stays open, so an external change reloads without asking
+     * again unless the file (or an .xls's estimated memory) has more than
+     * doubled; a new Open Anyway then replaces it.
      */
-    let file_size_admitted = false;
+    let file_size_admission: FileSizeAdmission | undefined;
 
     async function build_source_with_file_size_decision(
         request: PanelLoadRequest,
@@ -9475,7 +9500,8 @@ export function attach_viewer(
             return {
                 type: 'candidate',
                 candidate: await build_source({
-                    bypassFileSizeLimit: request.bypassFileSizeLimit || file_size_admitted,
+                    bypassFileSizeLimit: request.bypassFileSizeLimit,
+                    admission: file_size_admission,
                     includeCompareOriginal: include_compare_original,
                     load: request,
                 }),
@@ -9485,7 +9511,8 @@ export function attach_viewer(
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
             const choice = await host.ui.show_file_size_limit_dialog({
                 actualBytes: error.actualBytes,
-                limitBytes: error.limitBytes,
+                // The configured limit, not one an admission raised.
+                limitBytes: file_size_limit_bytes(host.config.max_file_size_mib()),
                 ...(error.estimatedOpenBytes === undefined
                     ? {}
                     : { estimatedOpenBytes: error.estimatedOpenBytes }),
@@ -9497,11 +9524,15 @@ export function attach_viewer(
                 // open. Carry its admission with the request so a deterministic
                 // downstream error cannot reopen this modal three more times.
                 request.bypassFileSizeLimit = true;
-                file_size_admitted = true;
+                const admission: { fileBytes: number; openBytes?: number } = { fileBytes: error.actualBytes };
+                file_size_admission = admission;
                 return {
                     type: 'candidate',
                     candidate: await build_source({
                         bypassFileSizeLimit: true,
+                        // An .xls admitted for its size has its estimate
+                        // taken here, so a reload can compare against it.
+                        onOpenEstimate: (bytes) => { admission.openBytes = bytes; },
                         includeCompareOriginal: include_compare_original,
                         load: request,
                     }),
