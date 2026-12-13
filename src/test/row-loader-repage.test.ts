@@ -132,4 +132,24 @@ describe('RowLoader pages shrunk by the host', () => {
         expect(loader.page_count).toBe(4);
         expect(requests).toHaveLength(0);
     });
+
+    it('holds a withheld row\'s blank placeholder as a loaded row with its source row', () => {
+        const { loader, requests } = harness(1000, weight_for(1));
+        loader.ensure_rows(7, 7);
+        const request = requests.shift()!;
+        expect(request.count).toBe(1);
+        expect(loader.on_row_data({
+            type: 'rowData',
+            sheetIndex: 0,
+            startRow: 7,
+            rows: [[null, null]],
+            sourceRows: [7],
+            requestId: request.requestId,
+            generation: 1,
+        })).toBe(true);
+        // Go to, Find and Auto-fit Rows read it as loaded and empty.
+        expect(loader.get_row(7)).toEqual([null, null]);
+        expect(loader.get_source_row(7)).toBe(7);
+        expect(loader.has_source_row(7)).toBe(true);
+    });
 });
