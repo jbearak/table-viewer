@@ -666,6 +666,20 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
         readonly selected: number;
         readonly copied: number;
     }) => void;
+    /**
+     * Fork addition: a native copy or cut wrote the clipboard. `rows` are the
+     * grid rows whose copied cells it took from `getCellContent`, as inclusive
+     * runs (a row whose copied cells are all covered merge cells copies blanks
+     * whatever it holds, so is left out). `copied` is how many rows it read and
+     * `selected` how many the selection held, more when `maxCopyRows` clipped
+     * a copy. Table Viewer says when any of `rows` was not loaded.
+     */
+    readonly onCopiedRows?: (event: {
+        readonly action: "copy" | "cut";
+        readonly rows: readonly { readonly start: number; readonly end: number }[];
+        readonly copied: number;
+        readonly selected: number;
+    }) => void;
 
     /** The number of columns which should remain in place when scrolling horizontally. The row marker column, if
      * enabled is always frozen and is not included in this count.
@@ -893,6 +907,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         getCellsForSelection: getCellsForSelectionIn,
         maxCopyRows,
         onCopyRowsLimited,
+        onCopiedRows,
         onBeforeCut,
         onGroupHeaderContextMenu,
         onGroupHeaderRenamed,
@@ -4300,9 +4315,29 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 );
             };
 
+            // Fork: the rows whose copied cells come from getCellContent, as
+            // runs, for onCopiedRows. Covered cells copy blank (above).
+            const hostRows = (
+                rowIndexes: Iterable<number>,
+                gridColumns: readonly number[],
+                selected: number
+            ) => {
+                const runs: { start: number; end: number }[] = [];
+                let copied = 0;
+                for (const row of rowIndexes) {
+                    copied++;
+                    if (mergedCells !== undefined && gridColumns.every(col => mergedCells.isCovered(col, row))) continue;
+                    const last = runs.at(-1);
+                    if (last !== undefined && last.end + 1 === row) last.end = row;
+                    else runs.push({ start: row, end: row });
+                }
+                return { rows: runs, copied, selected };
+            };
+
             const copyToClipboardWithHeaders = (
                 cells: readonly (readonly GridCell[])[],
-                columnIndexes: readonly number[]
+                columnIndexes: readonly number[],
+                copied: ReturnType<typeof hostRows>
             ) => {
                 if (operationId === undefined
                     || pendingClipboardOperationIdRef.current !== operationId) return;
@@ -4323,6 +4358,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     })) as GridCell[];
                     copyToClipboard([headers, ...cells], columnIndexes, e, action, operationId);
                 }
+                onCopiedRows?.({ action, ...copied });
             };
 
             if (focused && getCellsForSelection !== undefined) {
@@ -4349,12 +4385,11 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     if (typeof thunk !== "object") {
                         thunk = await thunk();
                     }
+                    const { x, y, width, height } = gridSelection.current.range;
                     copyToClipboardWithHeaders(
-                        blankCoveredCells(thunk, gridSelection.current.range.x, gridSelection.current.range.y),
-                        range(
-                            gridSelection.current.range.x - rowMarkerOffset,
-                            gridSelection.current.range.x + gridSelection.current.range.width - rowMarkerOffset
-                        )
+                        blankCoveredCells(thunk, x, y),
+                        range(x - rowMarkerOffset, x + width - rowMarkerOffset),
+                        hostRows(range(y, y + height), range(x, x + width), height)
                     );
                 } else if (selectedRows !== undefined && selectedRows.length > 0) {
                     // Fork: read no more rows than the host allows (a cut past
@@ -4383,11 +4418,13 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     });
                     const blankRows = (settled: readonly (readonly GridCell[])[]) =>
                         settled.map((rowCells, i) => blankCoveredCells([rowCells], rowMarkerOffset, toCopy[i])[0]);
+                    const copied = hostRows(
+                        toCopy, range(rowMarkerOffset, rowMarkerOffset + columnsIn.length), selected);
                     if (cells.some(x => x instanceof Promise)) {
                         const settled = await Promise.all(cells);
-                        copyToClipboardWithHeaders(blankRows(settled), range(columnsIn.length));
+                        copyToClipboardWithHeaders(blankRows(settled), range(columnsIn.length), copied);
                     } else {
-                        copyToClipboardWithHeaders(blankRows(cells as (readonly GridCell[])[]), range(columnsIn.length));
+                        copyToClipboardWithHeaders(blankRows(cells as (readonly GridCell[])[]), range(columnsIn.length), copied);
                     }
                 } else if (selectedColumns.length > 0) {
                     const results: (readonly (readonly GridCell[])[])[] = [];
@@ -4408,17 +4445,18 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                         results.push(blankCoveredCells(thunk, col, 0));
                         cols.push(col - rowMarkerOffset);
                     }
+                    const copied = hostRows(range(rows), [...selectedColumns], rows);
                     if (results.length === 1) {
-                        copyToClipboardWithHeaders(results[0], cols);
+                        copyToClipboardWithHeaders(results[0], cols, copied);
                     } else {
                         // FIXME: this is dumb
                         const toCopy = results.reduce((pv, cv) => pv.map((row, index) => [...row, ...cv[index]]));
-                        copyToClipboardWithHeaders(toCopy, cols);
+                        copyToClipboardWithHeaders(toCopy, cols, copied);
                     }
                 }
             }
         },
-        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited]
+        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopiedRows]
     );
 
     useEventListener("copy", onCopy, safeWindow, false, false);

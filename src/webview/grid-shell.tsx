@@ -12395,14 +12395,45 @@ export function GridShell({
         readonly selected: number;
         readonly copied: number;
     }) => {
+        // A clipped copy is reported with the rows it read (on_copied_rows),
+        // in one message with any it found unloaded.
+        if (event.action !== 'cut') return;
         host_bridge.postMessage({
             type: 'showWarning',
-            message: event.action === 'cut'
-                ? `Nothing was cut: ${event.selected.toLocaleString('en-US')} rows are more than a cut can take `
-                    + `(${native_copy_row_limit.toLocaleString('en-US')}). Select fewer rows, or copy them instead.`
-                : copy_truncation_message({ rowCapped: true, nonResident: false, rowCap: event.copied })!,
+            message: `Nothing was cut: ${event.selected.toLocaleString('en-US')} rows are more than a cut can take `
+                + `(${native_copy_row_limit.toLocaleString('en-US')}). Select fewer rows, or copy them instead.`,
         });
     }, [native_copy_row_limit]);
+    // Glide reads an unloaded row's cells as blanks, so the native copy says
+    // so as the guarded copy does. That includes a merge whose anchor page was
+    // evicted: the label it paints comes from a paint-only sample, never copied.
+    // Rows whose copied cells are all covered merge cells copy blank anyway and
+    // are not in `rows`.
+    const on_copied_rows = useCallback((event: {
+        readonly action: 'copy' | 'cut';
+        readonly rows: readonly { readonly start: number; readonly end: number }[];
+        readonly copied: number;
+        readonly selected: number;
+    }) => {
+        let non_resident = false;
+        for (const { start, end } of event.rows) {
+            for (let row = start; row <= end && !non_resident; row++) {
+                const projected = pending_projection.row_at(row);
+                if (projected !== undefined && projected.kind !== 'source') continue;
+                non_resident = get_row_ref.current(
+                    projected?.kind === 'source' ? projected.sourceDisplayRow : row,
+                ) === undefined;
+            }
+            if (non_resident) break;
+        }
+        const message = copy_truncation_message({
+            rowCapped: event.copied < event.selected,
+            nonResident: non_resident,
+            rowCap: event.copied,
+            cut: event.action === 'cut',
+        });
+        if (message !== null) host_bridge.postMessage({ type: 'showWarning', message });
+    }, [pending_projection]);
 
     // Whole visible sheet with a header row (delegates to copy_rect, so the same
     // clipboard-failure and truncation handling applies). Because this copies
@@ -14306,6 +14337,7 @@ export function GridShell({
                 getCellsForSelection={true}
                 maxCopyRows={native_copy_row_limit}
                 onCopyRowsLimited={on_copy_rows_limited}
+                onCopiedRows={on_copied_rows}
                 onBeforeCut={restore_saved}
                 gridSelection={grid_selection}
                 onGridSelectionChange={on_grid_selection_change}

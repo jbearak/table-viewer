@@ -5175,6 +5175,82 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(limited).toHaveBeenCalledExactlyOnceWith({ action: "copy", selected: 4, copied: 2 });
     });
 
+    test("A native copy reports the rows it read, as runs, with the rows selected", async () => {
+        vi.useFakeTimers();
+        const copiedRows = vi.fn();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                rowMarkers="both"
+                maxCopyRows={3}
+                onCopiedRows={copiedRows}
+                gridSelection={{
+                    current: undefined,
+                    rows: CompactSelection.fromSingleSelection([1, 3]).add(5).add([7, 9]),
+                    columns: CompactSelection.empty(),
+                }}
+            />,
+            {
+                wrapper: Context,
+            }
+        );
+        prep();
+
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+
+        fireEvent.copy(window);
+        await vi.waitFor(() => expect(copiedRows).toHaveBeenCalled());
+        expect(copiedRows).toHaveBeenCalledExactlyOnceWith({
+            action: "copy", rows: [{ start: 1, end: 2 }, { start: 5, end: 5 }], copied: 3, selected: 5,
+        });
+    });
+
+    // A merge whose anchor row the host has not loaded reads blank, as the
+    // host's getCellContent gives it. The clipboard keeps that blank (the
+    // payload and its paste identity are unchanged), and the rows whose cells
+    // came from the host are reported so it can say they were unloaded: the
+    // anchor's, not those whose copied cells are all covered.
+    test.each([
+        ["an unloaded anchor", true, "\t\n\t\n\t"],
+        ["a loaded anchor", false, "1, 2\t\n\t\n\t"],
+    ])("A merged range copy with %s writes the anchor as read and reports its rows", async (_name, blank, text) => {
+        vi.useFakeTimers();
+        const copiedRows = vi.fn();
+        const getCellContent = (cell: Item): GridCell => blank && cell[0] === 1 && cell[1] === 2
+            ? { kind: GridCellKind.Text, data: "", displayData: "", allowOverlay: false }
+            : basicProps.getCellContent(cell);
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={getCellContent}
+                mergedRanges={[{ x: 1, y: 2, width: 2, height: 3 }]}
+                onCopiedRows={copiedRows}
+                gridSelection={{
+                    columns: CompactSelection.empty(),
+                    rows: CompactSelection.empty(),
+                    current: { cell: [1, 2], range: { x: 1, y: 2, width: 2, height: 3 }, rangeStack: [] },
+                }}
+            />,
+            { wrapper: Context }
+        );
+        prep();
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copiedRows).toHaveBeenCalled());
+        expect(copied.get("text/plain")).toBe(text);
+        expect(copiedRows).toHaveBeenCalledExactlyOnceWith({
+            action: "copy", rows: [{ start: 2, end: 2 }], copied: 3, selected: 3,
+        });
+    });
+
     test("Cut rows past maxCopyRows cuts nothing, and says so", async () => {
         vi.useFakeTimers();
         const limited = vi.fn();

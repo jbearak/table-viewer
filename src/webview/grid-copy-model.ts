@@ -166,6 +166,8 @@ export function copy_truncation_message(
         /** The copy was written as plain text, without its HTML flavor. Said
          *  only alongside another clause: on its own it loses no data. */
         readonly plainTextOnly?: boolean;
+        /** Worded for a cut, which copies the same way. */
+        readonly cut?: boolean;
     },
 ): string | null {
     const clauses: string[] = [];
@@ -178,7 +180,8 @@ export function copy_truncation_message(
     }
     if (result.nonResident) {
         clauses.push(
-            'rows beyond the loaded range were blank — scroll through the selection to load it, then copy again',
+            'rows beyond the loaded range were blank — scroll through the selection to load it, then '
+                + (result.cut ? 'cut again' : 'copy again'),
         );
     }
     if (result.withheld) {
@@ -190,7 +193,7 @@ export function copy_truncation_message(
     if (clauses.length === 0) {
         return null;
     }
-    return `Copied data was clipped: ${clauses.join('; ')}.`;
+    return `${result.cut ? 'Cut' : 'Copied'} data was clipped: ${clauses.join('; ')}.`;
 }
 
 /**
