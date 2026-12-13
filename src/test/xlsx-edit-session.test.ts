@@ -8488,7 +8488,7 @@ describe('xlsx edit sessions', () => {
          * stored row, then Undo the typing through the real replay path and
          * Save that Undo. Returns the Save's result and the bytes it left.
          */
-        async function undo_saved_typing(rewrite: (row_xml: string) => string) {
+        async function undo_saved_typing(rewrite: (row_xml: string) => string, after_sheet_data = '') {
             const { create_history_store } = await import('../webview/history-store');
             const { build_prepare_request, build_commit_request } = await import(
                 '../webview/history-replay-request-model'
@@ -8506,7 +8506,8 @@ describe('xlsx edit sessions', () => {
             const xml = Buffer.from(zip.read(sheet_part)!).toString('utf8');
             const start = xml.lastIndexOf('<row ');
             const end = xml.indexOf('</sheetData>');
-            const changed = xml.slice(0, start) + rewrite(xml.slice(start, end)) + xml.slice(end);
+            const changed = xml.slice(0, start) + rewrite(xml.slice(start, end))
+                + xml.slice(end).replace('</sheetData>', `</sheetData>${after_sheet_data}`);
             zip.replace(sheet_part, Buffer.from(changed, 'utf8'));
             const before_change = latest_snapshot(panel).sourceGeneration;
             bytes = zip.write();
@@ -8576,7 +8577,18 @@ describe('xlsx edit sessions', () => {
                 const sheet = Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
                 return sheet.slice(sheet.lastIndexOf('<row '), sheet.indexOf('</sheetData>'));
             };
-            return { entry, save, tail, saved };
+            /** Another program's later save of the row: `from` becomes `to`. */
+            const rewrite_again = async (from: string, to: string) => {
+                const later = ZipPackage.open(bytes);
+                const sheet = Buffer.from(later.read(sheet_part)!).toString('utf8');
+                expect(sheet).toContain(from);
+                later.replace(sheet_part, Buffer.from(sheet.replace(from, to), 'utf8'));
+                const before = latest_snapshot(panel).sourceGeneration;
+                bytes = later.write();
+                await vscode_mock.__getActiveWatchers()[0].__fireChange();
+                await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before);
+            };
+            return { entry, save, tail, saved, rewrite_again };
         }
 
         it('keeps a value another program re-stored as text with the same digits', async () => {
@@ -8622,6 +8634,43 @@ describe('xlsx edit sessions', () => {
             const result = await save('undo-typing-flicker', entry);
             expect(result.success).toBe(false);
             expect(tail()).toContain('<is><t>42</t></is>');
+        });
+
+        it('lets Save continue once a display-only link replacing the number is seen', async () => {
+            // No stored value is a kind too: without it the conflict could
+            // never record what the file holds, and Save would refuse forever.
+            const { entry, save } = await undo_saved_typing(
+                (row) => row.replace(/<c r="A4"[^>]*><v>42<\/v><\/c>/, ''),
+                '<hyperlinks><hyperlink ref="A4" location="People!A1" display="42"/></hyperlinks>',
+            );
+            expect(entry).toMatchObject({ value: '', base: '42', baseKind: 'n' });
+            const refused = await save('undo-typing-display', entry);
+            expect(refused).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', observedBases: { '3:0': { value: '42', kind: 'x' } } },
+            });
+            const observed = (refused as unknown as {
+                rejection: { observedBases: Record<string, unknown> };
+            }).rejection.observedBases['3:0'];
+            const adopted = dirty_entry_with_observed_file_base(entry as never, observed as never);
+            expect(adopted.observedBase).toEqual({ value: '42', kind: 'x' });
+            expect((await save('undo-typing-display-confirmed', adopted as never)).success).toBe(true);
+        });
+
+        it('checks the kind of a file value the Undo observed with no kind', async () => {
+            // Replay records the file's 73 from text alone; another program
+            // then re-stores it as the text "73".
+            const { entry, save, tail, rewrite_again } = await undo_saved_typing(
+                (row) => row.replace('><v>42</v></c>', '><v>73</v></c>'),
+            );
+            expect(entry).toMatchObject({ value: '', base: '42', baseKind: 'n', observedBase: { value: '73' } });
+            await rewrite_again('<c r="A4"><v>73</v></c>', '<c r="A4" t="inlineStr"><is><t>73</t></is></c>');
+            const refused = await save('undo-typing-later-kind', entry);
+            expect(refused).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', observedBases: { '3:0': { value: '73', kind: 't' } } },
+            });
+            expect(tail()).toContain('<t>73</t>');
         });
 
         it('still saves the Undo when another program only re-stored the same number', async () => {

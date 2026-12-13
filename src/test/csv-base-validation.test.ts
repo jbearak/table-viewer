@@ -82,9 +82,19 @@ describe('validate_dirty_bases', () => {
         }), 1, reader([['42']]), undefined, undefined, read_kind)).toStrictEqual({ type: 'valid' });
         // Without a reader, text alone decides, as before kinds existed.
         expect(validate_dirty_bases(dirty, 1, reader([['42', '7', '9']]))).toStrictEqual({ type: 'valid' });
-        // A reader that cannot tell fails closed.
+        // A kind that cannot be read leaves text to decide: a retry must clear.
         expect(validate_dirty_bases(dirty, 1, reader([['42', '7', '9']]), undefined, undefined, () => undefined))
-            .toMatchObject({ type: 'conflicts', keys: ['0:0', '0:1'] });
+            .toStrictEqual({ type: 'valid' });
+        // An observed side recorded from text alone conflicts once, with its
+        // kind, and that observation then validates.
+        const observed_without_kind = edits({
+            '0:1': { value: '', base: '7', baseKind: 'n', observedBase: { value: '9' } },
+        });
+        expect(validate_dirty_bases(observed_without_kind, 1, reader([['42', '9']]), undefined, undefined, read_kind))
+            .toStrictEqual({ type: 'conflicts', keys: ['0:1'], observedBases: { '0:1': { value: '9', kind: 'n' } } });
+        expect(validate_dirty_bases(edits({
+            '0:1': { value: '', base: '7', baseKind: 'n', observedBase: { value: '9', kind: 'n' } },
+        }), 1, reader([['42', '9']]), undefined, undefined, read_kind)).toStrictEqual({ type: 'valid' });
     });
 
     it('accepts a map whose every base matches the source', () => {

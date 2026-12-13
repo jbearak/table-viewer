@@ -2287,17 +2287,18 @@ export interface CsvDirtyEntry {
 /**
  * What a stored XLSX `<c>` is, as one letter (`xlsx-package.ts`'s
  * `stored_cell_kind`): `f` formula, `t` text, `b` boolean, `e` error, `i` ISO
- * date cell, `n` number.
+ * date cell, `n` number; and `x` for a cell that stores no value, such as a
+ * link's display text on an empty cell (the letter saved-row receipts use).
  */
-export type StoredCellKind = 'f' | 't' | 'b' | 'e' | 'i' | 'n';
+export type StoredCellKind = 'f' | 't' | 'b' | 'e' | 'i' | 'n' | 'x';
 
 export function is_stored_cell_kind(value: unknown): value is StoredCellKind {
     return value === 'f' || value === 't' || value === 'b'
-        || value === 'e' || value === 'i' || value === 'n';
+        || value === 'e' || value === 'i' || value === 'n' || value === 'x';
 }
 
 const STORED_CELL_KIND_NAMES: Readonly<Record<StoredCellKind, string>> = {
-    f: 'formula', t: 'text', b: 'true/false', e: 'error', i: 'date', n: 'number',
+    f: 'formula', t: 'text', b: 'true/false', e: 'error', i: 'date', n: 'number', x: 'no stored value',
 };
 
 /**

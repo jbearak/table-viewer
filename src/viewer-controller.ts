@@ -7979,21 +7979,24 @@ export function attach_viewer(
             const kinded: Record<string, CsvDirtyEntry> = {};
             const wanted: (readonly [number, number])[] = [];
             for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
-                if (dirty_entry_observed_base(entry).kind === undefined) continue;
+                if (entry.baseKind === undefined && dirty_entry_observed_base(entry).kind === undefined) continue;
                 const coordinates = parse_cell_key(key);
                 if (coordinates === undefined) continue;
                 kinded[key] = entry;
                 wanted.push([coordinates.sourceRow, coordinates.sourceColumn]);
             }
             if (wanted.length === 0) continue;
-            const kinds = new Map<string, StoredCellKind>();
+            let kinds: Map<string, StoredCellKind> | undefined = new Map();
             try {
                 for (const [key, kind] of xlsx_stored_cell_kinds(raw, worksheet.sheetIndex, wanted)) {
                     if (is_stored_cell_kind(kind)) kinds.set(key, kind);
                 }
             } catch (error) {
-                // Unreadable kinds fail closed: every entry that needed one conflicts.
+                // Kinds that cannot be read leave text alone to decide, as
+                // before kinds were recorded, rather than a conflict that no
+                // retry could clear.
                 log_sanitized_failure('Could not read the stored kinds of saved cells', error);
+                kinds = undefined;
             }
             const validation = validate_dirty_bases(
                 kinded,
@@ -8005,7 +8008,10 @@ export function attach_viewer(
                 plan.observed_links
                     ? (source_row, col) => plan.observed_links?.[index]?.get(`${source_row}:${col}`)
                     : undefined,
-                (source_row, col) => kinds.get(`${source_row}:${col}`),
+                // A cell the verified scan found nothing stored in is `x`.
+                kinds === undefined
+                    ? undefined
+                    : (source_row, col) => kinds!.get(`${source_row}:${col}`) ?? 'x',
             );
             if (validation.type !== 'valid') return base_validation_save_rejection(validation, index);
         }

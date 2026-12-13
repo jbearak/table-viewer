@@ -111,13 +111,16 @@ export function validate_dirty_bases(
      */
     read_link?: (source_row: number, col: number) => CellHyperlink | null | undefined,
     /**
-     * How the file stores the cell now (`StoredCellKind`), or undefined for a
-     * cell with nothing stored. Consulted only for an entry whose expected
-     * side records a kind (a cell history restored over a value a save
+     * How the file stores the cell now (`StoredCellKind`, `x` for no stored
+     * value), or undefined when that cannot be read. Consulted only for an
+     * entry that records a kind (a cell history restored over a value a save
      * wrote): the number 42 and the text "42" read alike, so another
-     * program's change between them is a conflict text cannot see. A
-     * reader answering undefined for such a cell conflicts it; without a
-     * reader, text alone decides, as it did before kinds were recorded.
+     * program's change between them is a conflict text cannot see. Compared
+     * exactly with the expected side's kind; an expected side observed with
+     * no kind (replay's or the renderer's text-only reading) conflicts once,
+     * reporting the kind, so the next Save can check it. An unreadable kind,
+     * or no reader, leaves text alone to decide: never a conflict that a
+     * retry cannot clear.
      */
     read_kind?: (source_row: number, col: number) => StoredCellKind | undefined,
 ): BaseValidationOutcome {
@@ -183,9 +186,9 @@ export function validate_dirty_bases(
                 changed = true;
             }
         }
-        const kind_checked = read_kind !== undefined && expected.kind !== undefined;
-        const current_kind = kind_checked ? read_kind(source_row, col) : undefined;
-        if (!changed && kind_checked && current_kind !== expected.kind) changed = true;
+        const records_kind = entry.baseKind !== undefined || expected.kind !== undefined;
+        const current_kind = records_kind ? read_kind?.(source_row, col) : undefined;
+        if (!changed && current_kind !== undefined && current_kind !== expected.kind) changed = true;
         if (!changed) continue;
         conflicted_keys.push(key);
         // A missing link reader cannot establish a safe next compare-and-set
