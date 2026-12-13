@@ -5143,6 +5143,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
     test("Copy rows reads no more rows than maxCopyRows, and says so", async () => {
         vi.useFakeTimers();
         const limited = vi.fn();
+        const copyRows = vi.fn();
         const getCellContent = vi.fn(basicProps.getCellContent);
         render(
             <EventedDataEditor
@@ -5151,6 +5152,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 rowMarkers="both"
                 maxCopyRows={2}
                 onCopyRowsLimited={limited}
+                onCopyRows={copyRows}
                 gridSelection={{
                     current: undefined,
                     rows: CompactSelection.fromSingleSelection([3, 7]),
@@ -5172,7 +5174,156 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         const copied = vi.mocked(navigator.clipboard.writeText).mock.calls[0][0];
         expect(copied.split("\n").map(line => line.split("\t")[0])).toEqual(["Data: 0, 3", "Data: 0, 4"]);
         expect(new Set(getCellContent.mock.calls.map(([[, row]]) => row))).toEqual(new Set([3, 4]));
-        expect(limited).toHaveBeenCalledExactlyOnceWith({ action: "copy", selected: 4, copied: 2 });
+        // A clipped copy is said with its rows; onCopyRowsLimited is for a refused cut.
+        expect(copyRows).toHaveBeenCalledExactlyOnceWith({
+            action: "copy", rows: [{ start: 3, end: 4 }], columns: basicProps.columns.map((_, i) => i),
+            copied: 2, selected: 4,
+        });
+        expect(limited).not.toHaveBeenCalled();
+    });
+
+    test("A native copy reports the rows it read, as runs, with the rows selected", async () => {
+        vi.useFakeTimers();
+        const copiedRows = vi.fn();
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                rowMarkers="both"
+                maxCopyRows={3}
+                onCopyRows={copiedRows}
+                gridSelection={{
+                    current: undefined,
+                    rows: CompactSelection.fromSingleSelection([1, 3]).add(5).add([7, 9]),
+                    columns: CompactSelection.empty(),
+                }}
+            />,
+            {
+                wrapper: Context,
+            }
+        );
+        prep();
+
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+
+        fireEvent.copy(window);
+        await vi.waitFor(() => expect(copiedRows).toHaveBeenCalled());
+        expect(copiedRows).toHaveBeenCalledExactlyOnceWith({
+            action: "copy", rows: [{ start: 1, end: 2 }, { start: 5, end: 5 }],
+            columns: basicProps.columns.map((_, i) => i), copied: 3, selected: 5,
+        });
+    });
+
+    // A merge whose anchor row the host has not loaded reads blank, as the
+    // host's getCellContent gives it. The clipboard keeps that blank (the
+    // payload and its paste identity are unchanged), and the rows and columns
+    // it reads are reported so the host can say they were unloaded. The
+    // payload assertions come first: they hold with or without the report.
+    test.each([
+        ["an unloaded anchor", true, "\t\n\t\n\t"],
+        ["a loaded anchor", false, "1, 2\t\n\t\n\t"],
+    ])("A merged range copy with %s writes the anchor as read and reports its rows", async (_name, blank, text) => {
+        vi.useFakeTimers();
+        const copiedRows = vi.fn();
+        const getCellContent = (cell: Item): GridCell => blank && cell[0] === 1 && cell[1] === 2
+            ? { kind: GridCellKind.Text, data: "", displayData: "", allowOverlay: false }
+            : basicProps.getCellContent(cell);
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={getCellContent}
+                mergedRanges={[{ x: 1, y: 2, width: 2, height: 3 }]}
+                onCopyRows={copiedRows}
+                gridSelection={{
+                    columns: CompactSelection.empty(),
+                    rows: CompactSelection.empty(),
+                    current: { cell: [1, 2], range: { x: 1, y: 2, width: 2, height: 3 }, rangeStack: [] },
+                }}
+            />,
+            { wrapper: Context }
+        );
+        prep();
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        const copied = new Map<string, string>();
+        fireEvent.copy(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => copied.set(type, value),
+            },
+        });
+        await vi.waitFor(() => expect(copied.get("text/plain")).toBeDefined());
+        expect(copied.get("text/plain")).toBe(text);
+        if (blank) expect(copied.get("text/html")).not.toContain("1, 2");
+        else expect(copied.get("text/html")).toContain("1, 2");
+        expect(copiedRows).toHaveBeenCalledExactlyOnceWith({
+            action: "copy", rows: [{ start: 2, end: 4 }], columns: [1, 2], copied: 3, selected: 3,
+        });
+    });
+
+    // A cut of rows the host has not loaded would carry their blanks, and its
+    // paste would write them over the destination while the source keeps its
+    // values. The host refuses it through onCopyRows: nothing is written, no
+    // cut is armed and onBeforeCut does not run (it would put back pre-Save
+    // values), so a paste takes what the clipboard already held.
+    test.each([
+        ["refused", false, "prior"],
+        ["allowed", true, "\t\n\t"],
+    ])("A native cut the host has %s", async (_name, allow, written) => {
+        vi.useFakeTimers();
+        const copyRows = vi.fn(() => allow);
+        const beforeCut = vi.fn();
+        const editSpy = vi.fn();
+        const getCellContent = (cell: Item): GridCell => cell[1] === 1 || cell[1] === 2
+            ? { kind: GridCellKind.Text, data: "", displayData: "", allowOverlay: false }
+            : basicProps.getCellContent(cell);
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={getCellContent}
+                onCopyRows={copyRows}
+                onBeforeCut={beforeCut}
+                onPaste={true}
+                onCellsEdited={editSpy}
+                gridSelection={{
+                    columns: CompactSelection.empty(),
+                    rows: CompactSelection.empty(),
+                    current: { cell: [1, 1], range: { x: 1, y: 1, width: 2, height: 2 }, rangeStack: [] },
+                }}
+            />,
+            { wrapper: Context }
+        );
+        prep(false);
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+        const clipboard = new Map<string, string>([["text/plain", "prior"]]);
+        fireEvent.cut(window, {
+            clipboardData: {
+                types: [],
+                setData: (type: string, value: string) => clipboard.set(type, value),
+            },
+        });
+        Object.assign(navigator, {
+            clipboard: {
+                read: vi.fn(async () => [{
+                    types: [...clipboard.keys()],
+                    getType: vi.fn(async (type: string) => new Blob([clipboard.get(type)!], { type })),
+                }]),
+            },
+        });
+        sendClick(canvas, { clientX: 300, clientY: 36 + 32 * 5 + 16 });
+        fireEvent.paste(window);
+        vi.useRealTimers();
+        await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
+        const pasted = editSpy.mock.calls.flatMap(([edits]) => edits as EditListItem[]);
+        expect(clipboard.get("text/plain")).toBe(written);
+        expect(beforeCut).toHaveBeenCalledTimes(allow ? 1 : 0);
+        if (!allow) {
+            expect(pasted).toEqual([expect.objectContaining({ value: expect.objectContaining({ data: "prior" }) })]);
+        }
+        expect(copyRows).toHaveBeenCalledExactlyOnceWith({
+            action: "cut", rows: [{ start: 1, end: 2 }], columns: [1, 2], copied: 2, selected: 2,
+        });
     });
 
     test("Cut rows past maxCopyRows cuts nothing, and says so", async () => {
