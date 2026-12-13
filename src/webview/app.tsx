@@ -12017,6 +12017,13 @@ export function App(): React.JSX.Element {
             || view_choice_waits(active_sheet_index)
             || inserted_rows_refuse_transform(active_sheet_index)
         ) return;
+        // A sheet that reads its file as it goes asks the host every time (see
+        // the histogram request below). Drop the shown histogram in the same
+        // render, or the editor's first render would choose its draft's
+        // condition from the old one before the request marks it loading.
+        if (meta_ref.current?.sheets[active_sheet_index]?.readsFileOnDemand === true) {
+            set_filter_histogram({ key: '', value: { status: 'loading' } });
+        }
         set_filter_editor({ column_index, anchor, restore_focus, origin });
     }, [
         active_sheet_index,
