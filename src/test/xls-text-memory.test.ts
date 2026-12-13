@@ -2,7 +2,7 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XlsDataSource } from '../data-source/xls-source';
-import { estimate_xls_open_bytes, parse_xls_streaming } from '../parse-xls';
+import { estimate_xls_open_bytes, joined_text_count, parse_xls_streaming } from '../parse-xls';
 import { FileSizeLimitExceededError } from '../spreadsheet-safety';
 import {
     biff8_workbook,
@@ -72,6 +72,14 @@ describe('.xls text', () => {
         const column = source.read_rows(0, 0, 46).rows.map((row) => row[0]?.formatted);
         expect(column).toEqual([...SHARED, ...FORMULAS]);
         expect(source.read_rows(0, 0, 1).rows[0][1]?.formatted).toBe(text_of(7, 200));
+    });
+
+    it('keeps a string read from one chunk as decoded, joining only strings split over CONTINUE records', () => {
+        const before = joined_text_count();
+        new XlsDataSource(WORKBOOK);
+        // 40 shared strings, each in one record, and 6 formula strings of 4
+        // chunks each: only the 6 are joined.
+        expect(joined_text_count() - before).toBe(6);
     });
 
     it('is estimated from its records, CONTINUE records included, before any of it is decoded', () => {

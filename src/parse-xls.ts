@@ -485,6 +485,39 @@ export function read_biff8_string(buf: Buffer, offset: number, char_count: numbe
  * Each CONTINUE chunk starts with a fresh compression flag byte.
  * Falls back to read_biff8_string when there are no chunks.
  */
+/**
+ * A string's text, decoded a chunk at a time and joined once. Most strings
+ * sit in one chunk and are kept as decoded, without an array: allocating one
+ * per string slowed 8 M short shared strings from 0.48 s to 0.64-0.79 s.
+ */
+class TextPieces {
+    /** How many strings were joined from an array, for tests. */
+    static joined = 0;
+    private first: string | undefined;
+    private rest: string[] | undefined;
+
+    push(piece: string): void {
+        if (this.first === undefined) {
+            this.first = piece;
+            return;
+        }
+        if (this.rest === undefined) {
+            this.rest = [this.first];
+            TextPieces.joined++;
+        }
+        this.rest.push(piece);
+    }
+
+    text(): string {
+        return this.rest !== undefined ? this.rest.join('') : this.first ?? '';
+    }
+}
+
+/** How many strings have been decoded from more than one chunk (TextPieces), for tests. */
+export function joined_text_count(): number {
+    return TextPieces.joined;
+}
+
 function read_biff8_string_chunked(
     rec: BiffRecord, data_offset: number, char_count: number
 ): StringReadResult {
@@ -521,7 +554,7 @@ function read_biff8_string_chunked(
     let is_utf16 = (flags & 0x01) !== 0;
     // Each chunk's text, decoded whole and joined once: a character at a time
     // built a rope node per character, ~32 bytes each.
-    const pieces: string[] = [];
+    const pieces = new TextPieces();
     let chars_remaining = char_count;
 
     // abs_pos only moves forward, so the chunk holding it is found by a
@@ -566,7 +599,7 @@ function read_biff8_string_chunked(
     abs_pos += rich_text_runs * 4;
     abs_pos += ext_string_size;
 
-    return { value: pieces.length === 1 ? pieces[0] : pieces.join(''), bytesRead: abs_pos - data_offset };
+    return { value: pieces.text(), bytesRead: abs_pos - data_offset };
 }
 
 // --- Layer 2: Record Readers ---
@@ -637,7 +670,7 @@ function read_sst(records: Iterable<BiffRecord>): string[] {
             let is_utf16 = (flags & 0x01) !== 0;
             // Each chunk's text, decoded whole and joined once (see
             // read_biff8_string_chunked).
-            const pieces: string[] = [];
+            const pieces = new TextPieces();
             let chars_remaining = char_count;
             let trailing_utf16_byte: number | null = null;
 
@@ -700,7 +733,7 @@ function read_sst(records: Iterable<BiffRecord>): string[] {
             abs_pos = Math.min(total_buf.length, abs_pos + rich_text_runs * 4);
             abs_pos = Math.min(total_buf.length, abs_pos + ext_string_size);
 
-            strings.push(pieces.length === 1 ? pieces[0] : pieces.join(''));
+            strings.push(pieces.text());
         }
 
         break;
