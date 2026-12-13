@@ -14551,6 +14551,28 @@ describe('sorting and filtering', () => {
         expect(document.body.textContent).toContain('No numeric values to chart.');
     });
 
+    it('asks the host for a Parquet or .dta histogram on every reopen, as the file can change on disk', async () => {
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sheet1']);
+        meta.sheets[0] = { ...meta.sheets[0], pagedByMeasuredText: true };
+        await dispatch_host_message(initial_snapshot_message(meta));
+        post_message.mockClear();
+        await open_grid_filter();
+        const first = latest_histogram_request(post_message);
+        await dispatch_host_message({
+            type: 'filterHistogram', sheetIndex: 0, columnIndex: 0,
+            requestId: first.requestId, generation: 1, sourceGeneration: 1,
+            bins: [{ lo: 0, hi: 1, count: 7 }],
+        });
+        await click_button('Cancel');
+        post_message.mockClear();
+        // No rows came back unavailable: the host, which checks the file, answers.
+        await open_grid_filter();
+        expect(latest_histogram_request(post_message)).toMatchObject({
+            columnIndex: 0, generation: 1, sourceGeneration: 1,
+        });
+    });
+
     it('asks the host again for a kept histogram once rows came back unavailable', async () => {
         const { post_message } = await render_app();
         await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'])));

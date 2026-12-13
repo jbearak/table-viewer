@@ -12039,7 +12039,11 @@ export function App(): React.JSX.Element {
         const request_generation = generation_ref.current;
         const request_source_generation = source_generation_ref.current;
         const key = `${request_source_generation}:${sheet_index}:${column_index}`;
-        const cached = histogram_cache_ref.current.get(key);
+        // A Parquet or .dta sheet reads its file as it goes, and the file can
+        // change on disk with nothing here knowing: the host's own cache
+        // answers as fast and checks the file first.
+        const reads_file = meta_ref.current?.sheets[sheet_index]?.pagedByMeasuredText === true;
+        const cached = reads_file ? undefined : histogram_cache_ref.current.get(key);
         if (cached) {
             set_filter_histogram({
                 key,

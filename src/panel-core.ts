@@ -2028,6 +2028,19 @@ export class ViewerPanelCore {
             && installed_state
             && transform_states_equal(installed_state, msg.state)
         ) {
+            // Not over a file that changed: the mapping in place is of the old
+            // bytes. The reload applies the saved rules again.
+            if (this.source.file_changed?.() === true) {
+                this.report_source_changed();
+                await this.post_transform_refusal(
+                    msg,
+                    new SourceFileChangedError('source').message,
+                    'terminal',
+                    receiver_epoch,
+                );
+                this.settle_unadmitted_transform(msg, receiver_epoch);
+                return;
+            }
             // A no-op ack, and truthfully an install: the view the record describes
             // is the one already in place, on an unmoved generation.
             await this.post(
@@ -2060,6 +2073,9 @@ export class ViewerPanelCore {
                     receiver_epoch,
                 );
                 if (!source_request_is_current()) return;
+                // The file may have changed while the cancel was saved: the
+                // mapping in place is then of the old bytes.
+                this.assert_source_readable();
                 await this.post(
                     this.transform_installed_ack(msg, sheet),
                     receiver_epoch,

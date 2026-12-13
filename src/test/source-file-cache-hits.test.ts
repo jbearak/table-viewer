@@ -107,11 +107,11 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
             });
             return reply(request_id) as Extract<HostMessage, { type: 'filterHistogram' }>;
         };
-        const sort = async (direction: 'asc' | 'desc') => {
+        const sort = async (direction: 'asc' | 'desc', intent: 'user' | 'restore' | 'cancel' = 'user') => {
             const request_id = `sort-${++seq}`;
             await core.handle_message({
                 type: 'setTransform', sheetIndex: 0, requestId: request_id,
-                generation: core.generation, sourceGeneration: core.source_generation, intent: 'user',
+                generation: core.generation, sourceGeneration: core.source_generation, intent,
                 state: {
                     sort: [{ colIndex: 0, direction }],
                     filters: [],
@@ -173,6 +173,36 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
             expect(core.generation).toBe(generation);
             expect(changed.mock.calls).toEqual([[core.source_generation]]);
             expect((await rows(0)).unavailable).toBe(true);
+        } finally {
+            dispose();
+        }
+    });
+
+    it('acknowledges no restore of the rules already installed once the file changed', async () => {
+        const { file, core, changed, sort, dispose } = await setup();
+        try {
+            expect(await sort('desc')).toBe('transformInstalled');
+            // Unchanged: the same rules restored are acknowledged as installed.
+            expect(await sort('desc', 'restore')).toBe('transformInstalled');
+            overwrite_in_place(file, write(200_000));
+            expect(await sort('desc', 'restore')).toBe('transformRefused');
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
+        } finally {
+            dispose();
+        }
+    });
+
+    it('acknowledges no cancel back to the rules installed when the file changed while it was saved', async () => {
+        const { file, core, changed, commit_hook, sort, dispose } = await setup();
+        try {
+            expect(await sort('desc')).toBe('transformInstalled');
+            expect(await sort('desc', 'cancel')).toBe('transformInstalled');
+            commit_hook.current = async () => {
+                commit_hook.current = undefined;
+                overwrite_in_place(file, write(200_000));
+            };
+            expect(await sort('desc', 'cancel')).toBe('transformRefused');
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
         } finally {
             dispose();
         }
