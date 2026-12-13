@@ -47,33 +47,6 @@ export function canvas_font(
     return `${font_shorthand(bold, italic, size)} ${family}`;
 }
 
-/** Characters of a line measured first; see {@link measure_up_to}. */
-const MEASURED_PREFIX_CHARS = 256;
-
-/**
- * `measure`, except that a long text is measured a start at a time (256
- * characters, then four times as many, and so on) and the first start that
- * is at least `limit` wide is answered: the rest of the text cannot make it
- * narrower, and the fit is capped there. Canvas `measureText` shapes every
- * character it is given, and a sampled cell can hold megabytes of one line.
- * A start never ends between the two halves of a surrogate pair.
- */
-function measure_up_to(
-    measure: (cell: MeasurableCell) => number,
-    limit: number,
-): (cell: MeasurableCell) => number {
-    return (cell) => {
-        const { text } = cell;
-        for (let length = MEASURED_PREFIX_CHARS; length < text.length; length *= 4) {
-            const code = text.charCodeAt(length - 1);
-            const end = code >= 0xd800 && code <= 0xdbff ? length + 1 : length;
-            const width = measure({ ...cell, text: text.slice(0, end) });
-            if (width >= limit) return width;
-        }
-        return measure(cell);
-    };
-}
-
 /**
  * Fitted width for one column: the widest measured visual line plus padding,
  * bounded by the grid's shared minimum and auto-fit maximum widths. Measuring
@@ -81,6 +54,13 @@ function measure_up_to(
  * text; passing a whole multiline string to canvas `measureText` would instead
  * size the column as if its lines were laid out side by side. An empty column
  * collapses to the minimum.
+ *
+ * Once one whole line is as wide as the column can be, the rest of the cells
+ * cannot change the result, and are not measured: canvas `measureText` shapes
+ * every character it is given, and sampled cells can hold long lines of text
+ * (2,000 rows of 30,000 characters took 274-735 ms in Electron's Chromium).
+ * Lines are measured whole, never a start of one: a cut can split a shaped
+ * glyph (an emoji ZWJ sequence) and measure wider than the line.
  */
 export function fit_column_width(
     cells: readonly MeasurableCell[],
@@ -90,11 +70,11 @@ export function fit_column_width(
     max_width: number = MAX_AUTO_FIT_COLUMN_WIDTH_PX,
 ): number {
     const effective_max = Math.max(min_width, max_width);
-    // Any line this wide fits the column at its maximum.
+    // A line this wide fits the column at its maximum.
     const widest = effective_max - padding;
-    if (widest > 0) measure = measure_up_to(measure, widest);
     let max = 0;
     for (const cell of cells) {
+        if (max > 0 && max >= widest) break;
         if (cell.runs) {
             // Rich cells: the renderer's width rule (per-segment styles summed
             // per visual line), fed by this fitter's measurer.
@@ -115,6 +95,7 @@ export function fit_column_width(
         for (const line of split_lines(cell.text)) {
             const w = measure({ ...cell, text: line });
             if (w > max) max = w;
+            if (max > 0 && max >= widest) break;
         }
     }
     const fitted = max === 0 ? min_width : Math.max(min_width, max + padding);

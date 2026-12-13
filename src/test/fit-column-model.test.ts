@@ -113,11 +113,11 @@ describe('fit_column_width', () => {
         expect(fit_column_width([cell('wide')], fake_measure, 40, 16, 20)).toBe(40);
     });
 
-    describe('a line far wider than the column can be', () => {
+    describe('a column with a line as wide as the column can be', () => {
         // Canvas measureText shapes every character it is given: 2,000
         // sampled rows of 30,000 characters took 274-735 ms per column in
-        // Electron's Chromium. Past the widest the column can be, the rest of
-        // a line cannot change its width.
+        // Electron's Chromium. Once one whole line fills the column, nothing
+        // after it can widen it.
         function counting(measure: (c: MeasurableCell) => number = fake_measure) {
             const measured: string[] = [];
             return {
@@ -128,41 +128,60 @@ describe('fit_column_width', () => {
                 },
             };
         }
-        const longest = (texts: readonly string[]) => Math.max(...texts.map((text) => text.length));
 
-        it('measures only a start of each long line, and fits the column to its maximum', () => {
+        it('stops measuring once one whole line fills the column', () => {
             const { measured, measure } = counting();
-            const cells = Array.from({ length: 2000 }, () => cell('x'.repeat(30_000)));
+            const long = 'x'.repeat(30_000);
+            const cells = [cell('abc'), ...Array.from({ length: 2000 }, () => cell(long))];
             expect(fit_column_width(cells, measure)).toBe(MAX_AUTO_FIT_COLUMN_WIDTH_PX);
-            expect(longest(measured)).toBeLessThanOrEqual(256);
+            // The line before it, then that one line, whole.
+            expect(measured).toEqual(['abc', long]);
         });
 
-        it('measures only a start of a long rich run', () => {
+        it('stops after a rich cell whose line fills the column', () => {
             const { measured, measure } = counting();
+            const long = 'x'.repeat(30_000);
             const rich: MeasurableCell = {
-                ...cell('a' + 'x'.repeat(30_000)),
-                runs: [{ text: 'a', style: { bold: true } }, { text: 'x'.repeat(30_000) }],
+                ...cell('a' + long),
+                runs: [{ text: 'a', style: { bold: true } }, { text: long }],
             };
-            expect(fit_column_width([rich], measure)).toBe(MAX_AUTO_FIT_COLUMN_WIDTH_PX);
-            expect(longest(measured)).toBeLessThanOrEqual(256);
+            expect(fit_column_width([rich, cell(long), cell(long)], measure))
+                .toBe(MAX_AUTO_FIT_COLUMN_WIDTH_PX);
+            expect(measured).toEqual(['a', long]);
         });
 
-        it('still measures all of a long line whose start is narrow', () => {
-            // Zero-width characters first: no start of it reaches the maximum.
+        it('fits a long line to its whole width, which a start of it can exceed', () => {
+            // A start cut inside an emoji ZWJ sequence draws its pieces as
+            // separate glyphs, wider than the joined one (Electron: 786 px for
+            // a start, 770 px for the whole line). Modeled: the joined
+            // sequence is one 10 px glyph, each piece of it 10 px alone.
+            const joined = '\u{1F469}\u200d\u2764\ufe0f\u200d\u{1F469}';
+            const shaped = (c: MeasurableCell) => {
+                const pieces = c.text.split(joined);
+                let width = (pieces.length - 1) * 10;
+                for (const piece of pieces) {
+                    for (const char of piece) {
+                        if (char === 'x') width += 10;
+                        else if (/[\u{1F469}\u2764]/u.test(char)) width += 10;
+                    }
+                }
+                return width;
+            };
+            // 77 x (770 px), zero-width spaces, then the sequence across the
+            // 256th code unit: a start there is 790 px, the line 780 px.
+            const text = 'x'.repeat(77) + '\u200b'.repeat(175) + joined;
+            expect(shaped(cell(text.slice(0, 256)))).toBe(790);
+            expect(shaped(cell(text))).toBe(780);
+            expect(fit_column_width([cell(text)], shaped)).toBe(780 + COLUMN_PADDING);
+        });
+
+        it('measures every line that does not fill the column', () => {
             const narrow = (c: MeasurableCell) => c.text.replace(/\u200b/g, '').length * 10;
             const { measured, measure } = counting(narrow);
+            // Zero-width characters first: no start of it reaches the maximum.
             const text = '\u200b'.repeat(29_990) + 'abcdefghij';
-            expect(fit_column_width([cell(text)], measure)).toBe(100 + COLUMN_PADDING);
-            expect(measured.at(-1)).toBe(text);
-        });
-
-        it('never cuts a character in two when it measures a start', () => {
-            const { measured, measure } = counting();
-            // One leading 'a' puts a pair's first half at the 256th code unit.
-            fit_column_width([cell('a' + '\u{1F600}'.repeat(20_000))], measure);
-            const ends_in_high_surrogate = (text: string) => /[\ud800-\udbff]$/.test(text);
-            expect(longest(measured)).toBeLessThanOrEqual(257);
-            expect(measured.filter(ends_in_high_surrogate)).toEqual([]);
+            expect(fit_column_width([cell(text), cell('abc')], measure)).toBe(100 + COLUMN_PADDING);
+            expect(measured).toEqual([text, 'abc']);
         });
     });
 });
