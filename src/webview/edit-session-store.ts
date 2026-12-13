@@ -580,6 +580,14 @@ export function create_edit_session_store(
     let unknown_kind_mode = false;
     // Entries whose host read a Save conflict reported (`acknowledge_reported_kinds`).
     const reported = new Map<string, { readonly entry: DirtyEntry; readonly shown: number }>();
+    // A report holds only while its cell holds that very entry: once the
+    // entry is replaced or removed, it could never be acknowledged, so it
+    // goes rather than keep the entry alive.
+    const prune_reports = (): void => {
+        for (const [key, report] of reported) {
+            if (state.entries.get(key) !== report.entry) reported.delete(key);
+        }
+    };
     const forget_known = (key: string): void => {
         if (known_file_sides.delete(key)) budget.used -= 1;
     };
@@ -760,6 +768,7 @@ export function create_edit_session_store(
             return;
         }
         state = { entries, pending_base };
+        prune_reports();
         notify(formula_change);
     };
 
@@ -1061,6 +1070,7 @@ export function create_edit_session_store(
                         if (!next.entries.has(key)) remember_removed(key, state.entries.get(key));
                     }
                     state = { entries: next.entries, pending_base: next.pending_base };
+                    prune_reports();
                     for (const key of next.set) forget_known(key);
                     return true;
                 },
@@ -1076,6 +1086,7 @@ export function create_edit_session_store(
                     if (state.entries.size === 0 && !state.pending_base) return false;
                     for (const [key, entry] of state.entries) remember_removed(key, entry);
                     state = { entries: new Map(), pending_base: false };
+                    prune_reports();
                     return true;
                 },
                 () => notify(),
