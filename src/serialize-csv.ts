@@ -1,6 +1,7 @@
 import { parse_cell_key } from './cell-key';
 import { get_raw_cell_text } from './cell-display';
 import type { CellData } from './types';
+import { MAX_CSV_FIELD_BYTES } from './spreadsheet-safety';
 
 export interface CsvSerializationOptions {
     readonly delimiter: ',' | '\t';
@@ -8,8 +9,8 @@ export interface CsvSerializationOptions {
     readonly originalColumnCounts?: readonly number[];
     readonly lineEnding?: '\r\n' | '\r' | '\n';
     readonly headerLine?: string;
-    /** Whether untouched data row `row` was an empty line in the source (see
-     *  `DataSource.record_is_blank_line`). Absent: every such row was. */
+    /** Whether untouched data row `row` was a bare blank line in the source
+     *  (see `DataSource.record_is_blank_line`). Absent: every such row was. */
     readonly recordIsBlankLine?: (row: number) => boolean;
 }
 
@@ -75,9 +76,9 @@ export function prepare_csv_serializer(
         }
         if (
             fields.length === 1
-            && fields[0] === ''
+            && quotable_blank(fields[0])
             && (edited || (record_is_blank_line !== undefined && !record_is_blank_line(r)))
-        ) return QUOTED_EMPTY_FIELD;
+        ) return `"${fields[0]}"`;
         return fields.join(delimiter);
     };
 
@@ -143,11 +144,19 @@ export function serialize_csv(
 }
 
 /**
- * A record of one empty field, quoted. Written as an empty line instead,
- * Python's csv module and pandas skip it, so the record would be lost; their
- * own writers emit `""` for it. An empty line the source already had is kept.
+ * A record of one field that is empty, or only spaces and tabs, is written
+ * quoted. Written bare, it is a blank line, which Python's csv module (for
+ * an empty one) and pandas skip, so the record would be lost; their own
+ * writers emit `""` for an empty one. A blank line the source already had
+ * is kept as it was.
  */
-const QUOTED_EMPTY_FIELD = '""';
+const BLANK_FIELD = /^[ \t]*$/;
+
+/** A blank field that stays openable once quoted: the reader counts the
+ * quotes toward its one-field limit, so a field at that limit stays bare. */
+function quotable_blank(value: string): boolean {
+    return value.length + 2 <= MAX_CSV_FIELD_BYTES && BLANK_FIELD.test(value);
+}
 
 function quote_field(value: string, delimiter: string): string {
     if (
@@ -163,8 +172,8 @@ function quote_field(value: string, delimiter: string): string {
 
 /**
  * Serialize one explicit full-width record, including its terminator. A
- * record of one empty field is written `""` unless `keep_blank_line` says the
- * source spelled it as an empty line.
+ * record of one empty or spaces-only field is written quoted unless
+ * `keep_blank_line` says the source spelled it as a bare blank line.
  */
 export function serialize_delimited_values(
     values: readonly string[],
@@ -172,8 +181,8 @@ export function serialize_delimited_values(
     line_ending: '\r\n' | '\r' | '\n' = '\n',
     keep_blank_line = false,
 ): string {
-    if (values.length === 1 && values[0] === '' && !keep_blank_line) {
-        return QUOTED_EMPTY_FIELD + line_ending;
+    if (values.length === 1 && quotable_blank(values[0]) && !values[0].includes(delimiter) && !keep_blank_line) {
+        return `"${values[0]}"${line_ending}`;
     }
     return values.map((value) => quote_field(value, delimiter)).join(delimiter)
         + line_ending;

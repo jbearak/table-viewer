@@ -1,3 +1,4 @@
+import { MAX_CSV_FIELD_BYTES } from '../spreadsheet-safety';
 import { describe, it, expect } from 'vitest';
 import { prepare_csv_serializer, serialize_csv, serialize_delimited_values } from '../serialize-csv';
 import type { CellData } from '../types';
@@ -255,5 +256,20 @@ describe('serialize_delimited_values one empty field', () => {
         expect(serialize_delimited_values([''], ',', '\n')).toBe('""\n');
         expect(serialize_delimited_values([''], ',', '\n', true)).toBe('\n');
         expect(serialize_delimited_values(['', ''], ',', '\n')).toBe(',\n');
+    });
+
+    it('quotes a record of one field of only spaces or tabs, which pandas would skip', () => {
+        expect(serialize_delimited_values(['   '], ',', '\n')).toBe('"   "\n');
+        expect(serialize_delimited_values([' \t'], ',', '\n')).toBe('" \t"\n');
+        expect(serialize_delimited_values(['  '], '\t', '\n')).toBe('"  "\n');
+        expect(serialize_delimited_values([' \t'], '\t', '\n')).toBe('" \t"\n');
+        expect(serialize_delimited_values(['   '], ',', '\n', true)).toBe('   \n');
+        expect(serialize_delimited_values(['   ', 'x'], ',', '\n')).toBe('   ,x\n');
+        expect(serialize_csv([[cell('x')]], '\t', { '0:0': '  ' })).toBe('"  "\n');
+        expect(serialize_csv([[cell('   ')], [cell(' a ')]], ',')).toBe('   \n a \n');
+        // Quoted, a field at the reader's limit would no longer open.
+        const limit = ' '.repeat(MAX_CSV_FIELD_BYTES - 1);
+        expect(serialize_delimited_values([limit], ',', '\n')).toBe(`${limit}\n`);
+        expect(serialize_delimited_values([limit.slice(1)], ',', '\n')).toBe(`"${limit.slice(1)}"\n`);
     });
 });

@@ -305,6 +305,14 @@ describe('plan_csv_save with a column layout and records of one empty field', ()
         expect(output).toBe('h\n""\n\na\n""\n');
     });
 
+    it('quotes a TSV record of empty fields left with one, and keeps a bare line of spaces', async () => {
+        const { output } = await plan('h\tk\n\t\n  \na\t1\n', '/tmp/c.tsv', (bytes) => changes(
+            bytes, 3, 2,
+            layout([s(0), s(1)], [1]),
+        ));
+        expect(output).toBe('h\n""\n  \na\n');
+    });
+
     it('quotes a header left with one empty field', async () => {
         const { output } = await plan('name,\nAlice,1\n', '/tmp/c.csv', (bytes) => changes(
             bytes, 1, 2,

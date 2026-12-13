@@ -198,8 +198,14 @@ export class CsvDataSource implements DataSource {
     }
 
     record_is_blank_line(row: number): boolean {
-        const at = this.index.offsetOf(row + this._dataStart);
-        return at >= this.buf.length || this.buf[at] === 0x0a || this.buf[at] === 0x0d;
+        const end = this.index.endOffsetOf(row + this._dataStart);
+        for (let at = this.index.offsetOf(row + this._dataStart); at < end; at++) {
+            const byte = this.buf[at];
+            if (byte === 0x0a || byte === 0x0d) return true;
+            // A tab separates TSV fields: only one field can be blank.
+            if (byte !== 0x20 && (byte !== 0x09 || this.delimiter === '\t')) return false;
+        }
+        return true;
     }
 
     read_rows(_sheet: number, start_row: number, count: number): RowWindow {

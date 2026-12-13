@@ -314,6 +314,35 @@ describe('plan_csv_save records of one empty field', () => {
         expect(await save('name\nA\n\nB\n', { '0:0': 'C' })).toBe('name\nC\n\nB\n');
     });
 
+    it('keeps a record of only spaces quoted, so pandas still reads it', async () => {
+        expect(await save('name\n"   "\nA\n', { '1:0': 'B' })).toBe('name\n"   "\nB\n');
+        expect(await save('name\n"   "\nA\n', { '1:0': 'B' }, 'names.tsv')).toBe('name\n"   "\nB\n');
+        expect(await save('name\nA\nB\n', { '0:0': ' ' })).toBe('name\n" "\nB\n');
+    });
+
+    it('keeps a bare line of spaces bare, and spaces in a wider record', async () => {
+        expect(await save('name\n   \nA\n', { '1:0': 'B' })).toBe('name\n   \nB\n');
+        expect(await save('name\r\n \t\r\nA', { '1:0': 'B' })).toBe('name\r\n \t\r\nB\r\n');
+        expect(await save('a,b\n   \n1,2\n', { '1:0': '3' })).toBe('a,b\n   \n3,2\n');
+        expect(await save('a,b\n  ,  \n1,2\n', { '1:0': '3' })).toBe('a,b\n  ,  \n3,2\n');
+    });
+
+    it('reads a TSV line of tabs as empty fields, not one blank field', async () => {
+        const bytes = Buffer.from('a\tb\n\t\nx\ty\n', 'utf8');
+        const source = await build_csv_source(bytes, 'names.tsv');
+        try {
+            expect(source.record_is_blank_line!(0)).toBe(false);
+        } finally {
+            source.close();
+        }
+        const csv = await build_csv_source(Buffer.from('a\n \t\nx\n', 'utf8'), 'names.csv');
+        try {
+            expect(csv.record_is_blank_line!(0)).toBe(true);
+        } finally {
+            csv.close();
+        }
+    });
+
     it('quotes a value the user emptied', async () => {
         expect(await save('name\nA\nB\n', { '0:0': '' })).toBe('name\n""\nB\n');
     });

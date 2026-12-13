@@ -212,7 +212,7 @@ it('calculates a single-cell array and its readers even when a volatile call is 
     expect((await parse_xlsx(raw)).data.sheets[0].formulaCache?.outputs).toEqual([]);
 });
 
-it('invalidates a blank turned into a display by trimming or splitting a hyperlink range', async () => {
+it('invalidates a blank turned into a display by splitting a hyperlink range, which a removed tail row leaves whole', async () => {
     // The allowed writers do not emit a display-only range with a missing
     // first cell and explicit formula caches on a second worksheet.
     const raw = build_fixture_xlsx({ sheets: [
@@ -234,9 +234,11 @@ it('invalidates a blank turned into a display by trimming or splitting a hyperli
         '1:0': { value: '', base: '5', valueEditOrder: 1 },
         '1:1': { value: '5', base: '', movedFrom: { row: 1, col: 0, order: 1 } },
     } }])).success).toBe(true);
+    expect((await parse_xlsx(viewer.file.bytes)).data.sheets[0].rows[0][0]?.raw).toBe('label');
+    expect(sheet(viewer.file.bytes, 2)).not.toContain('<v>');
     for (const out of [save(raw, changes), save(raw, changes, { formulaDependencies: source }),
-        save(raw, changes, { formulaWritePlan: stale }), viewer.file.bytes]) {
-        expect((await parse_xlsx(out)).data.sheets[0].rows[0][0]?.raw).toBe('label');
-        expect(sheet(out, 2)).not.toContain('<v>');
+        save(raw, changes, { formulaWritePlan: stale })]) {
+        expect(sheet(out, 1)).toContain('<hyperlink ref="A1:A2" location="Data!B1" display="label"/>');
+        expect((await parse_xlsx(out)).data.sheets[0].rows[0][0]?.raw ?? null).toBeNull();
     }
 });
