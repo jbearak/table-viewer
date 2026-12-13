@@ -3913,7 +3913,9 @@ export type HostMessage =
     // browser's text undo rather than the workbook's.
     | { type: 'editCommand'; command: 'copy' | 'selectAll' | 'undo' | 'redo' | 'find' }
     | { type: 'workbookSnapshot'; snapshot: WorkbookSnapshot }
-    | { type: 'rowData'; sheetIndex: number; startRow: number; rows: (RenderedCell | null)[][]; sourceRows: number[]; requestId: string; generation: number }
+    // `withheld`: the one row is a blank stand-in for a row of a Parquet or
+    // .dta sheet too heavy to post (MAX_ROW_TEXT_BYTES); Find and Copy say so.
+    | { type: 'rowData'; sheetIndex: number; startRow: number; rows: (RenderedCell | null)[][]; sourceRows: number[]; withheld?: true; requestId: string; generation: number }
     // Sent instead of (or ahead of) `rowData` for a sheet the host pages by
     // measured text (SheetMeta.pagedByMeasuredText): rows of this sheet weigh at
     // least `estimatedRowBytes`, so page by it. When it makes the grid's pages

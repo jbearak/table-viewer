@@ -206,4 +206,35 @@ describe('pages of a sheet paged by measured text', () => {
         // A reload is a new source: its rows are named again.
         expect(notices.note(new FixtureSource([heavy_sheet([['a']])]), 0, 4)).toMatch(/^Row 5 /);
     });
+
+    it('charges a window once when a second request for it arrives while the first waits', async () => {
+        // Sol's review probe: a one-row page heavier than a page waits on its raise.
+        const source = new FixtureSource([heavy_sheet([['k'.repeat(9_000_000)]])]);
+        let resume!: (ok: boolean) => void;
+        const waiting = new Promise<boolean>((resolve) => { resume = resolve; });
+        const core = new ViewerPanelCore({
+            webview: { postMessage: (out: { type: string }) => (out.type === 'rowPageSize' ? waiting : true) },
+        } as never, source);
+        const request = (requestId: string) => core.handle_message({
+            type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId, generation: core.generation,
+        });
+        const first = request('first');
+        await request('overlapping');
+        resume(true);
+        await first;
+        const internals = core as unknown as { cache: Map<string, unknown>; cached_row_bytes: number };
+        expect(internals.cache.size).toBe(1);
+        expect(internals.cached_row_bytes).toBe(36_000_096);
+    });
+
+    it('marks the blank stand-in for a withheld row, also when served from the cache', async () => {
+        const huge = 'z'.repeat(11_000_000);
+        const { request } = serve(new FixtureSource([heavy_sheet([['a'], [huge]])]));
+        for (let i = 0; i < 2; i++) {
+            const [data] = await request(1, 1);
+            expect(data).toEqual(expect.objectContaining({ type: 'rowData', rows: [[null]], sourceRows: [1], withheld: true }));
+        }
+        const [ordinary] = await request(0, 1);
+        expect(ordinary).not.toHaveProperty('withheld');
+    });
 });

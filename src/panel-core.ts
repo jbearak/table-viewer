@@ -275,6 +275,14 @@ export function measure_window(
     return { kind: 'post' };
 }
 
+interface CachedRowWindow {
+    readonly window: TransformedRowWindow;
+    readonly cells: number;
+    readonly bytes: number;
+    /** The window's one row is a blank stand-in for a row too heavy to post. */
+    readonly withheld?: true;
+}
+
 /** A row of a sheet paged by measured text was too heavy to post (see
  *  MAX_ROW_TEXT_BYTES); the grid was sent a blank row in its place. */
 type RowWithheld = (sheet_index: number, source_row: number) => void;
@@ -482,11 +490,7 @@ export interface PreparedTransformReconciliation {
  */
 export class ViewerPanelCore {
     private _generation = 1;
-    private readonly cache = new Map<string, {
-        readonly window: TransformedRowWindow;
-        readonly cells: number;
-        readonly bytes: number;
-    }>();
+    private readonly cache = new Map<string, CachedRowWindow>();
     private cached_row_cells = 0;
     private cached_row_bytes = 0;
     /**
@@ -2320,8 +2324,10 @@ export class ViewerPanelCore {
         const key = `${msg.sheetIndex}:${start_row}:${msg.count}`;
         const cached = this.cache.get(key);
         let window: TransformedRowWindow;
+        let withheld = false;
         if (cached !== undefined) {
             window = cached.window;
+            withheld = cached.withheld === true;
             // LRU touch: re-insert to mark most-recently-used.
             this.cache.delete(key);
             this.cache.set(key, cached);
@@ -2358,8 +2364,23 @@ export class ViewerPanelCore {
                     rows: [Array.from({ length: row.length }, () => null)],
                     sourceRows: window.sourceRows.slice(0, 1),
                 };
+                withheld = true;
                 this.on_row_withheld?.(msg.sheetIndex, window.sourceRows[0]);
-            } else if (measure?.kind === 'raise') {
+            }
+            const weight = this.row_window_weight(window);
+            if (measure !== undefined) {
+                this.cache_window(key, { window, ...weight, ...(withheld ? { withheld: true as const } : {}) });
+            } else if (msg.count === 1 && window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
+                // A one-row page is the smallest the grid asks for; a row
+                // this heavy is not sent. A short window at the end of a
+                // sheet is a different request and is sent as it is.
+                window = { startRow: window.startRow, rows: [], sourceRows: [] };
+            } else {
+                this.cache_window(key, { window, ...weight });
+            }
+            if (measure?.kind === 'raise') {
+                // Cached first: a request for the same rows while this one
+                // waits is answered from the cache rather than charged again.
                 this.row_bytes_floor.set(msg.sheetIndex, measure.rowBytes);
                 if (!await this.post_row_page_size(msg, measure.rowBytes, receiver_epoch)) return;
                 if (
@@ -2367,23 +2388,6 @@ export class ViewerPanelCore {
                     || this.receiver_epoch !== receiver_epoch
                     || msg.generation !== this._generation
                 ) return;
-            }
-            const weight = this.row_window_weight(window);
-            if (measure !== undefined) {
-                this.cache.set(key, { window, ...weight });
-                this.cached_row_cells += weight.cells;
-                this.cached_row_bytes += weight.bytes;
-                this.evict_excess();
-            } else if (msg.count === 1 && window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
-                // A one-row page is the smallest the grid asks for; a row
-                // this heavy is not sent. A short window at the end of a
-                // sheet is a different request and is sent as it is.
-                window = { startRow: window.startRow, rows: [], sourceRows: [] };
-            } else {
-                this.cache.set(key, { window, ...weight });
-                this.cached_row_cells += weight.cells;
-                this.cached_row_bytes += weight.bytes;
-                this.evict_excess();
             }
         }
 
@@ -2393,6 +2397,7 @@ export class ViewerPanelCore {
             startRow: window.startRow,
             rows: window.rows,
             sourceRows: window.sourceRows,
+            ...(withheld ? { withheld: true as const } : {}),
             requestId: msg.requestId,
             generation: this._generation,
         }, receiver_epoch);
@@ -2401,6 +2406,20 @@ export class ViewerPanelCore {
             startRow: window.startRow,
             sourceRows: window.sourceRows,
         }, receiver_epoch);
+    }
+
+    /** Cache a served window, replacing (and uncharging) any entry under its key. */
+    private cache_window(key: string, entry: CachedRowWindow): void {
+        const previous = this.cache.get(key);
+        if (previous !== undefined) {
+            this.cache.delete(key);
+            this.cached_row_cells -= previous.cells;
+            this.cached_row_bytes -= previous.bytes;
+        }
+        this.cache.set(key, entry);
+        this.cached_row_cells += entry.cells;
+        this.cached_row_bytes += entry.bytes;
+        this.evict_excess();
     }
 
     private post_row_page_size(
