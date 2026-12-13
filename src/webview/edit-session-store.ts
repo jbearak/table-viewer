@@ -903,15 +903,16 @@ export function create_edit_session_store(
             stamp = next_identity;
             const next = normalize(next_edits);
             if (!next) return;
-            with_known_kinds(next.entries);
-            reset_entry_orders(next.entries);
             // The host's state can remove an entry ahead of the answer that
             // says why (a replay's commit, delivered after the refresh it
             // caused): the landing then finds the slot empty, so the
-            // removal is remembered here.
+            // removal is remembered here. First: remembering can put the
+            // sheet in unknown mode, which the entries it brings must see.
             for (const [key, entry] of state.entries) {
                 if (!next.entries.has(key)) remember_removed(key, entry);
             }
+            with_known_kinds(next.entries);
+            reset_entry_orders(next.entries);
             forget_present(next.entries);
             set_entries(next.entries, next.pending_base);
         },

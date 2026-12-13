@@ -1365,6 +1365,21 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.known_file_side('3:0')).toEqual({ unknown: true });
     });
 
+    it('marks an entry a host map brings when the same map\'s removals overflow the sheet into unknown mode', () => {
+        const registry = create_edit_session_registry(() => 's', 2);
+        const store = registry.for_sheet(0);
+        store.install({ session_id: 's' }, { '1:0': { value: 'x', base: '42', baseKind: 'n' }, '2:0': { value: 'x', base: '42', baseKind: 'n' } });
+        store.remove('s', '1:0');
+        store.remove('s', '2:0');
+        store.commit('s', '5:0', { value: 'x', base: '42', baseKind: 'n' });
+        expect(store.known_file_side_count()).toBe(2);
+        // The host's map drops 5:0 (remembering it overflows the workbook)
+        // and brings a new entry at 9:0.
+        store.reconcile({ session_id: 's' }, { '9:0': { value: 'typed', base: 'old' } });
+        expect(store.in_unknown_kind_mode()).toBe(true);
+        expect(store.get('9:0')).toMatchObject({ value: 'typed', fileKindUnknown: true });
+    });
+
     it('acknowledges only reads shown by the time Save was pressed', () => {
         const store = create_edit_session_store({ session_id: 's' }, {
             '3:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
