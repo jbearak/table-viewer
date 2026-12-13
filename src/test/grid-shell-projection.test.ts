@@ -6066,7 +6066,7 @@ describe('GridShell column projection', () => {
         expect(grid_mock.post_message.mock.calls.filter(([message]) =>
             (message as { type?: string }).type === 'showWarning')).toEqual([[{
             type: 'showWarning',
-            message: expect.stringMatching(/^The file changed on disk \(its contents, timestamps or permissions\) while its rows were loading/u),
+            message: expect.stringMatching(/^The file changed on disk \(its contents, timestamps or permissions\), so it is being loaded again\. The operation was stopped/u),
         }]]);
     });
 

@@ -115,12 +115,12 @@ export class SourceFile {
      * longer be the ones it opened over, and from then on. A read checks
      * after it returns: a write before or during it has (see `same_revision`)
      * moved the file's change time by then, and one after it did not touch
-     * what it read.
+     * what it read. A file that cannot be looked at counts as changed, as
+     * in `check_changed`.
      */
     assert_unchanged(): void {
-        if (!this._changed && same_revision(this.opened, fs.fstatSync(this.descriptor))) return;
-        this._changed = true;
-        throw new SourceFileChangedError(this.format);
+        if (!this._changed && this.fd === null) throw new Error(`${this.format} source is closed`);
+        if (this.check_changed()) throw new SourceFileChangedError(this.format);
     }
 
     get descriptor(): number {

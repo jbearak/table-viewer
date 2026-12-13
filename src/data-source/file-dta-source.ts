@@ -109,7 +109,9 @@ export class FileDtaDataSource extends TableReaderSource<DtaReader> {
         expected_digest: string,
         is_cancelled: () => boolean,
     ): Promise<boolean> {
-        // The latch only: a file changed since it opened answers false below.
+        // Closed or latched throws (a caller takes that as not matching);
+        // otherwise a file changed since it opened answers false below,
+        // where `open_reader` would throw instead.
         this.held_reader();
         if (this.file === null) throw new Error('Stata source is closed');
         return this.file.physical_content_matches(expected_digest, is_cancelled);

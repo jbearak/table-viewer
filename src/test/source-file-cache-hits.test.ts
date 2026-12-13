@@ -58,6 +58,7 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
         directory = fs.mkdtempSync(path.join(os.tmpdir(), `tv-cache-hits-${ext}-`));
         const file = path.join(directory, `rows.${ext}`);
         fs.writeFileSync(file, write(100_000));
+        const opened_ctime = fs.statSync(file).ctimeMs;
         const source = await open(file);
         const posted: Posted[] = [];
         const changed = vi.fn();
@@ -101,7 +102,7 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
             core.dispose();
             source.close();
         };
-        return { file, source, core, posted, changed, rows, histogram, sort, dispose };
+        return { file, opened_ctime, source, core, posted, changed, rows, histogram, sort, dispose };
     }
 
     it('serves no window the source kept, to a caller that reads it directly', async () => {
@@ -176,13 +177,18 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
     });
 
     it.each(['permissions', 'timestamps'])('reloads silently when only the %s changed', async (change) => {
-        const { file, core, posted, changed, rows, dispose } = await setup();
+        const { file, opened_ctime, core, posted, changed, rows, dispose } = await setup();
         try {
             expect(await rows(0)).toEqual({ first: '100000', unavailable: false });
-            if (change === 'permissions') fs.chmodSync(file, 0o600);
-            else {
-                const later = new Date(Date.now() + 5_000);
-                fs.utimesSync(file, later, later);
+            // Until the change time moves: a coarse kernel clock (Linux) can
+            // leave it where the open saw it.
+            for (let pass = 0; fs.statSync(file).ctimeMs === opened_ctime; pass += 1) {
+                if (pass > 0) await new Promise((resolve) => setImmediate(resolve));
+                if (change === 'permissions') fs.chmodSync(file, pass % 2 === 0 ? 0o600 : 0o644);
+                else {
+                    const later = new Date(Date.now() + 5_000 + pass * 1_000);
+                    fs.utimesSync(file, later, later);
+                }
             }
             posted.length = 0;
             expect(await rows(0)).toEqual({ first: undefined, unavailable: true });
