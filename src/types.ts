@@ -603,14 +603,84 @@ export function transform_read_columns(
     return columns;
 }
 
+/**
+ * A sheet's header names, or its header edit texts, adding up to more than
+ * this many characters are shortened in the webview's snapshot: every
+ * snapshot carries them, and one is posted on each column hide. No real
+ * header row comes near it (256 columns of 2,000 characters); a small
+ * workbook can reach it by repeating one shared string.
+ */
+export const HEADER_TEXTS_SHORTENED_ABOVE = 512 * 1024;
+/** Each shortened header text keeps this many characters. */
+export const HEADER_PREVIEW_CHARACTERS = 1_024;
+
+export function header_texts_length(texts: readonly string[] | undefined): number {
+    let total = 0;
+    for (const text of texts ?? []) total += text.length;
+    return total;
+}
+
+/**
+ * Whether the sheet's header names are, or in the snapshot would be,
+ * shortened. On the host, from the full names; in the webview, from the
+ * snapshot's mark, since a sheet the snapshot left whole is under the limit.
+ */
+export function header_names_shortened(
+    sheet: Pick<WorkbookMeta['sheets'][number], 'columnNames' | 'columnNamesShortened'>,
+): boolean {
+    return sheet.columnNamesShortened === true
+        || header_texts_length(sheet.columnNames) > HEADER_TEXTS_SHORTENED_ABOVE;
+}
+
+export function shortened_header_text(text: string): string {
+    return text.length > HEADER_PREVIEW_CHARACTERS ? text.slice(0, HEADER_PREVIEW_CHARACTERS) : text;
+}
+
+function schema_column_names(names: readonly string[] | undefined, shortened: boolean): readonly string[] | null {
+    if (names === undefined) return null;
+    return shortened ? names.map(shortened_header_text) : names;
+}
+
+/**
+ * The sheet identity a saved view, column visibility or highlight is kept
+ * under. Over the limit it is built from the shortened names, which the host
+ * (from the full names) and the webview (from the snapshot) both have.
+ * Shortening is idempotent, so the two agree. Edit texts play no part, so a
+ * prospective sheet built from names alone gets the reopened file's schema.
+ */
 export function transform_schema_for_sheet(
     sheet: WorkbookMeta['sheets'][number],
 ): string {
     return JSON.stringify([
         sheet.name,
         sheet.columnCount,
-        sheet.columnNames ?? null,
+        schema_column_names(sheet.columnNames, header_names_shortened(sheet)),
     ]);
+}
+
+/**
+ * Whether a stored schema names this expected one. Besides equality, a
+ * schema saved from full names before the sheet's names were shortened
+ * still matches: its names, shortened, give the expected schema.
+ */
+export function transform_schema_matches(stored: unknown, expected: string): boolean {
+    if (stored === expected) return true;
+    if (typeof stored !== 'string' || stored.length <= expected.length) return false;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(stored);
+    } catch {
+        return false;
+    }
+    if (
+        !Array.isArray(parsed)
+        || parsed.length !== 3
+        || !Array.isArray(parsed[2])
+        || !parsed[2].every((name) => typeof name === 'string')
+    ) return false;
+    const names = parsed[2] as string[];
+    if (header_texts_length(names) <= HEADER_TEXTS_SHORTENED_ABOVE) return false;
+    return JSON.stringify([parsed[0], parsed[1], schema_column_names(names, true)]) === expected;
 }
 
 /** Recover only the stable sheet identity from a transform fingerprint. */

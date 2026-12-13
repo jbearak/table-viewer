@@ -70,6 +70,8 @@ import {
     PENDING_COLUMN_HIDE_MESSAGE,
     PENDING_COLUMN_TRANSFORM_MESSAGE,
     RENAME_ONLY_NEW_COLUMNS_MESSAGE,
+    SHORTENED_HEADER_COPY_MESSAGE,
+    SHORTENED_HEADER_RENAME_MESSAGE,
     nearest_live_column,
     pending_column_format,
     pending_column_rename_names,
@@ -1791,6 +1793,9 @@ export interface GridShellProps {
      *  outside the row space, so a header-only edit never reaches the per-cell
      *  diff. Changed headers are annotated in the column title instead. */
     compare_changed_column_names?: readonly { col: number; base: string }[];
+    /** The sheet's header names, on either side, are too long to compare by
+     *  text: changed columns say so instead of showing the original name. */
+    compare_changed_column_names_too_long?: boolean;
     /** Parent-owned identity of the committed editing activation. It advances
      *  whenever a session is acquired or released. */
     edit_activation_id: number;
@@ -2091,6 +2096,7 @@ export function GridShell({
     diff_mode = false,
     git_compare = false,
     compare_changed_column_names,
+    compare_changed_column_names_too_long = false,
     edit_activation_id,
     csv_editable = false,
     highlight_in_flight = false,
@@ -3511,6 +3517,10 @@ export function GridShell({
         store,
     ]);
     const header_source_row = sheet_meta.excelFirstRowHeader?.sourceRow ?? 0;
+    /** The snapshot shortened this sheet's header names or edit texts: no
+     *  rename here can be checked against, or based on, the full texts. */
+    const header_texts_shortened = sheet_meta.columnNamesShortened === true
+        || sheet_meta.columnHeaderEditTextsShortened === true;
     const effective_column_names = useMemo(() => sheet_meta.columnNames?.map(
         (name, column) => {
             if (sheet_meta.excelFirstRowHeader?.active !== true) return name;
@@ -3724,7 +3734,12 @@ export function GridShell({
                     : base_by_col.get(source_column);
                 return base === undefined
                     ? column
-                    : { ...column, title: `${column.title} (was: ${base || 'blank'})` };
+                    : {
+                        ...column,
+                        title: compare_changed_column_names_too_long
+                            ? `${column.title} (renamed; names too long to compare)`
+                            : `${column.title} (was: ${base || 'blank'})`,
+                    };
             });
         },
         [
@@ -3735,6 +3750,7 @@ export function GridShell({
             shown_column_widths,
             effective_column_names,
             compare_changed_column_names,
+            compare_changed_column_names_too_long,
         ],
     );
     // Whether App alone keeps the cells from taking an edit, for callbacks that
@@ -3750,7 +3766,8 @@ export function GridShell({
         initial: string;
     } | null>(null);
     const apply_column_rename = useCallback((value: string): boolean => {
-        if (!rename_column) return false;
+        // Opened before a snapshot shortened the names: refused, not based on a cut text.
+        if (!rename_column || header_texts_shortened) return false;
         // Opened before App paused edits: refused, as App's admission would
         // refuse it, and told why.
         if (edits_held_by_pause_ref.current) {
@@ -3770,7 +3787,7 @@ export function GridShell({
                 italic: false,
             },
         }], 'Rename column');
-    }, [commit_edits, header_source_row, rename_column, say_edits_paused, sheet_meta]);
+    }, [commit_edits, header_source_row, header_texts_shortened, rename_column, say_edits_paused, sheet_meta]);
     useEffect(() => {
         if (!host_observed_bases) return;
         store.observe_file_bases(
@@ -7131,7 +7148,7 @@ export function GridShell({
     } | null>(null);
     const open_pending_column_rename = useCallback((display_column: number) => {
         const column = projected_columns[display_column];
-        if (column?.identity.kind !== 'pending') return;
+        if (column?.identity.kind !== 'pending' || header_texts_shortened) return;
         // Every column of the layout, hidden ones included: a hidden column's
         // name is still taken, and a hidden removal's is still refused.
         const names = pending_column_rename_names(
@@ -7145,10 +7162,10 @@ export function GridShell({
             self: names.live.findIndex((entry) => entry.key === column.key),
             removed: names.removed,
         });
-    }, [column_display_name, column_layout, projected_columns, sheet_meta.columnCount]);
+    }, [column_display_name, column_layout, header_texts_shortened, projected_columns, sheet_meta.columnCount]);
     const apply_pending_column_rename = useCallback((value: string): boolean => {
         const target = rename_pending_column;
-        if (target === null) return false;
+        if (target === null || header_texts_shortened) return false;
         // Opened before App paused edits: told why.
         if (edits_held_by_pause_ref.current) {
             say_edits_paused();
@@ -7175,6 +7192,7 @@ export function GridShell({
         return commit_staged_transaction(transaction);
     }, [
         edit_session_id,
+        header_texts_shortened,
         history_capture,
         pending_store,
         rename_pending_column,
@@ -12079,7 +12097,9 @@ export function GridShell({
             if (live?.kind === 'source' && live.key === key) return 0;
             return kind(copied_literal(row_cells?.[column], dirty.get(key)));
         };
-        const header_cells = include_header
+        // A shortened name is not the column's name: copy the cells alone.
+        const header_left_out = include_header && sheet_meta.columnNamesShortened === true;
+        const header_cells = include_header && !header_left_out
             ? selection.source_columns.map((source_column) =>
                 copy_virtual_column(source_column)?.header
                 || effective_column_names?.[source_column]
@@ -12136,7 +12156,10 @@ export function GridShell({
                 }
             },
         );
-        const warning = copy_truncation_message(result);
+        const warning = [
+            header_left_out ? SHORTENED_HEADER_COPY_MESSAGE : null,
+            copy_truncation_message(result),
+        ].filter((message) => message !== null).join(' ');
         if (warning) {
             host_bridge.postMessage({ type: 'showWarning', message: warning });
         }
@@ -12172,6 +12195,7 @@ export function GridShell({
         removal_rendered_rows,
         sheet_meta.columnCount,
         sheet_meta.columnNames,
+        sheet_meta.columnNamesShortened,
         sheet_meta.estimatedRowBytes,
         show_formatting,
         safe_write_to_clipboard,
@@ -14453,7 +14477,10 @@ export function GridShell({
                                     suppress_menu_restore_ref.current = true;
                                     open_pending_column_rename(context_menu.display_col);
                                 },
-                                rename_disabled: !editable_cells,
+                                rename_disabled: !editable_cells || header_texts_shortened,
+                                ...(header_texts_shortened
+                                    ? { rename_disabled_reason: SHORTENED_HEADER_RENAME_MESSAGE }
+                                    : {}),
                             }
                             : {})}
                         {...(pending_structure === undefined ? {} : { structure: pending_structure })}
@@ -14520,10 +14547,14 @@ export function GridShell({
                             : {})}
                         {...(source_rename_offered
                             ? {
-                                rename_disabled: !editable_cells || !header_column_can_be_renamed(
-                                    sheet_meta,
-                                    source_column,
-                                ),
+                                rename_disabled: !editable_cells || header_texts_shortened
+                                    || !header_column_can_be_renamed(
+                                        sheet_meta,
+                                        source_column,
+                                    ),
+                                ...(header_texts_shortened
+                                    ? { rename_disabled_reason: SHORTENED_HEADER_RENAME_MESSAGE }
+                                    : {}),
                                 on_rename: () => {
                                     suppress_menu_restore_ref.current = true;
                                     set_rename_column({

@@ -14017,3 +14017,69 @@ describe('structure items across the cell, row, and column menus', () => {
         ])).toMatchFileSnapshot('./__snapshots__/structure-menus/pending-changes.txt');
     });
 });
+
+describe('GridShell header names the snapshot shortened', () => {
+    const shortened_meta = () => ({
+        ...props().sheet_meta,
+        rowCount: 2,
+        sourceRowCount: 3,
+        columnNames: ['a'.repeat(1_024), 'b'.repeat(1_024), 'c'.repeat(1_024)],
+        columnHeaderEditTexts: ['a'.repeat(1_024), 'b'.repeat(1_024), 'c'.repeat(1_024)],
+        columnHeaderEditable: [true, true, true],
+        columnNamesShortened: true as const,
+        columnHeaderEditTextsShortened: true as const,
+        excelFirstRowHeader: {
+            mode: 'on' as const, detected: false, active: true, available: true, sourceRow: 0,
+        },
+    });
+    const open_header_menu = async (column: number) => {
+        const on_header_context_menu = grid_mock.props!.onHeaderContextMenu as
+            (column: number, event: Record<string, unknown>) => void;
+        await act(async () => on_header_context_menu(column, {
+            preventDefault: vi.fn(),
+            bounds: { x: 100, y: 0, width: 100, height: 36 },
+            localEventX: 20,
+            localEventY: 10,
+        }));
+    };
+
+    it('copies the cells without the header row, and says why', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+        grid_mock.source_row_for_display = (row) => row + 1;
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        await render_grid(props({ row_count: 2, sheet_meta: shortened_meta(), grid_actions_ref }));
+        const { SHORTENED_HEADER_COPY_MESSAGE } = await import('../webview/column-structure-model');
+
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        expect(write_text).toHaveBeenLastCalledWith('source-a\tsource-c\nsource-a\tsource-c');
+        expect(grid_mock.post_message).toHaveBeenLastCalledWith({ type: 'showWarning', message: SHORTENED_HEADER_COPY_MESSAGE });
+
+        await open_header_menu(1);
+        await act(async () => button('Copy column').click());
+        expect(write_text).toHaveBeenLastCalledWith('source-c\nsource-c');
+        expect(grid_mock.post_message).toHaveBeenLastCalledWith({ type: 'showWarning', message: SHORTENED_HEADER_COPY_MESSAGE });
+        expect(write_text.mock.calls.every(([text]) => !text.includes('a'.repeat(100)))).toBe(true);
+    });
+
+    it('offers no rename, and says why', async () => {
+        grid_mock.source_row_for_display = (row) => row + 1;
+        await render_grid(props({
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            sheet_meta: shortened_meta(),
+        }));
+        const { SHORTENED_HEADER_RENAME_MESSAGE } = await import('../webview/column-structure-model');
+        await open_header_menu(1);
+        const rename = Array.from(document.querySelectorAll('button'))
+            .find((item) => item.textContent?.startsWith('Rename column…'))!;
+        expect(rename.getAttribute('aria-disabled')).toBe('true');
+        expect(rename.title).toBe(SHORTENED_HEADER_RENAME_MESSAGE);
+        await act(async () => rename.click());
+        expect(document.querySelector('#rename-column-name')).toBeNull();
+    });
+});
+

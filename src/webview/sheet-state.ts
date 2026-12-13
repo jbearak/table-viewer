@@ -15,6 +15,7 @@ import {
     reconcile_pending_edit_sheets,
     sanitized_wire_dirty_entry,
     sheet_name_from_transform_schema,
+    transform_schema_matches,
     worksheet_identity,
 } from '../types';
 export { MAX_PERSISTED_HIDDEN_ROWS } from '../types';
@@ -110,9 +111,14 @@ export function sanitize_transform_state(
     if (!Array.isArray(candidate.sort) || !Array.isArray(candidate.filters)) {
         return undefined;
     }
-    const schema = typeof (candidate as { schema?: unknown }).schema === 'string'
+    const stored_schema = typeof (candidate as { schema?: unknown }).schema === 'string'
         ? (candidate as { schema: string }).schema
         : undefined;
+    // A schema saved from full names before they were shortened is kept
+    // under the current one.
+    const schema = expected_schema !== undefined && transform_schema_matches(stored_schema, expected_schema)
+        ? expected_schema
+        : stored_schema;
     const hidden_rows: number[] = [];
     if (Array.isArray(candidate.hiddenRows)) {
         let unique: Set<number> | undefined;

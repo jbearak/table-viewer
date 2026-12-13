@@ -10,8 +10,12 @@ import type { FileStateSnapshot } from './state';
 import { deep_clone_and_freeze } from './immutable';
 import { project_renderable_cell_highlight_state } from './cell-highlights';
 import {
+    HEADER_TEXTS_SHORTENED_ABOVE,
+    header_names_shortened,
+    header_texts_length,
     sanitize_excel_header_active,
     sanitize_excel_header_overrides,
+    shortened_header_text,
     transform_schema_for_sheet,
     type CellHighlightState,
     type CsvSaveLifecycle,
@@ -99,6 +103,10 @@ export interface WorkbookSnapshotCompare {
     /** Changed promoted column headers per modified sheet, positionally
      *  matching `meta.sheets`; empty for sheets without header changes. */
     readonly changedColumnNames: readonly (readonly { col: number; base: string }[])[];
+    /** Sheets whose header names, on either side, are too long to compare by
+     *  text; their `changedColumnNames` entries carry an empty `base`. Absent
+     *  when no sheet is. */
+    readonly changedColumnNamesTooLong?: readonly boolean[];
     /**
      * The two sides, for display. Paths rather than names: two files being
      * compared often share a basename (the same report from two quarters), and
@@ -507,7 +515,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
             input.core.meta,
             authority.physicalDigest ?? null,
         ),
-        configuration: snapshot_configuration(input.configuration),
+        configuration: snapshot_configuration(input.configuration, input.core.meta),
         capabilities: input.capabilities,
         truncationMessage: input.diagnostics.truncationMessage,
         ...(input.commandResult === undefined
@@ -659,58 +667,68 @@ export function normalize_workbook_snapshot_state(
     };
 }
 
-/** Promoted Excel headers travel in every snapshot, and shared strings let a
- * small workbook repeat a long one in every column. When a sheet's header
- * texts add up to more than this, each is cut for the webview: as a name it
- * is still recognisable, and a rename based on a cut text fails the base
- * check on Save rather than changing anything. The host keeps the full
- * names for Compare and append checks. Delimited headers are file text and
- * are never cut. */
-const MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS = 256 * 1024;
-const MAX_SNAPSHOT_HEADER_CHARACTERS = 1_024;
-
-function cut_text(text: string): string {
-    return text.length > MAX_SNAPSHOT_HEADER_CHARACTERS ? text.slice(0, MAX_SNAPSHOT_HEADER_CHARACTERS) : text;
-}
-
-function total_length(texts: readonly string[] | undefined): number {
-    let total = 0;
-    for (const text of texts ?? []) total += text.length;
-    return total;
-}
-
+/**
+ * Promoted Excel headers travel in every snapshot, and shared strings let a
+ * small workbook repeat a long one in every column. A sheet whose header
+ * names, or header edit texts, add up to more than
+ * `HEADER_TEXTS_SHORTENED_ABOVE` gets them cut for the webview and marked
+ * (`columnNamesShortened`, `columnHeaderEditTextsShortened`); the webview
+ * then copies and renames no header of that sheet, and its views are kept
+ * under the schema both sides build from the cut names. The host keeps the
+ * full names. Delimited, Parquet and .dta headers are file text and are
+ * never cut; the schema rule reads their full names on both sides.
+ */
 export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
     let changed = false;
     const sheets = meta.sheets.map((sheet) => {
         // Workbook sheets only (Compare drops excelFirstRowHeader but keeps
         // the promoted names); delimited, Parquet and .dta grids are unnamed.
         if (sheet.unnamedSingleSheet === true) return sheet;
-        if (total_length(sheet.columnNames) + total_length(sheet.columnHeaderEditTexts)
-            <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) return sheet;
+        const names = header_names_shortened(sheet);
+        const edit_texts = header_texts_length(sheet.columnHeaderEditTexts) > HEADER_TEXTS_SHORTENED_ABOVE;
+        if (!names && !edit_texts) return sheet;
         changed = true;
         return {
             ...sheet,
-            ...(sheet.columnNames === undefined ? {} : { columnNames: sheet.columnNames.map(cut_text) }),
-            ...(sheet.columnHeaderEditTexts === undefined
-                ? {}
-                : { columnHeaderEditTexts: sheet.columnHeaderEditTexts.map(cut_text) }),
+            ...(names && sheet.columnNames !== undefined
+                ? { columnNames: sheet.columnNames.map(shortened_header_text), columnNamesShortened: true as const }
+                : {}),
+            ...(edit_texts && sheet.columnHeaderEditTexts !== undefined
+                ? {
+                    columnHeaderEditTexts: sheet.columnHeaderEditTexts.map(shortened_header_text),
+                    columnHeaderEditTextsShortened: true as const,
+                }
+                : {}),
         };
     });
     return changed ? { ...meta, sheets } : meta;
 }
 
-/** Compare's changed headers carry the original's text: cut the same way,
- * sheet by sheet. */
-export function snapshot_configuration<C extends { readonly gitCompare?: WorkbookSnapshotCompare }>(configuration: C): C {
+/**
+ * Compare's changed headers carry the original's text. A sheet whose current
+ * names are shortened (judged on the full `meta`), or whose original texts
+ * add up past the same limit, is marked too long to compare by text and
+ * carries no original texts, so neither side is unbounded and no "was"
+ * text is a cut one.
+ */
+export function snapshot_configuration<C extends { readonly gitCompare?: WorkbookSnapshotCompare }>(
+    configuration: C,
+    meta: WorkbookMeta,
+): C {
     const compare = configuration.gitCompare;
     if (compare === undefined) return configuration;
-    let changed = false;
-    const changedColumnNames = compare.changedColumnNames.map((sheet) => {
-        if (sheet.reduce((sum, change) => sum + change.base.length, 0) <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) {
-            return sheet;
-        }
-        changed = true;
-        return sheet.map((change) => ({ ...change, base: cut_text(change.base) }));
+    let too_long: boolean[] | undefined;
+    const changedColumnNames = compare.changedColumnNames.map((changes, index) => {
+        const sheet = meta.sheets[index];
+        if (changes.length === 0) return changes;
+        if (
+            (sheet === undefined || !header_names_shortened(sheet))
+            && header_texts_length(changes.map((change) => change.base)) <= HEADER_TEXTS_SHORTENED_ABOVE
+        ) return changes;
+        (too_long ??= compare.changedColumnNames.map(() => false))[index] = true;
+        return changes.map(({ col }) => ({ col, base: '' }));
     });
-    return changed ? { ...configuration, gitCompare: { ...compare, changedColumnNames } } : configuration;
+    return too_long === undefined
+        ? configuration
+        : { ...configuration, gitCompare: { ...compare, changedColumnNames, changedColumnNamesTooLong: too_long } };
 }

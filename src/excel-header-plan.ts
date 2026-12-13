@@ -21,6 +21,7 @@ import {
     sanitize_excel_header_overrides,
     transform_has_entries,
     transform_schema_for_sheet,
+    transform_schema_matches,
 } from './types';
 import { normalize_complete_per_file_state } from './viewer-snapshot';
 import { rebase_pending_edits_for_header } from './header-rebase';
@@ -715,7 +716,7 @@ export function migrate_compatible_sheet_schema<T extends SheetTransformState | 
     if (!compatible_sheet(old_sheet, new_sheet)) return entries;
     const entry = entries?.[sheet_index];
     const old_schema = transform_schema_for_sheet(old_sheet);
-    if (!entries || !entry || entry.schema !== old_schema) return entries;
+    if (!entries || !entry || !transform_schema_matches(entry.schema, old_schema)) return entries;
     const next = [...entries];
     next[sheet_index] = {
         ...entry,

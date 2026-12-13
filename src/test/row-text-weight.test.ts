@@ -97,35 +97,45 @@ describe('row text weight', () => {
         } finally {
             source.close();
         }
-        const long = await build_source_from_buffer(shared(3, 8, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
+        // Sixteen names of 40,000 characters pass the 512K limit; eight do not.
+        const long = await build_source_from_buffer(shared(3, 16, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
         try {
             // The source keeps full names for Compare and append checks;
-            // the snapshot the webview gets carries them cut.
+            // the snapshot the webview gets carries them cut, and marked.
             const sheet = long.meta().sheets[0];
             expect(sheet.columnNames?.[0]).toHaveLength(40_000);
             const sent = snapshot_meta(long.meta()).sheets[0];
             expect(sent.columnNames?.[0]).toHaveLength(1_024);
             expect(sent.columnHeaderEditTexts?.[0]).toHaveLength(1_024);
-            // One long header in an ordinary sheet is left whole.
-            const one = await build_source_from_buffer(shared(3, 2, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
-            expect(snapshot_meta(one.meta())).toBe(one.meta());
-            one.close();
+            expect(sent).toMatchObject({ columnNamesShortened: true, columnHeaderEditTextsShortened: true });
+            // Fewer long headers are left whole.
+            const eight = await build_source_from_buffer(shared(3, 8, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
+            expect(snapshot_meta(eight.meta())).toBe(eight.meta());
+            eight.close();
             // Delimited headers are file text and are never cut.
-            const csv = await build_csv_source(Buffer.from(`${Array.from({ length: 10 }, () => 'n'.repeat(40_000)).join(',')}\n1\n`), 'h.csv');
+            const csv = await build_csv_source(Buffer.from(`${Array.from({ length: 20 }, () => 'n'.repeat(40_000)).join(',')}\n1\n`), 'h.csv');
             expect(snapshot_meta(csv.meta())).toBe(csv.meta());
             csv.close();
             // Compare keeps promoted names but not the header capability.
             const { excelFirstRowHeader: _dropped, ...compared } = long.meta().sheets[0];
-            expect(snapshot_meta({ ...long.meta(), sheets: [compared] }).sheets[0].columnNames?.[0]).toHaveLength(1_024);
-            const compare = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: [
-                Array.from({ length: 10 }, (_, col) => ({ col, base: 'b'.repeat(40_000) })),
-            ] } as unknown as WorkbookSnapshotCompare };
-            expect(snapshot_configuration(compare).gitCompare?.changedColumnNames[0][0].base).toHaveLength(1_024);
-            // Sheet by sheet: a sheet within the budget keeps its original names.
-            const spread = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: Array.from(
-                { length: 7 }, () => [{ col: 0, base: 'b'.repeat(40_000) }],
-            ) } as unknown as WorkbookSnapshotCompare };
-            expect(snapshot_configuration(spread)).toBe(spread);
+            const compared_meta = { ...long.meta(), sheets: [compared] };
+            expect(snapshot_meta(compared_meta).sheets[0].columnNames?.[0]).toHaveLength(1_024);
+            // Compare: shortened current names mark the sheet too long to compare by text.
+            const changes = (count: number) => Array.from({ length: count }, (_, col) => ({ col, base: 'b'.repeat(40_000) }));
+            const compare = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: [changes(2)] } as unknown as WorkbookSnapshotCompare };
+            expect(snapshot_configuration(compare, compared_meta).gitCompare).toMatchObject({
+                changedColumnNames: [[{ col: 0, base: '' }, { col: 1, base: '' }]],
+                changedColumnNamesTooLong: [true],
+            });
+            // So do long original names over short current ones, sheet by sheet.
+            const short_meta = { sheets: [{ name: 'S', rowCount: 1, columnCount: 16, columnNames: Array(16).fill('n') }] } as any;
+            const spread = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: [changes(16), changes(8)] } as unknown as WorkbookSnapshotCompare };
+            expect(snapshot_configuration(spread, short_meta).gitCompare).toMatchObject({
+                changedColumnNamesTooLong: [true, false],
+            });
+            expect(snapshot_configuration(spread, short_meta).gitCompare?.changedColumnNames[1][0].base).toHaveLength(40_000);
+            const whole = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: [changes(8)] } as unknown as WorkbookSnapshotCompare };
+            expect(snapshot_configuration(whole, short_meta)).toBe(whole);
         } finally {
             long.close();
         }

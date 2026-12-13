@@ -1624,6 +1624,8 @@ export function App(): React.JSX.Element {
             || edit.row !== header_row
             || edit.writesFormula
             || old_name === undefined
+            // A cut name is not the saved one; such a sheet offers no rename.
+            || sheet.columnNamesShortened === true
         ) return [];
         const new_name = committed_column_name(edit.value);
         if (!renames_structured_references(sheet.columnNames ?? [], old_name, new_name)) return [];
@@ -15345,6 +15347,9 @@ export function App(): React.JSX.Element {
             git_compare={git_compare !== undefined}
             compare_changed_column_names={
                 git_compare?.changedColumnNames[active_sheet_index]
+            }
+            compare_changed_column_names_too_long={
+                git_compare?.changedColumnNamesTooLong?.[active_sheet_index] === true
             }
             edit_activation_id={edit_activation_id}
             highlight_in_flight={highlight_request_pending}

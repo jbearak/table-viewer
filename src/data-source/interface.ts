@@ -201,6 +201,12 @@ export interface SheetMeta {
     columnNames?: string[];
     /** Editable source text for the promoted header cells. */
     columnHeaderEditTexts?: string[];
+    /** Set only in the webview's snapshot: `columnNames` add up to more than
+     *  `HEADER_TEXTS_SHORTENED_ABOVE` characters, and each is cut to
+     *  `HEADER_PREVIEW_CHARACTERS` (see `header_names_shortened`). */
+    columnNamesShortened?: true;
+    /** The same for `columnHeaderEditTexts`, judged on their own total. */
+    columnHeaderEditTextsShortened?: true;
     /** Whether each promoted header coordinate is a merge anchor or an ordinary cell. */
     columnHeaderEditable?: boolean[];
     /** Present only for Excel sheets that support first-row header projection. */
