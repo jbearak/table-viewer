@@ -509,15 +509,20 @@ describe('a cut moves its cell\'s hyperlink at Save', () => {
         })).toThrow(/more than one list of links/);
     });
 
-    it('takes removed tail rows out of every link, ranged ones too, before moving links', () => {
+    it('takes removed tail rows\' one-cell links and leaves ranged links whole', () => {
         const bytes = workbook(
             { A1: 'h', A2: 'a', A3: 'b', A4: 'c' },
-            '<hyperlink ref="B2:B4" location="Sheet2!A1"/><hyperlink ref="A4" location="Sheet2!A4"/>',
+            '<hyperlink ref="B2:B4" location="Sheet2!A1"/><hyperlink ref="A4" location="Sheet2!A4"/>'
+            + '<hyperlink ref="$C$1:$C$1048576" location="Sheet2!C1"/><hyperlink ref="D4:E4" location="Sheet2!D4"/>',
         );
         const saved = save(bytes, [], undefined, {
             row_changes: { sourceRowCount: 4, removeRows: [3], appendRows: [] },
         });
-        expect(hyperlinks(saved)).toEqual(['<hyperlink ref="B2:B3" location="Sheet2!A1"/>']);
+        expect(hyperlinks(saved)).toEqual([
+            '<hyperlink ref="B2:B4" location="Sheet2!A1"/>',
+            '<hyperlink ref="$C$1:$C$1048576" location="Sheet2!C1"/>',
+            '<hyperlink ref="D4:E4" location="Sheet2!D4"/>',
+        ]);
     });
 
     it('moves a link into a Pending Row that reuses a removed tail row, and out of one', async () => {

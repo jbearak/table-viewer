@@ -119,7 +119,12 @@ export function subtract_cell(
     return out;
 }
 
-/** Split worksheet links at the same removed rows for Save and preview.
+/** What removed tail rows (Undo of saved appended rows) leave of each
+ * worksheet link, for Save and preview alike. A link on one cell of a
+ * removed row goes with it. A link over more cells is left whole: the
+ * saved row never owned it (its receipt records one-cell links only), so
+ * it was there before the row was appended, and trimming it would punch a
+ * permanent hole in, say, a whole-column link.
  * Coalesce adjacent rows once. A long tail is a single interval. */
 export function split_link_rows(rows: readonly number[]): (area: LinkRectangle) => LinkRectangle[] {
     const runs: { first: number; last: number }[] = [];
@@ -129,6 +134,7 @@ export function split_link_rows(rows: readonly number[]): (area: LinkRectangle) 
         else runs.push({ first: row, last: row });
     }
     return area => {
+        if (area.firstRow !== area.lastRow || area.firstColumn !== area.lastColumn) return [area];
         let lo = 0, hi = runs.length;
         while (lo < hi) {
             const mid = (lo + hi) >>> 1;

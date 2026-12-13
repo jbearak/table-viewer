@@ -8118,6 +8118,45 @@ describe('xlsx edit sessions', () => {
         expect((await validate('stale-retention-retired'))?.valid).toBe(false);
     });
 
+    it('leaves a whole-column link whole when Undo removes a saved appended row', async () => {
+        const sheet_path = '/xl/worksheets/sheet1.xml';
+        const sheet_xml = () => Buffer.from(ZipPackage.open(bytes).read(sheet_path)).toString('utf8');
+        const link = '<hyperlink ref="$E$1:$E$1048576" location="People!A1"/>';
+        const zip = ZipPackage.open(bytes);
+        zip.replace(sheet_path, Buffer.from(sheet_xml().replace('</sheetData>', `</sheetData><hyperlinks>${link}</hyperlinks>`)));
+        bytes = zip.write();
+        const panel = await open_ready_xlsx(file_path, versioned_state_store({}));
+        const assignment = await save_appended_row(panel, 'column-link');
+        expect(sheet_xml()).toContain(link);
+        const session = await request_edit_session_when_available(panel, 'column-link-remove-edit');
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: workbook_request(session, 'column-link-remove', save_worksheet({
+                edits: {},
+                dirtyEdits: {},
+                structuralChanges: {
+                    formatTemplates: [],
+                    appendedRows: [],
+                    tailRemovals: [{
+                        appendHistoryId: assignment.pendingRowId,
+                        sourceRow: assignment.sourceRow,
+                        savedFingerprint: assignment.savedFingerprint,
+                        savedRow: assignment.savedRow!,
+                    }],
+                    conflicts: [],
+                },
+            })),
+        });
+        await wait_for_observable(() => save_results(panel).some(
+            (result) => result.lifecycle.operation.saveRequestId === 'column-link-remove',
+        ));
+        expect(save_results(panel).find(
+            (result) => result.lifecycle.operation.saveRequestId === 'column-link-remove',
+        )?.success).toBe(true);
+        expect(sheet_xml()).not.toContain('column-link-saved');
+        expect(sheet_xml()).toContain(`<hyperlinks>${link}</hyperlinks>`);
+    });
+
     it('refuses to remove a saved appended row that another program gave a note', async () => {
         // Removing the row would leave the note on its empty cell, and the
         // next row saved there would carry it.

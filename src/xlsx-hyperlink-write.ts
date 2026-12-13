@@ -877,8 +877,8 @@ function ref_value_span(open: string): { start: number; end: number } | null {
 /**
  * Move a worksheet's own links as a save's cuts and tail removals leave them,
  * verbatim: every attribute, the relationship and `display` are the element's
- * own, and only `ref` changes. Removed tail rows leave every link first; then
- * the cuts are replayed in gesture order (see cut-link-replay.ts). A link
+ * own, and only `ref` changes. Removed tail rows first take the one-cell
+ * links on them (see split_link_rows); then the cuts are replayed in gesture order (see cut-link-replay.ts). A link
  * split around a cell becomes one element per rectangle, sharing its
  * relationship; a relationship goes only with the last element naming it.
  *
