@@ -52,7 +52,6 @@ export class TextUnitMemo {
     units_of(text: string): number {
         const slot = this.slot(text);
         if (this.texts[slot] === text) return this.units[slot];
-        // A scan the regex engine runs is quicker over long text than the loop.
         const units = SIX_CHARACTER_ESCAPE.test(text) ? count_units(text) : text.length;
         this.texts[slot] = text;
         this.units[slot] = units;
@@ -76,7 +75,9 @@ const SIX_CHARACTER_ESCAPE = /[\u0000-\u0007\u000b\u000e-\u001f\ud800-\udfff]/;
  * for these, which a small file can repeat (`_x0001_` in a shared string).
  */
 export function text_units(text: string, memo?: TextUnitMemo): number {
-    return memo === undefined || text.length < LONG_TEXT ? count_units(text) : memo.units_of(text);
+    if (memo !== undefined && text.length >= LONG_TEXT) return memo.units_of(text);
+    // The regex engine scans clean text quicker than a charCodeAt loop.
+    return SIX_CHARACTER_ESCAPE.test(text) ? count_units(text) : text.length;
 }
 
 function count_units(text: string): number {
