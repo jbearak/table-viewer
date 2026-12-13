@@ -471,6 +471,15 @@ export class RowLoader {
         return this.pins.size;
     }
 
+    /**
+     * Whether the host answered this generation `unavailable` (its file changed
+     * on disk and is being loaded again): a bulk load that ended `false` ended
+     * for that, not for a sheet switch or a repage.
+     */
+    get source_unavailable(): boolean {
+        return this.unavailable_generation === this._generation;
+    }
+
     /** Ingest a host `rowData` reply. Returns false (and ignores) when stale or malformed. */
     on_row_data(msg: RowDataMsg): boolean {
         if (msg.generation !== this._generation) return false;

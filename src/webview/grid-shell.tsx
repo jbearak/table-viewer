@@ -710,6 +710,7 @@ import {
     only_appended_rows,
     only_appended_runs,
     ROWS_NOT_LOADED_MESSAGE,
+    FILE_CHANGED_WHILE_LOADING_MESSAGE,
     plan_row_delete,
     plan_row_delete_runs,
     plan_row_restore,
@@ -2433,6 +2434,7 @@ export function GridShell({
         get_merge_anchor,
         ensure_rows_loaded,
         repage_count,
+        rows_unavailable,
         row_bytes,
         get_row_bytes,
         trim_rows,
@@ -5263,6 +5265,16 @@ export function GridShell({
         }
         return { start, end };
     }, [get_page_size]);
+    /**
+     * Tell the user that the operation whose rows did not load stopped because
+     * the file changed on disk (the host loads it again without a word: a
+     * scroll over the change needs none). Once per stopped operation.
+     */
+    const report_rows_unavailable = useCallback((): boolean => {
+        if (!rows_unavailable()) return false;
+        host_bridge.postMessage({ type: 'showWarning', message: FILE_CHANGED_WHILE_LOADING_MESSAGE });
+        return true;
+    }, [rows_unavailable]);
     /** Pin and load each page the chunk's source-backed rows sit on. */
     const load_find_chunk = useCallback(async (
         chunk: FindChunk,
@@ -5300,8 +5312,13 @@ export function GridShell({
             console.error('Find could not load rows', error);
         }
         release();
+        // Find and row fitting stop on the first chunk that does not load.
+        report_rows_unavailable();
         return repage_count() !== revision ? 'repaged' : false;
-    }, [ensure_rows_loaded, get_page_size, pin_rows, repage_count, source_row_count, trim_rows, unpin_rows]);
+    }, [
+        ensure_rows_loaded, get_page_size, pin_rows, repage_count, report_rows_unavailable,
+        source_row_count, trim_rows, unpin_rows,
+    ]);
     /**
      * Select a match and bring it into view. Not `select_active_display_cell`:
      * Glide already scrolls a cell that arrives through a controlled selection
@@ -5675,7 +5692,10 @@ export function GridShell({
                 ?? unloaded_display_row_for_source(source_row);
             if (loader_row === undefined) return false;
             const loaded = await ensure_rows_loaded(loader_row, loader_row);
-            if (!loaded) return false;
+            if (!loaded) {
+                report_rows_unavailable();
+                return false;
+            }
             if (is_current?.() === false) return false;
             display_row = pending_projection.display_row_for_identity({
                 kind: 'source',
@@ -12464,6 +12484,7 @@ export function GridShell({
                 // copy rather than overwrite the clipboard with a now-empty grid.
                 if (rows_to_copy === undefined) {
                     repaged = repage_count() !== revision;
+                    if (!repaged && report_rows_unavailable()) return;
                 } else {
                     // A raise that kept the page size leaves these rows
                     // loaded; the copy still keeps to the raised budget.

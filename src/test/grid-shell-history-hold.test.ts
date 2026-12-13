@@ -112,6 +112,7 @@ vi.mock('../webview/use-row-loader', () => ({
             ensure_row_intervals: vi.fn(),
             ensure_rows_loaded: vi.fn(async () => true),
             repage_count: () => 0,
+            rows_unavailable: () => false,
             is_row_withheld: () => false,
             row_bytes: 0,
             get_row_bytes: () => 0,

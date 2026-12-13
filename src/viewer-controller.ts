@@ -5194,27 +5194,20 @@ export function attach_viewer(
      * so the closed source is not held.
      */
     let changed_source_generation: number | undefined;
-    let source_changed_warned = false;
 
     /**
      * A file-backed source found its file written in place before the watcher
      * reported it (or with no report at all): load the file again rather than
      * read on with the layout parsed when it opened. Forced, since a file
      * rewritten with the same bytes is otherwise kept, still over a
-     * descriptor that refuses every read. A Copy, Find or Auto-fit loading
-     * rows at the time stops without a result; the warning says so, once.
+     * descriptor that refuses every read. Silently: rows scrolled over the
+     * change just load again. A Copy Sheet, Find or Go to that was loading
+     * rows stops, and the renderer says so (`rowData.unavailable`).
      */
     function reload_changed_source(source_generation: number): void {
         if (disposed || core === undefined || core.source_generation !== source_generation) return;
         if (changed_source_generation === source_generation) return;
         changed_source_generation = source_generation;
-        if (!source_changed_warned) {
-            source_changed_warned = true;
-            host.ui.show_warning(
-                `${display_file_name()} changed on disk while Table Viewer was reading it, so it is being loaded again. `
-                + 'A copy, search or column fit that was loading rows stopped; run it again.',
-            );
-        }
         void refresh_panel_source(true, 'fileReload');
     }
 

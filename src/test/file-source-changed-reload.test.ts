@@ -114,8 +114,8 @@ describe('a file-backed source whose file changed under it', () => {
         opened.change();
         expect(await opened.request('changed', 11)).toEqual({ rows: [], unavailable: true });
         await vi.waitFor(() => expect(opened.builds()).toBe(2));
-        expect(opened.warning).toHaveBeenCalledOnce();
-        expect(opened.warning.mock.calls[0][0]).toMatch(/changed on disk while Table Viewer was reading it/u);
+        // Rows scrolled over the change load again after the reload, without a word.
+        expect(opened.warning).not.toHaveBeenCalled();
         return opened;
     }
 
