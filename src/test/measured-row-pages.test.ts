@@ -182,12 +182,21 @@ describe('pages of a sheet paged by measured text', () => {
         );
     });
 
-    it('names each withheld row once per source, and the rows named so far', () => {
+    it('warns for withheld rows at 1, 10, 100... rows per source and sheet', () => {
         const notices = new WithheldRowNotices();
         const source = new FixtureSource([heavy_sheet([['a']])]);
         expect(notices.note(source, 0, 4)).toBe('Row 5 is too large to display; it shows empty, and Find and Copy skip it.');
         expect(notices.note(source, 0, 4)).toBeUndefined();
-        expect(notices.note(source, 0, 1)).toMatch(/^Rows 2 and 5 are too large/);
+        // A sheet of heavy rows warns at 1, 10, 100... rows, not once a row.
+        const shown: string[] = [];
+        for (let row = 10; row < 120; row++) {
+            const warning = notices.note(source, 0, row);
+            if (warning !== undefined) shown.push(warning);
+        }
+        expect(shown).toEqual([
+            'Rows 5, 11, 12 and 7 more are too large to display; they show empty, and Find and Copy skip them.',
+            'Rows 5, 11, 12 and 97 more are too large to display; they show empty, and Find and Copy skip them.',
+        ]);
         // A reload is a new source: its rows are named again.
         expect(notices.note(new FixtureSource([heavy_sheet([['a']])]), 0, 4)).toMatch(/^Row 5 /);
     });

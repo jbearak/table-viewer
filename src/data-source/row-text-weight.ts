@@ -254,8 +254,10 @@ export function withheld_rows_warning(
 
 /**
  * The rows each source has shown blank as too heavy, by sheet, so each row is
- * named once however often it is asked for. A workbook's withheld rows are
- * named at open instead (see weighed-store.ts).
+ * counted once however often it is asked for. A warning is a message box, and
+ * a sheet can have a withheld row on every line, so one is shown for the first
+ * row and again only when the count reaches 10, 100, 1,000 and so on. A
+ * workbook's withheld rows are named at open instead (see weighed-store.ts).
  */
 export class WithheldRowNotices {
     private readonly rows = new WeakMap<DataSource, Map<number, Set<number>>>();
@@ -268,6 +270,13 @@ export class WithheldRowNotices {
         if (rows === undefined) sheets.set(sheet_index, rows = new Set());
         if (rows.has(source_row)) return undefined;
         rows.add(source_row);
+        if (!is_power_of_ten(rows.size)) return undefined;
         return withheld_rows_warning(source.meta().sheets[sheet_index], [...rows]);
     }
+}
+
+function is_power_of_ten(count: number): boolean {
+    let n = count;
+    while (n >= 10 && n % 10 === 0) n /= 10;
+    return n === 1;
 }
