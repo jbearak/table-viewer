@@ -588,6 +588,29 @@ describe('Parquet files changed under an open source', () => {
         }
     });
 
+    it('publishes no histogram computed while another read found the file changed', async () => {
+        const { file, source } = await open_revision(4096);
+        const { core, changed, histogram, reply } = histogram_core(source);
+        const read = source.read_raw_columns_async.bind(source);
+        vi.spyOn(source, 'read_raw_columns_async').mockImplementation(async (...args) => {
+            const result = await read(...args);
+            // Another read finds the change after the histogram's last read.
+            if (args[1] + args[2] >= 4096) {
+                overwrite_in_place(file, revision_bytes(1, 4096));
+                expect(() => source.read_rows_indexed(0, [3000])).toThrow(SourceFileChangedError);
+            }
+            return result;
+        });
+        try {
+            await histogram('in-flight');
+            expect(reply('in-flight')).toMatchObject({ type: 'filterHistogram', error: expect.any(String) });
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
     it('does not report a late failure of a read admitted against a source since replaced', async () => {
         const { file, source } = await open_revision(4096);
         const { core, changed, histogram } = histogram_core(source);

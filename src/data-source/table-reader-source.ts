@@ -401,11 +401,12 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
                 this.assert_async_active(epoch, is_cancelled);
             }
         }
-        return {
-            rows: await this.project_indexed(
-                requested, materialized, columns, column_indices, per_chunk, epoch, is_cancelled,
-            ),
-        };
+        const rows = await this.project_indexed(
+            requested, materialized, columns, column_indices, per_chunk, epoch, is_cancelled,
+        );
+        // Published only if no read found the file changed while this one waited.
+        this.assert_async_active(epoch, is_cancelled);
+        return { rows };
     }
 
     column_filter_metadata(

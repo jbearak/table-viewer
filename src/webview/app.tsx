@@ -378,6 +378,7 @@ import { commit_staged_transaction, type StagedMutation } from './staged-mutatio
 import { discard_layout_changes, keep_inserted_rows_at_end } from './pending-row-store';
 import { with_pending_column_widths } from './column-structure-model';
 import {
+    FILE_CHANGED_WHILE_LOADING_MESSAGE,
     has_inserted_or_moved_rows,
     INSERTED_ROWS_TRANSFORM_MESSAGE,
     rule_split_warning_message,
@@ -14065,6 +14066,10 @@ export function App(): React.JSX.Element {
                 }
                 if (outcome.kind === 'unloaded') {
                     show_warning(AUTO_FIT_ROWS_UNLOADED_MESSAGE);
+                    return;
+                }
+                if (outcome.kind === 'fileChanged') {
+                    show_warning(FILE_CHANGED_WHILE_LOADING_MESSAGE);
                     return;
                 }
                 if (outcome.kind !== 'fitted') {

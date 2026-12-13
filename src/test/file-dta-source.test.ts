@@ -52,6 +52,23 @@ describe('FileDtaDataSource', () => {
         }
     });
 
+    it('publishes no indexed read that another read found the file changed under', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-dta-in-flight-'));
+        const copy = path.join(directory, 'copy.dta');
+        fs.copyFileSync(fixture, copy);
+        const source = await FileDtaDataSource.open(copy);
+        try {
+            const first = source.read_raw_columns_indexed_async(0, [0], [0], () => false);
+            const later = new Date(fs.statSync(copy).mtimeMs + 10_000);
+            fs.utimesSync(copy, later, later);
+            expect(() => source.read_rows_indexed(0, [0])).toThrow(SourceFileChangedError);
+            await expect(first).rejects.toThrow(SourceFileChangedError);
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
     it('aborts an indexed read from the observable cancellation predicate', async () => {
         const source = await FileDtaDataSource.open(fixture);
         try {

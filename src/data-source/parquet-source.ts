@@ -1486,12 +1486,13 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         }
         const wanted = new Set(unique);
         this.assert_readable(columns, (row) => wanted.has(row));
-        return {
-            rows: await this.project_indexed(
-                requested, materialized, columns, column_indices,
-                this.async_rows_per_chunk(columns.length), epoch, is_cancelled,
-            ),
-        };
+        const rows = await this.project_indexed(
+            requested, materialized, columns, column_indices,
+            this.async_rows_per_chunk(columns.length), epoch, is_cancelled,
+        );
+        // Published only if no read found the file changed while this one waited.
+        this.assert_async_active(epoch, is_cancelled);
+        return { rows };
     }
 }
 

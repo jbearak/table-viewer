@@ -8893,6 +8893,23 @@ describe('GridShell row auto-fit', () => {
             expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual([[0, 3, 'abandon'], [0, 3, 'abandon']]);
         });
 
+        it('ends fileChanged, saying nothing itself, when the file changed while its rows loaded', async () => {
+            const grid_actions_ref = actions();
+            await render_fit(rows, { grid_actions_ref });
+            grid_mock.ensure_rows_loaded.mockImplementation(async () => {
+                grid_mock.rows_unavailable = true;
+                return false;
+            });
+            let outcome: import('../webview/grid-shell').RowFitScanOutcome | undefined;
+            await act(async () => {
+                outcome = await grid_actions_ref.current!.scan_row_fits();
+            });
+            expect(outcome).toEqual({ kind: 'fileChanged' });
+            // The window shows the outcome's one warning.
+            expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+                (message as { type?: string }).type === 'showWarning')).toEqual([]);
+        });
+
         it('answers cancelled at once when cancelled mid-load, and lets the load\'s pins go when it settles', async () => {
             const grid_actions_ref = actions();
             await render_fit(rows, { grid_actions_ref });
@@ -11387,6 +11404,43 @@ describe('GridShell find', () => {
             finish_load(true);
             expect(await scan).toEqual({ kind: 'stopped' });
         });
+    });
+
+    it('says once why a search stopped when the file changed on disk', async () => {
+        rows_of([['alpha', 'x', 'beta']]);
+        grid_mock.ensure_rows_loaded.mockImplementation(async () => {
+            grid_mock.rows_unavailable = true;
+            return false;
+        });
+        const ref = await render_find({}, 1);
+        expect(await find(ref, 'zzz')).toEqual({ kind: 'stopped' });
+        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning')).toEqual([[{
+            type: 'showWarning',
+            message: expect.stringMatching(/^The file changed on disk/u),
+        }]]);
+    });
+
+    it('says nothing about a changed file for a search cancelled while it loaded', async () => {
+        rows_of([['alpha', 'x', 'beta']]);
+        let finish_load!: (loaded: boolean) => void;
+        grid_mock.ensure_rows_loaded.mockImplementationOnce(() => new Promise((resolve) => {
+            finish_load = resolve;
+        }));
+        const ref = await render_find({}, 1);
+        let scan: Promise<unknown> | undefined;
+        act(() => {
+            scan = ref.current!.find('zzz', 1, true);
+        });
+        await vi.waitFor(() => expect(finish_load).toBeTypeOf('function'));
+        act(() => ref.current!.cancel_find());
+        await act(async () => {
+            grid_mock.rows_unavailable = true;
+            finish_load(false);
+            await scan;
+        });
+        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning')).toEqual([]);
     });
 
     it('a superseded or cancelled search never moves the selection', async () => {

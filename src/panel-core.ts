@@ -1340,6 +1340,8 @@ export class ViewerPanelCore {
                 this.column_analysis_cache,
             );
             if (is_cancelled()) return;
+            // A read elsewhere may have found the file changed while this one ran.
+            this.assert_source_readable();
             if (!cached) this.histogram_cache.set(cache_key, histogram);
             await this.post({
                 type: 'filterHistogram',

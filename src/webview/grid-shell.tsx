@@ -1609,7 +1609,7 @@ const ROW_FIT_SCAN_CHUNK_PAGES = 16;
 /** How an Auto-fit Rows scan ended: see `scan_row_fits` in GridShell. */
 export type RowFitScanOutcome =
     | { readonly kind: 'fitted'; readonly runs: readonly SourceRowHeightRun[] }
-    | { readonly kind: 'cancelled' | 'changed' | 'unloaded' | 'limit' };
+    | { readonly kind: 'cancelled' | 'changed' | 'unloaded' | 'fileChanged' | 'limit' };
 
 /** What a row fit fits: see `fit_row_heights` in GridShell. */
 type RowFitTarget =
@@ -5312,13 +5312,8 @@ export function GridShell({
             console.error('Find could not load rows', error);
         }
         release();
-        // Find and row fitting stop on the first chunk that does not load.
-        report_rows_unavailable();
         return repage_count() !== revision ? 'repaged' : false;
-    }, [
-        ensure_rows_loaded, get_page_size, pin_rows, repage_count, report_rows_unavailable,
-        source_row_count, trim_rows, unpin_rows,
-    ]);
+    }, [ensure_rows_loaded, get_page_size, pin_rows, repage_count, source_row_count, trim_rows, unpin_rows]);
     /**
      * Select a match and bring it into view. Not `select_active_display_cell`:
      * Glide already scrolls a cell that arrives through a controlled selection
@@ -5382,6 +5377,8 @@ export function GridShell({
                 is_stale,
                 yield_to_ui: () => new Promise((resolve) => setTimeout(resolve, 0)),
             });
+            // Said once, at the search's end; not for one cancelled or superseded.
+            if (result.kind === 'stopped' && !is_stale()) report_rows_unavailable();
             if (result.kind === 'match') {
                 if (is_stale()) return { kind: 'stopped' };
                 select_find_match([result.position.column, result.position.row]);
@@ -5396,6 +5393,7 @@ export function GridShell({
         load_find_chunk,
         plan_find_chunk,
         repage_count,
+        report_rows_unavailable,
         select_find_match,
         visible_source_columns.length,
     ]);
@@ -11762,7 +11760,7 @@ export function GridShell({
                 }
                 // The pages shrank mid-load: plan this chunk again at the new size.
                 if (release === 'repaged' && ++repages <= MAX_REPAGE_RETRIES) continue;
-                if (typeof release !== 'function') return { kind: 'unloaded' };
+                if (typeof release !== 'function') return { kind: rows_unavailable() ? 'fileChanged' : 'unloaded' };
                 repages = 0;
                 let measured: ReturnType<typeof measure_row_fits>;
                 try {
@@ -11810,7 +11808,7 @@ export function GridShell({
         } finally {
             if (row_fit_scan_ref.current === token) row_fit_scan_ref.current = null;
         }
-    }, [load_find_chunk, plan_find_chunk]);
+    }, [load_find_chunk, plan_find_chunk, rows_unavailable]);
     const cancel_row_fit_scan = useCallback(() => row_fit_scan_ref.current?.cancel(), []);
     useEffect(() => () => row_fit_scan_ref.current?.cancel(), []);
     // The strip sits where a border was when the pointer last moved. A scroll
