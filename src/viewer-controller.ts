@@ -3476,6 +3476,14 @@ export function attach_viewer(
      * and only the panel that wrote it may say so (`WorkbookSnapshot.savedRequest`).
      */
     let own_saved: { readonly digest: string; readonly saveRequestId: string } | undefined;
+    /**
+     * The Save's bytes became the source without a claim (a deduplicated or
+     * unlabelled adoption): no later delivery is that Save's refresh. Other
+     * bytes leave it, as its own refresh may still be coming.
+     */
+    const spend_own_saved = (adopted_digest: string | undefined): void => {
+        if (own_saved !== undefined && own_saved.digest === adopted_digest) own_saved = undefined;
+    };
     // The renderer may keep a Save's cells on screen until its refresh adopts
     // the file; this tells it when that refresh ends any other way.
     const refresh_end_notice = create_refresh_end_notice({
@@ -10752,6 +10760,7 @@ export function attach_viewer(
                         source_observation = candidate.observation;
                         source_authority = deduplicated.receipt.resultingBasis;
                         unadopted_saved_digest = undefined;
+                        spend_own_saved(candidate.observation.digest);
                         update_session_state_material(
                             deduplicated.receipt.stateSnapshot,
                             true,
@@ -10810,7 +10819,9 @@ export function attach_viewer(
                             unadopted_saved_digest = undefined;
                             // Once: a later delivery of the same bytes is no
                             // longer this Save's refresh.
-                            if (saved_request !== undefined) own_saved = undefined;
+                            if (saved_request !== undefined && own_saved?.saveRequestId === saved_request) {
+                                own_saved = undefined;
+                            }
                             if (comparison_fallback_error) {
                                 warn_compare_unavailable(comparison_fallback_error);
                             }
@@ -10945,6 +10956,7 @@ export function attach_viewer(
                     source_observation = candidate.observation;
                     source_authority = deduplicated.receipt.resultingBasis;
                     unadopted_saved_digest = undefined;
+                    spend_own_saved(candidate.observation.digest);
                     update_session_state_material(deduplicated.receipt.stateSnapshot, true);
                     if (!include_compare_original) {
                         warn_compare_unavailable(unstable_comparison_error());
@@ -11005,6 +11017,7 @@ export function attach_viewer(
             );
             if (!adopted) return false;
             unadopted_saved_digest = undefined;
+            spend_own_saved(candidate.observation.digest);
             if (!include_compare_original) {
                 warn_compare_unavailable(unstable_comparison_error());
             }
