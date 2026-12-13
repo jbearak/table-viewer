@@ -1,3 +1,5 @@
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XlsDataSource } from '../data-source/xls-source';
 import { estimate_xls_open_bytes, parse_xls_streaming } from '../parse-xls';
@@ -9,6 +11,7 @@ import {
     formula_cell,
     label_cell,
     shared_string_cell,
+    xf,
 } from './helpers/biff8-workbook';
 
 const RT_SST = 0x00FC;
@@ -92,5 +95,27 @@ describe('.xls text', () => {
         expect(estimated).toBe(estimate_xls_open_bytes(WORKBOOK));
         expect(estimated).toBeGreaterThan(3 * TEXT_BYTES);
         expect(estimated).toBeLessThan(3 * TEXT_BYTES + 2 * WORKBOOK.byteLength);
+    });
+});
+
+describe('.xls workbook bytes while its sheets are filled', () => {
+    it('are not held by the parsed workbook', () => {
+        // Full collections, so ArrayBuffers freed are counted as freed.
+        v8.setFlagsFromString('--expose_gc');
+        const gc = vm.runInNewContext('gc') as () => void;
+        const collect = () => { gc(); gc(); };
+        // 100,000 XF records and one number: the parse keeps its tables and
+        // one cell, not the record table it read them from (16 bytes a
+        // record) or the Workbook stream behind it.
+        const file = biff8_workbook(Array.from({ length: 100_000 }, () => xf(0, 0)), [{ name: 'Sheet1', records: [
+            dimension(1, 1), formula_cell(0, 0, { number: 1 }),
+        ] }]);
+        collect();
+        const before = process.memoryUsage().arrayBuffers;
+        const parsed = parse_xls_streaming(file);
+        collect();
+        const held = process.memoryUsage().arrayBuffers - before;
+        expect(parsed.sheets[0].rowCount).toBe(1);
+        expect(held).toBeLessThan(100_000 * 16 / 4);
     });
 });

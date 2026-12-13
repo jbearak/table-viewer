@@ -8,8 +8,10 @@ import { with_in_memory_authority_transactions } from '../state-authority';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import {
     biff8_workbook,
+    blank_cell,
     dense_mulrk_workbook,
     dimension,
+    label_cell,
     merge_cells,
     mulrk_cells,
     number_cell,
@@ -185,12 +187,24 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         const one_string = estimate_xls_open_bytes(biff8_workbook([strings], [sheet(() => 0)]));
         const all_strings = estimate_xls_open_bytes(biff8_workbook([strings], [sheet((row) => row)]));
         // The files differ only in which strings the cells show.
-        expect(all_strings - one_string).toBe(1999 * 50);
+        expect(all_strings - one_string).toBe(1999 * 100);
         // A second sheet showing them pools them again; an index past the
         // table shows "" and pools nothing.
         const two_sheets = estimate_xls_open_bytes(biff8_workbook([strings], [sheet((row) => row), sheet((row) => row)]));
         const one_and_empty = estimate_xls_open_bytes(biff8_workbook([strings], [sheet((row) => row), sheet((row) => 5000 + row)]));
-        expect(two_sheets - one_and_empty).toBe(2000 * 50);
+        expect(two_sheets - one_and_empty).toBe(2000 * 100);
+    });
+
+    it('prices each LABEL\'s text for its entry in the text pool', () => {
+        const sheet = (cell: (row: number) => Buffer) => biff8_workbook([], [{
+            name: 'Sheet',
+            records: [dimension(2000, 1), ...Array.from({ length: 2000 }, (_unused, row) => cell(row))],
+        }]);
+        // An empty LABEL is 3 bytes longer than a BLANK: those bytes in the
+        // stream, its 9 bytes of record text at 3 each, and its pool entry.
+        expect(estimate_xls_open_bytes(sheet((row) => label_cell(row, 0, '')))
+            - estimate_xls_open_bytes(sheet((row) => blank_cell(row, 0))))
+            .toBe(2000 * (3 + 3 * 9 + 100));
     });
 
     it('does not ask about a 31 MB sheet of repeated numbers at the default limit', () => {

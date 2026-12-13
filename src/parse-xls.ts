@@ -121,6 +121,11 @@ export const MAX_XLS_RECORDS = 65_536 * 256;
 const MAX_XLS_ROWS = 65_536;
 const MAX_XLS_COLUMNS = 65_536;
 
+/** Record types that add one cell to a sheet's cell table (a MULRK adds its width). */
+const CELL_ADDING_TYPES: ReadonlySet<number> = new Set([
+    RT_NUMBER, RT_RK, RT_LABELSST, RT_BOOLERR, RT_BLANK, RT_LABEL, RT_FORMULA, RT_STRING,
+]);
+
 /** Record types whose CONTINUE records restart a string, so stay chunked. */
 const CHUNKED_TYPES: ReadonlySet<number> = new Set([0x00FC /* SST */, RT_LABEL, RT_STRING]);
 
@@ -207,13 +212,31 @@ function chunk_layout(rec: BiffRecord): ChunkLayout | undefined {
  * fields do, not an object and a Buffer view each.
  */
 class RecordTable implements Iterable<BiffRecord> {
-    private types = new Uint16Array(64);
-    private offsets = new Float64Array(64);
-    private lengths = new Uint16Array(64);
-    private continues = new Uint32Array(64);
+    private types: Uint16Array;
+    private offsets: Float64Array;
+    private lengths: Uint16Array;
+    private continues: Uint32Array;
     length = 0;
 
-    constructor(private readonly stream: Buffer) {}
+    /** `capacity`: the records the scan will keep, counted beforehand (see scan_record_table). */
+    constructor(private readonly stream: Buffer, capacity = 64) {
+        const size = Math.max(64, capacity);
+        this.types = new Uint16Array(size);
+        this.offsets = new Float64Array(size);
+        this.lengths = new Uint16Array(size);
+        this.continues = new Uint32Array(size);
+    }
+
+    /** At most how many cells records [start, end) can add to a sheet's cell table. */
+    cell_capacity(start: number, end: number): number {
+        let cells = 0;
+        for (let index = start; index < end; index++) {
+            const type = this.types[index];
+            if (type === RT_MULRK) cells += Math.max(0, Math.floor((this.lengths[index] - 6) / 6));
+            else if (CELL_ADDING_TYPES.has(type)) cells++;
+        }
+        return cells;
+    }
 
     push(type: number, offset: number, length: number): void {
         if (this.length === this.types.length) {
@@ -311,7 +334,17 @@ function scan_record_table(
     max_records = MAX_XLS_RECORDS,
     keep?: ReadonlySet<number>,
 ): { table: RecordTable; truncated: boolean } {
-    const table = new RecordTable(buf);
+    // Counted first, so the table is sized once: grown by doubling, a dense
+    // sheet's 2.5 M records took arrays for 4.2 M, and both copies while growing.
+    let kept = 0;
+    for (let at = 0; at + 4 <= buf.length && kept <= max_records;) {
+        const type = buf.readUInt16LE(at);
+        const len = buf.readUInt16LE(at + 2);
+        if (at + 4 + len > buf.length) break;
+        if (type !== RECORD_CONTINUE && (keep === undefined || keep.has(type))) kept++;
+        at += 4 + len;
+    }
+    const table = new RecordTable(buf, kept + 1);
     let pos = 0;
     let truncated = false;
     let skipping = false;
@@ -832,15 +865,27 @@ interface XlsCellContext {
  */
 class XlsCellTable {
     length = 0;
-    private rows = new Uint16Array(1024);
-    private cols = new Uint16Array(1024);
-    private kinds = new Uint8Array(1024);
-    private xf_indexes = new Uint16Array(1024);
-    private values = new Float64Array(1024);
+    private rows: Uint16Array;
+    private cols: Uint16Array;
+    private kinds: Uint8Array;
+    private xf_indexes: Uint16Array;
+    private values: Float64Array;
     /** LABEL and formula STRING text, which the shared strings do not hold. */
     private readonly texts: string[] = [];
 
-    constructor(private readonly context: XlsCellContext) {}
+    /**
+     * `capacity`: how many records the sheet's records can add, counted
+     * beforehand, so a dense sheet's arrays are not grown by doubling (which
+     * held up to twice their size, and both copies while growing).
+     */
+    constructor(private readonly context: XlsCellContext, capacity: number) {
+        const size = Math.max(16, capacity);
+        this.rows = new Uint16Array(size);
+        this.cols = new Uint16Array(size);
+        this.kinds = new Uint8Array(size);
+        this.xf_indexes = new Uint16Array(size);
+        this.values = new Float64Array(size);
+    }
 
     add(row: number, col: number, kind: number, xf_index: number, value: number): void {
         if (this.length === this.rows.length) this.grow();
@@ -1078,10 +1123,12 @@ function parse_sheet_working(
     records: Iterable<BiffRecord>,
     context: XlsCellContext,
     budget: WorkbookBudget,
+    /** How many cells the records can add, when known (see XlsCellTable). */
+    capacity = 1024,
 ): PackedSheetWorking {
     let row_count = 0;
     let col_count = 0;
-    const cells = new XlsCellTable(context);
+    const cells = new XlsCellTable(context, capacity);
     const merges: MergeRange[] = [];
     // The last FORMULA cell with a string result, which a following STRING
     // record fills.
@@ -1526,10 +1573,13 @@ const OPEN_BYTES_PER_TEXT_BYTE = 3;
 /** Per shared string, beyond its text: its string's header and its slot in the table. */
 const OPEN_BYTES_PER_STRING = 32;
 /**
- * Per shared string a sheet's cells show, once per sheet: its entry in the
- * sheet store's text pool (the pool's slot and its map entry).
+ * Per text a sheet's cells show (a shared string, once per sheet; a LABEL's
+ * or formula STRING's, each): its entry in the sheet store's text pool, the
+ * pool's slot and its map entry, whose growth and rehashing peak at about
+ * 100 bytes a text while the store is built (Sol: 1.6 M short shared strings
+ * and 2.5 M short LABELs, ~105-117 bytes a text in a fresh process).
  */
-const OPEN_BYTES_PER_POOLED_STRING = 50;
+const OPEN_BYTES_PER_POOLED_STRING = 100;
 
 /** Hashes a sketch keeps before it halves its sampling rate. */
 const DISTINCT_SKETCH_SIZE = 4096;
@@ -1648,7 +1698,7 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
                 continue;
             }
             if (type === RT_STRING) {
-                bytes += OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index);
+                bytes += OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index) + OPEN_BYTES_PER_POOLED_STRING;
                 continue;
             }
             if (type === RT_MERGECELLS) {
@@ -1673,8 +1723,9 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
                 add(records.double_at(index, 6), records.uint16_at(index, 4));
                 numbers++;
             } else {
-                bytes += OPEN_BYTES_PER_OTHER_CELL
-                    + (type === RT_LABEL ? OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index) : 0);
+                bytes += OPEN_BYTES_PER_OTHER_CELL + (type === RT_LABEL
+                    ? OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index) + OPEN_BYTES_PER_POOLED_STRING
+                    : 0);
                 if (type === RT_LABELSST && length >= 10) {
                     const shared = records.uint32_at(index, 6);
                     if (shared < shared_strings && shown_on_sheet[shared] !== sheet_number) {
@@ -1715,8 +1766,14 @@ const CELL_RECORD_TYPES: ReadonlySet<number> = new Set([
     RT_NUMBER, RT_RK, RT_MULRK, RT_LABELSST, RT_BOOLERR, RT_BLANK, RT_LABEL, RT_FORMULA,
 ]);
 
+/** The workbook tables a sheet's cells are read through, and nothing else. */
+function cell_context({ sst, xfs, fonts, format_map, datemode }: OpenedWorkbook): XlsCellContext {
+    return { sst, xfs, fonts, format_map, datemode };
+}
+
 export function parse_xls(buffer: Buffer): ParseResult {
     const wb = open_workbook(buffer);
+    const context = cell_context(wb);
 
     const sheets: SheetData[] = [];
     const workings: SheetWorking[] = [];
@@ -1726,7 +1783,8 @@ export function parse_xls(buffer: Buffer): ParseResult {
             continue;
         }
         const working = packed_to_working(parse_sheet_working(
-            wb.records.range(slice.range.start, slice.range.end), wb, wb.budget,
+            wb.records.range(slice.range.start, slice.range.end), context, wb.budget,
+            wb.records.cell_capacity(slice.range.start, slice.range.end),
         ));
         workings.push(working);
         sheets.push({
@@ -1762,6 +1820,9 @@ export function parse_xls_streaming(
             throw new FileSizeLimitExceededError(buffer.length, options.maxOpenBytes, estimated);
         }
     } : undefined);
+    // The cells' context only: holding `wb` would keep its record table and
+    // its copy of the Workbook stream alive while the sheets are filled.
+    const context = cell_context(wb);
 
     const sheets: StreamingSheet[] = [];
     const workings: PackedSheetWorking[] = [];
@@ -1772,7 +1833,8 @@ export function parse_xls_streaming(
             continue;
         }
         const working = parse_sheet_working(
-            wb.records.range(slice.range.start, slice.range.end), wb, wb.budget,
+            wb.records.range(slice.range.start, slice.range.end), context, wb.budget,
+            wb.records.cell_capacity(slice.range.start, slice.range.end),
         );
         workings.push(working);
         sheets.push(make_packed_streaming_sheet(slice.name, working));
