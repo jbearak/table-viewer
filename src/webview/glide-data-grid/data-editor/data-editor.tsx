@@ -57,7 +57,7 @@ import { measureColumn, useColumnSizer } from "./use-column-sizer.js";
 import { isHotkey } from "../common/is-hotkey.js";
 import { type SelectionBlending, useSelectionBehavior } from "../internal/data-grid/use-selection-behavior.js";
 import { useCellsForSelection } from "./use-cells-for-selection.js";
-import { unquote, expandSelection, copyToClipboard, toggleBoolean } from "./data-editor-fns.js";
+import { unquote, expandSelection, copyToClipboard, toggleBoolean, joinSelectionRanges } from "./data-editor-fns.js";
 import { DataEditorContainer } from "../internal/data-editor-container/data-grid-container.js";
 import { useAutoscroll } from "./use-autoscroll.js";
 import type { CustomRenderer, CellRenderer, InternalCellRenderer } from "../cells/cell-types.js";
@@ -667,6 +667,13 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
         readonly copied: number;
     }) => void;
     /**
+     * Fork addition: a native copy or cut of a multiple selection (a range
+     * with a `rangeStack`) was refused, as Excel refuses it: a copy whose
+     * ranges share neither their rows nor their columns, or any cut. Nothing
+     * is read or written and the clipboard keeps what it had.
+     */
+    readonly onMultipleSelectionsRefused?: (action: "copy" | "cut") => void;
+    /**
      * Fork addition: a native copy or cut is about to read its cells for the
      * clipboard. `rows` are the grid rows it reads, as inclusive runs, and
      * `columns` the columns it copies (covered merge cells among them copy
@@ -915,6 +922,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         onCopyRowsLimited,
         onCopyRows,
         onBeforeCut,
+        onMultipleSelectionsRefused,
         onGroupHeaderContextMenu,
         onGroupHeaderRenamed,
         onCellEdited,
@@ -4364,6 +4372,21 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             };
 
             if (focused && getCellsForSelection !== undefined) {
+                // Fork: a multiple selection copies as Excel copies it, its
+                // ranges joined when they share rows or columns (see
+                // joinSelectionRanges). Otherwise, and for any cut of more
+                // than one range, nothing is copied rather than one range.
+                const joined = gridSelection.current === undefined
+                    ? undefined
+                    : joinSelectionRanges([...gridSelection.current.rangeStack, gridSelection.current.range]);
+                if (
+                    gridSelection.current !== undefined
+                    && (joined === undefined || (action === "cut" && joined.ranges.length > 1))
+                ) {
+                    e?.preventDefault();
+                    onMultipleSelectionsRefused?.(action);
+                    return;
+                }
                 // Fork: a cut of more whole rows than the host allows takes
                 // nothing, and is refused before this operation replaces the
                 // last one, whose payload stays on the clipboard.
@@ -4380,14 +4403,22 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
                 // Fork: the rows this copy reads, decided before it begins so
                 // the host can refuse a cut the same way.
-                const currentRange = gridSelection.current?.range;
-                const rowSelection = currentRange === undefined
+                const rowSelection = joined === undefined
                     && selectedRows !== undefined && selectedRows.length > 0;
                 const toCopy: number[] = [];
                 let copied: ReturnType<typeof hostRows> | undefined;
-                if (currentRange !== undefined) {
-                    const { x, y, width, height } = currentRange;
-                    copied = hostRows(range(y, y + height), range(x, x + width), height);
+                if (joined !== undefined) {
+                    const [{ x, y, width, height }] = joined.ranges;
+                    if (joined.axis === "rows") {
+                        copied = hostRows(
+                            range(y, y + height),
+                            joined.ranges.flatMap(r => range(r.x, r.x + r.width)),
+                            height
+                        );
+                    } else {
+                        const rowsRead = joined.ranges.flatMap(r => range(r.y, r.y + r.height));
+                        copied = hostRows(rowsRead, range(x, x + width), rowsRead.length);
+                    }
                 } else if (rowSelection) {
                     // Fork: read no more rows than the host allows (a cut past
                     // it was refused above).
@@ -4410,14 +4441,21 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 pendingClipboardOperationIdRef.current = operationId;
                 pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
                 pendingCutCellsRef.current = undefined;
-                if (currentRange !== undefined) {
-                    let thunk = getCellsForSelection(currentRange, abortControllerRef.current.signal);
-                    if (typeof thunk !== "object") {
-                        thunk = await thunk();
+                if (joined !== undefined) {
+                    const parts: (readonly (readonly GridCell[])[])[] = [];
+                    for (const r of joined.ranges) {
+                        let thunk = getCellsForSelection(r, abortControllerRef.current.signal);
+                        if (typeof thunk !== "object") {
+                            thunk = await thunk();
+                        }
+                        parts.push(blankCoveredCells(thunk, r.x, r.y));
                     }
+                    const columnRanges = joined.axis === "rows" ? joined.ranges : joined.ranges.slice(0, 1);
                     copyToClipboardWithHeaders(
-                        blankCoveredCells(thunk, currentRange.x, currentRange.y),
-                        range(currentRange.x - rowMarkerOffset, currentRange.x + currentRange.width - rowMarkerOffset)
+                        joined.axis === "rows"
+                            ? parts[0].map((_, row) => parts.flatMap(part => part[row]))
+                            : parts.flat(),
+                        columnRanges.flatMap(r => range(r.x - rowMarkerOffset, r.x + r.width - rowMarkerOffset))
                     );
                 } else if (rowSelection) {
                     const cells = toCopy.map(rowIndex => {
@@ -4472,7 +4510,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
             }
         },
-        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut]
+        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut, onMultipleSelectionsRefused]
     );
 
     useEventListener("copy", onCopy, safeWindow, false, false);

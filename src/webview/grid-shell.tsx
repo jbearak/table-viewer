@@ -234,6 +234,7 @@ import {
 import { cell_date_serial, format_xlsx_edit_preview, type XlsxNumberFormat } from '../spreadsheet-format';
 import { MAX_SHEET_ROWS } from '../spreadsheet-safety';
 import { recordTextCopy, type TextCopyRow } from './glide-data-grid/data-editor/copy-paste';
+import { joinSelectionRanges } from './glide-data-grid/data-editor/data-editor-fns';
 import {
     xlsx_edit_writes_formula,
     xlsx_runs_require_inline_string,
@@ -1131,6 +1132,17 @@ export const TOO_MANY_PENDING_COLUMN_HIGHLIGHTS_MESSAGE =
 /** A native cut of rows not loaded yet, refused before it replaces the clipboard. */
 export const NATIVE_CUT_UNLOADED_MESSAGE =
     'Nothing was cut: some of the selected rows are not loaded yet. Scroll through the selection to load it, then cut again.';
+/**
+ * A copy or cut of a multiple selection Excel would refuse: a copy whose
+ * ranges share neither their rows nor their columns, or any cut of more than
+ * one range. Nothing is copied or cut.
+ */
+export function multiple_selections_message(action: 'copy' | 'cut'): string {
+    return action === 'cut'
+        ? "Nothing was cut: this action won't work on multiple selections. Cut one range at a time."
+        : "Nothing was copied: this action won't work on multiple selections. "
+            + 'Select ranges that share the same rows or the same columns.';
+}
 /** A native cut of a row too large to display, whose cells read as a blank stand-in. */
 export const NATIVE_CUT_WITHHELD_MESSAGE =
     'Nothing was cut: some of the selected rows are too large to display.';
@@ -12336,6 +12348,41 @@ export function GridShell({
         [copy_columns, copy_source_selection, row_bytes],
     );
 
+    // A range and the ranges kept beside it (Alt+arrow), copied as Excel
+    // copies a multiple selection: joined when they share rows or columns,
+    // else refused with a message. Never one range alone.
+    const copy_selection_ranges = useCallback((
+        current: NonNullable<GridSelection['current']>,
+    ) => {
+        const joined = joinSelectionRanges([...current.rangeStack, current.range]);
+        if (joined === undefined) {
+            host_bridge.postMessage({ type: 'showWarning', message: multiple_selections_message('copy') });
+            return;
+        }
+        const [first] = joined.ranges;
+        if (first === undefined) return;
+        if (joined.ranges.length === 1) {
+            copy_rect(first);
+            return;
+        }
+        if (joined.axis === 'rows') {
+            copy_source_selection({
+                y: first.y,
+                height: first.height,
+                source_columns: joined.ranges.flatMap((range) =>
+                    copy_columns.slice(range.x, range.x + range.width)),
+            });
+            return;
+        }
+        const row_indices = joined.ranges.flatMap((range) =>
+            Array.from({ length: range.height }, (_, offset) => range.y + offset));
+        copy_source_selection({
+            row_indices,
+            row_count: row_indices.length,
+            source_columns: copy_columns.slice(first.x, first.x + first.width),
+        });
+    }, [copy_columns, copy_rect, copy_source_selection]);
+
     const copy_display_rows = useCallback((intervals: readonly DisplayRowInterval[]) => {
         const row_count_total = intervals.reduce(
             (total, interval) => total + interval.end - interval.start + 1,
@@ -12353,14 +12400,13 @@ export function GridShell({
     // Ctrl+C would have copied, for hosts whose native menu swallows that key.
     const copy_selection = useCallback(() => {
         const selection = grid_selection_ref.current;
-        const range = selection.current?.range;
-        if (range) {
-            copy_rect(range);
+        if (selection.current) {
+            copy_selection_ranges(selection.current);
             return;
         }
         const rows = selected_display_row_intervals(selection, row_count);
         if (rows) copy_display_rows(rows);
-    }, [copy_display_rows, copy_rect, row_count]);
+    }, [copy_display_rows, copy_selection_ranges, row_count]);
 
     /**
      * Copy the grid's selection through the guarded path, as Ctrl/Cmd+C
@@ -12393,11 +12439,11 @@ export function GridShell({
             return true;
         }
         if (selection.current) {
-            copy_rect(selection.current.range);
+            copy_selection_ranges(selection.current);
             return true;
         }
         return false;
-    }, [copy_columns, copy_rect, copy_source_selection, row_count]);
+    }, [copy_columns, copy_selection_ranges, copy_source_selection, row_count]);
 
     // A copy or cut that arrives as the browser's own event (a host's Edit
     // menu, which no key handler sees) is Glide's: it keeps the cells' rich
@@ -12411,6 +12457,9 @@ export function GridShell({
         undefined,
         row_bytes,
     ));
+    const on_multiple_selections_refused = useCallback((action: 'copy' | 'cut') => {
+        host_bridge.postMessage({ type: 'showWarning', message: multiple_selections_message(action) });
+    }, []);
     const on_copy_rows_limited = useCallback((event: {
         readonly action: 'copy' | 'cut';
         readonly selected: number;
@@ -14087,7 +14136,8 @@ export function GridShell({
     let cell_menu_items = null;
     if (context_menu?.kind === 'cell') {
         const { row, display_col, source_col } = context_menu;
-        const range = grid_selection.current?.range;
+        const current_selection = grid_selection.current;
+        const range = current_selection?.range;
         const has_explicit_column_selection = grid_selection.columns.length > 0;
         const has_explicit_row_selection = grid_selection.rows.length > 0;
         const selected_rows = selected_display_row_intervals(grid_selection, row_count);
@@ -14309,8 +14359,8 @@ export function GridShell({
                     }, true);
                 } else if (has_explicit_row_selection) {
                     if (selected_rows) copy_display_rows(selected_rows);
-                } else if (range) {
-                    copy_rect(range);
+                } else if (current_selection) {
+                    copy_selection_ranges(current_selection);
                 }
             },
             on_highlight: (color) => mutate_highlight_selection({ type: 'set', color }),
@@ -14401,6 +14451,7 @@ export function GridShell({
                 maxCopyRows={native_copy_row_limit}
                 onCopyRowsLimited={on_copy_rows_limited}
                 onCopyRows={on_copy_rows}
+                onMultipleSelectionsRefused={on_multiple_selections_refused}
                 onBeforeCut={restore_saved}
                 gridSelection={grid_selection}
                 onGridSelectionChange={on_grid_selection_change}

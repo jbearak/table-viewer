@@ -6573,6 +6573,76 @@ describe('GridShell pending-edit Diff painting', () => {
     });
 });
 
+describe('GridShell Copy of a multiple selection', () => {
+    // The harness hides source column B: display columns 0 and 1 are A and C.
+    const copy_with = async (current: Record<string, unknown>) => {
+        const write = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true, value: { writeText: write },
+        });
+        grid_mock.get_row.mockImplementation((row = 0) => [
+            { raw: `a${row}`, formatted: `a${row}`, bold: false, italic: false },
+            { raw: `b${row}`, formatted: `b${row}`, bold: false, italic: false },
+            { raw: `c${row}`, formatted: `c${row}`, bold: false, italic: false },
+        ] as any);
+        await render_grid(props());
+        const select = grid_mock.props!.onGridSelectionChange as (selection: unknown) => void;
+        await act(async () => select({ columns: compact([]), rows: compact([]), current }));
+        const key_down = grid_mock.props!.onKeyDown as (args: Record<string, unknown>) => void;
+        const cancel = vi.fn();
+        await act(async () => key_down({
+            key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false,
+            rawEvent: { code: 'KeyC', target: document.createElement('canvas') },
+            cancel, preventDefault: vi.fn(),
+        }));
+        expect(cancel).toHaveBeenCalled();
+        return write;
+    };
+
+    it('Ctrl+C of a range kept beside a cell in other rows copies nothing and says so', async () => {
+        // A1:A2 kept by Alt+Right, the cursor on B1.
+        const write = await copy_with({
+            cell: [1, 0],
+            range: { x: 1, y: 0, width: 1, height: 1 },
+            rangeStack: [{ x: 0, y: 0, width: 1, height: 2 }],
+        });
+        expect(write).not.toHaveBeenCalled();
+        expect(grid_mock.post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringContaining("Nothing was copied: this action won't work on multiple selections."),
+        });
+    });
+
+    it('Ctrl+C joins ranges that share their rows, left to right', async () => {
+        const write = await copy_with({
+            cell: [0, 0],
+            range: { x: 0, y: 0, width: 1, height: 2 },
+            rangeStack: [{ x: 1, y: 0, width: 1, height: 2 }],
+        });
+        expect(write).toHaveBeenCalledWith('a0\tc0\na1\tc1');
+        expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
+    it('Ctrl+C joins ranges that share their columns, top to bottom', async () => {
+        const write = await copy_with({
+            cell: [0, 2],
+            range: { x: 0, y: 2, width: 2, height: 1 },
+            rangeStack: [{ x: 0, y: 0, width: 2, height: 1 }],
+        });
+        expect(write).toHaveBeenCalledWith('a0\tc0\na2\tc2');
+    });
+
+    it('a refused native Copy or Cut of a multiple selection says why', async () => {
+        await render_grid(props());
+        const refused = grid_mock.props!.onMultipleSelectionsRefused as (action: 'copy' | 'cut') => void;
+        refused('cut');
+        expect(grid_mock.post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringContaining("Nothing was cut: this action won't work on multiple selections."),
+        });
+    });
+});
+
 describe('GridShell link-only edits', () => {
     it('keeps the formatted display when only the hyperlink changed', async () => {
         // A link-only entry's `value` is the unedited cell's raw text, and the

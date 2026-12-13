@@ -234,3 +234,49 @@ export function copyToClipboard(
 export function toggleBoolean(data: boolean | null | undefined): boolean | null | undefined {
     return data !== true;
 }
+
+/**
+ * Fork addition: how a copy reads a selection's ranges (the current range and
+ * its `rangeStack`), as Excel copies a multiple selection. Ranges that share
+ * their rows join side by side, left to right (`axis: "rows"`); ranges that
+ * share their columns join top to bottom (`axis: "columns"`). One range reads
+ * as itself. A range inside another adds no cell and is dropped. Anything
+ * else, partly overlapping ranges among them, is undefined: Excel's "This
+ * action won't work on multiple selections".
+ */
+export interface JoinedSelectionRanges {
+    readonly axis: "rows" | "columns";
+    readonly ranges: readonly Rectangle[];
+}
+
+export function joinSelectionRanges(ranges: readonly Rectangle[]): JoinedSelectionRanges | undefined {
+    const contains = (outer: Rectangle, inner: Rectangle) =>
+        inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x + inner.width <= outer.x + outer.width
+        && inner.y + inner.height <= outer.y + outer.height;
+    // Of two equal ranges the first is kept.
+    const kept = ranges.filter((range, index) => !ranges.some((other, otherIndex) =>
+        otherIndex !== index && contains(other, range) && (!contains(range, other) || otherIndex < index)));
+    if (kept.length <= 1) return { axis: "rows", ranges: kept };
+    const [first] = kept;
+    const join = (
+        axis: "rows" | "columns",
+        start: (range: Rectangle) => number,
+        size: (range: Rectangle) => number
+    ): JoinedSelectionRanges | undefined => {
+        const sorted = [...kept].sort((left, right) => start(left) - start(right));
+        for (let index = 1; index < sorted.length; index++) {
+            const previous = sorted[index - 1];
+            if (start(previous) + size(previous) > start(sorted[index])) return undefined;
+        }
+        return { axis, ranges: sorted };
+    };
+    if (kept.every(range => range.y === first.y && range.height === first.height)) {
+        return join("rows", range => range.x, range => range.width);
+    }
+    if (kept.every(range => range.x === first.x && range.width === first.width)) {
+        return join("columns", range => range.y, range => range.height);
+    }
+    return undefined;
+}
