@@ -57,6 +57,7 @@ import {
     scan_rows,
     utf8_text,
     worksheet_scan_input,
+    xml_character_data,
 } from './ooxml-worksheet-scan';
 import {
     create_number_format_resolver,
@@ -1254,10 +1255,22 @@ function stored_cell_kind(type: string | null, has_formula: boolean, has_value: 
     }
 }
 
-/** Whether the first `name` element in `[from, to)` has content: `<v/>` and `<v></v>` hold none. */
-function holds_text(xml: Uint8Array, name: string, from: number, to: number): boolean {
-    const element = find_first_element(xml, name, from, to);
-    return element !== null && element.inner_end > element.inner_start;
+/**
+ * Whether the first `name` element in `[from, to)` (or, with `every`, any of
+ * them: each run of an inline string has its own `<t>`) holds character data.
+ * `<v/>`, `<v></v>` and `<v><!-- blank --></v>` hold none. Whitespace does
+ * count: Excel never writes `<v> </v>`, so such a cell is taken as holding a
+ * value, which can only refuse a removal, never allow one.
+ */
+function holds_text(xml: Uint8Array, name: string, from: number, to: number, every = false): boolean {
+    for (let position = from; position < to;) {
+        const element = find_first_element(xml, name, position, to);
+        if (element === null) return false;
+        if (xml_character_data(xml, element.inner_start, element.inner_end) !== '') return true;
+        if (!every) return false;
+        position = element.end;
+    }
+    return false;
 }
 
 export function xlsx_saved_append_row_reader(
@@ -1351,8 +1364,13 @@ export function xlsx_saved_append_row_reader(
                             holds_text(xml, 'v', cell.inner_start, cell.inner_end)
                                 || (() => {
                                     const string_item = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
-                                    return string_item !== null
-                                        && holds_text(xml, 't', string_item.inner_start, string_item.inner_end);
+                                    return string_item !== null && holds_text(
+                                        xml,
+                                        't',
+                                        string_item.inner_start,
+                                        string_item.inner_end,
+                                        true,
+                                    );
                                 })(),
                         ),
                 });
