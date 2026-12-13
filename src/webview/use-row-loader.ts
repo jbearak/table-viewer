@@ -59,6 +59,8 @@ export interface UseRowLoader {
     sample_loaded_rows(max: number): LoadedRowSample[];
     /** Rows per loader page after its width and byte caps. */
     get_page_size(): number;
+    /** A row the host answered without its cells (RowLoader.is_row_withheld). */
+    is_row_withheld(row: number): boolean;
     /** The display rows the loader holds, as ascending inclusive ranges. */
     resident_row_ranges(): { start: number; end: number }[];
     /**
@@ -183,6 +185,7 @@ export function use_row_loader(
         [loader],
     );
     const get_page_size = useCallback(() => loader.effective_page_size, [loader]);
+    const is_row_withheld = useCallback((row: number) => loader.is_row_withheld(row), [loader]);
     const resident_row_ranges = useCallback(() => loader.resident_row_ranges(), [loader]);
     const sample_loaded_rows = useCallback((max: number) => loader.sample_loaded_rows(max), [loader]);
     const present_saved_cells = useCallback(
@@ -214,6 +217,7 @@ export function use_row_loader(
         saved_cells_active,
         loaded_generation,
         get_page_size,
+        is_row_withheld,
         resident_row_ranges,
         version,
     };

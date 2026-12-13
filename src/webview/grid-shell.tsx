@@ -70,6 +70,8 @@ import {
     PENDING_COLUMN_HIDE_MESSAGE,
     PENDING_COLUMN_TRANSFORM_MESSAGE,
     RENAME_ONLY_NEW_COLUMNS_MESSAGE,
+    SHORTENED_HEADER_COPY_MESSAGE,
+    SHORTENED_HEADER_RENAME_MESSAGE,
     nearest_live_column,
     pending_column_format,
     pending_column_rename_names,
@@ -1791,6 +1793,9 @@ export interface GridShellProps {
      *  outside the row space, so a header-only edit never reaches the per-cell
      *  diff. Changed headers are annotated in the column title instead. */
     compare_changed_column_names?: readonly { col: number; base: string }[];
+    /** The sheet's header names, on either side, are too long to compare by
+     *  text: changed columns say so instead of showing the original name. */
+    compare_changed_column_names_too_long?: boolean;
     /** Parent-owned identity of the committed editing activation. It advances
      *  whenever a session is acquired or released. */
     edit_activation_id: number;
@@ -2050,6 +2055,10 @@ export interface GridShellProps {
     on_header_row_choice_change?: (choice: HeaderRowChoice | undefined) => void;
 }
 
+/** On a sheet of heavy rows (one-row pages, perhaps), the most pages of merge
+ * anchors above the view kept resident with it, besides the view's own pages. */
+export const MAX_HEAVY_VIEW_ANCHORS = 8;
+
 /**
  * Glide DataEditor wrapper (Phase D): virtualized rows fed by the paged loader,
  * lettered columns from sheet meta, VS Code theming, scroll-driven fetching,
@@ -2091,6 +2100,7 @@ export function GridShell({
     diff_mode = false,
     git_compare = false,
     compare_changed_column_names,
+    compare_changed_column_names_too_long = false,
     edit_activation_id,
     csv_editable = false,
     highlight_in_flight = false,
@@ -2426,6 +2436,7 @@ export function GridShell({
         get_compare_base,
         sample_loaded_rows,
         get_page_size,
+        is_row_withheld,
         resident_row_ranges,
         present_saved_cells,
         restore_saved_cells,
@@ -3511,6 +3522,10 @@ export function GridShell({
         store,
     ]);
     const header_source_row = sheet_meta.excelFirstRowHeader?.sourceRow ?? 0;
+    /** The snapshot shortened this sheet's header names or edit texts: no
+     *  rename here can be checked against, or based on, the full texts. */
+    const header_texts_shortened = sheet_meta.columnNamesShortened === true
+        || sheet_meta.columnHeaderEditTextsShortened === true;
     const effective_column_names = useMemo(() => sheet_meta.columnNames?.map(
         (name, column) => {
             if (sheet_meta.excelFirstRowHeader?.active !== true) return name;
@@ -3724,7 +3739,12 @@ export function GridShell({
                     : base_by_col.get(source_column);
                 return base === undefined
                     ? column
-                    : { ...column, title: `${column.title} (was: ${base || 'blank'})` };
+                    : {
+                        ...column,
+                        title: compare_changed_column_names_too_long
+                            ? `${column.title} (renamed; names too long to compare)`
+                            : `${column.title} (was: ${base || 'blank'})`,
+                    };
             });
         },
         [
@@ -3735,6 +3755,7 @@ export function GridShell({
             shown_column_widths,
             effective_column_names,
             compare_changed_column_names,
+            compare_changed_column_names_too_long,
         ],
     );
     // Whether App alone keeps the cells from taking an edit, for callbacks that
@@ -3750,7 +3771,8 @@ export function GridShell({
         initial: string;
     } | null>(null);
     const apply_column_rename = useCallback((value: string): boolean => {
-        if (!rename_column) return false;
+        // Opened before a snapshot shortened the names: refused, not based on a cut text.
+        if (!rename_column || header_texts_shortened) return false;
         // Opened before App paused edits: refused, as App's admission would
         // refuse it, and told why.
         if (edits_held_by_pause_ref.current) {
@@ -3770,7 +3792,7 @@ export function GridShell({
                 italic: false,
             },
         }], 'Rename column');
-    }, [commit_edits, header_source_row, rename_column, say_edits_paused, sheet_meta]);
+    }, [commit_edits, header_source_row, header_texts_shortened, rename_column, say_edits_paused, sheet_meta]);
     useEffect(() => {
         if (!host_observed_bases) return;
         store.observe_file_bases(
@@ -7131,7 +7153,7 @@ export function GridShell({
     } | null>(null);
     const open_pending_column_rename = useCallback((display_column: number) => {
         const column = projected_columns[display_column];
-        if (column?.identity.kind !== 'pending') return;
+        if (column?.identity.kind !== 'pending' || header_texts_shortened) return;
         // Every column of the layout, hidden ones included: a hidden column's
         // name is still taken, and a hidden removal's is still refused.
         const names = pending_column_rename_names(
@@ -7145,10 +7167,10 @@ export function GridShell({
             self: names.live.findIndex((entry) => entry.key === column.key),
             removed: names.removed,
         });
-    }, [column_display_name, column_layout, projected_columns, sheet_meta.columnCount]);
+    }, [column_display_name, column_layout, header_texts_shortened, projected_columns, sheet_meta.columnCount]);
     const apply_pending_column_rename = useCallback((value: string): boolean => {
         const target = rename_pending_column;
-        if (target === null) return false;
+        if (target === null || header_texts_shortened) return false;
         // Opened before App paused edits: told why.
         if (edits_held_by_pause_ref.current) {
             say_edits_paused();
@@ -7175,6 +7197,7 @@ export function GridShell({
         return commit_staged_transaction(transaction);
     }, [
         edit_session_id,
+        header_texts_shortened,
         history_capture,
         pending_store,
         rename_pending_column,
@@ -9631,7 +9654,11 @@ export function GridShell({
             // edited; it shows `??` with the reason instead.
             const formula_unrenderable = source_row !== undefined
                 && unrenderable_formula_for_cell(loaded_cell, dirty) !== undefined;
-            const editable = cells_accept_edits && source_row !== undefined
+            // A row the host withheld for its weight is not editable: a
+            // pending row layout knows its source row without its cells, as the
+            // natural order does not. A row merely not loaded yet stays as it was.
+            const row_withheld = source_row !== undefined && is_row_withheld(source_display_row);
+            const editable = cells_accept_edits && source_row !== undefined && !row_withheld
                 && !pending_removal && !layout_removal && !formula_unrenderable;
             const value_overlay = source_row === undefined || key === undefined
                 ? undefined
@@ -9767,7 +9794,8 @@ export function GridShell({
                 link_modifier_held,
                 diff_colors,
             );
-            if (source_row === undefined) return grid_cell;
+            // No cut or copy provenance for cells the host withheld.
+            if (source_row === undefined || row_withheld) return grid_cell;
             const dirty_formula_source = edit_syntax === 'markdown'
                 && dirty !== undefined
                 && xlsx_edit_writes_formula(dirty.value, dirty.valueRuns?.runs)
@@ -9812,6 +9840,7 @@ export function GridShell({
             cell_hyperlink,
             moved_links,
             get_row,
+            is_row_withheld,
             show_formatting,
             version,
             git_compare,
@@ -12079,7 +12108,9 @@ export function GridShell({
             if (live?.kind === 'source' && live.key === key) return 0;
             return kind(copied_literal(row_cells?.[column], dirty.get(key)));
         };
-        const header_cells = include_header
+        // A shortened name is not the column's name: copy the cells alone.
+        const header_left_out = include_header && sheet_meta.columnNamesShortened === true;
+        const header_cells = include_header && !header_left_out
             ? selection.source_columns.map((source_column) =>
                 copy_virtual_column(source_column)?.header
                 || effective_column_names?.[source_column]
@@ -12136,7 +12167,10 @@ export function GridShell({
                 }
             },
         );
-        const warning = copy_truncation_message(result);
+        const warning = [
+            header_left_out ? SHORTENED_HEADER_COPY_MESSAGE : null,
+            copy_truncation_message(result),
+        ].filter((message) => message !== null).join(' ');
         if (warning) {
             host_bridge.postMessage({ type: 'showWarning', message: warning });
         }
@@ -12172,6 +12206,7 @@ export function GridShell({
         removal_rendered_rows,
         sheet_meta.columnCount,
         sheet_meta.columnNames,
+        sheet_meta.columnNamesShortened,
         sheet_meta.estimatedRowBytes,
         show_formatting,
         safe_write_to_clipboard,
@@ -13168,6 +13203,8 @@ export function GridShell({
         ],
     );
 
+    /** The source published a row weight, so its pages hold fewer than 100 rows. */
+    const heavy_rows = (sheet_meta.estimatedRowBytes ?? 0) > 0;
     /** Ask for the rows a view shows: its source intervals and the anchors
      * of merged blocks visible in it. */
     const load_view_rows = useCallback(
@@ -13186,24 +13223,57 @@ export function GridShell({
             // even when pages are a single row. One interval per distinct
             // anchor row, and only for merges actually on screen horizontally,
             // so a scroll event costs one pass over the (capped) merge list.
-            let anchor_rows: Set<number> | undefined;
+            // Each anchor row with the merged area on screen it paints.
+            let anchor_rows: Map<number, number> | undefined;
             for (const m of vertical_merged_ranges) {
                 if (m.y >= start || m.y + m.height <= start) continue;
                 if (m.x >= range.x + range.width || m.x + m.width <= range.x) continue;
-                (anchor_rows ??= new Set()).add(m.y);
+                const area = (Math.min(m.y + m.height - 1, end) - start + 1)
+                    * (Math.min(m.x + m.width, range.x + range.width) - Math.max(m.x, range.x));
+                anchor_rows ??= new Map();
+                anchor_rows.set(m.y, (anchor_rows.get(m.y) ?? 0) + area);
             }
-            const anchors: { start: number; end: number }[] = [];
-            if (anchor_rows) {
-                for (const row of anchor_rows) {
-                    const projected = pending_projection.row_at(row);
-                    if (projected?.kind === 'source') {
-                        anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow });
-                    }
+            // Anchors in the loader's row space, with the merged area each paints.
+            const anchors: { start: number; end: number; area: number }[] = [];
+            for (const [row, area] of anchor_rows ?? []) {
+                const projected = pending_projection.row_at(row);
+                if (projected?.kind === 'source') {
+                    anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow, area });
                 }
             }
-            if (visible.length > 0 || anchors.length > 0) ensure_row_intervals([...visible, ...anchors]);
+            // Where row weight shrank the pages, each page an anchor needs
+            // beyond the view's own holds heavy rows resident: keep the pages of
+            // the largest merged areas only. Anchors on the view's pages, or
+            // sharing a kept page, cost nothing more. Ordinary sheets keep every anchor.
+            let kept = anchors;
+            if (heavy_rows && anchors.length > MAX_HEAVY_VIEW_ANCHORS) {
+                const page_size = Math.max(1, get_page_size());
+                const page_of = (row: number) => Math.floor(row / page_size) * page_size;
+                const view_pages = new Set<number>();
+                for (const interval of visible) {
+                    for (let page = page_of(interval.start); page <= interval.end; page += page_size) view_pages.add(page);
+                }
+                const page_areas = new Map<number, number>();
+                for (const anchor of anchors) {
+                    const page = page_of(anchor.start);
+                    if (!view_pages.has(page)) page_areas.set(page, (page_areas.get(page) ?? 0) + anchor.area);
+                }
+                const kept_pages = new Set([...page_areas]
+                    .sort(([left_page, left_area], [right_page, right_area]) =>
+                        right_area - left_area || right_page - left_page)
+                    .slice(0, MAX_HEAVY_VIEW_ANCHORS)
+                    .map(([page]) => page));
+                kept = anchors.filter((anchor) => {
+                    const page = page_of(anchor.start);
+                    return view_pages.has(page) || kept_pages.has(page);
+                });
+            }
+            // The view's own rows first: the loader requests in this order.
+            if (visible.length > 0 || kept.length > 0) {
+                ensure_row_intervals([...visible, ...kept.map(({ start, end }) => ({ start, end }))]);
+            }
         },
-        [ensure_row_intervals, pending_projection, vertical_merged_ranges],
+        [ensure_row_intervals, get_page_size, heavy_rows, pending_projection, vertical_merged_ranges],
     );
 
     const on_visible_region_changed = useCallback(
@@ -14453,7 +14523,10 @@ export function GridShell({
                                     suppress_menu_restore_ref.current = true;
                                     open_pending_column_rename(context_menu.display_col);
                                 },
-                                rename_disabled: !editable_cells,
+                                rename_disabled: !editable_cells || header_texts_shortened,
+                                ...(header_texts_shortened
+                                    ? { rename_disabled_reason: SHORTENED_HEADER_RENAME_MESSAGE }
+                                    : {}),
                             }
                             : {})}
                         {...(pending_structure === undefined ? {} : { structure: pending_structure })}
@@ -14520,10 +14593,14 @@ export function GridShell({
                             : {})}
                         {...(source_rename_offered
                             ? {
-                                rename_disabled: !editable_cells || !header_column_can_be_renamed(
-                                    sheet_meta,
-                                    source_column,
-                                ),
+                                rename_disabled: !editable_cells || header_texts_shortened
+                                    || !header_column_can_be_renamed(
+                                        sheet_meta,
+                                        source_column,
+                                    ),
+                                ...(header_texts_shortened
+                                    ? { rename_disabled_reason: SHORTENED_HEADER_RENAME_MESSAGE }
+                                    : {}),
                                 on_rename: () => {
                                     suppress_menu_restore_ref.current = true;
                                     set_rename_column({

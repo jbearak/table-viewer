@@ -530,6 +530,17 @@ export class RowLoader {
         return location?.page.rows[location.offset];
     }
 
+    /**
+     * Whether the host answered this row without its cells: its page is
+     * resident but stops short of it, as a row withheld for its weight
+     * (a one-row page that came back empty) does. A row not yet loaded is not.
+     */
+    is_row_withheld(row: number): boolean {
+        if (row < 0 || row >= this.row_count) return false;
+        const location = this.locate(row);
+        return location !== undefined && location.offset >= location.page.rows.length;
+    }
+
     /** Canonical source-row identity for an absolute display row, when resident. */
     get_source_row(row: number): number | undefined {
         const location = this.locate(row);

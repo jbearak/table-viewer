@@ -55,7 +55,7 @@ import {
     type FormulaImpactState,
 } from './formula-divergence-review';
 import { MAX_SHEET_ROWS, MAX_WORKBOOK_FORMULAS } from './spreadsheet-safety';
-import { MAX_ROW_TEXT_BYTES, rendered_cell_weight } from './data-source/row-text-weight';
+import { MAX_ROW_TEXT_BYTES, TextUnitMemo, rendered_cell_weight } from './data-source/row-text-weight';
 import { MAX_PENDING_APPENDED_ROWS } from './pending-changes';
 
 const MAX_CACHED_FORMULA_RESULT_BYTES = 16 * 1024 * 1024;
@@ -2289,9 +2289,10 @@ export class ViewerPanelCore {
         bytes: number;
     } {
         const cells = window.rows.reduce((total, row) => total + row.length, 0);
+        const memo = new TextUnitMemo();
         const bytes = window.rows.reduce(
             (row_total, row) => row_total + row.reduce(
-                (cell_total, cell) => cell_total + rendered_cell_weight(cell),
+                (cell_total, cell) => cell_total + rendered_cell_weight(cell, memo),
                 0,
             ),
             0,

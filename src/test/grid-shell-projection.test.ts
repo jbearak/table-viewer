@@ -115,6 +115,10 @@ function edit_one(
 }
 
 const grid_mock = vi.hoisted(() => ({
+    // The loader's page size, as `get_page_size` reports it.
+    page_size: 100,
+    // Display rows the host answered without their cells.
+    withheld_rows: new Set<number>(),
     props: null as null | Record<string, unknown>,
     row_resize_props: null as null | Record<string, unknown>,
     row_resize_set_target: vi.fn(),
@@ -304,7 +308,8 @@ vi.mock('../webview/use-row-loader', () => ({
                     source_row: mock_get_source_row(display_row),
                 }),
             ),
-            get_page_size: () => 100,
+            get_page_size: () => grid_mock.page_size,
+            is_row_withheld: (row: number) => grid_mock.withheld_rows.has(row),
             resident_row_ranges: () => grid_mock.resident_row_ranges,
             present_saved_cells: () => {},
             restore_saved_cells: () => false,
@@ -534,6 +539,8 @@ afterEach(() => {
     grid_mock.source_row_for_display = null;
     additionally_loaded_source_rows.clear();
     grid_mock.sampled_row_count = 0;
+    grid_mock.page_size = 100;
+    grid_mock.withheld_rows.clear();
     grid_mock.resident_row_ranges = [{ start: 0, end: 1_000_000 }];
     grid_mock.row_resize_props = null;
     grid_mock.row_resize_set_target.mockReset();
@@ -14015,5 +14022,238 @@ describe('structure items across the cell, row, and column menus', () => {
                 await open_header_menu(3);
             }],
         ])).toMatchFileSnapshot('./__snapshots__/structure-menus/pending-changes.txt');
+    });
+});
+
+describe('GridShell header names the snapshot shortened', () => {
+    const shortened_meta = () => ({
+        ...props().sheet_meta,
+        rowCount: 2,
+        sourceRowCount: 3,
+        columnNames: ['a'.repeat(1_024), 'b'.repeat(1_024), 'c'.repeat(1_024)],
+        columnHeaderEditTexts: ['a'.repeat(1_024), 'b'.repeat(1_024), 'c'.repeat(1_024)],
+        columnHeaderEditable: [true, true, true],
+        columnNamesShortened: true as const,
+        columnHeaderEditTextsShortened: true as const,
+        excelFirstRowHeader: {
+            mode: 'on' as const, detected: false, active: true, available: true, sourceRow: 0,
+        },
+    });
+    const open_header_menu = async (column: number) => {
+        const on_header_context_menu = grid_mock.props!.onHeaderContextMenu as
+            (column: number, event: Record<string, unknown>) => void;
+        await act(async () => on_header_context_menu(column, {
+            preventDefault: vi.fn(),
+            bounds: { x: 100, y: 0, width: 100, height: 36 },
+            localEventX: 20,
+            localEventY: 10,
+        }));
+    };
+
+    it('copies the cells without the header row, and says why', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+        grid_mock.source_row_for_display = (row) => row + 1;
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        await render_grid(props({ row_count: 2, sheet_meta: shortened_meta(), grid_actions_ref }));
+        const { SHORTENED_HEADER_COPY_MESSAGE } = await import('../webview/column-structure-model');
+
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        expect(write_text).toHaveBeenLastCalledWith('source-a\tsource-c\nsource-a\tsource-c');
+        expect(grid_mock.post_message).toHaveBeenLastCalledWith({ type: 'showWarning', message: SHORTENED_HEADER_COPY_MESSAGE });
+
+        await open_header_menu(1);
+        await act(async () => button('Copy column').click());
+        expect(write_text).toHaveBeenLastCalledWith('source-c\nsource-c');
+        expect(grid_mock.post_message).toHaveBeenLastCalledWith({ type: 'showWarning', message: SHORTENED_HEADER_COPY_MESSAGE });
+        expect(write_text.mock.calls.every(([text]) => !text.includes('a'.repeat(100)))).toBe(true);
+    });
+
+    it('copies long names under the limit whole, each distinct', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+        grid_mock.source_row_for_display = (row) => row + 1;
+        const names = ['a', 'b', 'c'].map((suffix) => `${'q'.repeat(1_099)}${suffix}`);
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        const { columnNamesShortened: _n, columnHeaderEditTextsShortened: _e, ...whole } = shortened_meta();
+        await render_grid(props({
+            row_count: 2,
+            sheet_meta: { ...whole, columnNames: names, columnHeaderEditTexts: names },
+            grid_actions_ref,
+        }));
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        expect(write_text).toHaveBeenLastCalledWith(`${names[0]}\t${names[2]}\nsource-a\tsource-c\nsource-a\tsource-c`);
+        expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
+    it('titles a changed column in Compare without an original name too long to compare', async () => {
+        await render_grid(props({
+            git_compare: true,
+            compare_changed_column_names: [{ col: 0, base: '' }],
+            compare_changed_column_names_too_long: true,
+        }));
+        const titles = (grid_mock.props!.columns as { title: string }[]).map((column) => column.title);
+        expect(titles[0]).toBe('A name (renamed; names too long to compare)');
+        expect(titles[1]).toBe('C name');
+    });
+
+    it('offers no rename, and says why', async () => {
+        grid_mock.source_row_for_display = (row) => row + 1;
+        await render_grid(props({
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            sheet_meta: shortened_meta(),
+        }));
+        const { SHORTENED_HEADER_RENAME_MESSAGE } = await import('../webview/column-structure-model');
+        await open_header_menu(1);
+        const rename = Array.from(document.querySelectorAll('button'))
+            .find((item) => item.textContent?.startsWith('Rename column…'))!;
+        expect(rename.getAttribute('aria-disabled')).toBe('true');
+        expect(rename.title).toBe(SHORTENED_HEADER_RENAME_MESSAGE);
+        await act(async () => rename.click());
+        expect(document.querySelector('#rename-column-name')).toBeNull();
+    });
+});
+
+describe('GridShell merge anchors above the view', () => {
+    const columns = 60;
+    const anchored = async (
+        estimated_row_bytes?: number,
+        anchor_row = (column: number) => column * 10,
+    ) => {
+        const indices = Array.from({ length: columns }, (_, column) => column);
+        await render_grid(props({
+            row_count: 3_000,
+            sheet_meta: {
+                ...props().sheet_meta,
+                rowCount: 3_000,
+                sourceRowCount: 3_000,
+                columnCount: columns,
+                columnNames: indices.map((column) => `Column ${column}`),
+                ...(estimated_row_bytes === undefined ? {} : { estimatedRowBytes: estimated_row_bytes }),
+            },
+            column_projection: { visible_to_source: indices, source_to_visible: indices, hidden_count: 0 },
+            // One tall merge per column, each anchored in its own row above the view.
+            merges: indices.map((column) => ({ startRow: anchor_row(column), startCol: column, endRow: 2_000, endCol: column })),
+        }));
+        const on_visible_region_changed = grid_mock.props!.onVisibleRegionChanged as
+            (range: { x: number; y: number; width: number; height: number }) => void;
+        grid_mock.ensure_row_intervals.mockClear();
+        await act(async () => on_visible_region_changed({ x: 0, y: 1_000, width: columns, height: 40 }));
+        return grid_mock.ensure_row_intervals.mock.calls.at(-1)![0] as { start: number; end: number }[];
+    };
+
+    it('keeps every anchor resident with the view on an ordinary sheet', async () => {
+        const intervals = await anchored();
+        expect(intervals[0]).toEqual({ start: 1_000, end: 1_039 });
+        expect(intervals.slice(1)).toHaveLength(columns);
+    });
+
+    it('keeps the eight anchors of the largest merged areas on a sheet of heavy rows, after the view', async () => {
+        const { MAX_HEAVY_VIEW_ANCHORS } = await import('../webview/grid-shell');
+        grid_mock.page_size = 1;
+        const intervals = await anchored(33_577_984);
+        expect(intervals[0]).toEqual({ start: 1_000, end: 1_039 });
+        const anchors = intervals.slice(1);
+        expect(anchors).toHaveLength(MAX_HEAVY_VIEW_ANCHORS);
+        // Equal areas: the anchors nearest the view.
+        expect(anchors.map(({ start }) => start)).toEqual([520, 530, 540, 550, 560, 570, 580, 590]);
+    });
+
+    it('counts pages, not anchors: anchors sharing a page, or on the view\'s, all stay', async () => {
+        // 80-row pages: anchors on rows 120 and 200-258 need pages 80 and 160-240;
+        // the anchors on rows 960-979 share the view's page 960-1,039.
+        grid_mock.page_size = 80;
+        const intervals = await anchored(104_857, (column) => column >= 40 ? 960 + column - 40 : column % 2 === 0 ? 120 + column / 2 : 200 + column);
+        expect(intervals.slice(1)).toHaveLength(columns);
+    });
+});
+
+describe('GridShell rows that never loaded', () => {
+    it('offers no editor or cut provenance on a source row a pending row layout places but the grid never got', async () => {
+        const resident = (raw: string) => [
+            { raw, formatted: raw, bold: false, italic: false },
+            { raw: 'b', formatted: 'b', bold: false, italic: false },
+            { raw: 'c', formatted: 'c', bold: false, italic: false },
+        ];
+        // Source row 1 is withheld: its one-row page came back empty.
+        grid_mock.get_row.mockImplementation(((row: number) => row === 1 ? undefined : resident(`row ${row}`)) as never);
+        grid_mock.withheld_rows.add(1);
+        grid_mock.source_row_for_display = (row) => row === 1 ? undefined : row;
+        const pending = create_pending_row_store({ session_id: 'withheld' });
+        expect(pending.install({ session_id: 'withheld' }, {
+            ...EMPTY_PENDING_STRUCTURAL_CHANGES,
+            formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+            appendedRows: [{ id: 'new', origin: 'insert', cells: { 0: { value: 'inserted' } }, formatTemplateId: 'plain', createdOrder: 1 }],
+            rowLayout: { runs: [{ kind: 'pending', ids: ['new'] }, { kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        })).toBe(true);
+        const edits = create_edit_session_store({ session_id: 'withheld' });
+        await render_grid(props({
+            sheet_meta: { ...props().sheet_meta, rowCount: 3, sourceRowCount: 3 },
+            row_count: 4,
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            edit_session_id: 'withheld',
+            edit_session: edits,
+            pending_row_store: pending,
+            history_store: create_history_store(),
+        }));
+        const painted = (row: number) => (grid_mock.props!.getCellContent as (cell: [number, number]) => {
+            allowOverlay: boolean; clipboardData?: unknown;
+        })([0, row]);
+        // Display row 3 is resident: editable, with its source for a cut.
+        expect(painted(3)).toMatchObject({ allowOverlay: true, clipboardData: { rowIdentity: { kind: 'source' } } });
+        // Display row 2 reads the row the grid never got.
+        expect(painted(2).allowOverlay).toBe(false);
+        expect(painted(2).clipboardData).toBeUndefined();
+    });
+
+    it('lands a paste that spans unloaded rows on a sheet with a pending row layout', async () => {
+        // Only the first row is loaded; the layout still names the others.
+        grid_mock.get_row.mockImplementation(((row: number) => row >= 1 ? undefined : [
+            { raw: 'a', formatted: 'a', bold: false, italic: false },
+        ]) as never);
+        const pending = create_pending_row_store({ session_id: 'unloaded' });
+        expect(pending.install({ session_id: 'unloaded' }, {
+            ...EMPTY_PENDING_STRUCTURAL_CHANGES,
+            formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+            appendedRows: [{ id: 'new', origin: 'insert', cells: { 0: { value: 'inserted' } }, formatTemplateId: 'plain', createdOrder: 1 }],
+            rowLayout: { runs: [{ kind: 'pending', ids: ['new'] }, { kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        })).toBe(true);
+        const edits = create_edit_session_store({ session_id: 'unloaded' });
+        await render_grid(props({
+            sheet_meta: { ...props().sheet_meta, rowCount: 3, sourceRowCount: 3 },
+            row_count: 4,
+            editing_session_held: true,
+            csv_editable: true,
+            edit_session_id: 'unloaded',
+            edit_session: edits,
+            pending_row_store: pending,
+            history_store: create_history_store(),
+        }));
+        // Not loaded yet is not withheld: the cell keeps its editor and its
+        // provenance, so a batch over it is admitted or refused whole, as before.
+        const painted = (grid_mock.props!.getCellContent as (cell: [number, number]) => {
+            allowOverlay: boolean; clipboardData?: unknown;
+        })([0, 2]);
+        expect(painted).toMatchObject({ allowOverlay: true, clipboardData: { rowIdentity: { kind: 'source' } } });
+        const on_cells_edited = grid_mock.props!.onCellsEdited as (
+            items: readonly { location: [number, number]; value: { kind: string; data: string } }[],
+            source: string,
+        ) => unknown;
+        await act(async () => {
+            on_cells_edited([2, 3].map((row) => ({
+                location: [0, row] as [number, number],
+                value: { kind: 'text', data: `pasted ${row}` },
+            })), 'paste');
+        });
+        expect([...edits.snapshot().values()].map((entry) => entry.value).sort())
+            .toEqual(["pasted 2", "pasted 3"]);
     });
 });

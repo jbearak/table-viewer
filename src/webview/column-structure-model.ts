@@ -63,6 +63,11 @@ export const INSERT_COLUMN_CANCELED_MESSAGE = 'Insert canceled because its colum
 /** Sort and filter read source data only, so a Pending Column offers neither. */
 export const PENDING_COLUMN_TRANSFORM_MESSAGE = 'Save the new column to sort or filter by it.';
 export const RENAME_ONLY_NEW_COLUMNS_MESSAGE = 'Only new columns can be renamed on this sheet.';
+/** A sheet whose header texts the snapshot shortened (`columnNamesShortened`):
+ *  only the host has the full names, so no rename can be checked or based on them. */
+export const SHORTENED_HEADER_RENAME_MESSAGE = 'Column names on this sheet are too long to rename here.';
+/** Copy of such a sheet: the cells are copied, the shortened names are not. */
+export const SHORTENED_HEADER_COPY_MESSAGE = 'Column names on this sheet are too long to copy, so the header row was left out.';
 /** Column visibility is keyed by source column, so a Pending Column stays shown. */
 export const PENDING_COLUMN_HIDE_MESSAGE = 'Save the new column to hide it.';
 /** The first default name; later ones are "New column 2", "New column 3", and so on. */

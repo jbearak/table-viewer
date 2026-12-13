@@ -126,6 +126,7 @@ vi.mock('../webview/use-row-loader', () => {
             get_compare_status: () => undefined,
             get_compare_base: () => undefined,
             get_page_size: () => 100,
+            is_row_withheld: () => false,
             resident_row_ranges: () => [{ start: 0, end: grid_mock.rows.length }],
             sample_loaded_rows: () => [],
             present_saved_cells: vi.fn(),

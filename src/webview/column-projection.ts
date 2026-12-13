@@ -4,7 +4,7 @@
 // columns and discarded Pending Column tombstones, each with its identity key
 // (`s:<n>` or `p:<id>`) for the Glide column id and its display state
 // (`create_layout_column_projection`).
-import type { SheetColumnVisibilityState } from '../types';
+import { transform_schema_matches, type SheetColumnVisibilityState } from '../types';
 import {
     column_identity_key,
     index_column_layout,
@@ -74,11 +74,14 @@ export function sanitize_column_visibility_state(
     const has_visible = Object.prototype.hasOwnProperty.call(candidate, 'visibleColumns');
     if (!has_hidden && !has_visible) return undefined;
 
-    const schema = Object.prototype.hasOwnProperty.call(candidate, 'schema')
+    const stored_schema = Object.prototype.hasOwnProperty.call(candidate, 'schema')
         && typeof candidate.schema === 'string'
         ? candidate.schema
         : undefined;
-    if (expected_schema !== undefined && schema !== expected_schema) return undefined;
+    if (expected_schema !== undefined && !transform_schema_matches(stored_schema, expected_schema)) return undefined;
+    // A schema saved from full names before they were shortened is kept
+    // under the current one.
+    const schema = expected_schema ?? stored_schema;
 
     const safe_count = Number.isInteger(column_count) && column_count > 0
         ? column_count

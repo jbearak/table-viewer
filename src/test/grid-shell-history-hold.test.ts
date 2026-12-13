@@ -130,6 +130,7 @@ vi.mock('../webview/use-row-loader', () => ({
             get_compare_base: () => undefined,
             sample_loaded_rows: () => [],
             get_page_size: () => 100,
+            is_row_withheld: () => false,
             present_saved_cells: () => {},
             restore_saved_cells: () => false,
             saved_cells_active: () => false,

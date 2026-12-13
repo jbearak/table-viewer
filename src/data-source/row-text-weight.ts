@@ -18,7 +18,8 @@ export const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
  * (a one-row page, which only a heavy sheet gets). A row at Excel's limits
  * (256 columns of 32,767 characters, raw and formatted) weighs about
  * 33.5 MiB; with about thirty such rows on screen the renderer stays near
- * 1.7 GB. */
+ * 1.7 GB. Characters JSON escapes in six count six times (see text_units),
+ * so such a row of control characters, a 96 MiB message, is withheld. */
 export const MAX_ROW_TEXT_BYTES = 40 * 1024 * 1024;
 
 /** Object overhead charged per cell and per rich-text run, generous enough
@@ -29,26 +30,97 @@ const RUN_OVERHEAD = 64;
 /** A shared string's runs are one object referenced by many cells. */
 const run_weights = new WeakMap<object, number>();
 
-/** Cells and runs cost their object overhead; text costs two bytes a character. */
-export function rendered_cell_weight(cell: RenderedCell | null | undefined): number {
+/**
+ * Long texts already counted, for one weighing pass: a shared string is one
+ * value in many cells. A small direct-mapped table placed by length and two
+ * characters, so a distinct text costs no hash of its whole length; the
+ * shared string is the same value each time, so it finds its own slot.
+ * Passed in rather than kept here, so nothing outlives the source.
+ */
+const MEMO_SLOTS = 4_096;
+
+export class TextUnitMemo {
+    private readonly texts: (string | undefined)[] = new Array(MEMO_SLOTS);
+    private readonly units = new Float64Array(MEMO_SLOTS);
+
+    private slot(text: string): number {
+        const length = text.length;
+        return (Math.imul(length, 0x9e3779b1) ^ Math.imul(text.charCodeAt(length >> 1), 31)
+            ^ text.charCodeAt(length - 1)) & (MEMO_SLOTS - 1);
+    }
+
+    units_of(text: string): number {
+        const slot = this.slot(text);
+        if (this.texts[slot] === text) return this.units[slot];
+        const units = SIX_CHARACTER_ESCAPE.test(text) ? count_units(text) : text.length;
+        this.texts[slot] = text;
+        this.units[slot] = units;
+        return units;
+    }
+
+    clear(): void {
+        this.texts.fill(undefined);
+    }
+}
+const LONG_TEXT = 256;
+// eslint-disable-next-line no-control-regex
+const SIX_CHARACTER_ESCAPE = /[\u0000-\u0007\u000b\u000e-\u001f\ud800-\udfff]/;
+
+/**
+ * A text's cost in UTF-16 units, plus five for each character JSON writes as
+ * a six-character `\uXXXX` escape: C0 controls without a short escape, and
+ * lone surrogates (an OOXML `_xD800_` decodes to one). The weight estimates
+ * renderer memory, two bytes a unit, and stands in for the posted message
+ * too: UTF-8 is at most 1.5 times that for any other character, but six times
+ * for these, which a small file can repeat (`_x0001_` in a shared string).
+ */
+export function text_units(text: string, memo?: TextUnitMemo): number {
+    if (memo !== undefined && text.length >= LONG_TEXT) return memo.units_of(text);
+    // The regex engine scans clean text quicker than a charCodeAt loop.
+    return SIX_CHARACTER_ESCAPE.test(text) ? count_units(text) : text.length;
+}
+
+function count_units(text: string): number {
+    let units = text.length;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 0x20) {
+            // \b \t \n \f \r have two-character escapes.
+            if (code < 0x08 || code === 0x0b || code > 0x0d) units += 5;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+            const next = text.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) i++;
+            else units += 5;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+            units += 5;
+        }
+    }
+    return units;
+}
+
+/** Cells and runs cost their object overhead; text costs two bytes a unit (see text_units). */
+export function rendered_cell_weight(cell: RenderedCell | null | undefined, memo?: TextUnitMemo): number {
     if (cell === null || cell === undefined) return 8;
-    let characters = String(cell.raw ?? '').length + cell.formatted.length;
-    if (cell.formula !== undefined) characters += cell.formula.length;
-    if (cell.comparisonKey !== undefined) characters += cell.comparisonKey.length;
-    if (cell.filterKey !== undefined) characters += cell.filterKey.length;
-    if (cell.numberFormat !== undefined) characters += cell.numberFormat.code.length;
+    const raw = String(cell.raw ?? '');
+    const raw_units = text_units(raw, memo);
+    // Most cells show their own text: count it once.
+    let units = raw_units + (cell.formatted === raw ? raw_units : text_units(cell.formatted, memo));
+    if (cell.formula !== undefined) units += text_units(cell.formula, memo);
+    if (cell.comparisonKey !== undefined) units += text_units(cell.comparisonKey, memo);
+    if (cell.filterKey !== undefined) units += text_units(cell.filterKey, memo);
+    if (cell.numberFormat !== undefined) units += text_units(cell.numberFormat.code, memo);
     const link = cell.hyperlink;
     if (link !== undefined) {
-        characters += (link.kind === 'external' ? link.target.length : link.location.length)
-            + (link.tooltip?.length ?? 0);
+        units += text_units(link.kind === 'external' ? link.target : link.location, memo)
+            + (link.tooltip === undefined ? 0 : text_units(link.tooltip, memo));
     }
-    let weight = CELL_OVERHEAD + 2 * characters;
+    let weight = CELL_OVERHEAD + 2 * units;
     const runs = cell.richText?.runs;
     if (runs !== undefined) {
         let runs_weight = run_weights.get(runs);
         if (runs_weight === undefined) {
             runs_weight = 0;
-            for (const run of runs) runs_weight += RUN_OVERHEAD + 2 * run.text.length;
+            for (const run of runs) runs_weight += RUN_OVERHEAD + 2 * text_units(run.text, memo);
             run_weights.set(runs, runs_weight);
         }
         weight += runs_weight;
@@ -70,6 +142,7 @@ export function blank_row_weight(columns: number): number {
  */
 export class RowTextWeights {
     private readonly weights: Float64Array;
+    private readonly memo = new TextUnitMemo();
 
     constructor(row_count: number, blank_row = 0) {
         this.weights = new Float64Array(Math.max(0, row_count)).fill(blank_row);
@@ -81,7 +154,7 @@ export class RowTextWeights {
     }
 
     add(row: number, cell: RenderedCell | null): void {
-        if (row >= 0 && row < this.weights.length) this.weights[row] += rendered_cell_weight(cell);
+        if (row >= 0 && row < this.weights.length) this.weights[row] += rendered_cell_weight(cell, this.memo);
     }
 
     /** The rows the grid will be sent no cells for (see MAX_ROW_TEXT_BYTES). */
@@ -94,6 +167,7 @@ export class RowTextWeights {
     }
 
     finish(page_rows: number): number | undefined {
+        this.memo.clear();
         // The `page_rows` heaviest rows, kept in a min-heap.
         const heap: number[] = [];
         for (const stored of this.weights) {

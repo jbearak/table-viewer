@@ -24,6 +24,8 @@ import {
     type RichCellFields,
     type RichText,
 } from './cell-content';
+import { sha256_hex } from './sha256';
+import { text_units } from './data-source/row-text-weight';
 import {
     has_pending_structural_changes,
     assert_pending_changes_encoded_bound,
@@ -603,14 +605,106 @@ export function transform_read_columns(
     return columns;
 }
 
+/**
+ * A sheet's header names, or its header edit texts, costing more than this
+ * many characters as JSON (six for one JSON writes as `\uXXXX`, two for a
+ * quote, a backslash or a short escape) are shortened in the webview's snapshot: every snapshot
+ * carries them, and one is posted on each column hide. No real header row
+ * comes near it (256 columns of 2,000 characters); a small workbook can
+ * reach it by repeating one shared string.
+ */
+export const HEADER_TEXTS_SHORTENED_ABOVE = 512 * 1024;
+/** Each shortened header text keeps this many characters. */
+export const HEADER_PREVIEW_CHARACTERS = 1_024;
+
+const header_units = new WeakMap<readonly string[], number>();
+
+/** The JSON cost of a sheet's header texts, in `text_units`. */
+export function header_texts_units(texts: readonly string[] | undefined): number {
+    if (texts === undefined) return 0;
+    let total = header_units.get(texts);
+    if (total === undefined) {
+        total = 0;
+        // Quotes, backslashes and the short escapes cost two characters too.
+        // eslint-disable-next-line no-control-regex
+        for (const text of texts) total += text_units(text) + (text.match(/["\\\b\f\n\r\t]/g)?.length ?? 0);
+        header_units.set(texts, total);
+    }
+    return total;
+}
+
+/**
+ * Whether the sheet's header names are, or in the snapshot would be,
+ * shortened. On the host, from the full names; in the webview, from the
+ * snapshot's mark, since a sheet the snapshot left whole is under the limit.
+ * Delimited, Parquet and .dta grids are never shortened.
+ */
+export function header_names_shortened(
+    sheet: Pick<WorkbookMeta['sheets'][number], 'columnNames' | 'columnNamesShortened' | 'unnamedSingleSheet'>,
+): boolean {
+    return sheet.columnNamesShortened === true
+        || (sheet.unnamedSingleSheet !== true && header_texts_units(sheet.columnNames) > HEADER_TEXTS_SHORTENED_ABOVE);
+}
+
+export function shortened_header_text(text: string): string {
+    return text.length > HEADER_PREVIEW_CHARACTERS ? text.slice(0, HEADER_PREVIEW_CHARACTERS) : text;
+}
+
+const names_digests = new WeakMap<readonly string[], string>();
+
+/** SHA-256 of the ordered names, as JSON (which also keeps lone surrogates apart). */
+function header_names_digest(names: readonly string[]): string {
+    let digest = names_digests.get(names);
+    if (digest === undefined) {
+        digest = `sha256:${sha256_hex(JSON.stringify(names))}`;
+        names_digests.set(names, digest);
+    }
+    return digest;
+}
+
+/**
+ * The sheet identity a saved view, column visibility or highlight is kept
+ * under: the sheet's name, column count and names. Names over the limit are
+ * named by a digest of the full names in order, which only the host can
+ * take; the snapshot carries it as `transformSchema`, and the webview uses
+ * that as it is. Edit texts play no part, so a prospective sheet built from
+ * names alone gets the reopened file's schema.
+ */
 export function transform_schema_for_sheet(
     sheet: WorkbookMeta['sheets'][number],
 ): string {
+    if (sheet.transformSchema !== undefined) return sheet.transformSchema;
+    const names = sheet.columnNames;
     return JSON.stringify([
         sheet.name,
         sheet.columnCount,
-        sheet.columnNames ?? null,
+        names !== undefined && header_names_shortened(sheet) ? header_names_digest(names) : names ?? null,
     ]);
+}
+
+/**
+ * Whether a stored schema names this expected one. Besides equality, a
+ * schema saved with the full names of a sheet whose names are now named by
+ * their digest matches when those names, in order, give the same digest.
+ */
+export function transform_schema_matches(stored: unknown, expected: string): boolean {
+    if (stored === expected) return true;
+    if (typeof stored !== 'string' || stored.length <= expected.length) return false;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(stored);
+    } catch {
+        return false;
+    }
+    if (
+        !Array.isArray(parsed)
+        || parsed.length !== 3
+        || !Array.isArray(parsed[2])
+        || !parsed[2].every((name) => typeof name === 'string')
+    ) return false;
+    const names = parsed[2] as string[];
+    if (header_texts_units(names) <= HEADER_TEXTS_SHORTENED_ABOVE) return false;
+    return JSON.stringify([parsed[0], parsed[1], header_names_digest(names)]) === expected;
 }
 
 /** Recover only the stable sheet identity from a transform fingerprint. */
