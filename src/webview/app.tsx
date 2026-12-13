@@ -1214,6 +1214,12 @@ function history_header_sheet(
  */
 type ReplayLanding = 'applied' | 'unstaged' | 'diverged';
 
+/** Why the host says a saved-row removal can't be made, and which one. */
+interface TailRemovalRefusal {
+    readonly reason: 'changed' | 'olderReceipt';
+    readonly tailRemovalId: string;
+}
+
 export function App(): React.JSX.Element {
     const [meta, set_meta] = useState<WorkbookMeta | null>(null);
     const [generation, set_generation] = useState(0);
@@ -3261,7 +3267,7 @@ export function App(): React.JSX.Element {
     const tail_removal_validation_seq_ref = useRef(0);
     const pending_tail_removal_validations_ref = useRef(new Map<string, {
         readonly sourceGeneration: number;
-        readonly resolve: (valid: boolean | 'changed' | 'olderReceipt') => void;
+        readonly resolve: (valid: boolean | TailRemovalRefusal) => void;
     }>());
     const excel_header_request_seq_ref = useRef(0);
     const excel_header_request_prefix_ref = useRef(
@@ -9529,13 +9535,39 @@ export function App(): React.JSX.Element {
                                     === source_row_count - removals.length + index,
                             );
                         });
+                        // The saved rows this step would remove, beyond those
+                        // earlier Undos already staged.
+                        const added_ids = new Set(planned.plans.flatMap((plan) => {
+                            const staged = new Set(plan.expected.tailRemovals.map(
+                                (removal) => removal.appendHistoryId,
+                            ));
+                            return plan.next.tailRemovals
+                                .map((removal) => removal.appendHistoryId)
+                                .filter((id) => !staged.has(id));
+                        }));
+                        /**
+                         * The file says this step's rows can't be removed, now or
+                         * on a later press: keep them and take their removal out
+                         * of the step, so it and earlier steps can still be undone.
+                         * A step whose other changes touch the rows stays as it was.
+                         */
+                        const skip_unremovable_rows = (said: string): void => {
+                            const outcome = history_store_ref.current?.skip_saved_row_removals(
+                                direction,
+                                current.entry,
+                                added_ids,
+                            ) ?? 'kept';
+                            refuse_history_press(said + (outcome === 'dropped'
+                                ? ' The rows were kept, and history moved past this step.'
+                                : outcome === 'stripped'
+                                    ? ' The rows were kept; undo again for the rest of this step.'
+                                    : ''));
+                        };
                         if (!suffix_is_safe) {
                             // Rows another program added or removed: the saved
-                            // rows are no longer the worksheet's last, now or later.
-                            history_store_ref.current?.drop(direction, current.entry);
-                            refuse_history_press(
-                                "Can't undo appended rows because the worksheet changed after they were saved."
-                                    + ' The rows were kept, and history moved past this step.',
+                            // rows are no longer the worksheet's last.
+                            skip_unremovable_rows(
+                                "Can't undo appended rows because the worksheet changed after they were saved.",
                             );
                             return;
                         }
@@ -9567,7 +9599,7 @@ export function App(): React.JSX.Element {
                                 'tail-removal-validation',
                                 ++tail_removal_validation_seq_ref.current,
                             ].join(':');
-                            const valid = await new Promise<boolean | 'changed' | 'olderReceipt'>((resolve) => {
+                            const valid = await new Promise<boolean | TailRemovalRefusal>((resolve) => {
                                 pending_tail_removal_validations_ref.current.set(request_id, {
                                     sourceGeneration: source_generation,
                                     resolve,
@@ -9581,16 +9613,15 @@ export function App(): React.JSX.Element {
                                 });
                             });
                             if (history_document_ref.current !== replay_document) return;
-                            if (valid === 'changed' || valid === 'olderReceipt') {
-                                // The file says these rows can't be removed, now or
-                                // on any later press: keep them and move history past
-                                // this step, so earlier steps can still be undone.
-                                history_store_ref.current?.drop(direction, current.entry);
-                                refuse_history_press((valid === 'olderReceipt'
+                            if (typeof valid === 'object') {
+                                const said = valid.reason === 'olderReceipt'
                                     ? "Can't undo appended rows saved by an older version of Table Viewer: "
                                         + "it didn't record whether their values are numbers or text, so they can't be checked."
-                                    : "Can't undo appended rows because the worksheet changed after they were saved.")
-                                    + ' The rows were kept, and history moved past this step.');
+                                    : "Can't undo appended rows because the worksheet changed after they were saved.";
+                                // A removal an earlier Undo staged is that step's,
+                                // and Save's conflict notice offers to cancel it.
+                                if (added_ids.has(valid.tailRemovalId)) skip_unremovable_rows(said);
+                                else refuse_history_press(said);
                                 return;
                             }
                             if (!valid) {
@@ -12632,7 +12663,9 @@ export function App(): React.JSX.Element {
                     && msg.sourceGeneration === source_generation_ref.current;
                 pending.resolve(msg.valid
                     ? current
-                    : current && msg.reason !== undefined ? msg.reason : false);
+                    : current && msg.reason !== undefined && msg.tailRemovalId !== undefined
+                        ? { reason: msg.reason, tailRemovalId: msg.tailRemovalId }
+                        : false);
             } else if (msg.type === 'discardEditSessionResult') {
                 const pending = discard_cleanup_ref.current;
                 if (pending !== undefined && pending.session === msg.editSessionId) {

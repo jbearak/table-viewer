@@ -12,8 +12,13 @@ import type {
     PendingRowFormat,
     SavedAppendedRowSnapshot,
 } from './pending-changes';
-import { display_date_to_serial, number_format_is_date } from './spreadsheet-format';
-import { is_text_number_format, iso_to_serial, xlsx_number_read_back } from './xlsx-cell-value';
+import { display_date_to_serial, number_format_is_date, type DateMode } from './spreadsheet-format';
+import {
+    classify_xlsx_cell_value,
+    is_text_number_format,
+    iso_to_serial,
+    xlsx_number_read_back,
+} from './xlsx-cell-value';
 import { xlsx_saved_append_row_reader } from './xlsx-package';
 
 function content_digest(bytes: Uint8Array): string {
@@ -373,9 +378,15 @@ export function first_unremovable_saved_row(
             format,
         }) !== saved_row_physical_fingerprint(entry.savedRow)) return { index, reason: 'changed' };
         if (xlsx_bytes === undefined) continue;
+        const stored = kinds_at(index);
+        // A stored cell the row doesn't show, such as a What-If data table
+        // with no cached result, holds something the receipt never saw.
+        for (const column of stored.keys()) {
+            if (cells[column] === undefined) return { index, reason: 'changed' };
+        }
         const kinds = entry.savedRow.valueKinds ?? older_receipt_value_kinds(entry.savedRow, cells);
         if (kinds === undefined) return { index, reason: 'olderReceipt' };
-        if (kinds !== stored_value_kinds(cells, kinds_at(index))) return { index, reason: 'changed' };
+        if (kinds !== stored_value_kinds(cells, stored)) return { index, reason: 'changed' };
     }
     return undefined;
 }
@@ -411,11 +422,28 @@ function older_receipt_value_kinds(
             kinds += 'n';
             continue;
         }
-        const datemode = number_format?.date1904 ? 1 : 0;
+        const datemode: DateMode = number_format?.date1904 ? 1 : 0;
+        // The writer's own classification of the whole value, as each version
+        // ran it: Text format was ignored before 2026-12-10, and dates typed as
+        // the column shows them were text before 2026-11-14.
+        const context = {
+            datemode,
+            is_text_format: number_format !== null && is_text_number_format(number_format.code),
+            is_date_style: (serial: number) => number_format !== null && number_format_is_date(number_format, serial),
+        };
+        const today = number_format === null ? context : {
+            ...context,
+            display_date_serial: (value: string) => display_date_to_serial(value, number_format.code, datemode),
+        };
+        const classified_as_other = [
+            today,
+            { ...today, is_text_format: false },
+            { ...context, is_text_format: false },
+        ].some((variant) => classify_xlsx_cell_value(cell.value, variant).kind !== 'string');
         const reads_as_other = text === ''
             || text.startsWith('=')
             || /^(true|false)$/iu.test(text)
-            || /^[+-]?\.?\d/u.test(text)
+            || classified_as_other
             || !Number.isNaN(Number(text))
             || iso_to_serial(text, datemode) !== null
             || (number_format !== null

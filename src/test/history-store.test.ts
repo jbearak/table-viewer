@@ -649,6 +649,56 @@ describe('create_history_store, body starts', () => {
         expect(saved_row_snapshot_fingerprint(removal!.savedRow)).toBe(savedFingerprint);
     });
 
+    it('skips only the saved-row removal a step can\u2019t make, when the rest stands apart', () => {
+        const removal: PendingTailRemoval = {
+            appendHistoryId: 'saved-a',
+            sourceRow: 8,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: { 0: { value: 'saved' } }, format: { kind: 'none' } },
+        };
+        const removal_change: HistoryChange = {
+            kind: 'tailRemoval',
+            delta: {
+                worksheet: SHEET,
+                appendHistoryId: removal.appendHistoryId,
+                before: null,
+                after: removal,
+                beforeIndex: null,
+                afterIndex: 0,
+            },
+        };
+        const step = (label: string, changes: readonly HistoryChange[]) => {
+            const store = create_history_store();
+            store.stage_record(typed('Earlier')).commit();
+            store.stage_record({ label, changes: [...changes] }).commit();
+            return store;
+        };
+        const ids = new Set(['saved-a']);
+
+        // A paste that overwrote other cells and appended the row: the cells
+        // stay undoable, the row stays.
+        const paste = step('Paste', [cell_change(2, 0, 'pasted'), removal_change]);
+        const top = () => paste.snapshot().undoStack.at(-1)!;
+        const id = top().id;
+        expect(paste.skip_saved_row_removals('undo', top(), ids)).toBe('stripped');
+        expect(top().id).toBe(id);
+        expect(top().action.label).toBe('Paste');
+        expect(top().action.changes.map((change) => change.kind)).toEqual(['cell']);
+        expect(paste.snapshot().undoStack).toHaveLength(2);
+
+        // Its other changes edit the row itself: they can't be undone apart
+        // from it, so the step stays exactly as it was.
+        const own = step('Paste', [cell_change(8, 1, 'pasted'), removal_change]);
+        const before = own.snapshot();
+        expect(own.skip_saved_row_removals('undo', before.undoStack.at(-1)!, ids)).toBe('kept');
+        expect(own.snapshot()).toBe(before);
+
+        // Only the row: the step goes, the one before it is next.
+        const only = step('Append row', [removal_change]);
+        expect(only.skip_saved_row_removals('undo', only.snapshot().undoStack.at(-1)!, ids)).toBe('dropped');
+        expect(only.snapshot().undoStack.map((entry) => entry.action.label)).toEqual(['Earlier']);
+    });
+
     it('has no barrier a Header Row change installs', () => {
         const store = create_history_store();
         expect(Object.keys(store).filter((name) => name.includes('barrier')))

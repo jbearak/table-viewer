@@ -22,7 +22,7 @@
 
 import {
     commit_history_move,
-    drop_history_entry,
+    skip_saved_row_removals,
     DEFAULT_HISTORY_BOUNDS,
     empty_history_stack,
     record_history_action,
@@ -35,6 +35,7 @@ import {
     type HistoryActionSource,
     type HistoryBounds,
     type HistoryEntry,
+    type SavedRowRemovalSkip,
     type HistoryStackState,
     type RecordOutcome,
     type SavedHistoryCell,
@@ -147,10 +148,14 @@ export interface HistoryStore {
         bounds?: HistoryBounds,
     ): HistoryRekeyOutcome;
     /**
-     * Take an entry `peek_history` handed out off its stack without replaying
-     * it (see `drop_history_entry`). Answers whether it was there.
+     * Take saved-row removals that can't be made out of an entry
+     * `peek_history` handed out (see `skip_saved_row_removals`).
      */
-    drop(direction: HistoryDirection, entry: HistoryEntry): boolean;
+    skip_saved_row_removals(
+        direction: HistoryDirection,
+        entry: HistoryEntry,
+        append_history_ids: ReadonlySet<string>,
+    ): SavedRowRemovalSkip;
     /**
      * Empty the history. For a different document replacing this one, where any
      * surviving action would be another file's edits waiting to be replayed
@@ -290,12 +295,13 @@ export function create_history_store(
             notify();
         },
 
-        drop: (direction, entry) => {
-            const next = drop_history_entry(state, direction, entry);
-            if (next === state) return false;
-            state = next;
-            notify();
-            return true;
+        skip_saved_row_removals: (direction, entry, append_history_ids) => {
+            const next = skip_saved_row_removals(state, direction, entry, append_history_ids);
+            if (next.state !== state) {
+                state = next.state;
+                notify();
+            }
+            return next.outcome;
         },
 
         clear: () => {

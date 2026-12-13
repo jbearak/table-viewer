@@ -1236,10 +1236,13 @@ function moved_note_parts(
  * What a stored `<c>` is, as one letter: `f` for any formula (whatever the
  * reader renders of it, a What-If data table or a shared formula without its
  * master included), `t` text (shared, inline or a formula-less `str`), `b`
- * boolean, `e` error, `i` an ISO date cell (`t="d"`), `n` a number.
+ * boolean, `e` error, `i` an ISO date cell (`t="d"`), `n` a number. Null
+ * for a cell that holds nothing (no formula, value or inline string).
  */
-function stored_cell_kind(type: string | null, has_formula: boolean): string {
+function stored_cell_kind(type: string | null, has_formula: boolean, has_value: boolean): string | null {
     if (has_formula) return 'f';
+    // A styled cell that holds nothing.
+    if (!has_value) return null;
     switch (type) {
         case 's':
         case 'inlineStr':
@@ -1258,7 +1261,7 @@ export function xlsx_saved_append_row_reader(
 ): {
     readonly format_at: (index: number) => XlsxPendingRowFormat;
     readonly note_rows: () => ReadonlySet<number>;
-    /** Each stored cell's {@link stored_cell_kind}, by column, for the request's row. */
+    /** Each stored cell's {@link stored_cell_kind}, by column, for the request's row; empty cells left out. */
     readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
 } {
     if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
@@ -1320,7 +1323,7 @@ export function xlsx_saved_append_row_reader(
     // with their raw `s` attribute.
     const wanted_rows = new Set<number>();
     for (const row of template_rows) if (row !== null) wanted_rows.add(row);
-    const row_cells = new Map<number, { col: number; raw_style: string | null; kind: string }[]>();
+    const row_cells = new Map<number, { col: number; raw_style: string | null; kind: string | null }[]>();
     const rows: ReturnType<typeof scan_rows> = wanted_rows.size === 0
         ? new Map()
         : scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
@@ -1334,11 +1337,14 @@ export function xlsx_saved_append_row_reader(
                 cells.push({
                     col,
                     raw_style: get_tag_attr(xml, cell.start, cell.inner_start, 's'),
-                    kind: stored_cell_kind(
-                        get_tag_attr(xml, cell.start, cell.inner_start, 't'),
-                        cell.inner_end > cell.inner_start
-                            && find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
-                    ),
+                    kind: cell.inner_end <= cell.inner_start
+                        ? null
+                        : stored_cell_kind(
+                            get_tag_attr(xml, cell.start, cell.inner_start, 't'),
+                            find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+                            find_first_element(xml, 'v', cell.inner_start, cell.inner_end) !== null
+                                || find_first_element(xml, 'is', cell.inner_start, cell.inner_end) !== null,
+                        ),
                 });
             },
         });
@@ -1525,8 +1531,9 @@ export function xlsx_saved_append_row_reader(
         kinds_at: (index) => {
             const row = template_rows[index];
             if (row === undefined) throw new Error('Invalid worksheet append format request');
-            return new Map((row === null ? [] : row_cells.get(row) ?? [])
-                .map(({ col, kind }) => [col, kind]));
+            return new Map((row === null ? [] : row_cells.get(row) ?? []).flatMap(
+                ({ col, kind }) => kind === null ? [] : [[col, kind] as const],
+            ));
         },
     };
 }

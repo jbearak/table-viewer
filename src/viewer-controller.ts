@@ -12201,14 +12201,17 @@ export function attach_viewer(
     async function validate_tail_removal_replay(
         message: Extract<WebviewMessage, { type: 'validateTailRemovalReplay' }>,
     ): Promise<void> {
-        const reply = (valid: boolean, reason?: 'changed' | 'olderReceipt') => post_to_receiver({
+        const reply = (
+            valid: boolean,
+            refusal?: { readonly reason: 'changed' | 'olderReceipt'; readonly tailRemovalId: string },
+        ) => post_to_receiver({
             type: 'tailRemovalReplayValidated' as const,
             requestId: typeof message.requestId === 'string' ? message.requestId : '',
             sourceGeneration: Number.isSafeInteger(message.sourceGeneration)
                 ? message.sourceGeneration
                 : -1,
             valid,
-            ...(reason === undefined ? {} : { reason }),
+            ...(refusal === undefined ? {} : refusal),
         });
         if (
             !edit_message_is_current(message.editSessionId)
@@ -12287,7 +12290,11 @@ export function attach_viewer(
                     file_format.id === 'xlsx' ? raw : undefined,
                 );
                 if (unremovable !== undefined) {
-                    await reply(false, unremovable.reason);
+                    await reply(false, {
+                        reason: unremovable.reason,
+                        tailRemovalId: (requested.removals[unremovable.index] as { appendHistoryId: string })
+                            .appendHistoryId,
+                    });
                     return;
                 }
             }

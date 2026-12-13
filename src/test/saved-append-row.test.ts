@@ -236,6 +236,9 @@ describe('saved appended rows', () => {
                 // shared formula whose master is gone; the stored cell has one.
                 ['<c r="A3"><v>42</v></c>', '<c r="A3"><f t="dataTable" ref="A3" r1="A1"/><v>42</v></c>'],
                 ['<c r="A3"><v>42</v></c>', '<c r="A3"><f t="shared" si="9"/><v>42</v></c>'],
+                // A formula with no cached result, in a cell the row left blank.
+                ['<c r="A3"><v>42</v></c>', '<c r="A3"><v>42</v></c><c r="B3"><f t="dataTable" ref="B3" r1="A1"/></c>'],
+                ['<c r="A3"><v>42</v></c>', '<c r="A3"><v>42</v></c><c r="B3"><f t="shared" si="9"/></c>'],
             ];
             for (const [saved, now] of cases) {
                 expect(await verifies(saved, saved), saved).toBe(true);
@@ -318,6 +321,11 @@ describe('saved appended rows', () => {
                     '<c r="A3" t="s"><v>5</v></c>',
                     '<c r="A3" t="s"><v>11</v></c>',
                     '<c r="A3" t="inlineStr"><is><t>#N/A</t></is></c>',
+                    // A number starts it, but the whole value is text.
+                    '<c r="A3" t="inlineStr"><is><t>42 widgets</t></is></c>',
+                    '<c r="A3" s="1" t="inlineStr"><is><t>6 Main St</t></is></c>',
+                    // A styled cell that holds nothing beside a value.
+                    '<c r="A3"><v>42</v></c><c r="B3" s="1"/>',
                     // Text that is no date or number under a Text or date format.
                     '<c r="A3" s="2" t="inlineStr"><is><t>Bob</t></is></c>',
                     '<c r="A3" s="1" t="inlineStr"><is><t>Bob</t></is></c>',
@@ -331,6 +339,10 @@ describe('saved appended rows', () => {
                     .toBe('changed');
                 expect(await older('<c r="A3"><v>42</v></c>', '<c r="A3"><f t="dataTable" ref="A3" r1="A1"/><v>42</v></c>'))
                     .toBe('changed');
+                expect(await older(
+                    '<c r="A3"><v>42</v></c>',
+                    '<c r="A3"><v>42</v></c><c r="B3"><f t="dataTable" ref="B3" r1="A1"/></c>',
+                )).toBe('changed');
                 // Save writes #N/A typed into a new row as text.
                 expect(await older('<c r="A3" t="inlineStr"><is><t>#N/A</t></is></c>', '<c r="A3" t="e"><v>#N/A</v></c>'))
                     .toBe('changed');

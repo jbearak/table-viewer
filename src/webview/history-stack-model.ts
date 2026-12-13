@@ -2836,21 +2836,63 @@ function with_stacks(
 }
 
 /**
- * Take `entry` off the `direction` stack without replaying it: a saved row
- * its replay would remove can't be, so the row stays and history moves past
- * it rather than refusing every later press at the same entry.
+ * What became of an entry whose replay would remove saved rows that can't be
+ * removed: `dropped` when those removals were all it held, `stripped` when it
+ * keeps its other changes (undone by the next press), `kept` when the others
+ * can't be told apart from the rows (they touch them, or restructure), so the
+ * entry stays exactly as it was.
  */
-export function drop_history_entry(
+export type SavedRowRemovalSkip = 'dropped' | 'stripped' | 'kept';
+
+/**
+ * Take the replay of saved-row removals `append_history_ids` out of `entry`
+ * on the `direction` stack: the rows stay and history moves past them rather
+ * than refusing every later press at the same entry.
+ */
+export function skip_saved_row_removals(
     state: HistoryStackState,
     direction: HistoryDirection,
     entry: HistoryEntry,
-): HistoryStackState {
+    append_history_ids: ReadonlySet<string>,
+): { readonly state: HistoryStackState; readonly outcome: SavedRowRemovalSkip } {
     const from = stack_for(state, direction);
-    const kept = from.filter((candidate) => candidate.id !== entry.id);
-    if (kept.length === from.length) return state;
-    // As for a dropped move: a late commit of this entry must not adopt it.
-    COMMITTED_MOVES.set(entry.id, entry.moves + 1);
-    return direction === 'undo' ? { ...state, undoStack: kept } : { ...state, redoStack: kept };
+    const position = from.findIndex((candidate) => candidate.id === entry.id);
+    if (position === -1) return { state, outcome: 'kept' };
+    const current = from[position]!;
+    const skipped = current.action.changes.filter((change): change is Extract<HistoryChange, { kind: 'tailRemoval' }> =>
+        change.kind === 'tailRemoval' && append_history_ids.has(change.delta.appendHistoryId));
+    if (skipped.length === 0) return { state, outcome: 'kept' };
+    const rest = current.action.changes.filter((change) => !skipped.includes(change as never));
+    const rows = skipped.flatMap((change) => {
+        const removal = change.delta.before ?? change.delta.after;
+        return removal === null ? [] : [{ worksheet: change.delta.worksheet, row: removal.sourceRow }];
+    });
+    const separable = rest.every((change) => {
+        if (is_structural_history_change(change)) return false;
+        if (change.kind !== 'cell' && change.kind !== 'highlight') return true;
+        return !rows.some(({ worksheet, row }) => row === change.delta.sourceRow
+            && same_worksheet_target(worksheet, change.delta.worksheet));
+    });
+    if (rest.length > 0 && !separable) return { state, outcome: 'kept' };
+    let kept: readonly HistoryEntry[];
+    if (rest.length === 0) {
+        kept = [...from.slice(0, position), ...from.slice(position + 1)];
+        // As for a dropped move: a late commit of this entry must not adopt it.
+        COMMITTED_MOVES.set(entry.id, entry.moves + 1);
+    } else {
+        const stripped: HistoryEntry = {
+            ...measure_history_action(history_action(current.action.label, rest)),
+            id: current.id,
+            moves: current.moves,
+            epoch: current.epoch,
+            ...body_starts_of(current),
+        };
+        kept = [...from.slice(0, position), stripped, ...from.slice(position + 1)];
+    }
+    return {
+        state: direction === 'undo' ? { ...state, undoStack: kept } : { ...state, redoStack: kept },
+        outcome: rest.length === 0 ? 'dropped' : 'stripped',
+    };
 }
 
 /** What Undo says when it reaches the `formula-rewrite-save` barrier. */

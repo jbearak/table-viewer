@@ -8433,7 +8433,7 @@ describe('xlsx edit sessions', () => {
                 && message !== null
                 && (message as { type?: unknown }).type === 'tailRemovalReplayValidated'
                 && (message as { requestId?: unknown }).requestId === `${prefix}-validate`
-            )) as { valid?: boolean; reason?: string } | undefined;
+            )) as { valid?: boolean; reason?: string; tailRemovalId?: string } | undefined;
             const session = await request_edit_session_when_available(panel, `${prefix}-remove-edit`);
             await panel.__receive({
                 type: 'saveCsv',
@@ -8459,18 +8459,22 @@ describe('xlsx edit sessions', () => {
             return {
                 result,
                 unchanged: Buffer.from(bytes).equals(before),
-                validation: validation === undefined ? undefined : { valid: validation.valid, reason: validation.reason },
+                validation: validation === undefined ? undefined : {
+                    valid: validation.valid,
+                    reason: validation.reason,
+                    tailRemovalId: validation.tailRemovalId === removal.appendHistoryId ? 'this row' : validation.tailRemovalId,
+                },
             };
         };
 
         const number = await remove_with_older_receipt('older-number', '42');
-        expect(number.validation).toEqual({ valid: true, reason: undefined });
+        expect(number.validation).toEqual({ valid: true, reason: undefined, tailRemovalId: undefined });
         expect(number.result).toMatchObject({ success: true });
         expect(number.unchanged).toBe(false);
 
         // A number another program stored again as text is still a change.
         const retyped = await remove_with_older_receipt('older-retyped', '42', true);
-        expect(retyped.validation).toEqual({ valid: false, reason: 'changed' });
+        expect(retyped.validation).toEqual({ valid: false, reason: 'changed', tailRemovalId: 'this row' });
         expect(retyped.result).toMatchObject({
             success: false,
             rejection: { reason: 'structuralConflict', structuralReason: 'savedSuffixChanged' },
@@ -8480,7 +8484,7 @@ describe('xlsx edit sessions', () => {
         // 10^18 has 19 digits counting its zeros, which versions before
         // 2026-11-14 wrote as text: what this one was can't be checked.
         const long = await remove_with_older_receipt('older-long', '1000000000000000000');
-        expect(long.validation).toEqual({ valid: false, reason: 'olderReceipt' });
+        expect(long.validation).toEqual({ valid: false, reason: 'olderReceipt', tailRemovalId: 'this row' });
         expect(long.result).toMatchObject({
             success: false,
             rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
