@@ -1020,24 +1020,41 @@ type PhysicalAuthorityCommitResult =
 interface FileSizeAdmission {
     readonly fileBytes: number;
     readonly openBytes?: number;
+    /**
+     * For an admission without an estimate (an .xls asked about for its
+     * size), the file the dialog described (its URI and stat fingerprint):
+     * only that file's estimate is taken as admitted.
+     */
+    readonly described?: string;
 }
 
 /**
- * The limits a load checks: the configured one, raised to twice what an Open
- * Anyway admitted. An admission without an estimate (an .xls asked about for
- * its size) leaves the estimate unchecked.
+ * The limits a load of the file `described` (URI and stat fingerprint) checks: the configured
+ * one, raised to twice what an Open Anyway admitted. An admission without an
+ * estimate leaves the estimate unchecked only for the very file the dialog
+ * described, whose estimate the adopted candidate then records; any other
+ * file (a replacement, a Compare original) has its estimate checked against
+ * the configured limit.
  */
 function admitted_limits(
     limit_bytes: number,
     admission: FileSizeAdmission | undefined,
+    described: string,
 ): { file_limit: number; open_limit: number | undefined } {
+    const file_limit = Math.max(limit_bytes, 2 * (admission?.fileBytes ?? 0));
+    if (admission?.openBytes !== undefined) {
+        return { file_limit, open_limit: Math.max(limit_bytes, 2 * admission.openBytes) };
+    }
     return {
-        file_limit: Math.max(limit_bytes, 2 * (admission?.fileBytes ?? 0)),
-        open_limit: admission !== undefined && admission.openBytes === undefined
+        file_limit,
+        open_limit: admission?.described !== undefined && admission.described === described
             ? undefined
-            : Math.max(limit_bytes, 2 * (admission?.openBytes ?? 0)),
+            : limit_bytes,
     };
 }
+
+/** The file (URI and stat fingerprint) a size refusal was about. */
+const size_refusal_files = new WeakMap<FileSizeLimitExceededError, string>();
 
 interface PanelLoadRequest {
     readonly seq: number;
@@ -9065,14 +9082,18 @@ export function attach_viewer(
         const limit_bytes = file_size_limit_bytes(max_mib);
         // Past an admission, only a file more than twice what the user
         // admitted asks again. The dialog still names the configured limit.
-        const { file_limit, open_limit } = admitted_limits(limit_bytes, admission);
+        const fingerprint = `${stat.mtime}:${stat.size}`;
+        const described = `${uri.toString()}|${fingerprint}`;
+        const { file_limit, open_limit } = admitted_limits(limit_bytes, admission, described);
         // What opening an .xls was estimated to hold, for the candidate's sizes.
         let open_estimate: number | undefined;
         const assert_admitted_size = (size: number) => {
-            if (size > file_limit) throw new FileSizeLimitExceededError(size, limit_bytes);
+            if (size <= file_limit) return;
+            const refusal = new FileSizeLimitExceededError(size, limit_bytes);
+            size_refusal_files.set(refusal, described);
+            throw refusal;
         };
         assert_admitted_size(stat.size);
-        const fingerprint = `${stat.mtime}:${stat.size}`;
         const use_file_backed_source = uri.scheme.toLowerCase() === 'file'
             && profile.build_file_source !== undefined
             && (profile.prefer_file_source || stat.size > MAX_WHOLE_FILE_READ_BYTES);
@@ -9311,7 +9332,9 @@ export function attach_viewer(
             // Stat before reading so an oversized original degrades without
             // pulling its full bytes into memory first.
             const stat = await host.fs.stat(compare_original_uri);
-            const { file_limit, open_limit } = admitted_limits(file_size_limit_bytes(max_mib), admission);
+            const { file_limit, open_limit } = admitted_limits(
+                file_size_limit_bytes(max_mib), admission,
+                `${compare_original_uri.toString()}|${stat.mtime}:${stat.size}`);
             const assert_admitted_size = (size: number) => {
                 if (size > file_limit) throw new FileSizeLimitExceededError(size, file_size_limit_bytes(max_mib));
             };
@@ -9574,9 +9597,12 @@ export function attach_viewer(
                 // more than twice as large asks again. A stability/authority
                 // retry of this load carries the same admission, and the
                 // candidate adopted becomes the panel's admission.
+                const described = size_refusal_files.get(error);
                 request.admission = {
                     fileBytes: error.actualBytes,
-                    ...(error.estimatedOpenBytes === undefined ? {} : { openBytes: error.estimatedOpenBytes }),
+                    ...(error.estimatedOpenBytes === undefined
+                        ? described === undefined ? {} : { described }
+                        : { openBytes: error.estimatedOpenBytes }),
                 };
                 return build_source_with_file_size_decision(request, initial, include_compare_original);
             }

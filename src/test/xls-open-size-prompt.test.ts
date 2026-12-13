@@ -369,6 +369,72 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
             .toMatchObject({ pairings: [{ status: 'matched' }] });
     });
 
+    // Two files of one size: 7 repeated numbers, and 102,000 distinct ones
+    // with over five times the estimate.
+    const REPEATED = dense_mulrk_workbook(400, 255);
+    const DISTINCT = dense_mulrk_workbook(400, 255, (r, c) => r * 255 + c);
+
+    it('asks about the memory of a replacement for a file admitted only for its size', async () => {
+        expect(DISTINCT.byteLength).toBe(REPEATED.byteLength);
+        expect(estimate_xls_open_bytes(DISTINCT)).toBeGreaterThan(5 * estimate_xls_open_bytes(REPEATED));
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 0.5);
+        let confirm!: (choice: 'openAnyway') => void;
+        const dialog = vi.spyOn(fake_viewer_host.ui, 'show_file_size_limit_dialog')
+            .mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }))
+            .mockResolvedValue('openAnyway');
+        const panel = open_xls('/tmp/size-admitted-replaced.xls', REPEATED);
+        const ready = panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(dialog).toHaveBeenCalledOnce());
+        // Asked about the file's size; its memory was never estimated.
+        expect(dialog.mock.calls[0][0].estimatedOpenBytes).toBeUndefined();
+
+        // Replaced by a same-size file while the dialog was open.
+        vscode_mock.__setStatImplementation(async () => ({ size: DISTINCT.byteLength, mtime: 2 }));
+        vscode_mock.__setReadFileImplementation(async () => new Uint8Array(DISTINCT));
+        confirm('openAnyway');
+        await ready;
+        await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([400]));
+        expect(dialog).toHaveBeenCalledTimes(2);
+        expect(dialog.mock.calls[1][0].estimatedOpenBytes).toBe(estimate_xls_open_bytes(DISTINCT));
+    });
+
+    it('checks the memory of a Compare original when the file was admitted only for its size', async () => {
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 0.5);
+        const side = (resource: unknown) => (String((resource as { fsPath?: string }).fsPath ?? resource)
+            .includes('original') ? DISTINCT : REPEATED);
+        vscode_mock.__setStatImplementation(async (resource) => ({ size: side(resource).byteLength, mtime: 1 }));
+        vscode_mock.__setReadFileImplementation(async (resource) => new Uint8Array(side(resource)));
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+            .mockResolvedValue('Open Anyway' as never);
+        const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
+        const path = '/tmp/size-admitted-modified.xls';
+        const controller = attach_viewer(
+            panel as unknown as Parameters<typeof attach_viewer>[0],
+            vscode_mock.Uri.file(path) as unknown as vscode.Uri,
+            with_in_memory_authority_transactions(versioned_state_store().store),
+            profile_for(path, fake_viewer_host.config),
+            fake_viewer_host,
+            {
+                requestClose: () => panel.dispose(),
+                compare: { originalUri: vscode_mock.Uri.file('/tmp/size-admitted-original.xls') as unknown as vscode.Uri },
+            },
+        );
+        panel.onDidDispose(() => controller.dispose());
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([400]));
+
+        // Asked once, about the modified file's size; the original's memory,
+        // which that did not admit, is past the limit, so it degrades.
+        expect(warning.mock.calls[0][1]).toMatchObject({ detail: expect.not.stringContaining('but opening it') });
+        expect(warning.mock.calls.map(([message]) => message)).toContain(
+            'Table compare is unavailable: the original version could not be loaded. '
+            + 'Showing the file without change highlighting.',
+        );
+        const snapshot = (panel.__messages as HostMessage[]).find((message) =>
+            message.type === 'workbookSnapshot' && message.snapshot.presentation === 'initial');
+        expect(snapshot?.type === 'workbookSnapshot' && snapshot.snapshot.configuration.gitCompare).toBeUndefined();
+    });
+
     it('closes without opening when the user cancels', async () => {
         vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
         const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
