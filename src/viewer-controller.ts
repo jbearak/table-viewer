@@ -53,6 +53,7 @@ import {
     assert_safe_file_size,
     assert_safe_xlsx_cell_text_length,
     FileSizeLimitExceededError,
+    file_size_limit_bytes,
     MAX_CSV_ROWS,
     MAX_SHEET_COLUMNS,
     MAX_SHEET_ROWS,
@@ -650,6 +651,12 @@ export interface ViewerController extends Disposable {
 
 export interface ViewerSourceBuildOptions {
     readonly loadAllRows?: boolean;
+    /**
+     * The file-size limit, in bytes, for a format whose memory use its size
+     * understates (.xls): past it the build throws FileSizeLimitExceededError
+     * before parsing its cells. Unset once the user chose Open Anyway.
+     */
+    readonly maxOpenBytes?: number;
     /** Observable cancellation for long-running file-backed opens. */
     readonly isCancelled?: () => boolean;
 }
@@ -2535,8 +2542,9 @@ function xlsx_save_structure(
 
 function excel_profile(format: TableFormat): ViewerProfile {
     const base: ViewerProfileBase = {
-        build_source(raw, file_path, state) {
+        build_source(raw, file_path, state, options) {
             return build_source_from_buffer(raw, file_path, {
+                maxOpenBytes: options?.maxOpenBytes,
                 excelHeaderOverrides: sanitize_excel_header_overrides(
                     state.excelFirstRowHeaders,
                 ),
@@ -9111,7 +9119,10 @@ export function attach_viewer(
         try {
             modified = file_backed_source ?? await profile.build_source(
                 raw!, file_path, state,
-                load_all_csv_rows ? { loadAllRows: true } : undefined,
+                {
+                    ...(load_all_csv_rows ? { loadAllRows: true } : {}),
+                    ...(bypassFileSizeLimit ? {} : { maxOpenBytes: file_size_limit_bytes(max_mib) }),
+                },
             );
         } catch (error) {
             void original_promise
@@ -9290,7 +9301,12 @@ export function attach_viewer(
                     original_raw,
                     original_path,
                     state,
-                    load_all_csv_rows ? { loadAllRows: true } : undefined,
+                    // Past the limit in memory, as past it in size, the
+                    // original degrades to a plain open.
+                    {
+                        ...(load_all_csv_rows ? { loadAllRows: true } : {}),
+                        maxOpenBytes: file_size_limit_bytes(max_mib),
+                    },
                 ),
                 observation: {
                     fingerprint: `${stat.mtime}:${stat.size}`,
@@ -9463,6 +9479,9 @@ export function attach_viewer(
             const choice = await host.ui.show_file_size_limit_dialog({
                 actualBytes: error.actualBytes,
                 limitBytes: error.limitBytes,
+                ...(error.estimatedOpenBytes === undefined
+                    ? {}
+                    : { estimatedOpenBytes: error.estimatedOpenBytes }),
             });
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
             if (choice === 'openAnyway') {
@@ -9488,9 +9507,9 @@ export function attach_viewer(
             } else {
                 // Nothing will be adopted, so a header result waiting on this
                 // reload is settled now, as a failed reload settles it.
-                settle_header_on_failure(
-                    'The file is larger than the file size limit, so Table Viewer did not reload it.',
-                );
+                settle_header_on_failure(error.estimatedOpenBytes === undefined
+                    ? 'The file is larger than the file size limit, so Table Viewer did not reload it.'
+                    : 'Opening the file takes more memory than the file size limit, so Table Viewer did not reload it.');
             }
             return { type: 'stopped' };
         }

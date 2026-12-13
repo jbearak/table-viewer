@@ -128,13 +128,18 @@ export type ViewerSettingTarget = 'maxFileSizeMiB' | 'csvMaxRows';
 export interface FileSizeLimitDialogDetails {
     readonly actualBytes: number;
     readonly limitBytes: number;
+    /** What opening it would hold in memory, when that is what passes the limit. */
+    readonly estimatedOpenBytes?: number;
 }
 
 export function file_size_limit_dialog_detail(
-    { actualBytes, limitBytes }: FileSizeLimitDialogDetails,
+    { actualBytes, limitBytes, estimatedOpenBytes }: FileSizeLimitDialogDetails,
 ): string {
     const mib = (bytes: number) => String(Math.round(bytes / 1024 / 1024 * 10) / 10);
-    return `The file is ${mib(actualBytes)} MiB. Table Viewer is configured to ask before opening files larger than ${mib(limitBytes)} MiB. Opening it may use significant memory or take some time, depending on your computer and the file.`;
+    const size = estimatedOpenBytes === undefined
+        ? `The file is ${mib(actualBytes)} MiB.`
+        : `The file is ${mib(actualBytes)} MiB, but opening it takes about ${mib(estimatedOpenBytes)} MiB of memory.`;
+    return `${size} Table Viewer is configured to ask before opening files larger than ${mib(limitBytes)} MiB. Opening it may use significant memory or take some time, depending on your computer and the file.`;
 }
 
 /** User-facing notifications and modal decision dialogs. */

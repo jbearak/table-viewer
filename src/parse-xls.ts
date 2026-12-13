@@ -1,6 +1,7 @@
 import { read_compound_file_stream } from './ole-compound-file';
 import { MergeIndex } from './webview/merge-index';
 import {
+    FileSizeLimitExceededError,
     MAX_SHEET_MERGES,
     assert_safe_merge_ranges,
     assert_safe_sheet_count,
@@ -242,6 +243,16 @@ class RecordTable implements Iterable<BiffRecord> {
 
     offset_at(index: number): number {
         return this.offsets[index];
+    }
+
+    /** The record's own length, without its CONTINUE records. */
+    length_at(index: number): number {
+        return this.lengths[index];
+    }
+
+    /** The 16-bit field at `at` in the record's own bytes, read in place. */
+    uint16_at(index: number, at: number): number {
+        return this.stream.readUInt16LE(this.offsets[index] + 4 + at);
     }
 
     at(index: number): BiffRecord {
@@ -1324,6 +1335,8 @@ interface SheetSlice {
 }
 
 interface OpenedWorkbook {
+    /** The Workbook stream's length, which the records are read from. */
+    stream_length: number;
     records: RecordTable;
     sst: string[];
     fonts: FontEntry[];
@@ -1467,7 +1480,61 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
         sheets.push({ name: entry.name, range: { start: start_idx, end: end_idx } });
     });
 
-    return { records, sst, fonts, xfs, format_map, datemode, budget, sheets, warnings };
+    return {
+        stream_length: wb_buf.length, records, sst, fonts, xfs, format_map, datemode, budget, sheets, warnings,
+    };
+}
+
+/**
+ * What opening an .xls holds in memory at its peak, measured on dense sheets:
+ * per column of each row that holds a cell, the sheet store's slot; per
+ * numeric cell, the text of its value, as numbers are mostly distinct (a
+ * sheet of repeated numbers costs ~17 bytes per cell, not 104); per other
+ * cell, its packed record and its text.
+ */
+const OPEN_BYTES_PER_SLOT = 12;
+const OPEN_BYTES_PER_NUMBER = 104;
+const OPEN_BYTES_PER_OTHER_CELL = 20;
+
+/**
+ * About how many bytes opening the workbook takes, from its records' types,
+ * lengths and row numbers alone, before any cell is read: the Workbook
+ * stream, plus each sheet's cells and the store slots of its populated rows.
+ * The file's size is the wrong measure for an .xls: a 101.7 MB sheet of
+ * numbers holds 16.7 M cells.
+ */
+function estimated_open_bytes(wb: OpenedWorkbook): number {
+    const { records } = wb;
+    let bytes = wb.stream_length;
+    const populated = new Uint8Array(MAX_XLS_ROWS);
+    for (const slice of wb.sheets) {
+        if (slice.range === null) continue;
+        populated.fill(0);
+        let row_count = 0;
+        let col_count = 0;
+        for (let index = slice.range.start; index < slice.range.end; index++) {
+            const type = records.type_at(index);
+            const length = records.length_at(index);
+            if (type === RT_DIMENSION) {
+                if (length < 12) continue;
+                row_count = records.uint16_at(index, 4) + records.uint16_at(index, 6) * 0x10000;
+                col_count = records.uint16_at(index, 10);
+                continue;
+            }
+            const cells = type === RT_MULRK
+                ? Math.max(0, Math.floor((length - 6) / 6))
+                : type === RT_NUMBER || type === RT_RK || type === RT_LABELSST || type === RT_BOOLERR
+                    || type === RT_BLANK || type === RT_LABEL || type === RT_FORMULA ? 1 : 0;
+            if (cells > 0 && length >= 2) populated[records.uint16_at(index, 0)] = 1;
+            bytes += type === RT_MULRK || type === RT_NUMBER || type === RT_RK || type === RT_FORMULA
+                ? cells * OPEN_BYTES_PER_NUMBER
+                : cells * OPEN_BYTES_PER_OTHER_CELL + (type === RT_LABEL || type === RT_STRING ? length : 0);
+        }
+        let rows = 0;
+        for (let row = 0; row < Math.min(row_count, MAX_XLS_ROWS); row++) rows += populated[row];
+        bytes += rows * col_count * OPEN_BYTES_PER_SLOT;
+    }
+    return bytes;
 }
 
 export function parse_xls(buffer: Buffer): ParseResult {
@@ -1504,8 +1571,18 @@ export function parse_xls(buffer: Buffer): ParseResult {
  * directly, eliminating the transient 2x representation peak (Task A7) — the same
  * seam the .xlsx parser exposes.
  */
-export function parse_xls_streaming(buffer: Buffer): StreamingWorkbook {
+export function parse_xls_streaming(
+    buffer: Buffer,
+    options: { maxOpenBytes?: number } = {},
+): StreamingWorkbook {
     const wb = open_workbook(buffer);
+    if (options.maxOpenBytes !== undefined) {
+        // Before any sheet is read: asked about, the user may not open it.
+        const estimated = estimated_open_bytes(wb);
+        if (estimated > options.maxOpenBytes) {
+            throw new FileSizeLimitExceededError(buffer.length, options.maxOpenBytes, estimated);
+        }
+    }
 
     const sheets: StreamingSheet[] = [];
     const workings: PackedSheetWorking[] = [];

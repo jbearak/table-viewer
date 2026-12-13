@@ -1,0 +1,118 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as vscode from 'vscode';
+import { attach_viewer, profile_for } from '../viewer-controller';
+import { parse_xls_streaming } from '../parse-xls';
+import { FileSizeLimitExceededError } from '../spreadsheet-safety';
+import type { HostMessage } from '../types';
+import { with_in_memory_authority_transactions } from '../state-authority';
+import { versioned_state_store } from './helpers/versioned-state-store';
+import { biff8_workbook, dense_mulrk_workbook, dimension, number_cell } from './helpers/biff8-workbook';
+import { fake_viewer_host } from './mocks/host-ports';
+import * as vscode_mock from './mocks/vscode';
+
+const MIB = 1024 * 1024;
+
+// 400 rows of 255 numbers: a 0.6 MB file whose 102,000 cells take far more
+// than 1 MiB to open.
+const DENSE = dense_mulrk_workbook(400, 255);
+const SMALL = biff8_workbook([], [{ name: 'Sheet1', records: [dimension(1, 1), number_cell(0, 0, 1)] }]);
+
+function open_xls(path: string, bytes: Buffer) {
+    vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime: 1 }));
+    vscode_mock.__setReadFileImplementation(async () => new Uint8Array(bytes));
+    const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
+    const controller = attach_viewer(
+        panel as unknown as Parameters<typeof attach_viewer>[0],
+        vscode_mock.Uri.file(path) as unknown as vscode.Uri,
+        with_in_memory_authority_transactions(versioned_state_store().store),
+        profile_for(path, fake_viewer_host.config),
+        fake_viewer_host,
+        { requestClose: () => panel.dispose() },
+    );
+    panel.onDidDispose(() => controller.dispose());
+    return panel;
+}
+
+function initial_row_counts(panel: { __messages: unknown[] }): number[] {
+    return (panel.__messages as HostMessage[]).flatMap((message) =>
+        message.type === 'workbookSnapshot' && message.snapshot.presentation === 'initial'
+            ? [message.snapshot.meta.sheets[0].rowCount]
+            : []);
+}
+
+beforeEach(() => {
+    for (const panel of vscode_mock.__getPanels()) panel.dispose();
+    vi.restoreAllMocks();
+    vscode_mock.__reset();
+});
+
+describe('an .xls whose cells pass the file-size limit in memory', () => {
+    it('is estimated from its records, before any cell is read', () => {
+        expect(DENSE.byteLength).toBeLessThan(MIB);
+        let refused: unknown;
+        try {
+            parse_xls_streaming(DENSE, { maxOpenBytes: MIB });
+        } catch (error) {
+            refused = error;
+        }
+        expect(refused).toBeInstanceOf(FileSizeLimitExceededError);
+        const { actualBytes, limitBytes, estimatedOpenBytes } = refused as FileSizeLimitExceededError;
+        expect({ actualBytes, limitBytes }).toEqual({ actualBytes: DENSE.byteLength, limitBytes: MIB });
+        // 102,000 numbers at 104 bytes and as many store slots at 12, plus the stream.
+        expect(estimatedOpenBytes).toBeGreaterThan(102_000 * 116);
+        expect(estimatedOpenBytes).toBeLessThan(102_000 * 116 + DENSE.byteLength);
+        expect(parse_xls_streaming(DENSE).sheets[0].rowCount).toBe(400);
+        expect(parse_xls_streaming(SMALL, { maxOpenBytes: MIB }).sheets[0].rowCount).toBe(1);
+    });
+
+    it('asks with the large-file prompt, once, and opens when the user confirms', async () => {
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+            .mockResolvedValue('Open Anyway' as never);
+        const panel = open_xls('/tmp/dense-confirmed.xls', DENSE);
+
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([400]));
+
+        expect(warning).toHaveBeenCalledOnce();
+        expect(warning).toHaveBeenCalledWith(
+            'This file exceeds the configured file-size threshold.',
+            expect.objectContaining({
+                modal: true,
+                detail: expect.stringMatching(
+                    /^The file is 0\.\d MiB, but opening it takes about \d+(\.\d)? MiB of memory\. Table Viewer is configured to ask before opening files larger than 1 MiB\./,
+                ),
+            }),
+            'Open Anyway',
+            'Change Limit',
+        );
+    });
+
+    it('closes without opening when the user cancels', async () => {
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+            .mockResolvedValue(undefined as never);
+        const panel = open_xls('/tmp/dense-cancelled.xls', DENSE);
+
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(panel.__disposeCount).toBe(1));
+
+        expect(warning).toHaveBeenCalledOnce();
+        expect(initial_row_counts(panel)).toEqual([]);
+    });
+
+    it('opens without asking when its cells fit, or the limit is the default', async () => {
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage');
+        const small = open_xls('/tmp/small.xls', SMALL);
+        await small.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(initial_row_counts(small)).toEqual([1]));
+
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 256);
+        const dense = open_xls('/tmp/dense-default.xls', DENSE);
+        await dense.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(initial_row_counts(dense)).toEqual([400]));
+
+        expect(warning).not.toHaveBeenCalled();
+    });
+});
