@@ -3,7 +3,7 @@ import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { MAX_ROW_TEXT_BYTES, RowTextWeights, rendered_cell_weight } from '../data-source/row-text-weight';
 import { ViewerPanelCore } from '../panel-core';
-import { snapshot_meta } from '../viewer-snapshot';
+import { snapshot_configuration, snapshot_meta, type WorkbookSnapshotCompare } from '../viewer-snapshot';
 import { build_csv_source } from '../viewer-controller';
 import { RowLoader } from '../webview/row-loader';
 
@@ -97,7 +97,7 @@ describe('row text weight', () => {
         } finally {
             source.close();
         }
-        const long = await build_source_from_buffer(shared(3, 2, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
+        const long = await build_source_from_buffer(shared(3, 8, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
         try {
             // The source keeps full names for Compare and append checks;
             // the snapshot the webview gets carries them cut.
@@ -106,6 +106,18 @@ describe('row text weight', () => {
             const sent = snapshot_meta(long.meta()).sheets[0];
             expect(sent.columnNames?.[0]).toHaveLength(1_024);
             expect(sent.columnHeaderEditTexts?.[0]).toHaveLength(1_024);
+            // One long header in an ordinary sheet is left whole.
+            const one = await build_source_from_buffer(shared(3, 2, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
+            expect(snapshot_meta(one.meta())).toBe(one.meta());
+            one.close();
+            // Delimited headers are file text and are never cut.
+            const csv = await build_csv_source(Buffer.from(`${Array.from({ length: 10 }, () => 'n'.repeat(40_000)).join(',')}\n1\n`), 'h.csv');
+            expect(snapshot_meta(csv.meta())).toBe(csv.meta());
+            csv.close();
+            const compare = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: [
+                Array.from({ length: 10 }, (_, col) => ({ col, base: 'b'.repeat(40_000) })),
+            ] } as unknown as WorkbookSnapshotCompare };
+            expect(snapshot_configuration(compare).gitCompare?.changedColumnNames[0][0].base).toHaveLength(1_024);
         } finally {
             long.close();
         }

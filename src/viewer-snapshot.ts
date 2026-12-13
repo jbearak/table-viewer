@@ -507,7 +507,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
             input.core.meta,
             authority.physicalDigest ?? null,
         ),
-        configuration: input.configuration,
+        configuration: snapshot_configuration(input.configuration),
         capabilities: input.capabilities,
         truncationMessage: input.diagnostics.truncationMessage,
         ...(input.commandResult === undefined
@@ -659,31 +659,60 @@ export function normalize_workbook_snapshot_state(
     };
 }
 
-/** Header texts travel in every snapshot, so a long one is cut for the
- * webview: as a name it is still recognisable, and a rename based on a cut
- * text fails the base check on Save rather than changing anything. The
- * host keeps the full names for Compare and append checks. */
+/** Promoted Excel headers travel in every snapshot, and shared strings let a
+ * small workbook repeat a long one in every column. When a sheet's header
+ * texts add up to more than this, each is cut for the webview: as a name it
+ * is still recognisable, and a rename based on a cut text fails the base
+ * check on Save rather than changing anything. The host keeps the full
+ * names for Compare and append checks. Delimited headers are file text and
+ * are never cut. */
+const MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS = 256 * 1024;
 const MAX_SNAPSHOT_HEADER_CHARACTERS = 1_024;
 
-function cut_header_texts(texts: string[] | undefined): string[] | undefined {
-    if (texts === undefined || !texts.some((text) => text.length > MAX_SNAPSHOT_HEADER_CHARACTERS)) return texts;
-    return texts.map((text) => (
-        text.length > MAX_SNAPSHOT_HEADER_CHARACTERS ? text.slice(0, MAX_SNAPSHOT_HEADER_CHARACTERS) : text
-    ));
+function cut_text(text: string): string {
+    return text.length > MAX_SNAPSHOT_HEADER_CHARACTERS ? text.slice(0, MAX_SNAPSHOT_HEADER_CHARACTERS) : text;
+}
+
+function total_length(texts: readonly string[] | undefined): number {
+    let total = 0;
+    for (const text of texts ?? []) total += text.length;
+    return total;
 }
 
 export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
     let changed = false;
     const sheets = meta.sheets.map((sheet) => {
-        const names = cut_header_texts(sheet.columnNames);
-        const edit_texts = cut_header_texts(sheet.columnHeaderEditTexts);
-        if (names === sheet.columnNames && edit_texts === sheet.columnHeaderEditTexts) return sheet;
+        if (sheet.excelFirstRowHeader === undefined) return sheet;
+        if (total_length(sheet.columnNames) + total_length(sheet.columnHeaderEditTexts)
+            <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) return sheet;
         changed = true;
         return {
             ...sheet,
-            ...(names === undefined ? {} : { columnNames: names }),
-            ...(edit_texts === undefined ? {} : { columnHeaderEditTexts: edit_texts }),
+            ...(sheet.columnNames === undefined ? {} : { columnNames: sheet.columnNames.map(cut_text) }),
+            ...(sheet.columnHeaderEditTexts === undefined
+                ? {}
+                : { columnHeaderEditTexts: sheet.columnHeaderEditTexts.map(cut_text) }),
         };
     });
     return changed ? { ...meta, sheets } : meta;
+}
+
+/** Compare's changed headers carry the original's text: cut the same way. */
+export function snapshot_configuration<C extends { readonly gitCompare?: WorkbookSnapshotCompare }>(configuration: C): C {
+    const compare = configuration.gitCompare;
+    if (compare === undefined) return configuration;
+    const total = compare.changedColumnNames.reduce(
+        (sum, sheet) => sum + sheet.reduce((inner, change) => inner + change.base.length, 0),
+        0,
+    );
+    if (total <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) return configuration;
+    return {
+        ...configuration,
+        gitCompare: {
+            ...compare,
+            changedColumnNames: compare.changedColumnNames.map((sheet) => sheet.map((change) => (
+                { ...change, base: cut_text(change.base) }
+            ))),
+        },
+    };
 }
