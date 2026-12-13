@@ -103,7 +103,7 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
 
         expect(warning).toHaveBeenCalledOnce();
         expect(warning).toHaveBeenCalledWith(
-            'This file exceeds the configured file-size threshold.',
+            'This file exceeds the configured threshold for file size or estimated memory.',
             expect.objectContaining({
                 modal: true,
                 detail: expect.stringMatching(

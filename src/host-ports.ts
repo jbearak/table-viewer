@@ -130,6 +130,15 @@ export interface FileSizeLimitDialogDetails {
     readonly limitBytes: number;
     /** What opening it would hold in memory, when that is what passes the limit. */
     readonly estimatedOpenBytes?: number;
+    /** The limit applies to its estimated memory as well as its size (.xls). */
+    readonly measuresMemory?: boolean;
+}
+
+/** The dialog's headline. */
+export function file_size_limit_dialog_message({ measuresMemory }: FileSizeLimitDialogDetails): string {
+    return measuresMemory
+        ? 'This file exceeds the configured threshold for file size or estimated memory.'
+        : 'This file exceeds the configured file-size threshold.';
 }
 
 export function file_size_limit_dialog_detail(

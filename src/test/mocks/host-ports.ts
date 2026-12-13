@@ -10,6 +10,7 @@
  */
 import {
     file_size_limit_dialog_detail,
+    file_size_limit_dialog_message,
     type ConfigPort,
     type FileSizeLimitDialogChoice,
     type FileSystemPort,
@@ -45,7 +46,7 @@ export const fake_host_ui_port: HostUiPort = {
     },
     async show_file_size_limit_dialog(details): Promise<FileSizeLimitDialogChoice> {
         const choice = await vscode_mock.window.showWarningMessage(
-            'This file exceeds the configured file-size threshold.',
+            file_size_limit_dialog_message(details),
             { modal: true, detail: file_size_limit_dialog_detail(details) },
             'Open Anyway',
             'Change Limit',

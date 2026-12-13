@@ -9489,6 +9489,7 @@ export function attach_viewer(
                 ...(error.estimatedOpenBytes === undefined
                     ? {}
                     : { estimatedOpenBytes: error.estimatedOpenBytes }),
+                ...(file_format.id === 'xls' ? { measuresMemory: true } : {}),
             });
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
             if (choice === 'openAnyway') {
