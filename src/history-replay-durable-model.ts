@@ -146,6 +146,7 @@ export function entry_from_wire_overlay(
         link.kind === 'present' ? link.base : undefined,
         dimension.kind === 'present' ? {
             baseFormula: base.formula,
+            baseKind: base.kind,
             writeValue: dimension.writeValue,
             retainValue: dimension.retainValue,
             formattingKnown: dimension.formattingKnown,

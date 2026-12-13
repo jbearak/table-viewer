@@ -42,6 +42,7 @@ import {
     type CsvCellSaveRejection,
     type CsvDirtyMap,
     type CsvObservedFileBase,
+    type StoredCellKind,
 } from './types';
 
 export type BaseValidationOutcome =
@@ -109,6 +110,16 @@ export function validate_dirty_bases(
      * letting the save overwrite a link nobody checked.
      */
     read_link?: (source_row: number, col: number) => CellHyperlink | null | undefined,
+    /**
+     * How the file stores the cell now (`StoredCellKind`), or undefined for a
+     * cell with nothing stored. Consulted only for an entry whose expected
+     * side records a kind (a cell history restored over a value a save
+     * wrote): the number 42 and the text "42" read alike, so another
+     * program's change between them is a conflict text cannot see. A
+     * reader answering undefined for such a cell conflicts it; without a
+     * reader, text alone decides, as it did before kinds were recorded.
+     */
+    read_kind?: (source_row: number, col: number) => StoredCellKind | undefined,
 ): BaseValidationOutcome {
     const removed_keys: string[] = [];
     const conflicted_keys: string[] = [];
@@ -172,6 +183,9 @@ export function validate_dirty_bases(
                 changed = true;
             }
         }
+        const kind_checked = read_kind !== undefined && expected.kind !== undefined;
+        const current_kind = kind_checked ? read_kind(source_row, col) : undefined;
+        if (!changed && kind_checked && current_kind !== expected.kind) changed = true;
         if (!changed) continue;
         conflicted_keys.push(key);
         // A missing link reader cannot establish a safe next compare-and-set
@@ -184,6 +198,7 @@ export function validate_dirty_bases(
             current_rich,
             entry.link !== undefined ? current_link : undefined,
             read_rich && !current_rich && is_xlsx_formula_text(current) ? true : undefined,
+            current_kind,
         );
     }
 

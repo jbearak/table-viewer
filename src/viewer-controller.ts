@@ -64,6 +64,7 @@ import {
     capture_xlsx_append_row_format,
     write_xlsx_workbook_cell_edits,
     xlsx_append_style_dependency_fingerprint,
+    xlsx_stored_cell_kinds,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
@@ -195,6 +196,9 @@ import {
     type CsvDirtyEntry,
     type ExcelHeaderChange,
     dirty_entries_equal,
+    dirty_entry_observed_base,
+    is_stored_cell_kind,
+    type StoredCellKind,
     dirty_entry_link_changed,
     dirty_entry_writes_value,
     is_wire_save_correlation,
@@ -7955,6 +7959,56 @@ export function attach_viewer(
         return { revision: snapshot.revision, state: rest };
     }
 
+    /**
+     * How the file stores each cell whose expected base records a kind, per
+     * worksheet of `worksheets` (undefined where none does). Undefined
+     * overall when no base records one, which is every save but one that
+     * replays a cell history over a value a save wrote; such a save reads the
+     * file once more. A read that fails leaves the kinds unknown, and the
+     * entries that needed them conflict. Synchronous when nothing is read,
+     * so every other save keeps its timing.
+     */
+    function stored_kinds_of_kinded_bases(
+        worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
+    ): Promise<readonly (ReadonlyMap<string, StoredCellKind> | undefined)[]> | undefined {
+        if (file_format.id !== 'xlsx') return undefined;
+        const wanted = worksheets.map((worksheet) => Object.entries(worksheet.dirtyEdits).flatMap(
+            ([key, entry]) => {
+                if (dirty_entry_observed_base(entry).kind === undefined) return [];
+                const coordinates = parse_cell_key(key);
+                return coordinates === undefined
+                    ? []
+                    : [[coordinates.sourceRow, coordinates.sourceColumn] as const];
+            },
+        ));
+        if (wanted.every((keys) => keys.length === 0)) return undefined;
+        return read_stored_kinds(worksheets, wanted);
+    }
+
+    async function read_stored_kinds(
+        worksheets: readonly { readonly sheetIndex: number }[],
+        wanted: readonly (readonly (readonly [number, number])[])[],
+    ): Promise<readonly (ReadonlyMap<string, StoredCellKind> | undefined)[]> {
+        let raw: Uint8Array;
+        try {
+            raw = await host.fs.read_file(uri);
+        } catch {
+            return worksheets.map(() => new Map());
+        }
+        return worksheets.map((worksheet, index) => {
+            if (wanted[index].length === 0) return undefined;
+            try {
+                const kinds = new Map<string, StoredCellKind>();
+                for (const [key, kind] of xlsx_stored_cell_kinds(raw, worksheet.sheetIndex, wanted[index])) {
+                    if (is_stored_cell_kind(kind)) kinds.set(key, kind);
+                }
+                return kinds;
+            } catch {
+                return new Map();
+            }
+        });
+    }
+
     function validate_restored_pending_edits(
         src: DataSource,
         pending_edits: SheetPendingEditCells,
@@ -13366,9 +13420,15 @@ export function attach_viewer(
         // path and leave the save lifecycle stuck in flight.
         let rejection: CsvSaveRejection | undefined;
         const sheet_metas = src.meta().sheets;
+        const reading_kinds = stored_kinds_of_kinded_bases(identity.worksheets);
+        const stored_kinds = reading_kinds === undefined ? undefined : await reading_kinds;
+        // That read is the only wait before this save claims the operation
+        // slot, so the guard the handler opened with is asked again.
+        if (reading_kinds !== undefined && (active_save_operation || disposed)) return;
         for (let index = 0; index < identity.worksheets.length; index += 1) {
             const worksheet = identity.worksheets[index];
             const sheet_meta = sheet_metas[worksheet.sheetIndex];
+            const kinds = stored_kinds?.[index];
             const validation = sheet_meta
                 ? validate_dirty_bases(
                     worksheet.dirtyEdits,
@@ -13380,6 +13440,9 @@ export function attach_viewer(
                     plan.observed_links
                         ? (source_row, col) => plan.observed_links?.[index]?.get(`${source_row}:${col}`)
                         : undefined,
+                    // Kinds the file could not be read for fail closed: an
+                    // entry that needed one conflicts.
+                    kinds === undefined ? undefined : (source_row, col) => kinds.get(`${source_row}:${col}`),
                 )
                 : {
                     type: 'conflicts' as const,

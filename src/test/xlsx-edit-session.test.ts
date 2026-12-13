@@ -10,6 +10,7 @@ import { versioned_state_store } from './helpers/versioned-state-store';
 import CFB from 'cfb';
 import {
     decode_stored_per_file_state,
+    dirty_entry_with_observed_file_base,
     own_wire_pending_changes,
     pending_changes_for_sheet,
     worksheet_identity_key,
@@ -8479,6 +8480,155 @@ describe('xlsx edit sessions', () => {
         const kept = Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
         expect(kept).toContain('Alicia');
         expect(kept.slice(kept.lastIndexOf('<row '))).toContain(replacement);
+    });
+
+    describe('Undo of a typed cell on a saved appended row', () => {
+        /**
+         * Append a row with 42 typed in A4, Save, let `rewrite` change the
+         * stored row, then Undo the typing through the real replay path and
+         * Save that Undo. Returns the Save's result and the bytes it left.
+         */
+        async function undo_saved_typing(rewrite: (row_xml: string) => string) {
+            const { create_history_store } = await import('../webview/history-store');
+            const { build_prepare_request, build_commit_request } = await import(
+                '../webview/history-replay-request-model'
+            );
+            const { read_state_from_prepared_replay } = await import('../webview/history-replay-wire-model');
+            const { plan_history_replay } = await import('../webview/history-replay-model');
+            const panel = await open_ready_xlsx(file_path, versioned_state_store({}));
+            const opened = latest_snapshot(panel).sourceGeneration;
+            const assignment = await save_appended_row(panel, 'typed', '42');
+            await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened);
+            const people = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+            const sheet_part = '/xl/worksheets/sheet1.xml';
+            const zip = ZipPackage.open(bytes);
+            const xml = Buffer.from(zip.read(sheet_part)!).toString('utf8');
+            const start = xml.lastIndexOf('<row ');
+            const end = xml.indexOf('</sheetData>');
+            const changed = xml.slice(0, start) + rewrite(xml.slice(start, end)) + xml.slice(end);
+            zip.replace(sheet_part, Buffer.from(changed, 'utf8'));
+            const before_change = latest_snapshot(panel).sourceGeneration;
+            bytes = zip.write();
+            await vscode_mock.__getActiveWatchers()[0].__fireChange();
+            await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before_change);
+
+            // The two gestures the renderer recorded, rekeyed by the receipt.
+            const history = create_history_store();
+            const blank = { id: assignment.pendingRowId, cells: {}, formatTemplateId: 'format', createdOrder: 1 };
+            const filled = { ...blank, cells: { 0: { value: '42', valueEditOrder: 1 } } };
+            for (const [label, before, after] of [['Append row', null, blank], ['Edit cell', blank, filled]] as const) {
+                history.stage_record({
+                    label,
+                    changes: [{
+                        kind: 'rowAppend',
+                        delta: {
+                            worksheet: people,
+                            pendingRowId: blank.id,
+                            before,
+                            after,
+                            beforeIndex: before === null ? null : 0,
+                            afterIndex: 0,
+                            formatTemplates: [{ id: 'format', format: assignment.savedRow!.format }],
+                        },
+                    }],
+                } as never)!.commit();
+            }
+            history.rekey_saved_rows([{ ...assignment, worksheet: people } as never]);
+            const top = history.snapshot().undoStack.at(-1)!;
+            const session = await request_edit_session_when_available(panel, 'undo-typing');
+            const request = build_prepare_request(top, 'undo', {
+                read_overlay: () => ({ kind: 'absent' }),
+                next_id: (prefix: string) => `${prefix}-typing`,
+            } as never)!;
+            await panel.__receive({ type: 'prepareHistoryReplay', request });
+            const prepared_reply = () => panel.__messages.find((message) => (
+                (message as { type?: string }).type === 'historyReplayPrepared'
+                || (message as { type?: string }).type === 'historyReplayPrepareRefused'
+            )) as { type: string; prepared?: never } | undefined;
+            await wait_for_observable(() => prepared_reply() !== undefined);
+            const prepared = prepared_reply()!.prepared!;
+            const plan = plan_history_replay(top.action, 'undo', read_state_from_prepared_replay(prepared));
+            if (plan.kind !== 'plan') throw new Error(`Undo refused: ${plan.reason}`);
+            const commit = build_commit_request(prepared, plan, 'mutation-typing', 0)!;
+            await panel.__receive({ type: 'commitHistoryReplay', request: commit });
+            const committed = () => panel.__messages.find((message) => (
+                (message as { type?: string }).type === 'historyReplayCommitted'
+                || (message as { type?: string }).type === 'historyReplayCommitRefused'
+            )) as { type: string } | undefined;
+            await wait_for_observable(() => committed() !== undefined);
+            expect(committed()!.type).toBe('historyReplayCommitted');
+            const entry = commit.cells[0].entry as { value: string };
+            const save = async (id: string, dirty: Record<string, unknown>) => {
+                await panel.__receive({
+                    type: 'saveCsv',
+                    operation: workbook_request(session, id, save_worksheet({
+                        edits: { '3:0': entry.value },
+                        dirtyEdits: { '3:0': dirty },
+                    })),
+                });
+                await wait_for_observable(() => save_results(panel).some(
+                    (result) => result.lifecycle.operation.saveRequestId === id,
+                ));
+                return save_results(panel).find((result) => result.lifecycle.operation.saveRequestId === id)!;
+            };
+            const tail = () => {
+                const sheet = Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
+                return sheet.slice(sheet.lastIndexOf('<row '), sheet.indexOf('</sheetData>'));
+            };
+            return { entry, save, tail };
+        }
+
+        it('keeps a value another program re-stored as text with the same digits', async () => {
+            const { entry, save, tail } = await undo_saved_typing(
+                (row) => row.replace('><v>42</v></c>', ' t="inlineStr"><is><t>42</t></is></c>'),
+            );
+            // History knows the save stored a number there.
+            expect(entry).toMatchObject({ value: '', base: '42', baseKind: 'n' });
+            const restored = tail();
+            const refused = await save('undo-typing-save', entry);
+            expect(refused).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', keys: ['3:0'] },
+            });
+            expect(tail()).toBe(restored);
+            expect(tail()).toContain('<is><t>42</t></is>');
+            // The conflict names what the file holds now, so a Save the user
+            // makes after seeing it is not refused again.
+            const observed = (refused as unknown as {
+                rejection: { observedBases: Record<string, unknown> };
+            }).rejection.observedBases['3:0'];
+            expect(observed).toEqual({ value: '42', kind: 't' });
+            // Adopted by the renderer, it marks the cell conflicted (an
+            // `observedBase` is what `conflicted_keys` collects) even though
+            // the text did not change.
+            const adopted = dirty_entry_with_observed_file_base(entry as never, observed as never);
+            expect(adopted.observedBase).toEqual({ value: '42', kind: 't' });
+            const confirmed = await save('undo-typing-confirmed', adopted as never);
+            expect(confirmed.success).toBe(true);
+            expect(tail()).not.toContain('<is><t>42</t></is>');
+        });
+
+        it('still saves the Undo when another program only re-stored the same number', async () => {
+            const { entry, save, tail } = await undo_saved_typing(
+                (row) => row.replace('><v>42</v></c>', '><v>42.0</v></c>'),
+            );
+            expect((await save('undo-typing-save', entry)).success).toBe(true);
+            expect(tail()).not.toContain('<v>42');
+        });
+
+        it('still refuses the Undo when another program changed the digits', async () => {
+            const { entry, save, tail } = await undo_saved_typing(
+                (row) => row.replace('><v>42</v></c>', ' t="inlineStr"><is><t>73</t></is></c>'),
+            );
+            // As before: the prepared file side already names 73, so the
+            // Undo lands as a visible conflict over it.
+            expect(entry).toMatchObject({ value: '', base: '42', observedBase: { value: '73' } });
+            const without_observation = { ...entry } as Record<string, unknown>;
+            delete without_observation.observedBase;
+            const refused = await save('undo-typing-save', without_observation);
+            expect(refused).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: ['3:0'] } });
+            expect(tail()).toContain('<t>73</t>');
+        });
     });
 
     it('checks a saved row an older version recorded by what Save wrote its values as', async () => {

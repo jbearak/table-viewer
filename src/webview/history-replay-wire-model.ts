@@ -31,6 +31,7 @@ import {
     absent_overlay,
     combined_overlay,
     history_value,
+    history_value_with_kind,
     hyperlink_only_overlay,
     overlay_states_equal,
     value_only_overlay,
@@ -44,11 +45,11 @@ import {
 } from './history-replay-model';
 
 function wire_history_value(value: HistoryValue): WireHistoryValue {
-    return history_value(value.text, value.runs, value.formula);
+    return history_value_with_kind(history_value(value.text, value.runs, value.formula), value.kind);
 }
 
 function history_value_from_wire(value: WireHistoryValue): HistoryValue {
-    return history_value(value.text, value.runs, value.formula);
+    return history_value_with_kind(history_value(value.text, value.runs, value.formula), value.kind);
 }
 
 /** `CellOverlayState` as the wire carries it. */
