@@ -24122,6 +24122,87 @@ describe('known stored kinds at App boundaries', () => {
         expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
     });
 
+    it('keeps a remembered kind through its own append Save and the refresh after it', async () => {
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        await save_with({
+            appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 5, savedFingerprint: 'x' }],
+        });
+        await dispatch_host_message(refresh_snapshot_message(
+            { ...meta, sheets: [{ ...meta.sheets[0], rowCount: 6, sourceRowCount: 6 }] },
+            {
+                reason: 'save',
+                capabilities: { ...capabilities, csvEditSessionId: SESSION },
+                state: { pendingEdits: [] },
+            },
+        ));
+        expect(store().known_file_side('3:1')).toEqual({ value: '42', kind: 'n' });
+    });
+
+    it('gives an entry a merge of the host\'s newer pending changes brings back the remembered kind', async () => {
+        const meta = make_meta(['People'], false);
+        const capabilities = { csvEditable: true, csvEditingSupported: true, csvEditSessionId: 'merge-session' };
+        const basis = {
+            sourceRowCount: 3,
+            provisionalStartRow: 3,
+            provisionalRowCount: 1,
+            columnCount: 3,
+            schemaFingerprint: transform_schema_for_sheet(meta.sheets[0]),
+        };
+        const slot = (value: string, cells: Record<string, { value: string; base: string; baseKind?: 'n' }>) => ({
+            sheetName: 'People',
+            cells,
+            formatTemplates: [{ id: 'plain', format: { kind: 'none' as const } }],
+            appendedRows: [{
+                id: 'pending-row',
+                cells: { 0: { value, valueEditOrder: 1 } },
+                formatTemplateId: 'plain',
+                createdOrder: 1,
+            }],
+            tailRemovals: [],
+            appendBasis: basis,
+            conflicts: [],
+        });
+        await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true },
+        }));
+        await request_edit_session();
+        await dispatch_host_message({
+            type: 'editSessionResult',
+            granted: true,
+            editSessionId: 'merge-session',
+            sheetIndex: 0,
+            pendingChanges: { sheetIndex: 0, ...slot('before', { '1:0': RECEIPT_ENTRY }) },
+        });
+        const pending_store = props().pending_row_store!;
+        const cell_store = store();
+        await act(async () => { cell_store.remove('merge-session', '1:0'); });
+        expect(cell_store.known_file_side('1:0')).toEqual({ value: '42', kind: 'n' });
+        await act(async () => {
+            expect(pending_store.set_cell(
+                'merge-session',
+                'pending-row',
+                0,
+                { value: 'published-local', valueEditOrder: 2 },
+            )).toBe(true);
+        });
+        const { pending_changes_durability } = await import('../webview/host-bridge');
+        pending_changes_durability.publish('merge-session', {
+            sheetIndex: 0,
+            sheetName: 'People',
+            cells: {},
+            ...pending_store.snapshot(),
+        }, 1, true);
+        const stages = vi.spyOn(cell_store, 'stage_writes');
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            capabilities,
+            state: { pendingEdits: [slot('published-local', { '1:0': { value: '81', base: '42' } })] },
+        }));
+        // Reached through the merge: the cell store took the host's cells.
+        expect(stages).toHaveBeenCalled();
+        expect(cell_store.get('1:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+    });
+
     it('forgets a remembered kind after a Save that moved cells (.xlsx cut)', async () => {
         await remembering({
             '0:0': { value: '', base: '5', valueEditOrder: 1 },

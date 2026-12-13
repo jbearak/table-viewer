@@ -253,7 +253,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
     async function undo_saved_typing(
         before_undo?: (panel: Panel) => Promise<void>,
         /** A session of the same window whose store this one keeps, as App does. */
-        previous?: { readonly session: Session; readonly receipt: boolean; readonly reshape: boolean },
+        previous?: { readonly session: Session; readonly receipt: boolean },
     ): Promise<Session> {
         const panel = previous?.session.panel ?? await open_ready();
         const prefix = previous === undefined ? 'first' : 'second';
@@ -262,11 +262,10 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         const assignment = receipt.appendedRows[0];
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened.sourceGeneration);
         if (previous !== undefined) {
-            // What App does with the Save's answer and the refresh after it.
-            const registry = previous.session.registry;
-            if (previous.receipt) forget_known_file_sides_of_receipt_rows(registry, opened.meta.sheets, receipt);
-            if (previous.reshape) {
-                forget_known_file_sides_of_reshaped_sheets(registry, opened.meta.sheets, latest_snapshot(panel).meta.sheets);
+            // What App does with the Save's answer. The refresh after it is
+            // this window's own Save, which App's shape rule leaves alone.
+            if (previous.receipt) {
+                forget_known_file_sides_of_receipt_rows(previous.session.registry, opened.meta.sheets, receipt);
             }
         }
         await before_undo?.(panel);
@@ -667,7 +666,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             // another program stores it as text, and the typing is undone.
             const current = await undo_saved_typing(
                 (panel) => rewrite_a4(panel, NUMBER_42, TEXT_42),
-                { session: old, receipt, reshape },
+                { session: old, receipt },
             );
             expect(current.store.get('3:0')).toMatchObject({ value: '', base: '42', baseKind: 'n' });
             expect(current.store.get('3:0')!.observedBase).toBeUndefined();

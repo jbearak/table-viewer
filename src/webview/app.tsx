@@ -6055,11 +6055,16 @@ export function App(): React.JSX.Element {
                             reconciliation.locallyRetainedStructuralIndices;
                         // A sheet whose source changed shape may have
                         // renumbered the cells its known stored kinds name.
-                        forget_known_file_sides_of_reshaped_sheets(
-                            edit_session_registry_ref.current!,
-                            previous_sheets,
-                            next_sheets,
-                        );
+                        // Not this window's own Save: its receipt says which
+                        // rows it gave new content, and a structural or
+                        // cut Save forgets every sheet's.
+                        if (snapshot.reason !== 'save') {
+                            forget_known_file_sides_of_reshaped_sheets(
+                                edit_session_registry_ref.current!,
+                                previous_sheets,
+                                next_sheets,
+                            );
+                        }
 
                         // Every refresh changes the host authority revision and can
                         // abort a publication admitted against the preceding one.
