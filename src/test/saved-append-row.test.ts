@@ -7,10 +7,12 @@ import {
     first_changed_saved_row,
     persisted_saved_row_snapshot,
     physical_row_format,
+    saved_row_snapshot_fingerprint,
     saved_row_unchanged,
     source_row_cells_for_fingerprint,
 } from '../saved-append-row';
 import type { DataSource } from '../data-source/interface';
+import { own_saved_appended_row_snapshot } from '../pending-changes';
 
 const enc = new TextEncoder();
 
@@ -20,11 +22,13 @@ function snapshot_of(
     source_row: number,
     xlsx_bytes: Uint8Array | undefined,
 ) {
-    const cells = source_row_cells_for_fingerprint(source, 0, source_row);
+    const { cells, valueKinds } = source_row_cells_for_fingerprint(source, 0, source_row);
     return persisted_saved_row_snapshot(
         { cells },
         physical_row_format(source, 0, source_row, xlsx_bytes),
         cells,
+        // A save reads kinds back only from a workbook.
+        xlsx_bytes === undefined ? undefined : valueKinds,
     );
 }
 
@@ -121,7 +125,7 @@ describe('saved appended rows', () => {
             'table.csv',
         );
         const last = source.meta().sheets[0].sourceRowCount - 1;
-        const cells = source_row_cells_for_fingerprint(source, 0, last);
+        const { cells } = source_row_cells_for_fingerprint(source, 0, last);
         const savedRow = persisted_saved_row_snapshot(
             { cells, viewerRowHeight: 40, highlights: { 0: 'yellow' } as never },
             { kind: 'none' },
@@ -177,6 +181,129 @@ describe('saved appended rows', () => {
         expect(() => first_changed_saved_row(source, 0, saved, broken)).toThrow(/invalid height/);
         expect(first_changed_saved_row(source, 0, changed, broken)).toBe(1);
     });
+    describe('by what each stored cell is', () => {
+        const basic = new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'basic.xlsx')));
+        const SHEET = '/xl/worksheets/sheet1.xml';
+
+        /**
+         * `basic.xlsx` with worksheet row 3 (the last row) holding `cells`, as
+         * another program would store it, plus a rich shared string at index 11.
+         */
+        function with_last_row(cells: string): Uint8Array {
+            const zip = ZipPackage.open(basic);
+            const sheet = Buffer.from(zip.read(SHEET)!).toString('utf8');
+            const row = sheet.replace(/<row r="3" [^>]*>.*?<\/row>/u, `<row r="3" spans="1:4">${cells}</row>`);
+            expect(row).not.toBe(sheet);
+            zip.replace(SHEET, Buffer.from(row, 'utf8'));
+            const sst = Buffer.from(zip.read('/xl/sharedStrings.xml')!).toString('utf8');
+            zip.replace('/xl/sharedStrings.xml', Buffer.from(sst
+                .replace('count="11" uniqueCount="11"', 'count="12" uniqueCount="12"')
+                .replace('</sst>', '<si><r><rPr><b/></rPr><t>Bob</t></r></si></sst>'), 'utf8'));
+            return zip.write();
+        }
+
+        /** Whether the last row of `saved` still verifies once it reads as `now`. */
+        async function verifies(saved: string, now: string): Promise<boolean> {
+            const saved_bytes = with_last_row(saved);
+            const before = await build_source_from_buffer(saved_bytes, 'book.xlsx');
+            const savedRow = snapshot_of(before, 2, saved_bytes);
+            const now_bytes = with_last_row(now);
+            const after = await build_source_from_buffer(now_bytes, 'book.xlsx');
+            return saved_row_unchanged(after, 0, { sourceRow: 2, savedRow }, now_bytes);
+        }
+
+        it('counts a value stored again as another kind with the same text as changed', async () => {
+            const cases: readonly [saved: string, now: string][] = [
+                // A product ID corrected from a number to text.
+                ['<c r="A3"><v>42</v></c>', '<c r="A3" t="inlineStr"><is><t>42</t></is></c>'],
+                ['<c r="A3" t="inlineStr"><is><t>42</t></is></c>', '<c r="A3"><v>42</v></c>'],
+                ['<c r="A3" t="b"><v>1</v></c>', '<c r="A3" t="inlineStr"><is><t>true</t></is></c>'],
+                ['<c r="A3" t="e"><v>#N/A</v></c>', '<c r="A3" t="inlineStr"><is><t>#N/A</t></is></c>'],
+                ['<c r="A3"><f>1+1</f><v>2</v></c>', '<c r="A3" t="inlineStr"><is><t>=1+1</t></is></c>'],
+                ['<c r="A3" s="1"><v>45078</v></c>', '<c r="A3" s="1" t="inlineStr"><is><t>2023-06-01T00:00:00.000Z</t></is></c>'],
+            ];
+            for (const [saved, now] of cases) {
+                expect(await verifies(saved, saved), saved).toBe(true);
+                expect(await verifies(saved, now), `${saved} -> ${now}`).toBe(false);
+            }
+        });
+
+        it('keeps text the same kind however it is stored', async () => {
+            expect(await verifies(
+                '<c r="A3" t="s"><v>5</v></c>',
+                '<c r="A3" t="inlineStr"><is><t>Bob</t></is></c>',
+            )).toBe(true);
+            expect(await verifies(
+                '<c r="A3" t="s"><v>5</v></c>',
+                '<c r="A3" t="str"><v>Bob</v></c>',
+            )).toBe(true);
+            expect(await verifies(
+                '<c r="A3" t="s"><v>11</v></c>',
+                '<c r="A3" t="inlineStr"><is><r><rPr><b/></rPr><t>Bob</t></r></is></c>',
+            )).toBe(true);
+        });
+
+        it('keeps a formula whose cached result alone changed', async () => {
+            // Excel's recalculation and the viewer's later saves rewrite or
+            // drop a cache without changing what the cell is.
+            const saved = '<c r="A3"><f>B3*2</f><v>50</v></c><c r="B3"><v>25</v></c>';
+            for (const now of [
+                '<c r="A3"><f>B3*2</f><v>60</v></c><c r="B3"><v>25</v></c>',
+                '<c r="A3"><f>B3*2</f></c><c r="B3"><v>25</v></c>',
+                '<c r="A3" t="str"><f>B3*2</f><v>fifty</v></c><c r="B3"><v>25</v></c>',
+                '<c r="A3" t="e"><f>B3*2</f><v>#VALUE!</v></c><c r="B3"><v>25</v></c>',
+            ]) {
+                expect(await verifies(saved, now), now).toBe(true);
+            }
+            expect(await verifies(saved, '<c r="A3"><f>B3*3</f><v>50</v></c><c r="B3"><v>25</v></c>'))
+                .toBe(false);
+        });
+
+        it('reads kinds the same way for a row the view does not show', async () => {
+            const saved_bytes = with_last_row('<c r="A3"><v>42</v></c>');
+            const before = await build_source_from_buffer(saved_bytes, 'book.xlsx');
+            const savedRow = snapshot_of(before, 2, saved_bytes);
+            const unprojected = async (bytes: Uint8Array) => Object.assign(
+                Object.create(await build_source_from_buffer(bytes, 'book.xlsx')) as DataSource,
+                { projected_row_index: () => undefined },
+            );
+            expect(saved_row_unchanged(await unprojected(saved_bytes), 0, { sourceRow: 2, savedRow }, saved_bytes))
+                .toBe(true);
+            const text = with_last_row('<c r="A3" t="inlineStr"><is><t>42</t></is></c>');
+            expect(saved_row_unchanged(await unprojected(text), 0, { sourceRow: 2, savedRow }, text))
+                .toBe(false);
+        });
+
+        it('never verifies a workbook row from a receipt without kinds', async () => {
+            // Receipts recorded before kinds can't tell 42 from "42".
+            const source = await build_source_from_buffer(basic, 'book.xlsx');
+            const { valueKinds, ...without_kinds } = snapshot_of(source, 2, basic);
+            expect(valueKinds).toBe('tnbd');
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow: without_kinds }, basic))
+                .toBe(false);
+            // CSV stores no kinds, so its receipts never had any.
+            const csv = await build_source_from_buffer(enc.encode('name,qty\nadded,2\n'), 'table.csv');
+            const csv_last = csv.meta().sheets[0].sourceRowCount - 1;
+            const csv_row = snapshot_of(csv, csv_last, undefined);
+            expect(csv_row.valueKinds).toBeUndefined();
+            expect(saved_row_unchanged(csv, 0, { sourceRow: csv_last, savedRow: csv_row }, undefined))
+                .toBe(true);
+        });
+
+        it('carries kinds through a stored receipt and its fingerprint', async () => {
+            const source = await build_source_from_buffer(basic, 'book.xlsx');
+            const savedRow = snapshot_of(source, 2, basic);
+            const stored = own_saved_appended_row_snapshot(JSON.parse(JSON.stringify(savedRow)));
+            expect(stored.valueKinds).toBe('tnbd');
+            expect(saved_row_snapshot_fingerprint(stored)).toBe(saved_row_snapshot_fingerprint(savedRow));
+            // A receipt whose kinds were stripped no longer matches its fingerprint.
+            const { valueKinds: _, ...stripped } = savedRow;
+            expect(saved_row_snapshot_fingerprint(stripped)).not.toBe(saved_row_snapshot_fingerprint(savedRow));
+            expect(() => own_saved_appended_row_snapshot({ ...savedRow, valueKinds: 'x' }))
+                .toThrow(/value kinds/u);
+        });
+    });
+
     describe('with a note another program added', () => {
         const basic = new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'basic.xlsx')));
 

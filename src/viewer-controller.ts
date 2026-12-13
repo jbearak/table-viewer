@@ -13583,7 +13583,7 @@ export function attach_viewer(
                                 ...physical_format,
                                 viewerRowHeight: inherited_viewer_height,
                             });
-                        const cells = source_row_cells_for_fingerprint(
+                        const physical = source_row_cells_for_fingerprint(
                             persisted_source,
                             assignment.sheetIndex,
                             assignment.sourceRow,
@@ -13591,7 +13591,8 @@ export function attach_viewer(
                         const savedRow = persisted_saved_row_snapshot(
                             assignment.savedRow ?? { cells: assignment.savedCells ?? {} },
                             format,
-                            cells,
+                            physical.cells,
+                            physical.valueKinds,
                         );
                         persisted_append_snapshots.set(assignment.pendingRowId, savedRow);
                         return Object.freeze({

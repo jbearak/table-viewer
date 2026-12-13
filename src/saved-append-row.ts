@@ -5,7 +5,11 @@
 // the rule for what counts as "unchanged" lives here once.
 import { createHash } from 'crypto';
 import { get_raw_cell_text } from './cell-display';
-import { projected_row_for_source, type DataSource } from './data-source/interface';
+import {
+    projected_row_for_source,
+    type DataSource,
+    type RenderedCell,
+} from './data-source/interface';
 import type {
     PendingAppendedRow,
     PendingRowCell,
@@ -93,6 +97,7 @@ export function saved_row_snapshot_fingerprint(
     return content_digest(new TextEncoder().encode(JSON.stringify({
         cells,
         format: canonical_saved_row_format(row.format),
+        ...(row.valueKinds === undefined ? {} : { valueKinds: row.valueKinds }),
         ...(row.viewerRowHeight === undefined ? {} : {
             viewerRowHeight: row.viewerRowHeight,
         }),
@@ -121,6 +126,7 @@ export function persisted_saved_row_snapshot(
     >,
     format: PendingRowFormat,
     physical_cells: Readonly<Record<string, PendingRowCell>>,
+    value_kinds?: string,
 ): SavedAppendedRowSnapshot {
     const cells: Record<string, PendingRowCell> = {};
     const columns = new Set([
@@ -148,6 +154,7 @@ export function persisted_saved_row_snapshot(
     return Object.freeze({
         cells: Object.freeze(cells),
         format,
+        ...(value_kinds === undefined ? {} : { valueKinds: value_kinds }),
         ...(viewer_row_height === undefined ? {} : {
             viewerRowHeight: viewer_row_height,
         }),
@@ -155,11 +162,38 @@ export function persisted_saved_row_snapshot(
     });
 }
 
+/**
+ * What a stored cell is, as one letter of
+ * {@link SavedAppendedRowSnapshot.valueKinds}: text (shared, inline or rich),
+ * number, boolean, date, error, or formula. A formula is a formula whatever
+ * its cached result: the viewer's own later saves and Excel's recalculation
+ * rewrite or drop caches, and neither changes what the cell is.
+ */
+function value_kind(cell: RenderedCell): string {
+    if (cell.formula !== undefined) return 'f';
+    switch (cell.rawType) {
+        case 'number': return 'n';
+        case 'boolean': return 'b';
+        case 'date': return 'd';
+        case 'error': return 'e';
+        case 'string':
+        case 'empty': return 't';
+    }
+    return typeof cell.raw === 'number' ? 'n' : typeof cell.raw === 'boolean' ? 'b' : 't';
+}
+
+/** A worksheet row as a saved-row receipt records and compares it. */
+export interface SavedRowCells {
+    readonly cells: Readonly<Record<string, PendingRowCell>>;
+    /** One {@link value_kind} letter per entry of `cells`, in column order. */
+    readonly valueKinds: string;
+}
+
 export function source_row_cells_for_fingerprint(
     src: DataSource,
     sheet_index: number,
     source_row: number,
-): Readonly<Record<string, PendingRowCell>> {
+): SavedRowCells {
     const projected_row = projected_row_for_source(src, sheet_index, source_row);
     const row = projected_row === undefined
         ? (() => {
@@ -182,6 +216,7 @@ export function source_row_cells_for_fingerprint(
         throw new Error('A saved appended row is no longer available.');
     }
     const cells: Record<string, PendingRowCell> = {};
+    let value_kinds = '';
     for (const [column, cell] of row.entries()) {
         if (cell === null) continue;
         const value = cell.formula ?? get_raw_cell_text(cell.raw);
@@ -191,8 +226,9 @@ export function source_row_cells_for_fingerprint(
             ...(cell.richText === undefined ? {} : { valueRuns: cell.richText }),
             ...(cell.hyperlink == null ? {} : { link: cell.hyperlink }),
         };
+        value_kinds += value_kind(cell);
     }
-    return cells;
+    return { cells, valueKinds: value_kinds };
 }
 
 /**
@@ -259,17 +295,18 @@ function physical_row_reader(
 
 /**
  * Whether the worksheet row at `sourceRow` still holds exactly the cells and
- * physical format that were saved there, and no note. Viewer-only state (row
- * height, highlights) is not compared. `source` and `xlsx_bytes` must describe the
- * same verified file; CSV/TSV pass no bytes. Throws when the row cannot be
- * read at all.
+ * physical format that were saved there, and no note. In a workbook a cell's
+ * kind counts too: a number stored again as text is a change. Viewer-only
+ * state (row height, highlights) is not compared. `source` and `xlsx_bytes`
+ * must describe the same verified file; CSV/TSV pass no bytes. Throws when the
+ * row cannot be read at all.
  */
 export function saved_row_unchanged(
     source: DataSource,
     sheet_index: number,
     saved: {
         readonly sourceRow: number;
-        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>;
+        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format' | 'valueKinds'>;
     },
     xlsx_bytes: Uint8Array | undefined,
 ): boolean {
@@ -285,7 +322,7 @@ export function first_changed_saved_row(
     sheet_index: number,
     saved: readonly {
         readonly sourceRow: number;
-        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>;
+        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format' | 'valueKinds'>;
     }[],
     xlsx_bytes: Uint8Array | undefined,
 ): number {
@@ -304,8 +341,15 @@ export function first_changed_saved_row(
         // saved there. Removing the row would leave the note behind, and the
         // next row written at that position would wear it.
         if (note_rows().has(entry.sourceRow)) return true;
+        const physical = source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow);
+        // A receipt without kinds (recorded before they were) can't tell a
+        // number from the same text, so its row is not known to be unchanged.
+        if (
+            xlsx_bytes !== undefined
+            && entry.savedRow.valueKinds !== physical.valueKinds
+        ) return true;
         return saved_row_physical_fingerprint({
-            cells: source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow),
+            cells: physical.cells,
             format,
         }) !== saved_row_physical_fingerprint(entry.savedRow);
     });

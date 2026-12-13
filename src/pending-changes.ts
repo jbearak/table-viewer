@@ -434,6 +434,14 @@ export interface PendingAppendedRow {
 export interface SavedAppendedRowSnapshot {
     readonly cells: Readonly<Record<string, PendingRowCell>>;
     readonly format: PendingRowFormat;
+    /**
+     * What each stored cell of an XLSX row is, which its text alone does not
+     * say (the number 42 and the text "42" read alike): one letter per cell
+     * in `cells`' physical order, read back from the saved workbook. Absent on
+     * CSV/TSV rows and on receipts recorded before it existed; an XLSX row
+     * without it cannot be verified and is never removed.
+     */
+    readonly valueKinds?: string;
     readonly viewerRowHeight?: number;
     readonly highlights?: Readonly<Record<string, CellHighlightColor>>;
 }
@@ -1117,11 +1125,19 @@ function own_pending_highlights(
     return Object.freeze(highlights);
 }
 
+/** {@link SavedAppendedRowSnapshot.valueKinds}: the letters `saved-append-row.ts` writes. */
+const SAVED_VALUE_KINDS = /^[tnbdef]*$/u;
+
 function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     if (
         !is_plain_record(value)
-        || !has_only_keys(value, ['cells', 'format', 'viewerRowHeight', 'highlights'])
+        || !has_only_keys(value, ['cells', 'format', 'valueKinds', 'viewerRowHeight', 'highlights'])
     ) pending_row_error('contain an invalid saved-row snapshot');
+    if (value.valueKinds !== undefined && !(
+        typeof value.valueKinds === 'string'
+        && value.valueKinds.length <= MAX_SHEET_COLUMNS
+        && SAVED_VALUE_KINDS.test(value.valueKinds)
+    )) pending_row_error('contain invalid saved-row value kinds');
     if (value.viewerRowHeight !== undefined && !(
         typeof value.viewerRowHeight === 'number'
         && Number.isFinite(value.viewerRowHeight)
@@ -1131,6 +1147,7 @@ function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     return Object.freeze({
         cells: own_pending_cells(value.cells),
         format: own_pending_row_format(value.format),
+        ...(value.valueKinds !== undefined ? { valueKinds: value.valueKinds as string } : {}),
         ...(value.viewerRowHeight !== undefined
             ? { viewerRowHeight: value.viewerRowHeight as number }
             : {}),
