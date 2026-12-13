@@ -661,12 +661,6 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * the grid holds.
      */
     readonly onBeforeCut?: () => void;
-    /**
-     * Fork addition: called as a copy or cut event begins, before the
-     * selection is read. Returning false copies nothing: the event's default
-     * is prevented and the clipboard is left as it was.
-     */
-    readonly onBeforeCopy?: (action: "copy" | "cut") => boolean;
     readonly onCopyRowsLimited?: (event: {
         readonly action: "copy" | "cut";
         readonly selected: number;
@@ -677,10 +671,13 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * clipboard. `rows` are the grid rows it reads, as inclusive runs, and
      * `columns` the columns it copies (covered merge cells among them copy
      * blank, as `mergedRanges` says). `copied` is how many rows it reads and `selected` how many the selection
-     * holds, more when `maxCopyRows` clips a copy. Returning false refuses a
-     * cut before `onBeforeCut` runs or it replaces the last clipboard
-     * operation; a copy goes ahead.
-     * Table Viewer refuses a cut, and warns of a copy, with rows not loaded.
+     * holds, more when `maxCopyRows` clips a copy. Returning false refuses the
+     * copy or cut before any cell is read: nothing is written, the event's
+     * default is prevented (the clipboard keeps what it had), and a cut runs
+     * no `onBeforeCut` and does not replace the last clipboard operation.
+     * Synchronous, so it runs while the event's clipboard is writable.
+     * Table Viewer refuses both once the file changed on disk, refuses a cut
+     * with rows not loaded, and warns of a copy with rows not loaded.
      */
     readonly onCopyRows?: (event: {
         readonly action: "copy" | "cut";
@@ -918,7 +915,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         onCopyRowsLimited,
         onCopyRows,
         onBeforeCut,
-        onBeforeCopy,
         onGroupHeaderContextMenu,
         onGroupHeaderRenamed,
         onCellEdited,
@@ -4368,12 +4364,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             };
 
             if (focused && getCellsForSelection !== undefined) {
-                // Fork: the host can refuse the copy before anything is read,
-                // leaving the clipboard as it was.
-                if (onBeforeCopy?.(action) === false) {
-                    e?.preventDefault();
-                    return;
-                }
                 // Fork: a cut of more whole rows than the host allows takes
                 // nothing, and is refused before this operation replaces the
                 // last one, whose payload stays on the clipboard.
@@ -4410,7 +4400,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 } else if (selectedColumns.length > 0) {
                     copied = hostRows(range(rows), [...selectedColumns], rows);
                 }
-                if (copied !== undefined && onCopyRows?.({ action, ...copied }) === false && action === "cut") {
+                if (copied !== undefined && onCopyRows?.({ action, ...copied }) === false) {
                     e?.preventDefault();
                     return;
                 }
@@ -4482,7 +4472,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
             }
         },
-        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut, onBeforeCopy]
+        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut]
     );
 
     useEventListener("copy", onCopy, safeWindow, false, false);

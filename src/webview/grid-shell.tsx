@@ -12403,13 +12403,6 @@ export function GridShell({
         undefined,
         row_bytes,
     ));
-    // Glide's own copy (the host's Edit menu) of rows the host answered
-    // unavailable copies nothing and says why, as the guarded copy does.
-    // Synchronous: the copy event's clipboard is only writable while it runs.
-    const allow_native_copy = useCallback(
-        (): boolean => !report_rows_unavailable(),
-        [report_rows_unavailable],
-    );
     const on_copy_rows_limited = useCallback((event: {
         readonly action: 'copy' | 'cut';
         readonly selected: number;
@@ -12438,6 +12431,10 @@ export function GridShell({
         readonly copied: number;
         readonly selected: number;
     }): boolean => {
+        // First, before anything is read: the host answered rows unavailable
+        // (the file changed on disk), so every row on screen is outdated.
+        // Nothing is copied or cut, and the guarded copy's message says why.
+        if (report_rows_unavailable()) return false;
         const cut = event.action === 'cut';
         let non_resident = false;
         // A withheld Parquet or .dta row reads as a blank stand-in.
@@ -12490,7 +12487,7 @@ export function GridShell({
         return true;
     }, [
         get_source_row, is_row_withheld, merge_index, pending_column_row_target, pending_projection,
-        source_column_for_display, store,
+        report_rows_unavailable, source_column_for_display, store,
     ]);
 
     // Whole visible sheet with a header row (delegates to copy_rect, so the same
@@ -14396,7 +14393,6 @@ export function GridShell({
                 maxCopyRows={native_copy_row_limit}
                 onCopyRowsLimited={on_copy_rows_limited}
                 onCopyRows={on_copy_rows}
-                onBeforeCopy={allow_native_copy}
                 onBeforeCut={restore_saved}
                 gridSelection={grid_selection}
                 onGridSelectionChange={on_grid_selection_change}

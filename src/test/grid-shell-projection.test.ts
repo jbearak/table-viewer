@@ -6035,13 +6035,25 @@ describe('GridShell column projection', () => {
             }]]);
         });
 
-        it('refuses the native copy event and says why', async () => {
+        it.each(['copy', 'cut'] as const)('refuses a native %s and says why, before reading a row', async (action) => {
             await render_grid(props());
-            const before_copy = grid_mock.props!.onBeforeCopy as () => boolean;
-            expect(before_copy()).toBe(true);
+            const on_copy_rows = grid_mock.props!.onCopyRows as (event: {
+                action: 'copy' | 'cut';
+                rows: { start: number; end: number }[];
+                columns: number[];
+                copied: number;
+                selected: number;
+            }) => boolean;
+            const event = { action, rows: [{ start: 0, end: 0 }], columns: [0], copied: 1, selected: 1 };
+            grid_mock.get_row.mockClear();
+            expect(on_copy_rows(event)).toBe(true);
+            // Checked the row it copies.
+            expect(grid_mock.get_row).toHaveBeenCalled();
             expect(file_changed_warnings()).toEqual([]);
             grid_mock.rows_unavailable = true;
-            expect(before_copy()).toBe(false);
+            grid_mock.get_row.mockClear();
+            expect(on_copy_rows(event)).toBe(false);
+            expect(grid_mock.get_row).not.toHaveBeenCalled();
             expect(file_changed_warnings()).toEqual([[{
                 type: 'showWarning',
                 message: expect.stringMatching(/^The file changed on disk/u),
