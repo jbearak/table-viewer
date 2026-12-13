@@ -78,10 +78,16 @@ export const PARQUET_BLOCK_ROWS = 2048;
  *  the string it was cut from. */
 const MIN_SHARED_SUBSTRING = 13;
 
-/** `text` as a string of its own: flattening the concatenation copies it,
- *  and the slice keeps only that copy. */
+/**
+ * `text` as a string of its own, by encoding and decoding it, so it keeps
+ * nothing it was cut from. Lossless for well-formed text, which is all a
+ * UTF-8 decode produces; anything else is returned as it is rather than
+ * have its lone surrogates replaced.
+ */
 function own_copy(text: string): string {
-    return (' ' + text).slice(1);
+    const checked = text as string & { isWellFormed?: () => boolean };
+    if (checked.isWellFormed?.() === false) return text;
+    return Buffer.from(text, 'utf8').toString('utf8');
 }
 /** What one block's decoded columns may hold, by the footer's bounds. */
 export const PARQUET_BLOCK_BUDGET = 32 * 1024 * 1024;
