@@ -5,6 +5,7 @@ import {
     copied_text_is_literal,
     copy_truncation_message,
     display_row_indices,
+    copy_html_over_budget,
     max_copy_rows_for_columns,
     utf8_length,
 } from '../webview/grid-copy-model';
@@ -344,6 +345,25 @@ describe('format_selection_tsv copy limits', () => {
         const unchecked = format_selection_tsv(selection, loader(blank), NO_MERGES, true, 100);
         expect(unchecked).not.toHaveProperty('withheld');
         expect(copy_truncation_message(unchecked)).toBeNull();
+    });
+});
+
+describe('copy_html_over_budget', () => {
+    it('bounds what escaping takes without building the HTML', () => {
+        // Sol's review case: ampersands take five characters each in HTML.
+        expect(copy_html_over_budget([['&'.repeat(100)]], 400)).toBe(true);
+        expect(copy_html_over_budget([['a'.repeat(100)]], 400)).toBe(false);
+        expect(copy_html_over_budget([['&'.repeat(7_000_000)]])).toBe(true);
+        expect(copy_html_over_budget([['a'.repeat(7_000_000)]])).toBe(false);
+    });
+
+    it('is named in a copy warning only beside another clause', () => {
+        const clean = { rowCapped: false, nonResident: false, rowCap: 10, plainTextOnly: true };
+        expect(copy_truncation_message(clean)).toBeNull();
+        expect(copy_truncation_message({ ...clean, rowCapped: true })).toBe(
+            'Copied data was clipped: only the first 10 rows of the selection were copied (copy limit); '
+                + 'it was copied as plain text only, too large to carry formatting.',
+        );
     });
 });
 

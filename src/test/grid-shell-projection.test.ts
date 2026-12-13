@@ -3998,6 +3998,39 @@ describe('GridShell column projection', () => {
         });
     });
 
+    it('writes a copy whose HTML would pass its budget as plain text, and says so in the warning', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        const write = vi.fn(async (_items: unknown[]) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text, write } });
+        vi.stubGlobal('ClipboardItem', class { constructor(readonly items: unknown) {} });
+        // Sol's review case: text full of ampersands escapes to five times its size.
+        const amps = '&'.repeat(5_000_000);
+        grid_mock.get_row.mockImplementation(((_row?: number) => [
+            { raw: amps, formatted: amps, bold: false, italic: false },
+            null,
+            null,
+        ]) as any);
+        const measured = { ...props().sheet_meta, rowCount: 9, sourceRowCount: 9, estimatedRowBytes: 8, pagedByMeasuredText: true as const };
+        await render_grid(props({ row_count: 9, sheet_meta: measured }));
+        await act(async () => (grid_mock.props!.onGridSelectionChange as (selection: unknown) => void)({
+            columns: compact([]), rows: compact([0, 1, 2, 3, 4, 5, 6, 7, 8]),
+        }));
+        await act(async () => (grid_mock.props!.onKeyDown as (args: Record<string, unknown>) => void)({
+            key: 'C', ctrlKey: false, metaKey: true, shiftKey: false, altKey: false,
+            rawEvent: { code: 'KeyC', target: document.createElement('canvas') },
+            cancel: vi.fn(), preventDefault: vi.fn(),
+        }));
+        // Text only: no HTML flavor was built or written.
+        expect(write).not.toHaveBeenCalled();
+        expect((write_text.mock.calls.at(-1)?.[0] as string).split('\n')).toHaveLength(6);
+        vi.unstubAllGlobals();
+        expect(grid_mock.post_message).toHaveBeenLastCalledWith({
+            type: 'showWarning',
+            message: 'Copied data was clipped: only the first 6 rows of the selection were copied (copy limit); '
+                + 'it was copied as plain text only, too large to carry formatting.',
+        });
+    });
+
     it('copies CSV and workbook rows past the byte budget as before', async () => {
         const write_text = vi.fn(async (_text: string) => {});
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });

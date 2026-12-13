@@ -145,6 +145,7 @@ import {
     copy_truncation_message,
     DEFAULT_MAX_COPY_SOURCE_BYTES,
     display_row_indices,
+    copy_html_over_budget,
     max_copy_rows_for_columns,
     utf8_length,
 } from './grid-copy-model';
@@ -12205,15 +12206,22 @@ export function GridShell({
                 ? { max_bytes: DEFAULT_MAX_COPY_SOURCE_BYTES, is_withheld: display_row_withheld }
                 : undefined,
         );
+        // The HTML flavor can be several times the text; past its budget the
+        // copy is plain text, with no record for the app's own paste.
+        const plain_text_only = copy_html_over_budget(copied_values);
         const warning = [
             header_left_out ? SHORTENED_HEADER_COPY_MESSAGE : null,
-            copy_truncation_message(result),
+            copy_truncation_message({ ...result, plainTextOnly: plain_text_only }),
         ].filter((message) => message !== null).join(' ');
         if (warning) {
             host_bridge.postMessage({ type: 'showWarning', message: warning });
         }
         const header = header_cells?.join('\t') ?? '';
         const text = header ? `${header}${result.text ? `\n${result.text}` : ''}` : result.text;
+        if (plain_text_only) {
+            void safe_write_to_clipboard(text);
+            return;
+        }
         const html = recordTextCopy(
             text,
             clipboard_source,

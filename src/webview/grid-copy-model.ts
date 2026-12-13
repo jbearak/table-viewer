@@ -70,6 +70,40 @@ export interface CopyLimits {
     readonly is_withheld?: (display_row: number) => boolean;
 }
 
+/**
+ * Characters the copy's HTML flavor may take, past which a copy is written as
+ * plain text only. Escaping can make it several times the text (an `&` is
+ * five characters, a run of spaces alternates `&nbsp;`).
+ */
+export const MAX_COPY_HTML_CHARS = 32 * 1024 * 1024;
+
+/**
+ * Whether the HTML flavor of a copy of `values` could pass `budget`
+ * characters, from an upper bound on what escaping each character takes
+ * (see recordTextCopy), without building it.
+ */
+export function copy_html_over_budget(
+    values: readonly (readonly string[])[],
+    budget: number = MAX_COPY_HTML_CHARS,
+): boolean {
+    let chars = 0;
+    for (const row of values) {
+        chars += 9; // <tr></tr>
+        for (const text of row) {
+            chars += 9 + text.length; // <td></td>
+            for (let i = 0; i < text.length; i++) {
+                const code = text.charCodeAt(i);
+                if (code === 0x26 || code === 0x0d) chars += 4; // &amp; &#13;
+                else if (code === 0x3c || code === 0x3e) chars += 3; // &lt; &gt;
+                else if (code === 0x20) chars += 5; // &nbsp;
+                else if (code === 0x09) chars += 23; // four spaces
+            }
+            if (chars > budget) return true;
+        }
+    }
+    return false;
+}
+
 /** UTF-8 bytes of `text`, as the clipboard will hold it. */
 export function utf8_length(text: string): number {
     let bytes = text.length;
@@ -119,7 +153,11 @@ export function max_copy_rows_for_columns(
  * Pure so it can be unit-tested and reused by the host message-surfacing path.
  */
 export function copy_truncation_message(
-    result: Pick<TsvResult, 'rowCapped' | 'nonResident' | 'rowCap' | 'withheld'>,
+    result: Pick<TsvResult, 'rowCapped' | 'nonResident' | 'rowCap' | 'withheld'> & {
+        /** The copy was written as plain text, without its HTML flavor. Said
+         *  only alongside another clause: on its own it loses no data. */
+        readonly plainTextOnly?: boolean;
+    },
 ): string | null {
     const clauses: string[] = [];
     if (result.rowCapped) {
@@ -136,6 +174,9 @@ export function copy_truncation_message(
     }
     if (result.withheld) {
         clauses.push('rows too large to display were copied blank');
+    }
+    if (result.plainTextOnly && clauses.length > 0) {
+        clauses.push('it was copied as plain text only, too large to carry formatting');
     }
     if (clauses.length === 0) {
         return null;
