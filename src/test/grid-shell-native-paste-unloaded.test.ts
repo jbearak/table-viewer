@@ -16,7 +16,9 @@ import { FILE_CHANGED_WHILE_LOADING_MESSAGE } from '../webview/row-structure-mod
 import type { MergeRange } from '../types';
 import {
     GridShell,
+    NATIVE_PASTE_CHANGED_MESSAGE,
     NATIVE_PASTE_CUT_UNLOADED_MESSAGE,
+    PASTE_IN_PROGRESS_SAVE_MESSAGE,
     NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE,
     NATIVE_PASTE_UNLOADED_MESSAGE,
     NATIVE_PASTE_WITHHELD_MESSAGE,
@@ -148,6 +150,7 @@ async function mount(options: {
     const pending = create_pending_row_store({ session_id: 's' });
     let next_row = 0;
     let release_append = () => {};
+    const on_save_request = vi.fn(() => undefined);
     const on_append_rows = vi.fn(async (count: number): Promise<AppendRowsAdmission> => {
         if (options.hold_append) await new Promise<void>((resolve) => { release_append = resolve; });
         return admission(count);
@@ -184,6 +187,7 @@ async function mount(options: {
         history_store: history,
         pending_row_store: pending,
         on_append_rows,
+        on_save_request,
     } as unknown as GridShellProps;
     const ui = render(React.createElement(GridShell, props));
     const canvas = ui.getByTestId('data-grid-canvas');
@@ -248,7 +252,7 @@ async function mount(options: {
     const text = (column: number, row: number) =>
         (grid().getCellContent([column, row]) as GridCell & { displayData?: string }).displayData;
     return {
-        store, history, pending, on_append_rows, show, select, take, start_paste, paste_at,
+        store, history, pending, on_append_rows, on_save_request, show, select, take, start_paste, paste_at,
         scroll_through, text,
         release_append: () => release_append(),
         /** Answer later requests with another source row for each display row. */
@@ -475,4 +479,47 @@ it('suggests a smaller range when its rows are more than the loader keeps', asyn
     await view.paste_at(6000);
     expect(view.store.snapshot().size).toBe(0);
     expect(ctx.warnings).toEqual([NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE]);
+});
+
+it('stops, rather than overwrite, a cell edited while it waits for the rows it appends', async () => {
+    const view = await mount({ hold_append: true });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    // Typed into a destination cell meanwhile: taken.
+    await act(async () => {
+        expect(ctx.props!.onCellsEdited!([{
+            location: [1, ROWS - 20],
+            value: { kind: 'text', data: 'typed meanwhile', displayData: 'typed meanwhile', allowOverlay: true },
+        } as never], 'edit')).toBe(true);
+    });
+    view.release_append();
+    await finish();
+    expect(view.text(1, ROWS - 20)).toBe('typed meanwhile');
+    expect(ctx.warnings).toEqual([NATIVE_PASTE_CHANGED_MESSAGE]);
+    expect(view.store.snapshot().size).toBe(1);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(0);
+    expect(view.history.snapshot().undoStack).toHaveLength(1);
+});
+
+it('refuses Cmd+S while it waits for the rows it appends, before folding any editor, then lands whole', async () => {
+    const view = await mount({ hold_append: true });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(view.on_save_request).not.toHaveBeenCalled();
+    expect(ctx.warnings).toEqual([PASTE_IN_PROGRESS_SAVE_MESSAGE]);
+    view.release_append();
+    await finish();
+    expect(ctx.warnings).toEqual([PASTE_IN_PROGRESS_SAVE_MESSAGE]);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(30);
+    await view.show(ROWS - 30);
+    expect(Array.from({ length: 60 }, (_, i) => view.text(1, ROWS - 30 + i)))
+        .toEqual(Array.from({ length: 60 }, (_, i) => `new${i}`));
+    // Once the paste is done, Cmd+S saves again.
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(view.on_save_request).toHaveBeenCalledTimes(1);
 });

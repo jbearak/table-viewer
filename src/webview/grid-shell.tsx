@@ -1153,6 +1153,15 @@ export const NATIVE_PASTE_UNLOADED_MESSAGE =
 /** A cut's paste whose source rows were evicted since the cut. */
 export const NATIVE_PASTE_CUT_UNLOADED_MESSAGE =
     'Nothing was pasted: some of the cut rows are no longer loaded. Scroll back through them, then paste again.';
+/**
+ * A paste whose cells changed between its admission and its write: an edit
+ * made while it waited for the rows it appends. The paste would overwrite it.
+ */
+export const NATIVE_PASTE_CHANGED_MESSAGE =
+    'Nothing was pasted: cells changed while the paste was waiting for its new rows. Paste again.';
+/** A Save asked for while an admitted paste has yet to write. */
+export const PASTE_IN_PROGRESS_SAVE_MESSAGE =
+    'A paste is still being applied. Save again when it finishes.';
 /** A paste whose rows the loader cannot hold resident together, however one scrolls. */
 export const NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE =
     'Nothing was pasted: it changes more rows than can be loaded at once. Paste a smaller range.';
@@ -4182,6 +4191,17 @@ export function GridShell({
         edited: boolean;
         /** Row holds `loaded_paste_rows` took for the rows it vetted, released when the paste ends. */
         pins?: symbol[];
+        /**
+         * The stores as `loaded_paste_rows` admitted the paste against (the
+         * pending rows as of after its own appended rows are installed). A
+         * paste writes only over the cells it was admitted over: any other
+         * change before its write stops it (`on_cells_edited_for_glide`).
+         */
+        admitted?: {
+            readonly edits: ReadonlyMap<string, DirtyEntry>;
+            pending: PendingStructuralChanges;
+            changed: boolean;
+        };
     }[]>([]);
     const running_paste_ticket = useCallback(
         (): number | undefined => paste_tickets_ref.current[0]?.ticket,
@@ -7326,6 +7346,13 @@ export function GridShell({
             { ticket: running_paste_ticket() },
         );
         if (appended === undefined) return false;
+        // The paste's own rows are not a change to its cells; anything the
+        // pending rows took before them is.
+        const admitted = paste_tickets_ref.current[0]?.admitted;
+        if (admitted !== undefined) {
+            if (appended.before !== admitted.pending) admitted.changed = true;
+            admitted.pending = pending_store.snapshot();
+        }
         pending_paste_history_ref.current = {
             before: appended.before,
             rowIds: new Set(appended.rowIds),
@@ -8336,6 +8363,13 @@ export function GridShell({
     // operation: the registry and operation identity both live above this mount.
     const request_save = useCallback((): boolean => {
         if (edit_admission_is_fenced() || save_in_flight_ref.current || !edit_session_id) {
+            return false;
+        }
+        // First, before either editor is folded into the store: an admitted
+        // paste is waiting for its new rows, and would write over the fold
+        // (or stop for it) after the Save took a snapshot without its values.
+        if (paste_tickets_ref.current[0]?.admitted !== undefined) {
+            host_bridge.postMessage({ type: 'showWarning', message: PASTE_IN_PROGRESS_SAVE_MESSAGE });
             return false;
         }
         // A press of Undo or Redo is waiting. The Save was asked for after it:
@@ -13300,15 +13334,25 @@ export function GridShell({
     // before a press of Undo or Redo is then admitted at each of its steps,
     // and one made while a press waits is refused at the first.
     const on_cells_edited_for_glide = useCallback(
-        (items: readonly EditListItem[], source: CellEditSource): boolean | 'refused' => {
+        (items: readonly EditListItem[], source: CellEditSource): boolean | 'refused' | 'stopped' => {
             if (source !== 'paste') return on_cells_edited(items, source);
             const running = paste_tickets_ref.current[0];
+            const admitted = running?.admitted;
+            if (
+                admitted !== undefined
+                && (admitted.changed
+                    || store.snapshot() !== admitted.edits
+                    || pending_store.snapshot() !== admitted.pending)
+            ) {
+                host_bridge.postMessage({ type: 'showWarning', message: NATIVE_PASTE_CHANGED_MESSAGE });
+                return 'stopped';
+            }
             const result = run_with_ticket(running?.ticket, () => on_cells_edited(items, source));
             // Taken (or a paste of what the cells already hold): not unrecorded.
             if (result !== 'refused' && running !== undefined) running.edited = true;
             return result;
         },
-        [on_cells_edited, run_with_ticket],
+        [on_cells_edited, pending_store, run_with_ticket, store],
     );
     // Glide writes nothing to a cell of an unloaded row (it has no source
     // identity, so it reads as refused), and only a cut counts that missing
@@ -13399,6 +13443,13 @@ export function GridShell({
             return false;
         }
         const running = paste_tickets_ref.current[0];
+        if (running !== undefined) {
+            running.admitted = {
+                edits: store.snapshot(),
+                pending: pending_store.snapshot(),
+                changed: false,
+            };
+        }
         if (running !== undefined && loader_rows.size > 0) {
             const sorted = [...loader_rows].sort((a, b) => a - b);
             let run_start = sorted[0];
@@ -13411,7 +13462,7 @@ export function GridShell({
         return true;
     }, [
         display_column_count, get_max_resident_pages, get_page_size, is_row_withheld,
-        merge_index, pin_rows, report_rows_unavailable,
+        merge_index, pending_store, pin_rows, report_rows_unavailable, store,
     ]);
     const allow_paste_for_glide = useCallback(
         (
