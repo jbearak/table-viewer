@@ -81,6 +81,8 @@ export interface PanelSessionOptions<Handle = ReturnType<typeof setTimeout>> {
     readonly onNeedsResyncSource?: (adoption: PanelAdoption) => void;
     readonly onCurrentAdoptionAcknowledged?: (adoption: PanelAdoption) => void;
     readonly onAdoptionReleased?: (adoption: PanelAdoption) => void;
+    /** The renderer applied `snapshot`, a delivery of `adoption`. */
+    readonly onDeliveryApplied?: (adoption: PanelAdoption, snapshot: WorkbookSnapshot) => void;
 }
 
 export interface PanelReadyEpoch {
@@ -117,6 +119,12 @@ interface CapturedAdoption {
     projection: PanelAdoptionProjection;
     /** Latest panel-projected durable state used only for future deliveries. */
     stateSnapshot: Readonly<FileStateSnapshot>;
+    /**
+     * The renderer applied a delivery carrying `material.savedRequest`: later
+     * deliveries of this adoption leave it out. A delivery it rejected as
+     * stale spends nothing.
+     */
+    savedRequestApplied: boolean;
 }
 
 interface IssuedDelivery {
@@ -214,6 +222,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
     private readonly on_needs_resync_source?: (adoption: PanelAdoption) => void;
     private readonly on_current_adoption_acknowledged?: (adoption: PanelAdoption) => void;
     private readonly on_adoption_released?: (adoption: PanelAdoption) => void;
+    private readonly on_delivery_applied?: (adoption: PanelAdoption, snapshot: WorkbookSnapshot) => void;
 
     private receiver_epoch = 0;
     /** Set only while a receiver epoch is waiting for async state preparation. */
@@ -251,6 +260,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         this.on_needs_resync_source = options.onNeedsResyncSource;
         this.on_current_adoption_acknowledged = options.onCurrentAdoptionAcknowledged;
         this.on_adoption_released = options.onAdoptionReleased;
+        this.on_delivery_applied = options.onDeliveryApplied;
     }
 
     get lifecycle(): PanelSessionLifecycle {
@@ -350,6 +360,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
                 material,
                 projection: material.projection,
                 stateSnapshot: captured_state_snapshot(material),
+                savedRequestApplied: false,
             };
         onAccepted?.();
         if (
@@ -517,6 +528,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         if (issued !== this.desired) {
             issued.status = disposition === 'stale' ? 'stale' : 'acked';
             this.ledger.delete(issued.snapshot.identity.deliveryId);
+            if (disposition !== 'stale') this.delivery_applied(issued);
             return;
         }
         if (issued.status === 'acked') return;
@@ -539,6 +551,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         this.invalidate_transport();
         issued.status = 'acked';
         this.acknowledged = issued;
+        this.delivery_applied(issued);
         this.receiver_baseline_file_id = issued.adoption.material.canonicalFileId;
         if (issued.commandResult !== undefined) {
             const retained = this.retained_results.get(issued.commandResult.requestId);
@@ -661,7 +674,9 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
             core: live_material.core,
             presentation,
             reason,
-            ...(material.savedRequest === undefined ? {} : { savedRequest: material.savedRequest }),
+            ...(material.savedRequest === undefined || adoption.savedRequestApplied
+                ? {}
+                : { savedRequest: material.savedRequest }),
             configuration: adoption.projection.configuration,
             capabilities: adoption.projection.capabilities,
             diagnostics: live_material.diagnostics,
@@ -695,6 +710,11 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         this.ledger.set(delivery_id, issued);
         this.trim_ledger();
         this.post_desired(issued);
+    }
+
+    private delivery_applied(issued: IssuedDelivery): void {
+        if (issued.snapshot.savedRequest !== undefined) issued.adoption.savedRequestApplied = true;
+        this.on_delivery_applied?.(issued.adoption.adoption, issued.snapshot);
     }
 
     private post_desired(issued: IssuedDelivery): void {

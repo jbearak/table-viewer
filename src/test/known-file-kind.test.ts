@@ -83,7 +83,7 @@ function typed(message: unknown): string | undefined {
 function latest_snapshot(panel: Panel) {
     const message = [...panel.__messages].reverse().find((candidate) => typed(candidate) === 'workbookSnapshot');
     return (message as { snapshot: {
-        identity: unknown;
+        identity: { deliveryId: number };
         sourceGeneration: number;
         reason: string;
         savedRequest?: string;
@@ -862,6 +862,62 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             expect(cell.store.get('3:0')!.observedBase).toBeUndefined();
             const next_save = await cell.save('after-sibling-insert');
             expect(next_save).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: ['3:0'] } });
+        });
+    });
+
+    describe('this window\'s Save claim, spent by the delivery the renderer applies (Sol r26 S2)', () => {
+        it('is not repeated on a later delivery once the renderer applied it', async () => {
+            const panel = await open_ready();
+            const opened = latest_snapshot(panel);
+            await save_appended_row(panel, '42', 'repeat');
+            await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened.sourceGeneration);
+            const first = latest_snapshot(panel);
+            expect(first.savedRequest).toBe('repeat-save-append');
+            await panel.__receive({ type: 'snapshotApplied', identity: first.identity, disposition: 'applied' });
+            // A grant re-delivers the same adoption.
+            await edit_session(panel, 'echo');
+            await wait_for_observable(() => latest_snapshot(panel).identity.deliveryId > first.identity.deliveryId);
+            const second = latest_snapshot(panel);
+            expect(second.sourceGeneration).toBe(first.sourceGeneration);
+            expect(second.savedRequest).toBeUndefined();
+        });
+
+        it('is carried by the recovery of a delivery the renderer refused as stale, so the kind is kept', async () => {
+            const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
+            await acknowledge_text_kind(cell);
+            await cell.type('81');
+            await cell.type('42');
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+
+            cell.panel.__autoAckSnapshots = false;
+            const opened = latest_snapshot(cell.panel);
+            const receipt = await save_appended_row(cell.panel, '7', 'recovery', cell.session);
+            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== opened.sourceGeneration);
+            const first = latest_snapshot(cell.panel);
+            expect(first.savedRequest).toBe('recovery-save-append');
+            await cell.panel.__receive({ type: 'snapshotApplied', identity: first.identity, disposition: 'stale' });
+            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== first.sourceGeneration);
+            const recovery = latest_snapshot(cell.panel);
+            expect(recovery.reason).toBe('recovery');
+            expect(recovery.savedRequest).toBe('recovery-save-append');
+            expect(recovery.meta.sheets[0].sourceRowCount).toBe(opened.meta.sheets[0].sourceRowCount + 1);
+            await cell.panel.__receive({ type: 'snapshotApplied', identity: recovery.identity, disposition: 'applied' });
+            cell.panel.__autoAckSnapshots = true;
+
+            cell.saved();
+            forget_known_file_sides_of_receipt_rows(cell.registry, opened.meta.sheets, receipt);
+            deliver_refresh(cell.registry, opened, own_receipt(opened, receipt, 'recovery-save-append'));
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+            await rewrite_sheet(cell.panel, TEXT_42, NUMBER_42, cell.registry);
+            await cell.reload();
+            await cell.replay('undo');
+            const result = await cell.save('after-recovery');
+            expect(result).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', keys: ['3:0'], observedBases: { '3:0': { value: '42', kind: 'n' } } },
+            });
+            const saved = Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8');
+            expect(saved).toContain(NUMBER_42);
         });
     });
 });

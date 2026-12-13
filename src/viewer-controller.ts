@@ -3471,11 +3471,16 @@ export function attach_viewer(
      */
     let unadopted_saved_digest: string | undefined;
     /**
-     * This panel's own last Save, until a refresh adopts exactly its bytes:
-     * the coordinator sends every panel of the file the `postSave` digest,
-     * and only the panel that wrote it may say so (`WorkbookSnapshot.savedRequest`).
+     * This panel's own last Save, until the renderer applies a delivery of
+     * exactly its bytes: the coordinator sends every panel of the file the
+     * `postSave` digest, and only the panel that wrote it may say so
+     * (`WorkbookSnapshot.savedRequest`). Every adoption of those bytes says
+     * so until then, so a delivery the renderer rejects as stale leaves the
+     * claim to the recovery that replaces it.
      */
     let own_saved: { readonly digest: string; readonly saveRequestId: string } | undefined;
+    const own_save_claim = (digest: string | undefined): string | undefined =>
+        own_saved !== undefined && own_saved.digest === digest ? own_saved.saveRequestId : undefined;
     /**
      * The Save's bytes became the source without a claim (a deduplicated or
      * unlabelled adoption): no later delivery is that Save's refresh. Other
@@ -5267,6 +5272,13 @@ export function attach_viewer(
     const session = new PanelSession({
         postMessage: (message) => post_to_receiver(message),
         onNeedsResyncSource: () => { void refresh_panel_source(true); },
+        // Once applied, this panel's Save has had its refresh: a later
+        // delivery of the same bytes is no longer it.
+        onDeliveryApplied: (_adoption, snapshot) => {
+            if (snapshot.savedRequest !== undefined && own_saved?.saveRequestId === snapshot.savedRequest) {
+                own_saved = undefined;
+            }
+        },
         onCurrentAdoptionAcknowledged: (adoption) => {
             if (disposed || session.current_adoption() !== adoption) return;
             const rehydration_rejection = pending_rehydration_rejections.get(adoption);
@@ -10796,9 +10808,7 @@ export function attach_viewer(
                             : unadopted_saved_digest;
                         const saved_bytes = saved_digest !== undefined
                             && saved_digest === candidate.observation.digest;
-                        const saved_request = saved_bytes && own_saved?.digest === saved_digest
-                            ? own_saved.saveRequestId
-                            : undefined;
+                        const saved_request = own_save_claim(candidate.observation.digest);
                         const adoption_reason = saved_bytes
                             && source_row_projections_match(source, candidate.borrow())
                             ? 'save'
@@ -10817,11 +10827,6 @@ export function attach_viewer(
                         }
                         if (adopted) {
                             unadopted_saved_digest = undefined;
-                            // Once: a later delivery of the same bytes is no
-                            // longer this Save's refresh.
-                            if (saved_request !== undefined && own_saved?.saveRequestId === saved_request) {
-                                own_saved = undefined;
-                            }
                             if (comparison_fallback_error) {
                                 warn_compare_unavailable(comparison_fallback_error);
                             }
@@ -11014,10 +11019,13 @@ export function attach_viewer(
                 request.seq,
                 reason,
                 editing_supported ? await read_file_state() : undefined,
+                undefined,
+                // A recovery of this panel's Save's bytes, after the renderer
+                // refused their first delivery as stale, is still that Save's.
+                own_save_claim(candidate.observation.digest),
             );
             if (!adopted) return false;
             unadopted_saved_digest = undefined;
-            spend_own_saved(candidate.observation.digest);
             if (!include_compare_original) {
                 warn_compare_unavailable(unstable_comparison_error());
             }
