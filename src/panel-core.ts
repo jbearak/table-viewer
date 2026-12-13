@@ -2369,6 +2369,9 @@ export class ViewerPanelCore {
                 withheld = true;
                 this.on_row_withheld?.(msg.sheetIndex, window.sourceRows[0]);
             }
+            // A raise sets the floor now, before the window is cached, so
+            // the cells below get text of their own on the first heavy row too.
+            if (measure?.kind === 'raise') this.row_bytes_floor.set(msg.sheetIndex, measure.rowBytes);
             if (measure !== undefined && (this.row_bytes_floor.get(msg.sheetIndex) ?? 0) > 0) {
                 // A sheet paged down for heavy rows keeps many small windows
                 // cached, and pqparser's cells are pieces of a whole decoded
@@ -2390,7 +2393,6 @@ export class ViewerPanelCore {
             if (measure?.kind === 'raise') {
                 // Cached first: a request for the same rows while this one
                 // waits is answered from the cache rather than charged again.
-                this.row_bytes_floor.set(msg.sheetIndex, measure.rowBytes);
                 if (!await this.post_row_page_size(msg, measure.rowBytes, receiver_epoch)) return;
                 if (
                     this.disposed

@@ -48,4 +48,46 @@ describe('a Parquet sheet paged down for heavy rows', () => {
         // Twenty cells of 100,000 characters are 2 MB; the read was 30 MB.
         expect(held - released).toBeLessThan(6_000_000);
     });
+
+    it('gives a one-row page that raises the row weight cells of their own, before any floor is set', async () => {
+        // A source whose cells are pieces of a 30 MB string, as pqparser's are
+        // of a decoded read, and which keeps nothing itself. Its first request
+        // is already a one-row page heavier than a page: a raise, no floor yet.
+        const source = {
+            meta: () => ({
+                hasFormatting: false,
+                sheets: [{
+                    name: 'Sheet1', rowCount: 4, sourceRowCount: 4, columnCount: 1, estimatedRowBytes: 9_000_000,
+                    pagedByMeasuredText: true as const, merges: [], hasFormatting: false,
+                }],
+            }),
+            read_rows: (_sheet: number, start: number, count: number) => {
+                // Decoded as one flat string, as TextDecoder gives pqparser its read.
+                const read = new TextDecoder().decode(new Uint8Array(30_000_000).fill(0x72));
+                return {
+                    startRow: start,
+                    rows: Array.from({ length: Math.min(count, 4 - start) }, () => {
+                        const text = read.slice(0, 9_000_000);
+                        return [{ raw: text, formatted: text, bold: false, italic: false }];
+                    }),
+                };
+            },
+            close: () => {},
+        };
+        let posted: { type: string }[] = [];
+        let core: ViewerPanelCore | undefined = new ViewerPanelCore({
+            webview: { postMessage: async (message: never) => { posted.push(message); return true; } },
+        } as never, source as never);
+        await core.handle_message({
+            type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId: 'r', generation: core.generation,
+        });
+        // A string, not toEqual on the messages: that kept them reachable.
+        expect(posted.map((message) => message.type).join(',')).toBe('rowPageSize,rowData');
+        posted = [];
+        const held = used();
+        core = undefined;
+        const released = used();
+        // The cached cell's own 9 MB, not the 30 MB it was cut from.
+        expect(held - released).toBeLessThan(20_000_000);
+    });
 });
