@@ -19551,6 +19551,59 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         expect(sent(post_message, 'showWarning')).toBeUndefined();
     });
 
+    it('says why Undo of a row an older version saved is refused', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true },
+        }));
+        await acquire_editing_session(post_message, 'older-receipt-session');
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        const removal = {
+            appendHistoryId: 'saved-row-id',
+            sourceRow: 0,
+            savedFingerprint: 'fingerprint',
+            savedRow: { cells: {}, format: { kind: 'none' as const } },
+        };
+        const record = props.history_store!.stage_record({
+            label: 'Cancel row removal',
+            changes: [{
+                kind: 'tailRemoval',
+                delta: {
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    appendHistoryId: removal.appendHistoryId,
+                    before: removal,
+                    after: null,
+                    beforeIndex: 0,
+                    afterIndex: null,
+                },
+            }],
+        });
+        expect(record.commit()).toBe(true);
+        record.notify();
+        post_message.mockClear();
+
+        await undo_via_menu();
+        await vi.waitUntil(() => sent(post_message, 'validateTailRemovalReplay') !== undefined);
+        const validation = sent(post_message, 'validateTailRemovalReplay');
+        await dispatch_host_message({
+            type: 'tailRemovalReplayValidated',
+            requestId: validation.requestId,
+            sourceGeneration: validation.sourceGeneration,
+            valid: false,
+            reason: 'olderReceipt',
+        });
+        const warnings = () => post_message.mock.calls
+            .map(([message]) => message as { type?: string; message?: string })
+            .filter((message) => message.type === 'showWarning')
+            .map((message) => message.message);
+        await vi.waitUntil(() => warnings().length > 0);
+        expect(warnings()).toEqual([
+            "Can't undo appended rows saved by an older version of Table Viewer: "
+                + "it didn't record whether their values are numbers or text, so they can't be checked.",
+        ]);
+        expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();
+    });
+
     /** Record one typed edit of A1, the way the grid records a committed cell. */
     function record_cell_edit(history: HistoryStore, text: string, base: string) {
         const delta = build_cell_history_delta({

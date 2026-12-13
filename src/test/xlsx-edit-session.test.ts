@@ -29,6 +29,10 @@ import { HISTORY_REPLAY_LEASE_TTL_MS } from '../history-replay-protocol';
 import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
 import { sheet_cells } from './pending-edits-helper';
+import { saved_row_snapshot_fingerprint } from '../saved-append-row';
+import { create_pending_row_store } from '../webview/pending-row-store';
+import { tail_removals_after_cancellation } from '../webview/pending-row-history';
+import { commit_staged_transaction } from '../webview/staged-mutation';
 
 /**
  * The whole xlsx edit path, from the Edit button to the bytes on disk.
@@ -8322,9 +8326,10 @@ describe('xlsx edit sessions', () => {
         await wait_for_observable(() => save_results(panel).some(
             (result) => result.lifecycle.operation.saveRequestId === 'kind-save',
         ));
-        expect(save_results(panel).find(
+        const refused = save_results(panel).find(
             (result) => result.lifecycle.operation.saveRequestId === 'kind-save',
-        )).toMatchObject({
+        )!;
+        expect(refused).toMatchObject({
             success: false,
             rejection: {
                 reason: 'structuralConflict',
@@ -8333,6 +8338,127 @@ describe('xlsx edit sessions', () => {
             },
         });
         expect(Buffer.from(bytes).equals(before_save)).toBe(true);
+
+        // Not a dead end: the conflict notice's "Cancel affected row removals"
+        // (`cancel_tail_removals`) keeps the row, which drops the removal and
+        // the conflict naming it, and the remaining edit saves.
+        const pending = create_pending_row_store({ session_id: 'webview' });
+        expect(commit_staged_transaction([pending.stage_replace('webview', pending.snapshot(), {
+            ...pending.snapshot(),
+            tailRemovals: [{ ...removal, savedRow: assignment.savedRow! }],
+            conflicts: [{
+                reason: 'savedSuffixChanged',
+                pendingRowIds: [],
+                tailRemovalIds: [assignment.pendingRowId],
+            }],
+        })!])).toBe(true);
+        expect(pending.replace_tail_removals('webview', tail_removals_after_cancellation(
+            pending.snapshot().tailRemovals,
+            new Set([assignment.pendingRowId]),
+        )!)).toBe(true);
+        expect(pending.snapshot()).toMatchObject({ tailRemovals: [], conflicts: [] });
+        const keep_session = await request_edit_session_when_available(panel, 'kind-keep-edit');
+        await panel.__receive({
+            type: 'saveCsv',
+            operation: workbook_request(keep_session, 'kind-keep', save_worksheet({
+                structuralChanges: pending.snapshot(),
+            })),
+        });
+        await wait_for_observable(() => save_results(panel).some(
+            (result) => result.lifecycle?.operation?.saveRequestId === 'kind-keep',
+        ));
+        expect(save_results(panel).find(
+            (result) => result.lifecycle?.operation?.saveRequestId === 'kind-keep',
+        )?.success).toBe(true);
+        const kept = Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
+        expect(kept).toContain('Alicia');
+        expect(kept).toMatch(new RegExp(`<c r="${ref}"[^>]*t="inlineStr"><is><t>42</t></is></c>`));
+    });
+
+    it('checks a saved row an older version recorded by what Save wrote its values as', async () => {
+        // Receipts from before value kinds keep each value's text. Save writes
+        // that text the way the writer classifies it, so most rows still
+        // verify; one whose kind depended on the version that saved it can't.
+        const people = { sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+        /** Save `value` as a new row, then Save its removal from a draft an older version left. */
+        const remove_with_older_receipt = async (prefix: string, value: string, retype = false) => {
+            const saving = await open_ready_xlsx(file_path, versioned_state_store({}));
+            const assignment = await save_appended_row(saving, prefix, value);
+            controller_of(saving).dispose();
+            await controller_of(saving).drain();
+            const { valueKinds: _, ...older_row } = assignment.savedRow!;
+            const removal = {
+                appendHistoryId: assignment.pendingRowId,
+                sourceRow: assignment.sourceRow,
+                savedFingerprint: saved_row_snapshot_fingerprint(older_row),
+                savedRow: older_row,
+            };
+            if (retype) {
+                const zip = ZipPackage.open(bytes);
+                const xml = Buffer.from(zip.read('/xl/worksheets/sheet1.xml')!).toString('utf8');
+                const changed = xml.replace(
+                    new RegExp(`(<c r="A${assignment.sourceRow + 1}"(?: s="\\d+")?)><v>${value}</v></c>`),
+                    `$1 t="inlineStr"><is><t>${value}</t></is></c>`,
+                );
+                expect(changed).not.toBe(xml);
+                zip.replace('/xl/worksheets/sheet1.xml', Buffer.from(changed, 'utf8'));
+                bytes = zip.write();
+            }
+            const panel = await open_ready_xlsx(file_path, versioned_state_store({
+                pendingEdits: [{
+                    ...people,
+                    cells: {},
+                    formatTemplates: [],
+                    appendedRows: [],
+                    tailRemovals: [removal],
+                }],
+            }));
+            const before = new Uint8Array(bytes);
+            const session = await request_edit_session_when_available(panel, `${prefix}-remove-edit`);
+            await panel.__receive({
+                type: 'saveCsv',
+                operation: workbook_request(session, `${prefix}-remove`, save_worksheet({
+                    edits: {},
+                    dirtyEdits: {},
+                    structuralChanges: {
+                        formatTemplates: [],
+                        appendedRows: [],
+                        tailRemovals: [removal],
+                        conflicts: [],
+                    },
+                })),
+            });
+            await wait_for_observable(() => save_results(panel).some(
+                (result) => result.lifecycle?.operation?.saveRequestId === `${prefix}-remove`
+                    || (result.lifecycle as { correlation?: { saveRequestId?: string } }).correlation
+                        ?.saveRequestId === `${prefix}-remove`,
+            ));
+            const result = save_results(panel).at(-1)!;
+            controller_of(panel).dispose();
+            await controller_of(panel).drain();
+            return { result, unchanged: Buffer.from(bytes).equals(before) };
+        };
+
+        const number = await remove_with_older_receipt('older-number', '42');
+        expect(number.result).toMatchObject({ success: true });
+        expect(number.unchanged).toBe(false);
+
+        // A number another program stored again as text is still a change.
+        const retyped = await remove_with_older_receipt('older-retyped', '42', true);
+        expect(retyped.result).toMatchObject({
+            success: false,
+            rejection: { reason: 'structuralConflict', structuralReason: 'savedSuffixChanged' },
+        });
+        expect(retyped.unchanged).toBe(true);
+
+        // 10^18 has 19 digits counting its zeros, which versions before
+        // 2026-11-14 wrote as text: what this one was can't be checked.
+        const long = await remove_with_older_receipt('older-long', '1000000000000000000');
+        expect(long.result).toMatchObject({
+            success: false,
+            rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
+        });
+        expect(long.unchanged).toBe(true);
     });
 
     it('keeps saved-row authority while its worksheet is temporarily absent', async () => {

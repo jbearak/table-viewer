@@ -223,6 +223,8 @@ const PENDING_ROW_CONFLICT_TEXT: Readonly<Record<string, string>> = Object.freez
     rowLimitExceeded: 'The worksheet no longer has room for every pending row.',
     templateChanged: 'The row-format template changed.',
     savedSuffixChanged: 'The saved worksheet suffix changed.',
+    savedRowUnverifiable: 'A row to be removed was saved by an older version of Table Viewer, '
+        + "which didn't record whether its values are numbers or text, so it can't be checked.",
 });
 
 function is_layout_conflict(conflict: PendingStructuralConflict): boolean {
@@ -360,8 +362,11 @@ function pending_row_conflict_notice(
         label: 'Pending rows that need review',
         heading: 'Pending rows need review',
         sentences: [
-            'The worksheet structure changed, so these row changes cannot be saved until you edit or remove '
-                + 'pending rows, or cancel affected removals.',
+            // A row an older version saved didn't change: it can't be checked.
+            ...(conflicts.every((conflict) => conflict.reason === 'savedRowUnverifiable') ? [] : [
+                'The worksheet structure changed, so these row changes cannot be saved until you edit or remove '
+                    + 'pending rows, or cancel affected removals.',
+            ]),
             ...unique(conflicts.map((conflict) => PENDING_ROW_CONFLICT_TEXT[conflict.reason]
                 ?? 'The saved worksheet suffix changed.')),
         ],

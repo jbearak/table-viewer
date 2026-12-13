@@ -5,6 +5,7 @@ import { build_source_from_buffer } from '../data-source/from-buffer';
 import { ZipPackage } from '../zip-package';
 import {
     first_changed_saved_row,
+    first_unremovable_saved_row,
     persisted_saved_row_snapshot,
     physical_row_format,
     saved_row_snapshot_fingerprint,
@@ -12,7 +13,7 @@ import {
     source_row_cells_for_fingerprint,
 } from '../saved-append-row';
 import type { DataSource } from '../data-source/interface';
-import { own_saved_appended_row_snapshot } from '../pending-changes';
+import { own_saved_appended_row_snapshot, type SavedAppendedRowSnapshot } from '../pending-changes';
 
 const enc = new TextEncoder();
 
@@ -187,7 +188,8 @@ describe('saved appended rows', () => {
 
         /**
          * `basic.xlsx` with worksheet row 3 (the last row) holding `cells`, as
-         * another program would store it, plus a rich shared string at index 11.
+         * another program would store it, plus a rich shared string at index 11
+         * and a Text-formatted (`@`) cell style at index 2.
          */
         function with_last_row(cells: string): Uint8Array {
             const zip = ZipPackage.open(basic);
@@ -199,6 +201,10 @@ describe('saved appended rows', () => {
             zip.replace('/xl/sharedStrings.xml', Buffer.from(sst
                 .replace('count="11" uniqueCount="11"', 'count="12" uniqueCount="12"')
                 .replace('</sst>', '<si><r><rPr><b/></rPr><t>Bob</t></r></si></sst>'), 'utf8'));
+            const styles = Buffer.from(zip.read('/xl/styles.xml')!).toString('utf8');
+            zip.replace('/xl/styles.xml', Buffer.from(styles
+                .replace('<cellXfs count="2">', '<cellXfs count="3">')
+                .replace('</cellXfs>', '<xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'), 'utf8'));
             return zip.write();
         }
 
@@ -274,20 +280,79 @@ describe('saved appended rows', () => {
                 .toBe(false);
         });
 
-        it('never verifies a workbook row from a receipt without kinds', async () => {
-            // Receipts recorded before kinds can't tell 42 from "42".
-            const source = await build_source_from_buffer(basic, 'book.xlsx');
-            const { valueKinds, ...without_kinds } = snapshot_of(source, 2, basic);
-            expect(valueKinds).toBe('tnbd');
-            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow: without_kinds }, basic))
-                .toBe(false);
-            // CSV stores no kinds, so its receipts never had any.
-            const csv = await build_source_from_buffer(enc.encode('name,qty\nadded,2\n'), 'table.csv');
-            const csv_last = csv.meta().sheets[0].sourceRowCount - 1;
-            const csv_row = snapshot_of(csv, csv_last, undefined);
-            expect(csv_row.valueKinds).toBeUndefined();
-            expect(saved_row_unchanged(csv, 0, { sourceRow: csv_last, savedRow: csv_row }, undefined))
-                .toBe(true);
+        describe('from a receipt an older version recorded, without kinds', () => {
+            /** How a removal of the last row reads when its receipt has no kinds. */
+            async function older(
+                saved: string,
+                now = saved,
+                change: (row: SavedAppendedRowSnapshot) => SavedAppendedRowSnapshot = (row) => row,
+            ) {
+                const saved_bytes = with_last_row(saved);
+                const before = await build_source_from_buffer(saved_bytes, 'book.xlsx');
+                const { valueKinds: _, ...older_row } = snapshot_of(before, 2, saved_bytes);
+                const now_bytes = with_last_row(now);
+                const after = await build_source_from_buffer(now_bytes, 'book.xlsx');
+                return first_unremovable_saved_row(
+                    after,
+                    0,
+                    [{ sourceRow: 2, savedRow: change(older_row) }],
+                    now_bytes,
+                )?.reason ?? 'unchanged';
+            }
+
+            it('verifies what Save would have written each value as', async () => {
+                for (const row of [
+                    '<c r="A3"><v>42</v></c>',
+                    '<c r="A3" t="s"><v>5</v></c>',
+                    '<c r="A3" t="inlineStr"><is><t>00123</t></is></c>',
+                    '<c r="A3" s="1"><v>45078</v></c>',
+                    '<c r="A3"><f>B3*2</f><v>50</v></c><c r="B3"><v>25</v></c>',
+                    '<c r="A3" t="s"><v>11</v></c>',
+                ]) {
+                    expect(await older(row), row).toBe('unchanged');
+                }
+            });
+
+            it('still sees a value stored again as another kind', async () => {
+                expect(await older('<c r="A3"><v>42</v></c>', '<c r="A3" t="inlineStr"><is><t>42</t></is></c>'))
+                    .toBe('changed');
+                expect(await older(
+                    '<c r="A3" s="1"><v>45078</v></c>',
+                    '<c r="A3" s="1" t="inlineStr"><is><t>2023-06-01T00:00:00.000Z</t></is></c>',
+                )).toBe('changed');
+                // Save writes TRUE and #N/A typed into a new row as text; only a
+                // move brings a boolean or an error there, and a move is recorded.
+                expect(await older('<c r="A3" t="b"><v>1</v></c>')).toBe('changed');
+                expect(await older('<c r="A3" t="e"><v>#N/A</v></c>')).toBe('changed');
+            });
+
+            it('can\u2019t check a value whose kind depended on what saved it', async () => {
+                // Text in a Text-formatted column was written as a number
+                // before 2026-12-10, so either kind could be the saved one.
+                expect(await older('<c r="A3" s="2" t="inlineStr"><is><t>42</t></is></c>')).toBe('olderReceipt');
+                expect(await older('<c r="A3" s="2"><v>42</v></c>')).toBe('olderReceipt');
+                // Text in Text format that could only ever be text is fine.
+                expect(await older('<c r="A3" s="2" t="inlineStr"><is><t>Bob</t></is></c>')).toBe('unchanged');
+                // A date typed as a date column shows dates was text before 2026-11-14.
+                expect(await older('<c r="A3" s="1" t="inlineStr"><is><t>6/1/2023</t></is></c>'))
+                    .toBe('olderReceipt');
+                // 10^18 has 19 digits counting its zeros: text before 2026-11-14.
+                expect(await older('<c r="A3"><v>1000000000000000000</v></c>')).toBe('olderReceipt');
+                // A moved cell keeps the kind it had where it came from.
+                expect(await older('<c r="A3"><v>42</v></c>', undefined, (row) => ({
+                    ...row,
+                    cells: { ...row.cells, 0: { ...row.cells[0]!, movedFrom: { sourceRow: 1, sourceColumn: 1 } as never } },
+                }))).toBe('olderReceipt');
+            });
+
+            it('leaves CSV receipts, which never had kinds, as they were', async () => {
+                const csv = await build_source_from_buffer(enc.encode('name,qty\nadded,2\n'), 'table.csv');
+                const csv_last = csv.meta().sheets[0].sourceRowCount - 1;
+                const csv_row = snapshot_of(csv, csv_last, undefined);
+                expect(csv_row.valueKinds).toBeUndefined();
+                expect(saved_row_unchanged(csv, 0, { sourceRow: csv_last, savedRow: csv_row }, undefined))
+                    .toBe(true);
+            });
         });
 
         it('carries kinds through a stored receipt and its fingerprint', async () => {

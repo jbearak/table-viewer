@@ -136,6 +136,7 @@ import {
     saved_pending_row_fingerprint,
     saved_row_snapshot_fingerprint,
     first_changed_saved_row,
+    first_unremovable_saved_row,
     saved_row_unchanged,
     source_row_cells_for_fingerprint,
 } from './saved-append-row';
@@ -2136,22 +2137,26 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         produce: (raw) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
-                const changed = first_changed_saved_row(
+                const unremovable = first_unremovable_saved_row(
                     src,
                     worksheet.sheetIndex,
                     worksheet.structural.tailRemovals,
                     raw,
                 );
-                if (changed !== -1) {
+                if (unremovable !== undefined) {
+                    const older = unremovable.reason === 'olderReceipt';
                     structural_save_error(
                         worksheet.worksheetOperationIndex,
                         worksheet.structural,
-                        'savedSuffixChanged',
-                        'A saved appended row changed after it was saved.',
+                        older ? 'savedRowUnverifiable' : 'savedSuffixChanged',
+                        older
+                            ? 'A saved appended row was saved by an older version of Table Viewer, '
+                                + "which didn't record whether its values are numbers or text, so it can't be checked."
+                            : 'A saved appended row changed after it was saved.',
                         {
                             pendingRowIds: [],
                             tailRemovalIds: [
-                                worksheet.structural.tailRemovals[changed].appendHistoryId,
+                                worksheet.structural.tailRemovals[unremovable.index].appendHistoryId,
                             ],
                         },
                     );
@@ -12196,13 +12201,14 @@ export function attach_viewer(
     async function validate_tail_removal_replay(
         message: Extract<WebviewMessage, { type: 'validateTailRemovalReplay' }>,
     ): Promise<void> {
-        const reply = (valid: boolean) => post_to_receiver({
+        const reply = (valid: boolean, reason?: 'olderReceipt') => post_to_receiver({
             type: 'tailRemovalReplayValidated' as const,
             requestId: typeof message.requestId === 'string' ? message.requestId : '',
             sourceGeneration: Number.isSafeInteger(message.sourceGeneration)
                 ? message.sourceGeneration
                 : -1,
             valid,
+            ...(reason === undefined ? {} : { reason }),
         });
         if (
             !edit_message_is_current(message.editSessionId)
@@ -12274,12 +12280,17 @@ export function attach_viewer(
                     ) throw new Error('unauthorized');
                     checks.push({ sourceRow: source_row, savedRow: authority.savedRow });
                 }
-                if (first_changed_saved_row(
+                const unremovable = first_unremovable_saved_row(
                     source,
                     sheet_index,
                     checks,
                     file_format.id === 'xlsx' ? raw : undefined,
-                ) !== -1) throw new Error('changed');
+                );
+                if (unremovable?.reason === 'olderReceipt') {
+                    await reply(false, 'olderReceipt');
+                    return;
+                }
+                if (unremovable !== undefined) throw new Error('changed');
             }
             await reply(true);
         } catch {

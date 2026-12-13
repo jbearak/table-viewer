@@ -698,6 +698,23 @@ describe('conflict notices', () => {
         expect(both[1]!.sentences.join(' ')).not.toContain('changed on disk');
     });
 
+    it('says a row an older version saved can\u2019t be checked, not that the worksheet changed', () => {
+        const [notice] = pending_change_notices(conflicted([{
+            reason: 'savedRowUnverifiable',
+            pendingRowIds: [],
+            tailRemovalIds: ['saved-a'],
+        }]));
+        expect(notice).toMatchObject({
+            kind: 'pendingRowConflict',
+            sentences: [
+                'A row to be removed was saved by an older version of Table Viewer, '
+                    + "which didn't record whether its values are numbers or text, so it can't be checked.",
+            ],
+        });
+        expect(notice!.actions.map((action) => action.intent.kind))
+            .toEqual(['goToAffectedRow', 'cancelTailRemovals', 'dismiss']);
+    });
+
     it('dismisses each conflict notice on its own', () => {
         const input = conflicted([basis, rows]);
         const [layout, pending_rows] = pending_change_notices(input);

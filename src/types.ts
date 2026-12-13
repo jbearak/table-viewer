@@ -3891,7 +3891,14 @@ export type HostMessage =
         reason?: string;
     }
     | { type: 'restoreSavedRowsResult'; requestId: string; sourceGeneration: number; granted: boolean; appendHistoryIds?: readonly string[]; appendBasis?: PendingAppendBasis; reason?: string }
-    | { type: 'tailRemovalReplayValidated'; requestId: string; sourceGeneration: number; valid: boolean }
+    | {
+        type: 'tailRemovalReplayValidated';
+        requestId: string;
+        sourceGeneration: number;
+        valid: boolean;
+        /** Why it isn't: a saved row recorded by an older version can't be checked. */
+        reason?: 'olderReceipt';
+    }
     /**
      * A discard's host-side cleanup has settled.
      *

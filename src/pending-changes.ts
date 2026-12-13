@@ -491,6 +491,11 @@ export type PendingStructuralConflictReason =
     | 'ambiguousColumns'
     | 'ambiguousPendingFormula'
     | 'savedSuffixChanged'
+    /**
+     * A saved row an Undo would remove was saved by an older version, whose
+     * receipt can't show whether its values are numbers or text.
+     */
+    | 'savedRowUnverifiable'
     /** The file changed under a worksheet's live layout change. */
     | 'structuralBasisChanged'
     /** An `.xlsx` worksheet gained a structure the structural writer cannot shift. */
@@ -505,6 +510,7 @@ export const PENDING_STRUCTURAL_CONFLICT_REASONS: ReadonlySet<PendingStructuralC
         'ambiguousColumns',
         'ambiguousPendingFormula',
         'savedSuffixChanged',
+        'savedRowUnverifiable',
         'structuralBasisChanged',
         'unsupportedStructure',
     ]);

@@ -3261,7 +3261,7 @@ export function App(): React.JSX.Element {
     const tail_removal_validation_seq_ref = useRef(0);
     const pending_tail_removal_validations_ref = useRef(new Map<string, {
         readonly sourceGeneration: number;
-        readonly resolve: (valid: boolean) => void;
+        readonly resolve: (valid: boolean | 'olderReceipt') => void;
     }>());
     const excel_header_request_seq_ref = useRef(0);
     const excel_header_request_prefix_ref = useRef(
@@ -9557,7 +9557,7 @@ export function App(): React.JSX.Element {
                                 'tail-removal-validation',
                                 ++tail_removal_validation_seq_ref.current,
                             ].join(':');
-                            const valid = await new Promise<boolean>((resolve) => {
+                            const valid = await new Promise<boolean | 'olderReceipt'>((resolve) => {
                                 pending_tail_removal_validations_ref.current.set(request_id, {
                                     sourceGeneration: source_generation,
                                     resolve,
@@ -9571,10 +9571,11 @@ export function App(): React.JSX.Element {
                                 });
                             });
                             if (history_document_ref.current !== replay_document) return;
-                            if (!valid) {
-                                refuse_history_press(
-                                    "Can't undo appended rows because the worksheet changed after they were saved.",
-                                );
+                            if (valid !== true) {
+                                refuse_history_press(valid === 'olderReceipt'
+                                    ? "Can't undo appended rows saved by an older version of Table Viewer: "
+                                        + "it didn't record whether their values are numbers or text, so they can't be checked."
+                                    : "Can't undo appended rows because the worksheet changed after they were saved.");
                                 return;
                             }
                         }
@@ -12606,11 +12607,11 @@ export function App(): React.JSX.Element {
                 const pending = pending_tail_removal_validations_ref.current.get(msg.requestId);
                 if (pending === undefined) return;
                 pending_tail_removal_validations_ref.current.delete(msg.requestId);
-                pending.resolve(
-                    msg.valid
-                    && msg.sourceGeneration === pending.sourceGeneration
-                    && msg.sourceGeneration === source_generation_ref.current,
-                );
+                const current = msg.sourceGeneration === pending.sourceGeneration
+                    && msg.sourceGeneration === source_generation_ref.current;
+                pending.resolve(msg.valid
+                    ? current
+                    : current && msg.reason === 'olderReceipt' ? 'olderReceipt' : false);
             } else if (msg.type === 'discardEditSessionResult') {
                 const pending = discard_cleanup_ref.current;
                 if (pending !== undefined && pending.session === msg.editSessionId) {
