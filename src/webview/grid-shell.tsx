@@ -2055,8 +2055,8 @@ export interface GridShellProps {
     on_header_row_choice_change?: (choice: HeaderRowChoice | undefined) => void;
 }
 
-/** On a sheet of heavy rows (one-row pages, perhaps), the most merge anchors
- * above the view kept resident with it; each holds one page. */
+/** On a sheet of heavy rows (one-row pages, perhaps), the most pages of merge
+ * anchors above the view kept resident with it, besides the view's own pages. */
 export const MAX_HEAVY_VIEW_ANCHORS = 8;
 
 /**
@@ -13226,27 +13226,47 @@ export function GridShell({
                 anchor_rows ??= new Map();
                 anchor_rows.set(m.y, (anchor_rows.get(m.y) ?? 0) + area);
             }
-            let anchor_list = anchor_rows === undefined ? [] : [...anchor_rows];
-            // Where row weight shrank the pages, each anchor holds a page of
-            // heavy rows resident: keep the anchors of the largest merged
-            // areas only. Ordinary sheets keep every anchor.
-            if (heavy_rows && anchor_list.length > MAX_HEAVY_VIEW_ANCHORS) {
-                anchor_list = anchor_list
-                    .sort(([left_row, left_area], [right_row, right_area]) =>
-                        right_area - left_area || right_row - left_row)
-                    .slice(0, MAX_HEAVY_VIEW_ANCHORS);
-            }
-            const anchors: { start: number; end: number }[] = [];
-            for (const [row] of anchor_list) {
+            // Anchors in the loader's row space, with the merged area each paints.
+            const anchors: { start: number; end: number; area: number }[] = [];
+            for (const [row, area] of anchor_rows ?? []) {
                 const projected = pending_projection.row_at(row);
                 if (projected?.kind === 'source') {
-                    anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow });
+                    anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow, area });
                 }
             }
+            // Where row weight shrank the pages, each page an anchor needs
+            // beyond the view's own holds heavy rows resident: keep the pages of
+            // the largest merged areas only. Anchors on the view's pages, or
+            // sharing a kept page, cost nothing more. Ordinary sheets keep every anchor.
+            let kept = anchors;
+            if (heavy_rows && anchors.length > MAX_HEAVY_VIEW_ANCHORS) {
+                const page_size = Math.max(1, get_page_size());
+                const page_of = (row: number) => Math.floor(row / page_size) * page_size;
+                const view_pages = new Set<number>();
+                for (const interval of visible) {
+                    for (let page = page_of(interval.start); page <= interval.end; page += page_size) view_pages.add(page);
+                }
+                const page_areas = new Map<number, number>();
+                for (const anchor of anchors) {
+                    const page = page_of(anchor.start);
+                    if (!view_pages.has(page)) page_areas.set(page, (page_areas.get(page) ?? 0) + anchor.area);
+                }
+                const kept_pages = new Set([...page_areas]
+                    .sort(([left_page, left_area], [right_page, right_area]) =>
+                        right_area - left_area || right_page - left_page)
+                    .slice(0, MAX_HEAVY_VIEW_ANCHORS)
+                    .map(([page]) => page));
+                kept = anchors.filter((anchor) => {
+                    const page = page_of(anchor.start);
+                    return view_pages.has(page) || kept_pages.has(page);
+                });
+            }
             // The view's own rows first: the loader requests in this order.
-            if (visible.length > 0 || anchors.length > 0) ensure_row_intervals([...visible, ...anchors]);
+            if (visible.length > 0 || kept.length > 0) {
+                ensure_row_intervals([...visible, ...kept.map(({ start, end }) => ({ start, end }))]);
+            }
         },
-        [ensure_row_intervals, heavy_rows, pending_projection, vertical_merged_ranges],
+        [ensure_row_intervals, get_page_size, heavy_rows, pending_projection, vertical_merged_ranges],
     );
 
     const on_visible_region_changed = useCallback(

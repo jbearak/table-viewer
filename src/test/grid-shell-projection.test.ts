@@ -115,6 +115,8 @@ function edit_one(
 }
 
 const grid_mock = vi.hoisted(() => ({
+    // The loader's page size, as `get_page_size` reports it.
+    page_size: 100,
     props: null as null | Record<string, unknown>,
     row_resize_props: null as null | Record<string, unknown>,
     row_resize_set_target: vi.fn(),
@@ -304,7 +306,7 @@ vi.mock('../webview/use-row-loader', () => ({
                     source_row: mock_get_source_row(display_row),
                 }),
             ),
-            get_page_size: () => 100,
+            get_page_size: () => grid_mock.page_size,
             resident_row_ranges: () => grid_mock.resident_row_ranges,
             present_saved_cells: () => {},
             restore_saved_cells: () => false,
@@ -534,6 +536,7 @@ afterEach(() => {
     grid_mock.source_row_for_display = null;
     additionally_loaded_source_rows.clear();
     grid_mock.sampled_row_count = 0;
+    grid_mock.page_size = 100;
     grid_mock.resident_row_ranges = [{ start: 0, end: 1_000_000 }];
     grid_mock.row_resize_props = null;
     grid_mock.row_resize_set_target.mockReset();
@@ -14115,7 +14118,10 @@ describe('GridShell header names the snapshot shortened', () => {
 
 describe('GridShell merge anchors above the view', () => {
     const columns = 60;
-    const anchored = async (estimated_row_bytes?: number) => {
+    const anchored = async (
+        estimated_row_bytes?: number,
+        anchor_row = (column: number) => column * 10,
+    ) => {
         const indices = Array.from({ length: columns }, (_, column) => column);
         await render_grid(props({
             row_count: 3_000,
@@ -14129,7 +14135,7 @@ describe('GridShell merge anchors above the view', () => {
             },
             column_projection: { visible_to_source: indices, source_to_visible: indices, hidden_count: 0 },
             // One tall merge per column, each anchored in its own row above the view.
-            merges: indices.map((column) => ({ startRow: column * 10, startCol: column, endRow: 2_000, endCol: column })),
+            merges: indices.map((column) => ({ startRow: anchor_row(column), startCol: column, endRow: 2_000, endCol: column })),
         }));
         const on_visible_region_changed = grid_mock.props!.onVisibleRegionChanged as
             (range: { x: number; y: number; width: number; height: number }) => void;
@@ -14146,11 +14152,20 @@ describe('GridShell merge anchors above the view', () => {
 
     it('keeps the eight anchors of the largest merged areas on a sheet of heavy rows, after the view', async () => {
         const { MAX_HEAVY_VIEW_ANCHORS } = await import('../webview/grid-shell');
+        grid_mock.page_size = 1;
         const intervals = await anchored(33_577_984);
         expect(intervals[0]).toEqual({ start: 1_000, end: 1_039 });
         const anchors = intervals.slice(1);
         expect(anchors).toHaveLength(MAX_HEAVY_VIEW_ANCHORS);
         // Equal areas: the anchors nearest the view.
-        expect(anchors.map(({ start }) => start)).toEqual([590, 580, 570, 560, 550, 540, 530, 520]);
+        expect(anchors.map(({ start }) => start)).toEqual([520, 530, 540, 550, 560, 570, 580, 590]);
+    });
+
+    it('counts pages, not anchors: anchors sharing a page, or on the view\'s, all stay', async () => {
+        // 80-row pages: anchors on rows 120 and 200-258 need pages 80 and 160-240;
+        // the anchors on rows 960-979 share the view's page 960-1,039.
+        grid_mock.page_size = 80;
+        const intervals = await anchored(104_857, (column) => column >= 40 ? 960 + column - 40 : column % 2 === 0 ? 120 + column / 2 : 200 + column);
+        expect(intervals.slice(1)).toHaveLength(columns);
     });
 });
