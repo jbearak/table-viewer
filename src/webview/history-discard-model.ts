@@ -102,7 +102,7 @@ export function* discard_history_source(
                 // content, this would degrade to a stale base rather than to an
                 // invented empty cell.
                 persisted: {
-                    value: history_value(entry.base, entry.baseRuns),
+                    value: history_value(entry.base, entry.baseRuns, entry.baseFormula),
                     hyperlink: entry.baseLink ?? null,
                 },
             });

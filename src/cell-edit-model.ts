@@ -98,17 +98,19 @@ export function cell_edit_text(cell: EditableSourceCell, syntax: EditSyntax): st
  * As in the XLSX writer, a formula has no runs, even on a styled cell.
  */
 export interface ParsedCellEdit {
+    /** Set only when the source identified a persisted formula. */
+    readonly formula?: true;
     readonly text: string;
     readonly rich?: RichText;
 }
 
 // A literal =... string needs runs even if every character is unstyled.
-function text_edit(text: string, rich: RichText): ParsedCellEdit {
-    return rich_text_has_styles(rich) || is_xlsx_formula_text(text) ? { text, rich } : { text };
+function text_edit(text: string, rich: RichText, literal: boolean): ParsedCellEdit {
+    return rich_text_has_styles(rich) || (literal && is_xlsx_formula_text(text)) ? { text, rich } : { text };
 }
 
 /** Only an editor opened on a literal starting with = needs this distinction.
- * Clearing it or typing over the grid selection starts a fresh entry, even
+ * Clearing it or replacing all its content starts a fresh entry, even
  * when the new formula has the same spelling as the old text. */
 export type EqualsIntent = 'literal' | 'retyped';
 
@@ -132,7 +134,7 @@ export function parse_cell_edit(input: string, syntax: EditSyntax, intent?: Equa
     // formula writer.
     if (intent !== 'literal' && is_xlsx_formula_text(input)) return { text: input };
     const rich = markdown_to_rich_text(input);
-    return text_edit(rich_text_plain_text(rich), rich);
+    return text_edit(rich_text_plain_text(rich), rich, intent === 'literal');
 }
 
 /**
@@ -207,8 +209,8 @@ export function committed_value_runs(
  */
 export function cell_edit_base(cell: EditableSourceCell, syntax: EditSyntax = 'markdown'): ParsedCellEdit {
     if (syntax === 'plain') return { text: raw_text(cell) };
-    if (cell.formula !== undefined) return { text: cell.formula };
-    return text_edit(raw_text(cell), cell_effective_rich_text(cell));
+    if (cell.formula !== undefined) return { text: cell.formula, formula: true };
+    return text_edit(raw_text(cell), cell_effective_rich_text(cell), true);
 }
 
 /** Re-derive the editor/display text of a stored edit (a dirty entry's value

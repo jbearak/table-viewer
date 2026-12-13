@@ -257,6 +257,7 @@ import {
 } from './fit-column-model';
 import { CsvCellEditor, type CsvCellEditorProps } from './csv-cell-editor';
 import {
+    EditorRetypeHistory,
     hold_key,
     hold_typing,
     type EditorCommitNavigation,
@@ -7767,11 +7768,11 @@ export function GridShell({
 
     // The editor owns this state, including on pending rows with no source
     // row to pin. A paste into the grid never inherits the destination's type.
-    const equals_session = useRef<{ cell: Item; intent: EqualsIntent } | null>(null);
+    const equals_session = useRef<{ cell: Item; history: EditorRetypeHistory } | null>(null);
     const equals_at = useCallback((location: Item): EqualsIntent | undefined => {
         const session = equals_session.current;
         return session && session.cell[0] === location[0] && session.cell[1] === location[1]
-            ? session.intent : undefined;
+            ? (session.history.retyped ? 'retyped' : 'literal') : undefined;
     }, []);
     const release_open_overlay_row = useCallback(() => {
         equals_session.current = null;
@@ -8009,7 +8010,6 @@ export function GridShell({
     read_live_edit_ref.current = read_live_edit;
     const refresh_live_uncommitted = useCallback(() => {
         const live = read_live_edit_ref.current();
-        if (live?.value === '' && equals_session.current) equals_session.current.intent = 'retyped';
         set_live_uncommitted(!!live && live_edit_changed(live));
     }, []);
 
@@ -10756,6 +10756,7 @@ export function GridShell({
     // selection move, and an unmount.
     const tracking_editor = useMemo(() => {
         function TrackingCsvCellEditor(props: CsvCellEditorProps): React.JSX.Element {
+            const [history] = useState(() => new EditorRetypeHistory(props.initialValue !== undefined));
             useEffect(() => {
                 overlay_opening_ref.current = false;
                 // The keys held for this editor are in it, and it has focus.
@@ -10765,10 +10766,8 @@ export function GridShell({
                 const opened = read_live_edit_ref.current();
                 const selected = grid_selection_ref.current.current?.cell;
                 if (opened?.equalsIntent === 'literal' && selected && edit_syntax === 'markdown') {
-                    equals_session.current = {
-                        cell: selected,
-                        intent: props.initialValue === undefined ? 'literal' : 'retyped',
-                    };
+                    history.start(opened.value);
+                    equals_session.current = { cell: selected, history };
                 }
                 const opened_value = opened?.original;
                 if (
@@ -10876,6 +10875,7 @@ export function GridShell({
                     onCommitNavigation={handle_commit_navigation}
                     commitRef={open_editor_commit_ref}
                     heldKeys={held_keys}
+                    retypeHistory={history}
                 />
             );
         }

@@ -33,6 +33,7 @@ import {
     type RichText,
 } from './cell-content';
 import { parse_cell_key } from './cell-key';
+import { is_xlsx_formula_text } from './xlsx-formula';
 import {
     base_runs_match,
     dirty_entry_base_formatting_unknown,
@@ -152,7 +153,7 @@ export function validate_dirty_bases(
                 entry.observedBase !== undefined
                 || !dirty_entry_base_formatting_unknown(entry)
             )
-            && !base_runs_match(expected.runs, current_rich, current)
+            && !base_runs_match(expected.runs, current_rich, current, expected.formula)
         )) changed = true;
         // A link change validates its own base independently: the link the
         // edit was made against must still be the cell's link. Fail closed on
@@ -182,6 +183,7 @@ export function validate_dirty_bases(
             current,
             current_rich,
             entry.link !== undefined ? current_link : undefined,
+            read_rich && !current_rich && is_xlsx_formula_text(current) ? true : undefined,
         );
     }
 

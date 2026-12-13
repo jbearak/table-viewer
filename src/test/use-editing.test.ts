@@ -900,6 +900,7 @@ describe('use_editing — markdown syntax', () => {
         expect(hook_result!.dirty_cells.get('0:0')).toEqual({
             value: '=A1',
             base: '=A1',
+            baseFormula: true,
             formattingKnown: true,
             valueEditOrder: 41,
         });

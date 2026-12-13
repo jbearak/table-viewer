@@ -181,6 +181,14 @@ describe('overlay round trip', () => {
             && back.value.formattingKnown).toBe(true);
     });
 
+    it('distinguishes a recorded formula base from an older untyped base through replay', () => {
+        const recorded = value_only_overlay(history_value('edited'), history_value('=1+2', undefined, true));
+        const wire = sanitized_wire_cell_overlay_state(wire_overlay_from_cell_overlay_state(recorded));
+        expect(cell_overlay_state_from_wire(wire!)).toEqual(recorded);
+        const legacy = value_only_overlay(history_value('edited'), history_value('=1+2'));
+        expect(cell_overlay_state_from_wire(wire_overlay_from_cell_overlay_state(legacy))).toEqual(legacy);
+    });
+
     it('preserves formula reference bases through the replay wire', () => {
         const wire = wire_overlay_from_cell_overlay_state(
             value_only_overlay(

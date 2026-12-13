@@ -931,7 +931,7 @@ function external_change_observation_signature(
             : observed.link.kind === 'external'
                 ? ['set', 'external', observed.link.target, observed.link.tooltip ?? ''] as const
                 : ['set', 'internal', observed.link.location, observed.link.tooltip ?? ''] as const;
-    return JSON.stringify([observed.value, effective_runs, link]);
+    return JSON.stringify([observed.value, observed.formula, effective_runs, link]);
 }
 
 function review_formatting(value: string, formatting: RichText | undefined): string {
@@ -4735,7 +4735,7 @@ export function App(): React.JSX.Element {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated)) saved_cells.push(cell);
+                    }, hydrated, edit_syntax_ref.current)) saved_cells.push(cell);
                 }
                 if (disposition === 'tombstone' && worksheet.structuralChanges) {
                     const structural_store = edit_session_registry_ref.current!

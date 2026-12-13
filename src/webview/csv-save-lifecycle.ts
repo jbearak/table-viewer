@@ -33,7 +33,8 @@ import {
 
 export { save_lifecycle_correlation } from '../types';
 import { is_plain_record } from '../plain-record';
-import { cell_edits_equal } from '../cell-edit-model';
+import { cell_edits_equal, type EditSyntax } from '../cell-edit-model';
+import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import { parse_cell_key } from '../cell-key';
 import { history_value } from './history-cell-state-model';
 import type { SavedHistoryCell } from './history-stack-model';
@@ -466,6 +467,7 @@ export function saved_history_cells(
     worksheet: CsvSaveWorksheetOperation,
     target: WorksheetTarget,
     retained: SheetPendingEditCells | undefined,
+    syntax: EditSyntax = 'plain',
 ): SavedHistoryCell[] {
     if (!is_plain_record(worksheet.dirtyEdits)) return [];
     const cells: SavedHistoryCell[] = [];
@@ -475,10 +477,11 @@ export function saved_history_cells(
         if (coordinates === undefined || !is_strict_wire_dirty_entry(owned)) continue;
         const wrote_value = Object.prototype.hasOwnProperty.call(worksheet.edits, key);
         if (!wrote_value && owned.link === undefined) continue;
+        const formula = syntax === 'markdown' && xlsx_edit_writes_formula(owned.value, owned.valueRuns?.runs);
         cells.push({
             worksheet: target,
             ...coordinates,
-            ...(wrote_value ? { value: history_value(owned.value, owned.valueRuns) } : {}),
+            ...(wrote_value ? { value: history_value(owned.value, owned.valueRuns, formula ? true : undefined) } : {}),
             ...(owned.link === undefined
                 ? {}
                 : { hyperlink: { value: owned.link, base: owned.baseLink ?? null } }),

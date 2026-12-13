@@ -2594,6 +2594,67 @@ describe('GridShell editing with no session held yet', () => {
         }
     });
 
+    it.each([
+        ['=1+2', ['Backspace', '=', '2', '+', '3']],
+        ['=1+2', ['=', '2', '+', '3']],
+        ['=', ['=', '2', '+', '3']],
+    ] as const)('starts fresh when replacing %s with held keys %j', async (original, keys) => {
+        grid_mock.text_for_source_row = () => [original, '', ''];
+        const { request, grant } = session_request();
+        const overlay = open_editors_as_glide_does();
+        const { rerender, editing_ref, edit_session } = await render_grid(three_columns, {
+            ...no_session, edit_syntax: 'markdown', on_request_edit_session: request,
+        });
+        await select_cell([0, 0]);
+        try {
+            expect(grid_mock.props!.onOverlayOpenRequest!([0, 0], undefined)).toBe(true);
+            for (const key of keys) grid_key(key);
+            await grant_session(grant, rerender);
+            expect(overlay.input()!.value).toBe('=2+3');
+            expect(await request_save(editing_ref)).toBe(true);
+            expect(edit_session!.get('0:0')).toMatchObject({ value: '=2+3' });
+            expect(edit_session!.get('0:0')?.valueRuns).toBeUndefined();
+        } finally {
+            await overlay.unmount();
+        }
+    });
+
+    it.each([
+        'undo clear', 'replace all', 'replace same', 'undo replacement', 'redo replacement', 'partial edit',
+    ])('restores text and formula intent together in the editor (%s)', async (gesture) => {
+        grid_mock.text_for_source_row = () => ['=1+2', '', ''];
+        const { editing_ref, edit_session } = await render_grid(three_columns, { edit_syntax: 'markdown' });
+        const overlay = open_editors_as_glide_does();
+        await select_cell([0, 0]);
+        try {
+            act(() => { grid_mock.open_overlay([0, 0], undefined); });
+            const input = overlay.input()!;
+            const change = (value: string, inputType: string) => act(() => {
+                input.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType }));
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+                input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType }));
+            });
+            if (gesture === 'partial edit') input.setSelectionRange(1, input.value.length);
+            else input.select();
+            if (gesture === 'undo clear') change('', 'deleteContentBackward');
+            else change(gesture === 'replace same' ? '=1+2' : '=SUM(1,2)', 'insertText');
+            if (gesture.startsWith('undo') || gesture.startsWith('redo')) change('=1+2', 'historyUndo');
+            if (gesture === 'redo replacement') change('=SUM(1,2)', 'historyRedo');
+            expect(editing_ref.current!.has_uncommitted_changes()).toBe(!gesture.startsWith('undo'));
+            await edit_cell(input.value);
+            const entry = edit_session!.get('0:0');
+            if (gesture.startsWith('undo')) expect(entry).toBeUndefined();
+            else if (gesture === 'partial edit') expect(entry?.valueRuns?.runs).toEqual([{ text: '=SUM(1,2)' }]);
+            else {
+                expect(entry?.value).toBe(input.value);
+                expect(entry?.valueRuns).toBeUndefined();
+                expect(entry?.valueEditOrder).toBeDefined();
+            }
+        } finally {
+            await overlay.unmount();
+        }
+    });
+
     /** Grant the session, and render the grid that holds it, as App does. */
     async function grant_session(
         grant: () => void,

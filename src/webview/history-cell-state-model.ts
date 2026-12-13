@@ -63,11 +63,13 @@ export type HistoryDirtyEntry = CsvDirtyEntry & { readonly base_pending?: boolea
  * edit round-trips through history in its exact legacy shape.
  */
 export interface HistoryValue {
+    readonly formula?: true;
     readonly text: string;
     readonly runs?: RichText;
 }
 
-export function history_value(text: string, runs?: RichText): HistoryValue {
+export function history_value(text: string, runs?: RichText, formula?: true): HistoryValue {
+    if (formula) return { text, formula };
     return runs === undefined ? { text } : { text, runs };
 }
 
@@ -289,7 +291,7 @@ export function overlay_state_from_dirty_entry(
     value_intent: ValueDimensionIntent = 'infer',
 ): PresentCellOverlayState {
     const value = history_value(entry.value, entry.valueRuns);
-    const base = history_value(entry.base, entry.baseRuns);
+    const base = history_value(entry.base, entry.baseRuns, entry.baseFormula);
     const base_pending = entry.base_pending === true;
     const link_present = entry.link !== undefined;
     // A link-only entry is the ONLY case where the value fields are not a
@@ -308,7 +310,7 @@ export function overlay_state_from_dirty_entry(
         );
 
     if (value_untouched) {
-        return hyperlink_only_overlay(value, entry.link ?? null, entry.baseLink ?? null);
+        return hyperlink_only_overlay(base, entry.link ?? null, entry.baseLink ?? null);
     }
     if (link_present) {
         return combined_overlay(
@@ -354,6 +356,7 @@ export function dirty_entry_from_overlay_state(
         state.hyperlink.kind === 'present' ? state.hyperlink.value : undefined,
         state.hyperlink.kind === 'present' ? state.hyperlink.base : undefined,
         state.value.kind === 'present' ? {
+            baseFormula: base.formula,
             writeValue: state.value.writeValue,
             retainValue: state.value.retainValue,
             formattingKnown: state.value.formattingKnown,
@@ -361,7 +364,7 @@ export function dirty_entry_from_overlay_state(
             valueEditOrder: state.value.valueEditOrder,
             formulaReferenceBases: state.value.formulaReferenceBases,
             formulaAnchors: state.value.formulaAnchors,
-        } : {},
+        } : { baseFormula: base.formula },
     );
     const base_pending = state.value.kind === 'present' && state.value.basePending;
     return base_pending ? { ...entry, base_pending: true } : entry;
@@ -1032,6 +1035,7 @@ function copy_value(value: HistoryValue, owner: HistoryActionOwner): HistoryValu
     const runs = value.runs;
     return {
         text: owner.own_string(value.text),
+        ...(value.formula ? { formula: value.formula } : {}),
         ...(runs === undefined
             ? {}
             : { runs: { runs: copy_runs(runs.runs, owner) } }),

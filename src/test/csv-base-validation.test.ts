@@ -246,7 +246,11 @@ describe('validate_dirty_bases formatting', () => {
         expect(validate_dirty_bases({ '0:0': draft }, 1, raw, rich_reader({ '0:0': runs })))
             .toEqual({ type: 'valid' });
         expect(validate_dirty_bases({ '0:0': { ...draft, baseRuns: runs } }, 1, raw, rich_reader({})))
-            .toEqual({ type: 'conflicts', keys: ['0:0'], observedBases: { '0:0': { value: base } } });
+            .toEqual({ type: 'conflicts', keys: ['0:0'], observedBases: { '0:0': { value: base, formula: true } } });
+        const observed = { ...draft, base: 'original', observedBase: { value: base, formula: true as const } };
+        expect(validate_dirty_bases({ '0:0': observed }, 1, raw, rich_reader({}))).toEqual({ type: 'valid' });
+        expect(validate_dirty_bases({ '0:0': observed }, 1, raw, rich_reader({ '0:0': runs })))
+            .toEqual({ type: 'conflicts', keys: ['0:0'], observedBases: { '0:0': { value: base, runs } } });
     });
 
     it('conflicts a text-equal base whose source formatting drifted', () => {

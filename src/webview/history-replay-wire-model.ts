@@ -44,11 +44,11 @@ import {
 } from './history-replay-model';
 
 function wire_history_value(value: HistoryValue): WireHistoryValue {
-    return value.runs === undefined ? { text: value.text } : { text: value.text, runs: value.runs };
+    return history_value(value.text, value.runs, value.formula);
 }
 
 function history_value_from_wire(value: WireHistoryValue): HistoryValue {
-    return history_value(value.text, value.runs);
+    return history_value(value.text, value.runs, value.formula);
 }
 
 /** `CellOverlayState` as the wire carries it. */

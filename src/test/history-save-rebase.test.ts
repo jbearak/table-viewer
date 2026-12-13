@@ -592,6 +592,13 @@ describe('saved_history_cells', () => {
         )).toEqual([{ worksheet: SHEET, sourceRow: 2, sourceColumn: 1, value: history_value('B') }]);
     });
 
+    it('records a formula base after an XLSX save and leaves CSV text alone', () => {
+        const saved = operation({ '0:0': '=1+2' }, { '0:0': make_dirty_entry('=1+2', 'A') });
+        expect(saved_history_cells(saved, SHEET, undefined, 'markdown')[0].value)
+            .toEqual({ text: '=1+2', formula: true });
+        expect(saved_history_cells(saved, SHEET, undefined, 'plain')[0].value).toEqual({ text: '=1+2' });
+    });
+
     it('names only the link for an entry whose text was not written', () => {
         expect(saved_history_cells(
             operation({}, { '0:0': make_dirty_entry('A', 'A', undefined, undefined, LINK, null) }),

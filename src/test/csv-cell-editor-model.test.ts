@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+    EditorRetypeHistory,
     apply_held_keys,
     browser_caret_key,
     editor_key_intent,
@@ -21,6 +22,35 @@ const ev = (key: string, mods: Partial<EditorKeyEvent> = {}): EditorKeyEvent => 
     metaKey: false,
     ctrlKey: false,
     ...mods,
+});
+
+describe('EditorRetypeHistory', () => {
+    it('matches grouped browser undo and redo and drops the redo branch on a partial edit', () => {
+        const history = new EditorRetypeHistory(false);
+        history.start('=1');
+        history.input('=12', false, 'insertText');
+        history.input('', true, 'deleteContentBackward');
+        history.input('=', false, 'insertText');
+        history.input('=3', false, 'insertText');
+        history.input('=12', false, 'historyUndo');
+        expect(history.retyped).toBe(false);
+        history.input('=3', false, 'historyRedo');
+        expect(history.retyped).toBe(true);
+        history.input('=12', false, 'historyUndo');
+        history.input('=3', false, 'insertText');
+        expect(history.retyped).toBe(false);
+    });
+
+    it('restores the kind when replacement, undo and redo all have the same text', () => {
+        const history = new EditorRetypeHistory(false);
+        history.start('=1');
+        history.input('=1', true, 'insertFromPaste');
+        expect(history.retyped).toBe(true);
+        history.input('=1', false, 'historyUndo');
+        expect(history.retyped).toBe(false);
+        history.input('=1', false, 'historyRedo');
+        expect(history.retyped).toBe(true);
+    });
 });
 
 describe('editor_key_intent', () => {

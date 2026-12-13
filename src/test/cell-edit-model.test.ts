@@ -62,7 +62,7 @@ describe('cell_edit_text', () => {
     it('uses a formula as the edit text and conflict base', () => {
         const cell = { raw: '58.5', formula: '=E5*F5' };
         expect(cell_edit_text(cell, 'markdown')).toBe('=E5*F5');
-        expect(cell_edit_base(cell)).toEqual({ text: '=E5*F5' });
+        expect(cell_edit_base(cell)).toEqual({ text: '=E5*F5', formula: true });
         expect(parse_cell_edit('=E5*F5', 'markdown')).toEqual({ text: '=E5*F5' });
     });
 });

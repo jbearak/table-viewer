@@ -268,6 +268,7 @@ function with_current_file_side(
         current.text,
         current.rich,
         entry.link !== undefined ? current_link : undefined,
+        current.formula,
     ));
 }
 
@@ -419,6 +420,7 @@ function plan_value_write(
                 kept.text, persisted.text, kept.rich, persisted.rich,
                 link_dimension?.link, link_dimension?.baseLink,
                 {
+                    baseFormula: persisted.formula,
                     formattingKnown: persisted_formatting_known
                         && (moved_from !== undefined || value_edit_order !== undefined)
                         ? true
@@ -440,7 +442,8 @@ function plan_value_write(
     // the new value. Unchanged resident styling then stays the original side,
     // while markup removed by this commit is still a pending formatting edit.
     const historical_base_formatting_known = before_entry !== undefined
-        && (before_entry.baseRuns !== undefined
+        && (before_entry.baseFormula === true
+            || before_entry.baseRuns !== undefined
             || before_entry.formattingKnown === true);
     const can_enrich_legacy_base = before_entry !== undefined
         && (!historical_base_formatting_known || can_adopt_literal_base(before_entry, persisted.rich))
@@ -450,6 +453,8 @@ function plan_value_write(
         ? persisted
         : {
             text: before_entry.base,
+            formula: before_entry.baseFormula ?? (before_entry.baseRuns === undefined
+                && before_entry.base === persisted.text ? persisted.formula : undefined),
             rich: can_enrich_legacy_base ? persisted.rich : before_entry.baseRuns,
         };
     const formatting_known = (before_entry !== undefined
@@ -468,6 +473,7 @@ function plan_value_write(
             link_dimension?.link, link_dimension?.baseLink,
             {
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
+                baseFormula: original.formula,
                 formattingKnown: formatting_known,
                 movedFrom: moved_from,
                 valueEditOrder: value_edit_order,
@@ -566,6 +572,7 @@ function plan_hyperlink_write(
             base.rich,
             next,
             base_link,
+            { baseFormula: base.formula },
         ),
         'link-only',
     );
@@ -647,7 +654,7 @@ export function use_editing(
                 };
             }
             const cell = get_cell?.(source_row, source_col);
-            const base = cell != null && (cell.raw ?? '') === text
+            const base = cell != null && (cell.formula ?? cell.raw ?? '') === text
                 ? cell_edit_base(cell)
                 : { text };
             // `get_cell === undefined` is a consumer that supplies no rich
@@ -658,7 +665,7 @@ export function use_editing(
                 base,
                 history: resident
                     ? {
-                        value: history_value(base.text, base.rich),
+                        value: history_value(base.text, base.rich, base.formula),
                         hyperlink: cell?.hyperlink ?? null,
                     }
                     : undefined,
@@ -681,6 +688,8 @@ export function use_editing(
         return make_observed_file_base(
             persisted.history.value.text,
             persisted.history.value.runs,
+            undefined,
+            persisted.history.value.formula,
         );
     }, [read_persisted_cell]);
 
@@ -767,7 +776,7 @@ export function use_editing(
                     persisted = {
                         base,
                         history: {
-                            value: history_value(base.text, base.rich),
+                            value: history_value(base.text, base.rich, base.formula),
                             hyperlink: materialized?.hyperlink ?? null,
                         },
                     };
@@ -1210,7 +1219,7 @@ export function use_editing(
                 entry.observedBase !== undefined
                 || !dirty_entry_base_formatting_unknown(entry)
             )
-                && !text_changed && !base_runs_match(expected.runs, persisted.base.rich, expected.value);
+                && !text_changed && !base_runs_match(expected.runs, persisted.base.rich, expected.value, expected.formula);
             const text_or_format_changed = text_changed || formatting_changed;
             const current_link = entry.link !== undefined
                 ? persisted.history.hyperlink
@@ -1222,6 +1231,7 @@ export function use_editing(
                 persisted.base.text,
                 persisted.base.rich,
                 current_link,
+                persisted.base.formula,
             ));
         }
         active_store.observe_file_bases(session_id, observations);

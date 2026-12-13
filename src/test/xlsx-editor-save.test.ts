@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { is_strict_wire_dirty_entry, sanitized_wire_dirty_entry, type CellData } from '../types';
+import { validate_dirty_bases } from '../csv-base-validation';
 import { cell_edit_base } from '../cell-edit-model';
 import { parse_xlsx } from '../parse-xlsx';
 import { write_xlsx_cell_edits } from '../xlsx-package';
@@ -66,7 +68,7 @@ async function edit_and_reopen(
     const written = save(bytes);
     const saved = await read(written);
     const base = cell_edit_base(cell);
-    let persisted = history_value(base.text, base.rich);
+    let persisted = history_value(base.text, base.rich, base.formula);
     const replay = (direction: 'undo' | 'redo') => {
         const entry = entries.get(key);
         const plan = plan_history_replay(history.snapshot().undoStack[0].action, direction, () => ({
@@ -89,11 +91,11 @@ async function edit_and_reopen(
     // A formula and a literal of identical spelling still need a history entry.
     const entry = entries.get(key)!;
     history.rebase_saved_cells([{
-        worksheet, sourceRow: 0, sourceColumn: col, value: history_value(entry.value, entry.valueRuns),
+        worksheet, sourceRow: 0, sourceColumn: col, value: history_value(entry.value, entry.valueRuns, saved.formula ? true : undefined),
     }]);
     entries.clear();
     const current = cell_edit_base(saved);
-    persisted = history_value(current.text, current.rich);
+    persisted = history_value(current.text, current.rich, current.formula);
     replay('undo');
     expect(cell_edit_base(await read(save(written)))).toEqual(base);
     replay('redo');
@@ -102,6 +104,11 @@ async function edit_and_reopen(
 }
 
 describe('XLSX editor save', () => {
+    it('keeps interpreting a formula preceded by an empty underline span as a formula', async () => {
+        const saved = await edit_and_reopen(styled, 0, () => '<u></u>=1+2');
+        expect(saved.formula).toBe('=1+2');
+    });
+
     it.each([0, 1])('writes a formula over text in column %i', async (col) => {
         const bytes = write_xlsx_cell_edits(styled, 0, [{ row: 0, col, value: 'Total' }]);
         const saved = await edit_and_reopen(bytes, col, () => '=1+2');
@@ -168,4 +175,50 @@ describe('XLSX editor save', () => {
         expect(saved.formula).toBeUndefined();
         expect(saved.raw).toBe('=1+1+2');
     });
+});
+
+it('identifies an external formula-to-text change on a base recorded by this release', async () => {
+    const read = async (literal: boolean) => (await parse_xlsx(write_xlsx_cell_edits(styled, 0, [{
+        row: 0, col: 0, value: '=1+2', ...(literal ? { runs: [{ text: '=1+2' }] } : {}),
+    }]))).data.sheets[0].rows[0][0]!;
+    const formula = await read(false);
+    const literal = await read(true);
+    const replacement = cell_edit_base(literal);
+    let editing!: ReturnType<typeof use_editing>;
+    function Harness({ cell }: { cell: CellData }) {
+        editing = use_editing(() => cell.formula ?? String(cell.raw), 0, undefined, undefined, {
+            syntax: 'markdown', get_cell: () => cell,
+        });
+        return null;
+    }
+    const root = createRoot(document.createElement('div'));
+    onTestFinished(() => act(() => root.unmount()));
+    act(() => root.render(React.createElement(Harness, { cell: formula })));
+    act(() => editing.commit_edit(0, 0, 'replacement'));
+    const draft = editing.dirty_cells.get('0:0')!;
+    expect(draft).toEqual({ value: 'replacement', base: '=1+2', baseFormula: true, formattingKnown: true });
+    expect(is_strict_wire_dirty_entry(draft)).toBe(true);
+    expect(sanitized_wire_dirty_entry(draft)).toEqual(draft);
+    expect(is_strict_wire_dirty_entry({ ...draft, baseRuns: replacement.rich })).toBe(false);
+    act(() => root.render(React.createElement(Harness, { cell: literal })));
+    expect(editing.conflicted_keys.has('0:0')).toBe(true);
+    expect(editing.dirty_cells.get('0:0')?.observedBase).toEqual({ value: '=1+2', runs: replacement.rich });
+    expect(validate_dirty_bases(
+        { '0:0': draft },
+        1,
+        () => replacement.text,
+        () => replacement.rich,
+    )).toMatchObject({ type: 'conflicts', keys: ['0:0'] });
+
+    // An observed formula must also survive storage and detect an external
+    // replacement, even when the original base had different text.
+    act(() => root.render(React.createElement(Harness, { cell: { ...literal, raw: 'other' } })));
+    act(() => editing.clear_dirty());
+    act(() => editing.commit_edit(0, 0, 'replacement'));
+    act(() => root.render(React.createElement(Harness, { cell: formula })));
+    const observed = editing.dirty_cells.get('0:0')!;
+    expect(observed.observedBase).toEqual({ value: '=1+2', formula: true });
+    expect(sanitized_wire_dirty_entry(observed)).toEqual(observed);
+    act(() => root.render(React.createElement(Harness, { cell: literal })));
+    expect(editing.dirty_cells.get('0:0')?.observedBase).toEqual({ value: '=1+2', runs: replacement.rich });
 });

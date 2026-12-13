@@ -375,6 +375,7 @@ function entry_for_unwritten_cell(
             cell.persisted.text,
             cell.persisted.runs,
             entry.link !== undefined ? cell.persistedHyperlink : undefined,
+            cell.persisted.formula,
         ),
     ));
 }

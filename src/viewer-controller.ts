@@ -85,7 +85,7 @@ import {
 } from './formula-calculation';
 import { formula_moves_for_edit, plan_formula_move } from './formula-move-impact';
 import { is_xlsx_formula_edit, type XlsxCellEdit } from './xlsx-cell-write';
-import { retarget_renamed_structured_formula } from './xlsx-formula';
+import { is_xlsx_formula_text, retarget_renamed_structured_formula } from './xlsx-formula';
 import { header_name_key } from './sheet-name-key';
 import { pending_formula_cells_referencing_provisional_rows } from './pending-formula-rebase';
 import {
@@ -1203,6 +1203,7 @@ function harvest_source_bases(
  * never saw.
  */
 export interface MaterializedReplayCell {
+    readonly formula?: true;
     readonly text: string;
     readonly rich?: RichText;
     readonly hyperlink: CellHyperlink | null;
@@ -1242,8 +1243,10 @@ function materialize_replay_cells(
             // cell from one the projection never showed us.
             if (!links.has(key)) continue;
             const rich_runs = rich.get(key);
+            const text = texts.get(key) ?? '';
             observed.set(`${sheet_index}:${key}`, {
-                text: texts.get(key) ?? '',
+                text,
+                ...(syntax === 'markdown' && !rich_runs && is_xlsx_formula_text(text) ? { formula: true } : {}),
                 ...(rich_runs ? { rich: rich_runs } : {}),
                 hyperlink: links.get(key) ?? null,
             });
@@ -7964,7 +7967,9 @@ export function attach_viewer(
             dirty_edits,
             source_row_count,
             (source_row, col) => observed_bases.texts.get(`${source_row}:${col}`),
-            (source_row, col) => observed_bases.rich.get(`${source_row}:${col}`),
+            edit_syntax === 'markdown'
+                ? (source_row, col) => observed_bases.rich.get(`${source_row}:${col}`)
+                : undefined,
             (source_row, col) => observed_bases.links.get(`${source_row}:${col}`),
         );
         if (validation.type === 'valid') return undefined;
@@ -17655,7 +17660,7 @@ export function attach_viewer(
                 sourceColumn: input.sourceColumn,
                 overlay: input.overlay,
                 persisted: content.rich === undefined
-                    ? { text: content.text }
+                    ? { text: content.text, ...(content.formula ? { formula: content.formula } : {}) }
                     : { text: content.text, runs: content.rich },
                 persistedHyperlink: content.hyperlink,
             }));
@@ -18058,7 +18063,7 @@ export function attach_viewer(
                 ? undefined
                 : {
                     persisted: content.rich === undefined
-                        ? { text: content.text }
+                        ? { text: content.text, ...(content.formula ? { formula: content.formula } : {}) }
                         : { text: content.text, runs: content.rich },
                     persistedHyperlink: content.hyperlink,
                 };
