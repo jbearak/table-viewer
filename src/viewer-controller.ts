@@ -9455,6 +9455,13 @@ export function attach_viewer(
         );
     }
 
+    /**
+     * Whether the user chose Open Anyway for this document. Kept while the
+     * panel stays open, so an external change to a file the user already
+     * admitted reloads without asking again.
+     */
+    let file_size_admitted = false;
+
     async function build_source_with_file_size_decision(
         request: PanelLoadRequest,
         initial: boolean,
@@ -9468,7 +9475,7 @@ export function attach_viewer(
             return {
                 type: 'candidate',
                 candidate: await build_source({
-                    bypassFileSizeLimit: request.bypassFileSizeLimit,
+                    bypassFileSizeLimit: request.bypassFileSizeLimit || file_size_admitted,
                     includeCompareOriginal: include_compare_original,
                     load: request,
                 }),
@@ -9489,6 +9496,7 @@ export function attach_viewer(
                 // open. Carry its admission with the request so a deterministic
                 // downstream error cannot reopen this modal three more times.
                 request.bypassFileSizeLimit = true;
+                file_size_admitted = true;
                 return {
                     type: 'candidate',
                     candidate: await build_source({

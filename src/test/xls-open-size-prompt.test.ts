@@ -40,6 +40,13 @@ function initial_row_counts(panel: { __messages: unknown[] }): number[] {
             : []);
 }
 
+function refresh_row_counts(panel: { __messages: unknown[] }): number[] {
+    return (panel.__messages as HostMessage[]).flatMap((message) =>
+        message.type === 'workbookSnapshot' && message.snapshot.presentation === 'refresh'
+            ? [message.snapshot.meta.sheets[0].rowCount]
+            : []);
+}
+
 beforeEach(() => {
     for (const panel of vscode_mock.__getPanels()) panel.dispose();
     vi.restoreAllMocks();
@@ -86,6 +93,23 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
             'Open Anyway',
             'Change Limit',
         );
+    });
+
+    it('reloads an admitted file on an external change without asking again', async () => {
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+            .mockResolvedValue('Open Anyway' as never);
+        const panel = open_xls('/tmp/dense-reloaded.xls', DENSE);
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([400]));
+
+        const changed = dense_mulrk_workbook(401, 255);
+        vscode_mock.__setStatImplementation(async () => ({ size: changed.byteLength, mtime: 2 }));
+        vscode_mock.__setReadFileImplementation(async () => new Uint8Array(changed));
+        await vscode_mock.__getWatchers()[0].__fireChange();
+        await vi.waitFor(() => expect(refresh_row_counts(panel)).toContain(401));
+
+        expect(warning).toHaveBeenCalledOnce();
     });
 
     it('closes without opening when the user cancels', async () => {
