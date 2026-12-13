@@ -242,4 +242,22 @@ describe('row text weight', () => {
             source.close();
         }
     });
+
+    it('tells a withheld row from one not loaded yet', () => {
+        const posted: { startRow: number; requestId: string }[] = [];
+        const loader = new RowLoader((message: any) => posted.push(message), () => {});
+        loader.configure(0, 5, 1, true, 3, 8 * 1024 * 1024 + 1);
+        expect(loader.effective_page_size).toBe(1);
+        loader.ensure_row_intervals([{ start: 1, end: 2 }]);
+        const reply = (start: number, rows: unknown[][], source_rows: number[]) => loader.on_row_data({
+            type: 'rowData', sheetIndex: 0, startRow: start, rows, sourceRows: source_rows,
+            requestId: posted.find((message) => message.startRow === start)!.requestId, generation: 1,
+        } as never);
+        // The host withholds row 1 (an empty one-row page) and sends row 2.
+        expect(reply(1, [], [])).toBe(true);
+        expect(reply(2, [[null, null, null]], [2])).toBe(true);
+        expect(loader.is_row_withheld(1)).toBe(true);
+        expect(loader.is_row_withheld(2)).toBe(false);
+        expect(loader.is_row_withheld(3)).toBe(false);
+    });
 });

@@ -117,6 +117,8 @@ function edit_one(
 const grid_mock = vi.hoisted(() => ({
     // The loader's page size, as `get_page_size` reports it.
     page_size: 100,
+    // Display rows the host answered without their cells.
+    withheld_rows: new Set<number>(),
     props: null as null | Record<string, unknown>,
     row_resize_props: null as null | Record<string, unknown>,
     row_resize_set_target: vi.fn(),
@@ -307,6 +309,7 @@ vi.mock('../webview/use-row-loader', () => ({
                 }),
             ),
             get_page_size: () => grid_mock.page_size,
+            is_row_withheld: (row: number) => grid_mock.withheld_rows.has(row),
             resident_row_ranges: () => grid_mock.resident_row_ranges,
             present_saved_cells: () => {},
             restore_saved_cells: () => false,
@@ -537,6 +540,7 @@ afterEach(() => {
     additionally_loaded_source_rows.clear();
     grid_mock.sampled_row_count = 0;
     grid_mock.page_size = 100;
+    grid_mock.withheld_rows.clear();
     grid_mock.resident_row_ranges = [{ start: 0, end: 1_000_000 }];
     grid_mock.row_resize_props = null;
     grid_mock.row_resize_set_target.mockReset();
@@ -14179,6 +14183,7 @@ describe('GridShell rows that never loaded', () => {
         ];
         // Source row 1 is withheld: its one-row page came back empty.
         grid_mock.get_row.mockImplementation(((row: number) => row === 1 ? undefined : resident(`row ${row}`)) as never);
+        grid_mock.withheld_rows.add(1);
         grid_mock.source_row_for_display = (row) => row === 1 ? undefined : row;
         const pending = create_pending_row_store({ session_id: 'withheld' });
         expect(pending.install({ session_id: 'withheld' }, {
@@ -14232,6 +14237,12 @@ describe('GridShell rows that never loaded', () => {
             pending_row_store: pending,
             history_store: create_history_store(),
         }));
+        // Not loaded yet is not withheld: the cell keeps its editor and its
+        // provenance, so a batch over it is admitted or refused whole, as before.
+        const painted = (grid_mock.props!.getCellContent as (cell: [number, number]) => {
+            allowOverlay: boolean; clipboardData?: unknown;
+        })([0, 2]);
+        expect(painted).toMatchObject({ allowOverlay: true, clipboardData: { rowIdentity: { kind: 'source' } } });
         const on_cells_edited = grid_mock.props!.onCellsEdited as (
             items: readonly { location: [number, number]; value: { kind: string; data: string } }[],
             source: string,

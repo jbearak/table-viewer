@@ -176,6 +176,7 @@ vi.mock('../webview/use-row-loader', () => ({
         unpin_rows: vi.fn(),
         trim_rows: vi.fn(),
         ensure_rows_loaded: async () => true,
+        is_row_withheld: () => false,
         // Rows are looked up by display row but their *contents* are addressed by
         // source row, exactly as the real loader does: the host ships each page's
         // sourceRows alongside its rows, and a permuted view reorders the rows

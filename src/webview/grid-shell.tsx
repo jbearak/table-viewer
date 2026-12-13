@@ -2436,6 +2436,7 @@ export function GridShell({
         get_compare_base,
         sample_loaded_rows,
         get_page_size,
+        is_row_withheld,
         resident_row_ranges,
         present_saved_cells,
         restore_saved_cells,
@@ -9653,10 +9654,11 @@ export function GridShell({
             // edited; it shows `??` with the reason instead.
             const formula_unrenderable = source_row !== undefined
                 && unrenderable_formula_for_cell(loaded_cell, dirty) !== undefined;
-            // A row the grid never got (still loading, or withheld for its
-            // weight) is not editable: a pending row layout knows its source
-            // row without its cells, as the natural order does not.
-            const editable = cells_accept_edits && source_row !== undefined && loaded_row !== undefined
+            // A row the host withheld for its weight is not editable: a
+            // pending row layout knows its source row without its cells, as the
+            // natural order does not. A row merely not loaded yet stays as it was.
+            const row_withheld = source_row !== undefined && is_row_withheld(source_display_row);
+            const editable = cells_accept_edits && source_row !== undefined && !row_withheld
                 && !pending_removal && !layout_removal && !formula_unrenderable;
             const value_overlay = source_row === undefined || key === undefined
                 ? undefined
@@ -9792,8 +9794,8 @@ export function GridShell({
                 link_modifier_held,
                 diff_colors,
             );
-            // No cut or copy provenance for cells the grid does not hold.
-            if (source_row === undefined || loaded_row === undefined) return grid_cell;
+            // No cut or copy provenance for cells the host withheld.
+            if (source_row === undefined || row_withheld) return grid_cell;
             const dirty_formula_source = edit_syntax === 'markdown'
                 && dirty !== undefined
                 && xlsx_edit_writes_formula(dirty.value, dirty.valueRuns?.runs)
@@ -9838,6 +9840,7 @@ export function GridShell({
             cell_hyperlink,
             moved_links,
             get_row,
+            is_row_withheld,
             show_formatting,
             version,
             git_compare,
