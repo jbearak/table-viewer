@@ -6,7 +6,7 @@
  * `estimatedRowBytes` is set from these weights so the grid asks for pages
  * small enough to stay within its page budget.
  */
-import type { RenderedCell, SheetMeta } from './interface';
+import type { DataSource, RenderedCell, SheetMeta } from './interface';
 
 /** Rows in a full grid page (webview/grid-model.ts PAGE_SIZE). */
 export const GRID_PAGE_ROWS = 100;
@@ -250,4 +250,24 @@ export function withheld_rows_warning(
         : `Sheet "${sheet.name}": ${subject}`;
     return `${where} ${one ? 'is' : 'are'} too large to display; ${one ? 'it shows' : 'they show'} empty, `
         + `and Find and Copy skip ${one ? 'it' : 'them'}.`;
+}
+
+/**
+ * The rows each source has shown blank as too heavy, by sheet, so each row is
+ * named once however often it is asked for. A workbook's withheld rows are
+ * named at open instead (see weighed-store.ts).
+ */
+export class WithheldRowNotices {
+    private readonly rows = new WeakMap<DataSource, Map<number, Set<number>>>();
+
+    /** The warning to show for a newly withheld row; undefined when already named. */
+    note(source: DataSource, sheet_index: number, source_row: number): string | undefined {
+        let sheets = this.rows.get(source);
+        if (sheets === undefined) this.rows.set(source, sheets = new Map());
+        let rows = sheets.get(sheet_index);
+        if (rows === undefined) sheets.set(sheet_index, rows = new Set());
+        if (rows.has(source_row)) return undefined;
+        rows.add(source_row);
+        return withheld_rows_warning(source.meta().sheets[sheet_index], [...rows]);
+    }
 }

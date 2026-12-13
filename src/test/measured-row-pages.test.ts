@@ -7,6 +7,7 @@ import {
     page_rows_for_row_bytes,
     rendered_cell_text_weight,
     withheld_rows_warning,
+    WithheldRowNotices,
 } from '../data-source/row-text-weight';
 import { CompareDataSource } from '../diff-compare/compare-session';
 import { ViewerPanelCore } from '../panel-core';
@@ -179,5 +180,15 @@ describe('pages of a sheet paged by measured text', () => {
         expect(withheld_rows_warning({ name: 'Data' }, [2, 4])).toBe(
             'Sheet "Data": rows 3 and 5 are too large to display; they show empty, and Find and Copy skip them.',
         );
+    });
+
+    it('names each withheld row once per source, and the rows named so far', () => {
+        const notices = new WithheldRowNotices();
+        const source = new FixtureSource([heavy_sheet([['a']])]);
+        expect(notices.note(source, 0, 4)).toBe('Row 5 is too large to display; it shows empty, and Find and Copy skip it.');
+        expect(notices.note(source, 0, 4)).toBeUndefined();
+        expect(notices.note(source, 0, 1)).toMatch(/^Rows 2 and 5 are too large/);
+        // A reload is a new source: its rows are named again.
+        expect(notices.note(new FixtureSource([heavy_sheet([['a']])]), 0, 4)).toMatch(/^Row 5 /);
     });
 });
