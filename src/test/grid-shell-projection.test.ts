@@ -4997,6 +4997,34 @@ describe('GridShell column projection', () => {
         expect(warnings()).toEqual([]);
     });
 
+    // Sol's r3 case: a Parquet or .dta row withheld for its weight is held as
+    // a blank stand-in, so it reads as loaded. Its native copy says it was
+    // copied blank, and its native cut is refused.
+    it('warns of a native copy, and refuses a native cut, of a withheld row', async () => {
+        await render_grid(props({ row_count: 5 }));
+        grid_mock.withheld_rows = new Set([2]);
+        const copy_rows = grid_mock.props!.onCopyRows as (event: {
+            action: 'copy' | 'cut'; rows: { start: number; end: number }[]; columns: number[];
+            copied: number; selected: number;
+        }) => boolean;
+        const event = (action: 'copy' | 'cut', start: number, end: number) =>
+            ({ action, rows: [{ start, end }], columns: [0, 1], copied: end - start + 1, selected: end - start + 1 });
+        const warnings = () => grid_mock.post_message.mock.calls
+            .map(([msg]) => msg as { type: string; message?: string })
+            .filter((msg) => msg.type === 'showWarning')
+            .map((msg) => msg.message);
+        // Control: rows the host holds whole copy and cut as before.
+        expect(copy_rows(event('copy', 0, 1))).toBe(true);
+        expect(copy_rows(event('cut', 0, 1))).toBe(true);
+        expect(warnings()).toEqual([]);
+        expect(copy_rows(event('copy', 1, 2))).toBe(true);
+        expect(copy_rows(event('cut', 1, 2))).toBe(false);
+        expect(warnings()).toEqual([
+            'Copied data was clipped: rows too large to display were copied blank.',
+            'Nothing was cut: some of the selected rows are too large to display.',
+        ]);
+    });
+
     // A Pending Column's cell is read by its row's key, which an unloaded row
     // has only while its layout keeps its source identity.
     it('says a native copy read a Pending Column cell blank when its unloaded row lost its identity', async () => {

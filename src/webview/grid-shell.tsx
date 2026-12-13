@@ -1131,6 +1131,9 @@ export const TOO_MANY_PENDING_COLUMN_HIGHLIGHTS_MESSAGE =
 /** A native cut of rows not loaded yet, refused before it replaces the clipboard. */
 export const NATIVE_CUT_UNLOADED_MESSAGE =
     'Nothing was cut: some of the selected rows are not loaded yet. Scroll through the selection to load it, then cut again.';
+/** A native cut of a row too large to display, whose cells read as a blank stand-in. */
+export const NATIVE_CUT_WITHHELD_MESSAGE =
+    'Nothing was cut: some of the selected rows are too large to display.';
 
 /** Build the row-owned history transition represented by two store snapshots. */
 export function pending_row_history_changes(
@@ -12423,12 +12426,17 @@ export function GridShell({
     }): boolean => {
         const cut = event.action === 'cut';
         let non_resident = false;
+        // A withheld Parquet or .dta row reads as a blank stand-in.
+        let withheld = false;
         for (const { start, end } of event.rows) {
-            for (let row = start; row <= end && !non_resident; row++) {
+            for (let row = start; row <= end && !non_resident && !(cut && withheld); row++) {
                 const projected = pending_projection.row_at(row);
                 if (projected !== undefined && projected.kind !== 'source') continue;
                 const source_display_row = projected?.kind === 'source' ? projected.sourceDisplayRow : row;
-                if (get_row_ref.current(source_display_row) !== undefined) continue;
+                if (get_row_ref.current(source_display_row) !== undefined) {
+                    withheld ||= is_row_withheld(source_display_row);
+                    continue;
+                }
                 if (cut) {
                     non_resident = true;
                     break;
@@ -12448,21 +12456,28 @@ export function GridShell({
                     return entry === undefined || !dirty_entry_value_dimension_present(entry);
                 });
             }
-            if (non_resident) break;
+            if (non_resident || (cut && withheld)) break;
         }
         if (cut) {
-            if (!non_resident) return true;
-            host_bridge.postMessage({ type: 'showWarning', message: NATIVE_CUT_UNLOADED_MESSAGE });
+            if (!non_resident && !withheld) return true;
+            host_bridge.postMessage({
+                type: 'showWarning',
+                message: non_resident ? NATIVE_CUT_UNLOADED_MESSAGE : NATIVE_CUT_WITHHELD_MESSAGE,
+            });
             return false;
         }
         const message = copy_truncation_message({
             rowCapped: event.copied < event.selected,
             nonResident: non_resident,
             rowCap: event.copied,
+            withheld,
         });
         if (message !== null) host_bridge.postMessage({ type: 'showWarning', message });
         return true;
-    }, [get_source_row, merge_index, pending_column_row_target, pending_projection, source_column_for_display, store]);
+    }, [
+        get_source_row, is_row_withheld, merge_index, pending_column_row_target, pending_projection,
+        source_column_for_display, store,
+    ]);
 
     // Whole visible sheet with a header row (delegates to copy_rect, so the same
     // clipboard-failure and truncation handling applies). Because this copies
