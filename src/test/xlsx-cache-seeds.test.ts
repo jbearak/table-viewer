@@ -156,7 +156,9 @@ describe('values changed outside the cell edit list', () => {
             const xml = sheet(out, 1);
             for (const ref of ['E5', 'F5', 'G5']) expect(stored(xml, ref)).not.toContain('<v>');
             const reopened = (await parse_xlsx(out)).data.sheets[0].rows[4];
-            expect(reopened[7]?.raw).toBe(clear ? 'a' : 'four');
+            // The first link's label is the cell's text, and a clear or a
+            // replacement keeps it.
+            expect(reopened[7]?.raw).toBe('a');
             expect(reopened[6]?.formulaResultPending).toBe(true);
         }
     });

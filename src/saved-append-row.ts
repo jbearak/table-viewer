@@ -419,8 +419,13 @@ export function first_unremovable_saved_row(
             }
             continue;
         }
+        // Versions that recorded no digest read such a link as nothing, so
+        // compare the row as they read it.
+        const as_recorded = xlsx_bytes !== undefined && carries_range_spelled_link()
+            ? without_range_spelled_links(cells, source, sheet_index, entry.sourceRow, kinds_at(index))
+            : cells;
         if (saved_row_physical_fingerprint({
-            cells,
+            cells: as_recorded,
             format,
         }) !== saved_row_physical_fingerprint(entry.savedRow)) return { index, reason: 'changed' };
         if (xlsx_bytes === undefined) continue;
@@ -436,6 +441,32 @@ export function first_unremovable_saved_row(
         if (kinds !== stored_value_kinds(cells, stored)) return { index, reason: 'changed' };
     }
     return undefined;
+}
+
+/**
+ * A row's cells without what its one-cell links spelled as ranges (`B4:B4`)
+ * supply: the link, and on a cell with no stored value, the link's display
+ * text. Versions before the reader showed those read the row this way.
+ */
+function without_range_spelled_links(
+    cells: Readonly<Record<string, PendingRowCell>>,
+    source: DataSource,
+    sheet_index: number,
+    source_row: number,
+    stored: ReadonlyMap<number, string>,
+): Readonly<Record<string, PendingRowCell>> {
+    const out: Record<string, PendingRowCell> = { ...cells };
+    for (const range of source.meta().sheets[sheet_index]?.hyperlinkRanges ?? []) {
+        if (range.firstRow !== source_row || range.lastRow !== source_row) continue;
+        if (range.firstColumn !== range.lastColumn) continue;
+        const column = range.firstColumn;
+        const cell = out[column];
+        if (cell === undefined) continue;
+        const { link: _link, ...rest } = cell;
+        if (!stored.has(column) || (rest.value === '' && rest.valueRuns === undefined)) delete out[column];
+        else out[column] = rest;
+    }
+    return out;
 }
 
 /**

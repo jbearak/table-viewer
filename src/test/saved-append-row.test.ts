@@ -506,7 +506,7 @@ describe('saved appended rows', () => {
         });
 
         it.each([
-            ['<hyperlink ref=" B03 " location="People!A1" display="Approved"/>', 'Original'],
+            ['<hyperlink ref="B3:C3" location="People!A1" display="Approved"/>', 'Original'],
             ['<hyperlink ref="B03" location="People!A1"/>', ''],
         ])('keeps a row when the visible label changes after %s', async (first, original) => {
             const linked = (links: string) => {
@@ -517,7 +517,7 @@ describe('saved appended rows', () => {
                 return zip.write();
             };
             const approved = '<hyperlink ref="B03" location="People!A1" display="Approved"/>';
-            // A range cannot supply cell text. An earlier, unlabelled
+            // A multi-cell range cannot supply cell text. An earlier, unlabelled
             // singleton can also hide another label at the same coordinate.
             const before = linked(first + (original === '' ? approved : ''));
             const savedRow = snapshot_of(await build_source_from_buffer(before, 'book.xlsx'), 2, before);
@@ -550,6 +550,36 @@ describe('saved appended rows', () => {
             const changed = await build_source_from_buffer(after, 'book.xlsx');
             expect(first_unremovable_saved_row(changed, 0, [{ sourceRow: 2, savedRow }], after))
                 .toEqual({ index: 0, reason: 'changed' });
+        });
+
+        it.each([
+            ['a stored value', '<c r="B3"><v>7</v></c>'],
+            ['no cell of its own', ''],
+        ])('reads a digest-less receipt over a B3:B3 link on %s as the version that wrote it did', async (_name, b3) => {
+            // Those versions showed neither the link nor its label, and a
+            // receipt they wrote records the row without them.
+            const row = (cell: string, link: boolean) => {
+                const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c>' + cell));
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                if (link) zip.replace(SHEET, enc.encode(xml.replace('</sheetData>', '</sheetData><hyperlinks>'
+                    + '<hyperlink ref="B3:B3" location="People!A1" display="Label"/></hyperlinks>')));
+                return zip.write();
+            };
+            const plain = row(b3, false);
+            const { rowXmlDigest: _digest, valueKinds: _kinds, ...savedRow } =
+                snapshot_of(await build_source_from_buffer(plain, 'book.xlsx'), 2, plain);
+            const linked = row(b3, true);
+            const source = await build_source_from_buffer(linked, 'book.xlsx');
+            expect(source_row_cells_for_fingerprint(source, 0, 2)[1]).toMatchObject({
+                value: b3 === '' ? 'Label' : '7',
+                link: { kind: 'internal', location: 'People!A1' },
+            });
+            expect(first_unremovable_saved_row(source, 0, [{ sourceRow: 2, savedRow }], linked))
+                .toEqual({ index: 0, reason: 'olderReceipt' });
+            const edited = row('<c r="B3"><v>8</v></c>', true);
+            expect(first_unremovable_saved_row(
+                await build_source_from_buffer(edited, 'book.xlsx'), 0, [{ sourceRow: 2, savedRow }], edited,
+            )).toEqual({ index: 0, reason: 'changed' });
         });
 
         it('ignores an empty default cell but keeps a cell with style or metadata', async () => {
