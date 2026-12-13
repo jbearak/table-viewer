@@ -2208,6 +2208,16 @@ export interface CsvDirtyEntry {
      */
     readonly baseKind?: StoredCellKind;
     /**
+     * How the file stores this cell can no longer be trusted: a kind was
+     * known for it, then rows may have moved under it (another panel's Save,
+     * a reshaping refresh, a layout change) or the memory of it overflowed.
+     * `baseKind` and history's kinds may name another cell's content. Save
+     * treats the cell as a conflict while the file's kind can be read,
+     * reporting the file side with its kind; adopting that side, read by the
+     * host with its kind (`EditSessionStore.observe_file_bases`), clears it.
+     */
+    readonly fileKindUnknown?: true;
+    /**
      * Pending whole-cell hyperlink, when the user changed it: a link to write,
      * or `null` to clear. ABSENT means "no link change" — the value dimension
      * alone is dirty and the save leaves the cell's link untouched. A
@@ -2605,6 +2615,7 @@ export type CsvDirtyMap = Readonly<Record<string, CsvDirtyEntry>>;
 export interface DirtyEntryOptions {
     readonly baseFormula?: true;
     readonly baseKind?: StoredCellKind;
+    readonly fileKindUnknown?: true;
     readonly observedBase?: CsvObservedFileBase;
     readonly writeValue?: true;
     readonly retainValue?: true;
@@ -2638,6 +2649,7 @@ export function make_dirty_entry(
         ...(baseRuns !== undefined ? { baseRuns } : {}),
         ...(options.baseFormula === true ? { baseFormula: true as const } : {}),
         ...(options.baseKind !== undefined ? { baseKind: options.baseKind } : {}),
+        ...(options.fileKindUnknown === true ? { fileKindUnknown: true as const } : {}),
         ...(link !== undefined ? { link } : {}),
         ...(baseLink !== undefined ? { baseLink } : {}),
         ...(options.observedBase !== undefined ? { observedBase: options.observedBase } : {}),
@@ -2681,6 +2693,7 @@ export function copy_dirty_entry(
             observedBase: merged.observedBase,
             baseFormula: merged.baseFormula,
             baseKind: merged.baseKind,
+            fileKindUnknown: merged.fileKindUnknown,
             writeValue: merged.writeValue,
             retainValue: merged.retainValue,
             formattingKnown: merged.formattingKnown,
@@ -2795,7 +2808,24 @@ export function dirty_entry_with_observed_file_base(
  */
 export type KnownFileKind =
     | { readonly value: string; readonly kind: StoredCellKind }
-    | { readonly valueDigest: string; readonly kind: StoredCellKind };
+    | { readonly valueDigest: string; readonly kind: StoredCellKind }
+    | UnknownFileKind;
+
+/**
+ * A kind was known for the cell but can no longer be trusted
+ * (`CsvDirtyEntry.fileKindUnknown`): an entry that comes back takes the
+ * sentinel, whatever its text.
+ */
+export interface UnknownFileKind {
+    readonly unknown: true;
+    readonly kind?: undefined;
+}
+
+export const UNKNOWN_FILE_KIND: UnknownFileKind = Object.freeze({ unknown: true as const });
+
+export function is_unknown_file_kind(known: unknown): known is UnknownFileKind {
+    return typeof known === 'object' && known !== null && (known as { unknown?: unknown }).unknown === true;
+}
 
 /** Longest text `KnownFileKind` keeps verbatim. */
 export const KNOWN_FILE_TEXT_LIMIT = 32;
@@ -2815,6 +2845,7 @@ export function known_file_kind_matches(
     known: KnownFileKind | CsvObservedFileBase,
     text: string,
 ): boolean {
+    if ('unknown' in known) return false;
     if ('value' in known) return known.value === text;
     return text.length > KNOWN_FILE_TEXT_LIMIT && known_file_text_digest(text) === known.valueDigest;
 }
@@ -2828,12 +2859,19 @@ export function known_file_kind_matches(
  * rebuilt from text, so without this it knows no kind and Save compares text
  * alone. The kind goes on the entry's file side, never its base, and only
  * while that side still shows the same text; an entry that already observed a
- * kind of its own keeps it, as newer.
+ * kind of its own keeps it, as newer. A kind no longer trusted
+ * (`UnknownFileKind`) gives the entry `fileKindUnknown`, whatever its text.
  */
 export function dirty_entry_with_known_file_kind(
     entry: CsvDirtyEntry,
     known: KnownFileKind | CsvObservedFileBase | undefined,
 ): CsvDirtyEntry {
+    // Whatever kind the entry says it observed: the renderer derives one from
+    // its base, which is what can no longer be trusted. Only the host's read
+    // clears it (`EditSessionStore.observe_file_bases`).
+    if (is_unknown_file_kind(known)) {
+        return entry.fileKindUnknown === true ? entry : copy_dirty_entry(entry, { fileKindUnknown: true });
+    }
     if (known?.kind === undefined || entry.observedBase?.kind !== undefined) return entry;
     const side = dirty_entry_observed_base(entry);
     if (side.kind === known.kind || !known_file_kind_matches(known, side.value)) return entry;
@@ -2860,6 +2898,7 @@ export function sanitized_dirty_entry(entry: {
     readonly baseRuns?: unknown;
     readonly baseFormula?: unknown;
     readonly baseKind?: unknown;
+    readonly fileKindUnknown?: unknown;
     readonly link?: unknown;
     readonly baseLink?: unknown;
     readonly observedBase?: unknown;
@@ -2958,6 +2997,7 @@ export function sanitized_dirty_entry(entry: {
             baseFormula: entry.baseFormula === true && entry.baseRuns === undefined
                 && is_xlsx_formula_text(entry.base) ? true : undefined,
             baseKind: is_stored_cell_kind(entry.baseKind) ? entry.baseKind : undefined,
+            fileKindUnknown: entry.fileKindUnknown === true ? true : undefined,
             writeValue: entry.writeValue === true ? true : undefined,
             retainValue: entry.retainValue === true ? true : undefined,
             formattingKnown: entry.formattingKnown === true ? true : undefined,
@@ -3046,6 +3086,7 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
         value.baseFormula !== true || value.baseRuns !== undefined || !is_xlsx_formula_text(value.base)
     )) return false;
     if (value.baseKind !== undefined && !is_stored_cell_kind(value.baseKind)) return false;
+    if (value.fileKindUnknown !== undefined && value.fileKindUnknown !== true) return false;
     if (value.formattingKnown !== undefined && value.formattingKnown !== true) return false;
     if (value.movedFrom !== undefined && !is_valid_move_provenance(value.movedFrom)) return false;
     if (value.valueEditOrder !== undefined && !is_valid_value_edit_order(value.valueEditOrder)) {
@@ -3139,6 +3180,7 @@ export function dirty_entries_equal(
         && optional_runs_equal(left.valueRuns, right.valueRuns)
         && left.baseFormula === right.baseFormula
         && left.baseKind === right.baseKind
+        && left.fileKindUnknown === right.fileKindUnknown
         && optional_runs_equal(left.baseRuns, right.baseRuns)
         && optional_links_equal(left.link, right.link)
         && optional_links_equal(left.baseLink, right.baseLink)
@@ -3775,6 +3817,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'baseRuns',
     'baseFormula',
     'baseKind',
+    'fileKindUnknown',
     'link',
     'baseLink',
     'observedBase',

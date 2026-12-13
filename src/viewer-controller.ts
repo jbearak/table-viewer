@@ -8060,7 +8060,11 @@ export function attach_viewer(
             const kinded: Record<string, CsvDirtyEntry> = {};
             const wanted: (readonly [number, number])[] = [];
             for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
-                if (entry.baseKind === undefined && dirty_entry_observed_base(entry).kind === undefined) continue;
+                if (
+                    entry.baseKind === undefined
+                    && entry.fileKindUnknown !== true
+                    && dirty_entry_observed_base(entry).kind === undefined
+                ) continue;
                 const coordinates = parse_cell_key(key);
                 if (coordinates === undefined) continue;
                 kinded[key] = entry;

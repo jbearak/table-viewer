@@ -186,9 +186,17 @@ export function validate_dirty_bases(
                 changed = true;
             }
         }
-        const records_kind = entry.baseKind !== undefined || expected.kind !== undefined;
+        const records_kind = entry.baseKind !== undefined || expected.kind !== undefined
+            || entry.fileKindUnknown === true;
         const current_kind = records_kind ? read_kind?.(source_row, col) : undefined;
-        if (!changed && current_kind !== undefined && current_kind !== expected.kind) changed = true;
+        // A kind no longer trusted (`CsvDirtyEntry.fileKindUnknown`) is a
+        // conflict whatever the file stores, so the person sees the file
+        // side, and its kind, before anything is written over it.
+        if (
+            !changed
+            && current_kind !== undefined
+            && (entry.fileKindUnknown === true || current_kind !== expected.kind)
+        ) changed = true;
         if (!changed) continue;
         conflicted_keys.push(key);
         // A missing link reader cannot establish a safe next compare-and-set
