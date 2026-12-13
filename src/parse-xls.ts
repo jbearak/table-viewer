@@ -250,6 +250,18 @@ class RecordTable implements Iterable<BiffRecord> {
         return this.lengths[index];
     }
 
+    /** The record's length with its CONTINUE records', which follow it in the stream. */
+    total_length_at(index: number): number {
+        let total = 0;
+        let pos = this.offsets[index];
+        for (let part = 0; part <= this.continues[index]; part++) {
+            const length = this.stream.readUInt16LE(pos + 2);
+            total += length;
+            pos += 4 + length;
+        }
+        return total;
+    }
+
     /** The 16-bit field at `at` in the record's own bytes, read in place. */
     uint16_at(index: number, at: number): number {
         return this.stream.readUInt16LE(this.offsets[index] + 4 + at);
@@ -419,14 +431,12 @@ export function read_biff8_string(buf: Buffer, offset: number, char_count: numbe
         value = buf.toString('utf16le', pos, pos + chars_to_read * 2);
         pos += chars_to_read * 2;
     } else {
-        value = '';
         const chars_to_read = Math.min(char_count, Math.max(0, buf.length - pos));
         if (chars_to_read < char_count) {
             warn_malformed_record('Truncated compressed BIFF8 string; returning partial value');
         }
-        for (let i = 0; i < chars_to_read; i++) {
-            value += String.fromCharCode(buf[pos + i]);
-        }
+        // Compressed text is one byte per character, which latin1 decodes as is.
+        value = buf.toString('latin1', pos, pos + chars_to_read);
         pos += chars_to_read;
     }
 
@@ -475,7 +485,9 @@ function read_biff8_string_chunked(
     }
 
     let is_utf16 = (flags & 0x01) !== 0;
-    let value = '';
+    // Each chunk's text, decoded whole and joined once: a character at a time
+    // built a rope node per character, ~32 bytes each.
+    const pieces: string[] = [];
     let chars_remaining = char_count;
 
     // abs_pos only moves forward, so the chunk holding it is found by a
@@ -504,15 +516,9 @@ function read_biff8_string_chunked(
         }
 
         if (chars_in_chunk > 0) {
-            if (is_utf16) {
-                value += total_buf.toString('utf16le', abs_pos, abs_pos + chars_in_chunk * 2);
-                abs_pos += chars_in_chunk * 2;
-            } else {
-                for (let j = 0; j < chars_in_chunk; j++) {
-                    value += String.fromCharCode(total_buf[abs_pos + j]);
-                }
-                abs_pos += chars_in_chunk;
-            }
+            const bytes = chars_in_chunk * char_size;
+            pieces.push(total_buf.toString(is_utf16 ? 'utf16le' : 'latin1', abs_pos, abs_pos + bytes));
+            abs_pos += bytes;
             chars_remaining -= chars_in_chunk;
         }
 
@@ -526,7 +532,7 @@ function read_biff8_string_chunked(
     abs_pos += rich_text_runs * 4;
     abs_pos += ext_string_size;
 
-    return { value, bytesRead: abs_pos - data_offset };
+    return { value: pieces.length === 1 ? pieces[0] : pieces.join(''), bytesRead: abs_pos - data_offset };
 }
 
 // --- Layer 2: Record Readers ---
@@ -595,7 +601,9 @@ function read_sst(records: Iterable<BiffRecord>): string[] {
 
             // Now read char_count characters, handling CONTINUE boundaries
             let is_utf16 = (flags & 0x01) !== 0;
-            let value = '';
+            // Each chunk's text, decoded whole and joined once (see
+            // read_biff8_string_chunked).
+            const pieces: string[] = [];
             let chars_remaining = char_count;
             let trailing_utf16_byte: number | null = null;
 
@@ -624,15 +632,9 @@ function read_sst(records: Iterable<BiffRecord>): string[] {
                 }
 
                 if (chars_in_chunk > 0) {
-                    if (is_utf16) {
-                        value += total_buf.toString('utf16le', abs_pos, abs_pos + chars_in_chunk * 2);
-                        abs_pos += chars_in_chunk * 2;
-                    } else {
-                        for (let j = 0; j < chars_in_chunk; j++) {
-                            value += String.fromCharCode(total_buf[abs_pos + j]);
-                        }
-                        abs_pos += chars_in_chunk;
-                    }
+                    const bytes = chars_in_chunk * char_size;
+                    pieces.push(total_buf.toString(is_utf16 ? 'utf16le' : 'latin1', abs_pos, abs_pos + bytes));
+                    abs_pos += bytes;
                     chars_remaining -= chars_in_chunk;
                 } else if (is_utf16 && bytes_left_in_chunk === 1) {
                     trailing_utf16_byte = total_buf[abs_pos];
@@ -649,7 +651,7 @@ function read_sst(records: Iterable<BiffRecord>): string[] {
                             warn_malformed_record('Stopping SST parsing at truncated UTF-16 continuation');
                             break;
                         }
-                        value += Buffer.from([trailing_utf16_byte, total_buf[abs_pos]]).toString('utf16le');
+                        pieces.push(Buffer.from([trailing_utf16_byte, total_buf[abs_pos]]).toString('utf16le'));
                         trailing_utf16_byte = null;
                         abs_pos += 1;
                         chars_remaining -= 1;
@@ -664,7 +666,7 @@ function read_sst(records: Iterable<BiffRecord>): string[] {
             abs_pos = Math.min(total_buf.length, abs_pos + rich_text_runs * 4);
             abs_pos = Math.min(total_buf.length, abs_pos + ext_string_size);
 
-            strings.push(value);
+            strings.push(pieces.length === 1 ? pieces[0] : pieces.join(''));
         }
 
         break;
@@ -1346,11 +1348,15 @@ interface SheetSlice {
     range: { start: number; end: number } | null;
 }
 
-interface OpenedWorkbook {
+interface OpenedWorkbook extends WorkbookLayout {
+    sst: string[];
+}
+
+/** An opened workbook before its shared strings are decoded. */
+interface WorkbookLayout {
     /** The Workbook stream's length, which the records are read from. */
     stream_length: number;
     records: RecordTable;
-    sst: string[];
     fonts: FontEntry[];
     xfs: XfEntry[];
     format_map: Map<number, string>;
@@ -1366,7 +1372,11 @@ interface OpenedWorkbook {
  * streaming `parse_xls_streaming` so the validation, global-table reads, sheet
  * boundary detection and warning ordering are byte-identical across both paths.
  */
-function open_workbook(buffer: Buffer): OpenedWorkbook {
+function open_workbook(
+    buffer: Buffer,
+    /** Called before the shared strings, often most of the text, are decoded. */
+    before_shared_strings?: (layout: WorkbookLayout) => void,
+): OpenedWorkbook {
     malformed_warnings = 0;
     const warnings: string[] = [];
 
@@ -1417,8 +1427,7 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
         throw new Error('Password-protected .xls files are not supported');
     }
 
-    // Read global tables
-    const sst = read_sst(records.of_type(RT_SST));
+    // Read global tables; the shared strings last, after the layout check.
     const fonts = read_fonts(records.of_type(RT_FONT));
     const xfs = read_xfs(records.of_type(RT_XF));
     const format_map = read_formats(records.of_type(RT_FORMAT));
@@ -1492,9 +1501,11 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
         sheets.push({ name: entry.name, range: { start: start_idx, end: end_idx } });
     });
 
-    return {
-        stream_length: wb_buf.length, records, sst, fonts, xfs, format_map, datemode, budget, sheets, warnings,
+    const layout: WorkbookLayout = {
+        stream_length: wb_buf.length, records, fonts, xfs, format_map, datemode, budget, sheets, warnings,
     };
+    before_shared_strings?.(layout);
+    return { ...layout, sst: read_sst(records.of_type(RT_SST)) };
 }
 
 /**
@@ -1508,6 +1519,10 @@ const OPEN_BYTES_PER_SLOT = 12;
 const OPEN_BYTES_PER_NUMBER = 17;
 const OPEN_BYTES_PER_DISTINCT_NUMBER = 170;
 const OPEN_BYTES_PER_OTHER_CELL = 20;
+/** Per byte of text, CONTINUE records included: its string, the copy it is decoded from, and its share of the peak. */
+const OPEN_BYTES_PER_TEXT_BYTE = 3;
+/** Per shared string, beyond its text. */
+const OPEN_BYTES_PER_STRING = 32;
 
 /** Hashes a sketch keeps before it halves its sampling rate. */
 const DISTINCT_SKETCH_SIZE = 4096;
@@ -1559,9 +1574,18 @@ class DistinctNumberSketch {
  * is the wrong measure for an .xls: a 101.7 MB sheet of numbers holds 16.7 M
  * cells.
  */
-function estimated_open_bytes(wb: OpenedWorkbook): number {
+function estimated_open_bytes(wb: WorkbookLayout): number {
     const { records } = wb;
     let bytes = wb.stream_length;
+    // The shared strings: each decoded, with the record and its CONTINUE
+    // records copied whole while they are, and a string's own overhead.
+    for (let index = 0; index < records.length; index++) {
+        if (records.type_at(index) !== RT_SST) continue;
+        const payload = records.total_length_at(index);
+        const strings = payload >= 8 ? Math.min(records.uint32_at(index, 4), Math.floor(payload / 3)) : 0;
+        bytes += OPEN_BYTES_PER_TEXT_BYTE * payload + strings * OPEN_BYTES_PER_STRING;
+        break; // only the first SST is read
+    }
     const populated = new Uint8Array(MAX_XLS_ROWS);
     for (const slice of wb.sheets) {
         if (slice.range === null) continue;
@@ -1581,7 +1605,7 @@ function estimated_open_bytes(wb: OpenedWorkbook): number {
                 continue;
             }
             if (type === RT_STRING) {
-                bytes += length;
+                bytes += OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index);
                 continue;
             }
             if (!CELL_RECORD_TYPES.has(type) || length < 6) continue;
@@ -1599,7 +1623,8 @@ function estimated_open_bytes(wb: OpenedWorkbook): number {
                 distinct.add(records.double_at(index, 6));
                 numbers++;
             } else {
-                bytes += OPEN_BYTES_PER_OTHER_CELL + (type === RT_LABEL ? length : 0);
+                bytes += OPEN_BYTES_PER_OTHER_CELL
+                    + (type === RT_LABEL ? OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index) : 0);
             }
         }
         bytes += numbers * OPEN_BYTES_PER_NUMBER
@@ -1613,8 +1638,20 @@ function estimated_open_bytes(wb: OpenedWorkbook): number {
 
 /** {@link estimated_open_bytes} for an .xls file's bytes. */
 export function estimate_xls_open_bytes(buffer: Buffer): number {
-    return estimated_open_bytes(open_workbook(buffer));
+    let estimated = 0;
+    try {
+        open_workbook(buffer, (layout) => {
+            estimated = estimated_open_bytes(layout);
+            throw ESTIMATED;
+        });
+    } catch (error) {
+        if (error !== ESTIMATED) throw error;
+    }
+    return estimated;
 }
+
+/** Stops {@link estimate_xls_open_bytes}'s open once the estimate is taken. */
+const ESTIMATED = Symbol('estimated');
 
 /** The records that hold a cell. */
 const CELL_RECORD_TYPES: ReadonlySet<number> = new Set([
@@ -1659,15 +1696,15 @@ export function parse_xls_streaming(
     buffer: Buffer,
     options: { maxOpenBytes?: number; onOpenEstimate?: (bytes: number) => void } = {},
 ): StreamingWorkbook {
-    const wb = open_workbook(buffer);
-    if (options.maxOpenBytes !== undefined || options.onOpenEstimate !== undefined) {
-        // Before any sheet is read: asked about, the user may not open it.
-        const estimated = estimated_open_bytes(wb);
+    const wants_estimate = options.maxOpenBytes !== undefined || options.onOpenEstimate !== undefined;
+    // Before any text or cell is decoded: asked about, the user may not open it.
+    const wb = open_workbook(buffer, wants_estimate ? (layout) => {
+        const estimated = estimated_open_bytes(layout);
         options.onOpenEstimate?.(estimated);
         if (options.maxOpenBytes !== undefined && estimated > options.maxOpenBytes) {
             throw new FileSizeLimitExceededError(buffer.length, options.maxOpenBytes, estimated);
         }
-    }
+    } : undefined);
 
     const sheets: StreamingSheet[] = [];
     const workings: PackedSheetWorking[] = [];
