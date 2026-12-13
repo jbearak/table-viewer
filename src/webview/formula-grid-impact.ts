@@ -107,10 +107,11 @@ export function tail_link_roots(
         try {
             ({ links } = replay_rectangle_links(starting, cuts, count => {
                 if (count > MAX_SHEET_HYPERLINKS) throw new LinkReplayLimitError();
-            }));
+            }, undefined, true));
         } catch (error) {
-            // Save reports the limit. Preview keeps the ordinary edit roots.
-            if (error instanceof LinkReplayLimitError) return [];
+            // This sheet's link remnants are left out. Other sheets and
+            // the ordinary edit roots still recalculate.
+            if (error instanceof LinkReplayLimitError) continue;
             throw error;
         }
         for (const { origin, changed, rects } of links) {

@@ -272,6 +272,10 @@ export function replay_rectangle_links(
     moves: readonly CutLinkMove[],
     check_count?: (count: number) => void,
     stats?: { visits: number },
+    /** Stop with LinkReplayLimitError once overlapping links make the
+     * walk far longer than any real sheet needs. Only the preview stops:
+     * Save always finishes. */
+    bound_visits = false,
 ): { readonly links: readonly ReplayedRectangleLink[]; readonly touched: boolean } {
     // An original loses every cell touched by any gesture, exactly once.
     // Later gestures can only put single-cell copies back. Visit those holes
@@ -316,7 +320,7 @@ export function replay_rectangle_links(
     };
     // Consecutive holes can consume whole columns without emitting a
     // single fragment. Bound that work independently of the output limit.
-    const visit_limit = 1_000_000 + 8 * cells.size;
+    const visit_limit = bound_visits ? 1_000_000 + 8 * cells.size : Infinity;
     let visits = 0;
     const live = new Map<string, number>();
     if (covering) for (const { row, column } of [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column)) {
@@ -324,7 +328,7 @@ export function replay_rectangle_links(
         for (const range of covering(row, column)) {
             if (stats) stats.visits++;
             if (++visits > visit_limit) {
-                throw new LinkReplayLimitError("Can't save: too many links overlap the moved cells.");
+                throw new LinkReplayLimitError('Too many links overlap the moved cells.');
             }
             last = Math.max(last, range.order);
             advance(range, row);
