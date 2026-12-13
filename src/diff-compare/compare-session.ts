@@ -185,6 +185,7 @@ function without_one_side_capabilities(sheet: SheetMeta): SheetMeta {
     if (sheet.excelFirstRowHeader === undefined && sheet.pagedByMeasuredText === undefined) return sheet;
     // A compare page also carries the other side's rows and the diff, which
     // the host's page measure does not cover, so Compare pages as it did.
+    // `readsFileOnDemand` stays: the modified side still reads its file.
     const { excelFirstRowHeader: _withheld, pagedByMeasuredText: _measured, ...rest } = sheet;
     return rest;
 }

@@ -12017,6 +12017,13 @@ export function App(): React.JSX.Element {
             || view_choice_waits(active_sheet_index)
             || inserted_rows_refuse_transform(active_sheet_index)
         ) return;
+        // A sheet that reads its file as it goes asks the host every time (see
+        // the histogram request below). Drop the shown histogram in the same
+        // render, or the editor's first render would choose its draft's
+        // condition from the old one before the request marks it loading.
+        if (meta_ref.current?.sheets[active_sheet_index]?.readsFileOnDemand === true) {
+            set_filter_histogram({ key: '', value: { status: 'loading' } });
+        }
         set_filter_editor({ column_index, anchor, restore_focus, origin });
     }, [
         active_sheet_index,
@@ -12041,8 +12048,9 @@ export function App(): React.JSX.Element {
         const key = `${request_source_generation}:${sheet_index}:${column_index}`;
         // A Parquet or .dta sheet reads its file as it goes, and the file can
         // change on disk with nothing here knowing: the host's own cache
-        // answers as fast and checks the file first.
-        const reads_file = meta_ref.current?.sheets[sheet_index]?.pagedByMeasuredText === true;
+        // answers as fast and checks the file first. Compare keeps this flag
+        // (not the page measure) for such a working-tree file.
+        const reads_file = meta_ref.current?.sheets[sheet_index]?.readsFileOnDemand === true;
         const cached = reads_file ? undefined : histogram_cache_ref.current.get(key);
         if (cached) {
             set_filter_histogram({

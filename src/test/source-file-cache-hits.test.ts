@@ -5,9 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { writeDta, writeParquet } from 'dta-parser-1.1';
 import { FileDtaDataSource } from '../data-source/file-dta-source';
 import { FileParquetDataSource } from '../data-source/file-parquet-source';
+import type { DataSource } from '../data-source/interface';
 import { SourceFileChangedError } from '../data-source/source-file';
+import { CompareDataSource } from '../diff-compare/compare-session';
 import { ViewerPanelCore } from '../panel-core';
 import { transform_schema_for_sheet, type HostMessage } from '../types';
+import { FixtureSource } from './helpers/fixture-source';
 
 const ROWS = 4096;
 
@@ -71,19 +74,21 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
         directory = undefined;
     });
 
-    async function setup() {
+    /** `wrap`: what the panel serves instead of the file's own source (Compare). */
+    async function setup(wrap?: (source: DataSource) => DataSource) {
         directory = fs.mkdtempSync(path.join(os.tmpdir(), `tv-cache-hits-${ext}-`));
         const file = path.join(directory, `rows.${ext}`);
         fs.writeFileSync(file, write(100_000));
         const opened_ctime = fs.statSync(file).ctimeMs;
         const source = await open(file);
+        const served = wrap?.(source) ?? source;
         const posted: Posted[] = [];
         const changed = vi.fn();
         /** Runs inside a sort's persistence await, when set. */
         const commit_hook: { current?: () => Promise<void> } = {};
         const core = new ViewerPanelCore({
             webview: { postMessage: async (message: HostMessage) => { posted.push(message); return true; } },
-        } as never, source, {
+        } as never, served, {
             onSourceChanged: changed,
             onTransformCommit: async () => { await commit_hook.current?.(); },
         });
@@ -124,7 +129,7 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
             core.dispose();
             source.close();
         };
-        return { file, opened_ctime, source, core, posted, changed, commit_hook, rows, histogram, sort, dispose };
+        return { file, opened_ctime, source, served, core, posted, changed, commit_hook, rows, histogram, sort, dispose };
     }
 
     it.each([
@@ -266,6 +271,28 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
             const first = await histogram();
             expect(first.error).toBeUndefined();
             expect(first.bins[0]).toMatchObject({ lo: 100_000 });
+            overwrite_in_place(file, write(200_000));
+            expect((await histogram()).error).toEqual(expect.any(String));
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
+        } finally {
+            dispose();
+        }
+    });
+
+    it('tells the grid, through Compare too, to ask the host rather than keep a histogram', async () => {
+        // The grid keeps histograms by source generation; nothing tells it a
+        // file rewritten in place changed until a row request finds out. The
+        // sheet's meta is what makes it ask the host, whose cache checks the file.
+        const original = new FixtureSource([{
+            name: 'Sheet1',
+            rows: Array.from({ length: ROWS }, (_, row) => [String(300_000 + row)]),
+        }]);
+        const { file, served, core, changed, histogram, dispose } = await setup(
+            (source) => new CompareDataSource(source, original),
+        );
+        try {
+            expect(served.meta().sheets[0].readsFileOnDemand).toBe(true);
+            expect((await histogram()).error).toBeUndefined();
             overwrite_in_place(file, write(200_000));
             expect((await histogram()).error).toEqual(expect.any(String));
             expect(changed.mock.calls).toEqual([[core.source_generation]]);
