@@ -292,6 +292,13 @@ describe("joinSelectionRanges", () => {
         expect(defined).toBeLessThan(3600);
     });
 
+    it("joins sizes that round away beside large coordinates as comparing pairs did", () => {
+        // 2 ** 52 + 0.25 and 2 ** 52 + 0.5 both round to an integer.
+        const ranges = [r(2 ** 52, 0, 0.25, 1), r(2 ** 52, 0, 0.5, 1)];
+        expect(joinSelectionRanges(ranges)).toEqual(joinByPairs(ranges));
+        expect(joinSelectionRanges(ranges)?.columnSpans).toEqual([{ x: 2 ** 52, width: 0.25 }]);
+    });
+
     it("reads each range a bounded number of times, not once per other range", () => {
         let reads = 0;
         const counted = (x: number, y: number) => {

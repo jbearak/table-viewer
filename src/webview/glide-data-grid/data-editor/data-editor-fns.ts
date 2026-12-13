@@ -253,8 +253,10 @@ export interface JoinedSelectionRanges {
 
 export function joinSelectionRanges(ranges: readonly Rectangle[]): JoinedSelectionRanges | undefined {
     const whole = (value: number) => Number.isSafeInteger(value);
-    if (!ranges.every(r => whole(r.x) && whole(r.y) && r.width > 0 && r.height > 0
-        && whole(r.x + r.width) && whole(r.y + r.height))) {
+    // Every coordinate, size and end a safe integer: x + width can round to
+    // one when width is not (2 ** 52 + 0.25).
+    if (!ranges.every(r => whole(r.x) && whole(r.y) && whole(r.width) && whole(r.height)
+        && r.width > 0 && r.height > 0 && whole(r.x + r.width) && whole(r.y + r.height))) {
         return joinSelectionRangesPairwise(ranges);
     }
     // In a defined result the kept ranges are disjoint blocks, and every
