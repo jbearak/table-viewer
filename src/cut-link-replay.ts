@@ -310,10 +310,6 @@ export function replay_rectangle_links(
     moves: readonly CutLinkMove[],
     check_count?: (count: number) => void,
     stats?: { visits: number },
-    /** Stop with LinkReplayLimitError once overlapping links make the
-     * walk far longer than any real sheet needs. Only the preview stops:
-     * Save always finishes. */
-    bound_visits = false,
 ): { readonly links: readonly ReplayedRectangleLink[]; readonly touched: boolean } {
     // An original loses every cell touched by any gesture, exactly once.
     // Later gestures can only put single-cell copies back. Visit those holes
@@ -356,39 +352,50 @@ export function replay_rectangle_links(
         range.row = row;
         range.column = box.firstColumn;
     };
-    // Consecutive holes can consume whole columns without emitting a
-    // single fragment. Bound that work independently of the output limit.
-    const visit_limit = bound_visits ? 1_000_000 + 8 * cells.size : Infinity;
-    let visits = 0;
     const holes = [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column);
     // A link is visited once per run of adjacent holes along a row, and a
-    // run that empties the link's whole row covers it for every following
-    // row whose holes are the same: thousands of stacked links over a
-    // block cut cost one visit each, not one per cell.
+    // run that empties the link's whole row skips every row below whose
+    // holes still cover the link's columns: thousands of stacked links over
+    // a block cut cost one visit each, not one per cell.
     const run_end = new Int32Array(holes.length);
-    const block_end = new Int32Array(holes.length);
     for (let i = holes.length - 1; i >= 0; i--) {
         const { row, column } = holes[i];
         const next = holes[i + 1];
         run_end[i] = next?.row === row && next.column === column + 1 ? run_end[i + 1] : column;
     }
-    for (let first = holes.length; first > 0;) {
+    // The last row of the unbroken column of holes running down from each hole.
+    const down = new Int32Array(holes.length);
+    for (let first = holes.length, after = holes.length; first > 0;) {
         const row = holes[first - 1].row;
         let start = first - 1;
         while (start > 0 && holes[start - 1].row === row) start--;
-        // The next row repeats this one when it has exactly the same holes.
-        let last = row;
-        const width = first - start;
-        if (first + width <= holes.length && (first + width === holes.length || holes[first + width].row !== row + 1)) {
-            let same = true;
-            for (let k = 0; same && k < width; k++) {
-                same = holes[first + k].row === row + 1 && holes[first + k].column === holes[start + k].column;
-            }
-            if (same) last = block_end[first];
+        const below = first < holes.length && holes[first].row === row + 1;
+        for (let k = start, j = first; k < first; k++) {
+            const column = holes[k].column;
+            if (below) while (j < after && holes[j].column < column) j++;
+            down[k] = below && j < after && holes[j].column === column ? down[j] : row;
         }
-        block_end.fill(last, start, first);
+        after = first;
         first = start;
     }
+    // Minimum of `down` over adjacent holes, for links wider than a column.
+    let tree: Int32Array | undefined;
+    let leaves = 1;
+    const lowest_down = (from: number, to: number): number => {
+        if (from === to) return down[from];
+        if (tree === undefined) {
+            while (leaves < holes.length) leaves *= 2;
+            tree = new Int32Array(2 * leaves).fill(0x7fffffff);
+            tree.set(down, leaves);
+            for (let node = leaves - 1; node > 0; node--) tree[node] = Math.min(tree[2 * node], tree[2 * node + 1]);
+        }
+        let low = 0x7fffffff;
+        for (let left = from + leaves, right = to + leaves + 1; left < right; left >>>= 1, right >>>= 1) {
+            if (left & 1) low = Math.min(low, tree[left++]);
+            if (right & 1) low = Math.min(low, tree[--right]);
+        }
+        return low;
+    };
     const resumes: Resume<Range>[] = [];
     if (covering) for (let i = 0; i < holes.length; i++) {
         const { row, column } = holes[i];
@@ -398,9 +405,6 @@ export function replay_rectangle_links(
         }
         for (const range of covering.query(row, column)) {
             if (stats) stats.visits++;
-            if (++visits > visit_limit) {
-                throw new LinkReplayLimitError('Too many links overlap the moved cells.');
-            }
             advance(range, row);
             if (range.column < column) {
                 emit(range, { firstRow: row, lastRow: row, firstColumn: range.column, lastColumn: column - 1 });
@@ -408,12 +412,17 @@ export function replay_rectangle_links(
             const { box } = range;
             const end = Math.min(run_end[i], box.lastColumn);
             range.column = end + 1;
-            covering.update(range, false);
+            // Set the link aside only when that skips holes it covers.
             if (end < box.lastColumn) {
-                push_resume(resumes, { row, column: end + 1, range });
+                if (end > column) {
+                    covering.update(range, false);
+                    push_resume(resumes, { row, column: end + 1, range });
+                }
                 continue;
             }
-            if (column === box.firstColumn) range.row = Math.min(block_end[i], box.lastRow);
+            if (column === box.firstColumn) range.row = Math.min(lowest_down(i, i + end - column), box.lastRow);
+            if (range.row === row && end === column) continue;
+            covering.update(range, false);
             if (range.row < box.lastRow) push_resume(resumes, { row: range.row + 1, column: -1, range });
         }
     }
