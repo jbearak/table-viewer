@@ -1254,6 +1254,12 @@ function stored_cell_kind(type: string | null, has_formula: boolean, has_value: 
     }
 }
 
+/** Whether the first `name` element in `[from, to)` has content: `<v/>` and `<v></v>` hold none. */
+function holds_text(xml: Uint8Array, name: string, from: number, to: number): boolean {
+    const element = find_first_element(xml, name, from, to);
+    return element !== null && element.inner_end > element.inner_start;
+}
+
 export function xlsx_saved_append_row_reader(
     raw: Uint8Array,
     sheet_index: number,
@@ -1342,8 +1348,12 @@ export function xlsx_saved_append_row_reader(
                         : stored_cell_kind(
                             get_tag_attr(xml, cell.start, cell.inner_start, 't'),
                             find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
-                            find_first_element(xml, 'v', cell.inner_start, cell.inner_end) !== null
-                                || find_first_element(xml, 'is', cell.inner_start, cell.inner_end) !== null,
+                            holds_text(xml, 'v', cell.inner_start, cell.inner_end)
+                                || (() => {
+                                    const string_item = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
+                                    return string_item !== null
+                                        && holds_text(xml, 't', string_item.inner_start, string_item.inner_end);
+                                })(),
                         ),
                 });
             },
