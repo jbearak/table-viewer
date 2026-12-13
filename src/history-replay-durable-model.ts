@@ -211,6 +211,10 @@ function entry_with_persisted_side(
     // it. A kind a Save observed under that same text (a number re-stored as
     // text, say) is still the file's, so it carries over rather than reading
     // as a change and refusing every replay of the cell until the next Save.
+    // Only the observed side is read here: an observation equal to the base
+    // collapses into baseKind, which the overlay carries and compares equal.
+    // The replay commit's carry reads dirty_entry_observed_base (observed side,
+    // else base); keep the two in step if that collapse ever changes.
     const observed_kind = stored.observedBase?.kind !== undefined
         && stored.observedBase.value === expectation.persisted.text
         ? stored.observedBase.kind
