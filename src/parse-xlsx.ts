@@ -2,7 +2,7 @@ import { LayoutFormulaGraph } from './formula-layout-impact';
 import { defined_name_collector, type DefinedNameCollector } from './xlsx-defined-names';
 import type { FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { collect_group, group_context, type GroupContext } from './xlsx-formula-groups';
+import { collect_group, group_cache_value, group_context, type GroupContext } from './xlsx-formula-groups';
 import { ZipPackage, ZipPackageError } from './zip-package';
 import {
     assert_safe_sheet_count,
@@ -94,7 +94,7 @@ import {
     worksheet_scan_input,
     xml_character_data,
 } from './ooxml-worksheet-scan';
-import { worksheet_sheet_data_element } from './xlsx-cell-write';
+import { group_cache_reader, worksheet_sheet_data_element } from './xlsx-cell-write';
 import {
     namespaced_relationship_id,
     opening_attributes,
@@ -918,8 +918,9 @@ function parse_worksheet_core(
             charge_shared_formula_expansion(budget, expansion);
         }
         const live_cell_starts: number[] = [];
+        const read_cache = group_cache_reader(xml, sheet_data);
         const physical_rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-            on_cell: (row, col, cell_span) => {
+            on_cell: (row, col, cell_span, owner) => {
                 live_cell_starts.push(cell_span.start);
                 if (row + 1 > max_row) max_row = row + 1;
                 if (col + 1 > max_col) max_col = col + 1;
@@ -927,12 +928,6 @@ function parse_worksheet_core(
                 const t = get_tag_attr(xml, cell_span.start, cell_span.inner_start, 't');
                 const s = get_tag_attr(xml, cell_span.start, cell_span.inner_start, 's');
                 const xf_index = s ? parseInt(s, 10) : 0;
-                const v_bytes = element_content(
-                    xml,
-                    'v',
-                    cell_span.inner_start,
-                    cell_span.inner_end,
-                );
                 const style = get_style(xf_index, xfs, fonts);
                 const number_format = number_format_for(xf_index);
 
@@ -953,8 +948,12 @@ function parse_worksheet_core(
                     cell_span.inner_start,
                     cell_span.inner_end,
                 );
+                const value = formula ? read_cache(cell_span, owner)
+                    : find_first_element(xml, 'v', cell_span.inner_start, cell_span.inner_end) ?? undefined;
+                const v_bytes = value ? xml.subarray(value.inner_start, value.inner_end) : null;
+                const type = formula ? get_tag_attr(xml, formula.start, formula.inner_start, 't') : null;
+                const cached = group_cache_value(xml, value, t, type === 'array');
                 if (formula) {
-                    const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
                     const reference = get_tag_attr(xml, formula.start, formula.inner_start, 'ref');
                     assert_safe_xlsx_formula_xml_bytes(
                         formula.inner_end - formula.inner_start,
@@ -985,7 +984,7 @@ function parse_worksheet_core(
                     if (type === 'shared') shared_text = translated_master ?? text;
                     collect_group(formula_cache, sheet_index, row, col, type, reference, effective_formula ?? '',
                         get_tag_attr(xml, cell_span.start, cell_span.inner_start, 'cm'),
-                        t, v_bytes === null ? undefined : v_bytes.length > 64 ? 'cached' : utf8_text(v_bytes),
+                        t, cached,
                         key => get_tag_attr(xml, formula.start, formula.inner_start, key), groups);
                     if (type === 'dataTable') {
                         formula_is_data_table = true;
@@ -1022,7 +1021,7 @@ function parse_worksheet_core(
                     }
                 } else if (t === 'e') {
                     // Error
-                    raw = v_bytes !== null ? decode_xml(utf8_text(v_bytes)) : null;
+                    raw = cached ?? null;
                     formatted = raw !== null ? String(raw) : '';
                     rawType = 'error';
                 } else if (t === 'str') {

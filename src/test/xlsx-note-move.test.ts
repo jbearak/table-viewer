@@ -10,6 +10,7 @@ import {
     moved_shape_style,
     scan_comment_refs,
     scan_vml_notes,
+    layout_range_matcher,
     worksheet_geometry,
     worksheet_layout,
 } from '../xlsx-note-move';
@@ -595,4 +596,44 @@ describe('a cut moves its notes', () => {
         for (const value of box.values) expect(String(value)).toMatch(/^\d+(\.\d{1,6})?$/);
         expect(box.values).toEqual([4, 0.1, 0, 2, 6, 46.1, 3, 16]);
     });
+});
+
+it('indexes wide anchors once across nine repeating shifts and checks both ends of the span', () => {
+    const size = 16_384;
+    let visits = 0;
+    const same = layout_range_matcher(size, index => {
+        visits++;
+        return index === size - 1 || index === 0 ? 'wide' : 'normal';
+    });
+    for (let i = 0; i < size; i++) {
+        const shift = i % 9 + 1;
+        expect(same(1, 1 + shift, size - 11)).toBe(true);
+        expect(same(1, 1 + shift, size - 1 - shift)).toBe(false);
+        expect(same(shift, 0, size - 11)).toBe(false);
+    }
+    expect(visits).toBeLessThan(6 * size);
+    const layout = worksheet_layout(SHEET('<sheetData/>'))!;
+    for (let shift = 1; shift <= 9; shift++) {
+        expect(moved_note_box([1, 0, 0, 0, 16374, 0, 1, 0], layout, 7, { row: 0, col: 0 }, { row: 0, col: shift }))
+            .toMatchObject({ values: [1 + shift, 0, 0, 0, 16374 + shift, 0, 1, 0] });
+    }
+});
+
+it('compares shifted custom heights and their gaps even across many distinct shifts', () => {
+    const rows = Array.from({ length: 1024 }, (_, i) => `<row r="${2 * i + 1}" ht="${i === 800 ? 30 : 15}"/>`);
+    const tall = worksheet_layout(SHEET('<sheetData>' + rows.join('') + '</sheetData>'))!;
+    for (let i = 0; i < 100; i++) {
+        const shift = 2 * (i % 17 + 1);
+        expect(tall.rows_same(0, 1400, shift)).toBe(true);
+        expect(tall.rows_same(0, 1600 - shift, shift)).toBe(false);
+        expect(tall.rows_same(shift, 1400 + shift, -shift)).toBe(true);
+    }
+    // Shifted spans can have the same custom count but differ in position.
+    const layout = worksheet_layout(SHEET('<sheetData>'
+        + '<row r="2" ht="20"/><row r="4" ht="20"/><row r="8" ht="20"/></sheetData>'))!;
+    for (let i = 0; i < 10; i++) {
+        expect(layout.rows_same(0, 1, 2)).toBe(true);
+        expect(layout.rows_same(0, 1, 7)).toBe(false);
+        expect(layout.rows_same(2, 3, -2)).toBe(true);
+    }
 });

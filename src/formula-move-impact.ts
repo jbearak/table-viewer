@@ -5,6 +5,7 @@ import {
 } from './formula-dependencies';
 import type { FormulaLayoutInputs } from './formula-layout-impact';
 import { output_walk_budget } from './formula-output-readers';
+import { MAX_WORKBOOK_FORMULA_REFERENCES } from './spreadsheet-safety';
 import { formula_targets } from './formula-targets';
 import type { XlsxCellEdit } from './xlsx-cell-write';
 import {
@@ -83,6 +84,9 @@ export function moved_name_impact(
     sheets: readonly FormulaDependencySheet[], graph: WorkbookFormulaGraph,
     outputBudget: { remaining: number },
 ): WorkbookFormulaImpact {
+    const fallback = () => workbook_impact_with_cells(all_workbook_formula_cells_impact(sheets), initial);
+    let remaining = MAX_WORKBOOK_FORMULA_REFERENCES - inputs.readers.length / 4;
+    if (remaining < 0) return fallback();
     const reading = new Set(changed);
     const aliases = new Map<string, string[]>();
     for (const { key, text } of inputs.definitions) {
@@ -90,7 +94,10 @@ export function moved_name_impact(
             reading.add(key);
             continue;
         }
-        for (const identifier of formula_targets(text).identifiers) {
+        const { identifiers } = formula_targets(text);
+        remaining -= 1 + identifiers.size;
+        if (remaining < 0) return fallback();
+        for (const identifier of identifiers) {
             if (identifier === 'indirect') reading.add(key);
             const list = aliases.get(identifier) ?? [];
             list.push(key);
@@ -107,7 +114,6 @@ export function moved_name_impact(
         const cell = { sheetIndex: readers[i + 1], row: readers[i + 2], column: readers[i + 3] };
         found.set(keyOf(cell), cell);
     }
-    const fallback = () => workbook_impact_with_cells(all_workbook_formula_cells_impact(sheets), initial);
     const outputs = sheets.map(sheet => new Map((sheet.formulaCache?.outputs ?? [])
         .filter(area => !area.unowned).map(area => [area.firstRow * 16384 + area.firstColumn, area])));
     let seeded = 0;

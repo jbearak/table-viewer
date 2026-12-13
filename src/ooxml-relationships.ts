@@ -136,6 +136,21 @@ export function rels_path_for_part(part_path: string): string {
     return `${dir}_rels/${base}.rels`;
 }
 
+/**
+ * A part name as OPC compares them: no leading slash, percent-escapes decoded,
+ * ASCII case folded. `/xl/CALCCHAIN.xml` and `calc%43hain.xml` (resolved) both
+ * name `xl/calcChain.xml`, and missing either left a reference to a deleted part.
+ */
+export function part_name_key(name: string): string {
+    let decoded = name;
+    try {
+        decoded = decodeURIComponent(name);
+    } catch {
+        // A malformed escape is compared as written.
+    }
+    return decoded.replace(/^\/+/, '').replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
 /** Resolve a relationship target against the part that owns the `.rels`. */
 export function resolve_target(source_part: string, target: string): string {
     return resolve_internal_target(source_part, target, false)!;

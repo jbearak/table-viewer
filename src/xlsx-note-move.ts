@@ -392,16 +392,56 @@ function geometry_tags(xml: Uint8Array): {
 export interface SheetLayout {
     /** Pixel geometry for a default font whose widest digit is `digit_width` pixels. */
     geometry(digit_width: number): SheetGeometry;
-    /** A column's stored size: columns with equal keys are equally wide in any font. */
-    column_key(col: number): string;
-    /** A row's stored height: rows with equal keys are equally tall. */
-    row_key(row: number): string;
-    /**
-     * Whether rows `first` to `last` are stored as tall as the rows `shift`
-     * further on, in time that grows with the rows given their own height,
-     * not the span.
-     */
+    /** Equal stored widths and heights remain equal in any font. */
+    columns_same(first: number, last: number, shift: number): boolean;
     rows_same(first: number, last: number, shift: number): boolean;
+}
+
+/** Compare equal-length sequences at arbitrary offsets. On repeated long
+ * comparisons, assign exact IDs to every block of 1, 2, 4, ... keys.
+ * Two possibly overlapping blocks cover any query. The index is shared
+ * by every shift, and built only up to the largest requested length. */
+export function layout_range_matcher(size: number, key: (index: number) => string) {
+    const levels: Uint32Array[] = [];
+    let comparisons = 0;
+    return (a: number, b: number, length: number) => {
+        if (a === b || !length) return true;
+        if (length < 16 || comparisons < size) {
+            for (let i = 0; i < length; i++) {
+                comparisons++;
+                if (key(a + i) !== key(b + i)) return false;
+            }
+            return true;
+        }
+        if (!levels.length) {
+            const ids = new Map<string, number>();
+            const first = new Uint32Array(size);
+            for (let i = 0; i < size; i++) {
+                const value = key(i);
+                if (!ids.has(value)) ids.set(value, ids.size);
+                first[i] = ids.get(value)!;
+            }
+            levels.push(first);
+        }
+        const level = 31 - Math.clz32(length);
+        while (levels.length <= level) {
+            const half = 1 << (levels.length - 1);
+            const previous = levels.at(-1)!;
+            const next = new Uint32Array(previous.length - half);
+            const pairs = new Map<number, number>();
+            for (let i = 0; i < next.length; i++) {
+                // Both IDs are below size (at most 2^20), so this is
+                // an exact integer pair, with no hash collisions.
+                const pair = previous[i] * size + previous[i + half];
+                if (!pairs.has(pair)) pairs.set(pair, pairs.size);
+                next[i] = pairs.get(pair)!;
+            }
+            levels.push(next);
+        }
+        const ids = levels[level];
+        const tail = length - (1 << level);
+        return ids[a] === ids[b] && ids[a + tail] === ids[b + tail];
+    };
 }
 
 /**
@@ -518,11 +558,14 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
         return low;
     };
     const row_y = (row: number) => row * default_row + extra[before(row)];
-    // A row's stored height: its own in points, or the default.
-    const row_key = (row: number) => {
-        const index = before(row);
-        return rows[index] === row ? keys[index] : 'default';
-    };
+    // Keep the row index sparse. Match the first custom row explicitly,
+    // then each remaining height together with its gap from the previous row.
+    const same_rows = layout_range_matcher(rows.length, i =>
+        `${keys[i]}:${i ? rows[i] - rows[i - 1] : 0}`);
+    const column_key = (col: number) => column_hidden[col] === 1 ? 'hidden'
+        : !Number.isNaN(column_chars[col]) ? String(column_chars[col])
+            : !Number.isNaN(default_width) ? String(default_width) : `base ${base_width}`;
+    const same_columns = layout_range_matcher(column_chars.length, column_key);
     const height_of = (row: number) => row_y(row + 1) - row_y(row);
     const row_at = (y: number) => {
         let low = 0;
@@ -540,22 +583,13 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
 
     const geometries = new Map<number, SheetGeometry>();
     return {
-        // A column without its own width has the default's.
-        column_key: (col) => column_hidden[col] === 1 ? 'hidden'
-            : !Number.isNaN(column_chars[col]) ? String(column_chars[col])
-                : !Number.isNaN(default_width) ? String(default_width) : `base ${base_width}`,
-        row_key,
+        columns_same: (first, last, shift) => same_columns(first, first + shift, last - first + 1),
         rows_same: (first, last, shift) => {
-            const from = before(first);
-            const to = before(last + 1);
-            const shifted_from = before(first + shift);
-            const shifted_to = before(last + 1 + shift);
-            if (to - from !== shifted_to - shifted_from) return false;
-            for (let index = 0; index < to - from; index += 1) {
-                if (rows[from + index] + shift !== rows[shifted_from + index]
-                    || keys[from + index] !== keys[shifted_from + index]) return false;
-            }
-            return true;
+            const a = before(first), b = before(first + shift);
+            const length = before(last + 1) - a;
+            if (length !== before(last + 1 + shift) - b) return false;
+            return !length || rows[a] + shift === rows[b] && keys[a] === keys[b]
+                && same_rows(a + 1, b + 1, length - 1);
         },
         geometry: (digit_width) => {
             const cached = geometries.get(digit_width);
@@ -698,7 +732,7 @@ export function moved_note_box(
     if (columns !== 0) {
         const [left_col, left_off, right_col, right_off] = [values[0], values[1], values[4], values[5]];
         const same = left_col + columns >= 0 && right_col + columns <= LAST_COLUMN && right_col - left_col <= LAST_COLUMN
-            && every_in(left_col, right_col, (col) => layout.column_key(col) === layout.column_key(col + columns));
+            && layout.columns_same(left_col, right_col, columns);
         const geometry = digit_width === undefined ? undefined : layout.geometry(digit_width);
         if (same) {
             // Exact in any font; only how far that is in pixels needs one.
@@ -759,11 +793,6 @@ export function moved_note_box(
             || geometry.column_x(out[0]) + out[1] > geometry.column_x(out[4]) + out[5]) return undefined;
     }
     return { values: out, dx, dy };
-}
-
-function every_in(first: number, last: number, test: (index: number) => boolean): boolean {
-    for (let index = first; index <= last; index += 1) if (!test(index)) return false;
-    return true;
 }
 
 /**

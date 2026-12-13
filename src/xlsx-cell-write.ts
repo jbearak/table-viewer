@@ -70,7 +70,7 @@ import {
 import { display_date_to_serial } from './spreadsheet-format';
 import { spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
-import { collect_group, owns_cached_followers, type GroupContext } from './xlsx-formula-groups';
+import { collect_group, group_cache_value, owns_cached_followers, type GroupContext } from './xlsx-formula-groups';
 import { DefinedNameCollector } from './xlsx-defined-names';
 import { collect_formula_dependencies } from './xlsx-formula-dependencies';
 
@@ -1158,14 +1158,16 @@ function quoted_markup_end(xml: Uint8Array, start: number): number | undefined {
 }
 
 /** Could any element inside this sheetData alter a refusal decision? */
-function needs_namespace_body_scan(xml: Uint8Array, from: number, to: number): boolean {
+export function needs_namespace_body_scan(xml: Uint8Array, from: number, to: number): boolean {
     const declaration = index_of_bytes(xml, 'xmlns', from);
     if (declaration !== -1 && declaration < to) return true;
     // Exact MC elements either carry/use a namespace declaration or have a
     // prefixed QName. Search the much rarer colon and prove it belongs to the
     // opening QName, rather than walking every `<row>` and `<c>` in JavaScript.
-    let colon = index_of_bytes(xml, ':', from);
-    while (colon !== -1 && colon < to) {
+    // If two colons belong to the same token, the first already tested
+    // its opener. Never revisit the bytes before the preceding colon.
+    let colon = index_of_bytes(xml, ':', from, to);
+    while (colon !== -1) {
         let start = colon - 1;
         while (start >= from) {
             const code = xml[start];
@@ -1176,7 +1178,8 @@ function needs_namespace_body_scan(xml: Uint8Array, from: number, to: number): b
             const first = xml[start + 1];
             if (first !== 0x21 && first !== 0x3f && first !== 0x2f) return true;
         }
-        colon = index_of_bytes(xml, ':', colon + 1);
+        from = colon + 1;
+        colon = index_of_bytes(xml, ':', from, to);
     }
     return false;
 }
@@ -1781,6 +1784,7 @@ function span_qname(xml: Uint8Array, span: Span, fallback: string): string {
 }
 
 interface FormulaNamespaceState {
+    readonly parent?: FormulaNamespaceState;
     readonly default_namespace?: string;
     readonly bindings: ReadonlyMap<string, string>;
 }
@@ -1797,11 +1801,14 @@ function extend_formula_namespace_state(
         ?? (implicit_root && !span_qname(xml, element, '').includes(':')
             ? SPREADSHEETML_NS
             : undefined);
-    const bindings = new Map(parent?.bindings);
+    // The path has at most five scopes, from worksheet through v. Only
+    // store declarations made here, even on sheets with many prefixes.
+    if (parent && default_namespace === parent.default_namespace && !declarations.bindings.length) return parent;
+    const bindings = new Map<string, string>();
     for (const binding of declarations.bindings) {
         bindings.set(binding.prefix, binding.namespace);
     }
-    return { default_namespace, bindings };
+    return { default_namespace, bindings, parent };
 }
 
 function element_namespace_from_state(
@@ -1809,27 +1816,50 @@ function element_namespace_from_state(
     state: FormulaNamespaceState,
 ): string {
     const colon = element.name.indexOf(':');
-    return colon === -1
-        ? state.default_namespace ?? ''
-        : state.bindings.get(element.name.slice(0, colon)) ?? '';
+    if (colon === -1) return state.default_namespace ?? '';
+    const prefix = element.name.slice(0, colon);
+    for (let scope: FormulaNamespaceState | undefined = state; scope; scope = scope.parent) {
+        const binding = scope.bindings.get(prefix);
+        if (binding !== undefined) return binding;
+    }
+    return '';
 }
 
-function direct_spreadsheet_child(
-    xml: Uint8Array,
-    parent: Span,
-    parent_namespace: FormulaNamespaceState,
-    local_name: string,
-): QualifiedElementSpan | undefined {
-    return direct_child_elements(xml, parent).find((child) =>
-        child.name.slice(child.name.lastIndexOf(':') + 1) === local_name
+function spreadsheet_children(
+    xml: Uint8Array, children: readonly QualifiedElementSpan[], scope: FormulaNamespaceState, name: string,
+): QualifiedElementSpan[] {
+    return children.filter(child => child.name.slice(child.name.lastIndexOf(':') + 1) === name
         && is_spreadsheetml_namespace(element_namespace_from_state(
-            child,
-            extend_formula_namespace_state(
-                xml,
-                child.element,
-                parent_namespace,
-            ),
+            child, extend_formula_namespace_state(xml, child.element, scope),
         )));
+}
+
+function unique_cache(
+    xml: Uint8Array, children: readonly QualifiedElementSpan[], scope: FormulaNamespaceState,
+): Span | undefined {
+    const values = spreadsheet_children(xml, children, scope, 'v');
+    return values.length === 1 ? values[0].element : undefined;
+}
+
+/** Resolve the same direct SpreadsheetML cache on open and on Save. */
+export function group_cache_reader(xml: Uint8Array, sheet_data: Span) {
+    let sheet_namespace: FormulaNamespaceState | undefined;
+    let row_namespace: FormulaNamespaceState | undefined;
+    let row_start = -1;
+    return (cell: Span, row: Span) => {
+        if (!sheet_namespace) {
+            const root = find_first_element_by_local_name(xml, 'worksheet');
+            if (!root) return undefined;
+            sheet_namespace = extend_formula_namespace_state(xml, sheet_data,
+                extend_formula_namespace_state(xml, root.element, undefined, true));
+        }
+        if (row.start !== row_start) {
+            row_namespace = extend_formula_namespace_state(xml, row, sheet_namespace);
+            row_start = row.start;
+        }
+        const scope = extend_formula_namespace_state(xml, cell, row_namespace);
+        return unique_cache(xml, direct_child_elements(xml, cell), scope);
+    };
 }
 
 type CellVisitor = NonNullable<ScanRowsOptions['on_cell']>;
@@ -1870,13 +1900,9 @@ function formula_cache_splice_visitor(
             cell,
             owner_namespace,
         );
+        const children = direct_child_elements(xml, cell);
         if (!grouped_cell) {
-            formula = direct_spreadsheet_child(
-                xml,
-                cell,
-                cell_namespace,
-                'f',
-            )?.element ?? null;
+            formula = spreadsheet_children(xml, children, cell_namespace, 'f')[0]?.element ?? null;
             if (!formula) return;
         }
         key ??= `${row}:${col}`;
@@ -1888,12 +1914,8 @@ function formula_cache_splice_visitor(
                 visit(cell.start, cell.inner_start, numeric_open_tag);
             }
         }
-        const value = direct_spreadsheet_child(
-            xml,
-            cell,
-            cell_namespace,
-            'v',
-        )?.element;
+        const caches = spreadsheet_children(xml, children, cell_namespace, 'v');
+        const value = caches[0]?.element;
         if (value) {
             if (replacement === undefined) {
                 visit(value.start, value.end, '');
@@ -1909,15 +1931,16 @@ function formula_cache_splice_visitor(
             } else {
                 visit(value.inner_start, value.inner_end, encode_xml(replacement));
             }
+            // Leaving a second cache behind would give an ambiguous
+            // array an apparently successful result on the next Save.
+            for (let i = 1; i < caches.length; i++) {
+                const extra = caches[i].element;
+                visit(extra.start, extra.end, '');
+            }
             return;
         }
         if (replacement === undefined) return;
-        formula ??= direct_spreadsheet_child(
-            xml,
-            cell,
-            cell_namespace,
-            'f',
-        )?.element ?? null;
+        formula ??= spreadsheet_children(xml, children, cell_namespace, 'f')[0]?.element ?? null;
         if (formula) {
             const cell_name = span_qname(xml, cell, 'c');
             const colon = cell_name.indexOf(':');
@@ -2010,27 +2033,26 @@ function owned_grouped_ranges(
             // Children whose tags don't pair leave the cell's formula unknown,
             // so it confirms nothing (its followers keep their caches).
             if (children === undefined) return;
-            const cached = children.find(c => c.name.split(':').at(-1) === 'v')?.element;
-            const value = !cached ? undefined : cached.inner_end - cached.inner_start > 64
-                ? 'cached' : xml_character_data(xml, cached.inner_start, cached.inner_end);
-            if (!owns_cached_followers(get_tag_attr(xml, cell.start, cell.inner_start, 'cm'),
-                get_tag_attr(xml, cell.start, cell.inner_start, 't'), value)) return;
-            const own_formula = children.find((child) =>
-                child.name.slice(child.name.lastIndexOf(':') + 1) === 'f'
-                && is_spreadsheetml_namespace(element_namespace_from_state(
-                    child,
-                    extend_formula_namespace_state(xml, child.element, cell_namespace),
-                )));
+            const cell_type = get_tag_attr(xml, cell.start, cell.inner_start, 't');
+            const cm = get_tag_attr(xml, cell.start, cell.inner_start, 'cm');
+            const value = group_cache_value(xml, unique_cache(xml, children, cell_namespace), cell_type, true);
+            const confirm = (start: number, end: number) => {
+                const kind = get_tag_attr(xml, start, end, 't');
+                if (owns_cached_followers(kind, cm, cell_type, value)) {
+                    own(row, col, kind, get_tag_attr(xml, start, end, 'ref'));
+                }
+            };
+            const own_formula = spreadsheet_children(xml, children, cell_namespace, 'f')[0];
             if (own_formula !== undefined) {
                 const { start, inner_start } = own_formula.element;
-                own(row, col, get_tag_attr(xml, start, inner_start, 't'), get_tag_attr(xml, start, inner_start, 'ref'));
+                confirm(start, inner_start);
                 return;
             }
             // Otherwise (a formula inside a wrapper markup compatibility
             // reads through, say) any live `<f>` in the cell, as before.
             const ignorable = ignorable_ranges(xml, cell.inner_start, cell.inner_end);
             for (const tag of live_tags(xml, 'f', cell.inner_start, cell.inner_end, ignorable)) {
-                own(row, col, get_tag_attr(xml, tag.start, tag.end, 't'), get_tag_attr(xml, tag.start, tag.end, 'ref'));
+                confirm(tag.start, tag.end);
             }
         },
     });
@@ -2239,8 +2261,9 @@ function worksheet_formula_state(
     const pending = replacements?.length
         ? new Map(replacements.map(edit => [edit.row * 16_384 + edit.col, edit]))
         : undefined;
+    const read_cache = group_cache_reader(xml, sheet_data);
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-        on_cell: (row, col, cell) => {
+        on_cell: (row, col, cell, owner) => {
             const edit = pending?.get(row * 16_384 + col);
             if (edit && (!edit.preserve_formula_group || !is_xlsx_formula_edit(edit))) return;
             const formula = find_first_element(
@@ -2258,13 +2281,12 @@ function worksheet_formula_state(
             const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
             const attr = (key: string) => get_tag_attr(xml, formula.start, formula.inner_start, key);
             const reference = attr('ref');
-            const value = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
-            const cached = value && value.inner_end - value.inner_start <= 64
-                ? xml_character_data(xml, value.inner_start, value.inner_end) : value ? 'cached' : undefined;
             const cm = get_tag_attr(xml, cell.start, cell.inner_start, 'cm');
+            const cell_type = get_tag_attr(xml, cell.start, cell.inner_start, 't');
+            const cached = group_cache_value(xml, read_cache(cell, owner), cell_type, type === 'array');
             const defer = cached === undefined && type === 'shared' && reference === null;
             if (!defer) collect_group(formulaCache, sheet_index, row, col, type, reference, text, cm,
-                get_tag_attr(xml, cell.start, cell.inner_start, 't'), cached, attr, groups);
+                cell_type, cached, attr, groups);
             formulas.push({
                 ...(defer ? { uncachedSharedCm: cm } : {}),
                 row,

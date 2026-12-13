@@ -176,3 +176,52 @@ describe('cut link replay', () => {
         }
     });
 });
+
+it('indexes disjoint ranged links instead of testing each one per cut', () => {
+    let reads = 0;
+    const count = 2000;
+    const links = Array.from({ length: count }, (_, row) => ({ rects: [{
+        get firstRow() { reads++; return row; }, lastRow: row, firstColumn: 0, lastColumn: 1,
+    }] }));
+    const moves = links.map((_, row) => ({
+        sourceRow: row, destinationRow: row, sourceColumn: 1, destinationColumn: 2,
+    }));
+    const result = replay_rectangle_links(links, moves);
+    expect(result.links).toHaveLength(2 * count);
+    expect(reads).toBeLessThan(count * 200);
+});
+
+it('stops at the first excess finished fragment without rescanning earlier holes', () => {
+    let reads = 0;
+    const rect = { get firstRow() { reads++; return 0; }, lastRow: 999_999, firstColumn: 0, lastColumn: 0 };
+    const moves = Array.from({ length: 10_000 }, (_, row) => ({
+        sourceRow: row, sourceColumn: 1, destinationRow: 2 * row + 1, destinationColumn: 0,
+    }));
+    expect(() => replay_rectangle_links([{ rects: [rect] }], moves, count => {
+        if (count > 100) throw new Error('link limit');
+    })).toThrow('link limit');
+    expect(reads).toBeLessThan(1000);
+});
+
+it('splits out-of-order holes and adjacent cells without charging temporary fragments', () => {
+    const result = replay_rectangle_links([{ rects: [area('A1:D4')] }], [
+        move(1, 'E1', 'D2'), move(2, 'G1', 'B2'), move(3, 'H1', 'C2'), move(4, 'F1', 'A2'),
+        move(5, 'E2', 'B4'), move(6, 'F2', 'B4'),
+    ], count => expect(count).toBeLessThanOrEqual(4));
+    expect(result.links[0].rects.map(area_text)).toEqual(['A1:D1', 'A3:D3', 'A4', 'C4:D4']);
+});
+
+it('probes only one column path for cuts in a gap between tall links', () => {
+    for (const n of [1024, 2048]) {
+        const links = Array.from({ length: n }, (_, i) => {
+            const col = i % 2 ? n / 2 + 2 + (i >> 1) : i >> 1;
+            return { rects: [{ firstRow: i, lastRow: 99_999, firstColumn: col, lastColumn: col }] };
+        });
+        const moves = links.map((_, i) => ({
+            sourceRow: n + i, destinationRow: n + i, sourceColumn: n / 2, destinationColumn: n / 2 + 1,
+        }));
+        const stats = { visits: 0 };
+        expect(replay_rectangle_links(links, moves, undefined, stats).touched).toBe(false);
+        expect(stats.visits).toBe(2 * n * 15);
+    }
+});

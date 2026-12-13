@@ -524,3 +524,41 @@ it.each([
     }]);
     expect(part(out, chart1)).toBe(before.replace(original, expected));
 });
+
+it('resolves a percent-escaped chart relationship and keeps its target spelling', () => {
+    const escaped = part(book, drawingRels).replace('chart1.xml', 'chart%31.xml');
+    const out = save(values, variant({ [drawingRels]: escaped }));
+    expect(part(out, chart1)).toContain('$F$7:$F$9');
+    expect(part(out, drawingRels)).toBe(escaped);
+});
+
+// XlsxWriter cannot share drawings or emit over-limit series. Construct
+// those chart parts directly, using the same XML as the other source tests.
+it('does the host walk only for unqualified operands in a mixed series', () => {
+    const names = ['Data', ...Array.from({ length: 63 }, (_, i) => 'Other' + i)];
+    const moves = new RuleMoves(names, [a1]);
+    const absolute = vi.spyOn(moves, 'absolute');
+    const xml = chart('<q:ser>' + f('Data!A1').repeat(1000) + f('B2') + '</q:ser>');
+    const out = move_chart_sources(xml, chart1, new Set(names.keys()), moves);
+    expect(Buffer.from(out).toString()).toBe(xml.toString().replaceAll('Data!A1', 'Data!D4'));
+    expect(absolute.mock.calls.length).toBeLessThanOrEqual(2 * 1000 + names.length);
+});
+
+// Compress the two dashboard repros into one chart part each. XlsxWriter
+// cannot emit these counts in a single series. A cut outside the labels
+// should still update the final visible source.
+it.each([
+    ['point formatting', '<q:dPt><q:idx val="0"/><q:spPr><q:solidFill/></q:spPr></q:dPt>'.repeat(250_001)],
+    ['cell-linked labels', ('<q:dLbl><q:tx><q:strRef>' + f('Data!C1') + '</q:strRef></q:tx></q:dLbl>').repeat(100_001)],
+])('streams a dashboard with many %s through a cut', (_, body) => {
+    const xml = chart('<q:ser>' + body + '<q:val><q:numRef>' + f('Data!A1') + '</q:numRef></q:val></q:ser>');
+    expect(rewrite(xml, [a1])).toBe(xml.toString().replace('Data!A1', 'Data!D4'));
+}, 30_000);
+
+it.each(['(A2:B2,Data!B2:C2)', '(Data!A2:B2,B2:C2)'])(
+    'resolves tied enclosing ranges in spatial order across local and qualified operands in %s', union => {
+        const xml = chart('<q:numRef>' + f('Data!$B$2') + full('fullRef', union) + '</q:numRef>');
+        expect(rewrite(xml, [cut(1, 0, 4, 4), cut(1, 1, 4, 5)]))
+            .toBe(xml.toString().replace('$B$2', '$F$5').replace('A2:B2', 'E5:F5'));
+    },
+);

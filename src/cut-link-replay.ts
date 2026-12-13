@@ -159,6 +159,44 @@ export interface ReplayedRectangleLink {
     readonly changed: boolean;
 }
 
+/** Sweep in row order. Each active link occupies disjoint nodes of a
+ * segment tree over Excel's columns. A point lookup walks just the 15
+ * ancestors of its leaf, even in a gap between thousands of tall links. */
+function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?: { visits: number }) {
+    const starts = entries.sort((a, b) => a.box.firstRow - b.box.firstRow);
+    const ends = entries.slice().sort((a, b) => a.box.lastRow - b.box.lastRow);
+    let start = 0, end = 0;
+    const base = 16_384;
+    const active = new Map<number, Set<T>>();
+    const update = (range: T, add: boolean) => {
+        const change = (node: number) => {
+            const set = active.get(node);
+            if (!add) set?.delete(range);
+            else if (set) set.add(range);
+            else active.set(node, new Set([range]));
+        };
+        let left = base + range.box.firstColumn, right = base + range.box.lastColumn + 1;
+        while (left < right) {
+            if (left & 1) change(left++);
+            if (right & 1) change(--right);
+            left >>>= 1;
+            right >>>= 1;
+        }
+    };
+    return function* (row: number, column: number): Generator<T> {
+        while (start < starts.length && starts[start].box.firstRow <= row) {
+            const range = starts[start++];
+            if (range.box.lastRow >= row) update(range, true);
+        }
+        while (end < ends.length && ends[end].box.lastRow < row) update(ends[end++], false);
+        for (let node = base + column; node > 0; node >>>= 1) {
+            if (stats) stats.visits++;
+            const set = active.get(node);
+            if (set) yield* set;
+        }
+    };
+}
+
 /**
  * Replay the moves over a worksheet's link elements.
  *
@@ -170,90 +208,93 @@ export interface ReplayedRectangleLink {
 export function replay_rectangle_links(
     elements: readonly { readonly rects: readonly LinkRectangle[] }[],
     moves: readonly CutLinkMove[],
+    check_count?: (count: number) => void,
+    stats?: { visits: number },
 ): { readonly links: readonly ReplayedRectangleLink[]; readonly touched: boolean } {
-    interface Live {
-        readonly origin: number;
-        readonly placed: boolean;
-        readonly sequence: number;
-        rects: LinkRectangle[];
-        changed: boolean;
+    // An original loses every cell touched by any gesture, exactly once.
+    // Later gestures can only put single-cell copies back. Visit those holes
+    // in reading order so no finished fragment ever needs another lookup.
+    const gestures = cut_link_gestures(moves);
+    const cells = new Map<string, { row: number; column: number; last: CutLinkMove[] }>();
+    for (const gesture of gestures) for (const m of gesture) {
+        cells.set(cell_key(m.sourceRow, m.sourceColumn), { row: m.sourceRow, column: m.sourceColumn, last: gesture });
+        cells.set(cell_key(m.destinationRow, m.destinationColumn), { row: m.destinationRow, column: m.destinationColumn, last: gesture });
     }
-    const live: Live[] = elements.map((element, origin) => ({
-        origin,
-        placed: false,
-        sequence: origin,
-        rects: [...element.rects],
-        changed: false,
-    }));
-    // Most links cover one cell, so those are found by key; the few that
-    // cover more are searched.
-    const single = new Map<string, Live[]>();
-    const ranged: Live[] = [];
-    const index = (link: Live): void => {
-        const rect = link.rects[0];
-        if (link.rects.length === 1 && rect.firstRow === rect.lastRow && rect.firstColumn === rect.lastColumn) {
-            const key = cell_key(rect.firstRow, rect.firstColumn);
-            const at = single.get(key);
-            if (at === undefined) single.set(key, [link]);
-            else at.push(link);
-        } else if (link.rects.length > 0) {
-            ranged.push(link);
-        }
+    interface Range {
+        box: LinkRectangle;
+        order: number;
+        rects: LinkRectangle[];
+        row: number;
+        column: number;
+    }
+    const ranges = elements.map(({ rects }, order) => rects.map((box): Range => ({
+        box, order, rects: [], row: box.firstRow, column: box.firstColumn,
+    })));
+    const entries = ranges.flat();
+    const covering = entries.length && cells.size ? covering_ranges(entries, stats) : undefined;
+    let count = 0;
+    const emit = (range: Range, rect: LinkRectangle) => {
+        check_count?.(++count);
+        range.rects.push(rect);
     };
-    live.forEach(index);
-    const covering = (row: number, column: number): Live[] => [
-        ...(single.get(cell_key(row, column)) ?? []).filter((link) => link.rects.length > 0),
-        ...ranged.filter((link) => link.rects.some((rect) => covers(rect, row, column))),
-    ];
-    let touched = false;
-    let sequence = live.length;
-    for (const gesture of cut_link_gestures(moves)) {
-        const moved = gesture.map((move) => covering(move.sourceRow, move.sourceColumn)
-            .reduce<Live | undefined>((last, link) => (
-                last === undefined || link.sequence > last.sequence ? link : last
-            ), undefined));
-        const cleared = new Map<string, { row: number; column: number }>();
-        for (const move of gesture) {
-            cleared.set(cell_key(move.sourceRow, move.sourceColumn), { row: move.sourceRow, column: move.sourceColumn });
-            cleared.set(
-                cell_key(move.destinationRow, move.destinationColumn),
-                { row: move.destinationRow, column: move.destinationColumn },
-            );
+    // Finish the row of the previous hole, then all intact rows up to
+    // (but excluding) the next hole. Never expand an untouched run.
+    const advance = (range: Range, row: number) => {
+        const { box, column } = range;
+        if (range.row === row) return;
+        if (column !== box.firstColumn) {
+            if (column <= box.lastColumn) {
+                emit(range, { ...box, firstRow: range.row, lastRow: range.row, firstColumn: column });
+            }
+            range.row++;
         }
-        for (const { row, column } of cleared.values()) {
-            for (const link of covering(row, column)) {
-                link.rects = subtract_cell(link.rects, row, column);
-                link.changed = true;
-                touched = true;
+        if (range.row < row) emit(range, { ...box, firstRow: range.row, lastRow: row - 1 });
+        range.row = row;
+        range.column = box.firstColumn;
+    };
+    const live = new Map<string, number>();
+    if (covering) for (const { row, column } of [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column)) {
+        let last = -1;
+        for (const range of covering(row, column)) {
+            last = Math.max(last, range.order);
+            advance(range, row);
+            if (range.column < column) {
+                emit(range, { firstRow: row, lastRow: row, firstColumn: range.column, lastColumn: column - 1 });
+            }
+            range.column = column + 1;
+        }
+        if (last >= 0) live.set(cell_key(row, column), last);
+    }
+    const links: ReplayedRectangleLink[] = ranges.map((parts, origin) => {
+        let changed = false;
+        for (const range of parts) {
+            if (range.column === range.box.firstColumn) emit(range, range.box);
+            else {
+                changed = true;
+                advance(range, range.box.lastRow + 1);
             }
         }
-        gesture.forEach((move, position) => {
-            const source = moved[position];
-            if (source === undefined) return;
-            const copy: Live = {
-                origin: source.origin,
-                placed: true,
-                sequence: sequence++,
-                rects: [{
-                    firstRow: move.destinationRow,
-                    lastRow: move.destinationRow,
-                    firstColumn: move.destinationColumn,
-                    lastColumn: move.destinationColumn,
-                }],
-                changed: true,
-            };
-            live.push(copy);
-            index(copy);
-            touched = true;
+        return { origin, placed: false, changed, rects: parts.flatMap(part => part.rects) };
+    });
+
+    // Intermediate copies only supply later reads. Emit (and count)
+    // a destination at its last gesture, in placement order.
+    for (const gesture of gestures) {
+        const moved = gesture.map(m => live.get(cell_key(m.sourceRow, m.sourceColumn)));
+        for (const m of gesture) {
+            live.delete(cell_key(m.sourceRow, m.sourceColumn));
+            live.delete(cell_key(m.destinationRow, m.destinationColumn));
+        }
+        gesture.forEach(({ destinationRow: row, destinationColumn: column }, i) => {
+            const origin = moved[i];
+            if (origin === undefined) return;
+            const key = cell_key(row, column);
+            live.set(key, origin);
+            if (cells.get(key)!.last !== gesture) return;
+            check_count?.(++count);
+            links.push({ origin, placed: true, changed: true,
+                rects: [{ firstRow: row, lastRow: row, firstColumn: column, lastColumn: column }] });
         });
     }
-    return {
-        links: live.filter((link) => !link.placed || link.rects.length > 0).map((link) => ({
-            origin: link.origin,
-            rects: link.rects,
-            placed: link.placed,
-            changed: link.changed,
-        })),
-        touched,
-    };
+    return { links, touched: links.some(link => link.changed) };
 }

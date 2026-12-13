@@ -1,3 +1,4 @@
+import { is_tag_boundary } from '../ooxml-worksheet-scan';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'fs';
@@ -16,6 +17,7 @@ import {
     col_index_to_letter,
     formula_count,
     iso_to_serial,
+    needs_namespace_body_scan,
     update_formula_cached_values,
     widen_dimension,
     worksheet_sheet_data_element,
@@ -4550,4 +4552,72 @@ describe('rich inline strings', () => {
         expect(sheet).toContain('<rFont val="Calibri"/>');
         expect(sheet).not.toContain('<u val="none"/>');
     });
+});
+
+describe('worksheet namespace preflight', () => {
+    it('agrees with the previous backward search on ordinary worksheet bodies', () => {
+        const previous = (body: Buffer) => {
+            if (body.includes('xmlns')) return true;
+            for (let colon = body.indexOf(':'); colon >= 0; colon = body.indexOf(':', colon + 1)) {
+                let start = colon - 1;
+                while (start >= 0 && !is_tag_boundary(body[start]) && body[start] !== 60 && body[start] !== 61) start--;
+                if (body[start] === 60 && ![33, 63, 47].includes(body[start + 1])) return true;
+            }
+            return false;
+        };
+        const pieces = ['<row r="2">', '<c r="B2" t="str">', '<f>SUM(A1:B2,C3:D4)</f>', '<v>a:b:c</v>',
+            '<m:v/>', '<ext xmlns:z="urn:z"/>', '<c x:a="urn:a:b"/>', '</m:v>', '<!--x:y-->', '<?x:a?>',
+            '<![CDATA[x:y]]>', '<' + 'a'.repeat(400) + ':v/>', 'α:β::γ', ''];
+        for (const a of pieces) for (const b of pieces) {
+            const body = Buffer.from(a + b);
+            const xml = Buffer.concat([Buffer.from('<x>'), body, Buffer.from('</x><m:v xmlns:m="urn:m"/>')]);
+            expect(needs_namespace_body_scan(xml, 3, 3 + body.length), a + b).toBe(previous(body));
+        }
+    });
+
+    it('reads each byte a bounded number of times in colon-heavy text and formulas', () => {
+        for (const body of ['<t>' + 'a:'.repeat(50_000) + '</t>', '<f>' + 'A1:'.repeat(2700) + 'A1</f>']) {
+            const bytes = new TextEncoder().encode(body);
+            let reads = 0;
+            const counted = new Proxy(bytes, { get(target, key) {
+                if (typeof key === 'string' && /^\d+$/.test(key) && ++reads > bytes.length * 5) {
+                    throw new Error('repeated byte scans');
+                }
+                return Reflect.get(target, key, target);
+            } });
+            expect(needs_namespace_body_scan(counted, 0, bytes.length)).toBe(false);
+            expect(reads).toBeGreaterThan(0);
+        }
+    });
+});
+
+// XlsxWriter cannot attach arbitrary namespace declarations to a sheet.
+it('resolves inherited cache prefixes without copying the bindings per formula on Open or cut Save', async () => {
+    const n = 512;
+    const path = '/xl/worksheets/sheet1.xml';
+    const zip = ZipPackage.open(readFileSync('src/test/fixtures/cache-groups/blocked.xlsx'));
+    const bindings = Array.from({ length: n }, (_, i) => ` xmlns:extra${i}="urn:ns${i}"`).join('');
+    const rows = Array.from({ length: n }, (_, i) => `<row r="${i + 1}" xmlns:local="urn:row">`
+        + `<c r="A${i + 1}"><f>1+1</f><m:v>2</m:v></c>` + (i ? '' : '<c r="B1"><v>5</v></c>') + '</row>');
+    const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    zip.replace(path, Buffer.from(`<worksheet xmlns="${ns}" xmlns:m="${ns}"${bindings}>`
+        + '<sheetData>' + rows.join('') + '</sheetData></worksheet>'));
+    const raw = zip.write();
+    const original = Map.prototype[Symbol.iterator];
+    let copied = 0;
+    Map.prototype[Symbol.iterator] = function () {
+        if (this.has('extra0')) copied += this.size;
+        return original.call(this);
+    };
+    try {
+        const sheet = (await parse_xlsx(raw)).data.sheets[0];
+        expect(sheet.rows[n - 1][0]?.raw).toBe(2);
+        expect(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [
+            { row: 0, col: 1, value: '' },
+            { row: 0, col: 2, value: '5', movedFrom: { row: 0, col: 1, order: 1 } },
+        ] }])).toBeDefined();
+        expect(copied).toBeLessThan(n * 8);
+    } finally {
+        Map.prototype[Symbol.iterator] = original;
+    }
 });

@@ -337,7 +337,9 @@ export class RuleMoves {
      * sources use this path even when their spelling omits dollar signs. */
     absolute(sheet: number, b: Box): Delta {
         const root = this.sources.get(sheet);
-        if (!root) return still;
+        // Do not memoize unrelated labels or other chart sources. A
+        // whole-source move must start inside the bounds of the cuts.
+        if (!root || !contains(this.starts.get(sheet)!.box, b)) return still;
         const key = `${sheet}:${b.firstRow}:${b.firstColumn}:${b.lastRow}:${b.lastColumn}`;
         const cached = this.fixed.get(key);
         if (cached) return cached;
