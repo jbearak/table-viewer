@@ -726,6 +726,9 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
     }
 
     private delivery_applied(issued: IssuedDelivery): void {
+        // A receiver that has since been replaced (a reload) applied it, not
+        // the one now listening: the markers are still owed to this one.
+        if (issued.receiverEpoch !== this.receiver_epoch) return;
         if (issued.snapshot.savedRequest !== undefined || issued.snapshot.foreignSave === true) {
             issued.adoption.markersApplied = true;
         }

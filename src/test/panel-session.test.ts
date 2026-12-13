@@ -216,6 +216,27 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
         expect(snapshot(posted).savedRequest).toBeUndefined();
     });
 
+    it('spends no marker on a late applied ACK from the receiver before a reload', async () => {
+        const applied = vi.fn();
+        const { session, posted } = make_session({ onDeliveryApplied: applied });
+        session.replace_adoption(adoption({ savedRequest: 'save-1', foreignSave: true }));
+        session.ready();
+        await settle();
+        const before_reload = snapshot(posted);
+        // The renderer reloads: a new receiver gets its own first delivery.
+        session.ready();
+        await settle();
+        const after_reload = snapshot(posted);
+        expect(after_reload.identity.deliveryId).toBeGreaterThan(before_reload.identity.deliveryId);
+        expect(after_reload).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+        // The old receiver's ACK arrives late: the new one applied nothing.
+        ack(session, before_reload);
+        expect(applied).not.toHaveBeenCalled();
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        expect(snapshot(posted)).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+    });
+
     it('keeps an adoption\'s markers when the renderer takes a delivery as a duplicate', async () => {
         const applied = vi.fn();
         const { session, posted } = make_session({ onDeliveryApplied: applied });
