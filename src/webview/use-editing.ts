@@ -8,6 +8,8 @@ import {
     type StoreWrite,
 } from './edit-session-store';
 import {
+    base_runs_match,
+    can_adopt_literal_base,
     copy_dirty_entry,
     dirty_entry_base_formatting_unknown,
     dirty_entry_observed_base,
@@ -43,12 +45,13 @@ import {
     cell_edit_base,
     cell_edits_equal,
     committed_value_runs,
-    dirty_value_edit_text,
+    literal_equals_intent,
     edit_display_text,
     parse_cell_edit,
     parse_committed_edit,
     type EditableSourceCell,
     type EditSyntax,
+    type EqualsIntent,
     type ParsedCellEdit,
 } from '../cell-edit-model';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
@@ -81,6 +84,7 @@ export interface EditingCell {
     source_row: number;
     source_col: number;
     value: string;
+    equalsIntent?: EqualsIntent;
 }
 
 /**
@@ -183,6 +187,7 @@ export interface CellValueEdit {
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
+    readonly equalsIntent?: EqualsIntent;
     readonly editOrder?: number;
     /** During a cut, replace the destination's pending link edit with the
      * source's. An empty object drops the edit, null moves an explicit clear. */
@@ -438,7 +443,7 @@ function plan_value_write(
         && (before_entry.baseRuns !== undefined
             || before_entry.formattingKnown === true);
     const can_enrich_legacy_base = before_entry !== undefined
-        && !historical_base_formatting_known
+        && (!historical_base_formatting_known || can_adopt_literal_base(before_entry, persisted.rich))
         && persisted.text === before_entry.base
         && persisted_formatting_known;
     const original = before_entry === undefined
@@ -687,29 +692,19 @@ export function use_editing(
         (source_row: number, source_col: number) => {
             const key = `${source_row}:${source_col}`;
             const dirty_entry = dirty_cells.get(key);
-            if (dirty_entry !== undefined) {
-                // A dirty markdown cell re-opens showing its stored runs as
-                // markup, so what the user last committed is what they resume
-                // editing — spelled canonically, which the revert rule accepts.
-                const value = dirty_value_edit_text(dirty_entry, syntax);
-                set_editing_cell({
-                    source_row,
-                    source_col,
-                    value: options?.formula_edit_text?.(
-                        source_row,
-                        source_col,
-                        value,
-                        dirty_entry.valueEditOrder ?? 0,
-                    ) ?? value,
-                });
-                return;
-            }
-            const value = edit_display_text(edit_base_at(source_row, source_col), syntax);
+            const base = dirty_entry === undefined ? edit_base_at(source_row, source_col)
+                : { text: dirty_entry.value, rich: dirty_entry.valueRuns };
+            const value = edit_display_text(base, syntax);
+            const intent = syntax === 'markdown'
+                ? literal_equals_intent(undefined, { value: base.text, valueRuns: base.rich })
+                : undefined;
             set_editing_cell({
                 source_row,
                 source_col,
+                ...(intent === undefined ? {} : { equalsIntent: intent }),
                 value: options?.formula_edit_text?.(
                     source_row, source_col, value,
+                    dirty_entry === undefined ? undefined : dirty_entry.valueEditOrder ?? 0,
                 ) ?? value,
             });
         },
@@ -898,16 +893,22 @@ export function use_editing(
             const pending_entries = active_store.snapshot();
             let gesture_order = edits.find((edit) => edit.editOrder !== undefined)?.editOrder;
             const next_edit_order = options?.next_value_edit_order;
+            const committed = (edit: CellValueEdit) => edit.parsed
+                ?? parse_committed_edit(edit.value, syntax, edit.literal, edit.equalsIntent);
+            // Both 'literal' and 'retyped' started on literal text. Only the
+            // committed side can become a formula after starting over.
+            const opened_edit = (edit: CellValueEdit) => edit.openedValue === undefined ? undefined
+                : parse_cell_edit(edit.openedValue, syntax, edit.equalsIntent ? 'literal' : undefined);
             // Anchor every formula the gesture writes before any of it lands: a
             // formula that cannot be anchored refuses the whole gesture.
             const anchors_by_edit = new Map<CellValueEdit, FormulaAnchors>();
             const anchor = syntax === 'markdown' ? options?.anchor_formula : undefined;
             if (anchor !== undefined) {
                 for (const edit of edits) {
-                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
+                    const parsed = committed(edit);
                     if (!xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs)) continue;
-                    if (edit.openedValue !== undefined
-                        && cell_edits_equal(parsed, parse_cell_edit(edit.openedValue, syntax))) continue;
+                    const opened = opened_edit(edit);
+                    if (opened && cell_edits_equal(parsed, opened)) continue;
                     const anchored = anchor(parsed.text);
                     if (anchored.kind === 'refused') {
                         options?.on_formula_refused?.(anchored.reason);
@@ -926,7 +927,7 @@ export function use_editing(
                 label,
                 additional_history_changes,
                 (edit, before_entry, _before_overlay, persisted) => {
-                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
+                    const parsed = committed(edit);
                     const formula_anchors = anchors_by_edit.get(edit);
                     const persisted_cell = 'persistedCell' in edit
                         ? edit.persistedCell
@@ -935,9 +936,7 @@ export function use_editing(
                         persisted.base,
                         persisted_cell?.formula !== undefined,
                     );
-                    const explicitly_opened = edit.openedValue === undefined
-                        ? undefined
-                        : parse_cell_edit(edit.openedValue, syntax);
+                    const explicitly_opened = opened_edit(edit);
                     // Overlay finishes are reported even when their text never
                     // changed. This remains a no-op when pending moves made the
                     // effective formula shown by the editor differ from disk.
@@ -1078,6 +1077,7 @@ export function use_editing(
                 source_col,
                 value: new_value,
                 openedValue: editing_cell.value,
+                equalsIntent: editing_cell.equalsIntent,
             }]);
         },
         [editing_cell, commit_edits],
@@ -1096,11 +1096,13 @@ export function use_editing(
             opened_value?: string,
             additional_history_changes: readonly HistoryChange[] = [],
             additional_mutations: readonly StagedMutation[] = [],
+            equalsIntent?: EqualsIntent,
         ): boolean => {
             const committed = commit_edits([{
                 source_row,
                 source_col,
                 value: new_value,
+                equalsIntent,
                 ...(opened_value === undefined ? {} : { openedValue: opened_value }),
             }], 'Edit cell', additional_history_changes, additional_mutations);
             if (committed) {
@@ -1208,10 +1210,7 @@ export function use_editing(
                 entry.observedBase !== undefined
                 || !dirty_entry_base_formatting_unknown(entry)
             )
-                && !cell_edits_equal(
-                    persisted.base,
-                    { text: expected.value, rich: expected.runs },
-                );
+                && !text_changed && !base_runs_match(expected.runs, persisted.base.rich, expected.value);
             const text_or_format_changed = text_changed || formatting_changed;
             const current_link = entry.link !== undefined
                 ? persisted.history.hyperlink

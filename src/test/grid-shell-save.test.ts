@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs';
+import { parse_xlsx } from '../parse-xlsx';
+import { write_xlsx_cell_edits } from '../xlsx-package';
 import React, { act } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
@@ -13,7 +16,7 @@ import type {
 } from '../types';
 import type { RichText } from '../cell-content';
 import { decode_stored_per_file_state } from '../types';
-import { CompactSelection } from '../webview/glide-data-grid';
+import { CompactSelection, type GridCell, type PasteOrigin } from '../webview/glide-data-grid';
 import { webview_formula_workbook } from '../webview/formula-anchor-model';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES } from '../pending-changes';
 import type { EditingHandle, GridActionsHandle, GridFocusHandle } from '../webview/grid-shell';
@@ -34,13 +37,7 @@ const grid_mock = vi.hoisted(() => ({
                 location: [number, number];
                 value: { kind: string; data: string };
                 movedFrom?: [number, number];
-                copiedFrom?: {
-                    literal?: true;
-                    cell?: {
-                        sourceColumn: number;
-                        rowIdentity: { kind: 'source'; sourceRow: number };
-                    };
-                };
+                copiedFrom?: PasteOrigin;
             }[],
             source: string,
         ) => boolean | 'refused' | void;
@@ -1925,6 +1922,61 @@ describe('GridShell copy with headers', () => {
     });
 });
 
+describe('GridShell XLSX text starting with equals', () => {
+    const columns = { visible_to_source: [0, 1], source_to_visible: [0, 1, undefined], hidden_count: 1 };
+
+    async function reopen(entry: CsvDirtyEntry, col: number) {
+        const written = write_xlsx_cell_edits(readFileSync('src/test/fixtures/styled.xlsx'), 0, [{
+            row: 0, col, value: entry.value, runs: entry.valueRuns?.runs,
+        }]);
+        return (await parse_xlsx(written)).data.sheets[0].rows[0][col]!;
+    }
+
+    it.each(['\\=foo', '\\\\=foo'])('keeps external paste %j verbatim', async (data) => {
+        const { edit_session } = await render_grid(columns, { edit_syntax: 'markdown' });
+        act(() => {
+            grid_mock.props!.onCellsEdited!([{ location: [0, 0], value: { kind: 'text', data } }], 'paste');
+        });
+        const saved = await reopen(edit_session!.get('0:0')!, 0);
+        expect(saved.raw).toBe(data);
+        expect(saved.formula).toBeUndefined();
+    });
+
+    it('keeps a verified copy of bold = text literal over a bold destination', async () => {
+        grid_mock.text_for_source_row = () => ['=1+2', 'Bold', ''];
+        grid_mock.bold_for_source_cell = () => true;
+        const { edit_session } = await render_grid(columns, { edit_syntax: 'markdown', show_formatting: true });
+        const { beginClipboardOperation, getCopyBufferContents, resolveTextCopy, verifiedCopyOrigin } =
+            await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const token = beginClipboardOperation();
+        const source = grid_mock.props!.getCellContent!([0, 0]);
+        const { textHtml, textPlain } = getCopyBufferContents([[source as GridCell]], [0], 'copy', token);
+        const copied = resolveTextCopy(textHtml, textPlain)![0][0];
+        const copiedFrom = verifiedCopyOrigin(copied, undefined, token);
+        expect(copiedFrom?.literal).toBeTruthy();
+        act(() => {
+            grid_mock.props!.onCellsEdited!([{
+                location: [1, 0], value: { kind: 'text', data: String(copied.rawValue) },
+                copiedFrom,
+            }], 'paste');
+        });
+        const saved = await reopen(edit_session!.get('0:1')!, 1);
+        expect(saved.raw).toBe('=1+2');
+        expect(saved.formula).toBeUndefined();
+    });
+
+    it('accepts a draft made before plain literal bases recorded runs', async () => {
+        grid_mock.text_for_source_row = () => ['=1+2', '', ''];
+        const draft = { value: 'changed', base: '=1+2', formattingKnown: true as const };
+        const { edit_session } = await render_grid(columns, {
+            edit_syntax: 'markdown', initial_edits: { '0:0': draft },
+        });
+        expect(edit_session!.get('0:0')).toEqual(draft);
+        await edit_cell('revised');
+        expect(edit_session!.get('0:0')?.observedBase).toBeUndefined();
+    });
+});
+
 describe('GridShell paste of a copied plain cell', () => {
     const paste_into_b1 = async (copiedFrom?: { literal?: true }) => {
         await act(async () => {
@@ -2489,7 +2541,9 @@ describe('GridShell editing with no session held yet', () => {
                     },
                 });
             }
-            const editor_root = createRoot(document.body.appendChild(document.createElement('div')));
+            const clip = document.body.appendChild(document.createElement('div'));
+            clip.className = 'gdg-clip-region';
+            const editor_root = createRoot(clip);
             roots.push(editor_root);
             flushSync(() => editor_root.render(React.createElement(Overlay)));
             return true;
@@ -2500,6 +2554,46 @@ describe('GridShell editing with no session held yet', () => {
             unmount: async () => { await act(async () => { for (const r of roots) r.unmount(); }); },
         };
     }
+    it.each(['append', 'clear', 'type over', 'paste'])('tracks literal equals text through the overlay (%s)', async (gesture) => {
+        grid_mock.text_for_source_row = () => ['=1+2', '', ''];
+        const { editing_ref, edit_session } = await render_grid(three_columns, { edit_syntax: 'markdown' });
+        const overlay = open_editors_as_glide_does();
+        await select_cell([0, 0]);
+        try {
+            act(() => { grid_mock.open_overlay([0, 0], gesture === 'type over' ? '=' : undefined); });
+            const input = overlay.input()!;
+            expect(input.value).toBe(gesture === 'type over' ? '=' : '=1+2');
+            const change = (value: string) => act(() => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+            if (gesture === 'clear') change('');
+            if (gesture === 'paste') {
+                act(() => {
+                    grid_mock.props!.onCellsEdited!([{
+                        location: [0, 0], value: { kind: 'text', data: '=1+2' },
+                    }], 'paste');
+                });
+            } else {
+                change(gesture === 'append' ? '=1+2 **today**' : '=1+2');
+                expect(editing_ref.current!.has_uncommitted_changes()).toBe(true);
+                if (gesture === 'clear') expect(await request_save(editing_ref)).toBe(true);
+                else await edit_cell(input.value);
+            }
+            const entry = edit_session!.get('0:0')!;
+            if (gesture === 'append') {
+                expect(entry.value).toBe('=1+2 today');
+                expect(entry.valueRuns?.runs).toEqual([{ text: '=1+2 ' }, { text: 'today', style: { bold: true } }]);
+            } else {
+                expect(entry.value).toBe('=1+2');
+                expect(entry.valueRuns).toBeUndefined();
+                expect(entry.valueEditOrder).toBeDefined();
+            }
+        } finally {
+            await overlay.unmount();
+        }
+    });
+
     /** Grant the session, and render the grid that holds it, as App does. */
     async function grant_session(
         grant: () => void,

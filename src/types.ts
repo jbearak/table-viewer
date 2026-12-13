@@ -14,10 +14,12 @@ import type {
     WorkbookSnapshot,
     WorkbookSnapshotIdentity,
 } from './viewer-snapshot';
+import { is_xlsx_formula_text } from './xlsx-formula';
 import {
     hyperlinks_equal,
     is_matching_rich_text,
     rich_text_equal,
+    rich_text_from_plain,
     type CellHyperlink,
     type RichCellFields,
     type RichText,
@@ -2566,6 +2568,31 @@ export function dirty_entry_observed_base(entry: CsvDirtyEntry): CsvObservedFile
     );
 }
 
+/**
+ * Compare bases with matching text. Old drafts omitted runs for both plain
+ * = strings and formulas, even with formattingKnown. Only a recorded run
+ * side proves the base was literal. A formula on disk then means a conflict.
+ */
+export function base_runs_match(
+    expected: RichText | undefined,
+    actual: RichText | undefined,
+    text: string,
+): boolean {
+    if (expected === undefined && actual === undefined) return true;
+    if (expected !== undefined && actual === undefined && is_xlsx_formula_text(text)) return false;
+    return rich_text_equal(
+        expected ?? rich_text_from_plain(text),
+        actual ?? rich_text_from_plain(text),
+    );
+}
+
+// A legacy plain = base can adopt the runs that now mark literal text.
+// A real formatting change (e.g. newly bold) must still be reported.
+export function can_adopt_literal_base(entry: CsvDirtyEntry, runs: RichText | undefined): boolean {
+    return entry.baseRuns === undefined && runs !== undefined && is_xlsx_formula_text(entry.base)
+        && base_runs_match(undefined, runs, entry.base);
+}
+
 /** Adopt a newly read file side using the dirty store's canonical shape. */
 export function dirty_entry_with_observed_file_base(
     entry: CsvDirtyEntry,
@@ -2580,8 +2607,8 @@ export function dirty_entry_with_observed_file_base(
     );
     const original = make_observed_file_base(
         entry.base,
-        dirty_entry_base_formatting_unknown(entry)
-            && observed.value === entry.base
+        observed.value === entry.base && (dirty_entry_base_formatting_unknown(entry)
+            || can_adopt_literal_base(entry, observed.runs))
             ? observed.runs
             : entry.baseRuns,
         entry.link !== undefined ? entry.baseLink ?? null : undefined,

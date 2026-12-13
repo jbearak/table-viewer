@@ -189,7 +189,7 @@ It also removes other friction from reading tables:
 - **Shift+Enter** or **Alt+Enter** inserts a line break within a cell
 - **Escape** cancels the current edit
 - **Ctrl+S** / **Cmd+S**, or the **Save** button, saves all changes back to the file
-- In an `.xlsx` cell, type `=1+2` for a formula or `\=1+2` for the text `=1+2`. The editor shows the backslash only while editing
+- Editing existing `.xlsx` text that starts with `=` keeps it as text. To enter a formula, clear the editor first or start typing `=` with the cell selected in the grid
 - Edit `.xlsx` cell styling with Markdown syntax: `**bold**`, `*italic*`, `<u>underline</u>`, and `~~strikethrough~~`
 - Add, edit, or remove `.xlsx` hyperlinks to a web address or a place in the workbook from the cell context menu
 - An `.xlsx` append adds worksheet rows. It does not enlarge an OOXML Excel Table region. Inserting, deleting, and moving rows and columns is refused on a sheet with an Excel table

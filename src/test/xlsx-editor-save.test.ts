@@ -19,7 +19,12 @@ import { use_editing } from '../webview/use-editing';
 const styled = readFileSync('src/test/fixtures/styled.xlsx');
 const total = { text: 'Total', style: { bold: true as const } };
 
-async function edit_and_reopen(bytes: Uint8Array, col: number, edit: (opened: string) => string) {
+async function edit_and_reopen(
+    bytes: Uint8Array,
+    col: number,
+    edit: (opened: string) => string,
+    gesture: 'edit' | 'copy' | 'retype' = 'edit',
+) {
     const read = async (book: Uint8Array) => (await parse_xlsx(book)).data.sheets[0].rows[0][col]!;
     const cell = await read(bytes);
     const history = create_history_store();
@@ -39,7 +44,14 @@ async function edit_and_reopen(bytes: Uint8Array, col: number, edit: (opened: st
     act(() => root.render(React.createElement(Harness)));
     act(() => editing.start_editing(0, col));
     const input = edit(editing.editing_cell!.value);
-    act(() => editing.confirm_edit(input));
+    act(() => {
+        if (gesture === 'edit') editing.confirm_edit(input);
+        else editing.commit_edits([{
+            source_row: 0, source_col: col, value: input,
+            ...(gesture === 'copy' ? { literal: 'string' as const }
+                : { openedValue: editing.editing_cell!.value, equalsIntent: 'retyped' as const }),
+        }]);
+    });
 
     const key = '0:' + col;
     const entries = new Map(editing.dirty_cells);
@@ -118,7 +130,10 @@ describe('XLSX editor save', () => {
         const bytes = write_xlsx_cell_edits(styled, 0, [{
             row: 0, col: 1, value: '=1+2', runs: [{ text: '=1+2', style: { bold: true } }],
         }]);
-        const saved = await edit_and_reopen(bytes, 1, () => '\\=1+2');
+        const saved = await edit_and_reopen(bytes, 1, (opened) => {
+            expect(opened).toBe('**=1+2**');
+            return opened.slice(2, -2);
+        });
         expect(saved.formula).toBeUndefined();
         expect(saved.raw).toBe('=1+2');
         expect(saved.richText?.runs).toEqual([{ text: '=1+2' }]);
@@ -126,17 +141,23 @@ describe('XLSX editor save', () => {
 
     it('turns a formula into literal text of the same spelling', async () => {
         const bytes = write_xlsx_cell_edits(styled, 0, [{ row: 0, col: 0, value: '=1+1' }]);
-        const saved = await edit_and_reopen(bytes, 0, (opened) => '\\' + opened);
+        const saved = await edit_and_reopen(bytes, 0, (opened) => opened, 'copy');
         expect(saved.formula).toBeUndefined();
         expect(saved.raw).toBe('=1+1');
     });
 
-    it('turns literal text into a formula by removing the escape', async () => {
+    it('turns literal text into a formula by clearing and retyping', async () => {
         const bytes = write_xlsx_cell_edits(styled, 0, [{
             row: 0, col: 0, value: '=1+1', runs: [{ text: '=1+1' }],
         }]);
-        const saved = await edit_and_reopen(bytes, 0, (opened) => opened.slice(1));
+        const saved = await edit_and_reopen(bytes, 0, (opened) => opened, 'retype');
         expect(saved.formula).toBe('=1+1');
+    });
+
+    it.each(['\\=foo', '\\\\=foo'])('saves typed %j verbatim', async (input) => {
+        const saved = await edit_and_reopen(styled, 0, () => input);
+        expect(saved.raw).toBe(input);
+        expect(saved.formula).toBeUndefined();
     });
 
     it('keeps plain text starting with = literal when edited', async () => {

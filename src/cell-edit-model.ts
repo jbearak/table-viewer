@@ -6,8 +6,8 @@
  *   - 'plain'    — the raw cell text verbatim (CSV/TSV; unchanged behavior).
  *   - 'markdown' — Excel. The editor shows the cell's *effective rich content*
  *     (its runs, or the raw text under the whole-cell font style) serialized by
- *     rich-text-markdown.ts. A leading `=` introduces a formula. Text that
- *     would open with `=` gets a backslash before it in the editor.
+ *     rich-text-markdown.ts. An editor opened on literal = text remembers
+ *     that fact separately from the markup until the user starts over.
  *
  * Markdown never becomes the stored value (see cell-content.ts): a commit
  * parses back to normalized runs, and the dirty entry stores the plain-text
@@ -107,16 +107,31 @@ function text_edit(text: string, rich: RichText): ParsedCellEdit {
     return rich_text_has_styles(rich) || is_xlsx_formula_text(text) ? { text, rich } : { text };
 }
 
-export function parse_cell_edit(input: string, syntax: EditSyntax): ParsedCellEdit {
+/** Only an editor opened on a literal starting with = needs this distinction.
+ * Clearing it or typing over the grid selection starts a fresh entry, even
+ * when the new formula has the same spelling as the old text. */
+export type EqualsIntent = 'literal' | 'retyped';
+
+export function literal_equals_intent(
+    cell: EditableSourceCell | null | undefined,
+    pending?: { readonly value: string; readonly valueRuns?: RichText },
+): 'literal' | undefined {
+    if (pending !== undefined) {
+        return pending.value.startsWith('=') && !xlsx_edit_writes_formula(pending.value, pending.valueRuns?.runs)
+            ? 'literal' : undefined;
+    }
+    return cell?.formula === undefined && typeof cell?.raw === 'string' && cell.raw.startsWith('=')
+        ? 'literal' : undefined;
+}
+
+export function parse_cell_edit(input: string, syntax: EditSyntax, intent?: EqualsIntent): ParsedCellEdit {
     if (syntax === 'plain') return { text: input };
     // XLSX uses the markdown edit syntax for rich text, but a leading `=` is a
     // formula and its operators are not markdown. In particular, `E5*F5` must
     // not acquire italic runs or lose either asterisk before it reaches the
     // formula writer.
-    if (is_xlsx_formula_text(input)) return { text: input };
-    // A literal leading = is escaped in the editor. Remove just the extra
-    // backslash so strings already starting with one or more before = round-trip.
-    const rich = markdown_to_rich_text(/^\\+=/.test(input) ? input.slice(1) : input);
+    if (intent !== 'literal' && is_xlsx_formula_text(input)) return { text: input };
+    const rich = markdown_to_rich_text(input);
     return text_edit(rich_text_plain_text(rich), rich);
 }
 
@@ -141,9 +156,10 @@ export function parse_committed_edit(
     input: string,
     syntax: EditSyntax,
     literal: boolean | 'string' = false,
+    intent?: EqualsIntent,
 ): ParsedCellEdit {
     return literal === false
-        ? parse_cell_edit(input, syntax)
+        ? parse_cell_edit(input, syntax, intent)
         : literal_cell_edit(input, syntax);
 }
 
@@ -200,10 +216,7 @@ export function cell_edit_base(cell: EditableSourceCell, syntax: EditSyntax = 'm
 export function edit_display_text(edit: ParsedCellEdit, syntax: EditSyntax): string {
     if (syntax === 'plain') return edit.text;
     if (xlsx_edit_writes_formula(edit.text, edit.rich?.runs)) return edit.text;
-    const markdown = rich_text_to_markdown(edit.rich ?? rich_text_from_plain(edit.text));
-    // Escape only the prefix that could be read as formula syntax, including
-    // a lone = so appending to it keeps the cell literal.
-    return /^\\*=/.test(markdown) ? '\\' + markdown : markdown;
+    return rich_text_to_markdown(edit.rich ?? rich_text_from_plain(edit.text));
 }
 
 /** The editor text a dirty entry's committed value re-opens with — shared by

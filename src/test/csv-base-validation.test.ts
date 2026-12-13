@@ -238,6 +238,17 @@ describe('validate_dirty_bases formatting', () => {
     }
     const grid = reader([['a', 'b'], ['c', 'd']]);
 
+    it('detects a formula replacing a known literal of the same spelling, but accepts an older untyped base', () => {
+        const base = '=1+2';
+        const draft = { value: 'edited', base, formattingKnown: true as const };
+        const runs = { runs: [{ text: base }] };
+        const raw = reader([[base]]);
+        expect(validate_dirty_bases({ '0:0': draft }, 1, raw, rich_reader({ '0:0': runs })))
+            .toEqual({ type: 'valid' });
+        expect(validate_dirty_bases({ '0:0': { ...draft, baseRuns: runs } }, 1, raw, rich_reader({})))
+            .toEqual({ type: 'conflicts', keys: ['0:0'], observedBases: { '0:0': { value: base } } });
+    });
+
     it('conflicts a text-equal base whose source formatting drifted', () => {
         // The finding's exact scenario: the edit was based on bold 'a', an
         // acknowledged refresh changed the cell to underlined 'a'. Text-only

@@ -4,9 +4,9 @@ Table Viewer reads and edits formulas in modern Excel (`.xlsx`) workbooks. Legac
 
 ## Viewing and editing formulas
 
-Formula cells display their cached result from the workbook. Opening a formula cell for editing shows its formula text, including the leading `=`. Typing `=1+2` writes an Excel formula even if the cell previously held formatted text.
+Formula cells display their cached result from the workbook. Opening a formula cell for editing shows its formula text, including the leading `=`. Selecting a cell in the grid and typing `=1+2` writes an Excel formula even if the cell previously held formatted text.
 
-To enter literal text starting with `=`, type `\=` at the start of the field. For example, `\= **Total**` saves as “= **Total**” with only “Total” in bold. The backslash appears only in the editor. Remove it to enter a formula.
+Opening existing text that starts with `=` keeps it as text while you edit it, including when you add or remove formatting. To switch to a formula, clear the editor before typing `=` or start typing directly on the selected grid cell.
 
 After an edit, Table Viewer recalculates affected formulas when it can. Its built-in calculator supports:
 

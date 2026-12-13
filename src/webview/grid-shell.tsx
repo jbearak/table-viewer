@@ -219,9 +219,11 @@ import {
     cell_edit_text,
     cell_whole_style,
     dirty_value_edit_text,
+    literal_equals_intent,
     parse_committed_edit,
     parse_cell_edit,
     type EditSyntax,
+    type EqualsIntent,
 } from '../cell-edit-model';
 import { cell_date_serial, format_xlsx_edit_preview, type XlsxNumberFormat } from '../spreadsheet-format';
 import { MAX_SHEET_ROWS } from '../spreadsheet-safety';
@@ -276,23 +278,28 @@ import { row_boundary_hit } from './row-resize-model';
 import { read_overlay_editor_value } from './live-editor';
 
 type LiveEdit = {
-    kind: 'source';
-    key: string;
     value: string;
     original: string;
-} | {
-    kind: 'pending';
-    pendingRowId: string;
-    sourceColumn: number;
-    value: string;
-    original: string;
-} | {
-    kind: 'pendingColumn';
-    pendingColumnId: string;
-    rowKey: string;
-    value: string;
-    original: string;
-};
+    equalsIntent?: EqualsIntent;
+} & (
+    | { kind: 'source'; key: string }
+    | { kind: 'pending'; pendingRowId: string; sourceColumn: number }
+    | { kind: 'pendingColumn'; pendingColumnId: string; rowKey: string }
+);
+
+function live_edit_changed(live: LiveEdit): boolean {
+    return live.value !== live.original
+        || (live.equalsIntent === 'retyped' && xlsx_edit_writes_formula(live.value, undefined));
+}
+
+interface PendingColumnTextEdit {
+    readonly pendingColumnId: string;
+    readonly rowKey: string;
+    readonly text: string;
+    readonly literal?: true | 'string';
+    readonly equalsIntent?: EqualsIntent;
+}
+
 import {
     changed_highlight_keys,
     changed_tint_keys,
@@ -7758,7 +7765,16 @@ export function GridShell({
     const source_column_for_display_ref = useRef(source_column_for_display);
     source_column_for_display_ref.current = source_column_for_display;
 
+    // The editor owns this state, including on pending rows with no source
+    // row to pin. A paste into the grid never inherits the destination's type.
+    const equals_session = useRef<{ cell: Item; intent: EqualsIntent } | null>(null);
+    const equals_at = useCallback((location: Item): EqualsIntent | undefined => {
+        const session = equals_session.current;
+        return session && session.cell[0] === location[0] && session.cell[1] === location[1]
+            ? session.intent : undefined;
+    }, []);
     const release_open_overlay_row = useCallback(() => {
+        equals_session.current = null;
         const captured = open_overlay_row_ref.current;
         if (!captured) return;
         open_overlay_row_ref.current = null;
@@ -7895,11 +7911,11 @@ export function GridShell({
                 ? captured.pending_column
                 : pending_column_overlay_target_ref.current(display_column, row);
             if (target === undefined) return null;
-            const original = pending_column_cell_edit_text(
-                pending_columns_by_id.get(target.pendingColumnId)?.cells[target.rowKey],
-            );
+            const cell = pending_columns_by_id.get(target.pendingColumnId)?.cells[target.rowKey];
+            const original = pending_column_cell_edit_text(cell);
             return {
                 kind: 'pendingColumn',
+                equalsIntent: equals_at(loc) ?? literal_equals_intent(undefined, cell),
                 pendingColumnId: target.pendingColumnId,
                 rowKey: target.rowKey,
                 value: editor_cell_text(value, original),
@@ -7927,6 +7943,7 @@ export function GridShell({
                 kind: 'pending',
                 pendingRowId: projected_row.row.id,
                 sourceColumn: source_column,
+                equalsIntent: equals_at(loc) ?? literal_equals_intent(rendered),
                 value: editor_cell_text(value, original),
                 original,
             };
@@ -7949,13 +7966,14 @@ export function GridShell({
         const key = cell_key(source_row, source_column);
         let original: string;
         const dirty = store.get(key);
+        const cell = dirty !== undefined || edit_syntax === 'plain' ? undefined
+            : get_cell_for_source_ref.current(source_row, source_column);
         if (dirty) {
             original = dirty_value_edit_text(dirty, edit_syntax);
             if (xlsx_edit_writes_formula(dirty.value, dirty.valueRuns?.runs)) {
                 original = formula_text_for(original, dirty.formulaAnchors, dirty.valueEditOrder ?? 0);
             }
         } else if (edit_syntax === 'markdown') {
-            const cell = get_cell_for_source_ref.current(source_row, source_column);
             original = cell?.formula !== undefined
                 ? formula_text_for(cell.formula, undefined)
                 : cell
@@ -7964,8 +7982,12 @@ export function GridShell({
         } else {
             original = get_cell_raw(source_row, source_column) ?? '';
         }
-        return { kind: 'source', key, value: editor_cell_text(value, original), original };
+        return {
+            kind: 'source', key, value: editor_cell_text(value, original), original,
+            equalsIntent: equals_at(loc) ?? literal_equals_intent(cell, dirty),
+        };
     }, [
+        equals_at,
         commit_source_row,
         edit_syntax,
         formula_text_for,
@@ -7987,7 +8009,8 @@ export function GridShell({
     read_live_edit_ref.current = read_live_edit;
     const refresh_live_uncommitted = useCallback(() => {
         const live = read_live_edit_ref.current();
-        set_live_uncommitted(!!live && live.value !== live.original);
+        if (live?.value === '' && equals_session.current) equals_session.current.intent = 'retyped';
+        set_live_uncommitted(!!live && live_edit_changed(live));
     }, []);
 
     /**
@@ -7997,13 +8020,13 @@ export function GridShell({
      * are text and never anchored.
      */
     const plan_pending_column_text = useCallback((
-        edits: readonly { readonly pendingColumnId: string; readonly rowKey: string; readonly text: string; readonly literal?: true | 'string' }[],
+        edits: readonly PendingColumnTextEdit[],
         before: PendingStructuralChanges,
     ): ReturnType<typeof plan_pending_column_cells> | 'refused' => {
         const gesture_order = issue_value_edit_order();
         const planned: PendingColumnCellEdit[] = [];
         for (const edit of edits) {
-            const parsed = parse_committed_edit(edit.text, edit_syntax, edit.literal ?? false);
+            const parsed = parse_committed_edit(edit.text, edit_syntax, edit.literal, edit.equalsIntent);
             const existing = before.pendingColumns
                 ?.find((column) => column.id === edit.pendingColumnId)?.cells[edit.rowKey];
             const formula_fields = commit_formula_fields(
@@ -8037,7 +8060,7 @@ export function GridShell({
         structure_context.worksheet,
     ]);
     const commit_pending_column_cells = useCallback((
-        edits: readonly { readonly pendingColumnId: string; readonly rowKey: string; readonly text: string; readonly literal?: true | 'string' }[],
+        edits: readonly PendingColumnTextEdit[],
         label: string,
     ): boolean => {
         const before = pending_store.snapshot();
@@ -8109,6 +8132,7 @@ export function GridShell({
                     live.original,
                     history_changes,
                     conflict_staging === undefined ? [] : [conflict_staging.mutation],
+                    live.equalsIntent,
                 )) {
                     grow_committed_source_live_ref.current(live);
                     return true;
@@ -8121,9 +8145,10 @@ export function GridShell({
                 pendingColumnId: live.pendingColumnId,
                 rowKey: live.rowKey,
                 text: live.value,
+                equalsIntent: live.equalsIntent,
             }], 'Edit cell') || refused();
         }
-        const parsed = parse_cell_edit(live.value, edit_syntax);
+        const parsed = parse_cell_edit(live.value, edit_syntax, live.equalsIntent);
         const before = pending_store.snapshot();
         const current = stored_pending_rows(before).find(
             (row) => row.id === live.pendingRowId,
@@ -8206,7 +8231,7 @@ export function GridShell({
             && !hyperlink_dialog_ref.current.commit()
         ) return false;
         const live = read_live_edit();
-        if (live && live.value !== live.original) {
+        if (live && live_edit_changed(live)) {
             if (!commit_live_value(live)) return false;
         }
         const operation = on_save_request();
@@ -8417,7 +8442,7 @@ export function GridShell({
             return true;
         }
         const live = read_live_edit();
-        if (live && live.value !== live.original) {
+        if (live && live_edit_changed(live)) {
             if (!commit_live_value(live)) return false;
         }
         set_live_uncommitted(false);
@@ -8438,7 +8463,7 @@ export function GridShell({
     const dismiss_unchanged_under_fence = useCallback((options?: LiveEditFoldOptions): boolean => {
         if (options?.fenced_empty_ok !== true) return false;
         const live = read_live_edit();
-        if (live && live.value !== live.original) return false;
+        if (live && live_edit_changed(live)) return false;
         set_live_uncommitted(false);
         grid_ref.current?.dismissOverlay();
         return true;
@@ -8475,7 +8500,7 @@ export function GridShell({
     const has_uncommitted_changes = useCallback((): boolean => {
         if (store.size() > 0) return true;
         const live = read_live_edit();
-        return !!live && live.value !== live.original;
+        return !!live && live_edit_changed(live);
     }, [read_live_edit, store]);
 
     // Cmd/Ctrl+S saves while editing. The custom editor lets this bubble; here we
@@ -9974,18 +9999,13 @@ export function GridShell({
                         ? value.data.edit_value ?? ''
                         : ''
             );
-            // The app's own copy of a plain cell is its literal value: it is
+            // A verified copy marked literal (including styled = text) is
             // committed as exactly that text, never read as markup or as a
             // formula (see literal_cell_edit).
             const literal_paste = (copied_from: EditListItem['copiedFrom']): true | 'string' | undefined => (
                 edit_syntax === 'markdown' ? copied_from?.literal : undefined
             );
-            const column_edits: {
-                pendingColumnId: string;
-                rowKey: string;
-                text: string;
-                literal?: true | 'string';
-            }[] = [];
+            const column_edits: PendingColumnTextEdit[] = [];
             const rest: EditListItem[] = [];
             for (const item of items) {
                 const identity = projected_columns[item.location[0]]?.identity;
@@ -10008,6 +10028,7 @@ export function GridShell({
                     pendingColumnId: target.pendingColumnId,
                     rowKey: target.rowKey,
                     text: item_text(item.value),
+                    equalsIntent: source === 'edit' ? equals_at(item.location) : undefined,
                     ...(literal_paste(item.copiedFrom) === undefined ? {} : { literal: literal_paste(item.copiedFrom) }),
                 });
             }
@@ -10198,7 +10219,8 @@ export function GridShell({
                     const link = move_gesture ? cut_link(movedFromRowIdentity, moved_source) : existing?.link;
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
                     const parsed = origin?.parsed
-                        ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom) ?? false);
+                        ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom),
+                            source === 'edit' ? equals_at(location) : undefined);
                     const formula_fields = commit_formula_fields(
                         parsed.text,
                         xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs),
@@ -10320,6 +10342,7 @@ export function GridShell({
                     source_col: source_column,
                     value: text,
                     ...(literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
+                    equalsIntent: source === 'edit' ? equals_at(location) : undefined,
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }
                         : {}),
@@ -10706,6 +10729,7 @@ export function GridShell({
             commit_source_row,
             commit_pending_column_cells,
             pending_column_overlay_target,
+            equals_at,
             plan_pending_column_text,
             projected_columns,
             save_in_flight_ref,
@@ -10738,7 +10762,15 @@ export function GridShell({
                 notify_held_typing_end();
                 overlay_mounted_ref.current = true;
                 capture_open_overlay_row();
-                const opened_value = read_live_edit_ref.current()?.original;
+                const opened = read_live_edit_ref.current();
+                const selected = grid_selection_ref.current.current?.cell;
+                if (opened?.equalsIntent === 'literal' && selected && edit_syntax === 'markdown') {
+                    equals_session.current = {
+                        cell: selected,
+                        intent: props.initialValue === undefined ? 'literal' : 'retyped',
+                    };
+                }
+                const opened_value = opened?.original;
                 if (
                     opened_value !== undefined
                     && open_overlay_row_ref.current !== null
@@ -10850,6 +10882,7 @@ export function GridShell({
         return TrackingCsvCellEditor;
     }, [
         capture_open_overlay_row,
+        edit_syntax,
         edit_admission_is_fenced,
         notify_session_idle,
         post_pending_edits,
