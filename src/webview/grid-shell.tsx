@@ -1159,9 +1159,6 @@ export const NATIVE_PASTE_CUT_UNLOADED_MESSAGE =
  */
 export const NATIVE_PASTE_CHANGED_MESSAGE =
     'Nothing was pasted: cells changed while the paste was waiting for its new rows. Paste again.';
-/** A Save asked for while an admitted paste has yet to write. */
-export const PASTE_IN_PROGRESS_SAVE_MESSAGE =
-    'A paste is still being applied. Save again when it finishes.';
 /** A paste whose rows the loader cannot hold resident together, however one scrolls. */
 export const NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE =
     'Nothing was pasted: it changes more rows than can be loaded at once. Paste a smaller range.';
@@ -1837,6 +1834,12 @@ export interface GridShellProps {
      * editor closed, a menu dismissed — so App may release an empty session.
      */
     on_edit_session_idle?: () => void;
+    /**
+     * Runs a Save asked for while a paste waited for the rows it appends, once
+     * that paste has ended, through App's Save (which reaches whichever grid
+     * is mounted then). Without it the grid runs its own Save, if mounted.
+     */
+    on_save_after_paste?: () => void;
     /** Diff toolbar toggle: dirty cells paint before/after instead of just the
      *  new value. App-owned so it survives Edit off/on within the session. */
     diff_mode?: boolean;
@@ -2152,6 +2155,7 @@ export function GridShell({
     editing_session_held = false,
     on_request_edit_session,
     on_edit_session_idle,
+    on_save_after_paste,
     diff_mode = false,
     git_compare = false,
     compare_changed_column_names,
@@ -4048,6 +4052,7 @@ export function GridShell({
     const edit_session_id_ref = useRef(edit_session_id);
     const on_request_edit_session_ref = useRef(on_request_edit_session);
     const on_edit_session_idle_ref = useRef(on_edit_session_idle);
+    const on_save_after_paste_ref = useRef(on_save_after_paste);
     /**
      * Settled by the commit that makes this grid editable. The grant itself is
      * App state, so the promise App returns resolves before React has rendered
@@ -4074,6 +4079,7 @@ export function GridShell({
         edit_session_id_ref.current = edit_session_id;
         on_request_edit_session_ref.current = on_request_edit_session;
         on_edit_session_idle_ref.current = on_edit_session_idle;
+        on_save_after_paste_ref.current = on_save_after_paste;
         if (editable_cells) {
             const committed = editable_commit_ref.current;
             editable_commit_ref.current = null;
@@ -4095,6 +4101,7 @@ export function GridShell({
         edit_session_id,
         on_edit_session_idle,
         on_request_edit_session,
+        on_save_after_paste,
     ]);
     // Declared above, with the dialogs that read them.
     useLayoutEffect(() => {
@@ -4203,6 +4210,13 @@ export function GridShell({
             changed: boolean;
         };
     }[]>([]);
+    /**
+     * A Save asked for while an admitted paste waited for the rows it
+     * appends: run once that paste ends (`admit_paste`), not refused.
+     */
+    const save_after_paste_ref = useRef(false);
+    // The current `request_save`, for a paste that ends after it was made.
+    const request_save_ref = useRef<() => boolean>(() => false);
     const running_paste_ticket = useCallback(
         (): number | undefined => paste_tickets_ref.current[0]?.ticket,
         [],
@@ -4307,6 +4321,18 @@ export function GridShell({
             // its rows or its rectangle were refused, or its edit was (the
             // pending-changes limit, say). It recorded nothing.
             if (!queued.edited) gesture_unrecorded(queued.ticket);
+            // A Save asked for while this paste waited for its rows runs now
+            // that it has landed or stopped (`request_save`), unless a paste
+            // behind it has already been admitted, which it then waits for.
+            if (
+                save_after_paste_ref.current
+                && !paste_tickets_ref.current.some((paste) => paste.admitted !== undefined)
+            ) {
+                save_after_paste_ref.current = false;
+                const run_save = on_save_after_paste_ref.current;
+                if (run_save !== undefined) run_save();
+                else if (!grid_unmounted_ref.current) request_save_ref.current();
+            }
             notify_session_idle();
         });
         return ensure_edit_session();
@@ -8368,9 +8394,11 @@ export function GridShell({
         // First, before either editor is folded into the store: an admitted
         // paste is waiting for its new rows, and would write over the fold
         // (or stop for it) after the Save took a snapshot without its values.
+        // The Save is taken, and runs once the paste has landed or stopped
+        // (`admit_paste`); presses meanwhile ask for that one Save.
         if (paste_tickets_ref.current[0]?.admitted !== undefined) {
-            host_bridge.postMessage({ type: 'showWarning', message: PASTE_IN_PROGRESS_SAVE_MESSAGE });
-            return false;
+            save_after_paste_ref.current = true;
+            return true;
         }
         // A press of Undo or Redo is waiting. The Save was asked for after it:
         // it would fold the open editor into an edit the press would then
@@ -8422,6 +8450,7 @@ export function GridShell({
         refused_for_history_press,
         worksheet_payload,
     ]);
+    request_save_ref.current = request_save;
 
     /**
      * Grow a row to fit hard line breaks (Shift+Alt+Enter) in the text just committed to

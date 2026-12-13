@@ -10011,6 +10011,27 @@ describe('editing session save and release', () => {
         expect(grid_stub().getAttribute('data-editing-session-held')).toBe('true');
     });
 
+    it('runs a Save the grid deferred behind a paste through the ordinary Save, once per request', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        await render_app();
+        await dispatch_host_message(
+            initial_snapshot_message(make_meta(['People', 'Inventory'], false), {
+                capabilities: {
+                    csvEditable: true,
+                    csvEditingSupported: true,
+                    csvEditSessionId: 'restored-session',
+                },
+            })
+        );
+        grid_shell_mock.request_save.mockClear();
+        const run = grid_shell_mock.latest_props!.on_save_after_paste as () => void;
+        await act(async () => { run(); });
+        expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+        // Taken: a grid mounted later does not run it again.
+        await click_sheet_tab('Inventory');
+        expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps the workbook session when a dirty sibling blocks save preflight', async () => {
         grid_shell_mock.has_uncommitted_changes = false;
         grid_shell_mock.request_save.mockReturnValue(false);

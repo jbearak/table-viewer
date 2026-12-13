@@ -12434,6 +12434,27 @@ export function App(): React.JSX.Element {
         request_save_or_remain_dirty();
     }, [request_save_or_remain_dirty]);
 
+    // A Save asked for while a paste waited for the rows it appends, which
+    // the grid deferred until the paste ended. Run through the ordinary Save,
+    // by whichever grid is mounted when it does: one that replaced the
+    // paste's grid (a refresh mid-wait) or, if none is mounted yet, the next.
+    const save_after_paste_ref = useRef(false);
+    const run_save_after_paste = useCallback(() => {
+        if (!save_after_paste_ref.current) return;
+        // A window that must be reopened mounts no grid: say so now.
+        if (editing_ref.current === null && !reopen_required_ref.current) return;
+        save_after_paste_ref.current = false;
+        request_save_or_remain_dirty();
+    }, [request_save_or_remain_dirty]);
+    const handle_save_after_paste = useCallback(() => {
+        save_after_paste_ref.current = true;
+        run_save_after_paste();
+    }, [run_save_after_paste]);
+    useEffect(() => {
+        // After the grid's own effects: a grid mounted now has its handle set.
+        run_save_after_paste();
+    });
+
     useEffect(() => {
         const handler = (event: MessageEvent) => {
             const msg = event.data as HostMessage;
@@ -15458,6 +15479,7 @@ export function App(): React.JSX.Element {
                     : undefined
             }
             on_edit_session_idle={handle_grid_idle}
+            on_save_after_paste={handle_save_after_paste}
             diff_mode={diff_mode}
             git_compare={git_compare !== undefined}
             compare_changed_column_names={

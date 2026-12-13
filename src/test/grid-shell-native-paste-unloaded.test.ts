@@ -18,7 +18,6 @@ import {
     GridShell,
     NATIVE_PASTE_CHANGED_MESSAGE,
     NATIVE_PASTE_CUT_UNLOADED_MESSAGE,
-    PASTE_IN_PROGRESS_SAVE_MESSAGE,
     NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE,
     NATIVE_PASTE_UNLOADED_MESSAGE,
     NATIVE_PASTE_WITHHELD_MESSAGE,
@@ -130,6 +129,8 @@ async function mount(options: {
     readonly merges?: readonly MergeRange[];
     /** Hold each append admission until `release_append` is called. */
     readonly hold_append?: boolean;
+    /** App's runner for a Save deferred behind a paste; the grid runs its own without one. */
+    readonly on_save_after_paste?: () => void;
 } = {}) {
     const total = options.rows ?? ROWS;
     const source = new CsvDataSource(Buffer.from(csv_of(total)), ',', total, { firstRowIsHeader: true });
@@ -188,6 +189,7 @@ async function mount(options: {
         pending_row_store: pending,
         on_append_rows,
         on_save_request,
+        on_save_after_paste: options.on_save_after_paste,
     } as unknown as GridShellProps;
     const ui = render(React.createElement(GridShell, props));
     const canvas = ui.getByTestId('data-grid-canvas');
@@ -253,6 +255,7 @@ async function mount(options: {
         (grid().getCellContent([column, row]) as GridCell & { displayData?: string }).displayData;
     return {
         store, history, pending, on_append_rows, on_save_request, show, select, take, start_paste, paste_at,
+        unmount: () => ui.unmount(),
         scroll_through, text,
         release_append: () => release_append(),
         /** Answer later requests with another source row for each display row. */
@@ -503,23 +506,99 @@ it('stops, rather than overwrite, a cell edited while it waits for the rows it a
     expect(view.history.snapshot().undoStack).toHaveLength(1);
 });
 
-it('refuses Cmd+S while it waits for the rows it appends, before folding any editor, then lands whole', async () => {
+it('takes Cmd+S while it waits for the rows it appends, and saves once the paste has landed whole', async () => {
+    const view = await mount({ hold_append: true });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    // What the Save took: the paste's cells and rows, not the stores before it.
+    let saved: { edits: number; appended: number } | undefined;
+    view.on_save_request.mockImplementation(() => {
+        saved = {
+            edits: view.store.snapshot().size,
+            appended: view.pending.snapshot().appendedRows.length,
+        };
+        return undefined;
+    });
+    // Twice: presses while it waits ask for the one Save.
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(view.on_save_request).not.toHaveBeenCalled();
+    expect(ctx.warnings).toEqual([]);
+    view.release_append();
+    await finish();
+    await vi.waitUntil(() => view.on_save_request.mock.calls.length > 0);
+    expect(view.on_save_request).toHaveBeenCalledTimes(1);
+    expect(saved).toEqual({ edits: 30, appended: 30 });
+    expect(ctx.warnings).toEqual([]);
+    await view.show(ROWS - 30);
+    expect(Array.from({ length: 60 }, (_, i) => view.text(1, ROWS - 30 + i)))
+        .toEqual(Array.from({ length: 60 }, (_, i) => `new${i}`));
+});
+
+it('still saves, with the edit that stopped it, a Save asked for while a paste waited', async () => {
     const view = await mount({ hold_append: true });
     await view.show(ROWS - 16);
     await view.take('copy');
     const finish = await view.start_paste(ROWS - 30);
     await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
     act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
-    expect(view.on_save_request).not.toHaveBeenCalled();
-    expect(ctx.warnings).toEqual([PASTE_IN_PROGRESS_SAVE_MESSAGE]);
+    await act(async () => {
+        expect(ctx.props!.onCellsEdited!([{
+            location: [1, ROWS - 20],
+            value: { kind: 'text', data: 'typed meanwhile', displayData: 'typed meanwhile', allowOverlay: true },
+        } as never], 'edit')).toBe(true);
+    });
+    let saved: string | undefined;
+    view.on_save_request.mockImplementation(() => {
+        saved = view.text(1, ROWS - 20);
+        return undefined;
+    });
     view.release_append();
     await finish();
-    expect(ctx.warnings).toEqual([PASTE_IN_PROGRESS_SAVE_MESSAGE]);
-    expect(view.pending.snapshot().appendedRows).toHaveLength(30);
-    await view.show(ROWS - 30);
-    expect(Array.from({ length: 60 }, (_, i) => view.text(1, ROWS - 30 + i)))
-        .toEqual(Array.from({ length: 60 }, (_, i) => `new${i}`));
-    // Once the paste is done, Cmd+S saves again.
-    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    await vi.waitUntil(() => view.on_save_request.mock.calls.length > 0);
     expect(view.on_save_request).toHaveBeenCalledTimes(1);
+    expect(saved).toBe('typed meanwhile');
+    expect(ctx.warnings).toEqual([NATIVE_PASTE_CHANGED_MESSAGE]);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(0);
+});
+
+it("hands a Save asked for while a paste waited to App's Save once the paste ends", async () => {
+    const on_save_after_paste = vi.fn();
+    const view = await mount({ hold_append: true, on_save_after_paste });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(on_save_after_paste).not.toHaveBeenCalled();
+    view.release_append();
+    await finish();
+    await vi.waitUntil(() => on_save_after_paste.mock.calls.length > 0);
+    expect(on_save_after_paste).toHaveBeenCalledTimes(1);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(30);
+    expect(view.on_save_request).not.toHaveBeenCalled();
+    // No Save asked for: none run.
+    const again = await view.start_paste(ROWS - 30);
+    view.release_append();
+    await again();
+    expect(on_save_after_paste).toHaveBeenCalledTimes(1);
+});
+
+it('hands App the Save asked for while a paste waited, even if the grid goes away first', async () => {
+    const on_save_after_paste = vi.fn();
+    const view = await mount({ hold_append: true, on_save_after_paste });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    // A refresh replaces the grid while the paste waits.
+    view.unmount();
+    view.release_append();
+    await finish();
+    await vi.waitUntil(() => on_save_after_paste.mock.calls.length > 0);
+    expect(on_save_after_paste).toHaveBeenCalledTimes(1);
+    expect(ctx.warnings).toEqual([]);
 });
