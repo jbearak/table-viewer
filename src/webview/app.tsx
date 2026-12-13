@@ -9633,7 +9633,7 @@ export function App(): React.JSX.Element {
                             if (typeof valid === 'object') {
                                 const said = valid.reason === 'olderReceipt'
                                     ? "Can't undo appended rows saved by an older version of Table Viewer: "
-                                        + "it didn't record whether their values are numbers or text, so they can't be checked."
+                                        + "what it recorded can't show that they are safe to remove."
                                     : "Can't undo appended rows because the worksheet changed after they were saved.";
                                 // A removal an earlier Undo staged is that step's,
                                 // and Save's conflict notice offers to cancel it.

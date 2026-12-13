@@ -1202,7 +1202,14 @@ function parse_worksheet_core(
                 hyperlink = { kind: 'internal', location, ...(tooltip !== undefined ? { tooltip } : {}) };
             }
             if (!cell_ref) {
-                if (range) hyperlinkRanges.push({ ...range, link: hyperlink });
+                if (!range) continue;
+                hyperlinkRanges.push({ ...range, link: hyperlink });
+                // `B4:B4` is the one cell `B4` is, and holds its row the same
+                // way: an append must start below it, not on top of it.
+                if (range.firstRow === range.lastRow && range.firstColumn === range.lastColumn) {
+                    if (range.firstRow + 1 > max_row) max_row = range.firstRow + 1;
+                    if (range.firstColumn + 1 > max_col) max_col = range.firstColumn + 1;
+                }
                 continue;
             }
             const { row, col } = cell_ref;

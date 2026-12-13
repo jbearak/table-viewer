@@ -507,7 +507,9 @@ export type PendingStructuralConflictReason =
     | 'savedSuffixChanged'
     /**
      * A saved row an Undo would remove was saved by an older version, whose
-     * receipt can't show whether its values are numbers or text.
+     * receipt can't show it is safe to remove: it didn't record whether the
+     * values are numbers or text, or the row carries a range-spelled
+     * one-cell link that receipt may have been written over.
      */
     | 'savedRowUnverifiable'
     /** The file changed under a worksheet's live layout change. */
