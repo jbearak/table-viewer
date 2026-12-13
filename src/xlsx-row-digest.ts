@@ -328,6 +328,12 @@ export interface RowXmlDigestReader {
      * tell one Save appended into from one added after.
      */
     readonly first_form: (xml: Uint8Array, source_row: number) => string | null | 'unverifiable';
+    /**
+     * Whether the row carries a one-cell link spelled as a range. The writer
+     * never spells one that way, so such a link was not written by a Save.
+     * True when the worksheet's links can't be read.
+     */
+    readonly range_linked: (source_row: number) => boolean;
 }
 
 /** One reader per worksheet. Only a row using shared strings needs their part. */
@@ -342,7 +348,7 @@ export function row_xml_digest_reader(
     try {
         labels = link_labels(sheet, read_rels);
     } catch {
-        return { current: () => null, first_form: () => null };
+        return { current: () => null, first_form: () => null, range_linked: () => true };
     }
     const worksheet = root_open_tag(sheet, data.start);
     const sheet_data = opening_tag_text(sheet, data);
@@ -408,5 +414,6 @@ export function row_xml_digest_reader(
             return value === null || value === 'unverifiable' ? null : ROW_DIGEST_PREFIX + value;
         },
         first_form: (xml, source_row) => read(xml, source_row, true),
+        range_linked: (source_row) => labels.get(source_row)?.some(({ singleton }) => !singleton) ?? false,
     };
 }

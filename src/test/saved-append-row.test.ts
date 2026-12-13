@@ -529,8 +529,11 @@ describe('saved appended rows', () => {
         });
 
         it.each([' B03 ', 'B3:B3'])('keeps an edited label on a one-cell rectangle %s', async (ref) => {
-            // The reader treats these as ranges, while Undo removes both
-            // with the row. Neither label appears as the stored cell value.
+            // The reader treats these as ranges, and the writer never spells
+            // a one-cell link this way: one on a saved row was there before
+            // the row, and Undo keeps it. A receipt that recorded it (written
+            // by a version that appended onto it) still reads an edited
+            // label, which appears nowhere as the stored cell value, as a change.
             const linked = (label: string) => {
                 const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c><c r="B3"><v>7</v></c>'));
                 const xml = Buffer.from(zip.read(SHEET)!).toString();
@@ -541,10 +544,12 @@ describe('saved appended rows', () => {
             const before = linked('Original');
             const source = await build_source_from_buffer(before, 'book.xlsx');
             const savedRow = snapshot_of(source, 2, before);
-            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, before)).toBe(true);
+            expect(first_unremovable_saved_row(source, 0, [{ sourceRow: 2, savedRow }], before))
+                .toEqual({ index: 0, reason: 'olderReceipt' });
             const after = linked('Approved');
             const changed = await build_source_from_buffer(after, 'book.xlsx');
-            expect(saved_row_unchanged(changed, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
+            expect(first_unremovable_saved_row(changed, 0, [{ sourceRow: 2, savedRow }], after))
+                .toEqual({ index: 0, reason: 'changed' });
         });
 
         it('ignores an empty default cell but keeps a cell with style or metadata', async () => {

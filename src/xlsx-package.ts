@@ -1351,6 +1351,8 @@ export function xlsx_saved_append_row_reader(
     readonly digest_at: (index: number) => string | null;
     /** {@link RowXmlDigestReader.first_form} for the request's row. */
     readonly first_form_digest_at: (index: number) => string | null | 'unverifiable';
+    /** {@link RowXmlDigestReader.range_linked} for the request's row. */
+    readonly range_linked_at: (index: number) => boolean;
 } {
     if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
         throw new Error('Invalid worksheet append format request');
@@ -1391,7 +1393,7 @@ export function xlsx_saved_append_row_reader(
         const invalid = (): never => { throw new Error('Invalid worksheet append format request'); };
         return {
             format_at: invalid, note_rows: invalid, kinds_at: invalid, digest_at: invalid,
-            first_form_digest_at: invalid,
+            first_form_digest_at: invalid, range_linked_at: invalid,
         };
     }
 
@@ -1616,26 +1618,30 @@ export function xlsx_saved_append_row_reader(
     };
     let note_rows: ReadonlySet<number> | undefined;
     let row_digest: ReturnType<typeof row_xml_digest_reader> | undefined;
+    const digest_reader = () => row_digest ??= row_xml_digest_reader(
+        xml,
+        sheet_data,
+        shared_indices,
+        () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
+        // Checked: a part that doesn't parse throws, and leaves a row
+        // with a range link on it unverifiable rather than linkless.
+        () => note_relationships(zip, part.path),
+    );
     const read_digest = <F extends 'current' | 'first_form'>(index: number, form: F) => {
         const row = template_rows[index];
         if (row == null) return null;
         const owners = rows.get(row);
         if (owners?.length !== 1) return null;
-        row_digest ??= row_xml_digest_reader(
-            xml,
-            sheet_data,
-            shared_indices,
-            () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
-            // Checked: a part that doesn't parse throws, and leaves a row
-            // with a range link on it unverifiable rather than linkless.
-            () => note_relationships(zip, part.path),
-        );
-        return row_digest[form](xml.subarray(owners[0].start, owners[0].end), row) as ReturnType<RowXmlDigestReader[F]>;
+        return digest_reader()[form](xml.subarray(owners[0].start, owners[0].end), row) as ReturnType<RowXmlDigestReader[F]>;
     };
     return {
         format_at,
         digest_at: (index) => read_digest(index, 'current'),
         first_form_digest_at: (index) => read_digest(index, 'first_form'),
+        range_linked_at: (index) => {
+            const row = template_rows[index];
+            return row != null && digest_reader().range_linked(row);
+        },
         note_rows: () => note_rows ??= worksheet_note_rows(zip, part.path),
         kinds_at: (index) => {
             const row = template_rows[index];

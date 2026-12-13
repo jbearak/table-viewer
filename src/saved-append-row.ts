@@ -302,6 +302,7 @@ function physical_row_reader(
     readonly note_rows: () => ReadonlySet<number>;
     readonly digest_at: (index: number) => string | null;
     readonly first_form_digest_at: (index: number) => string | null | 'unverifiable';
+    readonly range_linked_at: (index: number) => boolean;
     readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
 } {
     if (xlsx_bytes === undefined) {
@@ -311,6 +312,7 @@ function physical_row_reader(
             kinds_at: () => NO_KINDS,
             digest_at: () => null,
             first_form_digest_at: () => null,
+            range_linked_at: () => false,
         };
     }
     const sheet = source.meta().sheets[sheet_index];
@@ -378,7 +380,7 @@ export function first_unremovable_saved_row(
     if (saved.length === 0) return undefined;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const { format_at, note_rows, kinds_at, digest_at, first_form_digest_at } = physical_row_reader(
+    const { format_at, note_rows, kinds_at, digest_at, first_form_digest_at, range_linked_at } = physical_row_reader(
         source,
         sheet_index,
         saved.map((entry) => entry.sourceRow),
@@ -392,6 +394,11 @@ export function first_unremovable_saved_row(
         if (note_rows().has(entry.sourceRow)) return { index, reason: 'changed' };
         const cells = source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow);
         const digest = entry.savedRow.rowXmlDigest;
+        // The writer never spells a one-cell link as a range (`B4:B4`), so
+        // one on a row that is otherwise as saved was there before the row
+        // was appended: versions that didn't count it as holding its row
+        // appended onto it. Removing the row would delete the link with it.
+        const carries_range_spelled_link = () => range_linked_at(index);
         if (xlsx_bytes !== undefined && digest !== undefined) {
             // The XML owns values, types and runs. Projecting these again can
             // lose e.g. text under a different SpreadsheetML prefix. Links
@@ -399,6 +406,7 @@ export function first_unremovable_saved_row(
             if (digest === null) return { index, reason: 'changed' };
             if (digest.startsWith(ROW_DIGEST_PREFIX)) {
                 if (digest !== digest_at(index)) return { index, reason: 'changed' };
+                if (carries_range_spelled_link()) return { index, reason: 'olderReceipt' };
             } else {
                 // Recorded by the first form, which compares the row as it did.
                 const first_form = first_form_digest_at(index);
@@ -416,6 +424,7 @@ export function first_unremovable_saved_row(
             format,
         }) !== saved_row_physical_fingerprint(entry.savedRow)) return { index, reason: 'changed' };
         if (xlsx_bytes === undefined) continue;
+        if (carries_range_spelled_link()) return { index, reason: 'olderReceipt' };
         const stored = kinds_at(index);
         // A stored cell the row doesn't show, such as a What-If data table
         // with no cached result, holds something the receipt never saw.

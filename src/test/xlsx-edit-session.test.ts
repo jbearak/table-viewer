@@ -19,7 +19,7 @@ import {
     type WorksheetTarget,
 } from '../types';
 import { parse_xlsx } from '../parse-xlsx';
-import { capture_xlsx_append_row_format } from '../xlsx-package';
+import { capture_xlsx_append_row_format, xlsx_saved_append_row_reader } from '../xlsx-package';
 import { ZipPackage } from '../zip-package';
 import {
     MAX_PENDING_CHANGES_ENCODED_BYTES,
@@ -8881,6 +8881,164 @@ describe('xlsx edit sessions', () => {
             rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
         });
         expect(linked.unchanged).toBe(true);
+    });
+
+    describe('a one-cell link just below the data', () => {
+        const sheet_part = '/xl/worksheets/sheet1.xml';
+        const sheet = () => Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
+        const link_element = () => /<hyperlink [^>]*\/>/.exec(sheet())?.[0];
+        const add_link = (ref: string) => {
+            const zip = ZipPackage.open(bytes);
+            zip.replace(sheet_part, Buffer.from(sheet().replace(
+                '</sheetData>',
+                `</sheetData><hyperlinks><hyperlink ref="${ref}" location="Inventory!A1"`
+                    + ' tooltip="Jump to inventory" display="Inventory"/></hyperlinks>',
+            ), 'utf8'));
+            bytes = zip.write();
+        };
+        const save = async (
+            panel: Awaited<ReturnType<typeof open_ready_xlsx>>, id: string, structural: unknown, held?: string,
+        ) => {
+            const session = held ?? await request_edit_session_when_available(panel, `${id}-edit`);
+            await panel.__receive({
+                type: 'saveCsv',
+                operation: workbook_request(session, id, save_worksheet({
+                    edits: {}, dirtyEdits: {}, structuralChanges: structural,
+                })),
+            });
+            const result = () => save_results(panel).find((r) => (
+                r.lifecycle?.operation?.saveRequestId
+                ?? (r.lifecycle as { correlation?: { saveRequestId?: string } }).correlation?.saveRequestId
+            ) === id);
+            await wait_for_observable(() => result() !== undefined);
+            return result()!;
+        };
+        const save_blank_append = async (panel: Awaited<ReturnType<typeof open_ready_xlsx>>, prefix: string) => {
+            const session = await request_edit_session_when_available(panel, `${prefix}-append-edit`);
+            await panel.__receive({
+                type: 'requestAppendRows',
+                requestId: `${prefix}-append`,
+                editSessionId: session,
+                worksheet: { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') },
+                sourceGeneration: latest_snapshot(panel).sourceGeneration,
+                count: 1,
+            });
+            const admission = panel.__messages.find((message) => (
+                typeof message === 'object'
+                && message !== null
+                && (message as { type?: unknown }).type === 'appendRowsResult'
+                && (message as { requestId?: unknown }).requestId === `${prefix}-append`
+            )) as Extract<import('../types').HostMessage, { type: 'appendRowsResult' }>;
+            expect(admission.granted, admission.reason).toBe(true);
+            await panel.__receive({
+                type: 'settleRowAdmission', requestId: `${prefix}-append`, editSessionId: session, accepted: true,
+            });
+            const result = await save(panel, `${prefix}-save-append`, {
+                formatTemplates: [admission.formatTemplate!],
+                appendedRows: [{
+                    id: admission.rowIds![0], cells: {}, formatTemplateId: admission.formatTemplate!.id, createdOrder: 1,
+                }],
+                tailRemovals: [],
+                appendBasis: admission.appendBasis!,
+                conflicts: [],
+            }, session);
+            expect(result.success).toBe(true);
+            return result.receipt!.appendedRows[0];
+        };
+
+        // Excel reads `B4:B4` as the same one cell as `B4`. Taken as a range,
+        // it left row 4 looking empty, so a blank append landed on the link;
+        // after Save the row's receipt included the link, and Undo then Save
+        // deleted it with the row.
+        it.each(['B4:B4', 'A4:A4', ' B04 ', 'B4'])(
+            'keeps a link spelled %s through a blank append, Save, Undo and Save',
+            async (ref) => {
+                add_link(ref);
+                const linked = link_element();
+                const panel = await open_ready_xlsx(file_path);
+                const assignment = await save_blank_append(panel, 'below-link');
+                const appended_below = sheet().includes('<row r="5"');
+                expect(link_element()).toBe(linked);
+                const undo = await save(panel, 'below-link-undo', {
+                    formatTemplates: [], appendedRows: [], conflicts: [],
+                    tailRemovals: [{
+                        appendHistoryId: assignment.pendingRowId, sourceRow: assignment.sourceRow,
+                        savedFingerprint: assignment.savedFingerprint, savedRow: assignment.savedRow!,
+                    }],
+                });
+                expect(undo.success).toBe(true);
+                expect(link_element()).toBe(linked);
+                expect(appended_below).toBe(true);
+                expect(sheet()).not.toContain('<row r="5"');
+            },
+        );
+
+        it.each(['a 2:-marked digest', 'no digest'] as const)(
+            'keeps a row an earlier version appended onto a range-spelled one-cell link (receipt with %s)',
+            async (form) => {
+                // Versions before this one appended onto such a link. A digest
+                // they recorded includes it as part of the row, and an older
+                // receipt never looked. The writer never spells a one-cell
+                // link as a range, so the link was there first.
+                const saving = await open_ready_xlsx(file_path, versioned_state_store({}));
+                const assignment = await save_blank_append(saving, 'onto-link');
+                controller_of(saving).dispose();
+                await controller_of(saving).drain();
+                expect(assignment.sourceRow).toBe(3);
+                add_link('B4:B4');
+                const { valueKinds: _kinds, rowXmlDigest: _digest, ...older_row } = assignment.savedRow!;
+                let savedRow: typeof assignment.savedRow & object = older_row;
+                if (form === 'a 2:-marked digest') {
+                    const digest = xlsx_saved_append_row_reader(bytes, 0, [{ source_row_count: 4, column_count: 4 }])
+                        .digest_at(0);
+                    expect(digest?.startsWith(ROW_DIGEST_PREFIX)).toBe(true);
+                    expect(digest).not.toBe(assignment.savedRow!.rowXmlDigest);
+                    savedRow = { ...assignment.savedRow!, rowXmlDigest: digest! };
+                }
+                const removal = {
+                    appendHistoryId: assignment.pendingRowId,
+                    sourceRow: assignment.sourceRow,
+                    savedFingerprint: saved_row_snapshot_fingerprint(savedRow),
+                    savedRow,
+                };
+                const people = { sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+                const panel = await open_ready_xlsx(file_path, versioned_state_store({
+                    pendingEdits: [{
+                        ...people, cells: {}, formatTemplates: [], appendedRows: [], tailRemovals: [removal],
+                    }],
+                }));
+                const before = new Uint8Array(bytes);
+                // What Undo asks first, with the authority the draft carried.
+                const validation_session = await request_edit_session_when_available(panel, 'onto-link-validate-edit');
+                await panel.__receive({
+                    type: 'validateTailRemovalReplay',
+                    requestId: 'onto-link-validate',
+                    editSessionId: validation_session,
+                    sourceGeneration: latest_snapshot(panel).sourceGeneration,
+                    worksheets: [{ sheetIndex: 0, ...people, removals: [{
+                        appendHistoryId: removal.appendHistoryId,
+                        sourceRow: removal.sourceRow,
+                        savedFingerprint: removal.savedFingerprint,
+                    }] }],
+                });
+                await panel.__receive({ type: 'releaseEditSession', editSessionId: validation_session });
+                expect(panel.__messages.find((message) => (
+                    typeof message === 'object'
+                    && message !== null
+                    && (message as { type?: unknown }).type === 'tailRemovalReplayValidated'
+                    && (message as { requestId?: unknown }).requestId === 'onto-link-validate'
+                ))).toMatchObject({ valid: false, reason: 'olderReceipt', tailRemovalId: removal.appendHistoryId });
+                const result = await save(panel, 'onto-link-remove', {
+                    formatTemplates: [], appendedRows: [], tailRemovals: [removal], conflicts: [],
+                });
+                expect(result).toMatchObject({
+                    success: false,
+                    rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
+                });
+                expect(Buffer.from(bytes).equals(before)).toBe(true);
+                expect(link_element()).toContain('ref="B4:B4"');
+            },
+        );
     });
 
     it('refuses to remove a saved row with a range link when the worksheet relationships do not parse', async () => {
