@@ -121,6 +121,11 @@ describe('row text weight', () => {
                 Array.from({ length: 10 }, (_, col) => ({ col, base: 'b'.repeat(40_000) })),
             ] } as unknown as WorkbookSnapshotCompare };
             expect(snapshot_configuration(compare).gitCompare?.changedColumnNames[0][0].base).toHaveLength(1_024);
+            // Sheet by sheet: a sheet within the budget keeps its original names.
+            const spread = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: Array.from(
+                { length: 7 }, () => [{ col: 0, base: 'b'.repeat(40_000) }],
+            ) } as unknown as WorkbookSnapshotCompare };
+            expect(snapshot_configuration(spread)).toBe(spread);
         } finally {
             long.close();
         }

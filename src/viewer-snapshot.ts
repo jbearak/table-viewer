@@ -699,22 +699,18 @@ export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
     return changed ? { ...meta, sheets } : meta;
 }
 
-/** Compare's changed headers carry the original's text: cut the same way. */
+/** Compare's changed headers carry the original's text: cut the same way,
+ * sheet by sheet. */
 export function snapshot_configuration<C extends { readonly gitCompare?: WorkbookSnapshotCompare }>(configuration: C): C {
     const compare = configuration.gitCompare;
     if (compare === undefined) return configuration;
-    const total = compare.changedColumnNames.reduce(
-        (sum, sheet) => sum + sheet.reduce((inner, change) => inner + change.base.length, 0),
-        0,
-    );
-    if (total <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) return configuration;
-    return {
-        ...configuration,
-        gitCompare: {
-            ...compare,
-            changedColumnNames: compare.changedColumnNames.map((sheet) => sheet.map((change) => (
-                { ...change, base: cut_text(change.base) }
-            ))),
-        },
-    };
+    let changed = false;
+    const changedColumnNames = compare.changedColumnNames.map((sheet) => {
+        if (sheet.reduce((sum, change) => sum + change.base.length, 0) <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) {
+            return sheet;
+        }
+        changed = true;
+        return sheet.map((change) => ({ ...change, base: cut_text(change.base) }));
+    });
+    return changed ? { ...configuration, gitCompare: { ...compare, changedColumnNames } } : configuration;
 }
