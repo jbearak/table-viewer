@@ -24470,7 +24470,8 @@ describe('known stored kinds at App boundaries', () => {
     });
 
     it.each([
-        ['distrusts it on a refresh that may hold another panel\'s Save, though no sheet changed shape', true, 2, false],
+        // No new bytes either, so only the marker can distrust it.
+        ['distrusts it on a refresh that may hold another panel\'s Save, though no sheet changed shape', true, 1, false],
         ['distrusts it on a same-shape refresh of new bytes this window did not prove its own', false, 2, false],
         ['control: keeps it on a refresh that brings no new bytes', false, 1, true],
     ])('%s (Sol r26 S1)', async (_name, foreign_save, source_generation, kept) => {
@@ -24518,6 +24519,21 @@ describe('known stored kinds at App boundaries', () => {
             state: { pendingEdits: [] },
         }));
         expect(store().known_file_side('3:1')).toEqual({ value: '42', kind: 'n' });
+    });
+
+    it('distrusts it when this window\'s Save refresh also carries another panel\'s Save', async () => {
+        // As the receipt-first control, but the host also marks foreignSave:
+        // the own claim alone cannot prove those bytes.
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        const operation = await save_with({});
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            reason: 'fileReload',
+            savedRequest: operation.saveRequestId,
+            foreignSave: true,
+            capabilities: { ...capabilities, csvEditSessionId: SESSION },
+            state: { pendingEdits: [] },
+        }));
+        expect(store().known_file_side('3:1')).toEqual({ unknown: true });
     });
 
     it('spends the own Save receipt on its refresh: a later one with the same row change is not explained', async () => {
