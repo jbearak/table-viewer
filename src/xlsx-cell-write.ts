@@ -3050,22 +3050,22 @@ function apply_cell_edits_bytes(
         }
     }
 
-    // New rows are likewise inserted in ascending row order — and sorted for the
-    // same reason: several new rows before the same existing row share an offset.
-    new_rows.sort((a, b) => a.row - b.row);
-    for (const nr of new_rows) {
-        let at = inner_end;
-        let best: number | undefined;
-        for (const [r, spans] of rows) {
-            if (r <= nr.row) continue;
-            // Earliest element claiming a higher row: with duplicates, a later one
-            // would leave the new row after cells that belong ahead of it.
-            for (const span of spans) {
-                if (best === undefined || span.start < best) best = span.start;
+    // scan_rows adds each row number at its first physical occurrence.
+    // Even with duplicate or unordered rows, this is the earliest span
+    // claiming a higher number for every pending insertion below it.
+    if (new_rows.length) {
+        new_rows.sort((a, b) => a.row - b.row);
+        let next = 0;
+        const insert_before = (row: number, at: number) => {
+            while (next < new_rows.length && new_rows[next].row < row) {
+                splices.push({ start: at, end: at, text: new_rows[next++].text });
             }
+        };
+        for (const [row, spans] of rows) {
+            insert_before(row, spans[0].start);
+            if (next === new_rows.length) break;
         }
-        if (best !== undefined) at = best;
-        splices.push({ start: at, end: at, text: nr.text });
+        insert_before(Infinity, inner_end);
     }
 
     return apply_utf8_splices(xml, splices);

@@ -1913,6 +1913,27 @@ describe('apply_cell_edits', () => {
         )).toContain('inlineStr');
     });
 
+    it('fills row gaps without rescanning the worksheet for each insertion', () => {
+        const n = 512;
+        const xml = doc(Array.from({ length: n }, (_, i) => `<row r="${2 * i + 2}"/>`).join(''));
+        const edits = Array.from({ length: n }, (_, i) => ({ row: 2 * i, col: 0, value: '1' })).reverse();
+        const original = Map.prototype[Symbol.iterator];
+        let entries = 0;
+        Map.prototype[Symbol.iterator] = function () {
+            entries += this.size;
+            return original.call(this);
+        };
+        let out: string;
+        try {
+            out = apply_cell_edits(xml, edits, OPTS);
+        } finally {
+            Map.prototype[Symbol.iterator] = original;
+        }
+        expect(entries).toBeLessThan(n * 20);
+        expect([...out.matchAll(/<row r="(\d+)"/g)].map(match => +match[1]))
+            .toEqual(Array.from({ length: 2 * n }, (_, i) => i + 1));
+    });
+
     it('orders several new rows by row, whatever order they were edited in', () => {
         const out = apply_cell_edits(
             doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
