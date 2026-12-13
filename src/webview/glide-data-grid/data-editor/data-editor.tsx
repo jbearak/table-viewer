@@ -661,6 +661,12 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * the grid holds.
      */
     readonly onBeforeCut?: () => void;
+    /**
+     * Fork addition: called as a copy or cut event begins, before the
+     * selection is read. Returning false copies nothing: the event's default
+     * is prevented and the clipboard is left as it was.
+     */
+    readonly onBeforeCopy?: (action: "copy" | "cut") => boolean;
     readonly onCopyRowsLimited?: (event: {
         readonly action: "copy" | "cut";
         readonly selected: number;
@@ -912,6 +918,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         onCopyRowsLimited,
         onCopyRows,
         onBeforeCut,
+        onBeforeCopy,
         onGroupHeaderContextMenu,
         onGroupHeaderRenamed,
         onCellEdited,
@@ -4361,6 +4368,12 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             };
 
             if (focused && getCellsForSelection !== undefined) {
+                // Fork: the host can refuse the copy before anything is read,
+                // leaving the clipboard as it was.
+                if (onBeforeCopy?.(action) === false) {
+                    e?.preventDefault();
+                    return;
+                }
                 // Fork: a cut of more whole rows than the host allows takes
                 // nothing, and is refused before this operation replaces the
                 // last one, whose payload stays on the clipboard.
@@ -4469,7 +4482,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
             }
         },
-        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut]
+        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut, onBeforeCopy]
     );
 
     useEventListener("copy", onCopy, safeWindow, false, false);

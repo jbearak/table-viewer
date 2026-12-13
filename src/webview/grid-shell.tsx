@@ -12040,6 +12040,10 @@ export function GridShell({
             row_bytes,
         ),
     ) => {
+        // The host answered rows unavailable: the file changed on disk, so the
+        // rows on screen are outdated. Copy none of them (the clipboard keeps
+        // what it had) and say why, as an operation that loads rows does.
+        if (report_rows_unavailable()) return;
         // Snapshot the displayed edit layers once per copy. A row must still be
         // resident before edits are overlaid: one known dirty cell must not make an
         // otherwise-unloaded row look complete or suppress the nonresident warning.
@@ -12289,6 +12293,7 @@ export function GridShell({
         pending_rendered_rows,
         read_live_edit,
         removal_rendered_rows,
+        report_rows_unavailable,
         row_bytes,
         sheet_meta.columnCount,
         sheet_meta.columnNamesShortened,
@@ -12396,6 +12401,13 @@ export function GridShell({
         undefined,
         row_bytes,
     ));
+    // Glide's own copy (the host's Edit menu) of rows the host answered
+    // unavailable copies nothing and says why, as the guarded copy does.
+    // Synchronous: the copy event's clipboard is only writable while it runs.
+    const allow_native_copy = useCallback(
+        (): boolean => !report_rows_unavailable(),
+        [report_rows_unavailable],
+    );
     const on_copy_rows_limited = useCallback((event: {
         readonly action: 'copy' | 'cut';
         readonly selected: number;
@@ -14382,6 +14394,7 @@ export function GridShell({
                 maxCopyRows={native_copy_row_limit}
                 onCopyRowsLimited={on_copy_rows_limited}
                 onCopyRows={on_copy_rows}
+                onBeforeCopy={allow_native_copy}
                 onBeforeCut={restore_saved}
                 gridSelection={grid_selection}
                 onGridSelectionChange={on_grid_selection_change}

@@ -83,8 +83,23 @@ export class SourceFile {
         this.fd = fd;
     }
 
-    /** Whether a check found the file changed: from then on nothing is read through it. */
+    /**
+     * Whether a check already found the file changed: from then on nothing
+     * is read through it. Does not look at the file; see `check_changed`.
+     */
     get changed(): boolean {
+        return this._changed;
+    }
+
+    /**
+     * Whether the file changed, looking at it now (one fstat), latched as
+     * `assert_unchanged` latches. For an answer that reads nothing (a kept
+     * window, histogram or analysis), which no read's own check would catch.
+     * A closed descriptor reports only the latch.
+     */
+    check_changed(): boolean {
+        if (this._changed || this.fd === null) return this._changed;
+        if (!same_revision(this.opened, fs.fstatSync(this.fd))) this._changed = true;
         return this._changed;
     }
 

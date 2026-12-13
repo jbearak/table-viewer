@@ -192,3 +192,32 @@ describe('RowLoader replies for a source whose file changed', () => {
         expect(requests.map((request) => [request.startRow, request.generation])).toEqual([[0, 2]]);
     });
 });
+
+describe('RowLoader rows already resident when the file changed', () => {
+    it('reports a bulk load of resident rows unloaded once a reply was unavailable, and paints them still', async () => {
+        const { loader, requests, reply } = harness();
+        const resident = loader.ensure_rows_loaded(0, 10);
+        loader.on_row_data(reply(requests.shift()!));
+        await expect(resident).resolves.toBe(true);
+        // Resident, and the file has not changed: served as before.
+        await expect(loader.ensure_rows_loaded(0, 10)).resolves.toBe(true);
+        requests.length = 0;
+
+        const elsewhere = loader.ensure_rows_loaded(600, 610);
+        expect(loader.on_row_data({ ...reply(requests.shift()!, 0), unavailable: true })).toBe(true);
+        await expect(elsewhere).resolves.toBe(false);
+        expect(loader.source_unavailable).toBe(true);
+
+        // The kept rows are outdated: Find, Copy Sheet and the rest stop on them.
+        await expect(loader.ensure_rows_loaded(0, 10)).resolves.toBe(false);
+        // Painting them until the reload lands is fine.
+        expect(loader.get_row(0)?.[0]?.raw).toBe('r0');
+
+        // The reload's generation loads and serves again.
+        loader.configure(0, 1000, 2, true, 2, 1);
+        requests.length = 0;
+        const reloaded = loader.ensure_rows_loaded(0, 10);
+        loader.on_row_data({ ...reply(requests.shift()!), generation: 2 });
+        await expect(reloaded).resolves.toBe(true);
+    });
+});

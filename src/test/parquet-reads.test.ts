@@ -647,6 +647,8 @@ describe('Parquet files changed under an open source', () => {
         let release!: () => void;
         const released = new Promise<void>((resolve) => { release = resolve; });
         vi.spyOn(source, 'read_raw_columns_async').mockImplementationOnce(async (...args) => {
+            // Changed after the histogram was admitted: its read finds it.
+            overwrite_in_place(file, revision_bytes(1, 4096));
             try {
                 return await read(...args);
             } catch (error) {
@@ -657,7 +659,6 @@ describe('Parquet files changed under an open source', () => {
         });
         let next: FileParquetDataSource | undefined;
         try {
-            overwrite_in_place(file, revision_bytes(1, 4096));
             const running = histogram('late');
             await failing;
             next = await FileParquetDataSource.open(file);

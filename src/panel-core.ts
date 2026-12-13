@@ -1427,6 +1427,8 @@ export class ViewerPanelCore {
                     this.column_analysis_cache,
                     this.changed_grid_rows(sheet_index, state),
                 );
+                // A kept column analysis, or a read elsewhere since, may predate a file change.
+                this.assert_source_readable();
             } catch (error) {
                 this.note_read_failure(error, source_generation);
                 if (
@@ -2354,7 +2356,8 @@ export class ViewerPanelCore {
         }
 
         // A source whose file changed answers nothing, from its kept windows
-        // either: the reload asked for answers under a new generation.
+        // or this cache either: the reload asked for answers under a new
+        // generation. Checked on every request, cached or not.
         if (this.source.file_changed?.() === true) {
             this.report_source_changed();
             await this.post_rows_unavailable(msg, start_row, receiver_epoch);
@@ -2496,7 +2499,7 @@ export class ViewerPanelCore {
         if (is_source_file_changed(error)) this.report_source_changed(source_generation);
     }
 
-    /** Refuse a cached answer computed from a source whose file has since changed. */
+    /** Refuse a cached answer computed from a source whose file has since changed (one fstat). */
     private assert_source_readable(): void {
         if (this.source.file_changed?.() === true) throw new SourceFileChangedError('source');
     }

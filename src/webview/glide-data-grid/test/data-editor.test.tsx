@@ -5326,6 +5326,47 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         });
     });
 
+    test("Copy that onBeforeCopy refuses reads and writes nothing", async () => {
+        vi.useFakeTimers();
+        const before = vi.fn(() => false);
+        const getCellContent = vi.fn(basicProps.getCellContent);
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={getCellContent}
+                onBeforeCopy={before}
+                gridSelection={{
+                    current: {
+                        cell: [0, 0],
+                        range: { x: 0, y: 0, width: 2, height: 2 },
+                        rangeStack: [],
+                    },
+                    rows: CompactSelection.empty(),
+                    columns: CompactSelection.empty(),
+                }}
+            />,
+            {
+                wrapper: Context,
+            }
+        );
+        prep();
+
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+
+        getCellContent.mockClear();
+        // Refused synchronously, so the browser's own copy is prevented too.
+        expect(fireEvent.copy(window)).toBe(false);
+        expect(before).toHaveBeenCalledExactlyOnceWith("copy");
+        expect(getCellContent).not.toHaveBeenCalled();
+        expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+
+        // Allowed: the copy runs as before.
+        before.mockReturnValue(true);
+        fireEvent.copy(window);
+        await vi.waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalled());
+    });
+
     test("Cut rows past maxCopyRows cuts nothing, and says so", async () => {
         vi.useFakeTimers();
         const limited = vi.fn();

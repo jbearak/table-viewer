@@ -530,17 +530,27 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         }
         // Every read starts here, including one a kept window or block would
         // answer: a source whose file changed answers nothing from then on.
-        if (this.file_changed()) throw new SourceFileChangedError(this.naming.format);
+        // The latch only (this runs per column of a read): callers that may
+        // answer without reading check the file itself (`file_changed`).
+        if (this.file_change_found()) throw new SourceFileChangedError(this.naming.format);
         return this.reader_handle;
     }
 
     /**
-     * Whether a read found the source's file changed on disk since it opened
-     * (see `assert_source_current`). Such a source reads nothing more, kept
-     * windows included; the file is loaded again instead.
+     * Whether a check already found the source's file changed on disk since
+     * it opened (see `assert_source_current`), without looking at it again.
+     */
+    protected file_change_found(): boolean {
+        return false;
+    }
+
+    /**
+     * Whether the source's file changed on disk since it opened, checking it
+     * now. Such a source reads nothing more, kept windows included; the file
+     * is loaded again instead.
      */
     file_changed(): boolean {
-        return false;
+        return this.file_change_found();
     }
 
     /** Called by `close()` before the reader closes. */

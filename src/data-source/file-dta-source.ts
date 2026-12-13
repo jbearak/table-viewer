@@ -92,8 +92,12 @@ export class FileDtaDataSource extends TableReaderSource<DtaReader> {
         this.file?.assert_unchanged();
     }
 
-    override file_changed(): boolean {
+    protected override file_change_found(): boolean {
         return this.file?.changed === true;
+    }
+
+    override file_changed(): boolean {
+        return this.file?.check_changed() === true;
     }
 
     close(): void {

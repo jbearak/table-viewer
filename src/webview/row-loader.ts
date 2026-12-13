@@ -413,13 +413,16 @@ export class RowLoader {
         if (!this.enabled || this.row_count <= 0) {
             return Promise.resolve(this.range_resident(start_row, end_row));
         }
+        // The host answered this generation unavailable: its file changed, so
+        // rows already resident are outdated too. They still paint until the
+        // reload lands, but an operation that reads them stops.
+        if (this.unavailable_generation === this._generation) return Promise.resolve(false);
         const start = Math.max(0, start_row);
         const end = Math.min(end_row, this.row_count - 1);
         if (this.range_resident(start, end)) {
             this.request_missing_pages(start, end); // touch for LRU recency
             return Promise.resolve(true);
         }
-        if (this.unavailable_generation === this._generation) return Promise.resolve(false);
         return new Promise<boolean>((resolve) => {
             // Register the waiter before requesting, so its range is protected
             // from eviction the moment any of its pages start arriving.

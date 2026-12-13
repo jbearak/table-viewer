@@ -5995,6 +5995,60 @@ describe('GridShell column projection', () => {
         });
     });
 
+    describe('Copy of resident cells after the host answered rows unavailable', () => {
+        const file_changed_warnings = () => grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning');
+        const select_cell = async () => {
+            const on_selection_change = grid_mock.props!.onGridSelectionChange as
+                (selection: unknown) => void;
+            await act(async () => on_selection_change({
+                columns: compact([]), rows: compact([]),
+                current: { cell: [0, 0], range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] },
+            }));
+        };
+        const press_copy = async () => {
+            const on_key_down = grid_mock.props!.onKeyDown as (args: Record<string, unknown>) => void;
+            const cancel = vi.fn();
+            await act(async () => on_key_down({
+                key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false,
+                rawEvent: { code: 'KeyC', target: document.createElement('canvas') },
+                cancel, preventDefault: vi.fn(),
+            }));
+            return cancel;
+        };
+
+        it('copies nothing with Ctrl+C and says why', async () => {
+            const write_text = vi.fn(async (_text: string) => {});
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+            await render_grid(props());
+            await select_cell();
+            await press_copy();
+            expect(write_text).toHaveBeenCalledTimes(1);
+            write_text.mockClear();
+            grid_mock.rows_unavailable = true;
+            // Handled here (Glide's own copy does not run), and nothing written.
+            expect(await press_copy()).toHaveBeenCalled();
+            expect(write_text).not.toHaveBeenCalled();
+            expect(file_changed_warnings()).toEqual([[{
+                type: 'showWarning',
+                message: expect.stringMatching(/^The file changed on disk/u),
+            }]]);
+        });
+
+        it('refuses the native copy event and says why', async () => {
+            await render_grid(props());
+            const before_copy = grid_mock.props!.onBeforeCopy as () => boolean;
+            expect(before_copy()).toBe(true);
+            expect(file_changed_warnings()).toEqual([]);
+            grid_mock.rows_unavailable = true;
+            expect(before_copy()).toBe(false);
+            expect(file_changed_warnings()).toEqual([[{
+                type: 'showWarning',
+                message: expect.stringMatching(/^The file changed on disk/u),
+            }]]);
+        });
+    });
+
     it('stops Copy Sheet and says why when the file changed on disk while its rows loaded', async () => {
         const write_text = vi.fn(async (_text: string) => {});
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
