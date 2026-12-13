@@ -1842,7 +1842,9 @@ function unique_cache(
     return values.length === 1 ? values[0].element : undefined;
 }
 
-/** Resolve the same formula and direct SpreadsheetML cache on open and on Save. */
+/** Resolve the same formula and direct SpreadsheetML cache on open and on Save.
+ * A cell that holds an `<f>` gets an answer even when that `<f>` is not its
+ * formula, so its value is still read from its own `<v>`. */
 export function cell_formula_reader(xml: Uint8Array, sheet_data: Span) {
     let sheet_namespace: FormulaNamespaceState | undefined;
     let row_namespace: FormulaNamespaceState | undefined;
@@ -1864,7 +1866,11 @@ export function cell_formula_reader(xml: Uint8Array, sheet_data: Span) {
         const children = direct_child_elements(xml, cell);
         const formula = spreadsheet_children(xml, children, scope, 'f')[0]?.element
             ?? cell_elements(xml, cell, scope)?.wrapped;
-        return formula && { formula, cache: unique_cache(xml, children, scope) };
+        return {
+            formula,
+            cache: unique_cache(xml, children, scope),
+            value: spreadsheet_children(xml, children, scope, 'v')[0]?.element,
+        };
     };
 }
 
@@ -2060,6 +2066,8 @@ function owned_grouped_ranges(
  * of the same name never ends its parent early. Undefined when the tags
  * don't pair.
  */
+const MAX_CELL_WRAPPER_DEPTH = 32;
+
 function cell_elements(xml: Uint8Array, parent: Span, scope: FormulaNamespaceState) {
     const ranges = ignorable_ranges(xml, parent.inner_start, parent.inner_end);
     const children: QualifiedElementSpan[] = [];
@@ -2068,7 +2076,11 @@ function cell_elements(xml: Uint8Array, parent: Span, scope: FormulaNamespaceSta
     // cell, including nested mc:ProcessContent wrappers. Never descend into
     // ordinary cell children such as extLst to look for a formula.
     const ignorable = new Set(get_tag_attr(xml, parent.start, parent.inner_start, 'mc:Ignorable')?.split(/\s+/));
-    type Frame = { name: string; element: Span; scope?: FormulaNamespaceState; alternate?: boolean; formula?: boolean };
+    type Frame = {
+        name: string; element: Span; scope?: FormulaNamespaceState; alternate?: boolean; formula?: boolean;
+        /** Read-through wrappers from the cell down to this element. */
+        depth: number;
+    };
     const stack: Frame[] = [];
     const finish = (frame: Frame, inner_end: number, end: number) => {
         const element = { ...frame.element, inner_end, end };
@@ -2100,10 +2112,14 @@ function cell_elements(xml: Uint8Array, parent: Span, scope: FormulaNamespaceSta
         if (tag_end === -1) return undefined;
         const name = utf8_text(xml, at + 1, name_end);
         position = tag_end + 1;
-        const frame: Frame = { name, element: { start: at, inner_start: position, inner_end: position, end: position } };
         const outer = stack.at(-1);
+        const frame: Frame = {
+            name, element: { start: at, inner_start: position, inner_end: position, end: position }, depth: outer?.depth ?? 0,
+        };
         const inherited = outer ? outer.scope : scope;
-        if (inherited && !wrapped) {
+        // Each wrapper lengthens the namespace scope chain every lookup
+        // walks. Excel nests a few at most; deeper content stays unread.
+        if (inherited && !wrapped && frame.depth < MAX_CELL_WRAPPER_DEPTH) {
             const local = name.slice(name.lastIndexOf(':') + 1);
             const own = extend_formula_namespace_state(xml, frame.element, inherited);
             const ns = element_namespace_from_state(frame, own);
@@ -2118,6 +2134,7 @@ function cell_elements(xml: Uint8Array, parent: Span, scope: FormulaNamespaceSta
                 frame.scope = own;
             }
         }
+        if (frame.scope) frame.depth += 1;
         if (is_self_closing(xml, at, tag_end)) finish(frame, position, position);
         else stack.push(frame);
     }
@@ -2282,7 +2299,7 @@ function worksheet_formula_state(
             const edit = pending?.get(row * 16_384 + col);
             if (edit && (!edit.preserve_formula_group || !is_xlsx_formula_edit(edit))) return;
             const found = read_formula(cell, owner);
-            if (!found) return;
+            if (!found?.formula) return;
             const { formula, cache } = found;
             assert_safe_formula_cells(formula_budget, 1);
             assert_safe_xlsx_formula_xml_bytes(formula.inner_end - formula.inner_start);

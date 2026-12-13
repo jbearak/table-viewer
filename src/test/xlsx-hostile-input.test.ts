@@ -858,6 +858,30 @@ describe('parts not encoded as UTF-8', () => {
             }
         });
 
+        it('reads a plain cell value from its own v, not one inside a vendor formula', async () => {
+            const raw = sheet('<row r="1"><c r="B1"><f xmlns="urn:vendor"><v>999</v></f><v>20</v></c></row>');
+            const b1 = (await parse_xlsx(raw)).data.sheets[0].rows[0][1];
+            expect(b1?.formula).toBeUndefined();
+            expect(b1?.raw).toBe(20);
+        });
+
+        it('reads formulas through a few wrappers but stops at a deep nesting', async () => {
+            const nested = (depth: number) => {
+                let open = '', close = '';
+                for (let i = 0; i < depth; i++) {
+                    open += `<mc:AlternateContent xmlns:p${i}="urn:p${i}"><mc:Choice Requires="p${i}">`;
+                    close = `</mc:Choice></mc:AlternateContent>${close}`;
+                }
+                return build_fixture_xlsx({
+                    sheets: [{ name: 'S', body: '<sheetData><row r="1"><c r="A1" '
+                        + 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+                        + `${open}<f>1+1</f>${close}<v>2</v></c></row></sheetData>` }],
+                });
+            };
+            expect((await parse_xlsx(nested(3))).data.sheets[0].rows[0][0]?.formula).toBe('=1+1');
+            expect((await parse_xlsx(nested(40))).data.sheets[0].rows[0][0]?.formula).toBeUndefined();
+        });
+
         it('never erases a plain value for an array tag in an extension, a vendor element, or a copied cell', () => {
             const plain = `<row r="1">${cell('A1', 10)}${cell('D1', { f: 'A1*2', v: 20 })}${cell('E1', 42)}</row>`;
             for (const raw of [

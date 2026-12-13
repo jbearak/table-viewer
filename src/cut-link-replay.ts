@@ -176,14 +176,14 @@ function column_nodes(box: LinkRectangle, visit: (node: number) => void) {
  * per column node and discard expired ranges when they reach the top. */
 export function last_covering_ranges(
     ranges: readonly LinkRectangle[],
-    cells: { row: number; col: number }[],
+    cells: readonly { row: number; col: number }[],
 ): Map<string, number> {
     const result = new Map<string, number>();
     if (!ranges.length || !cells.length) return result;
     const starts = ranges.map((_, i) => i).sort((a, b) => ranges[a].firstRow - ranges[b].firstRow);
     const active = new Map<number, number[]>();
     let start = 0;
-    for (const { row, col } of cells.sort((a, b) => a.row - b.row)) {
+    for (const { row, col } of [...cells].sort((a, b) => a.row - b.row)) {
         while (start < starts.length && ranges[starts[start]].firstRow <= row) {
             const index = starts[start++];
             if (ranges[index].lastRow < row) continue;

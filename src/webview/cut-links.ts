@@ -9,7 +9,7 @@ type ReadCell = (row: number, column: number) => Pick<RichCellFields, 'hyperlink
 
 function loaded_links(
     read: ReadCell, retained_rows: number, ranges: SheetMeta['hyperlinkRanges'],
-    sources: () => { row: number; col: number }[],
+    sources: () => readonly { row: number; col: number }[],
 ) {
     // Captured or already replayed sources need no worksheet lookup.
     let covering: Map<string, number> | undefined;
@@ -40,7 +40,7 @@ export function capture_cut_links(
     ranges?: SheetMeta['hyperlinkRanges'],
 ): void {
     const links = new Map<string, CutLink>();
-    const loaded = loaded_links(read, retained_rows, ranges, () => [...sources]);
+    const loaded = loaded_links(read, retained_rows, ranges, () => sources);
     for (const { row, col } of sources) {
         const key = cell_key(row, col);
         const prior = replayed.get(key);

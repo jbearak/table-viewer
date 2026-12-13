@@ -939,7 +939,7 @@ function parse_worksheet_core(
 
                 const found = read_formula(cell_span, owner);
                 const formula = found?.formula;
-                const value = found ? found.cache
+                const value = found ? (formula ? found.cache : found.value)
                     : find_first_element(xml, 'v', cell_span.inner_start, cell_span.inner_end) ?? undefined;
                 const v_bytes = value ? xml.subarray(value.inner_start, value.inner_end) : null;
                 const type = formula ? get_tag_attr(xml, formula.start, formula.inner_start, 't') : null;
