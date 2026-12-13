@@ -253,9 +253,11 @@ import {
 } from './csv-save-lifecycle';
 import {
     create_edit_session_registry,
+    forget_known_file_sides_of_receipt_rows,
+    forget_known_file_sides_of_reshaped_sheets,
     type EditSessionRegistry,
 } from './edit-session-registry';
-import type { DirtyEntry, StoreWrite } from './edit-session-store';
+import { with_known_file_kinds, type DirtyEntry, type StoreWrite } from './edit-session-store';
 import {
     create_history_store,
     type HistoryStore,
@@ -4748,6 +4750,14 @@ export function App(): React.JSX.Element {
                     : remove_operation_owned_pending_edits(pending, worksheet);
                 install_edit_session(hydrated, current_session_id, sheet_index);
                 if (disposition === 'tombstone') {
+                    // The file now holds what the Save wrote there: a side
+                    // remembered from before it (a refresh that landed first
+                    // removed the saved entries) describes nothing now.
+                    edit_session_registry_ref.current!
+                        .for_sheet(sheet_index)
+                        .forget_known_file_sides_at(Object.keys(worksheet.dirtyEdits));
+                }
+                if (disposition === 'tombstone') {
                     const sheet = meta_ref.current?.sheets[sheet_index];
                     // One at a time: a save can write more cells than a
                     // spread may pass as arguments.
@@ -4786,7 +4796,11 @@ export function App(): React.JSX.Element {
                 disposition === 'tombstone'
                 && edit_syntax_ref.current === 'markdown'
                 && resolved.some(([, worksheet]) => saved_worksheet_moves_cells(worksheet))
-            ) history_store_ref.current!.install_formula_rewrite_save_barrier();
+            ) {
+                history_store_ref.current!.install_formula_rewrite_save_barrier();
+                // Cells moved: a known stored kind may name another cell now.
+                edit_session_registry_ref.current!.forget_known_file_sides();
+            }
         };
         if (incoming.state === 'active') {
             if (
@@ -4876,6 +4890,8 @@ export function App(): React.JSX.Element {
             // rekeying history, and neither its inserted nor its appended rows
             // feed cross-save undo (design "History" and "Receipt").
             history_store_ref.current!.install_structural_save_barrier();
+            // Renumbered rows or columns: known stored kinds are keyed by them.
+            edit_session_registry_ref.current!.forget_known_file_sides();
             // Selection by identity: a cursor on a Pending Row lands on the
             // row it became, and a cursor on a source cell on the saved
             // coordinate the receipt maps it to.
@@ -5000,6 +5016,8 @@ export function App(): React.JSX.Element {
                 },
             }];
         });
+        // Before history takes the receipt's kinds for those rows.
+        forget_known_file_sides_of_receipt_rows(edit_session_registry_ref.current!, sheets, receipt);
         history_store_ref.current!.rekey_saved_rows(saved_history_rows);
         const committed_removals = receipt.removedSourceRows.flatMap((removed) => {
             const sheet_index = worksheet_target_index(sheets, removed);
@@ -6035,6 +6053,13 @@ export function App(): React.JSX.Element {
                             reconciliation.locallyRetainedIndices;
                         locally_retained_structural_sheet_indices =
                             reconciliation.locallyRetainedStructuralIndices;
+                        // A sheet whose source changed shape may have
+                        // renumbered the cells its known stored kinds name.
+                        forget_known_file_sides_of_reshaped_sheets(
+                            edit_session_registry_ref.current!,
+                            previous_sheets,
+                            next_sheets,
+                        );
 
                         // Every refresh changes the host authority revision and can
                         // abort a publication admitted against the preceding one.
@@ -6177,7 +6202,7 @@ export function App(): React.JSX.Element {
                                 const merged_append_basis = published === undefined || parked
                                     ? undefined
                                     : take((changes) => changes.appendBasis);
-                                const merged: WorksheetPendingChanges = published === undefined || parked
+                                const merged_fields: WorksheetPendingChanges = published === undefined || parked
                                     ? current
                                     : {
                                         ...target,
@@ -6192,6 +6217,12 @@ export function App(): React.JSX.Element {
                                         ...take(pending_layout_fields),
                                     };
                                 const cell_store = cell_stores.get(worksheet_target_key(target));
+                                // The host's cells may bring an entry back to a cell
+                                // this store emptied; it keeps the stored kind the
+                                // removed entry knew, as any entry coming back does.
+                                const merged = cell_store === undefined
+                                    ? merged_fields
+                                    : with_known_file_kinds(merged_fields, cell_store);
                                 try {
                                     assert_pending_changes_encoded_bound(merged);
                                 } catch {

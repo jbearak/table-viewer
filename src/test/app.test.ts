@@ -24041,6 +24041,220 @@ describe('cursor after a structural save', () => {
     });
 });
 
+describe('known stored kinds at App boundaries', () => {
+    const SESSION = 'kind-session';
+    const RECEIPT_ENTRY = { value: '', base: '42', baseKind: 'n' as const };
+    const props = () => grid_shell_mock.latest_props as unknown as GridShellProps;
+    const store = () => props().edit_session as EditSessionStore;
+
+    /**
+     * A session whose store remembers a kind at 3:1 (its entry was removed)
+     * beside a pending edit at `cells`. `markdown` edits an .xlsx.
+     */
+    async function remembering(cells: Record<string, unknown>, markdown = false) {
+        const rendered = await render_app();
+        const meta = make_meta(['Sheet1'], false);
+        Object.assign(meta.sheets[0], { rowCount: 5, sourceRowCount: 5, columnCount: 2 });
+        const capabilities = {
+            csvEditable: true,
+            csvEditingSupported: true,
+            ...(markdown ? { editSyntax: 'markdown' as const } : {}),
+        };
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities }));
+        await request_edit_session();
+        await dispatch_host_message({
+            type: 'editSessionResult',
+            granted: true,
+            editSessionId: SESSION,
+            sheetIndex: 0,
+            pendingChanges: {
+                sheetIndex: 0,
+                sheetName: 'Sheet1',
+                cells: { ...cells, '3:1': RECEIPT_ENTRY },
+                formatTemplates: [],
+                appendedRows: [],
+                tailRemovals: [],
+                conflicts: [],
+            },
+        });
+        await act(async () => { store().remove(SESSION, '3:1'); });
+        expect(store().known_file_side('3:1')).toEqual({ value: '42', kind: 'n' });
+        return { ...rendered, meta, capabilities };
+    }
+
+    async function save_with(receipt: Record<string, unknown>) {
+        await act(async () => { props().on_save_request?.(); });
+        const operation = props().save_operation as CsvSaveOperation;
+        expect(operation).toBeDefined();
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 1, state: 'succeeded', operation },
+            receipt: { appendedRows: [], removedSourceRows: [], ...receipt },
+        });
+    }
+
+    it.each([
+        ['a Save that renumbered rows', {
+            structure: [{
+                sheetIndex: 0,
+                sheetName: 'Sheet1',
+                rowRuns: [{ from: 0, count: 1, to: 0 }, { from: 2, count: 3, to: 1 }],
+                removedRows: [{ start: 1, count: 1 }],
+                columnMap: [0, 1],
+                insertedRows: [],
+                insertedColumns: [],
+            }],
+        }, false],
+        ['a Save that appended a row at that row', {
+            appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 3, savedFingerprint: 'x' }],
+        }, false],
+        ['a Save that removed that row', {
+            removedSourceRows: [{ sheetIndex: 0, sheetName: 'Sheet1', sourceRows: [3] }],
+        }, false],
+        ['control: a Save of another cell', {}, true],
+        ['control: a Save that appended another row', {
+            appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 4, savedFingerprint: 'x' }],
+        }, true],
+    ])('forgets a remembered kind after %s', async (_name, receipt, kept) => {
+        await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        await save_with(receipt);
+        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+    });
+
+    it('forgets a remembered kind after a Save that moved cells (.xlsx cut)', async () => {
+        await remembering({
+            '0:0': { value: '', base: '5', valueEditOrder: 1 },
+            '0:1': {
+                value: '5', base: '', valueEditOrder: 1,
+                movedFrom: { row: 0, col: 0, order: 1, content: { row: 0, col: 0 } },
+            },
+        }, true);
+        await save_with({});
+        expect(store().known_file_side('3:1')).toBeUndefined();
+    });
+
+    it.each([
+        ['more rows', { sourceRowCount: 6, rowCount: 6 }, false],
+        ['another column', { columnCount: 3 }, false],
+        ['control: the same shape', {}, true],
+    ])('forgets a remembered kind when a refresh brings %s', async (_name, shape, kept) => {
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        const next = { ...meta, sheets: [{ ...meta.sheets[0], ...shape }] };
+        await dispatch_host_message(refresh_snapshot_message(next, {
+            capabilities: { ...capabilities, csvEditSessionId: SESSION },
+            state: { pendingEdits: [{
+                sheetName: 'Sheet1',
+                cells: { '0:0': { value: 'edited', base: 'a' } },
+                formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
+            }] },
+        }));
+        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+    });
+
+    it('gives an entry the host brings back to the cell the remembered kind', async () => {
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            capabilities: { ...capabilities, csvEditSessionId: SESSION },
+            state: { pendingEdits: [{
+                sheetName: 'Sheet1',
+                cells: { '0:0': { value: 'edited', base: 'a' }, '3:1': { value: '81', base: '42' } },
+                formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
+            }] },
+        }));
+        expect(store().get('3:1')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+    });
+
+    it('remembers an acknowledged kind a refresh removed before the Undo that removed it was answered', async () => {
+        const { post_message, meta, capabilities } = await remembering({
+            '0:0': { value: 'edited', base: 'a' },
+            '2:1': { ...RECEIPT_ENTRY, observedBase: { value: '42', kind: 't' } },
+        });
+        const { build_cell_history_delta, overlay_state_from_dirty_entry, absent_overlay, history_value } = await import(
+            '../webview/history-cell-state-model'
+        );
+        // A recorded gesture whose Undo removes the acknowledged entry at 2:1.
+        const record = props().history_store!.stage_record({
+            label: 'Edit cell',
+            changes: [{
+                kind: 'cell',
+                delta: build_cell_history_delta({
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    sourceRow: 2,
+                    sourceColumn: 1,
+                    before: absent_overlay(),
+                    after: overlay_state_from_dirty_entry(store().get('2:1')!),
+                    persistedValue: history_value('42'),
+                    persistedHyperlink: null,
+                })!,
+            }],
+        });
+        expect(record.commit()).toBe(true);
+        record.notify();
+        const sent = <T extends WebviewMessage['type']>(type: T) => post_message.mock.calls
+            .map(([message]) => message as WebviewMessage)
+            .filter((message): message is Extract<WebviewMessage, { type: T }> => message.type === type)
+            .at(-1);
+        const replay = async (command: 'undo' | 'redo', committed_entry: (cell: { key: string }) => unknown) => {
+            const before = sent('commitHistoryReplay');
+            await dispatch_host_message({ type: 'editCommand', command });
+            await vi.waitUntil(() => sent('prepareHistoryReplay')?.request.replayId !== undefined
+                && sent('prepareHistoryReplay') !== undefined);
+            const prepare = sent('prepareHistoryReplay')!;
+            await dispatch_host_message({
+                type: 'historyReplayPrepared',
+                prepared: {
+                    requestId: prepare.request.requestId,
+                    replayId: prepare.request.replayId,
+                    leaseId: `lease-${command}`,
+                    focusSheetIndex: 0,
+                    focus: prepare.request.focus,
+                    cells: prepare.request.cells.map((cell) => ({
+                        ...cell,
+                        resolvedSheetIndex: 0,
+                        persisted: { text: '42' },
+                        persistedHyperlink: null,
+                    })),
+                },
+            });
+            await vi.waitUntil(() => sent('commitHistoryReplay') !== before);
+            return sent('commitHistoryReplay')!;
+        };
+        const commit_undo = await replay('undo', () => null);
+        expect(commit_undo.request.cells).toEqual([{ ordinal: 0, entry: null }]);
+        // The host wrote the Undo; its refresh lands before its answer.
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            capabilities: { ...capabilities, csvEditSessionId: SESSION },
+            state: { pendingEdits: [{
+                sheetName: 'Sheet1',
+                cells: { '0:0': { value: 'edited', base: 'a' } },
+                formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
+            }] },
+        }));
+        expect(store().get('2:1')).toBeUndefined();
+        await dispatch_host_message({
+            type: 'historyReplayCommitted',
+            committed: {
+                requestId: commit_undo.request.requestId,
+                replayId: commit_undo.request.replayId,
+                leaseId: commit_undo.request.leaseId,
+                mutationId: commit_undo.request.mutationId,
+                sourceGeneration: 2,
+                cells: [{ ordinal: 0, resolvedSheetIndex: 0, key: '2:1', entry: null }],
+                focusSheetIndex: 0,
+                focus: sent('prepareHistoryReplay')!.request.focus,
+                displayFocus: null,
+            },
+        });
+        expect(store().known_file_side('2:1')).toEqual({ value: '42', kind: 't' });
+        // Redo brings the entry back knowing the acknowledged text kind.
+        const commit_redo = await replay('redo', () => null);
+        expect(commit_redo.request.cells[0].entry).toMatchObject({
+            value: '', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' },
+        });
+    });
+});
+
 describe('structural conflict notice counts and the Save summary', () => {
     for (const reason of ['structuralBasisChanged', 'unsupportedStructure'] as const) it(
         `asks the host what each salvage action does to formulas and shows the counts (${reason})`, async () => {

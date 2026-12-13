@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { create_edit_session_registry } from '../webview/edit-session-registry';
+import {
+    create_edit_session_registry,
+    forget_known_file_sides_of_receipt_rows,
+    forget_known_file_sides_of_reshaped_sheets,
+} from '../webview/edit-session-registry';
 import { worksheet_identity_key } from '../types';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES, type PendingStructuralChanges } from '../pending-changes';
 import { with_pending_column_widths } from '../webview/column-structure-model';
@@ -1247,5 +1251,76 @@ describe('sheetId renumbered by another writer', () => {
         }]);
         expect(registry.for_sheet(0)).not.toBe(sales);
         expect(registry.for_sheet(1)).not.toBe(sales);
+    });
+});
+
+describe('edit session registry: known stored kinds across reshaping', () => {
+    const receipt_entry = { value: '', base: '42', baseKind: 'n' as const };
+    function remembering() {
+        const registry = create_edit_session_registry(() => 'session');
+        const store = registry.for_sheet(0);
+        store.install({ session_id: 'session' }, { '3:0': receipt_entry, '5:1': receipt_entry });
+        store.remove('session', '3:0');
+        store.remove('session', '5:1');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        return { registry, store };
+    }
+
+    it('forgets them when the sheet\'s pending row or column layout changes, not for a width', () => {
+        const { registry, store } = remembering();
+        const pending = registry.pending_rows_for_sheet(0);
+        const replace = (next: (before: PendingStructuralChanges) => PendingStructuralChanges) => {
+            const before = pending.snapshot();
+            const staged = pending.stage_replace('session', before, next(before))!;
+            staged.commit();
+            staged.notify();
+        };
+        replace((before) => ({ ...before, conflicts: [] }));
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        replace((before) => ({
+            ...before,
+            rowLayout: {
+                runs: [{ kind: 'source', start: 0, count: 6 }],
+                removedSourceRows: [{ start: 1, count: 1 }],
+                discardedPendingRows: [],
+            },
+        }));
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        expect(store.known_file_side('5:1')).toBeUndefined();
+    });
+
+    it('forgets one sheet\'s rows, one sheet, or every sheet', () => {
+        const { registry, store } = remembering();
+        registry.forget_known_file_sides(0, new Set([3]));
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        registry.forget_known_file_sides(1);
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        registry.forget_known_file_sides();
+        expect(store.known_file_side('5:1')).toBeUndefined();
+    });
+
+    it('forgets them for a sheet whose source changed shape, matched by identity', () => {
+        const { registry, store } = remembering();
+        const sheet = { name: 'People', worksheetId: 'p', sourceRowCount: 6, columnCount: 2 };
+        forget_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, name: 'Renamed' }]);
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        forget_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, sourceRowCount: 5 }]);
+        expect(store.known_file_side('3:0')).toBeUndefined();
+    });
+
+    it('forgets the rows a Save receipt appended or removed', () => {
+        const { registry, store } = remembering();
+        forget_known_file_sides_of_receipt_rows(registry, [{ name: 'People' }], {
+            appendedRows: [{ sheetIndex: 0, sheetName: 'People', pendingRowId: 'r', sourceRow: 3, savedFingerprint: 'x' }],
+            removedSourceRows: [],
+        });
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        forget_known_file_sides_of_receipt_rows(registry, [{ name: 'People' }], {
+            appendedRows: [],
+            removedSourceRows: [{ sheetIndex: 0, sheetName: 'People', sourceRows: [5] }],
+        });
+        expect(store.known_file_side('5:1')).toBeUndefined();
     });
 });

@@ -43,6 +43,7 @@ import {
     worksheet_identity,
     worksheet_target_lookup,
     type CsvDirtyMap,
+    type PendingChangesSaveReceipt,
     type WorksheetIdentityInput,
     type WorksheetTarget,
 } from '../types';
@@ -158,6 +159,13 @@ export interface EditSessionRegistry {
      * depend on that effect having already run.
      */
     for_sheet(sheet_index: number): EditSessionStore;
+    /**
+     * Forget the known stored kinds (`EditSessionStore.known_file_side`) of
+     * one worksheet's store (all of them, or those in `rows`), or of every
+     * live and parked store, without creating one. For changes that
+     * renumber or reshape rows or columns, or give a row new content.
+     */
+    forget_known_file_sides(sheet_index?: number, rows?: ReadonlySet<number>): void;
     /** Structural overlay for one worksheet, separate from source-keyed cells. */
     pending_rows_for_sheet(sheet_index: number): PendingRowStore;
     /** Re-stamp every existing store onto the current session. */
@@ -308,6 +316,66 @@ function only_pending_view_differs(
         ),
     });
     return without_view(before) === without_view(after);
+}
+
+/** The shape of one worksheet's source, as a workbook snapshot reports it. */
+export interface WorksheetSourceShape {
+    readonly name: string;
+    readonly worksheetId?: string;
+    readonly sourceRowCount: number;
+    readonly columnCount: number;
+}
+
+/**
+ * Forget the known stored kinds (`EditSessionStore.known_file_side`) of each
+ * worksheet whose source changed shape between two snapshots: rows or
+ * columns added or removed, by a Save here or another program. Its row:col
+ * keys may name other cells now, and a kind remembered for one cell must
+ * not land on another's entry: Save checks an observed kind ahead of the
+ * base's, so it could pass a real change, or refuse an unchanged file.
+ * A worksheet matched by id, else by name; a new one has nothing to forget.
+ */
+export function forget_known_file_sides_of_reshaped_sheets(
+    registry: Pick<EditSessionRegistry, 'forget_known_file_sides'>,
+    previous: readonly WorksheetSourceShape[],
+    next: readonly WorksheetSourceShape[],
+): void {
+    next.forEach((sheet, index) => {
+        const before = previous.find((candidate) => (
+            candidate.worksheetId !== undefined
+                ? candidate.worksheetId === sheet.worksheetId
+                : candidate.name === sheet.name
+        ));
+        if (
+            before === undefined
+            || before.sourceRowCount !== sheet.sourceRowCount
+            || before.columnCount !== sheet.columnCount
+        ) registry.forget_known_file_sides(index);
+    });
+}
+
+/**
+ * Forget the known stored kinds in every row a Save's receipt gave new
+ * content: an appended row it saved (often at the address of a row deleted
+ * earlier) and a row it removed. A kind known there belonged to the row
+ * that was there before; the receipt's own kinds reach history separately.
+ */
+export function forget_known_file_sides_of_receipt_rows(
+    registry: Pick<EditSessionRegistry, 'forget_known_file_sides'>,
+    sheets: readonly WorksheetIdentityInput[],
+    receipt: Pick<PendingChangesSaveReceipt, 'appendedRows' | 'removedSourceRows'>,
+): void {
+    const by_sheet = new Map<number, Set<number>>();
+    const add = (target: WorksheetTarget, rows: readonly number[]) => {
+        const sheet_index = worksheet_target_lookup(sheets)(target);
+        if (sheet_index === undefined) return;
+        const set = by_sheet.get(sheet_index) ?? new Set<number>();
+        for (const row of rows) set.add(row);
+        by_sheet.set(sheet_index, set);
+    };
+    for (const assignment of receipt.appendedRows) add(assignment, [assignment.sourceRow]);
+    for (const removed of receipt.removedSourceRows) add(removed, removed.sourceRows);
+    for (const [sheet_index, rows] of by_sheet) registry.forget_known_file_sides(sheet_index, rows);
 }
 
 export function create_edit_session_registry(
@@ -932,6 +1000,17 @@ export function create_edit_session_registry(
         pending_subscriptions.set(store, store.subscribe((change) => {
             const previous_snapshot = last_snapshot;
             last_snapshot = store.snapshot();
+            // Inserted, deleted or moved rows or columns reshape the sheet a
+            // known stored kind's row:col key describes.
+            if (
+                previous_snapshot.rowLayout !== last_snapshot.rowLayout
+                || previous_snapshot.columnLayout !== last_snapshot.columnLayout
+                || previous_snapshot.pendingColumns !== last_snapshot.pendingColumns
+            ) {
+                for (const [sheetIndex, candidate] of pending_stores) {
+                    if (candidate === store) stores.get(sheetIndex)?.forget_known_file_sides();
+                }
+            }
             if (change.kind === 'reset' && only_pending_view_differs(previous_snapshot, last_snapshot)) {
                 publish();
                 return;
@@ -1041,6 +1120,14 @@ export function create_edit_session_registry(
             });
         },
         value_edit_order_floor: () => value_edit_order_floor,
+        forget_known_file_sides: (sheet_index, rows) => {
+            if (sheet_index !== undefined) {
+                stores.get(sheet_index)?.forget_known_file_sides(rows);
+                return;
+            }
+            for (const store of stores.values()) store.forget_known_file_sides();
+            for (const { store } of parked.values()) store.forget_known_file_sides();
+        },
         for_sheet: (sheet_index) => {
             const existing = stores.get(sheet_index);
             if (existing) return existing;

@@ -308,9 +308,6 @@ export function replay_entry_keeping_observed_kind(
     if (stored === undefined || typeof stored === 'string') return entry;
     const known = dirty_entry_observed_base(stored);
     if (known.kind === undefined || known.value !== persisted.text) return entry;
-    // A kind the renderer proposed came from a removed entry's file side
-    // (`dirty_entry_with_known_file_kind`), only for a cell with no entry,
-    // so a durable entry here means the compare-and-swap already refused.
     if (entry.observedBase?.kind !== undefined) return entry;
     if (entry.link !== undefined && persisted_hyperlink === undefined) return entry;
     return dirty_entry_with_observed_file_base(entry, make_observed_file_base(

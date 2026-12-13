@@ -17,10 +17,12 @@ import {
     dirty_entries_equal,
     dirty_entry_observed_base,
     dirty_entry_value_dimension_present,
+    dirty_entry_with_known_file_kind,
     dirty_entry_with_observed_file_base,
     make_observed_file_base,
     sanitized_wire_dirty_entry,
     type CsvDirtyEntry,
+    type CsvDirtyMap,
     type CsvObservedFileBase,
 } from '../types';
 import {
@@ -180,6 +182,17 @@ export interface EditSessionStore {
      * sees another program change it. Kept until the cell has an entry again.
      */
     known_file_side(key: string): CsvObservedFileBase | undefined;
+    /**
+     * Forget every `known_file_side`, or those in `rows`. For a change that
+     * renumbers or reshapes the worksheet's rows or columns, or gives a row
+     * new content (a saved appended row): a side is keyed by source row and
+     * column, and one left at a key that now names another cell must not
+     * land on that cell's entry. Save checks an observed kind ahead of the
+     * base's, so it could pass a real change or refuse an unchanged file.
+     */
+    forget_known_file_sides(rows?: ReadonlySet<number>): void;
+    /** Forget the `known_file_side` of each key: cells a Save just wrote. */
+    forget_known_file_sides_at(keys: Iterable<string>): void;
     /** Install a worksheet-envelope admission check for local write gestures. */
     set_write_validator(
         validator: (entries: ReadonlyMap<string, DirtyEntry>) => boolean,
@@ -407,6 +420,29 @@ function entries_equal(
     return true;
 }
 
+/**
+ * `changes` with each entry that lands on a cell `store` holds no entry for
+ * taking that cell's known stored kind (`known_file_side`), as any entry
+ * that comes back to such a cell does. For a whole cell map the store is
+ * about to take from elsewhere (a merge of the host's newer state), whose
+ * entries may have been written without that knowledge. Returns `changes`
+ * itself when nothing moves.
+ */
+export function with_known_file_kinds<T extends { readonly cells: CsvDirtyMap }>(
+    changes: T,
+    store: EditSessionStore,
+): T {
+    let cells: Record<string, CsvDirtyEntry> | undefined;
+    for (const [key, entry] of Object.entries(changes.cells)) {
+        if (store.get(key) !== undefined || (entry as DirtyEntry).base_pending === true) continue;
+        const kept = dirty_entry_with_known_file_kind(entry, store.known_file_side(key));
+        if (kept === entry) continue;
+        cells ??= { ...changes.cells };
+        cells[key] = kept;
+    }
+    return cells === undefined ? changes : { ...changes, cells };
+}
+
 export function create_edit_session_store(
     identity?: EditSessionIdentity,
     edits?: unknown,
@@ -440,8 +476,32 @@ export function create_edit_session_store(
         if (removed === undefined || removed.base_pending) return;
         const side = dirty_entry_observed_base(removed);
         if (side.kind === undefined) return;
-        known_file_sides.set(key, make_observed_file_base(side.value, side.runs, undefined, side.formula, side.kind));
+        // Text and kind are all a consumer reads (`dirty_entry_with_known_file_kind`).
+        known_file_sides.set(key, make_observed_file_base(side.value, undefined, undefined, undefined, side.kind));
     };
+    // A host map (install, reconcile) keeps the kinds this store knows. An
+    // entry it brings to a cell with none takes the cell's known kind, as
+    // any entry that comes back does; and one that is this store's entry
+    // less a kind it knows for the same file text (the host's copy from
+    // before this store published it) keeps that kind. Before ranking, so a
+    // rebuilt entry is the one ranked.
+    const with_known_kinds = (entries: Map<string, DirtyEntry>): void => {
+        for (const [key, entry] of entries) {
+            if (entry.base_pending) continue;
+            const current = state.entries.get(key);
+            const known = current === undefined
+                ? known_file_sides.get(key)
+                : current.base_pending ? undefined : dirty_entry_observed_base(current);
+            if (known?.kind === undefined) continue;
+            const kept = dirty_entry_with_known_file_kind(entry, known);
+            if (kept === entry) continue;
+            if (current !== undefined && !dirty_entries_equal(kept, current)) continue;
+            entries.set(key, kept);
+        }
+    };
+    // For a whole map from elsewhere (install, reconcile, replace): walks the
+    // few remembered keys, not the map. Mutators that write named keys forget
+    // just those.
     const forget_present = (entries: ReadonlyMap<string, DirtyEntry>): void => {
         for (const key of [...known_file_sides.keys()]) {
             if (entries.has(key)) known_file_sides.delete(key);
@@ -511,7 +571,6 @@ export function create_edit_session_store(
             return;
         }
         state = { entries, pending_base };
-        forget_present(entries);
         notify(formula_change);
     };
 
@@ -520,15 +579,19 @@ export function create_edit_session_store(
         entries: Map<string, DirtyEntry>;
         pending_base: boolean;
         removed: Set<string>;
+        set: Set<string>;
     } => {
         const entries = new Map(state.entries);
         const removed = new Set<string>();
+        const set = new Set<string>();
         for (const { key, entry } of writes) {
             if (entry === undefined) {
                 entries.delete(key);
                 removed.add(key);
+                set.delete(key);
                 continue;
             }
+            set.add(key);
             // `copy_dirty_entry` rebuilds only the wire fields, so the flag is
             // carried across explicitly.
             const copied = copy_dirty_entry(entry);
@@ -548,7 +611,7 @@ export function create_edit_session_store(
                 break;
             }
         }
-        return { entries, pending_base, removed };
+        return { entries, pending_base, removed, set };
     };
 
     // Recompute the flag from what actually survived. The mutators that only ever
@@ -590,6 +653,18 @@ export function create_edit_session_store(
         size: () => state.entries.size,
         has_pending_base: () => state.pending_base,
         known_file_side: (key) => (state.entries.has(key) ? undefined : known_file_sides.get(key)),
+        forget_known_file_sides_at: (keys) => {
+            for (const key of keys) known_file_sides.delete(key);
+        },
+        forget_known_file_sides: (rows) => {
+            if (rows === undefined) {
+                known_file_sides.clear();
+                return;
+            }
+            for (const key of [...known_file_sides.keys()]) {
+                if (rows.has(Number(key.slice(0, key.indexOf(':'))))) known_file_sides.delete(key);
+            }
+        },
         set_write_validator: (validator, on_refused) => {
             const installed = { validate: validator, on_refused };
             write_validator = installed;
@@ -609,7 +684,11 @@ export function create_edit_session_store(
             // guessing. A malformed candidate retains the current valid state but
             // still crosses that identity boundary and therefore still notifies.
             const next_entries = next?.entries ?? state.entries;
-            if (next !== undefined) reset_entry_orders(next_entries);
+            if (next !== undefined) {
+                with_known_kinds(next_entries);
+                reset_entry_orders(next_entries);
+            }
+            forget_present(next_entries);
             set_entries(
                 next_entries,
                 next?.pending_base ?? state.pending_base,
@@ -620,7 +699,16 @@ export function create_edit_session_store(
             stamp = next_identity;
             const next = normalize(next_edits);
             if (!next) return;
+            with_known_kinds(next.entries);
             reset_entry_orders(next.entries);
+            // The host's state can remove an entry ahead of the answer that
+            // says why (a replay's commit, delivered after the refresh it
+            // caused): the landing then finds the slot empty, so the
+            // removal is remembered here.
+            for (const [key, entry] of state.entries) {
+                if (!next.entries.has(key)) remember_removed(key, entry);
+            }
+            forget_present(next.entries);
             set_entries(next.entries, next.pending_base);
         },
         adopt_session: (session_id) => {
@@ -634,6 +722,7 @@ export function create_edit_session_store(
             const value = formula_input(copied);
             const next = new Map(state.entries);
             next.set(key, copied);
+            known_file_sides.delete(key);
             set_entries(next, state.pending_base, false, formula_inputs_equal(previous, value)
                 ? { kind: 'none', key }
                 : { kind: 'entry', key, previous, value });
@@ -667,6 +756,7 @@ export function create_edit_session_store(
             const next = normalize(entries, false);
             if (!next) return;
             reset_entry_orders(next.entries);
+            forget_present(next.entries);
             set_entries(next.entries, next.pending_base);
         },
         retain: (session_id, keep) => {
@@ -724,7 +814,7 @@ export function create_edit_session_store(
                         if (!next.entries.has(key)) remember_removed(key, state.entries.get(key));
                     }
                     state = { entries: next.entries, pending_base: next.pending_base };
-                    forget_present(state.entries);
+                    for (const key of next.set) known_file_sides.delete(key);
                     return true;
                 },
                 () => notify(),
