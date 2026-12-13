@@ -147,7 +147,7 @@ import {
     display_row_indices,
     copy_html_over_budget,
     max_copy_rows_for_columns,
-    utf8_length,
+    tsv_line_bytes,
 } from './grid-copy-model';
 import {
     resolve_nav,
@@ -11982,6 +11982,17 @@ export function GridShell({
         const identity = projected_columns[display]?.identity;
         return identity?.kind === 'pending' ? pending_columns_by_id.get(identity.pendingColumnId) : undefined;
     }, [copy_columns, pending_columns_by_id, projected_columns, sheet_meta.columnCount]);
+    const copy_header = useCallback((source_columns: readonly number[]) =>
+        sheet_meta.columnNamesShortened ? undefined : source_columns.map((source_column) =>
+            copy_virtual_column(source_column)?.header
+            || effective_column_names?.[source_column]
+            || sheet_meta.columnNames?.[source_column]
+            || columns[display_column_for_source(source_column) ?? -1]?.title
+            || `Column ${source_column + 1}`,
+        ), [
+        columns, copy_virtual_column, display_column_for_source, effective_column_names,
+        sheet_meta.columnNames, sheet_meta.columnNamesShortened,
+    ]);
     const copy_source_selection = useCallback((
         selection: Parameters<typeof format_selection_tsv>[0],
         include_header = false,
@@ -12142,15 +12153,7 @@ export function GridShell({
         };
         // A shortened name is not the column's name: copy the cells alone.
         const header_left_out = include_header && sheet_meta.columnNamesShortened === true;
-        const header_cells = include_header && !header_left_out
-            ? selection.source_columns.map((source_column) =>
-                copy_virtual_column(source_column)?.header
-                || effective_column_names?.[source_column]
-                || sheet_meta.columnNames?.[source_column]
-                || columns[display_column_for_source(source_column) ?? -1]?.title
-                || `Column ${source_column + 1}`,
-            )
-            : undefined;
+        const header_cells = include_header ? copy_header(selection.source_columns) : undefined;
         const copied_values: (readonly string[])[] = [];
         const copied_rows: TextCopyRow[] = [];
         const literal: number[] = [];
@@ -12203,8 +12206,8 @@ export function GridShell({
             // the copy budget by the bytes it writes, and says when it copied
             // a withheld row's blank stand-in.
             sheet_meta.pagedByMeasuredText
-                ? { max_bytes: DEFAULT_MAX_COPY_SOURCE_BYTES, is_withheld: display_row_withheld }
-                : undefined,
+                ? { header: header_cells, max_bytes: DEFAULT_MAX_COPY_SOURCE_BYTES, is_withheld: display_row_withheld }
+                : { header: header_cells },
         );
         // The HTML flavor can be several times the text; past its budget the
         // copy is plain text, with no record for the app's own paste.
@@ -12216,8 +12219,7 @@ export function GridShell({
         if (warning) {
             host_bridge.postMessage({ type: 'showWarning', message: warning });
         }
-        const header = header_cells?.join('\t') ?? '';
-        const text = header ? `${header}${result.text ? `\n${result.text}` : ''}` : result.text;
+        const { text } = result;
         if (plain_text_only) {
             void safe_write_to_clipboard(text);
             return;
@@ -12236,12 +12238,11 @@ export function GridShell({
         void safe_write_to_clipboard(text, html);
     }, [
         clipboard_source,
-        columns,
+        copy_header,
         copy_virtual_column,
         display_column_for_source,
         display_row_withheld,
         edit_syntax,
-        effective_column_names,
         formula_text_for,
         get_source_row,
         merge_index,
@@ -12253,7 +12254,6 @@ export function GridShell({
         removal_rendered_rows,
         row_bytes,
         sheet_meta.columnCount,
-        sheet_meta.columnNames,
         sheet_meta.columnNamesShortened,
         sheet_meta.pagedByMeasuredText,
         show_formatting,
@@ -12379,21 +12379,14 @@ export function GridShell({
     // a sheet that was just switched to, whose pages are still in flight — load
     // the full range (bounded by the copy cap) before serializing, so the copy
     // doesn't come back blank with a "scroll to load" warning it can't act on.
-    /**
-     * The UTF-8 bytes Copy Sheet writes for a display row of a sheet paged by
-     * measured text, newline included: its loaded cells as a copy shows them.
-     * A read-only sheet has no edits or Pending Rows to lay over them.
-     */
-    const copied_line_bytes = useCallback((display_row: number): number => {
+    // Measured-text sheets are read-only, with no merges or edits to overlay.
+    const copied_line_bytes = useCallback((display_row: number, has_previous: boolean): number => {
         const projected = pending_projection.row_at(display_row);
-        if (projected !== undefined && projected.kind !== 'source') return 1;
         const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
-        let bytes = 1;
-        for (const column of copy_columns) {
+        return tsv_line_bytes(copy_columns.map((column) => {
             const cell = cells?.[column];
-            bytes += 1 + (cell == null ? 0 : utf8_length(copied_cell_text(cell, show_formatting)));
-        }
-        return bytes;
+            return cell == null ? '' : copied_cell_text(cell, show_formatting);
+        }), has_previous);
     }, [copy_columns, get_row, pending_projection, show_formatting]);
     const copy_sheet = useCallback(async () => {
         if (row_count === 0 || display_column_count === 0) return;
@@ -12436,13 +12429,14 @@ export function GridShell({
                     // loaded a few pages at a time and loading stops once what
                     // they copy reaches the copy budget.
                     rows_to_copy = undefined;
-                    let bytes = 0;
+                    const header = copy_header(copy_columns);
+                    let bytes = header === undefined ? 0 : tsv_line_bytes(header, false);
                     const chunk_rows = Math.max(1, page_size * COPY_SHEET_CHUNK_PAGES);
                     for (let start = 0; start < copy_row_count && rows_to_copy === undefined; start += chunk_rows) {
                         const end = Math.min(copy_row_count, start + chunk_rows) - 1;
                         if (!await load(start, end)) break;
                         for (let row = start; row <= end; row++) {
-                            bytes += copied_line_bytes(row);
+                            bytes += copied_line_bytes(row, header !== undefined || row > 0);
                             if (bytes > DEFAULT_MAX_COPY_SOURCE_BYTES) {
                                 rows_to_copy = Math.max(1, row);
                                 break;
@@ -12486,6 +12480,8 @@ export function GridShell({
         }
     }, [
         copied_line_bytes,
+        copy_columns,
+        copy_header,
         copy_rect,
         display_column_count,
         ensure_rows_loaded,
