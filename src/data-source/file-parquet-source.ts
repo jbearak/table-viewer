@@ -28,11 +28,30 @@ function read_tail(fd: number): { tail: Uint8Array; size: number } {
  * source hashes the same descriptor when it opens.
  */
 export class FileParquetDataSource extends ParquetReaderSource {
+    /**
+     * @param opened The descriptor's file before the footer was read, so a
+     *   reader is opened again only over the same bytes.
+     */
     private constructor(
         reader: ParquetReader,
         private readonly file: SourceFile | null,
+        private readonly options: ParquetSourceOptions,
+        private readonly opened: fs.Stats | undefined,
     ) {
         super(reader);
+    }
+
+    protected override reopen_reader(): ParquetReader | undefined {
+        if (this.file === null || this.opened === undefined) return undefined;
+        const descriptor = this.file.descriptor;
+        // A file rewritten in place since it opened is reloaded, not read again here.
+        if (!same_file_revision(this.opened, fs.fstatSync(descriptor))) return undefined;
+        const reader = openParquetFile(descriptor, parquet_reader_options(this.options));
+        if (!same_file_revision(this.opened, fs.fstatSync(descriptor))) {
+            reader.close();
+            return undefined;
+        }
+        return reader;
     }
 
     static async open(
@@ -50,6 +69,7 @@ export class FileParquetDataSource extends ParquetReaderSource {
     ): Promise<ObservedFileParquetSource> {
         try {
             return await open_file_source(file_path, 'Parquet', include_digest, is_cancelled, (file) => {
+                const opened = fs.fstatSync(file.descriptor);
                 const { tail, size } = read_tail(file.descriptor);
                 assert_parquet_footer_length(tail, size);
                 const reader = openParquetFile(file.descriptor, parquet_reader_options(options));
@@ -60,7 +80,7 @@ export class FileParquetDataSource extends ParquetReaderSource {
                         reader.variables.filter((variable) => variable.columnKind !== null),
                         'Parquet',
                     );
-                    return new FileParquetDataSource(reader, file);
+                    return new FileParquetDataSource(reader, file, options, opened);
                 } catch (error) {
                     reader.close();
                     throw error;
@@ -87,4 +107,9 @@ export class FileParquetDataSource extends ParquetReaderSource {
         if (this.file === null) throw new Error('Parquet source is closed');
         return this.file.physical_content_matches(expected_digest, is_cancelled);
     }
+}
+
+function same_file_revision(left: fs.Stats, right: fs.Stats): boolean {
+    return left.dev === right.dev && left.ino === right.ino && left.size === right.size
+        && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs;
 }

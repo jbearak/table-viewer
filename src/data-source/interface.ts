@@ -267,6 +267,10 @@ export interface DataSource {
     row_projection_signature?(sheet_index: number): string | undefined;
     /** Materialize a window of rows for one sheet. count may overshoot rowCount. */
     read_rows(sheet_index: number, start_row: number, count: number): RowWindow;
+    /** Whether a source row read so far was given blank because the source
+     * could not read it (a value too large to decode or show). A sheet paged
+     * by measured text treats it as a row too heavy to post. */
+    row_unreadable?(sheet_index: number, source_row: number): boolean;
     /** Materialize arbitrary absolute rows in requested order without reading
      * the sparse span between them. Optional for third-party/test sources;
      * callers use read_source_rows_indexed for a compatibility fallback. */

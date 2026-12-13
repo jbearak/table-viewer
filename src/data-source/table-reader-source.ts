@@ -490,6 +490,38 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         return true;
     }
 
+    /**
+     * Rows a rendered window holding `row` decodes: a power of two that
+     * divides `DECODE_WINDOW_ROWS`, the same for every row of its
+     * `DECODE_WINDOW_ROWS`-row stretch. A source of very large rows decodes fewer.
+     */
+    protected window_rows_at(_row: number): number {
+        return DECODE_WINDOW_ROWS;
+    }
+
+    /** Forget every rendered window kept, as for cells a later read found out about. */
+    protected forget_windows(): void {
+        this.windows.clear();
+        this.window_cache_cells = 0;
+        this.window_cache_bytes = 0;
+    }
+
+    /** Read with `reader` from now on, closing the one it replaces. */
+    protected replace_reader(reader: R): void {
+        const old = this.reader_handle;
+        if (old === undefined) {
+            reader.close();
+            throw new Error(`${this.naming.format} source is closed`);
+        }
+        // Rendered windows kept are plain cells, and the new reader reads the same file.
+        this.reader_handle = reader;
+        try {
+            old.close();
+        } catch {
+            // A reader that stopped may fail to close; the new one reads.
+        }
+    }
+
     protected open_reader(): R {
         if (this.reader_handle === undefined) {
             throw new Error(`${this.naming.format} source is closed`);
@@ -570,10 +602,12 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     ): (RenderedCell | null)[][] {
         const rows: (RenderedCell | null)[][] = [];
         for (let row = start; row < end;) {
-            const window_start = Math.floor(row / DECODE_WINDOW_ROWS) * DECODE_WINDOW_ROWS;
+            const window_rows = this.window_rows_at(row);
+            const chunk = Math.floor(row / DECODE_WINDOW_ROWS) * DECODE_WINDOW_ROWS;
+            const window_start = chunk + Math.floor((row - chunk) / window_rows) * window_rows;
             const window = this.decoded_window(
                 window_start,
-                Math.min(DECODE_WINDOW_ROWS, this.nobs - window_start),
+                Math.min(window_rows, this.nobs - window_start),
                 columns,
             );
             const offset = row - window_start;

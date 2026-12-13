@@ -27,8 +27,10 @@ import {
 import {
     MAX_PARQUET_COLUMNS,
     MAX_PARQUET_ROWS,
+    PARQUET_WINDOW_BUDGET,
     ParquetDataSource,
     assert_parquet_limits,
+    parquet_window_rows,
 } from '../data-source/parquet-source';
 import { temporal_text } from '../data-source/parquet-temporal';
 import { compute_transform } from '../table-transform';
@@ -563,10 +565,102 @@ describe('Parquet limits and damage', () => {
         ['columns', { columns: MAX_PARQUET_COLUMNS + 1 }, /too many columns.*10,000/u],
         ['column chunks', { columns: 401, groups: 1000, nobs: 1000 }, /too many column chunks.*400,000/u],
         ['dta profile', { profile_bytes: 16 * 1024 * 1024 + 1 }, /dta metadata is larger than the 16 MiB/u],
-        ['bytes per row', { nobs: 1, uncompressed: 1024 * 1024 + 1 }, /1 MiB per-row safety limit/u],
         ['dictionary page', { dictionary_page: 16 * 1024 * 1024 + 1 }, /"v0" has a dictionary page larger than the 16 MiB/u],
     ])('refuses a file past the %s limit', (_name, overrides, message) => {
         expect(() => assert_parquet_limits(footer_reader(overrides))).toThrow(message);
+    });
+
+    it('decodes fewer rows at a time as rows grow, in powers of two', () => {
+        expect(parquet_window_rows(0)).toBe(256);
+        expect(parquet_window_rows(PARQUET_WINDOW_BUDGET / 256)).toBe(256);
+        expect(parquet_window_rows(PARQUET_WINDOW_BUDGET / 256 + 1)).toBe(128);
+        expect(parquet_window_rows(300 * 1024)).toBe(64);
+        expect(parquet_window_rows(4 * 1024 * 1024)).toBe(8);
+        expect(parquet_window_rows(PARQUET_WINDOW_BUDGET * 4)).toBe(1);
+    });
+
+    it('opens and reads rows averaging over 1 MiB, which it once refused', async () => {
+        const body = 'abcdefgh'.repeat(4 * 1024 * 1024 / 8);
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'big', type: 'strL', values: Array.from({ length: 20 }, (_, i) => `${i}:${body}`) }],
+        }, { compression: 'zstd' }));
+        try {
+            const rows = source.read_rows(0, 0, 20).rows;
+            expect(rows.map((row) => String(row[0]?.raw).split(':')[0]))
+                .toEqual(Array.from({ length: 20 }, (_, i) => String(i)));
+            expect(rows[19][0]?.raw?.length).toBe(`19:${body}`.length);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads 300 rows of 300 KB, which a 256-row window ran the reader out of memory on', async () => {
+        const body = 'y'.repeat(300 * 1024);
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'big', type: 'strL', values: Array.from({ length: 300 }, (_, i) => `${i}:${body}`) }],
+        }, { compression: 'zstd' }));
+        try {
+            expect(source.read_rows(0, 0, 1).rows[0][0]?.raw?.startsWith('0:y')).toBe(true);
+            expect(source.read_rows(0, 299, 1).rows[0][0]?.raw?.startsWith('299:y')).toBe(true);
+            const scan = await source.read_raw_columns_async(0, 0, 300, [0], () => false);
+            expect(scan.rows.map((row) => String(row[0]?.raw).split(':')[0]))
+                .toEqual(Array.from({ length: 300 }, (_, i) => String(i)));
+        } finally {
+            source.close();
+        }
+    });
+
+    it('sizes windows by each row group, not the average row', async () => {
+        const body = 'z'.repeat(600 * 1024);
+        const values = Array.from({ length: 2200 }, (_, i) => i < 2000 ? `${i}` : `${i}:${body}`);
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'text', type: 'strL', values }],
+        }, { compression: 'zstd', rowGroupSize: 2000 }));
+        try {
+            expect(source.meta().sheets[0].estimatedRowBytes).toBeLessThan(64 * 1024);
+            const rows = source.read_rows(0, 1990, 210).rows;
+            expect(rows.map((row) => String(row[0]?.raw).split(':')[0]))
+                .toEqual(Array.from({ length: 210 }, (_, i) => String(1990 + i)));
+            // The light group keeps 256-row windows; the heavy one decodes 32.
+            const window_rows_at = (row: number) =>
+                (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+            expect(window_rows_at(0)).toBe(256);
+            expect(window_rows_at(1700)).toBe(256);
+            expect(window_rows_at(1800)).toBe(32);
+            expect(window_rows_at(2100)).toBe(32);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('shows a row with a value too large to show blank, and its neighbours whole', async () => {
+        const huge = 'h'.repeat(16 * 1024 * 1024);
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [
+                { name: 'id', type: 'long', values: Array.from({ length: 400 }, (_, i) => i) },
+                { name: 'text', type: 'strL', values: Array.from({ length: 400 }, (_, i) => i === 222 ? huge : 'ok') },
+            ],
+        }, { compression: 'zstd' }));
+        try {
+            // A window of the id column alone, kept before the row was found out.
+            expect(source.read_columns(0, 222, 1, [0]).rows[0][0]?.raw).toBe('222');
+            const rows = source.read_rows(0, 200, 100).rows;
+            expect(rows[22]).toEqual([null, null]);
+            expect(source.read_columns(0, 222, 1, [0]).rows[0][0]).toBeNull();
+            expect((await source.read_rows_indexed_async(0, [223, 222], () => false)).rows.map((row) => row[0]?.raw ?? null))
+                .toEqual(['223', null]);
+            expect(source.row_unreadable(0, 222)).toBe(true);
+            expect(rows.filter((_, i) => i !== 22).every((row, i) => row[1]?.raw === 'ok' && row[0] !== null)).toBe(true);
+            expect(source.read_rows_indexed(0, [223, 222, 0]).rows.map((row) => row[0]?.raw ?? null))
+                .toEqual(['223', null, '0']);
+            // A raw read of the value still fails, as it did, rather than reading it as blank.
+            await expect(source.read_raw_columns_async(0, 0, 400, [1], () => false))
+                .rejects.toThrow(/too large/u);
+            const ids = await source.read_raw_columns_async(0, 0, 400, [0], () => false);
+            expect(ids.rows[222][0]?.raw).toBe('222');
+        } finally {
+            source.close();
+        }
     });
 
     it('accepts a file at every limit', () => {

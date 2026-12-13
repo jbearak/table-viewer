@@ -238,24 +238,27 @@ type RowWindowServed = (
  * takes three UTF-8 bytes a character. A row over MAX_ROW_TEXT_BYTES weighs
  * MAX_SOURCE_BYTES_PER_PAGE + 1 in the row weight, as in
  * RowTextWeights.finish: it needs one-row pages, not limits of its own size.
+ * So does a row the source could not read (`unreadable[i]`, see
+ * DataSource.row_unreadable), which it gave blank.
  */
 export function measure_window(
     window: Pick<TransformedRowWindow, 'rows'>,
     count: number,
     floor: number,
+    unreadable?: readonly boolean[],
 ): { kind: 'pageSize' | 'raise'; rowBytes: number } | { kind: 'withheld' | 'post' } {
     let total = 0;
     let heaviest = 0;
     let withheld = false;
     const memo = new TextUnitMemo();
-    for (const row of window.rows) {
+    window.rows.forEach((row, i) => {
         let weight = 0;
         for (const cell of row) weight += rendered_cell_weight(cell, memo);
         total += weight;
-        const over = weight > MAX_ROW_TEXT_BYTES;
+        const over = weight > MAX_ROW_TEXT_BYTES || unreadable?.[i] === true;
         withheld ||= over;
         heaviest = Math.max(heaviest, over ? MAX_SOURCE_BYTES_PER_PAGE + 1 : weight);
-    }
+    });
     if (count > 1 && (withheld || (window.rows.length > 1 && total > MEASURED_PAGE_GATE_BYTES))) {
         const page_rows = Math.max(1, Math.min(
             count - 1,
@@ -2349,7 +2352,11 @@ export class ViewerPanelCore {
                 // given key, so caching the empty result is safe.
                 window = { startRow: start_row, rows: [], sourceRows: [] };
             }
-            const measure = measured ? measure_window(window, msg.count, floor) : undefined;
+            const row_unreadable = this.source.row_unreadable?.bind(this.source);
+            const unreadable = measured && row_unreadable !== undefined
+                ? window.sourceRows.map((row) => row_unreadable(msg.sheetIndex, row))
+                : undefined;
+            const measure = measured ? measure_window(window, msg.count, floor, unreadable) : undefined;
             if (measure?.kind === 'pageSize') {
                 // Not cached: a request at the smaller size is answered from
                 // the source's own decoded-window cache.

@@ -278,6 +278,141 @@ describe('Parquet block cache and bounded reads', () => {
     });
 });
 
+describe('Parquet reads the reader runs out of memory for', () => {
+    const stopped = new WeakSet<ParquetReader>();
+    /** Readers that stop, as pqparser's do, on a read of more than `limit` rows or of row `bad`. */
+    function stop_reads(limit: number, bad = -1): void {
+        const fail = (reader: ParquetReader, rows: number, touches_bad: boolean) => {
+            if (stopped.has(reader)) {
+                throw Object.assign(new Error('the reader stopped earlier'), { code: 'DTA_CORRUPT' });
+            }
+            if (rows > limit || touches_bad) {
+                stopped.add(reader);
+                throw Object.assign(
+                    new Error('the Parquet reader stopped on this file (the file needs more memory than it may have here (1 bytes more))'),
+                    { code: 'DTA_TOO_LARGE' },
+                );
+            }
+        };
+        const columns = ParquetReader.prototype.readColumns;
+        vi.spyOn(ParquetReader.prototype, 'readColumns').mockImplementation(function (
+            this: ParquetReader,
+            which: readonly (number | string)[],
+            range?: ReadRange,
+        ) {
+            const start = range?.start ?? 0;
+            const count = range?.count ?? this.info.nobs;
+            fail(this, count, bad >= start && bad < start + count);
+            return columns.call(this, which, range);
+        });
+        const at = ParquetReader.prototype.readRowsAt;
+        vi.spyOn(ParquetReader.prototype, 'readRowsAt').mockImplementation(function (
+            this: ParquetReader,
+            rows: readonly number[],
+            which?: readonly (number | string)[],
+        ) {
+            fail(this, rows.length, rows.includes(bad));
+            return at.call(this, rows, which);
+        });
+    }
+
+    async function text_source(): Promise<ParquetDataSource> {
+        return ParquetDataSource.create(writeParquet({
+            variables: [
+                { name: 'id', type: 'long', values: Array.from({ length: 1000 }, (_, row) => row) },
+                { name: 'text', type: 'string', values: Array.from({ length: 1000 }, (_, row) => `text ${row}`) },
+            ],
+        }));
+    }
+
+    it('reads in smaller parts on a new reader, and keeps reading', async () => {
+        const source = await text_source();
+        try {
+            stop_reads(64);
+            const rows = source.read_rows(0, 0, 300).rows;
+            expect(rows.map((row) => row.map((cell) => cell?.raw)))
+                .toEqual(Array.from({ length: 300 }, (_, row) => [String(row), `text ${row}`]));
+            expect(source.read_rows_indexed(0, Array.from({ length: 200 }, (_, i) => 999 - i)).rows
+                .map((row) => row[1]?.raw))
+                .toEqual(Array.from({ length: 200 }, (_, i) => `text ${999 - i}`));
+            const scan = await source.read_raw_columns_async(0, 0, 1000, [1], () => false);
+            expect(scan.rows.map((row) => row[0]?.raw)).toEqual(Array.from({ length: 1000 }, (_, row) => `text ${row}`));
+            expect(source.row_unreadable(0, 0)).toBe(false);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('keeps windows small where ranges were too large, beside a row too large alone', async () => {
+        const source = await text_source();
+        try {
+            stop_reads(64, 300);
+            const window_rows_at = (row: number) =>
+                (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+            expect(source.read_rows(0, 256, 100).rows[44]).toEqual([null, null]);
+            expect(window_rows_at(300)).toBeLessThanOrEqual(64);
+            const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
+            (source as unknown as { forget_windows(): void }).forget_windows();
+            expect(source.read_rows(0, 299, 3).rows.map((row) => row[0]?.raw ?? null)).toEqual(['299', null, '301']);
+            expect(source.read_rows(0, 400, 100).rows.map((row) => row[1]?.raw))
+                .toEqual(Array.from({ length: 100 }, (_, i) => `text ${400 + i}`));
+            expect(reopen).not.toHaveBeenCalled();
+        } finally {
+            source.close();
+        }
+    });
+
+    it('shows a row the reader cannot read even alone blank, and fails a raw read of it', async () => {
+        const source = await text_source();
+        try {
+            stop_reads(Number.POSITIVE_INFINITY, 300);
+            const rows = source.read_rows(0, 256, 100).rows;
+            expect(rows[44]).toEqual([null, null]);
+            expect(source.row_unreadable(0, 300)).toBe(true);
+            expect(rows.filter((_, i) => i !== 44).map((row) => row[0]?.raw))
+                .toEqual(Array.from({ length: 100 }, (_, i) => String(256 + i)).filter((_, i) => i !== 44));
+            expect(source.read_rows_indexed(0, [301, 300]).rows.map((row) => row[1]?.raw ?? null))
+                .toEqual(['text 301', null]);
+            await expect(source.read_raw_columns_async(0, 0, 1000, [1], () => false))
+                .rejects.toThrow(/row 301 is too large to read/u);
+            // The row is skipped from now on: windows keep their size, and
+            // reading its rows again does not stop a reader.
+            const window_rows_at = (row: number) =>
+                (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+            expect(window_rows_at(300)).toBe(256);
+            const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
+            (source as unknown as { forget_windows(): void }).forget_windows();
+            expect(source.read_rows(0, 256, 100).rows[44]).toEqual([null, null]);
+            expect(source.read_rows(0, 299, 3).rows.map((row) => row[0]?.raw ?? null)).toEqual(['299', null, '301']);
+            expect(reopen).not.toHaveBeenCalled();
+        } finally {
+            source.close();
+        }
+    });
+});
+
+describe('Parquet readers opened again', () => {
+    it('opens a new reader only over the file as it was opened', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-reopen-'));
+        const file = path.join(directory, 'rows.parquet');
+        fs.writeFileSync(file, writeParquet({ variables: [{ name: 'x', values: [1, 2, 3] }] }));
+        const source = await FileParquetDataSource.open(file);
+        const reopen = () => (source as unknown as { reopen_reader(): { close(): void } | undefined }).reopen_reader();
+        try {
+            const reader = reopen();
+            expect(reader).toBeDefined();
+            reader!.close();
+            // Rewritten in place: the source is reloaded rather than read on.
+            const later = new Date(Date.now() + 5_000);
+            fs.utimesSync(file, later, later);
+            expect(reopen()).toBeUndefined();
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+});
+
 describe('Parquet sparse reads', () => {
     async function mixed_source(): Promise<ParquetDataSource> {
         const rows = 3000;

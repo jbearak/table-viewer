@@ -128,6 +128,32 @@ describe('pages of a sheet paged by measured text', () => {
         expect(withheld).toEqual([[0, 100]]);
     });
 
+    it('gives a Parquet row it could not read a one-row page and names it, and posts its neighbours', async () => {
+        // One text over the 16 MiB a value may show, in row 222 of 400.
+        const huge = 'h'.repeat(16 * 1024 * 1024);
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [
+                { name: 'id', type: 'long', values: Array.from({ length: 400 }, (_, i) => i) },
+                { name: 'text', type: 'strL', values: Array.from({ length: 400 }, (_, i) => i === 222 ? huge : 'ok') },
+            ],
+        }, { compression: 'zstd' }));
+        try {
+            const { request, withheld } = serve(source);
+            const [control] = await request(200, 100);
+            expect(control.type).toBe('rowPageSize');
+            expect(page_rows_for_row_bytes((control as Extract<Posted, { type: 'rowPageSize' }>).estimatedRowBytes)).toBe(1);
+            const [blank] = await request(222, 1);
+            expect(blank).toEqual(expect.objectContaining({
+                type: 'rowData', rows: [[null, null]], sourceRows: [222], withheld: true,
+            }));
+            expect(withheld).toEqual([[0, 222]]);
+            const [next] = await request(223, 1);
+            expect((next as Extract<Posted, { type: 'rowData' }>).rows[0].map((cell) => cell?.raw)).toEqual(['223', 'ok']);
+        } finally {
+            source.close();
+        }
+    });
+
     it('raises the row weight for a one-row page heavier than a page, then posts it', async () => {
         const big = 'w'.repeat(3_500_000);
         const bigger = 'w'.repeat(4_000_000);
