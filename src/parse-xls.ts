@@ -255,6 +255,18 @@ class RecordTable implements Iterable<BiffRecord> {
         return this.stream.readUInt16LE(this.offsets[index] + 4 + at);
     }
 
+    uint32_at(index: number, at: number): number {
+        return this.stream.readUInt32LE(this.offsets[index] + 4 + at);
+    }
+
+    int32_at(index: number, at: number): number {
+        return this.stream.readInt32LE(this.offsets[index] + 4 + at);
+    }
+
+    double_at(index: number, at: number): number {
+        return this.stream.readDoubleLE(this.offsets[index] + 4 + at);
+    }
+
     at(index: number): BiffRecord {
         return new ScannedRecord(
             this.types[index], this.offsets[index], this.stream, this.lengths[index], this.continues[index],
@@ -1486,22 +1498,66 @@ function open_workbook(buffer: Buffer): OpenedWorkbook {
 }
 
 /**
- * What opening an .xls holds in memory at its peak, measured on dense sheets:
- * per column of each row that holds a cell, the sheet store's slot; per
- * numeric cell, the text of its value, as numbers are mostly distinct (a
- * sheet of repeated numbers costs ~17 bytes per cell, not 104); per other
- * cell, its packed record and its text.
+ * What opening an .xls holds in memory at its peak, fitted to five dense
+ * sheets (5-17 M cells, 20 thousand to 6 M distinct numbers): per column of
+ * each row that holds a cell, the sheet store's slot; per numeric cell, its
+ * packed record and passing text; per distinct number, its text kept in the
+ * store's pool; per other cell, its packed record and its text.
  */
 const OPEN_BYTES_PER_SLOT = 12;
-const OPEN_BYTES_PER_NUMBER = 104;
+const OPEN_BYTES_PER_NUMBER = 17;
+const OPEN_BYTES_PER_DISTINCT_NUMBER = 170;
 const OPEN_BYTES_PER_OTHER_CELL = 20;
 
+/** Hashes a sketch keeps before it halves its sampling rate. */
+const DISTINCT_SKETCH_SIZE = 4096;
+
+function mix32(value: number): number {
+    let h = value;
+    h ^= h >>> 16;
+    h = Math.imul(h, 0x85EBCA6B);
+    h ^= h >>> 13;
+    h = Math.imul(h, 0xC2B2AE35);
+    h ^= h >>> 16;
+    return h >>> 0;
+}
+
+const sketch_f64 = new Float64Array(1);
+const sketch_u32 = new Uint32Array(sketch_f64.buffer);
+
 /**
- * About how many bytes opening the workbook takes, from its records' types,
- * lengths and row numbers alone, before any cell is read: the Workbook
- * stream, plus each sheet's cells and the store slots of its populated rows.
- * The file's size is the wrong measure for an .xls: a 101.7 MB sheet of
- * numbers holds 16.7 M cells.
+ * About how many distinct numbers a sheet holds, in bounded memory: the
+ * hashes of a sample of the values, the sample halved whenever it passes
+ * {@link DISTINCT_SKETCH_SIZE} (adaptive sampling), so the count is within a
+ * few percent at any size.
+ */
+class DistinctNumberSketch {
+    private level = 0;
+    private readonly kept = new Set<number>();
+
+    add(value: number): void {
+        sketch_f64[0] = value;
+        const hash = mix32(sketch_u32[0] ^ mix32(sketch_u32[1] ^ 0x9E3779B9));
+        if (this.level > 0 && hash >>> (32 - this.level) !== 0) return;
+        this.kept.add(hash);
+        if (this.kept.size <= DISTINCT_SKETCH_SIZE) return;
+        this.level++;
+        for (const kept of this.kept) {
+            if (kept >>> (32 - this.level) !== 0) this.kept.delete(kept);
+        }
+    }
+
+    estimate(): number {
+        return this.kept.size * 2 ** this.level;
+    }
+}
+
+/**
+ * About how many bytes opening the workbook takes, from its records alone,
+ * before any cell is read: the Workbook stream, plus each sheet's cells, its
+ * distinct numbers and the store slots of its populated rows. The file's size
+ * is the wrong measure for an .xls: a 101.7 MB sheet of numbers holds 16.7 M
+ * cells.
  */
 function estimated_open_bytes(wb: OpenedWorkbook): number {
     const { records } = wb;
@@ -1512,30 +1568,58 @@ function estimated_open_bytes(wb: OpenedWorkbook): number {
         populated.fill(0);
         let row_count = 0;
         let col_count = 0;
+        let numbers = 0;
+        // A store's text pool is per sheet, so distinct numbers are too.
+        const distinct = new DistinctNumberSketch();
         for (let index = slice.range.start; index < slice.range.end; index++) {
             const type = records.type_at(index);
             const length = records.length_at(index);
             if (type === RT_DIMENSION) {
                 if (length < 12) continue;
-                row_count = records.uint16_at(index, 4) + records.uint16_at(index, 6) * 0x10000;
+                row_count = records.uint32_at(index, 4);
                 col_count = records.uint16_at(index, 10);
                 continue;
             }
-            const cells = type === RT_MULRK
-                ? Math.max(0, Math.floor((length - 6) / 6))
-                : type === RT_NUMBER || type === RT_RK || type === RT_LABELSST || type === RT_BOOLERR
-                    || type === RT_BLANK || type === RT_LABEL || type === RT_FORMULA ? 1 : 0;
-            if (cells > 0 && length >= 2) populated[records.uint16_at(index, 0)] = 1;
-            bytes += type === RT_MULRK || type === RT_NUMBER || type === RT_RK || type === RT_FORMULA
-                ? cells * OPEN_BYTES_PER_NUMBER
-                : cells * OPEN_BYTES_PER_OTHER_CELL + (type === RT_LABEL || type === RT_STRING ? length : 0);
+            if (type === RT_STRING) {
+                bytes += length;
+                continue;
+            }
+            if (!CELL_RECORD_TYPES.has(type) || length < 6) continue;
+            populated[records.uint16_at(index, 0)] = 1;
+            if (type === RT_MULRK) {
+                for (let at = 4; at + 6 <= length - 2; at += 6) {
+                    distinct.add(decode_rk(records.int32_at(index, at + 2)));
+                    numbers++;
+                }
+            } else if (type === RT_RK && length >= 10) {
+                distinct.add(decode_rk(records.int32_at(index, 6)));
+                numbers++;
+            } else if ((type === RT_NUMBER || type === RT_FORMULA) && length >= 14
+                && !(type === RT_FORMULA && records.uint16_at(index, 12) === 0xFFFF)) {
+                distinct.add(records.double_at(index, 6));
+                numbers++;
+            } else {
+                bytes += OPEN_BYTES_PER_OTHER_CELL + (type === RT_LABEL ? length : 0);
+            }
         }
+        bytes += numbers * OPEN_BYTES_PER_NUMBER
+            + Math.min(numbers, distinct.estimate()) * OPEN_BYTES_PER_DISTINCT_NUMBER;
         let rows = 0;
         for (let row = 0; row < Math.min(row_count, MAX_XLS_ROWS); row++) rows += populated[row];
         bytes += rows * col_count * OPEN_BYTES_PER_SLOT;
     }
     return bytes;
 }
+
+/** {@link estimated_open_bytes} for an .xls file's bytes. */
+export function estimate_xls_open_bytes(buffer: Buffer): number {
+    return estimated_open_bytes(open_workbook(buffer));
+}
+
+/** The records that hold a cell. */
+const CELL_RECORD_TYPES: ReadonlySet<number> = new Set([
+    RT_NUMBER, RT_RK, RT_MULRK, RT_LABELSST, RT_BOOLERR, RT_BLANK, RT_LABEL, RT_FORMULA,
+]);
 
 export function parse_xls(buffer: Buffer): ParseResult {
     const wb = open_workbook(buffer);

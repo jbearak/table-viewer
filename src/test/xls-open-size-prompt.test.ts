@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for } from '../viewer-controller';
-import { parse_xls_streaming } from '../parse-xls';
+import { estimate_xls_open_bytes, parse_xls_streaming } from '../parse-xls';
 import { FileSizeLimitExceededError } from '../spreadsheet-safety';
 import type { HostMessage } from '../types';
 import { with_in_memory_authority_transactions } from '../state-authority';
@@ -65,11 +65,31 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         expect(refused).toBeInstanceOf(FileSizeLimitExceededError);
         const { actualBytes, limitBytes, estimatedOpenBytes } = refused as FileSizeLimitExceededError;
         expect({ actualBytes, limitBytes }).toEqual({ actualBytes: DENSE.byteLength, limitBytes: MIB });
-        // 102,000 numbers at 104 bytes and as many store slots at 12, plus the stream.
-        expect(estimatedOpenBytes).toBeGreaterThan(102_000 * 116);
-        expect(estimatedOpenBytes).toBeLessThan(102_000 * 116 + DENSE.byteLength);
+        expect(estimatedOpenBytes).toBe(estimate_xls_open_bytes(DENSE));
         expect(parse_xls_streaming(DENSE).sheets[0].rowCount).toBe(400);
         expect(parse_xls_streaming(SMALL, { maxOpenBytes: MIB }).sheets[0].rowCount).toBe(1);
+    });
+
+    it('prices repeated numbers far below distinct ones', () => {
+        // 102,000 numbers, each in its own store slot, at 12 + 17 bytes;
+        // whatever is left over is the Workbook stream and distinct numbers.
+        const cells = 400 * 255 * (12 + 17);
+        const repeated = estimate_xls_open_bytes(DENSE) - cells;
+        expect(repeated).toBeGreaterThan(0);
+        // 7 distinct values, and the stream, which is smaller than the file.
+        expect(repeated).toBeLessThan(DENSE.byteLength + 7 * 170 * 2);
+        const all_distinct = dense_mulrk_workbook(400, 255, (r, c) => r * 255 + c);
+        const distinct = estimate_xls_open_bytes(all_distinct) - cells - all_distinct.byteLength;
+        // 102,000 distinct numbers at 170 bytes, counted by a sketch to a few percent.
+        expect(distinct).toBeGreaterThan(102_000 * 170 * 0.9);
+        expect(distinct).toBeLessThan(102_000 * 170 * 1.1);
+    });
+
+    it('does not ask about a 31 MB sheet of repeated numbers at the default limit', () => {
+        // 5.1 M cells of 20,254 values: it opens in about 0.5 s at +250 MB.
+        const sheet = dense_mulrk_workbook(20_000, 255, (r, c) => (r + c) % 100_000);
+        expect(sheet.byteLength).toBeGreaterThan(30e6);
+        expect(estimate_xls_open_bytes(sheet)).toBeLessThan(256 * MIB);
     });
 
     it('asks with the large-file prompt, once, and opens when the user confirms', async () => {
