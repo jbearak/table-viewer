@@ -5,6 +5,7 @@ import { host_bridge } from './host-bridge';
 import {
     RowLoader,
     type CompareRowDiff,
+    type OnRepage,
     type LoadedRowSample,
     type SavedCellPatches,
 } from './row-loader';
@@ -18,9 +19,17 @@ export interface UseRowLoader {
     /**
      * Load every page covering the range. Resolves `true` once all are resident,
      * or `false` if the cache is cleared mid-load (sheet switch/reload) so the
-     * caller can abandon the operation.
+     * caller can abandon the operation. With `abandon`, also `false` when the
+     * host shrinks the pages mid-load (`repage_count()` moves): a bulk load
+     * planned by page size plans again.
      */
-    ensure_rows_loaded(start_row: number, end_row: number): Promise<boolean>;
+    ensure_rows_loaded(start_row: number, end_row: number, on_repage?: OnRepage): Promise<boolean>;
+    /** Bumps each time the host shrinks this sheet's pages; see RowLoader. */
+    repage_count(): number;
+    /** The row weight pages, the cache and copies are sized by; see RowLoader. */
+    readonly row_bytes: number;
+    /** {@link row_bytes} as it is now, for code running after an await. */
+    get_row_bytes(): number;
     /** Return completed bulk-load pages to the normal cache cap. */
     trim_rows(): void;
     /**
@@ -132,6 +141,7 @@ export function use_row_loader(
             if (data === null || typeof data !== 'object') return;
             const msg = data as HostMessage;
             if (msg.type === 'rowData') loader.on_row_data(msg);
+            else if (msg.type === 'rowPageSize') loader.on_row_page_size(msg);
             else if (msg.type === 'compareDiff') loader.on_compare_diff(msg);
         };
         window.addEventListener('message', handler);
@@ -151,9 +161,11 @@ export function use_row_loader(
         [loader],
     );
     const ensure_rows_loaded = useCallback(
-        (s: number, en: number) => loader.ensure_rows_loaded(s, en),
+        (s: number, en: number, on_repage?: OnRepage) => loader.ensure_rows_loaded(s, en, on_repage),
         [loader],
     );
+    const repage_count = useCallback(() => loader.repage_count, [loader]);
+    const get_row_bytes = useCallback(() => loader.row_bytes, [loader]);
     const trim_rows = useCallback(() => loader.trim(), [loader]);
     const pin_rows = useCallback(
         (s: number, en: number) => loader.pin_rows(s, en),
@@ -200,6 +212,10 @@ export function use_row_loader(
         ensure_rows,
         ensure_row_intervals,
         ensure_rows_loaded,
+        repage_count,
+        get_row_bytes,
+        // Read at render: every raise calls on_change, which re-renders.
+        row_bytes: loader.row_bytes,
         trim_rows,
         pin_rows,
         unpin_rows,

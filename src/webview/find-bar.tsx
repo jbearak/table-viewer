@@ -1,6 +1,6 @@
 import { forwardRef, useImperativeHandle, useRef } from 'react';
 
-export type FindStatus = 'idle' | 'searching' | 'none';
+export type FindStatus = 'idle' | 'searching' | 'none' | 'none-skipped' | 'stopped';
 
 export interface FindBarHandle {
     /** Focus the input and select its text, so typing replaces the query. */
@@ -20,6 +20,9 @@ const STATUS_TEXT: Record<FindStatus, string> = {
     idle: '',
     searching: 'Searching…',
     none: 'No matches',
+    'none-skipped': 'No matches; some rows are too large to search',
+    // Rows could not be loaded, or the sheet's pages kept shrinking.
+    stopped: 'Search stopped before the end; try again',
 };
 
 /** The find bar floating over the grid's top-right corner. */

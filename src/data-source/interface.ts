@@ -180,6 +180,14 @@ export interface SheetMeta {
     /** Approximate encoded bytes per physical row, when cheaply known. Used to
      * bound page/cache/copy work for byte-heavy formats in addition to cells. */
     estimatedRowBytes?: number;
+    /**
+     * `estimatedRowBytes` comes from the file's declared sizes, which decoding
+     * can far exceed (a Parquet DELTA_BYTE_ARRAY prefix, one Stata strL every
+     * row points at). The host measures each page of such a sheet before it is
+     * posted and asks the grid for smaller pages when one is too heavy (see
+     * panel-core.ts `row_page_size_reply`). Set only by Parquet and .dta.
+     */
+    pagedByMeasuredText?: true;
     merges: MergeRange[];             // from types.ts (rowSpan + colSpan)
     hasFormatting: boolean;
     /** Workbook-resolved A1 references used to invalidate cached formula results. */

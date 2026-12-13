@@ -17,8 +17,9 @@ export type FindDirection = 1 | -1;
 
 export type FindScanResult =
     | { readonly kind: 'match'; readonly position: FindPosition }
-    /** A full lap read every cell and none matched. */
-    | { readonly kind: 'none' }
+    /** A full lap read every cell and none matched. `skipped`: some rows were
+     *  too large to post, so their text was not searched. */
+    | { readonly kind: 'none'; readonly skipped?: true }
     /** The scan ended without reading every cell: stale, or rows failed to load. */
     | { readonly kind: 'stopped' };
 
@@ -50,8 +51,13 @@ export interface FindScanInput {
     /** The chunk containing `row`, extending from it in `direction`. */
     readonly plan_chunk: (row: number, direction: FindDirection) => FindChunk;
     /** Make the chunk's rows readable. Resolves a release callback, or false when
-     *  the rows could not be loaded (the loader released whatever it held). */
-    readonly load_chunk: (chunk: FindChunk) => Promise<(() => void) | false>;
+     *  the rows could not be loaded (the loader released whatever it held), or
+     *  'repaged' when the loader's pages shrank mid-load: the chunk was planned
+     *  by the old page size, so it is planned again. */
+    readonly load_chunk: (chunk: FindChunk) => Promise<(() => void) | false | 'repaged'>;
+    /** Moves when the loader's pages shrink, dropping the rows a loaded chunk
+     *  was read from; the chunk is then loaded again before the next read. */
+    readonly paging_revision?: () => number;
     readonly text_at: (position: FindPosition) => string;
     readonly is_stale: () => boolean;
     /** Lets the UI breathe; called every `yield_every` cells tested. */
@@ -60,6 +66,14 @@ export interface FindScanInput {
 }
 
 const DEFAULT_YIELD_EVERY = 20_000;
+
+/**
+ * How many times in a row a scan plans and loads a chunk again because the
+ * loader's pages shrank, before it stops rather than spin. Each repage makes
+ * the pages smaller, and a chunk that loads resets the count, so a sheet whose
+ * rows grow heavier as it goes can repage many times in one pass.
+ */
+export const MAX_REPAGE_RETRIES = 8;
 
 /**
  * Walk every cell once in row-major display order from the start, wrapping at
@@ -75,18 +89,37 @@ export async function scan_for_match(input: FindScanInput): Promise<FindScanResu
     let chunk: FindChunk | undefined;
     let release: (() => void) | undefined;
     let since_yield = 0;
+    let revision = 0;
+    let repages = 0;
     try {
         for (let step = 0; step < total; step++) {
             const index = mod(first + direction * step, total);
             const row = Math.floor(index / column_count);
+            if (chunk !== undefined && input.paging_revision !== undefined && input.paging_revision() !== revision) {
+                // The rows this chunk was read from were dropped (after a
+                // yield): read none of them, load the chunk again.
+                if (++repages > MAX_REPAGE_RETRIES) return { kind: 'stopped' };
+                chunk = undefined;
+            }
             if (chunk === undefined || row < chunk.start || row > chunk.end) {
                 release?.();
                 release = undefined;
-                chunk = clamp_chunk(input.plan_chunk(row, direction), row, row_count);
-                const loaded = await input.load_chunk(chunk);
-                if (loaded === false) return { kind: 'stopped' };
-                release = loaded;
-                if (input.is_stale()) return { kind: 'stopped' };
+                for (;;) {
+                    chunk = clamp_chunk(input.plan_chunk(row, direction), row, row_count);
+                    const loaded = await input.load_chunk(chunk);
+                    if (input.is_stale()) {
+                        if (typeof loaded === 'function') loaded();
+                        return { kind: 'stopped' };
+                    }
+                    if (loaded === false) return { kind: 'stopped' };
+                    if (loaded !== 'repaged') {
+                        release = loaded;
+                        repages = 0;
+                        break;
+                    }
+                    if (++repages > MAX_REPAGE_RETRIES) return { kind: 'stopped' };
+                }
+                revision = input.paging_revision?.() ?? 0;
             }
             const position = { row, column: index % column_count };
             if (input.matches(input.text_at(position))) return { kind: 'match', position };

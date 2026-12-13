@@ -2,11 +2,20 @@ import type { RenderedCell } from '../data-source/interface';
 import type { HostMessage, WebviewMessage } from '../types';
 import type { CompareRowStatus } from '../diff-compare/compare-source';
 import { PAGE_SIZE, get_needed_page_starts } from './grid-model';
-import { MAX_SOURCE_BYTES_PER_PAGE } from '../data-source/row-text-weight';
+import { page_rows_for_row_bytes } from '../data-source/row-text-weight';
 
 type PostFn = (msg: WebviewMessage) => void;
 type RowDataMsg = Extract<HostMessage, { type: 'rowData' }>;
 type CompareDiffMsg = Extract<HostMessage, { type: 'compareDiff' }>;
+type RowPageSizeMsg = Extract<HostMessage, { type: 'rowPageSize' }>;
+
+/**
+ * What a load waiter does when the host shrinks the sheet's pages
+ * ({@link RowLoader.on_row_page_size}): `keep` goes on loading its rows at
+ * the new size; `abandon` resolves false, for a bulk load whose range was
+ * sized by the old page size and must be planned again.
+ */
+export type OnRepage = 'keep' | 'abandon';
 type Row = (RenderedCell | null)[];
 
 /** A resident row and the canonical source row it shows. */
@@ -37,6 +46,8 @@ interface CachedPage {
      *  page (the host posts compareDiff right behind rowData), and living on
      *  the page so eviction, clear, and replacement can never strand it. */
     compare_rows?: (CompareRowDiff | undefined)[];
+    /** The page's one row is a blank stand-in for a row too heavy to post. */
+    readonly withheld?: true;
 }
 
 /**
@@ -53,6 +64,19 @@ const DEFAULT_MAX_CACHED_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_SOURCE_BYTES = 64 * 1024 * 1024;
 /** Keep bulk operations from synchronously flooding the extension host. */
 export const MAX_PENDING_PAGE_REQUESTS = 16;
+
+function sanitize_row_bytes(row_bytes: number): number {
+    return Number.isFinite(row_bytes) ? Math.max(0, Math.floor(row_bytes)) : 0;
+}
+
+/** Rows per page for a sheet this wide whose rows weigh `row_bytes`. */
+function page_size_for(column_count: number, row_bytes: number): number {
+    return Math.min(
+        PAGE_SIZE,
+        Math.max(1, Math.floor(MAX_CELLS_PER_PAGE / column_count)),
+        row_bytes > 0 ? page_rows_for_row_bytes(row_bytes) : PAGE_SIZE,
+    );
+}
 
 /**
  * Demand-paged row store for the Glide grid. Pure (no React, no vscode import):
@@ -112,12 +136,17 @@ export class RowLoader {
     private enabled = true;
     private page_size = PAGE_SIZE;
     private column_count = 1;
-    private estimated_row_bytes = 0;
+    /** The sheet's own `estimatedRowBytes` (see {@link configure}). */
+    private meta_row_bytes = 0;
+    /** The heavier row weight the host measured (see {@link on_row_page_size}). */
+    private raised_row_bytes = 0;
+    private _repage_count = 0;
     // Outstanding bulk-copy loads: each holds its own range's pages resident
     // until that range is fully cached and the promise settles.
     private load_waiters: Array<{
         start: number;
         end: number;
+        on_repage: OnRepage;
         resolve: (loaded: boolean) => void;
     }> = [];
     /**
@@ -158,6 +187,18 @@ export class RowLoader {
     /** Rows per page after the width and byte caps `configure` applies. */
     get effective_page_size(): number {
         return this.page_size;
+    }
+
+    /** The row weight pages, the cache and copies are sized by: the sheet's
+     *  estimate, or the heavier one the host measured. 0 when unknown. */
+    get row_bytes(): number {
+        return Math.max(this.meta_row_bytes, this.raised_row_bytes);
+    }
+
+    /** Bumps each time the host shrinks the pages (see {@link on_row_page_size}),
+     *  so a bulk load that came back false can tell it apart from a reload. */
+    get repage_count(): number {
+        return this._repage_count;
     }
 
     /**
@@ -203,29 +244,26 @@ export class RowLoader {
         estimated_row_bytes = 0,
     ): void {
         const next_column_count = Math.max(1, Math.floor(column_count));
-        const next_estimated_row_bytes = Number.isFinite(estimated_row_bytes)
-            ? Math.max(0, Math.floor(estimated_row_bytes))
-            : 0;
-        const next_page_size = Math.min(
-            PAGE_SIZE,
-            Math.max(1, Math.floor(MAX_CELLS_PER_PAGE / next_column_count)),
-            next_estimated_row_bytes > 0
-                ? Math.max(1, Math.floor(
-                    MAX_SOURCE_BYTES_PER_PAGE / next_estimated_row_bytes,
-                ))
-                : PAGE_SIZE,
+        const next_meta_row_bytes = sanitize_row_bytes(estimated_row_bytes);
+        // A host-measured raise belongs to this sheet and generation; a
+        // re-render passing the same estimate keeps it.
+        const same_rows = sheet_index === this.sheet_index && generation === this._generation;
+        const next_raised_row_bytes = same_rows ? this.raised_row_bytes : 0;
+        const next_page_size = page_size_for(
+            next_column_count,
+            Math.max(next_meta_row_bytes, next_raised_row_bytes),
         );
         const source_changed =
-            sheet_index !== this.sheet_index
-            || generation !== this._generation
+            !same_rows
             || next_page_size !== this.page_size
-            || next_estimated_row_bytes !== this.estimated_row_bytes;
+            || next_meta_row_bytes !== this.meta_row_bytes;
         this.sheet_index = sheet_index;
         this.row_count = row_count;
         this._generation = generation;
         this.enabled = enabled;
         this.column_count = next_column_count;
-        this.estimated_row_bytes = next_estimated_row_bytes;
+        this.meta_row_bytes = next_meta_row_bytes;
+        this.raised_row_bytes = next_raised_row_bytes;
         this.page_size = next_page_size;
         if (source_changed) {
             this.clear();
@@ -314,7 +352,11 @@ export class RowLoader {
      * the caller can abandon the copy rather than serialize a now-empty cache
      * into the clipboard.
      */
-    ensure_rows_loaded(start_row: number, end_row: number): Promise<boolean> {
+    ensure_rows_loaded(
+        start_row: number,
+        end_row: number,
+        on_repage: OnRepage = 'keep',
+    ): Promise<boolean> {
         if (!this.enabled || this.row_count <= 0) {
             return Promise.resolve(this.range_resident(start_row, end_row));
         }
@@ -327,7 +369,7 @@ export class RowLoader {
         return new Promise<boolean>((resolve) => {
             // Register the waiter before requesting, so its range is protected
             // from eviction the moment any of its pages start arriving.
-            this.load_waiters.push({ start, end, resolve });
+            this.load_waiters.push({ start, end, on_repage, resolve });
             this.pump_requests();
         });
     }
@@ -396,6 +438,7 @@ export class RowLoader {
             rows: msg.rows,
             source_rows: msg.sourceRows,
             request_id: msg.requestId,
+            ...(msg.withheld === true ? { withheld: true as const } : {}),
         };
         if (this.saved_cells !== undefined) this.patch_page(page, this.saved_cells);
         this.pending.delete(start);
@@ -423,6 +466,45 @@ export class RowLoader {
         this.settle_load_waiters();
         this.pump_requests();
         return true;
+    }
+
+    /**
+     * Ingest a host `rowPageSize`: this sheet's rows weigh at least
+     * `estimatedRowBytes` (a Parquet or .dta sheet, whose estimate came from
+     * the file). Only a raise for this sheet and generation counts. When it
+     * makes pages smaller, the resident pages and every request in flight
+     * were sized by the old page and are dropped (late replies then fail the
+     * request-id check), `abandon` load waiters resolve false, and the
+     * viewport and `keep` waiters are asked for again at the new size. Pins,
+     * saved cells and the viewport are kept. Returns whether it was applied.
+     */
+    on_row_page_size(msg: RowPageSizeMsg): boolean {
+        if (msg.generation !== this._generation) return false;
+        if (msg.sheetIndex !== this.sheet_index) return false;
+        const row_bytes = sanitize_row_bytes(msg.estimatedRowBytes);
+        if (row_bytes <= this.row_bytes) return false;
+        this.raised_row_bytes = row_bytes;
+        const page_size = page_size_for(this.column_count, this.row_bytes);
+        if (page_size < this.page_size) {
+            this.page_size = page_size;
+            this.repage();
+        } else {
+            // Same pages; the cache and copy limits read the new weight.
+            this.evict();
+        }
+        this.on_change();
+        this.pump_requests();
+        return true;
+    }
+
+    private repage(): void {
+        this.pages.clear();
+        this.source_to_page.clear();
+        this.pending.clear();
+        this._repage_count += 1;
+        const abandoned = this.load_waiters.filter((waiter) => waiter.on_repage === 'abandon');
+        this.load_waiters = this.load_waiters.filter((waiter) => waiter.on_repage === 'keep');
+        for (const waiter of abandoned) waiter.resolve(false);
     }
 
     /**
@@ -531,14 +613,18 @@ export class RowLoader {
     }
 
     /**
-     * Whether the host answered this row without its cells: its page is
-     * resident but stops short of it, as a row withheld for its weight
-     * (a one-row page that came back empty) does. A row not yet loaded is not.
+     * Whether the host answered this row without its cells, withheld for its
+     * weight. A workbook's one-row page comes back empty, so its page is
+     * resident but stops short of the row; a Parquet or .dta sheet's comes
+     * back as a blank stand-in marked `withheld`, which keeps the row's
+     * source row. Either reads as empty, but its text is not known. A row
+     * not yet loaded is not withheld.
      */
     is_row_withheld(row: number): boolean {
         if (row < 0 || row >= this.row_count) return false;
         const location = this.locate(row);
-        return location !== undefined && location.offset >= location.page.rows.length;
+        return location !== undefined
+            && (location.offset >= location.page.rows.length || location.page.withheld === true);
     }
 
     /** Canonical source-row identity for an absolute display row, when resident. */
@@ -714,10 +800,10 @@ export class RowLoader {
         const effective_max_pages = Math.min(
             this.max_pages,
             Math.max(1, Math.floor(this.max_cached_cells / page_cells)),
-            this.estimated_row_bytes > 0
+            this.row_bytes > 0
                 ? Math.max(1, Math.floor(
                     this.max_cached_source_bytes
-                    / (this.page_size * this.estimated_row_bytes),
+                    / (this.page_size * this.row_bytes),
                 ))
                 : this.max_pages,
         );

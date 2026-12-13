@@ -55,7 +55,15 @@ import {
     type FormulaImpactState,
 } from './formula-divergence-review';
 import { MAX_SHEET_ROWS, MAX_WORKBOOK_FORMULAS } from './spreadsheet-safety';
-import { MAX_ROW_TEXT_BYTES, TextUnitMemo, rendered_cell_weight } from './data-source/row-text-weight';
+import {
+    MAX_ROW_TEXT_BYTES,
+    MAX_SOURCE_BYTES_PER_PAGE,
+    MEASURED_PAGE_GATE_BYTES,
+    page_rows_for_row_bytes,
+    rendered_cell_weight,
+    rows_with_own_text,
+    TextUnitMemo,
+} from './data-source/row-text-weight';
 import { MAX_PENDING_APPENDED_ROWS } from './pending-changes';
 
 const MAX_CACHED_FORMULA_RESULT_BYTES = 16 * 1024 * 1024;
@@ -212,6 +220,74 @@ type RowWindowServed = (
     window: Pick<TransformedRowWindow, 'startRow' | 'sourceRows'>,
     receiver_epoch: number,
 ) => void | Promise<void>;
+
+/**
+ * What a decoded window of a sheet paged by measured text needs before it is
+ * posted, given the request's page size and the sheet's current floor:
+ * - `pageSize`: a page heavier than MEASURED_PAGE_GATE_BYTES (or a row too
+ *   heavy to post, in a page of more than one row). The grid is told to page
+ *   by `rowBytes`, whose pages hold MAX_SOURCE_BYTES_PER_PAGE and fewer rows
+ *   than `count`, and asks again.
+ * - `withheld`: a one-row page whose row is too heavy to post at all.
+ * - `raise`: a one-row page heavier than a page and the floor: posted, after
+ *   telling the grid so its cache and copy limits follow.
+ * - `post`: as it is.
+ * Weights are rendered_cell_weight's, so the bound on what is posted is
+ * approximate: a structured clone of a page stays near its weight, while JSON
+ * (VS Code's webview transport) can carry up to 1.5 times it for text that
+ * takes three UTF-8 bytes a character. A row over MAX_ROW_TEXT_BYTES weighs
+ * MAX_SOURCE_BYTES_PER_PAGE + 1 in the row weight, as in
+ * RowTextWeights.finish: it needs one-row pages, not limits of its own size.
+ */
+export function measure_window(
+    window: Pick<TransformedRowWindow, 'rows'>,
+    count: number,
+    floor: number,
+): { kind: 'pageSize' | 'raise'; rowBytes: number } | { kind: 'withheld' | 'post' } {
+    let total = 0;
+    let heaviest = 0;
+    let withheld = false;
+    const memo = new TextUnitMemo();
+    for (const row of window.rows) {
+        let weight = 0;
+        for (const cell of row) weight += rendered_cell_weight(cell, memo);
+        total += weight;
+        const over = weight > MAX_ROW_TEXT_BYTES;
+        withheld ||= over;
+        heaviest = Math.max(heaviest, over ? MAX_SOURCE_BYTES_PER_PAGE + 1 : weight);
+    }
+    if (count > 1 && (withheld || (window.rows.length > 1 && total > MEASURED_PAGE_GATE_BYTES))) {
+        const page_rows = Math.max(1, Math.min(
+            count - 1,
+            Math.floor(MAX_SOURCE_BYTES_PER_PAGE / Math.max(1, heaviest)),
+        ));
+        return {
+            kind: 'pageSize',
+            rowBytes: Math.max(
+                Math.floor(MAX_SOURCE_BYTES_PER_PAGE / page_rows),
+                heaviest,
+                floor,
+            ),
+        };
+    }
+    if (count === 1 && window.rows.length === 1) {
+        if (withheld) return { kind: 'withheld' };
+        if (total > MAX_SOURCE_BYTES_PER_PAGE && heaviest > floor) return { kind: 'raise', rowBytes: heaviest };
+    }
+    return { kind: 'post' };
+}
+
+interface CachedRowWindow {
+    readonly window: TransformedRowWindow;
+    readonly cells: number;
+    readonly bytes: number;
+    /** The window's one row is a blank stand-in for a row too heavy to post. */
+    readonly withheld?: true;
+}
+
+/** A row of a sheet paged by measured text was too heavy to post (see
+ *  MAX_ROW_TEXT_BYTES); the grid was sent a blank row in its place. */
+type RowWithheld = (sheet_index: number, source_row: number) => void;
 
 type TransformOperationToken = number;
 let next_transform_operation_token = 0;
@@ -416,13 +492,15 @@ export interface PreparedTransformReconciliation {
  */
 export class ViewerPanelCore {
     private _generation = 1;
-    private readonly cache = new Map<string, {
-        readonly window: TransformedRowWindow;
-        readonly cells: number;
-        readonly bytes: number;
-    }>();
+    private readonly cache = new Map<string, CachedRowWindow>();
     private cached_row_cells = 0;
     private cached_row_bytes = 0;
+    /**
+     * Per sheet paged by measured text: the heaviest row weight the grid has
+     * been told to page by (see `rowPageSize`). Only rises while the source
+     * lasts; a sort or filter moves rows, not their weight.
+     */
+    private readonly row_bytes_floor = new Map<number, number>();
     private readonly max_cached_pages: number;
     private readonly column_analysis_cache: ColumnAnalysisLruCache;
     private readonly transform_indices = new Map<number, Uint32Array>();
@@ -472,6 +550,7 @@ export class ViewerPanelCore {
     private readonly durable_pending_edit_keys?: (sheet_index: number) => readonly string[];
     private readonly durable_row_heights?: DurableRowHeightsProvider;
     private readonly on_row_window_served?: RowWindowServed;
+    private readonly on_row_withheld?: RowWithheld;
     private readonly on_transform_answered?: TransformAnswered;
     private readonly settles_transforms: boolean;
     private readonly transform_commit?: TransformCommitLookup;
@@ -550,6 +629,7 @@ export class ViewerPanelCore {
              * request, so an augmenting sidecar cannot migrate across receivers.
              */
             onRowWindowServed?: RowWindowServed;
+            onRowWithheld?: RowWithheld;
             onTransformAnswered?: TransformAnswered;
             /**
              * Post `transformSettled` for every `setTransform`. The core settles a
@@ -574,6 +654,7 @@ export class ViewerPanelCore {
         this.durable_pending_edit_keys = opts?.durablePendingEditKeys;
         this.durable_row_heights = opts?.durableRowHeights;
         this.on_row_window_served = opts?.onRowWindowServed;
+        this.on_row_withheld = opts?.onRowWithheld;
         this.on_transform_answered = opts?.onTransformAnswered;
         this.settles_transforms = opts?.settleTransforms === true;
         this.transform_commit = opts?.transformCommit;
@@ -831,6 +912,7 @@ export class ViewerPanelCore {
         this.histogram_operations.clear();
         this.column_analysis_cache.clear();
         this.clear_row_cache();
+        this.row_bytes_floor.clear();
         // Unfalsifiable, and said so rather than dressed up as a fix: the `_generation`
         // bump above already makes the memo's key miss, so no test can tell this line from
         // its absence — probed by deleting it, and nothing failed. Kept on the precedent
@@ -942,6 +1024,7 @@ export class ViewerPanelCore {
         this.histogram_cache.clear();
         this.column_analysis_cache.clear();
         this.clear_row_cache();
+        this.row_bytes_floor.clear();
         this.row_height_projection_memo = undefined;
         this.formula_calculation_cache = undefined;
         // Dropped here for the memory rather than for correctness — unlike the small
@@ -2230,11 +2313,23 @@ export class ViewerPanelCore {
         // contract is uniform regardless of source.)
         const start_row = Math.max(0, msg.startRow);
 
+        // A sheet paged by measured text that is already known to be heavier
+        // than this request's page size: say so before decoding anything (a
+        // request in flight when the grid's pages shrank, or a remounted grid).
+        const measured = this.source.meta().sheets[msg.sheetIndex]?.pagedByMeasuredText === true;
+        const floor = measured ? this.row_bytes_floor.get(msg.sheetIndex) ?? 0 : 0;
+        if (floor > 0 && msg.count > page_rows_for_row_bytes(floor)) {
+            await this.post_row_page_size(msg, floor, receiver_epoch);
+            return;
+        }
+
         const key = `${msg.sheetIndex}:${start_row}:${msg.count}`;
         const cached = this.cache.get(key);
         let window: TransformedRowWindow;
+        let withheld = false;
         if (cached !== undefined) {
             window = cached.window;
+            withheld = cached.withheld === true;
             // LRU touch: re-insert to mark most-recently-used.
             this.cache.delete(key);
             this.cache.set(key, cached);
@@ -2254,17 +2349,56 @@ export class ViewerPanelCore {
                 // given key, so caching the empty result is safe.
                 window = { startRow: start_row, rows: [], sourceRows: [] };
             }
+            const measure = measured ? measure_window(window, msg.count, floor) : undefined;
+            if (measure?.kind === 'pageSize') {
+                // Not cached: a request at the smaller size is answered from
+                // the source's own decoded-window cache.
+                this.row_bytes_floor.set(msg.sheetIndex, measure.rowBytes);
+                await this.post_row_page_size(msg, measure.rowBytes, receiver_epoch);
+                return;
+            }
+            if (measure?.kind === 'withheld') {
+                // The row keeps its place and identity (Go to, Find and row
+                // fitting see it loaded) but none of its text.
+                const row = window.rows[0];
+                window = {
+                    startRow: window.startRow,
+                    rows: [Array.from({ length: row.length }, () => null)],
+                    sourceRows: window.sourceRows.slice(0, 1),
+                };
+                withheld = true;
+                this.on_row_withheld?.(msg.sheetIndex, window.sourceRows[0]);
+            }
+            // A raise sets the floor now, before the window is cached, so
+            // the cells below get text of their own on the first heavy row too.
+            if (measure?.kind === 'raise') this.row_bytes_floor.set(msg.sheetIndex, measure.rowBytes);
+            if (measure !== undefined && (this.row_bytes_floor.get(msg.sheetIndex) ?? 0) > 0) {
+                // A sheet paged down for heavy rows keeps many small windows
+                // cached, and pqparser's cells are pieces of a whole decoded
+                // read: give the cached cells text of their own. Other sheets'
+                // windows are big enough to leave the cache as they did.
+                window = { ...window, rows: rows_with_own_text(window.rows) };
+            }
             const weight = this.row_window_weight(window);
-            if (msg.count === 1 && window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
+            if (measure !== undefined) {
+                this.cache_window(key, { window, ...weight, ...(withheld ? { withheld: true as const } : {}) });
+            } else if (msg.count === 1 && window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
                 // A one-row page is the smallest the grid asks for; a row
                 // this heavy is not sent. A short window at the end of a
                 // sheet is a different request and is sent as it is.
                 window = { startRow: window.startRow, rows: [], sourceRows: [] };
             } else {
-                this.cache.set(key, { window, ...weight });
-                this.cached_row_cells += weight.cells;
-                this.cached_row_bytes += weight.bytes;
-                this.evict_excess();
+                this.cache_window(key, { window, ...weight });
+            }
+            if (measure?.kind === 'raise') {
+                // Cached first: a request for the same rows while this one
+                // waits is answered from the cache rather than charged again.
+                if (!await this.post_row_page_size(msg, measure.rowBytes, receiver_epoch)) return;
+                if (
+                    this.disposed
+                    || this.receiver_epoch !== receiver_epoch
+                    || msg.generation !== this._generation
+                ) return;
             }
         }
 
@@ -2274,6 +2408,7 @@ export class ViewerPanelCore {
             startRow: window.startRow,
             rows: window.rows,
             sourceRows: window.sourceRows,
+            ...(withheld ? { withheld: true as const } : {}),
             requestId: msg.requestId,
             generation: this._generation,
         }, receiver_epoch);
@@ -2281,6 +2416,34 @@ export class ViewerPanelCore {
         await this.on_row_window_served?.(msg, {
             startRow: window.startRow,
             sourceRows: window.sourceRows,
+        }, receiver_epoch);
+    }
+
+    /** Cache a served window, replacing (and uncharging) any entry under its key. */
+    private cache_window(key: string, entry: CachedRowWindow): void {
+        const previous = this.cache.get(key);
+        if (previous !== undefined) {
+            this.cache.delete(key);
+            this.cached_row_cells -= previous.cells;
+            this.cached_row_bytes -= previous.bytes;
+        }
+        this.cache.set(key, entry);
+        this.cached_row_cells += entry.cells;
+        this.cached_row_bytes += entry.bytes;
+        this.evict_excess();
+    }
+
+    private post_row_page_size(
+        msg: Extract<WebviewMessage, { type: 'requestRows' }>,
+        row_bytes: number,
+        receiver_epoch: number,
+    ): Promise<boolean> {
+        return this.post({
+            type: 'rowPageSize',
+            sheetIndex: msg.sheetIndex,
+            estimatedRowBytes: row_bytes,
+            requestId: msg.requestId,
+            generation: this._generation,
         }, receiver_epoch);
     }
 
@@ -2393,6 +2556,7 @@ export function adopt_source_into_core(
         durablePendingEditKeys?: (sheet_index: number) => readonly string[];
         durableRowHeights?: DurableRowHeightsProvider;
         onRowWindowServed?: RowWindowServed;
+        onRowWithheld?: RowWithheld;
         onTransformAnswered?: TransformAnswered;
         settleTransforms?: boolean;
         transformCommit?: TransformCommitLookup;

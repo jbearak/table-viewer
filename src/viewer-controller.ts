@@ -8,6 +8,7 @@ import {
     csv_source_from_buffer,
 } from './data-source/from-buffer';
 import { ExcelHeaderDataSource } from './data-source/excel-header-source';
+import { WithheldRowNotices } from './data-source/row-text-weight';
 import type {
     DataSource,
     RenderedCell,
@@ -5165,6 +5166,16 @@ export function attach_viewer(
         compare_diff_sidecars.add(sidecar);
     }
 
+    /** Names the rows a Parquet or .dta sheet showed blank (see
+     *  ViewerPanelCore's `onRowWithheld`), each once per source. */
+    const withheld_rows = new WithheldRowNotices();
+    function note_row_withheld(sheet_index: number, source_row: number): void {
+        const current = source;
+        if (disposed || current === undefined) return;
+        const warning = withheld_rows.note(current, sheet_index, source_row);
+        if (warning !== undefined) host.ui.show_warning(warning);
+    }
+
     function flush_sheet_selections(): void {
         if (
             disposed
@@ -9697,6 +9708,7 @@ export function attach_viewer(
                     durablePendingEditKeys: durable_pending_edit_keys,
                     durableRowHeights: durable_row_heights,
                     ...(compare_mode ? { onRowWindowServed: start_compare_diff } : {}),
+                    onRowWithheld: note_row_withheld,
                     onTransformAnswered: note_transform_answered,
                     settleTransforms: true,
                     transformCommit: transform_commit_record,

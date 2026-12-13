@@ -6,7 +6,7 @@
  * `estimatedRowBytes` is set from these weights so the grid asks for pages
  * small enough to stay within its page budget.
  */
-import type { RenderedCell } from './interface';
+import type { DataSource, RenderedCell, SheetMeta } from './interface';
 
 /** Rows in a full grid page (webview/grid-model.ts PAGE_SIZE). */
 export const GRID_PAGE_ROWS = 100;
@@ -21,6 +21,15 @@ export const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
  * 1.7 GB. Characters JSON escapes in six count six times (see text_units),
  * so such a row of control characters, a 96 MiB message, is withheld. */
 export const MAX_ROW_TEXT_BYTES = 40 * 1024 * 1024;
+
+/**
+ * A page of a sheet paged by measured text (Parquet, .dta) heavier than this
+ * is posted as smaller pages of MAX_SOURCE_BYTES_PER_PAGE instead. Higher than
+ * the page budget, so that ordinary text corpora (100 rows of 50 KB, about
+ * 19 MiB) page as they always have; the files this closes posted 80 and
+ * 200 MB a page.
+ */
+export const MEASURED_PAGE_GATE_BYTES = 24 * 1024 * 1024;
 
 /** Object overhead charged per cell and per rich-text run, generous enough
  * to cover what structured cloning adds around nested objects. */
@@ -128,6 +137,16 @@ export function rendered_cell_weight(cell: RenderedCell | null | undefined, memo
     return weight;
 }
 
+/**
+ * Rows in one grid page of rows weighing `row_bytes` each, before the grid's
+ * row and cell caps (webview/row-loader.ts). The host sizes a page with this
+ * so the grid's next request asks for exactly that many rows.
+ */
+export function page_rows_for_row_bytes(row_bytes: number): number {
+    if (!Number.isFinite(row_bytes) || row_bytes <= 0) return GRID_PAGE_ROWS;
+    return Math.min(GRID_PAGE_ROWS, Math.max(1, Math.floor(MAX_SOURCE_BYTES_PER_PAGE / Math.floor(row_bytes))));
+}
+
 /** What the grid is sent for a row the sheet stores nothing in. */
 export function blank_row_weight(columns: number): number {
     return Math.max(0, columns) * CELL_OVERHEAD;
@@ -204,4 +223,100 @@ export class RowTextWeights {
         // floor, so the grid's floor(budget / estimate) comes back to `rows` exactly.
         return Math.floor(MAX_SOURCE_BYTES_PER_PAGE / Math.max(1, rows));
     }
+}
+
+/**
+ * The warning for rows of a sheet paged by measured text that were shown
+ * blank because each holds more than MAX_ROW_TEXT_BYTES (0-based source rows).
+ * It says what is lost: Find cannot match their text and Copy copies them
+ * blank.
+ */
+export function withheld_rows_warning(
+    sheet: Pick<SheetMeta, 'name' | 'unnamedSingleSheet'> | undefined,
+    source_rows: readonly number[],
+): string {
+    const rows = [...source_rows].sort((a, b) => a - b);
+    const named = rows.slice(0, 3).map((row) => (row + 1).toLocaleString('en-US'));
+    const list = rows.length <= 3
+        ? named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`
+        : `${named.join(', ')} and ${(rows.length - 3).toLocaleString('en-US')} more`;
+    const one = rows.length === 1;
+    const subject = `${one ? 'row' : 'rows'} ${list}`;
+    const where = sheet === undefined || sheet.unnamedSingleSheet
+        ? subject.charAt(0).toUpperCase() + subject.slice(1)
+        : `Sheet "${sheet.name}": ${subject}`;
+    const pronoun = one ? 'it' : 'them';
+    return `${where} ${one ? 'is' : 'are'} too large to display; ${one ? 'it shows' : 'they show'} empty, `
+        + `Find cannot match ${pronoun} and Copy copies ${pronoun} blank.`;
+}
+
+/**
+ * The rows each source has shown blank as too heavy, by sheet, so each row is
+ * counted once however often it is asked for. A warning is a message box, and
+ * a sheet can have a withheld row on every line, so one is shown for the first
+ * row and again only when the count reaches 10, 100, 1,000 and so on. A
+ * workbook's withheld rows are named at open instead (see weighed-store.ts).
+ */
+export class WithheldRowNotices {
+    private readonly rows = new WeakMap<DataSource, Map<number, Set<number>>>();
+
+    /** The warning to show for a newly withheld row; undefined when already named. */
+    note(source: DataSource, sheet_index: number, source_row: number): string | undefined {
+        let sheets = this.rows.get(source);
+        if (sheets === undefined) this.rows.set(source, sheets = new Map());
+        let rows = sheets.get(sheet_index);
+        if (rows === undefined) sheets.set(sheet_index, rows = new Set());
+        if (rows.has(source_row)) return undefined;
+        rows.add(source_row);
+        if (!is_power_of_ten(rows.size)) return undefined;
+        return withheld_rows_warning(source.meta().sheets[sheet_index], [...rows]);
+    }
+}
+
+function is_power_of_ten(count: number): boolean {
+    let n = count;
+    while (n >= 10 && n % 10 === 0) n /= 10;
+    return n === 1;
+}
+
+/** V8 copies shorter substrings; from this length a substring points into
+ *  the string it was cut from. */
+const MIN_SHARED_SUBSTRING = 13;
+
+/**
+ * `text` as a string of its own, by encoding and decoding it, so it keeps
+ * nothing it was cut from. Lossless for well-formed text; anything else is
+ * returned as it is rather than have its lone surrogates replaced.
+ */
+function own_text(text: string): string {
+    if (text.length < MIN_SHARED_SUBSTRING) return text;
+    const checked = text as string & { isWellFormed?: () => boolean };
+    if (checked.isWellFormed?.() === false) return text;
+    return Buffer.from(text, 'utf8').toString('utf8');
+}
+
+/**
+ * `rows` with each cell's text copied into strings of its own; the cells
+ * given are left as they are. pqparser decodes a read's text as one string
+ * and hands out pieces of it, so a few kept cells can keep a whole read
+ * (five rows of a heavy column held about 100 MB).
+ */
+export function rows_with_own_text(
+    rows: readonly (readonly (RenderedCell | null)[])[],
+): (RenderedCell | null)[][] {
+    return rows.map((row) => row.map((cell) => {
+        if (cell === null || cell === undefined) return null;
+        const raw = cell.raw;
+        // Strings compare by content, so whether a copy is needed is asked
+        // of the lengths, not of the result.
+        if ((raw === null || raw.length < MIN_SHARED_SUBSTRING) && cell.formatted.length < MIN_SHARED_SUBSTRING) {
+            return cell;
+        }
+        const own_raw = raw === null ? null : own_text(raw);
+        return {
+            ...cell,
+            raw: own_raw,
+            formatted: cell.formatted === raw ? own_raw ?? '' : own_text(cell.formatted),
+        };
+    }));
 }

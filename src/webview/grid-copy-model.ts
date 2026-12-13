@@ -45,10 +45,74 @@ export interface TsvResult {
      */
     nonResident: boolean;
     /**
-     * The effective row cap that was applied (the `max_rows` used). Travels with
-     * the result so the warning names the real limit rather than the default.
+     * The effective row cap that was applied (the `max_rows` used, or the rows
+     * that fit `max_bytes`). Travels with the result so the warning names the
+     * real limit rather than the default.
      */
     rowCap: number;
+    /**
+     * At least one emitted row is the blank stand-in for a row too heavy to
+     * post, so its cells were copied blank. Optional: only copies that check
+     * for it (see `CopyLimits.is_withheld`) report it.
+     */
+    withheld?: boolean;
+}
+
+/** What a copy checks beyond its row cap. */
+export interface CopyLimits {
+    /**
+     * Stop before the row whose text would take the copy past this many UTF-8
+     * bytes (at least one row is copied). For sheets whose row estimate came
+     * from the file, where it can fall far short of the text.
+     */
+    readonly max_bytes?: number;
+    /** Whether a display row is a blank stand-in for a withheld row. */
+    readonly is_withheld?: (display_row: number) => boolean;
+}
+
+/**
+ * Characters the copy's HTML flavor may take, past which a copy is written as
+ * plain text only. Escaping can make it several times the text (an `&` is
+ * five characters, a run of spaces alternates `&nbsp;`).
+ */
+export const MAX_COPY_HTML_CHARS = 32 * 1024 * 1024;
+
+/**
+ * Whether the HTML flavor of a copy of `values` could pass `budget`
+ * characters, from an upper bound on what escaping each character takes
+ * (see recordTextCopy), without building it.
+ */
+export function copy_html_over_budget(
+    values: readonly (readonly string[])[],
+    budget: number = MAX_COPY_HTML_CHARS,
+): boolean {
+    let chars = 0;
+    for (const row of values) {
+        chars += 9; // <tr></tr>
+        for (const text of row) {
+            chars += 9 + text.length; // <td></td>
+            for (let i = 0; i < text.length; i++) {
+                const code = text.charCodeAt(i);
+                if (code === 0x26 || code === 0x0d) chars += 4; // &amp; &#13;
+                else if (code === 0x3c || code === 0x3e) chars += 3; // &lt; &gt;
+                else if (code === 0x20) chars += 5; // &nbsp;
+                else if (code === 0x09) chars += 23; // four spaces
+            }
+            if (chars > budget) return true;
+        }
+    }
+    return false;
+}
+
+/** UTF-8 bytes of `text`, as the clipboard will hold it. */
+export function utf8_length(text: string): number {
+    let bytes = text.length;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        // Two bytes below U+0800, three above; a surrogate pair is four.
+        if (code >= 0x80) bytes += code < 0x800 || (code >= 0xd800 && code <= 0xdfff) ? 1 : 2;
+    }
+    return bytes;
 }
 
 /** Default cap so a runaway "select all" copy can't blow up the clipboard. */
@@ -89,7 +153,11 @@ export function max_copy_rows_for_columns(
  * Pure so it can be unit-tested and reused by the host message-surfacing path.
  */
 export function copy_truncation_message(
-    result: Pick<TsvResult, 'rowCapped' | 'nonResident' | 'rowCap'>,
+    result: Pick<TsvResult, 'rowCapped' | 'nonResident' | 'rowCap' | 'withheld'> & {
+        /** The copy was written as plain text, without its HTML flavor. Said
+         *  only alongside another clause: on its own it loses no data. */
+        readonly plainTextOnly?: boolean;
+    },
 ): string | null {
     const clauses: string[] = [];
     if (result.rowCapped) {
@@ -103,6 +171,12 @@ export function copy_truncation_message(
         clauses.push(
             'rows beyond the loaded range were blank — scroll through the selection to load it, then copy again',
         );
+    }
+    if (result.withheld) {
+        clauses.push('rows too large to display were copied blank');
+    }
+    if (result.plainTextOnly && clauses.length > 0) {
+        clauses.push('it was copied as plain text only, too large to carry formatting');
     }
     if (clauses.length === 0) {
         return null;
@@ -172,8 +246,12 @@ export function format_selection_tsv(
     max_rows: number = DEFAULT_MAX_ROWS,
     /** Each emitted row's display row and cell texts, as they are joined. */
     on_row?: (display_row: number, cells: readonly string[]) => void,
+    limits: CopyLimits = {},
 ): TsvResult {
     let non_resident = false;
+    let withheld = false;
+    let bytes = 0;
+    let byte_capped = false;
     const explicit_rows = selection.row_indices;
     const selected_row_count = explicit_rows === undefined
         ? selection.height
@@ -188,12 +266,14 @@ export function format_selection_tsv(
         if (next_row?.done) break;
         const abs_row = next_row ? next_row.value : selection.y! + r;
         const row = get_row(abs_row);
+        const row_withheld = row !== undefined && limits.is_withheld?.(abs_row) === true;
         // The row's merges are found once, not once per copied cell.
         const covered = row === undefined ? undefined : merge_index.row_lookup(abs_row);
         const cells: string[] = [];
+        let row_non_resident = false;
         for (const source_column of selection.source_columns) {
             if (row === undefined || covered === undefined) {
-                non_resident = true;
+                row_non_resident = true;
                 cells.push('');
                 continue;
             }
@@ -208,14 +288,26 @@ export function format_selection_tsv(
             }
             cells.push(copied_cell_text(cell, show_formatting));
         }
+        const line = cells.join('\t');
+        if (limits.max_bytes !== undefined) {
+            const line_bytes = utf8_length(line) + (lines.length > 0 ? 1 : 0);
+            if (lines.length > 0 && bytes + line_bytes > limits.max_bytes) {
+                byte_capped = true;
+                break;
+            }
+            bytes += line_bytes;
+        }
+        non_resident ||= row_non_resident;
+        withheld ||= row_withheld;
         on_row?.(abs_row, cells);
-        lines.push(cells.join('\t'));
+        lines.push(line);
     }
 
     return {
         text: lines.join('\n'),
-        rowCapped: cap_truncated,
+        rowCapped: cap_truncated || byte_capped,
         nonResident: non_resident,
-        rowCap: max_rows,
+        rowCap: byte_capped ? lines.length : max_rows,
+        ...(limits.is_withheld === undefined ? {} : { withheld }),
     };
 }

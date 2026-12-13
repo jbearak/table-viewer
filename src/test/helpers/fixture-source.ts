@@ -26,6 +26,8 @@ export interface FixtureSheet {
     merges?: MergeRange[];
     hasFormatting?: boolean;
     estimatedRowBytes?: number;
+    /** Reported the way a Parquet or .dta sheet reports it. */
+    pagedByMeasuredText?: true;
     /** Reported the way an ExcelHeaderDataSource sheet reports it, so the
      *  compare wrapper's withholding of the capability can be observed. */
     excelFirstRowHeader?: SheetMeta['excelFirstRowHeader'];
@@ -58,6 +60,7 @@ export class FixtureSource implements DataSource {
                     0,
                 ),
                 ...(sheet.estimatedRowBytes !== undefined ? { estimatedRowBytes: sheet.estimatedRowBytes } : {}),
+                ...(sheet.pagedByMeasuredText ? { pagedByMeasuredText: true as const } : {}),
                 merges: sheet.merges ?? [],
                 hasFormatting: sheet.hasFormatting === true,
             })),

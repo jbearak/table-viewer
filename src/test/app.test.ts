@@ -23180,6 +23180,20 @@ describe('find', () => {
         expect(document.querySelector('.find-bar-status')!.textContent).toBe('');
     });
 
+    it('says when a search stopped before the end, or skipped rows too large to search', async () => {
+        await open_viewer();
+        await press_find();
+        grid_shell_mock.find.mockResolvedValue({ kind: 'stopped' });
+        await type_query('ron');
+        expect(document.querySelector('.find-bar-status')!.textContent).toBe('Search stopped before the end; try again');
+        grid_shell_mock.find.mockResolvedValue({ kind: 'none', skipped: true } as never);
+        await type_query('rons');
+        expect(document.querySelector('.find-bar-status')!.textContent).toBe('No matches; some rows are too large to search');
+        grid_shell_mock.find.mockResolvedValue({ kind: 'match', position: { row: 0, column: 0 } });
+        await type_query('ro');
+        expect(document.querySelector('.find-bar-status')!.textContent).toBe('');
+    });
+
     it('ignores the answer of a superseded search', async () => {
         await open_viewer();
         await press_find();

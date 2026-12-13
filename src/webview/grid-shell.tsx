@@ -143,8 +143,11 @@ import {
     copied_literal,
     format_selection_tsv,
     copy_truncation_message,
+    DEFAULT_MAX_COPY_SOURCE_BYTES,
     display_row_indices,
+    copy_html_over_budget,
     max_copy_rows_for_columns,
+    utf8_length,
 } from './grid-copy-model';
 import {
     resolve_nav,
@@ -311,6 +314,7 @@ import {
 import { expand_glide_selection } from './selection-glide';
 import {
     find_matcher,
+    MAX_REPAGE_RETRIES,
     scan_for_match,
     type FindChunk,
     type FindDirection,
@@ -429,6 +433,8 @@ const AUTO_FIT_SAMPLE_ROWS = 2000;
 /** Find loads at most this many loader pages per chunk; the loader's own page
  *  caps (64 Ki cells, 8 MiB) keep eight pages inside its cache budget. */
 const FIND_CHUNK_PAGES = 8;
+/** Pages a Parquet or .dta Copy Sheet loads before it weighs what they copy. */
+const COPY_SHEET_CHUNK_PAGES = 4;
 /** Bounds one chunk's planning walk across rows that need no page. */
 const FIND_CHUNK_MAX_ROWS = 100_000;
 /** Glide exposes its ref before the internal scroller is always ready. Retry a
@@ -2424,6 +2430,9 @@ export function GridShell({
     const {
         ensure_row_intervals,
         ensure_rows_loaded,
+        repage_count,
+        row_bytes,
+        get_row_bytes,
         trim_rows,
         pin_rows,
         unpin_rows,
@@ -5160,6 +5169,12 @@ export function GridShell({
         );
     }, [pending_row_formula, show_formatting]);
     /** The text a cell paints, from the same inputs `get_cell_content` uses. */
+    /** Whether a display row shows the blank stand-in for a row too heavy to post. */
+    const display_row_withheld = useCallback((row: number): boolean => {
+        const projected = pending_projection_ref.current.row_at(row);
+        if (projected !== undefined && projected.kind !== 'source') return false;
+        return is_row_withheld(projected?.kind === 'source' ? projected.sourceDisplayRow : row);
+    }, [is_row_withheld]);
     const find_text_at = useCallback((position: FindPosition): string => {
         const source_column = visible_source_columns[position.column];
         if (source_column === undefined) return pending_column_painted_text(position.column, position.row);
@@ -5249,7 +5264,8 @@ export function GridShell({
     /** Pin and load each page the chunk's source-backed rows sit on. */
     const load_find_chunk = useCallback(async (
         chunk: FindChunk,
-    ): Promise<(() => void) | false> => {
+    ): Promise<(() => void) | false | 'repaged'> => {
+        const revision = repage_count();
         const projection = pending_projection_ref.current;
         const page_size = get_page_size();
         const pages = new Set<number>();
@@ -5272,16 +5288,18 @@ export function GridShell({
             trim_rows();
         };
         try {
+            // A chunk is planned by page size: when the pages shrink mid-load
+            // its rows can be many smaller pages, so it is planned again.
             const loaded = await Promise.all(
-                ranges.map((range) => ensure_rows_loaded(range.start, range.end)),
+                ranges.map((range) => ensure_rows_loaded(range.start, range.end, 'abandon')),
             );
             if (loaded.every(Boolean)) return release;
         } catch (error) {
             console.error('Find could not load rows', error);
         }
         release();
-        return false;
-    }, [ensure_rows_loaded, get_page_size, pin_rows, source_row_count, trim_rows, unpin_rows]);
+        return repage_count() !== revision ? 'repaged' : false;
+    }, [ensure_rows_loaded, get_page_size, pin_rows, repage_count, source_row_count, trim_rows, unpin_rows]);
     /**
      * Select a match and bring it into view. Not `select_active_display_cell`:
      * Glide already scrolls a cell that arrives through a controlled selection
@@ -5324,6 +5342,9 @@ export function GridShell({
             if (is_stale()) return { kind: 'stopped' };
             if (matches === undefined) return { kind: 'none' };
             const active = grid_selection_ref.current.current?.cell;
+            // A withheld row reads as empty: a pass that saw one says so
+            // rather than report a plain no-match.
+            let skipped = false;
             const result = await scan_for_match({
                 start: active === undefined ? undefined : { column: active[0], row: active[1] },
                 direction,
@@ -5333,7 +5354,12 @@ export function GridShell({
                 matches,
                 plan_chunk: plan_find_chunk,
                 load_chunk: load_find_chunk,
-                text_at: find_text_at,
+                paging_revision: repage_count,
+                text_at: (position) => {
+                    const text = find_text_at(position);
+                    if (text === '' && !skipped && display_row_withheld(position.row)) skipped = true;
+                    return text;
+                },
                 is_stale,
                 yield_to_ui: () => new Promise((resolve) => setTimeout(resolve, 0)),
             });
@@ -5341,14 +5367,16 @@ export function GridShell({
                 if (is_stale()) return { kind: 'stopped' };
                 select_find_match([result.position.column, result.position.row]);
             }
-            return result;
+            return result.kind === 'none' && skipped ? { kind: 'none', skipped: true } : result;
         })();
         find_in_flight_ref.current = run;
         return run;
     }, [
+        display_row_withheld,
         find_text_at,
         load_find_chunk,
         plan_find_chunk,
+        repage_count,
         select_find_match,
         visible_source_columns.length,
     ]);
@@ -11682,6 +11710,7 @@ export function GridShell({
         };
         try {
             on_progress?.(0, total);
+            let repages = 0;
             for (let row = 0; row < total;) {
                 const chunk = plan_find_chunk(row, 1, ROW_FIT_SCAN_CHUNK_PAGES);
                 const loading = load_find_chunk(chunk);
@@ -11689,16 +11718,19 @@ export function GridShell({
                 if (release === 'cancelled') {
                     // Its pins go once its pages have come or the loader gave up.
                     void loading.then((late) => {
-                        if (late) late();
+                        if (typeof late === 'function') late();
                     });
                     return { kind: 'cancelled' };
                 }
                 const halted = stopped();
                 if (halted !== undefined) {
-                    if (release) release();
+                    if (typeof release === 'function') release();
                     return halted;
                 }
-                if (!release) return { kind: 'unloaded' };
+                // The pages shrank mid-load: plan this chunk again at the new size.
+                if (release === 'repaged' && ++repages <= MAX_REPAGE_RETRIES) continue;
+                if (typeof release !== 'function') return { kind: 'unloaded' };
+                repages = 0;
                 let measured: ReturnType<typeof measure_row_fits>;
                 try {
                     // The rows that just landed render before they are read,
@@ -11957,7 +11989,7 @@ export function GridShell({
             selection.source_columns.length,
             undefined,
             undefined,
-            sheet_meta.estimatedRowBytes,
+            row_bytes,
         ),
     ) => {
         // Snapshot the displayed edit layers once per copy. A row must still be
@@ -12166,16 +12198,30 @@ export function GridShell({
                     literal.push(literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
+            // A Parquet or .dta sheet's row weight can lag its text (rows that
+            // share one long value fit every page), so its copy also stops at
+            // the copy budget by the bytes it writes, and says when it copied
+            // a withheld row's blank stand-in.
+            sheet_meta.pagedByMeasuredText
+                ? { max_bytes: DEFAULT_MAX_COPY_SOURCE_BYTES, is_withheld: display_row_withheld }
+                : undefined,
         );
+        // The HTML flavor can be several times the text; past its budget the
+        // copy is plain text, with no record for the app's own paste.
+        const plain_text_only = copy_html_over_budget(copied_values);
         const warning = [
             header_left_out ? SHORTENED_HEADER_COPY_MESSAGE : null,
-            copy_truncation_message(result),
+            copy_truncation_message({ ...result, plainTextOnly: plain_text_only }),
         ].filter((message) => message !== null).join(' ');
         if (warning) {
             host_bridge.postMessage({ type: 'showWarning', message: warning });
         }
         const header = header_cells?.join('\t') ?? '';
         const text = header ? `${header}${result.text ? `\n${result.text}` : ''}` : result.text;
+        if (plain_text_only) {
+            void safe_write_to_clipboard(text);
+            return;
+        }
         const html = recordTextCopy(
             text,
             clipboard_source,
@@ -12193,6 +12239,7 @@ export function GridShell({
         columns,
         copy_virtual_column,
         display_column_for_source,
+        display_row_withheld,
         edit_syntax,
         effective_column_names,
         formula_text_for,
@@ -12204,10 +12251,11 @@ export function GridShell({
         pending_rendered_rows,
         read_live_edit,
         removal_rendered_rows,
+        row_bytes,
         sheet_meta.columnCount,
         sheet_meta.columnNames,
         sheet_meta.columnNamesShortened,
-        sheet_meta.estimatedRowBytes,
+        sheet_meta.pagedByMeasuredText,
         show_formatting,
         safe_write_to_clipboard,
         store,
@@ -12221,7 +12269,7 @@ export function GridShell({
                 rect.width,
                 undefined,
                 undefined,
-                sheet_meta.estimatedRowBytes,
+                row_bytes,
             ),
         ) => {
             copy_source_selection({
@@ -12233,7 +12281,7 @@ export function GridShell({
                 ),
             }, include_header, max_rows);
         },
-        [copy_columns, copy_source_selection, sheet_meta.estimatedRowBytes],
+        [copy_columns, copy_source_selection, row_bytes],
     );
 
     const copy_display_rows = useCallback((intervals: readonly DisplayRowInterval[]) => {
@@ -12309,7 +12357,7 @@ export function GridShell({
         copy_columns.length,
         undefined,
         undefined,
-        sheet_meta.estimatedRowBytes,
+        row_bytes,
     ));
     const on_copy_rows_limited = useCallback((event: {
         readonly action: 'copy' | 'cut';
@@ -12331,52 +12379,124 @@ export function GridShell({
     // a sheet that was just switched to, whose pages are still in flight — load
     // the full range (bounded by the copy cap) before serializing, so the copy
     // doesn't come back blank with a "scroll to load" warning it can't act on.
+    /**
+     * The UTF-8 bytes Copy Sheet writes for a display row of a sheet paged by
+     * measured text, newline included: its loaded cells as a copy shows them.
+     * A read-only sheet has no edits or Pending Rows to lay over them.
+     */
+    const copied_line_bytes = useCallback((display_row: number): number => {
+        const projected = pending_projection.row_at(display_row);
+        if (projected !== undefined && projected.kind !== 'source') return 1;
+        const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
+        let bytes = 1;
+        for (const column of copy_columns) {
+            const cell = cells?.[column];
+            bytes += 1 + (cell == null ? 0 : utf8_length(copied_cell_text(cell, show_formatting)));
+        }
+        return bytes;
+    }, [copy_columns, get_row, pending_projection, show_formatting]);
     const copy_sheet = useCallback(async () => {
         if (row_count === 0 || display_column_count === 0) return;
         // A page carries every source column even when most are hidden, so the
         // load budget must use the resident row width as well as the TSV width.
-        const copy_row_limit = max_copy_rows_for_columns(Math.max(
+        // The row weight is read when it is used: a Parquet or .dta sheet's can
+        // rise while its rows load.
+        const row_limit = () => max_copy_rows_for_columns(Math.max(
             display_column_count,
             sheet_meta.columnCount,
-        ), undefined, undefined, sheet_meta.estimatedRowBytes);
-        const copy_row_count = Math.min(row_count, copy_row_limit);
-        // The source-display rows behind the copied display rows: after a move
-        // they are not the numeric prefix, and can lie far apart.
-        const source_intervals = pending_projection.source_display_intervals([{
-            start: 0,
-            end: copy_row_count - 1,
-        }]);
-        // Keep an operation-owned hold through synchronous serialization. Two
-        // concurrent copies can have their load waiters settle together; without
-        // separate pins, the first copy's trim could evict the second's rows.
-        const residency_pins = source_intervals.map((interval) => pin_rows(interval.start, interval.end));
-        try {
-            const loaded = (await Promise.all(source_intervals.map((interval) =>
-                ensure_rows_loaded(interval.start, interval.end)))).every(Boolean);
-            // A sheet switch or reload cleared the cache mid-load: abandon the
-            // copy rather than overwrite the clipboard with a now-empty grid.
-            if (!loaded) return;
-            copy_rect({
-                x: 0,
-                y: 0,
-                width: display_column_count,
-                height: row_count,
-            }, true, copy_row_limit);
-        } finally {
-            // The TSV is materialized synchronously before the clipboard promise
-            // starts, so bulk-loaded pages no longer need waiter protection.
-            for (const pin of residency_pins) unpin_rows(pin);
-            trim_rows();
+        ), undefined, undefined, get_row_bytes());
+        // Restarts in a row that made the pages no smaller; every repage does,
+        // so this only guards against a loop.
+        let stalled = 0;
+        for (;;) {
+            const revision = repage_count();
+            const page_size = get_page_size();
+            const copy_row_limit = row_limit();
+            const copy_row_count = Math.min(row_count, copy_row_limit);
+            // Keep an operation-owned hold through synchronous serialization. Two
+            // concurrent copies can have their load waiters settle together; without
+            // separate pins, the first copy's trim could evict the second's rows.
+            const residency_pins: symbol[] = [];
+            // The source-display rows behind display rows [start, end]: after a
+            // move they are not the numeric prefix, and can lie far apart.
+            // Resolves false when the load was cleared (a sheet switch or
+            // reload) or its pages shrank.
+            const load = async (start: number, end: number): Promise<boolean> => {
+                const intervals = pending_projection.source_display_intervals([{ start, end }]);
+                residency_pins.push(...intervals.map((interval) => pin_rows(interval.start, interval.end)));
+                return (await Promise.all(intervals.map((interval) =>
+                    ensure_rows_loaded(interval.start, interval.end, 'abandon')))).every(Boolean);
+            };
+            let repaged = false;
+            try {
+                let rows_to_copy: number | undefined = copy_row_count;
+                if (sheet_meta.pagedByMeasuredText) {
+                    // A Parquet or .dta row weight can lag its text (rows that
+                    // share one long value fit every page), so the rows are
+                    // loaded a few pages at a time and loading stops once what
+                    // they copy reaches the copy budget.
+                    rows_to_copy = undefined;
+                    let bytes = 0;
+                    const chunk_rows = Math.max(1, page_size * COPY_SHEET_CHUNK_PAGES);
+                    for (let start = 0; start < copy_row_count && rows_to_copy === undefined; start += chunk_rows) {
+                        const end = Math.min(copy_row_count, start + chunk_rows) - 1;
+                        if (!await load(start, end)) break;
+                        for (let row = start; row <= end; row++) {
+                            bytes += copied_line_bytes(row);
+                            if (bytes > DEFAULT_MAX_COPY_SOURCE_BYTES) {
+                                rows_to_copy = Math.max(1, row);
+                                break;
+                            }
+                        }
+                        if (end === copy_row_count - 1) rows_to_copy ??= copy_row_count;
+                    }
+                } else if (!await load(0, copy_row_count - 1)) {
+                    rows_to_copy = undefined;
+                }
+                // A sheet switch or reload cleared the cache mid-load: abandon the
+                // copy rather than overwrite the clipboard with a now-empty grid.
+                if (rows_to_copy === undefined) {
+                    repaged = repage_count() !== revision;
+                } else {
+                    // A raise that kept the page size leaves these rows
+                    // loaded; the copy still keeps to the raised budget.
+                    copy_rect({
+                        x: 0,
+                        y: 0,
+                        width: display_column_count,
+                        height: row_count,
+                    }, true, Math.min(rows_to_copy, row_limit()));
+                }
+            } finally {
+                // The TSV is materialized synchronously before the clipboard promise
+                // starts, so bulk-loaded pages no longer need waiter protection.
+                for (const pin of residency_pins) unpin_rows(pin);
+                trim_rows();
+            }
+            if (!repaged) return;
+            stalled = get_page_size() < page_size ? 0 : stalled + 1;
+            if (stalled > MAX_REPAGE_RETRIES) {
+                host_bridge.postMessage({
+                    type: 'showWarning',
+                    message: 'Nothing was copied: this sheet\'s rows kept proving heavier than expected while they loaded. '
+                        + 'Copy the sheet again.',
+                });
+                return;
+            }
         }
     }, [
+        copied_line_bytes,
         copy_rect,
         display_column_count,
         ensure_rows_loaded,
+        get_page_size,
+        get_row_bytes,
         pending_projection,
         pin_rows,
+        repage_count,
         row_count,
         sheet_meta.columnCount,
-        sheet_meta.estimatedRowBytes,
+        sheet_meta.pagedByMeasuredText,
         trim_rows,
         unpin_rows,
     ]);

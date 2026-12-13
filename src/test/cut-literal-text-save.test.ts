@@ -104,6 +104,10 @@ vi.mock('../webview/use-row-loader', () => {
             unpin_rows: vi.fn(),
             trim_rows: vi.fn(),
             ensure_rows_loaded: async () => true,
+            repage_count: () => 0,
+            is_row_withheld: () => false,
+            row_bytes: 0,
+            get_row_bytes: () => 0,
             get_row: (display_row: number) => {
                 const row = source_row(display_row);
                 return row === undefined ? undefined : grid_mock.rows[row];
@@ -126,7 +130,6 @@ vi.mock('../webview/use-row-loader', () => {
             get_compare_status: () => undefined,
             get_compare_base: () => undefined,
             get_page_size: () => 100,
-            is_row_withheld: () => false,
             resident_row_ranges: () => [{ start: 0, end: grid_mock.rows.length }],
             sample_loaded_rows: () => [],
             present_saved_cells: vi.fn(),

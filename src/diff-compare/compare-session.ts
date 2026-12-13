@@ -180,9 +180,11 @@ function sorted_number_array_includes(
     return sorted_number_array_index(values, target) !== undefined;
 }
 
-function without_header_capability(sheet: SheetMeta): SheetMeta {
-    if (sheet.excelFirstRowHeader === undefined) return sheet;
-    const { excelFirstRowHeader: _withheld, ...rest } = sheet;
+function without_one_side_capabilities(sheet: SheetMeta): SheetMeta {
+    if (sheet.excelFirstRowHeader === undefined && sheet.pagedByMeasuredText === undefined) return sheet;
+    // A compare page also carries the other side's rows and the diff, which
+    // the host's page measure does not cover, so Compare pages as it did.
+    const { excelFirstRowHeader: _withheld, pagedByMeasuredText: _measured, ...rest } = sheet;
     return rest;
 }
 
@@ -510,7 +512,7 @@ export class CompareDataSource implements DataSource {
             // a consumer told otherwise would not ask for them.
             hasFormatting: modified_meta.hasFormatting || this.original_meta.hasFormatting,
             sheets: [...modified_meta.sheets.map((sheet, sheet_index) => {
-                sheet = without_header_capability(sheet);
+                sheet = without_one_side_capabilities(sheet);
                 const pairing = this.matched_by_modified_index.get(sheet_index);
                 if (!pairing) return sheet;
                 const original_sheet = original_sheets[pairing.originalIndex];
@@ -547,7 +549,7 @@ export class CompareDataSource implements DataSource {
                     };
             }),
             ...this.deleted_pairings.map((pairing) =>
-                without_header_capability(original_sheets[pairing.originalIndex])),
+                without_one_side_capabilities(original_sheets[pairing.originalIndex])),
             ],
         };
     }
