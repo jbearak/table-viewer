@@ -524,13 +524,18 @@ export class CompareDataSource implements DataSource {
                 const column_count = Math.max(sheet.columnCount, original_sheet.columnCount);
                 const merges = project_merges(sheet.merges, alignment.rows);
                 const has_formatting = sheet.hasFormatting || original_sheet.hasFormatting;
+                // A page carries the original's text too (deleted rows and the
+                // bases of changed cells), so it is sized for the heavier side.
+                const row_bytes = Math.max(sheet.estimatedRowBytes ?? 0, original_sheet.estimatedRowBytes ?? 0);
                 return row_count === sheet.rowCount
                     && column_count === sheet.columnCount
                     && merges === sheet.merges
                     && has_formatting === sheet.hasFormatting
+                    && row_bytes === (sheet.estimatedRowBytes ?? 0)
                     ? sheet
                     : {
                         ...sheet,
+                        ...(row_bytes > 0 ? { estimatedRowBytes: row_bytes } : {}),
                         rowCount: row_count,
                         merges,
                         hasFormatting: has_formatting,

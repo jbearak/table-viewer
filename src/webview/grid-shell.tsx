@@ -13168,6 +13168,44 @@ export function GridShell({
         ],
     );
 
+    /** Ask for the rows a view shows: its source intervals and the anchors
+     * of merged blocks visible in it. */
+    const load_view_rows = useCallback(
+        (range: Rectangle) => {
+            const start = range.y;
+            const end = range.y + range.height - 1;
+            const source_end = Math.min(end, pending_projection.sourceRowCount - 1);
+            // Moved rows can put far-apart source rows on screen together:
+            // load their intervals, not the span between them.
+            const visible = start <= source_end
+                ? pending_projection.source_display_intervals([{ start, end: source_end }])
+                : [];
+            // A merged block can be visible while its anchor row sits above the
+            // viewport; the grid paints the block from the anchor's content, so
+            // that row is part of what the loader keeps resident for the view,
+            // even when pages are a single row. One interval per distinct
+            // anchor row, and only for merges actually on screen horizontally,
+            // so a scroll event costs one pass over the (capped) merge list.
+            let anchor_rows: Set<number> | undefined;
+            for (const m of vertical_merged_ranges) {
+                if (m.y >= start || m.y + m.height <= start) continue;
+                if (m.x >= range.x + range.width || m.x + m.width <= range.x) continue;
+                (anchor_rows ??= new Set()).add(m.y);
+            }
+            const anchors: { start: number; end: number }[] = [];
+            if (anchor_rows) {
+                for (const row of anchor_rows) {
+                    const projected = pending_projection.row_at(row);
+                    if (projected?.kind === 'source') {
+                        anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow });
+                    }
+                }
+            }
+            if (visible.length > 0 || anchors.length > 0) ensure_row_intervals([...visible, ...anchors]);
+        },
+        [ensure_row_intervals, pending_projection, vertical_merged_ranges],
+    );
+
     const on_visible_region_changed = useCallback(
         (range: Rectangle) => {
             visible_ref.current = range;
@@ -13185,44 +13223,8 @@ export function GridShell({
             // Scroll moves cells under the cursor; drop any open tooltip so it
             // can't float over the wrong content mid-scroll.
             hide_cell_tooltip();
+            load_view_rows(range);
             const start = range.y;
-            const end = range.y + range.height - 1;
-            const source_end = Math.min(end, pending_projection.sourceRowCount - 1);
-            if (start <= source_end) {
-                const intervals = pending_projection.source_display_intervals([{
-                    start,
-                    end: source_end,
-                }]);
-                // Moved rows can put far-apart source rows on screen together:
-                // load their intervals, not the span between them.
-                if (intervals.length > 0) ensure_row_intervals(intervals);
-            }
-            // A merged block can be visible while its anchor row sits above the
-            // viewport; the grid paints the block from the anchor's content, so
-            // that row's page must be resident too. ensure_rows_loaded requests
-            // without moving the loader's viewport (which tracks what Glide
-            // actually shows). Fire-and-forget: the version bump on landing
-            // repaints the block. One call per distinct anchor row, and only
-            // for merges actually on screen horizontally, so a scroll event
-            // costs one pass over the (capped) merge list and no redundant
-            // loader waiters.
-            let anchor_rows: Set<number> | undefined;
-            for (const m of vertical_merged_ranges) {
-                if (m.y >= start || m.y + m.height <= start) continue;
-                if (m.x >= range.x + range.width || m.x + m.width <= range.x) continue;
-                (anchor_rows ??= new Set()).add(m.y);
-            }
-            if (anchor_rows) {
-                for (const row of anchor_rows) {
-                    const projected = pending_projection.row_at(row);
-                    if (projected?.kind === 'source') {
-                        void ensure_rows_loaded(
-                            projected.sourceDisplayRow,
-                            projected.sourceDisplayRow,
-                        );
-                    }
-                }
-            }
             const restored_preview = preview_mode && restore_pending_preview_row();
             // While a retained target is waiting for Glide readiness, its remount
             // callback commonly reports row 0. Keep that bootstrap viewport local;
@@ -13239,29 +13241,33 @@ export function GridShell({
             }
         },
         [
-            ensure_row_intervals,
-            ensure_rows_loaded,
             hide_cell_tooltip,
+            load_view_rows,
             on_preview_visible_row_change,
             on_scroll_position_change,
             pending_preview_scroll,
             preview_mode,
             restore_pending_preview_row,
-            pending_projection.sourceRowCount,
-            pending_projection,
-            vertical_merged_ranges,
         ],
     );
 
     // Kick off the first page before the initial region callback arrives.
+    // Once Glide has reported a view, a new projection reloads that view
+    // instead: Glide reports no change for an unchanged rectangle, and
+    // re-seeding rows 0-40 would leave the shown rows unprotected.
     useEffect(() => {
         if (!has_visible_columns) return;
+        const shown = visible_ref.current;
+        if (shown.width > 0 && shown.height > 0) {
+            load_view_rows(shown);
+            return;
+        }
         const intervals = pending_projection.source_display_intervals([{
             start: 0,
             end: Math.min(40, pending_projection.sourceRowCount - 1),
         }]);
         if (intervals.length > 0) ensure_row_intervals(intervals);
-    }, [ensure_row_intervals, has_visible_columns, pending_projection]);
+    }, [ensure_row_intervals, has_visible_columns, load_view_rows, pending_projection]);
 
     // Full-region repaint on the discrete events that change content or
     // editability of *every* already-painted cell: a page landing (version

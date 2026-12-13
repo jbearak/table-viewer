@@ -25,6 +25,7 @@ export interface FixtureSheet {
     /** Merged ranges in this sheet's own row space, for compare projection tests. */
     merges?: MergeRange[];
     hasFormatting?: boolean;
+    estimatedRowBytes?: number;
     /** Reported the way an ExcelHeaderDataSource sheet reports it, so the
      *  compare wrapper's withholding of the capability can be observed. */
     excelFirstRowHeader?: SheetMeta['excelFirstRowHeader'];
@@ -56,6 +57,7 @@ export class FixtureSource implements DataSource {
                     (widest, row) => Math.max(widest, row.length),
                     0,
                 ),
+                ...(sheet.estimatedRowBytes !== undefined ? { estimatedRowBytes: sheet.estimatedRowBytes } : {}),
                 merges: sheet.merges ?? [],
                 hasFormatting: sheet.hasFormatting === true,
             })),

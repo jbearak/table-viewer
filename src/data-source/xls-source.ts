@@ -11,13 +11,15 @@
 
 import { parse_xls_streaming } from '../parse-xls';
 import { ColumnarStore } from './columnar-store';
-import { SparseRowStoreBuilder, type SheetStore } from './sparse-row-store';
+import { type SheetStore } from './sparse-row-store';
+import { weighed_sheet_store } from './weighed-store';
 import type { ColumnWindow, DataSource, IndexedRows, RowWindow, WorkbookMeta } from './interface';
 import type { MergeRange } from '../types';
 
 interface SheetEntry {
     name: string;
     rowCount: number;
+    estimatedRowBytes?: number;
     columnCount: number;
     merges: MergeRange[];
     hasFormatting: boolean;
@@ -42,7 +44,7 @@ export class XlsDataSource implements DataSource {
     constructor(buf: Buffer) {
         const parsed = parse_xls_streaming(buf);
         const has_formatting = parsed.hasFormatting;
-        this.warnings = parsed.warnings;
+        const sheet_warnings: string[] = [];
         this.sheets = parsed.sheets.map((s) => {
             // Fill the columnar store directly from the parse working-set; no
             // intermediate (CellData|null)[][] is ever allocated. The fill seam
@@ -50,26 +52,20 @@ export class XlsDataSource implements DataSource {
             // used to apply inline.
             // Only rows that hold cells are stored, as in the .xlsx source, so
             // a DIMENSION declaring a million empty rows costs nothing.
-            let store: SheetStore;
-            if (s.fill_present) {
-                const sparse = new SparseRowStoreBuilder(s.rowCount, s.columnCount);
-                s.fill_present(sparse);
-                store = sparse.build(s.merges);
-            } else {
-                const dense = new ColumnarStore.Builder(s.rowCount, s.columnCount);
-                s.fill(dense);
-                store = dense.build();
-            }
+            const { store, estimatedRowBytes, warning } = weighed_sheet_store(s);
+            if (warning !== undefined) sheet_warnings.push(warning);
             return {
                 name: s.name,
                 rowCount: s.rowCount,
                 columnCount: s.columnCount,
+                estimatedRowBytes,
                 merges: s.merges,
                 // workbook-level flag; parse_xls exposes no per-sheet formatting granularity
                 hasFormatting: has_formatting,
                 store,
             };
         });
+        this.warnings = [...parsed.warnings, ...sheet_warnings];
         this._meta = {
             hasFormatting: has_formatting,
             sheets: this.sheets.map((s) => ({
@@ -77,6 +73,7 @@ export class XlsDataSource implements DataSource {
                 rowCount: s.rowCount,
                 sourceRowCount: s.rowCount,
                 columnCount: s.columnCount,
+                ...(s.estimatedRowBytes === undefined ? {} : { estimatedRowBytes: s.estimatedRowBytes }),
                 merges: s.merges,
                 hasFormatting: s.hasFormatting,
             })),

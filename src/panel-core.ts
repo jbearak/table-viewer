@@ -55,6 +55,7 @@ import {
     type FormulaImpactState,
 } from './formula-divergence-review';
 import { MAX_SHEET_ROWS, MAX_WORKBOOK_FORMULAS } from './spreadsheet-safety';
+import { MAX_ROW_TEXT_BYTES, rendered_cell_weight } from './data-source/row-text-weight';
 import { MAX_PENDING_APPENDED_ROWS } from './pending-changes';
 
 const MAX_CACHED_FORMULA_RESULT_BYTES = 16 * 1024 * 1024;
@@ -2254,10 +2255,17 @@ export class ViewerPanelCore {
                 window = { startRow: start_row, rows: [], sourceRows: [] };
             }
             const weight = this.row_window_weight(window);
-            this.cache.set(key, { window, ...weight });
-            this.cached_row_cells += weight.cells;
-            this.cached_row_bytes += weight.bytes;
-            this.evict_excess();
+            if (msg.count === 1 && window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
+                // A one-row page is the smallest the grid asks for; a row
+                // this heavy is not sent. A short window at the end of a
+                // sheet is a different request and is sent as it is.
+                window = { startRow: window.startRow, rows: [], sourceRows: [] };
+            } else {
+                this.cache.set(key, { window, ...weight });
+                this.cached_row_cells += weight.cells;
+                this.cached_row_bytes += weight.bytes;
+                this.evict_excess();
+            }
         }
 
         const posted = await this.post({
@@ -2282,11 +2290,10 @@ export class ViewerPanelCore {
     } {
         const cells = window.rows.reduce((total, row) => total + row.length, 0);
         const bytes = window.rows.reduce(
-            (row_total, row) => row_total + row.reduce((cell_total, cell) => {
-                if (cell === null) return cell_total + 8;
-                const raw_length = String(cell.raw ?? '').length;
-                return cell_total + 64 + 2 * (raw_length + cell.formatted.length);
-            }, 0),
+            (row_total, row) => row_total + row.reduce(
+                (cell_total, cell) => cell_total + rendered_cell_weight(cell),
+                0,
+            ),
             0,
         );
         return { cells, bytes };

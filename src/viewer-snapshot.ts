@@ -496,7 +496,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
         sourceGeneration: input.core.sourceGeneration,
         presentation: input.presentation,
         reason: input.reason,
-        meta: input.core.meta,
+        meta: snapshot_meta(input.core.meta),
         hiddenEditedCellKeys: input.core.hiddenEditedCellKeys,
         mappingGenerations: input.core.mappingGenerations,
         ...(input.core.transformCommits === undefined
@@ -507,7 +507,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
             input.core.meta,
             authority.physicalDigest ?? null,
         ),
-        configuration: input.configuration,
+        configuration: snapshot_configuration(input.configuration),
         capabilities: input.capabilities,
         truncationMessage: input.diagnostics.truncationMessage,
         ...(input.commandResult === undefined
@@ -657,4 +657,60 @@ export function normalize_workbook_snapshot_state(
         columnVisibility: column_visibility,
         cellHighlights: cell_highlights,
     };
+}
+
+/** Promoted Excel headers travel in every snapshot, and shared strings let a
+ * small workbook repeat a long one in every column. When a sheet's header
+ * texts add up to more than this, each is cut for the webview: as a name it
+ * is still recognisable, and a rename based on a cut text fails the base
+ * check on Save rather than changing anything. The host keeps the full
+ * names for Compare and append checks. Delimited headers are file text and
+ * are never cut. */
+const MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS = 256 * 1024;
+const MAX_SNAPSHOT_HEADER_CHARACTERS = 1_024;
+
+function cut_text(text: string): string {
+    return text.length > MAX_SNAPSHOT_HEADER_CHARACTERS ? text.slice(0, MAX_SNAPSHOT_HEADER_CHARACTERS) : text;
+}
+
+function total_length(texts: readonly string[] | undefined): number {
+    let total = 0;
+    for (const text of texts ?? []) total += text.length;
+    return total;
+}
+
+export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
+    let changed = false;
+    const sheets = meta.sheets.map((sheet) => {
+        // Workbook sheets only (Compare drops excelFirstRowHeader but keeps
+        // the promoted names); delimited, Parquet and .dta grids are unnamed.
+        if (sheet.unnamedSingleSheet === true) return sheet;
+        if (total_length(sheet.columnNames) + total_length(sheet.columnHeaderEditTexts)
+            <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) return sheet;
+        changed = true;
+        return {
+            ...sheet,
+            ...(sheet.columnNames === undefined ? {} : { columnNames: sheet.columnNames.map(cut_text) }),
+            ...(sheet.columnHeaderEditTexts === undefined
+                ? {}
+                : { columnHeaderEditTexts: sheet.columnHeaderEditTexts.map(cut_text) }),
+        };
+    });
+    return changed ? { ...meta, sheets } : meta;
+}
+
+/** Compare's changed headers carry the original's text: cut the same way,
+ * sheet by sheet. */
+export function snapshot_configuration<C extends { readonly gitCompare?: WorkbookSnapshotCompare }>(configuration: C): C {
+    const compare = configuration.gitCompare;
+    if (compare === undefined) return configuration;
+    let changed = false;
+    const changedColumnNames = compare.changedColumnNames.map((sheet) => {
+        if (sheet.reduce((sum, change) => sum + change.base.length, 0) <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) {
+            return sheet;
+        }
+        changed = true;
+        return sheet.map((change) => ({ ...change, base: cut_text(change.base) }));
+    });
+    return changed ? { ...configuration, gitCompare: { ...compare, changedColumnNames } } : configuration;
 }

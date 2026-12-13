@@ -55,6 +55,7 @@ export interface ExcelHeaderPlanningSheet {
     readonly rowCount: number;
     readonly sourceRowCount: number;
     readonly columnCount: number;
+    readonly estimatedRowBytes?: number;
     readonly merges: readonly Readonly<MergeRange>[];
     readonly hasFormatting: boolean;
     readonly formulaDependencies?: PackedFormulaDependencies;
@@ -605,6 +606,7 @@ function project_sheet(
         rowCount: sheet.physical.rowCount,
         sourceRowCount: sheet.physical.sourceRowCount,
         columnCount: sheet.physical.columnCount,
+        estimatedRowBytes: sheet.physical.estimatedRowBytes,
         merges: sheet.physical.merges,
         hasFormatting: sheet.physical.hasFormatting,
         formulaDependencies: sheet.physical.formulaDependencies,
@@ -666,6 +668,7 @@ export function project_excel_header_sheet(
         rowCount: active ? Math.max(0, sheet.rowCount - 1) : sheet.rowCount,
         sourceRowCount: sheet.sourceRowCount,
         columnCount: sheet.columnCount,
+        ...(sheet.estimatedRowBytes === undefined ? {} : { estimatedRowBytes: sheet.estimatedRowBytes }),
         merges: active
             ? project_header_merges(sheet.merges, header_row)
             : sheet.merges.map((merge) => ({ ...merge })),

@@ -1,5 +1,6 @@
 import type { SizedGridColumn } from './glide-data-grid';
 import { clamp_column_width, MAX_COLUMN_WIDTH_PX } from './column-widths';
+import { GRID_PAGE_ROWS } from '../data-source/row-text-weight';
 
 export { clamp_column_width, MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX } from './column-widths';
 
@@ -11,7 +12,7 @@ export { clamp_column_width, MAX_COLUMN_WIDTH_PX, MIN_COLUMN_WIDTH_PX } from './
 
 /** Rows fetched per `requestRows` page. Windows are page-aligned so the loader
  *  cache (and the host-side LRU) key on stable boundaries. */
-export const PAGE_SIZE = 100;
+export const PAGE_SIZE = GRID_PAGE_ROWS;
 
 /** Glide's default header height (we don't override `headerHeight` on the
  *  DataEditor). The merge overlay clips its painting to below this so a block
