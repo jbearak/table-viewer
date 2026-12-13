@@ -84,6 +84,7 @@ function latest_snapshot(panel: Panel) {
     const message = [...panel.__messages].reverse().find((candidate) => typed(candidate) === 'workbookSnapshot');
     return (message as { snapshot: {
         identity: { deliveryId: number };
+        generation: number;
         sourceGeneration: number;
         reason: string;
         savedRequest?: string;
@@ -991,6 +992,33 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             expect(latest_snapshot(panel).savedRequest).toBeUndefined();
             expect(latest_snapshot(panel).foreignSave).toBe(true);
         });
+    });
+
+    it('keeps another panel\'s Save marked when a header-row change re-adopts bytes not yet applied', async () => {
+        const panel = await open_ready();
+        const sibling = await open_ready();
+        sibling.__autoAckSnapshots = false;
+        const opened = latest_snapshot(sibling);
+        await save_appended_row(panel, '1', 'mine');
+        await wait_for_observable(() => latest_snapshot(sibling).sourceGeneration !== opened.sourceGeneration);
+        const marked = latest_snapshot(sibling);
+        expect(marked.foreignSave).toBe(true);
+        const basis = latest_snapshot(panel);
+        await panel.__receive({
+            type: 'setExcelFirstRowHeader',
+            sheetIndex: 0,
+            sheetName: 'People',
+            enabled: false,
+            requestId: 'header',
+            generation: basis.generation,
+            sourceGeneration: basis.sourceGeneration,
+        });
+        await wait_for_observable(() => latest_snapshot(sibling).reason === 'excelHeader');
+        const readopted = latest_snapshot(sibling);
+        expect(readopted.identity.deliveryId).toBeGreaterThan(marked.identity.deliveryId);
+        expect(readopted.foreignSave).toBe(true);
+        await sibling.__receive({ type: 'snapshotApplied', identity: readopted.identity, disposition: 'applied' });
+        sibling.__autoAckSnapshots = true;
     });
 
     describe('past the workbook\'s memory of kinds (r26 overflow)', () => {
