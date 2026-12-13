@@ -2289,9 +2289,10 @@ export class ViewerPanelCore {
         bytes: number;
     } {
         const cells = window.rows.reduce((total, row) => total + row.length, 0);
+        const memo = new Map<string, number>();
         const bytes = window.rows.reduce(
             (row_total, row) => row_total + row.reduce(
-                (cell_total, cell) => cell_total + rendered_cell_weight(cell),
+                (cell_total, cell) => cell_total + rendered_cell_weight(cell, memo),
                 0,
             ),
             0,
