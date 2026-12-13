@@ -327,7 +327,7 @@ describe('plan_csv_save records of one empty field', () => {
         expect(await save('a,b\n  ,  \n1,2\n', { '1:0': '3' })).toBe('a,b\n  ,  \n3,2\n');
     });
 
-    it('keeps a TSV record of empty fields quoted once a column layout leaves one', async () => {
+    it('reads a TSV line of tabs as empty fields, not one blank field', async () => {
         const bytes = Buffer.from('a\tb\n\t\nx\ty\n', 'utf8');
         const source = await build_csv_source(bytes, 'names.tsv');
         try {
