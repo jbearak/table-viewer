@@ -372,6 +372,28 @@ describe('Parquet reads the reader runs out of memory for', () => {
     });
 });
 
+describe('Parquet readers opened again', () => {
+    it('opens a new reader only over the file as it was opened', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-reopen-'));
+        const file = path.join(directory, 'rows.parquet');
+        fs.writeFileSync(file, writeParquet({ variables: [{ name: 'x', values: [1, 2, 3] }] }));
+        const source = await FileParquetDataSource.open(file);
+        const reopen = () => (source as unknown as { reopen_reader(): { close(): void } | undefined }).reopen_reader();
+        try {
+            const reader = reopen();
+            expect(reader).toBeDefined();
+            reader!.close();
+            // Rewritten in place: the source is reloaded rather than read on.
+            const later = new Date(Date.now() + 5_000);
+            fs.utimesSync(file, later, later);
+            expect(reopen()).toBeUndefined();
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+});
+
 describe('Parquet sparse reads', () => {
     async function mixed_source(): Promise<ParquetDataSource> {
         const rows = 3000;
