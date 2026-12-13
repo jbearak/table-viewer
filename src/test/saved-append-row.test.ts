@@ -347,6 +347,31 @@ describe('saved appended rows', () => {
             expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
         });
 
+        it.each(['kind="[t:name]"/>', 'kind="/p:x/t:name"/>', '>@t:name</p:data>'])(
+            'resolves prefixes inside punctuation in opaque extension data (%s)', async (payload) => {
+                const cell = extension(`<p:data xmlns:p="urn:p" xmlns:t="urn:one" ${payload}`);
+                expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+                const renamed = cell.replaceAll('p:data', 'q:data').replace('xmlns:p', 'xmlns:q="urn:p" xmlns:p');
+                expect(await verifies(cell, renamed)).toBe(true);
+            },
+        );
+
+        it('recognizes XML name characters beyond identifier letters in a selector', async () => {
+            const cell = extension('<p:data xmlns:p="urn:p" xmlns:🍎="urn:one" select="/🍎:name"/>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+        });
+
+        it.each(['mc:Ignorable', 'mc:MustUnderstand', 'Requires'])(
+            'resolves the bare prefixes listed in %s', async (attribute) => {
+                const cell = extension('<mc:Choice xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+                    + `xmlns:t="urn:one" xmlns:u="urn:one" ${attribute}="t u"><u:option/></mc:Choice>`);
+                expect(await verifies(cell, cell.replace('xmlns:t="urn:one"', 'xmlns:t="urn:two"'))).toBe(false);
+                const renamed = cell.replace('xmlns:t', 'xmlns:q').replace('"t u"', '"q u"');
+                expect(await verifies(cell, renamed)).toBe(true);
+            },
+        );
+
         it('keeps the writer’s plain text equivalent when another program shares it', async () => {
             expect(await verifies(
                 '<c r="A3" t="inlineStr"><is><t xml:space="preserve">Bob</t></is></c>',
@@ -438,15 +463,20 @@ describe('saved appended rows', () => {
             }
         });
 
-        it('keeps a new hyperlink label when an empty cell becomes a link-only cell', async () => {
+        it.each([
+            ['B3', ''],
+            // A pre-existing label becomes visible when the empty cell goes
+            // away, even if the hyperlink spells its coordinate differently.
+            ['b03', ' display="Approved by Maria"'],
+        ])('keeps a link-only label at %s when the empty cell disappears', async (ref, original_label) => {
             const linked = (cell: string, label: string) => {
                 const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c>' + cell));
                 const xml = Buffer.from(zip.read(SHEET)!).toString();
                 zip.replace(SHEET, enc.encode(xml.replace('</sheetData>',
-                    `</sheetData><hyperlinks><hyperlink ref="B3" location="People!A1"${label}/></hyperlinks>`)));
+                    `</sheetData><hyperlinks><hyperlink ref="${ref}" location="People!A1"${label}/></hyperlinks>`)));
                 return zip.write();
             };
-            const before = linked('<c r="B3"/>', '');
+            const before = linked('<c r="B3"/>', original_label);
             const savedRow = snapshot_of(await build_source_from_buffer(before, 'book.xlsx'), 2, before);
             const after = linked('', ' display="Approved by Maria"');
             const source = await build_source_from_buffer(after, 'book.xlsx');

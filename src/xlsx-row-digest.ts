@@ -19,9 +19,11 @@ interface Element {
 }
 type Scope = (prefix: string, optional?: boolean) => string;
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+const MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
 const XSI_NS = 'http://www.w3.org/2001/XMLSchema-instance';
 const ELEMENT_ONLY = new Set(['row', 'c', 'is', 'si', 'r', 'rPr', 'rPh', 'extLst']);
 const AC_NS = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac';
+const KNOWN_NAMESPACES = new Set([XML_NS, AC_NS, XSI_NS, MC_NS]);
 const ROW_FLAGS = new Set(['hidden', 'customHeight', 'customFormat', 'collapsed', 'thickTop', 'thickBot', 'ph']);
 
 function digest(value: unknown): string {
@@ -40,21 +42,29 @@ function scope_at(tag: string, parent: Scope): Scope {
     // Repeating a very long namespace URI on every descendant can dwarf the
     // original part. Represent each nonstandard URI once, at its declaration.
     for (const [prefix, uri] of bindings) {
-        if (uri && uri !== XML_NS && uri !== AC_NS && uri !== XSI_NS && !is_spreadsheetml(uri)) {
+        if (uri && !KNOWN_NAMESPACES.has(uri) && !is_spreadsheetml(uri)) {
             bindings.set(prefix, digest(uri));
         }
     }
     return bindings.size === 0 ? parent : (prefix, optional) => bindings.get(prefix) ?? parent(prefix, optional);
 }
 
+// XML 1.0 NameStartChar and NameChar, excluding the colon that separates
+// a namespace prefix from a local name. XML allows more than JS identifiers.
+const NAME_START = 'A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF'
+    + '\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}';
+const XML_NAMES = new RegExp(`[${NAME_START}][${NAME_START}.0-9\u00B7\u0300-\u036F\u203F-\u2040-]*`, 'gu');
+
 // A vocabulary we don't know may use qualified names as data. Keep the
 // literal value and the bindings of possible prefixes, including inherited
 // ones. Only a known QName such as xsi:type can shed its prefix spelling.
 function extension_value(value: string, scope: Scope): string {
     const bindings = new Map<string, string>();
-    for (const match of value.matchAll(/(?:^|\s)([^\s:]+):/gu)) {
-        const prefix = match[1];
-        bindings.set(prefix, scope(prefix, true));
+    // Expressions may use bare prefixes or delimit names with punctuation
+    // (e.g. [t:name] or /p:x/t:name). Keep every word that has a binding.
+    for (const [word] of value.matchAll(XML_NAMES)) {
+        const uri = scope(word, true);
+        if (uri) bindings.set(word, uri);
     }
     return JSON.stringify([value, scope(''), [...bindings]]);
 }
@@ -70,7 +80,11 @@ function read_element(xml: Uint8Array, node: Node, parent: Scope, preserve_space
         const uri = prefix ? scope(prefix) : '';
         const local = prefix ? key.slice(prefix.length + 1) : key;
         if (uri === XML_NS && local === 'space') preserve_space = value === 'preserve';
-        if (uri === XSI_NS && local === 'type') {
+        if ((uri === MC_NS && (local === 'Ignorable' || local === 'MustUnderstand'))
+            || (ns === MC_NS && node.local === 'Choice' && !uri && local === 'Requires')) {
+            const namespaces = value.trim().split(/\s+/u).map((name) => scope(name));
+            attrs.push([uri, local, JSON.stringify(namespaces)]);
+        } else if (uri === XSI_NS && local === 'type') {
             // Unlike ordinary text, this attribute names a type in scope.
             const type = value.trim();
             attrs.push([uri, local, JSON.stringify([scope(qname_prefix(type)), type.slice(type.indexOf(':') + 1)])]);
@@ -213,15 +227,15 @@ function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<numbe
 
 // A single-cell link supplies the cell's visible label only when the c
 // element is absent. Capture both the stored label and whether it is active.
-function link_labels(sheet: Uint8Array): Map<number, [string, string][]> {
-    const labels = new Map<number, [string, string][]>();
+function link_labels(sheet: Uint8Array): Map<number, [number, string][]> {
+    const labels = new Map<number, [number, string][]>();
     if (index_of_bytes(sheet, 'hyperlink') === -1) return labels;
     for (const { ref, display } of scan_worksheet_hyperlinks(sheet)) {
         if (display === null || ref.includes(':')) continue;
         const address = parse_link_ref(ref);
         if (!address) continue;
         const list = labels.get(address.firstRow) ?? [];
-        list.push([ref, display]);
+        list.push([address.firstColumn, display]);
         labels.set(address.firstRow, list);
     }
     return labels;
@@ -272,9 +286,13 @@ export function row_xml_digest_reader(
             }
             const links = labels.get(source_row);
             if (!links) return digest([row.ns, attrs, content]);
-            const present = new Set(row.content.flatMap((child) =>
-                is_element(child, row.ns, 'c') ? [attr(child, 'r')?.toUpperCase()] : []));
-            return digest([row.ns, attrs, content, links.map(([ref, label]) => [ref, label, present.has(ref)])]);
+            const present = new Set<number>();
+            for (const child of row.content) {
+                if (!is_element(child, row.ns, 'c')) continue;
+                const address = parse_link_ref(attr(child, 'r')?.toUpperCase() ?? '');
+                if (address?.firstRow === source_row) present.add(address.firstColumn);
+            }
+            return digest([row.ns, attrs, content, links.map(([col, label]) => [col, label, present.has(col)])]);
         } catch {
             // Keep Save available, but never authorize removal from a partial read.
             return null;
