@@ -32,12 +32,40 @@ const run_weights = new WeakMap<object, number>();
 
 /**
  * Long texts already counted, for one weighing pass: a shared string is one
- * value in many cells. Passed in rather than kept here, so nothing outlives
- * the source it was counted for.
+ * value in many cells. A small direct-mapped table placed by length and two
+ * characters, so a distinct text costs no hash of its whole length; the
+ * shared string is the same value each time, so it finds its own slot.
+ * Passed in rather than kept here, so nothing outlives the source.
  */
-export type TextUnitMemo = Map<string, number>;
+const MEMO_SLOTS = 4_096;
+
+export class TextUnitMemo {
+    private readonly texts: (string | undefined)[] = new Array(MEMO_SLOTS);
+    private readonly units = new Float64Array(MEMO_SLOTS);
+
+    private slot(text: string): number {
+        const length = text.length;
+        return (Math.imul(length, 0x9e3779b1) ^ Math.imul(text.charCodeAt(length >> 1), 31)
+            ^ text.charCodeAt(length - 1)) & (MEMO_SLOTS - 1);
+    }
+
+    units_of(text: string): number {
+        const slot = this.slot(text);
+        if (this.texts[slot] === text) return this.units[slot];
+        // A scan the regex engine runs is quicker over long text than the loop.
+        const units = SIX_CHARACTER_ESCAPE.test(text) ? count_units(text) : text.length;
+        this.texts[slot] = text;
+        this.units[slot] = units;
+        return units;
+    }
+
+    clear(): void {
+        this.texts.fill(undefined);
+    }
+}
 const LONG_TEXT = 256;
-const MAX_REMEMBERED_TEXTS = 65_536;
+// eslint-disable-next-line no-control-regex
+const SIX_CHARACTER_ESCAPE = /[\u0000-\u0007\u000b\u000e-\u001f\ud800-\udfff]/;
 
 /**
  * A text's cost in UTF-16 units, plus five for each character JSON writes as
@@ -48,14 +76,7 @@ const MAX_REMEMBERED_TEXTS = 65_536;
  * for these, which a small file can repeat (`_x0001_` in a shared string).
  */
 export function text_units(text: string, memo?: TextUnitMemo): number {
-    if (memo === undefined || text.length < LONG_TEXT) return count_units(text);
-    let units = memo.get(text);
-    if (units === undefined) {
-        units = count_units(text);
-        if (memo.size >= MAX_REMEMBERED_TEXTS) memo.clear();
-        memo.set(text, units);
-    }
-    return units;
+    return memo === undefined || text.length < LONG_TEXT ? count_units(text) : memo.units_of(text);
 }
 
 function count_units(text: string): number {
@@ -79,7 +100,10 @@ function count_units(text: string): number {
 /** Cells and runs cost their object overhead; text costs two bytes a unit (see text_units). */
 export function rendered_cell_weight(cell: RenderedCell | null | undefined, memo?: TextUnitMemo): number {
     if (cell === null || cell === undefined) return 8;
-    let units = text_units(String(cell.raw ?? ''), memo) + text_units(cell.formatted, memo);
+    const raw = String(cell.raw ?? '');
+    const raw_units = text_units(raw, memo);
+    // Most cells show their own text: count it once.
+    let units = raw_units + (cell.formatted === raw ? raw_units : text_units(cell.formatted, memo));
     if (cell.formula !== undefined) units += text_units(cell.formula, memo);
     if (cell.comparisonKey !== undefined) units += text_units(cell.comparisonKey, memo);
     if (cell.filterKey !== undefined) units += text_units(cell.filterKey, memo);
@@ -117,7 +141,7 @@ export function blank_row_weight(columns: number): number {
  */
 export class RowTextWeights {
     private readonly weights: Float64Array;
-    private readonly memo: TextUnitMemo = new Map();
+    private readonly memo = new TextUnitMemo();
 
     constructor(row_count: number, blank_row = 0) {
         this.weights = new Float64Array(Math.max(0, row_count)).fill(blank_row);

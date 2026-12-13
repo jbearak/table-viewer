@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { build_source_from_buffer } from '../data-source/from-buffer';
-import { MAX_ROW_TEXT_BYTES, RowTextWeights, rendered_cell_weight, text_units } from '../data-source/row-text-weight';
+import { MAX_ROW_TEXT_BYTES, RowTextWeights, rendered_cell_weight, text_units, TextUnitMemo } from '../data-source/row-text-weight';
 import { ViewerPanelCore } from '../panel-core';
 import { snapshot_configuration, snapshot_meta, type WorkbookSnapshotCompare } from '../viewer-snapshot';
 import { build_csv_source } from '../viewer-controller';
@@ -217,10 +217,11 @@ describe('row text weight', () => {
         expect(text_units('\u0001\u001f\u000b')).toBe(18);
         // Lone surrogates, either half.
         expect(text_units('\ud800x\udc00')).toBe(13);
-        const memo = new Map<string, number>();
+        const memo = new TextUnitMemo();
         const long = '\u0001'.repeat(1_000);
         expect(text_units(long, memo)).toBe(6_000);
-        expect(memo.get(long)).toBe(6_000);
+        expect(text_units(long, memo)).toBe(6_000);
+        expect(text_units(`${long}x`, memo)).toBe(6_001);
     });
 
     it('keeps a page of control characters within the page budget as posted JSON', async () => {
