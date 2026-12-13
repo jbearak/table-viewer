@@ -303,14 +303,25 @@ export interface EditSessionStore {
     /**
      * Record the latest file side without replacing the edit's history base.
      * `read_by_host`: the sides are the host's read of the file (a Save
-     * conflict's), so one that carries a kind settles `fileKindUnknown`; the
-     * renderer's own observations derive kinds from the entry and never do.
+     * conflict's). The kind it carries is recorded, but `fileKindUnknown`
+     * stays until the person acknowledges the conflict
+     * (`acknowledge_reported_kinds`): adopting the read alone must not make
+     * the notice go away, nor let the next Save through unseen. The
+     * renderer's own observations derive kinds from the entry and never
+     * settle it.
      */
     observe_file_bases(
         session_id: string | undefined,
         bases: ReadonlyMap<string, CsvObservedFileBase>,
         options?: { readonly read_by_host?: true },
     ): void;
+    /**
+     * The person pressed Save after a conflict showed the file side of cells
+     * whose kind was not trusted: clear `fileKindUnknown` on each entry whose
+     * host read `observe_file_bases` recorded, if it is still that very entry
+     * (any change since makes it a new, unacknowledged edit).
+     */
+    acknowledge_reported_kinds(session_id: string | undefined): void;
     /** Capture true bases for base_pending entries whose page became resident.
      *  Notifies only when something changed. */
     resolve_pending_bases(session_id: string | undefined, get_cell_base: GetCellBase): void;
@@ -552,6 +563,8 @@ export function create_edit_session_store(
     };
     // See `in_unknown_kind_mode`.
     let unknown_kind_mode = false;
+    // Entries whose host read a Save conflict reported (`acknowledge_reported_kinds`).
+    const reported = new Map<string, DirtyEntry>();
     const forget_known = (key: string): void => {
         if (known_file_sides.delete(key)) budget.used -= 1;
     };
@@ -573,6 +586,9 @@ export function create_edit_session_store(
     const distrust_all_known = (options?: { readonly entries?: true }): void => {
         for (const key of known_file_sides.keys()) known_file_sides.set(key, UNKNOWN_FILE_KIND);
         if (options?.entries !== true) return;
+        // A host read reported for the bytes before this change no longer
+        // describes the file: Save reads it again rather than settle on it.
+        reported.clear();
         let next: Map<string, DirtyEntry> | undefined;
         for (const [key, entry] of state.entries) {
             if (entry.fileKindUnknown === true) continue;
@@ -958,19 +974,36 @@ export function create_edit_session_store(
         observe_file_bases: (session_id, bases, options) => {
             if (!owns(session_id) || bases.size === 0) return;
             const next = new Map(state.entries);
+            const reported_now = new Map<string, DirtyEntry>();
             for (const [key, observed] of bases) {
                 const entry = next.get(key);
                 if (!entry || entry.base_pending) continue;
-                const adopted = dirty_entry_with_observed_file_base(entry, observed);
-                next.set(key, preserve_entry_order(
-                    key,
-                    options?.read_by_host === true && observed.kind !== undefined && adopted.fileKindUnknown === true
-                        ? copy_dirty_entry(adopted, { fileKindUnknown: undefined })
-                        : adopted,
-                ));
+                const adopted = preserve_entry_order(key, dirty_entry_with_observed_file_base(entry, observed));
+                next.set(key, adopted);
+                if (options?.read_by_host === true && observed.kind !== undefined && adopted.fileKindUnknown === true) {
+                    reported_now.set(key, adopted);
+                }
             }
+            // The very objects stored, so any later change to a cell's entry
+            // makes it a new edit the person has not acknowledged.
+            const record_reported = () => {
+                for (const [key, adopted] of reported_now) reported.set(key, state.entries.get(key) ?? adopted);
+            };
             // The pending value did not move, so formula inputs are unchanged.
             set_entries(next, state.pending_base, false, { kind: 'none' });
+            record_reported();
+        },
+        acknowledge_reported_kinds: (session_id) => {
+            if (!owns(session_id) || reported.size === 0) return;
+            let next: Map<string, DirtyEntry> | undefined;
+            for (const [key, adopted] of reported) {
+                const entry = state.entries.get(key);
+                if (entry !== adopted || entry.fileKindUnknown !== true) continue;
+                next ??= new Map(state.entries);
+                next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { fileKindUnknown: undefined })));
+            }
+            reported.clear();
+            if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
         },
         stage_writes: (session_id, writes, envelope_prevalidated = false) => {
             if (!owns(session_id)) return undefined;

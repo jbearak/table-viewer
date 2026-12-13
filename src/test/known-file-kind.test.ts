@@ -86,7 +86,7 @@ function typed(message: unknown): string | undefined {
 function latest_snapshot(panel: Panel) {
     const message = [...panel.__messages].reverse().find((candidate) => typed(candidate) === 'workbookSnapshot');
     return (message as { snapshot: {
-        identity: { deliveryId: number };
+        identity: { deliveryId: number; sourceBasis: { physicalRevision: number } };
         generation: number;
         sourceGeneration: number;
         presentation: 'initial' | 'refresh';
@@ -95,6 +95,11 @@ function latest_snapshot(panel: Panel) {
         foreignSave?: true;
         meta: { sheets: WorksheetSourceShape[] };
     } }).snapshot;
+}
+
+/** What App compares a refresh with: the generation and file revision it last applied. */
+function applied_basis(snapshot: ReturnType<typeof latest_snapshot>) {
+    return { sourceGeneration: snapshot.sourceGeneration, physicalRevision: snapshot.identity.sourceBasis.physicalRevision };
 }
 
 describe('a cell\'s known stored kind across a removed entry', () => {
@@ -230,7 +235,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             const after = latest_snapshot(panel);
             distrust_known_file_sides_of_reshaped_sheets(
                 registry, before.meta.sheets, after.meta.sheets, undefined,
-                refresh_may_move_every_sheet(after, before.sourceGeneration),
+                refresh_may_move_every_sheet(after, applied_basis(before)),
             );
         }
     }
@@ -263,7 +268,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         const own = own_save_deltas_for_refresh(held, refreshed);
         distrust_known_file_sides_of_reshaped_sheets(
             registry, before.meta.sheets, refreshed.meta.sheets, own.deltas,
-            refresh_may_move_every_sheet(refreshed, before.sourceGeneration, own.deltas),
+            refresh_may_move_every_sheet(refreshed, applied_basis(before), own.deltas),
         );
         return own.held;
     }
@@ -284,7 +289,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             const after = latest_snapshot(panel);
             distrust_known_file_sides_of_reshaped_sheets(
                 registry, before.meta.sheets, after.meta.sheets, undefined,
-                refresh_may_move_every_sheet(after, before.sourceGeneration),
+                refresh_may_move_every_sheet(after, applied_basis(before)),
             );
         }
     }
@@ -730,6 +735,8 @@ describe('a cell\'s known stored kind across a removed entry', () => {
                 const observed = (result as unknown as { rejection: { observedBases: Record<string, CsvObservedFileBase> } })
                     .rejection.observedBases['3:0'];
                 cell.store.observe_file_bases(cell.session, new Map([['3:0', observed]]), { read_by_host: true });
+                // Save again: the person's acknowledgement (App's Save does this).
+                cell.store.acknowledge_reported_kinds(cell.session);
                 await cell.publish();
                 expect((await cell.save('after-acknowledging')).success).toBe(true);
             }
@@ -760,7 +767,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             expect(after.meta.sheets[0].sourceRowCount).toBe(before.meta.sheets[0].sourceRowCount);
             distrust_known_file_sides_of_reshaped_sheets(
                 registry, before.meta.sheets, after.meta.sheets, undefined,
-                refresh_may_move_every_sheet(after, before.sourceGeneration),
+                refresh_may_move_every_sheet(after, applied_basis(before)),
             );
         }
 
@@ -1104,6 +1111,12 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             const observed = (next_save as unknown as { rejection: { observedBases: Record<string, CsvObservedFileBase> } })
                 .rejection.observedBases['3:0'];
             cell.store.observe_file_bases(cell.session, new Map([['3:0', observed]]), { read_by_host: true });
+            // Adopting the read records it; only acknowledging settles it.
+            expect(cell.store.get('3:0')!.fileKindUnknown).toBe(true);
+            await cell.publish();
+            expect(await cell.save('unacknowledged')).toMatchObject({ success: false, rejection: { reason: 'baseMismatch' } });
+            cell.store.observe_file_bases(cell.session, new Map([['3:0', observed]]), { read_by_host: true });
+            cell.store.acknowledge_reported_kinds(cell.session);
             expect(cell.store.get('3:0')!.fileKindUnknown).toBeUndefined();
             await cell.publish();
             expect((await cell.save('after-acknowledging')).success).toBe(true);
@@ -1156,6 +1169,99 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         expect(readopted.foreignSave).toBe(true);
         await sibling.__receive({ type: 'snapshotApplied', identity: readopted.identity, disposition: 'applied' });
         sibling.__autoAckSnapshots = true;
+    });
+
+    describe('a header-row snapshot that replaces another program\'s unapplied reload (r26 L2)', () => {
+        it.each([
+            // name, another program's A4 (undefined: none), Save goes through
+            ['A4 re-stored as the text "43"', '43', false],
+            ['A4 re-stored as the text "42"', '42', false],
+            ['control: no other change, only the header row', undefined, true],
+        ] as const)('%s', async (_case, file_value, save_succeeds) => {
+            const viewer = await open_ready();
+            const before_own = latest_snapshot(viewer);
+            const receipt = await save_appended_row(viewer, '42', 'review-l2');
+            await wait_for_observable(() => latest_snapshot(viewer).sourceGeneration !== before_own.sourceGeneration);
+            expect(receipt.appendedRows[0].sourceRow).toBe(3);
+            expect(tail()).toContain(NUMBER_42);
+
+            const header_panel = await open_ready();
+            const applied = latest_snapshot(viewer);
+            let session = 'prior-session';
+            const registry = create_edit_session_registry(() => session);
+            panels.set(registry, viewer);
+            const store = registry.for_sheet(0);
+            store.install({ session_id: session }, { '3:0': { value: '81', base: '42', baseKind: 'n' } });
+            store.remove(session, '3:0');
+            expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+
+            viewer.__autoAckSnapshots = false;
+            const external_xml = file_value === undefined ? undefined : TEXT_42.replace('>42<', `>${file_value}<`);
+            if (external_xml !== undefined) {
+                await rewrite_a4(viewer, NUMBER_42, external_xml);
+                expect(latest_snapshot(viewer).reason).toBe('fileReload');
+            }
+            const pending = latest_snapshot(viewer);
+            const basis = latest_snapshot(header_panel);
+            await header_panel.__receive({
+                type: 'setExcelFirstRowHeader',
+                sheetIndex: 0,
+                sheetName: 'People',
+                enabled: false,
+                requestId: 'review-l2-header',
+                generation: basis.generation,
+                sourceGeneration: basis.sourceGeneration,
+            });
+            await wait_for_observable(() => latest_snapshot(viewer).reason === 'excelHeader');
+            const delivered = latest_snapshot(viewer);
+            expect(delivered.identity.deliveryId).toBeGreaterThan(pending.identity.deliveryId);
+            expect(delivered.foreignSave).toBeUndefined();
+            expect(delivered.meta.sheets[0].sourceRowCount).toBe(applied.meta.sheets[0].sourceRowCount);
+            // The reload's bytes ride on the header snapshot, under its label.
+            expect(delivered.identity.sourceBasis.physicalRevision !== applied.identity.sourceBasis.physicalRevision)
+                .toBe(external_xml !== undefined);
+            deliver_refresh(registry, applied, undefined);
+            expect(store.known_file_side('3:0')).toEqual(external_xml === undefined
+                ? { value: '42', kind: 'n' }
+                : { unknown: true });
+            await viewer.__receive({ type: 'snapshotApplied', identity: delivered.identity, disposition: 'applied' });
+            viewer.__autoAckSnapshots = true;
+            session = await edit_session(viewer, 'review-l2-edit');
+            store.adopt_session(session);
+
+            const shown = file_value ?? '42';
+            let hook: ReturnType<typeof use_editing> | undefined;
+            function Harness() {
+                hook = use_editing(() => shown, delivered.sourceGeneration, session, store, {
+                    syntax: 'markdown',
+                    get_cell: () => ({ raw: shown, formatted: shown, rawType: 'string', bold: false, italic: false }),
+                    next_value_edit_order: () => 2,
+                });
+                return null;
+            }
+            const root = createRoot(document.createElement('div'));
+            onTestFinished(() => act(() => root.unmount()));
+            await act(async () => root.render(React.createElement(Harness)));
+            await act(async () => hook!.commit_edit(3, 0, '81'));
+            expect(store.get('3:0')).toMatchObject({ value: '81', base: shown });
+            expect(store.get('3:0')?.fileKindUnknown).toBe(external_xml === undefined ? undefined : true);
+            const payload = collect_save_payload(store.snapshot());
+            if (payload.status !== 'ready') throw new Error('Save blocked');
+            const result = await save(viewer, session, 'review-l2-final', {
+                edits: payload.edits,
+                dirtyEdits: payload.dirtyEdits,
+            });
+            if (save_succeeds) {
+                expect(result.success, JSON.stringify(result)).toBe(true);
+                expect(tail()).toContain('<c r="A4"><v>81</v></c>');
+            } else {
+                expect(result).toMatchObject({ success: false, rejection: {
+                    reason: 'baseMismatch',
+                    observedBases: { '3:0': { value: shown, kind: 't' } },
+                } });
+                expect(tail()).toContain(external_xml);
+            }
+        });
     });
 
     describe('past the workbook\'s memory of kinds (r26 overflow)', () => {

@@ -905,6 +905,11 @@ const EMPTY_CONFLICTS: readonly PendingStructuralConflict[] = Object.freeze([]);
 const GRID_FOCUS_RESTORE_RETRY_MS = 16;
 const EXTERNAL_CHANGE_FORMATTING_COMPARISON_BUDGET = 1_000_000;
 
+/** `entry` without `fileKindUnknown`, for matching a judged edit (`live_rejected_keys`). */
+function without_kind_unknown(entry: CsvDirtyEntry): CsvDirtyEntry {
+    return entry.fileKindUnknown === true ? copy_dirty_entry(entry, { fileKindUnknown: undefined }) : entry;
+}
+
 function review_value(value: string): string {
     return value === '' ? '(empty)' : value;
 }
@@ -3220,6 +3225,8 @@ export function App(): React.JSX.Element {
         worksheet_id: string | undefined;
         entries: Record<string, CsvDirtyEntry>;
         observed_bases?: Readonly<Record<string, CsvObservedFileBase>>;
+        /** The source generation the window held when the host's read arrived. */
+        source_generation: number;
         removed_keys?: readonly string[];
     } | null>(null);
 
@@ -4609,6 +4616,10 @@ export function App(): React.JSX.Element {
             host_bridge.postMessage({ type: 'showWarning', message: VIEW_GESTURE_WAIT_MESSAGE });
             return undefined;
         }
+        // Pressing Save after a conflict showed a cell's file side is the
+        // person's acknowledgement of a stored type that could not be
+        // trusted: the kind the host read is what the next Save checks.
+        edit_session_registry_ref.current!.acknowledge_reported_kinds();
         const sheets = meta_ref.current?.sheets ?? [];
         const preflight = edit_session_registry_ref.current!
             .collect_dirty_worksheets(sheets);
@@ -5730,6 +5741,9 @@ export function App(): React.JSX.Element {
                     // check below.
                     const pending_basis_physical_revision = snapshot_identity_ref
                         .current?.sourceBasis.physicalRevision;
+                    // The file revision last applied, for whether this one
+                    // brings new bytes (`refresh_may_move_every_sheet`).
+                    const applied_physical_revision = pending_basis_physical_revision;
                     const pending_basis_source_generation = source_generation_ref.current;
                     snapshot_identity_ref.current = snapshot.identity;
                     // Each sheet's predecessor, by worksheet ID when it has one:
@@ -6126,7 +6140,10 @@ export function App(): React.JSX.Element {
                         // moved any sheet's, parked sheets' too.
                         const unproven_bytes = refresh_may_move_every_sheet(
                             snapshot,
-                            source_generation_ref.current,
+                            {
+                                sourceGeneration: source_generation_ref.current,
+                                physicalRevision: applied_physical_revision,
+                            },
                             own_save.deltas,
                         );
                         if (unproven_bytes) {
@@ -13189,6 +13206,7 @@ export function App(): React.JSX.Element {
                         ...(rejection.observedBases !== undefined
                             ? { observed_bases: rejection.observedBases }
                             : {}),
+                        source_generation: source_generation_ref.current,
                         ...(rejection.removedKeys !== undefined
                             ? { removed_keys: rejection.removedKeys }
                             : {}),
@@ -14682,8 +14700,11 @@ export function App(): React.JSX.Element {
                 // value over a new base (genuinely unjudged), base alone misses
                 // a corrected value over the same stale base, and the run sides
                 // catch a formatting-only replacement.
-                const judged = save_rejection.entries[key];
-                if (dirty_entries_equal(live, judged)) return true;
+                // Whether a stored type is still unconfirmed is the
+                // conflict's own state, not a different edit: it changes when
+                // the person acknowledges, or when new bytes distrust it.
+                const judged = without_kind_unknown(save_rejection.entries[key]);
+                if (dirty_entries_equal(without_kind_unknown(live), judged)) return true;
                 const observed = save_rejection.observed_bases?.[key];
                 if (observed === undefined) return false;
                 // A host observation is handed to GridShell on the first render
@@ -14693,7 +14714,7 @@ export function App(): React.JSX.Element {
                 // edit. Anything else is a fresh, unsubmitted edit and expires the
                 // verdict.
                 return dirty_entries_equal(
-                    live,
+                    without_kind_unknown(live),
                     dirty_entry_with_observed_file_base(judged, observed),
                 );
             });
@@ -14711,12 +14732,18 @@ export function App(): React.JSX.Element {
         if (!save_rejection?.observed_bases || live_rejected_keys.length === 0) {
             return undefined;
         }
+        // The host read the file as it was then; a newer generation's cells
+        // are read again by the next Save, never given an older read.
+        if (save_rejection.source_generation !== source_generation_ref.current) return undefined;
         const entries = live_rejected_keys.flatMap((key) => {
             const observed = save_rejection.observed_bases?.[key];
             return observed === undefined ? [] : [[key, observed] as const];
         });
         return entries.length === 0 ? undefined : Object.fromEntries(entries);
-    }, [live_rejected_keys, save_rejection]);
+    // `applied_snapshot_count` moves with every applied snapshot, so the
+    // source generation read above is current.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [live_rejected_keys, save_rejection, applied_snapshot_count]);
 
     // The active worksheet's structural conflict, whose notice counts what
     // each salvage action does to formulas: Discard for either reason, Keep

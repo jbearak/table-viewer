@@ -168,6 +168,8 @@ export interface EditSessionRegistry {
      * renumber or reshape rows or columns, or give a row new content.
      */
     forget_known_file_sides(sheet_index?: number, rows?: ReadonlySet<number>): void;
+    /** `EditSessionStore.acknowledge_reported_kinds` on every live store, for the current session. */
+    acknowledge_reported_kinds(): void;
     /**
      * `EditSessionStore.distrust_known_file_sides` on one worksheet's store,
      * or on every live and parked store, without creating one. For changes
@@ -418,14 +420,16 @@ export function own_save_deltas_for_refresh(
  * Whether a refresh may have moved cells on any sheet, whatever each sheet's
  * shape says: it brings bytes this window did not prove are its own Save's.
  *
- * New bytes (a source generation other than the one last applied) can hold
- * another program's or another panel's change, and a same-shape change (rows
- * reordered, one row deleted and another added) moves cells as surely as a
- * reshaping one. Only this window's own Save, named by `savedRequest` and
- * matched to the receipt it holds (`own_save_deltas_for_refresh`), is proven.
- * A header-row re-adoption carries the bytes already applied; `foreignSave`
- * marks one that does not. The snapshot says nothing about which sheets the
- * bytes changed, so every sheet counts.
+ * New bytes can hold another program's or another panel's change, and a
+ * same-shape change (rows reordered, one row deleted and another added)
+ * moves cells as surely as a reshaping one. Bytes are new when the file's
+ * physical revision differs from the one last applied, whatever the
+ * delivery's reason (a header-row snapshot can replace an unapplied reload
+ * and carry its bytes), or when the source generation does on anything but
+ * a header-row change. Only this window's own Save, named by `savedRequest`
+ * and matched to the receipt it holds (`own_save_deltas_for_refresh`), is
+ * proven; `foreignSave` counts with no new bytes. The snapshot says nothing
+ * about which sheets the bytes changed, so every sheet counts.
  */
 export function refresh_may_move_every_sheet(
     snapshot: {
@@ -433,15 +437,19 @@ export function refresh_may_move_every_sheet(
         readonly reason: string;
         readonly sourceGeneration: number;
         readonly foreignSave?: true;
+        readonly identity?: { readonly sourceBasis?: { readonly physicalRevision: number } };
     },
-    applied_source_generation: number,
+    applied: { readonly sourceGeneration: number; readonly physicalRevision?: number },
     own_save?: ReadonlyMap<string, number>,
 ): boolean {
     if (snapshot.presentation === 'initial') return false;
     if (snapshot.foreignSave === true) return true;
-    return snapshot.sourceGeneration !== applied_source_generation
-        && snapshot.reason !== 'excelHeader'
-        && own_save === undefined;
+    if (own_save !== undefined) return false;
+    const physical = snapshot.identity?.sourceBasis?.physicalRevision;
+    if (physical !== undefined && applied.physicalRevision !== undefined && physical !== applied.physicalRevision) {
+        return true;
+    }
+    return snapshot.sourceGeneration !== applied.sourceGeneration && snapshot.reason !== 'excelHeader';
 }
 
 /**
@@ -1295,6 +1303,9 @@ export function create_edit_session_registry(
             }
             for (const store of stores.values()) store.forget_known_file_sides();
             for (const { store } of parked.values()) store.forget_known_file_sides();
+        },
+        acknowledge_reported_kinds: () => {
+            for (const store of stores.values()) store.acknowledge_reported_kinds(current_session_id());
         },
         distrust_known_file_sides: (sheet_index, options) => {
             if (sheet_index !== undefined) {

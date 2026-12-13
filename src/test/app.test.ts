@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
     CsvDirtyEntry,
+    CsvObservedFileBase,
     CsvSaveOperation,
     ExcelHeaderChange,
     HostMessage,
@@ -24356,6 +24357,8 @@ describe('cursor after a structural save', () => {
 
 describe('known stored kinds at App boundaries', () => {
     const SESSION = 'kind-session';
+    /** One file revision, for an initial snapshot and the refreshes that bring no new bytes. */
+    const SAME_FILE = { sourceBasis: { physicalRevision: 1, projectionRevision: 0 } };
     const RECEIPT_ENTRY = { value: '', base: '42', baseKind: 'n' as const };
     const props = () => grid_shell_mock.latest_props as unknown as GridShellProps;
     const store = () => props().edit_session as EditSessionStore;
@@ -24373,7 +24376,7 @@ describe('known stored kinds at App boundaries', () => {
             csvEditingSupported: true,
             ...(markdown ? { editSyntax: 'markdown' as const } : {}),
         };
-        await dispatch_host_message(initial_snapshot_message(meta, { capabilities }));
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities, identity: SAME_FILE }));
         await request_edit_session();
         await dispatch_host_message({
             type: 'editSessionResult',
@@ -24473,6 +24476,7 @@ describe('known stored kinds at App boundaries', () => {
         await dispatch_host_message(refresh_snapshot_message(meta, {
             reason: 'fileReload',
             sourceGeneration: source_generation,
+            ...(source_generation === 1 ? { identity: SAME_FILE } : {}),
             ...(foreign_save ? { foreignSave: true } : {}),
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [] },
@@ -24608,6 +24612,7 @@ describe('known stored kinds at App boundaries', () => {
         });
         await render_app();
         await dispatch_host_message(initial_snapshot_message(meta, {
+            identity: SAME_FILE,
             capabilities: { csvEditable: true, csvEditingSupported: true },
         }));
         await request_edit_session();
@@ -24641,6 +24646,7 @@ describe('known stored kinds at App boundaries', () => {
         await dispatch_host_message(refresh_snapshot_message(meta, {
             // The host's pending state over the bytes already applied.
             sourceGeneration: 1,
+            identity: SAME_FILE,
             capabilities,
             state: { pendingEdits: [slot('published-local', { '1:0': { value: '81', base: '42' } })] },
         }));
@@ -24653,6 +24659,7 @@ describe('known stored kinds at App boundaries', () => {
         await dispatch_host_message(refresh_snapshot_message(meta, {
             // The host's pending state over the bytes already applied.
             sourceGeneration: 1,
+            identity: SAME_FILE,
             capabilities,
             state: { pendingEdits: [slot('published-local', { '1:0': { value: '81', base: '42' } })] },
         }));
@@ -24681,6 +24688,7 @@ describe('known stored kinds at App boundaries', () => {
         const next = { ...meta, sheets: [{ ...meta.sheets[0], ...shape }] };
         await dispatch_host_message(refresh_snapshot_message(next, {
             sourceGeneration: source_generation,
+            ...(source_generation === 1 ? { identity: SAME_FILE } : {}),
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [{
                 sheetName: 'Sheet1',
@@ -24696,6 +24704,7 @@ describe('known stored kinds at App boundaries', () => {
         await dispatch_host_message(refresh_snapshot_message(meta, {
             // The host's pending state over the bytes already applied.
             sourceGeneration: 1,
+            identity: SAME_FILE,
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [{
                 sheetName: 'Sheet1',
@@ -24774,6 +24783,7 @@ describe('known stored kinds at App boundaries', () => {
         await dispatch_host_message(refresh_snapshot_message(refreshed, {
             // The Undo's own refresh brings no new bytes; the shift does.
             sourceGeneration: shifted ? 2 : 1,
+            ...(shifted ? {} : { identity: SAME_FILE }),
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [{
                 sheetName: 'Sheet1',
@@ -34401,5 +34411,116 @@ describe('App saved presentation', () => {
             operation,
             expect.objectContaining({ revision: 2, ended_revision: 2 }),
         );
+    });
+});
+
+describe('a Save conflict over a stored type that could not be trusted (r26 review)', () => {
+    const key = '0:0';
+    const session = 'test-edit-session';
+    const pending = { value: '81', base: '42', baseKind: 'n' as const, formattingKnown: true as const };
+    const unconfirmed = { ...pending, fileKindUnknown: true as const };
+    const sheet = 'Sheet1';
+    const meta = make_meta([sheet], false);
+    const caps = { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' as const };
+    const props = () => grid_shell_mock.latest_props as unknown as GridShellProps;
+    const store = () => props().edit_session as EditSessionStore;
+    const operation: CsvSaveOperation = {
+        editSessionId: session,
+        saveRequestId: 'review-save',
+        worksheets: [{ sheetIndex: 0, sheetName: sheet, edits: { [key]: '81' }, dirtyEdits: { [key]: unconfirmed } }],
+    };
+
+    async function reach_rejection(observed: CsvObservedFileBase = { value: '42', kind: 'n' }) {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities: caps }));
+        await acquire_editing_session(post_message);
+        await act(async () => { store().commit(session, key, unconfirmed); });
+        await report_grid_editing(true, true, [], { [key]: unconfirmed });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: false,
+            lifecycle: { revision: 12, state: 'failed', operation },
+            rejection: {
+                reason: 'baseMismatch', worksheetOperationIndex: 0, keys: [key],
+                observedBases: { [key]: observed },
+            },
+        });
+        await report_grid_editing(true, true, [], { [key]: unconfirmed });
+        expect(props().host_observed_bases).toEqual({ [key]: observed });
+        expect(container!.querySelector('.external-change-banner')).not.toBeNull();
+    }
+
+    /** What GridShell's effect does with `host_observed_bases`, on the real store. */
+    async function adopt_host_read() {
+        const observed = props().host_observed_bases!;
+        await act(async () => {
+            store().observe_file_bases(session, new Map(Object.entries(observed)), { read_by_host: true });
+        });
+        await report_grid_editing(true, true, [], { [key]: store().get(key)! });
+    }
+
+    it('keeps the notice and its reason after the host read is adopted, until the person saves again', async () => {
+        const { validate_dirty_bases } = await import('../csv-base-validation');
+        await reach_rejection();
+        await adopt_host_read();
+        // Recorded, not confirmed: the conflict stays on screen, with why.
+        expect(store().get(key)).toMatchObject({ baseKind: 'n', fileKindUnknown: true });
+        expect(container!.querySelector('.external-change-banner')).not.toBeNull();
+        await click_button('Review changes');
+        expect(container!.querySelector('.external-change-review')?.textContent)
+            .toContain("can't confirm this cell's stored type");
+        // A Save of the store as it is, unacknowledged, still conflicts.
+        const unacknowledged = Object.fromEntries(store().snapshot());
+        expect(validate_dirty_bases(unacknowledged, 5, () => '42', undefined, undefined, () => 'n'))
+            .toMatchObject({ type: 'conflicts', keys: [key] });
+        // Pressing Save is the acknowledgement: the read kind is what it checks.
+        await act(async () => { props().on_save_request?.(); });
+        const dirty_edits = props().save_operation!.worksheets[0].dirtyEdits;
+        expect(dirty_edits[key]).toEqual(pending);
+        expect(validate_dirty_bases(dirty_edits, 5, () => '42', undefined, undefined, () => 'n'))
+            .toEqual({ type: 'valid' });
+        expect(validate_dirty_bases(dirty_edits, 5, () => '42', undefined, undefined, () => 't'))
+            .toMatchObject({ type: 'conflicts', keys: [key] });
+    });
+
+    it('does not give a new file generation the previous generation’s host read', async () => {
+        await reach_rejection();
+        await adopt_host_read();
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            sourceGeneration: 2,
+            reason: 'fileReload',
+            capabilities: { ...caps, csvEditSessionId: session },
+            state: { pendingEdits: sheet_edits({ [key]: pending }) },
+        }));
+        expect(store().get(key)).toEqual(unconfirmed);
+        await report_grid_editing(true, true, [], { [key]: store().get(key)! });
+        expect(props().host_observed_bases).toBeUndefined();
+        // Nothing reported for the new bytes, so Save does not settle it.
+        await act(async () => { props().on_save_request?.(); });
+        expect(props().save_operation!.worksheets[0].dirtyEdits[key]).toEqual(unconfirmed);
+    });
+
+    it.each([
+        ['a reload', 'fileReload', 2, true],
+        ['a header-row snapshot carrying a reload’s bytes', 'excelHeader', 2, true],
+        ['control: a header-row change alone', 'excelHeader', 1, false],
+    ] as const)('distrusts a pending entry’s kind after %s by the file revision', async (_name, reason, physical, unknown) => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: caps,
+            identity: { sourceBasis: { physicalRevision: 1, projectionRevision: 0 } },
+        }));
+        await acquire_editing_session(post_message);
+        await act(async () => { store().commit(session, key, pending); });
+        await report_grid_editing(true, true, [], { [key]: pending });
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            generation: 3,
+            sourceGeneration: 3,
+            reason,
+            identity: { sourceBasis: { physicalRevision: physical, projectionRevision: reason === 'excelHeader' ? 1 : 0 } },
+            capabilities: { ...caps, csvEditSessionId: session },
+            state: { pendingEdits: sheet_edits({ [key]: pending }) },
+        }));
+        expect(store().get(key)).toEqual(unknown ? unconfirmed : pending);
     });
 });

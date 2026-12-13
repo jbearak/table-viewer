@@ -1322,19 +1322,31 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
     });
 
-    it('settles only on the host\'s read of the file side with its kind', () => {
+    it('records the host\'s read with its kind, and settles only when the person acknowledges it', () => {
         const store = create_edit_session_store({ session_id: 's' }, {
             '3:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+            '4:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
         });
         // The renderer's own observation derives a kind from the base.
         store.observe_file_bases('s', new Map([['3:0', { value: '42', kind: 'n' as const }]]));
         expect(store.get('3:0')!.fileKindUnknown).toBe(true);
-        // The host's read without a kind settles nothing.
+        // The host's read without a kind reports nothing to acknowledge.
         store.observe_file_bases('s', new Map([['3:0', { value: '42' }]]), { read_by_host: true });
+        store.acknowledge_reported_kinds('s');
         expect(store.get('3:0')!.fileKindUnknown).toBe(true);
-        store.observe_file_bases('s', new Map([['3:0', { value: '42', kind: 't' as const }]]), { read_by_host: true });
+        // With a kind: recorded at adoption, still unconfirmed there.
+        store.observe_file_bases('s', new Map([
+            ['3:0', { value: '42', kind: 't' as const }],
+            ['4:0', { value: '42', kind: 'n' as const }],
+        ]), { read_by_host: true });
+        expect(store.get('3:0')).toMatchObject({ observedBase: { value: '42', kind: 't' }, fileKindUnknown: true });
+        expect(store.get('4:0')).toMatchObject({ baseKind: 'n', fileKindUnknown: true });
+        // An entry changed since is a new edit, not the one acknowledged.
+        store.commit('s', '4:0', { value: '82', base: '42', baseKind: 'n' });
+        store.acknowledge_reported_kinds('s');
         expect(store.get('3:0')).toMatchObject({ observedBase: { value: '42', kind: 't' } });
         expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
+        expect(store.get('4:0')!.fileKindUnknown).toBe(true);
     });
 
     it('is kept when the host\'s map brings a different entry for the cell', () => {

@@ -1424,17 +1424,24 @@ describe('which sheets a refresh may have moved', () => {
 });
 
 describe('refresh_may_move_every_sheet', () => {
-    const refresh = { presentation: 'refresh' as const, reason: 'fileReload', sourceGeneration: 5 };
-    it('holds for new bytes this window did not prove its own, whatever their shape', () => {
-        expect(refresh_may_move_every_sheet(refresh, 4)).toBe(true);
+    const refresh = {
+        presentation: 'refresh' as const, reason: 'fileReload', sourceGeneration: 5,
+        identity: { sourceBasis: { physicalRevision: 2 } },
+    };
+    const applied = (sourceGeneration: number, physicalRevision = 2) => ({ sourceGeneration, physicalRevision });
+    it('holds for new bytes this window did not prove its own, whatever their shape or label', () => {
+        expect(refresh_may_move_every_sheet(refresh, applied(4))).toBe(true);
         // This window's own Save, named and matched to its receipt.
-        expect(refresh_may_move_every_sheet(refresh, 4, new Map([['id:p', 1]]))).toBe(false);
+        expect(refresh_may_move_every_sheet(refresh, applied(4, 1), new Map([['id:p', 1]]))).toBe(false);
         // No new bytes: a state or projection delivery.
-        expect(refresh_may_move_every_sheet(refresh, 5)).toBe(false);
-        expect(refresh_may_move_every_sheet({ ...refresh, reason: 'excelHeader' }, 4)).toBe(false);
+        expect(refresh_may_move_every_sheet(refresh, applied(5))).toBe(false);
+        expect(refresh_may_move_every_sheet({ ...refresh, reason: 'excelHeader' }, applied(4))).toBe(false);
+        // A header-row snapshot that replaced an unapplied reload carries its bytes.
+        expect(refresh_may_move_every_sheet({ ...refresh, reason: 'excelHeader' }, applied(4, 1))).toBe(true);
+        expect(refresh_may_move_every_sheet(refresh, applied(5, 1))).toBe(true);
         // Another panel's Save, even with no new source generation.
-        expect(refresh_may_move_every_sheet({ ...refresh, foreignSave: true }, 5)).toBe(true);
-        expect(refresh_may_move_every_sheet({ ...refresh, presentation: 'initial' }, 4)).toBe(false);
+        expect(refresh_may_move_every_sheet({ ...refresh, foreignSave: true }, applied(5))).toBe(true);
+        expect(refresh_may_move_every_sheet({ ...refresh, presentation: 'initial' }, applied(4, 1))).toBe(false);
     });
 });
 
