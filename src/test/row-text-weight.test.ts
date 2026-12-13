@@ -3,6 +3,8 @@ import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { MAX_ROW_TEXT_BYTES, RowTextWeights, rendered_cell_weight } from '../data-source/row-text-weight';
 import { ViewerPanelCore } from '../panel-core';
+import { snapshot_meta } from '../viewer-snapshot';
+import { build_csv_source } from '../viewer-controller';
 import { RowLoader } from '../webview/row-loader';
 
 function letters(column: number): string {
@@ -57,7 +59,8 @@ describe('row text weight', () => {
         const posted: any[] = [];
         const core = new ViewerPanelCore({ webview: { postMessage: async (m: unknown) => { posted.push(m); return true; } } } as any, source);
         try {
-            expect(source.meta().sheets[0].estimatedRowBytes).toBeGreaterThan(MAX_ROW_TEXT_BYTES);
+            // Withheld rows still get one-row pages, without a budget of their own size.
+            expect(source.meta().sheets[0].estimatedRowBytes).toBe(8 * 1024 * 1024 + 1);
             expect((source as { warnings?: string[] }).warnings).toContain(
                 'Sheet "S": rows 1, 2 hold too much text to show and are shown empty.',
             );
@@ -96,12 +99,35 @@ describe('row text weight', () => {
         }
         const long = await build_source_from_buffer(shared(3, 2, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
         try {
+            // The source keeps full names for Compare and append checks;
+            // the snapshot the webview gets carries them cut.
             const sheet = long.meta().sheets[0];
-            expect(sheet.columnNames?.[0]).toHaveLength(1_024);
-            expect(sheet.columnHeaderEditTexts?.[0]).toHaveLength(1_024);
+            expect(sheet.columnNames?.[0]).toHaveLength(40_000);
+            const sent = snapshot_meta(long.meta()).sheets[0];
+            expect(sent.columnNames?.[0]).toHaveLength(1_024);
+            expect(sent.columnHeaderEditTexts?.[0]).toHaveLength(1_024);
         } finally {
             long.close();
         }
+    });
+
+    it('sends a heavy last row of a sheet asked for as a page, and gives a withheld row a one-row page, not its own budget', async () => {
+        const field = 'c'.repeat(30_000);
+        const csv = Buffer.from(`h\n${Array.from({ length: 800 }, () => field).join(',')}\n`, 'utf8');
+        const source = await build_csv_source(csv, 'wide.csv');
+        const posted: any[] = [];
+        const core = new ViewerPanelCore({ webview: { postMessage: async (m: unknown) => { posted.push(m); return true; } } } as any, source);
+        try {
+            await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 100, requestId: 'r', generation: (core as any)._generation } as any);
+            expect(posted.find((m) => m.type === 'rowData').rows).toHaveLength(1);
+        } finally {
+            source.close();
+        }
+        const weights = new RowTextWeights(3);
+        for (let column = 0; column < 256; column++) weights.add(0, { raw: 'w'.repeat(100_000), formatted: '', bold: false, italic: false });
+        weights.add(1, { raw: 'small', formatted: 'small', bold: false, italic: false });
+        expect(weights.withheld()).toEqual([0]);
+        expect(weights.finish(100)).toBe(8 * 1024 * 1024 + 1);
     });
 
     it('withholds a row made heavy by runs or links rather than by its text', () => {

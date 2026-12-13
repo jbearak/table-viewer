@@ -14,11 +14,12 @@ export const GRID_PAGE_ROWS = 100;
 /** The bytes one grid page should carry at most (see webview/row-loader.ts). */
 export const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
 
-/** A one-row window heavier than this is not posted: one row is the
- * smallest page. Rows within Excel's limits stay well below it: 256 columns
- * of 32,767 characters, raw and formatted, weigh about 33.5 MiB, about
- * 50 MiB with a rich-text run each. */
-export const MAX_ROW_TEXT_BYTES = 64 * 1024 * 1024;
+/** A row heavier than this is not posted when the grid asks for it alone
+ * (a one-row page, which only a heavy sheet gets). A row at Excel's limits
+ * (256 columns of 32,767 characters, raw and formatted) weighs about
+ * 33.5 MiB; with about thirty such rows on screen the renderer stays near
+ * 1.7 GB. */
+export const MAX_ROW_TEXT_BYTES = 40 * 1024 * 1024;
 
 /** Object overhead charged per cell and per rich-text run, generous enough
  * to cover what structured cloning adds around nested objects. */
@@ -95,7 +96,10 @@ export class RowTextWeights {
     finish(page_rows: number): number | undefined {
         // The `page_rows` heaviest rows, kept in a min-heap.
         const heap: number[] = [];
-        for (const weight of this.weights) {
+        for (const stored of this.weights) {
+            // A withheld row is asked for alone and never sent: it needs
+            // one-row pages, not a cache and copy budget of its own size.
+            const weight = stored > MAX_ROW_TEXT_BYTES ? MAX_SOURCE_BYTES_PER_PAGE + 1 : stored;
             if (heap.length < page_rows) {
                 let i = heap.push(weight) - 1;
                 while (i > 0 && heap[(i - 1) >> 1] > heap[i]) {

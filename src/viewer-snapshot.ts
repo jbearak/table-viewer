@@ -496,7 +496,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
         sourceGeneration: input.core.sourceGeneration,
         presentation: input.presentation,
         reason: input.reason,
-        meta: input.core.meta,
+        meta: snapshot_meta(input.core.meta),
         hiddenEditedCellKeys: input.core.hiddenEditedCellKeys,
         mappingGenerations: input.core.mappingGenerations,
         ...(input.core.transformCommits === undefined
@@ -657,4 +657,33 @@ export function normalize_workbook_snapshot_state(
         columnVisibility: column_visibility,
         cellHighlights: cell_highlights,
     };
+}
+
+/** Header texts travel in every snapshot, so a long one is cut for the
+ * webview: as a name it is still recognisable, and a rename based on a cut
+ * text fails the base check on Save rather than changing anything. The
+ * host keeps the full names for Compare and append checks. */
+const MAX_SNAPSHOT_HEADER_CHARACTERS = 1_024;
+
+function cut_header_texts(texts: string[] | undefined): string[] | undefined {
+    if (texts === undefined || !texts.some((text) => text.length > MAX_SNAPSHOT_HEADER_CHARACTERS)) return texts;
+    return texts.map((text) => (
+        text.length > MAX_SNAPSHOT_HEADER_CHARACTERS ? text.slice(0, MAX_SNAPSHOT_HEADER_CHARACTERS) : text
+    ));
+}
+
+export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
+    let changed = false;
+    const sheets = meta.sheets.map((sheet) => {
+        const names = cut_header_texts(sheet.columnNames);
+        const edit_texts = cut_header_texts(sheet.columnHeaderEditTexts);
+        if (names === sheet.columnNames && edit_texts === sheet.columnHeaderEditTexts) return sheet;
+        changed = true;
+        return {
+            ...sheet,
+            ...(names === undefined ? {} : { columnNames: names }),
+            ...(edit_texts === undefined ? {} : { columnHeaderEditTexts: edit_texts }),
+        };
+    });
+    return changed ? { ...meta, sheets } : meta;
 }

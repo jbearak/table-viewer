@@ -2255,8 +2255,10 @@ export class ViewerPanelCore {
                 window = { startRow: start_row, rows: [], sourceRows: [] };
             }
             const weight = this.row_window_weight(window);
-            if (window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
-                // One row is the smallest page; a row this heavy is not sent.
+            if (msg.count === 1 && window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
+                // A one-row page is the smallest the grid asks for; a row
+                // this heavy is not sent. A short window at the end of a
+                // sheet is a different request and is sent as it is.
                 window = { startRow: window.startRow, rows: [], sourceRows: [] };
             } else {
                 this.cache.set(key, { window, ...weight });
