@@ -306,6 +306,14 @@ export interface WorkbookSnapshot {
     readonly sourceGeneration: number;
     readonly presentation: 'initial' | 'refresh';
     readonly reason: WorkbookSnapshotReason;
+    /**
+     * The source this delivery shows is byte for byte what this panel's last
+     * Save wrote: nothing another program wrote was absorbed with it. Unlike
+     * `reason: 'save'`, it holds when the Save changed the row count (an
+     * appended row), so the renderer can tell its own Save's reshaping, which
+     * the Save's receipt describes, from anyone else's.
+     */
+    readonly savedBytes?: true;
     readonly meta: WorkbookMeta;
     /**
      * Which durable pending-edit cells the host's installed view of each sheet does
@@ -441,6 +449,8 @@ interface BuildWorkbookSnapshotCommonInput<Meta extends WorkbookMeta> {
     readonly core: WorkbookSnapshotCoreMaterial<Meta>;
     readonly presentation: WorkbookSnapshot['presentation'];
     readonly reason: WorkbookSnapshotReason;
+    /** See `WorkbookSnapshot.savedBytes`. */
+    readonly savedBytes?: true;
     readonly configuration: WorkbookSnapshotConfiguration;
     readonly capabilities: WorkbookSnapshotCapabilities;
     readonly diagnostics: WorkbookSnapshotDiagnostics;
@@ -504,6 +514,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
         sourceGeneration: input.core.sourceGeneration,
         presentation: input.presentation,
         reason: input.reason,
+        ...(input.savedBytes === true ? { savedBytes: true as const } : {}),
         meta: snapshot_meta(input.core.meta),
         hiddenEditedCellKeys: input.core.hiddenEditedCellKeys,
         mappingGenerations: input.core.mappingGenerations,

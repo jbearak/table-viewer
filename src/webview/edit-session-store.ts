@@ -191,6 +191,21 @@ export interface EditSessionStore {
      * base's, so it could pass a real change or refuse an unchanged file.
      */
     forget_known_file_sides(rows?: ReadonlySet<number>): void;
+    /**
+     * `entry`, about to be stored at `key` from the host's state, keeping the
+     * stored kind this store knows there: the cell's `known_file_side` when
+     * it has no entry, or the kind its current entry knows when `entry` is
+     * exactly that entry without it (the host's copy from before this store
+     * published it). Otherwise `entry` itself.
+     */
+    entry_keeping_known_kind<E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry;
+    /**
+     * For a refresh that may have moved this sheet's cells: forget every
+     * `known_file_side`, and until the returned resume, remember nothing and
+     * carry no kind over (a removed or arriving entry's row:col may name
+     * another cell now). Resume forgets again whatever is left.
+     */
+    suspend_known_file_sides(): () => void;
     /** Forget the `known_file_side` of each key: cells a Save just wrote. */
     forget_known_file_sides_at(keys: Iterable<string>): void;
     /** Install a worksheet-envelope admission check for local write gestures. */
@@ -434,8 +449,7 @@ export function with_known_file_kinds<T extends { readonly cells: CsvDirtyMap }>
 ): T {
     let cells: Record<string, CsvDirtyEntry> | undefined;
     for (const [key, entry] of Object.entries(changes.cells)) {
-        if (store.get(key) !== undefined || (entry as DirtyEntry).base_pending === true) continue;
-        const kept = dirty_entry_with_known_file_kind(entry, store.known_file_side(key));
+        const kept = store.entry_keeping_known_kind(key, entry);
         if (kept === entry) continue;
         cells ??= { ...changes.cells };
         cells[key] = kept;
@@ -472,8 +486,11 @@ export function create_edit_session_store(
     reset_entry_orders(state.entries);
     // See `known_file_side`. Few: only an entry that knew a kind leaves one.
     const known_file_sides = new Map<string, CsvObservedFileBase>();
+    // While a refresh may have moved this sheet's cells (`suspend_known_file_sides`),
+    // nothing is remembered and no kind carries over.
+    let suspended = 0;
     const remember_removed = (key: string, removed: DirtyEntry | undefined): void => {
-        if (removed === undefined || removed.base_pending) return;
+        if (suspended > 0 || removed === undefined || removed.base_pending) return;
         const side = dirty_entry_observed_base(removed);
         if (side.kind === undefined) return;
         // Text and kind are all a consumer reads (`dirty_entry_with_known_file_kind`).
@@ -485,18 +502,22 @@ export function create_edit_session_store(
     // less a kind it knows for the same file text (the host's copy from
     // before this store published it) keeps that kind. Before ranking, so a
     // rebuilt entry is the one ranked.
+    const entry_keeping_known_kind = <E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry => {
+        if (suspended > 0 || (entry as DirtyEntry).base_pending === true) return entry;
+        const current = state.entries.get(key);
+        const known = current === undefined
+            ? known_file_sides.get(key)
+            : current.base_pending ? undefined : dirty_entry_observed_base(current);
+        if (known?.kind === undefined) return entry;
+        const kept = dirty_entry_with_known_file_kind(entry, known);
+        if (kept === entry) return entry;
+        if (current !== undefined && !dirty_entries_equal(kept, current)) return entry;
+        return kept;
+    };
     const with_known_kinds = (entries: Map<string, DirtyEntry>): void => {
         for (const [key, entry] of entries) {
-            if (entry.base_pending) continue;
-            const current = state.entries.get(key);
-            const known = current === undefined
-                ? known_file_sides.get(key)
-                : current.base_pending ? undefined : dirty_entry_observed_base(current);
-            if (known?.kind === undefined) continue;
-            const kept = dirty_entry_with_known_file_kind(entry, known);
-            if (kept === entry) continue;
-            if (current !== undefined && !dirty_entries_equal(kept, current)) continue;
-            entries.set(key, kept);
+            const kept = entry_keeping_known_kind(key, entry);
+            if (kept !== entry) entries.set(key, kept);
         }
     };
     // For a whole map from elsewhere (install, reconcile, replace): walks the
@@ -652,7 +673,19 @@ export function create_edit_session_store(
         insertion_order: (key: string) => dirty_entry_insertion_order(state.entries.get(key)),
         size: () => state.entries.size,
         has_pending_base: () => state.pending_base,
-        known_file_side: (key) => (state.entries.has(key) ? undefined : known_file_sides.get(key)),
+        known_file_side: (key) => (suspended > 0 || state.entries.has(key) ? undefined : known_file_sides.get(key)),
+        entry_keeping_known_kind,
+        suspend_known_file_sides: () => {
+            known_file_sides.clear();
+            suspended += 1;
+            let resumed = false;
+            return () => {
+                if (resumed) return;
+                resumed = true;
+                suspended -= 1;
+                known_file_sides.clear();
+            };
+        },
         forget_known_file_sides_at: (keys) => {
             for (const key of keys) known_file_sides.delete(key);
         },

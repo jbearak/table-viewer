@@ -23,6 +23,7 @@ import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
     forget_known_file_sides_of_reshaped_sheets,
+    receipt_row_deltas,
     type EditSessionRegistry,
     type WorksheetSourceShape,
 } from '../webview/edit-session-registry';
@@ -81,6 +82,8 @@ function latest_snapshot(panel: Panel) {
     return (message as { snapshot: {
         identity: unknown;
         sourceGeneration: number;
+        reason: string;
+        savedBytes?: true;
         meta: { sheets: WorksheetSourceShape[] };
     } }).snapshot;
 }
@@ -158,8 +161,8 @@ describe('a cell\'s known stored kind across a removed entry', () => {
     }
 
     /** Append a row to People with `value` in A4 and save it, returning the receipt's row. */
-    async function save_appended_row(panel: Panel, value: string, prefix: string) {
-        const session = await edit_session(panel, `${prefix}-append-edit`);
+    async function save_appended_row(panel: Panel, value: string, prefix: string, held?: string) {
+        const session = held ?? await edit_session(panel, `${prefix}-append-edit`);
         const before = panel.__messages.length;
         await panel.__receive({
             type: 'requestAppendRows',
@@ -212,6 +215,43 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         }
     }
 
+    /**
+     * App's shape rule on the refresh after this window's own Save: a sheet
+     * whose row change the Save's receipt exactly explains, on exactly the
+     * Save's bytes (`savedBytes`), keeps its known kinds.
+     */
+    function own_save_refresh(
+        registry: EditSessionRegistry,
+        opened: ReturnType<typeof latest_snapshot>,
+        receipt: Awaited<ReturnType<typeof save_appended_row>>,
+    ): ReturnType<typeof latest_snapshot> {
+        const refreshed = latest_snapshot(panel_of(registry));
+        forget_known_file_sides_of_reshaped_sheets(
+            registry,
+            opened.meta.sheets,
+            refreshed.meta.sheets,
+            refreshed.savedBytes === true ? receipt_row_deltas(opened.meta.sheets, receipt) : undefined,
+        );
+        return refreshed;
+    }
+    const panels = new WeakMap<EditSessionRegistry, Panel>();
+    const panel_of = (registry: EditSessionRegistry): Panel => panels.get(registry)!;
+
+    /** Another program re-saves the sheet: `from` becomes `to` wherever it is. */
+    async function rewrite_sheet(panel: Panel, from: string, to: string, registry?: EditSessionRegistry): Promise<void> {
+        const zip = ZipPackage.open(bytes);
+        const sheet = Buffer.from(zip.read(SHEET_PART)!).toString('utf8');
+        expect(sheet).toContain(from);
+        zip.replace(SHEET_PART, Buffer.from(sheet.replace(from, to), 'utf8'));
+        const before = latest_snapshot(panel);
+        bytes = zip.write();
+        await vscode_mock.__getActiveWatchers()[0].__fireChange();
+        await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before.sourceGeneration);
+        if (registry !== undefined) {
+            forget_known_file_sides_of_reshaped_sheets(registry, before.meta.sheets, latest_snapshot(panel).meta.sheets);
+        }
+    }
+
     /** Another program re-saves A4: `from` becomes `to`. */
     async function rewrite_a4(panel: Panel, from: string, to: string, registry?: EditSessionRegistry): Promise<void> {
         await rewrite_last_row(panel, (row) => {
@@ -243,6 +283,8 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         reload(): Promise<void>;
         /** Discard every edit as App does, ending the session (Undo acquires another). */
         discard(): Promise<void>;
+        /** A successful Save ended the session: the next replay acquires another. */
+        saved(): void;
     }
 
     /**
@@ -262,11 +304,11 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         const assignment = receipt.appendedRows[0];
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened.sourceGeneration);
         if (previous !== undefined) {
-            // What App does with the Save's answer. The refresh after it is
-            // this window's own Save, which App's shape rule leaves alone.
+            // What App does with the Save's answer and the refresh after it.
             if (previous.receipt) {
                 forget_known_file_sides_of_receipt_rows(previous.session.registry, opened.meta.sheets, receipt);
             }
+            own_save_refresh(previous.session.registry, opened, receipt);
         }
         await before_undo?.(panel);
 
@@ -295,6 +337,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         let session = await edit_session(panel, `${prefix}-undo-typing`);
         let held = true;
         const registry = previous?.session.registry ?? create_edit_session_registry(() => session);
+        panels.set(registry, panel);
         const store = registry.for_sheet(0);
         if (previous !== undefined) store.install({ session_id: session }, {});
         let ids = 0;
@@ -412,6 +455,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
                 reload_token += 1;
                 await act(async () => root.render(React.createElement(Harness)));
             },
+            saved: () => { held = false; },
             discard: async () => {
                 const outcome = run_discard_transaction({
                     registry,
@@ -677,6 +721,39 @@ describe('a cell\'s known stored kind across a removed entry', () => {
                 rejection: { reason: 'baseMismatch', keys: ['3:0'], observedBases: { '3:0': { value: '42', kind: 't' } } },
             });
             expect(tail()).toContain(TEXT_42);
+        });
+    });
+    describe('this window\'s own append Save below a known kind (Sol r2 S1)', () => {
+        it('keeps the kind, so Save refuses when another program stores the number again', async () => {
+            const cell = await undo_saved_typing((panel) => rewrite_a4(panel, '><v>42</v></c>', ' t="inlineStr"><is><t>42</t></is></c>'));
+            await acknowledge_text_kind(cell);
+            await cell.type('81');
+            await cell.type('42');
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+            // Append a row below A4 and Save it, as App does with the answer
+            // and with the host's refresh after it.
+            const opened = latest_snapshot(cell.panel);
+            const receipt = await save_appended_row(cell.panel, '7', 'below', cell.session);
+            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== opened.sourceGeneration);
+            cell.saved();
+            forget_known_file_sides_of_receipt_rows(cell.registry, opened.meta.sheets, receipt);
+            const refreshed = own_save_refresh(cell.registry, opened, receipt);
+            // The host's real labels: a reload, of exactly the Save's bytes.
+            expect(refreshed.reason).toBe('fileReload');
+            expect(refreshed.savedBytes).toBe(true);
+            expect(refreshed.meta.sheets[0].sourceRowCount).toBe(opened.meta.sheets[0].sourceRowCount + 1);
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+            await rewrite_sheet(cell.panel, TEXT_42, NUMBER_42, cell.registry);
+            await cell.reload();
+            // Undo of the revert brings 81 back over the acknowledged text.
+            await cell.replay('undo');
+            const result = await cell.save('after-own-append');
+            expect(result).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', keys: ['3:0'], observedBases: { '3:0': { value: '42', kind: 'n' } } },
+            });
+            const sheet = Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8');
+            expect(sheet).toContain(NUMBER_42);
         });
     });
 });

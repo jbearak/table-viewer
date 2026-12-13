@@ -9764,6 +9764,8 @@ export function attach_viewer(
         reason: 'ready' | 'fileReload' | 'recovery' | 'save' = 'fileReload',
         projected_state?: FileStateSnapshot,
         refresh_event?: FileRefreshEvent,
+        /** The candidate is exactly this panel's last Save's bytes (`WorkbookSnapshot.savedBytes`). */
+        saved_bytes = false,
     ): DataSource | undefined {
         // A durable commit can finish after a newer panel-local load starts. Keep
         // ownership with the candidate unless this exact load is still current at
@@ -9875,6 +9877,7 @@ export function attach_viewer(
                         diagnostics: material.diagnostics,
                         warnings: Object.freeze([...(next.warnings ?? [])]),
                         reason,
+                        ...(saved_bytes ? { savedBytes: true as const } : {}),
                         project: () => ({
                             configuration: {
                                 defaultTabOrientation: host.config.default_tab_orientation(),
@@ -10776,8 +10779,9 @@ export function attach_viewer(
                         const saved_digest = request.refreshEvent?.reason === 'postSave'
                             ? request.refreshEvent.savedDigest
                             : unadopted_saved_digest;
-                        const adoption_reason = saved_digest !== undefined
-                            && saved_digest === candidate.observation.digest
+                        const saved_bytes = saved_digest !== undefined
+                            && saved_digest === candidate.observation.digest;
+                        const adoption_reason = saved_bytes
                             && source_row_projections_match(source, candidate.borrow())
                             ? 'save'
                             : reason;
@@ -10788,6 +10792,7 @@ export function attach_viewer(
                             adoption_reason,
                             editing_supported ? await read_file_state() : undefined,
                             request.refreshEvent,
+                            saved_bytes,
                         );
                         if (!load_is_current(request.seq, request.refreshEvent)) {
                             return inactive_refresh_result();

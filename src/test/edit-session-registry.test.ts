@@ -3,6 +3,8 @@ import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
     forget_known_file_sides_of_reshaped_sheets,
+    receipt_row_deltas,
+    sheets_whose_cells_may_have_moved,
 } from '../webview/edit-session-registry';
 import { worksheet_identity_key } from '../types';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES, type PendingStructuralChanges } from '../pending-changes';
@@ -1322,5 +1324,46 @@ describe('edit session registry: known stored kinds across reshaping', () => {
             removedSourceRows: [{ sheetIndex: 0, sheetName: 'People', sourceRows: [5] }],
         });
         expect(store.known_file_side('5:1')).toBeUndefined();
+    });
+});
+
+describe('which sheets a refresh may have moved', () => {
+    const people = { name: 'People', worksheetId: 'p', sourceRowCount: 6, columnCount: 2 };
+
+    it('exempts exactly this window\'s own Save on its own bytes, and nothing else', () => {
+        const own = receipt_row_deltas([people], {
+            appendedRows: [
+                { sheetIndex: 0, sheetName: 'People', worksheetId: 'p', pendingRowId: 'a', sourceRow: 6, savedFingerprint: 'x' },
+                { sheetIndex: 0, sheetName: 'People', worksheetId: 'p', pendingRowId: 'b', sourceRow: 7, savedFingerprint: 'x' },
+            ],
+            removedSourceRows: [{ sheetIndex: 0, sheetName: 'People', worksheetId: 'p', sourceRows: [5] }],
+        });
+        expect(own.get('id:p')).toBe(1);
+        const grown = { ...people, sourceRowCount: 7 };
+        expect(sheets_whose_cells_may_have_moved([people], [grown], own)).toEqual([]);
+        expect(sheets_whose_cells_may_have_moved([people], [grown])).toEqual([0]);
+        expect(sheets_whose_cells_may_have_moved([people], [{ ...people, sourceRowCount: 8 }], own)).toEqual([0]);
+        expect(sheets_whose_cells_may_have_moved([people], [{ ...grown, columnCount: 3 }], own)).toEqual([0]);
+        expect(sheets_whose_cells_may_have_moved([people], [people])).toEqual([]);
+        expect(sheets_whose_cells_may_have_moved([people], [{ ...people, worksheetId: 'q' }])).toEqual([0]);
+    });
+
+    it('suspends a store: nothing remembered or carried until resume, which forgets again', () => {
+        const registry = create_edit_session_registry(() => 'session');
+        const store = registry.for_sheet(0);
+        const kind = { value: '', base: '42', baseKind: 'n' as const };
+        store.install({ session_id: 'session' }, { '3:0': kind, '4:0': kind });
+        store.remove('session', '3:0');
+        const resume = registry.suspend_known_file_sides(0)!;
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        store.reconcile({ session_id: 'session' }, { '3:0': { value: '81', base: '42' } });
+        expect(store.get('3:0')!.baseKind).toBeUndefined();
+        resume();
+        expect(store.known_file_side('4:0')).toBeUndefined();
+        expect(registry.suspend_known_file_sides(1)).toBeUndefined();
+        store.remove('session', '3:0');
+        store.install({ session_id: 'session' }, { '5:0': kind });
+        store.remove('session', '5:0');
+        expect(store.known_file_side('5:0')).toEqual({ value: '42', kind: 'n' });
     });
 });

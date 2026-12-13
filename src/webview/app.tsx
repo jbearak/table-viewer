@@ -254,7 +254,8 @@ import {
 import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
-    forget_known_file_sides_of_reshaped_sheets,
+    receipt_row_deltas,
+    sheets_whose_cells_may_have_moved,
     type EditSessionRegistry,
 } from './edit-session-registry';
 import { with_known_file_kinds, type DirtyEntry, type StoreWrite } from './edit-session-store';
@@ -3397,6 +3398,8 @@ export function App(): React.JSX.Element {
         INITIAL_CSV_SAVE_PROJECTION,
     );
     const processed_save_receipts_ref = useRef(new Set<string>());
+    /** The last Save receipt's `receipt_row_deltas`, for its refresh (`savedBytes`). */
+    const own_save_row_deltas_ref = useRef<ReadonlyMap<string, number> | undefined>(undefined);
     const meta_ref = useRef<WorkbookMeta | null>(null);
     /** The highest Save revision whose refresh ended without adopting a file. */
     const saved_refresh_ended_revision_ref = useRef(0);
@@ -5018,6 +5021,7 @@ export function App(): React.JSX.Element {
         });
         // Before history takes the receipt's kinds for those rows.
         forget_known_file_sides_of_receipt_rows(edit_session_registry_ref.current!, sheets, receipt);
+        own_save_row_deltas_ref.current = receipt_row_deltas(sheets, receipt);
         history_store_ref.current!.rekey_saved_rows(saved_history_rows);
         const committed_removals = receipt.removedSourceRows.flatMap((removed) => {
             const sheet_index = worksheet_target_index(sheets, removed);
@@ -5928,6 +5932,9 @@ export function App(): React.JSX.Element {
                     };
                     let locally_retained_sheet_indices: ReadonlySet<number> = new Set();
                     let locally_retained_structural_sheet_indices: ReadonlySet<number> = new Set();
+                    // Stores whose known stored kinds are suspended until this
+                    // refresh's stores have all moved (see below).
+                    const known_kind_resumes: (() => void)[] = [];
                     if (snapshot.presentation === 'initial') {
                         // These requests belong to the document that is leaving.
                         // Resolve every caller before clearing the maps so no
@@ -6053,17 +6060,20 @@ export function App(): React.JSX.Element {
                             reconciliation.locallyRetainedIndices;
                         locally_retained_structural_sheet_indices =
                             reconciliation.locallyRetainedStructuralIndices;
-                        // A sheet whose source changed shape may have
-                        // renumbered the cells its known stored kinds name.
-                        // Not this window's own Save: its receipt says which
-                        // rows it gave new content, and a structural or
-                        // cut Save forgets every sheet's.
-                        if (snapshot.reason !== 'save') {
-                            forget_known_file_sides_of_reshaped_sheets(
-                                edit_session_registry_ref.current!,
-                                previous_sheets,
-                                next_sheets,
-                            );
+                        // A sheet whose cells this refresh may have moved (its
+                        // shape changed, and not exactly as this window's own
+                        // Save explains) forgets its known stored kinds, and
+                        // neither remembers the entries this refresh removes
+                        // nor carries a kind onto those it brings, through
+                        // the merge and the reconciles below: their row:col
+                        // may name other cells now.
+                        for (const index of sheets_whose_cells_may_have_moved(
+                            previous_sheets,
+                            next_sheets,
+                            snapshot.savedBytes === true ? own_save_row_deltas_ref.current : undefined,
+                        )) {
+                            const resume = edit_session_registry_ref.current!.suspend_known_file_sides(index);
+                            if (resume !== undefined) known_kind_resumes.push(resume);
                         }
 
                         // Every refresh changes the host authority revision and can
@@ -6376,6 +6386,7 @@ export function App(): React.JSX.Element {
                             }
                         }
                     }
+                    for (const resume of known_kind_resumes) resume();
                     document_epoch_ref.current += 1;
                     set_grid_focus_restore(
                         grid_focus_intent_survived

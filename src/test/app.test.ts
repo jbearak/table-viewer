@@ -24122,20 +24122,28 @@ describe('known stored kinds at App boundaries', () => {
         expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
     });
 
-    it('keeps a remembered kind through its own append Save and the refresh after it', async () => {
+    it.each([
+        // What the host sends after an append Save: a reload (the row count
+        // changed), of exactly the Save's bytes.
+        ['keeps it through the Save\'s own bytes', true, 6, 2, true],
+        ['control: forgets it when the refresh is not the Save\'s own bytes', false, 6, 2, false],
+        ['control: forgets it when more rows came than the Save appended', true, 7, 2, false],
+        ['control: forgets it when a column came too', true, 6, 3, false],
+    ])('own append Save, then its refresh: %s', async (_name, saved_bytes, rows, columns, kept) => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
         await save_with({
             appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 5, savedFingerprint: 'x' }],
         });
         await dispatch_host_message(refresh_snapshot_message(
-            { ...meta, sheets: [{ ...meta.sheets[0], rowCount: 6, sourceRowCount: 6 }] },
+            { ...meta, sheets: [{ ...meta.sheets[0], rowCount: rows, sourceRowCount: rows, columnCount: columns }] },
             {
-                reason: 'save',
+                reason: 'fileReload',
+                ...(saved_bytes ? { savedBytes: true as const } : {}),
                 capabilities: { ...capabilities, csvEditSessionId: SESSION },
                 state: { pendingEdits: [] },
             },
         ));
-        expect(store().known_file_side('3:1')).toEqual({ value: '42', kind: 'n' });
+        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
     });
 
     it('gives an entry a merge of the host\'s newer pending changes brings back the remembered kind', async () => {
@@ -24201,6 +24209,14 @@ describe('known stored kinds at App boundaries', () => {
         // Reached through the merge: the cell store took the host's cells.
         expect(stages).toHaveBeenCalled();
         expect(cell_store.get('1:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+        // The host's copy, still without the kind, arrives again before it
+        // has heard this store's publication: the kind stays.
+        stages.mockClear();
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            capabilities,
+            state: { pendingEdits: [slot('published-local', { '1:0': { value: '81', base: '42' } })] },
+        }));
+        expect(cell_store.get('1:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
     });
 
     it('forgets a remembered kind after a Save that moved cells (.xlsx cut)', async () => {
@@ -24246,7 +24262,10 @@ describe('known stored kinds at App boundaries', () => {
         expect(store().get('3:1')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
     });
 
-    it('remembers an acknowledged kind a refresh removed before the Undo that removed it was answered', async () => {
+    it.each([
+        ['remembers it when the sheet kept its shape', false],
+        ['forgets it when the refresh also moved rows', true],
+    ])('an acknowledged kind a refresh removed before the Undo that removed it was answered: %s', async (_name, shifted) => {
         const { post_message, meta, capabilities } = await remembering({
             '0:0': { value: 'edited', base: 'a' },
             '2:1': { ...RECEIPT_ENTRY, observedBase: { value: '42', kind: 't' } },
@@ -24303,8 +24322,12 @@ describe('known stored kinds at App boundaries', () => {
         };
         const commit_undo = await replay('undo', () => null);
         expect(commit_undo.request.cells).toEqual([{ ordinal: 0, entry: null }]);
-        // The host wrote the Undo; its refresh lands before its answer.
-        await dispatch_host_message(refresh_snapshot_message(meta, {
+        // The host wrote the Undo; its refresh lands before its answer. When
+        // another program inserted a row too, 2:1 may be another cell now.
+        const refreshed = shifted
+            ? { ...meta, sheets: [{ ...meta.sheets[0], rowCount: 6, sourceRowCount: 6 }] }
+            : meta;
+        await dispatch_host_message(refresh_snapshot_message(refreshed, {
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [{
                 sheetName: 'Sheet1',
@@ -24327,12 +24350,15 @@ describe('known stored kinds at App boundaries', () => {
                 displayFocus: null,
             },
         });
-        expect(store().known_file_side('2:1')).toEqual({ value: '42', kind: 't' });
-        // Redo brings the entry back knowing the acknowledged text kind.
+        expect(store().known_file_side('2:1')).toEqual(shifted ? undefined : { value: '42', kind: 't' });
+        // Redo brings the entry back knowing the acknowledged text kind, or,
+        // after the shift, only the kind history recorded (the receipt's
+        // number): text "42" in the row now there is then a change Save
+        // reports, never one it lets through.
         const commit_redo = await replay('redo', () => null);
-        expect(commit_redo.request.cells[0].entry).toMatchObject({
-            value: '', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' },
-        });
+        expect(commit_redo.request.cells[0].entry).toMatchObject({ value: '', base: '42', baseKind: 'n' });
+        expect((commit_redo.request.cells[0].entry as { observedBase?: unknown }).observedBase)
+            .toEqual(shifted ? undefined : { value: '42', kind: 't' });
     });
 });
 

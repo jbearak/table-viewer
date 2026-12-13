@@ -166,6 +166,11 @@ export interface EditSessionRegistry {
      * renumber or reshape rows or columns, or give a row new content.
      */
     forget_known_file_sides(sheet_index?: number, rows?: ReadonlySet<number>): void;
+    /**
+     * `EditSessionStore.suspend_known_file_sides` on one worksheet's live
+     * store, without creating one; `undefined` when it has none.
+     */
+    suspend_known_file_sides(sheet_index: number): (() => void) | undefined;
     /** Structural overlay for one worksheet, separate from source-keyed cells. */
     pending_rows_for_sheet(sheet_index: number): PendingRowStore;
     /** Re-stamp every existing store onto the current session. */
@@ -326,32 +331,83 @@ export interface WorksheetSourceShape {
     readonly columnCount: number;
 }
 
+/** How a worksheet is matched across snapshots and receipts: by id, else by name. */
+function worksheet_shape_key(sheet: { readonly name: string; readonly worksheetId?: string }): string {
+    return sheet.worksheetId !== undefined ? `id:${sheet.worksheetId}` : `name:${sheet.name}`;
+}
+
+/**
+ * Per worksheet, how many source rows this window's Save added: rows its
+ * receipt appended less rows it removed. With `WorkbookSnapshot.savedBytes`
+ * this is the whole of a refresh's row change on that sheet that the Save
+ * explains (see `sheets_whose_cells_may_have_moved`).
+ */
+export function receipt_row_deltas(
+    sheets: readonly { readonly name: string; readonly worksheetId?: string }[],
+    receipt: Pick<PendingChangesSaveReceipt, 'appendedRows' | 'removedSourceRows'>,
+): ReadonlyMap<string, number> {
+    const lookup = worksheet_target_lookup(sheets);
+    const deltas = new Map<string, number>();
+    const add = (target: WorksheetTarget, delta: number) => {
+        const index = lookup(target);
+        const sheet = index === undefined ? undefined : sheets[index];
+        if (sheet === undefined) return;
+        const key = worksheet_shape_key(sheet);
+        deltas.set(key, (deltas.get(key) ?? 0) + delta);
+    };
+    for (const assignment of receipt.appendedRows) add(assignment, 1);
+    for (const removed of receipt.removedSourceRows) add(removed, -removed.sourceRows.length);
+    return deltas;
+}
+
+/**
+ * The worksheets (indices into `next`) whose source cells a refresh may have
+ * moved: a changed column count, or a changed row count that this window's
+ * own Save does not exactly explain. `own_save` is that Save's
+ * `receipt_row_deltas`, given only when the refresh shows exactly the bytes
+ * the Save wrote (`WorkbookSnapshot.savedBytes`); its appended and removed
+ * rows are at the tail, so every other row:col still names the same cell.
+ * Anything else may have inserted or deleted rows anywhere. A worksheet new
+ * to the refresh counts as moved.
+ */
+export function sheets_whose_cells_may_have_moved(
+    previous: readonly WorksheetSourceShape[],
+    next: readonly WorksheetSourceShape[],
+    own_save?: ReadonlyMap<string, number>,
+): number[] {
+    const moved: number[] = [];
+    next.forEach((sheet, index) => {
+        const key = worksheet_shape_key(sheet);
+        const before = previous.find((candidate) => worksheet_shape_key(candidate) === key);
+        if (before === undefined || before.columnCount !== sheet.columnCount) {
+            moved.push(index);
+            return;
+        }
+        const delta = sheet.sourceRowCount - before.sourceRowCount;
+        if (delta === 0) return;
+        if (own_save !== undefined && own_save.get(key) === delta) return;
+        moved.push(index);
+    });
+    return moved;
+}
+
 /**
  * Forget the known stored kinds (`EditSessionStore.known_file_side`) of each
- * worksheet whose source changed shape between two snapshots: rows or
- * columns added or removed, by a Save here or another program. Its row:col
- * keys may name other cells now, and a kind remembered for one cell must
- * not land on another's entry: Save checks an observed kind ahead of the
- * base's, so it could pass a real change, or refuse an unchanged file.
- * A worksheet matched by id, else by name; a new one has nothing to forget.
+ * worksheet `sheets_whose_cells_may_have_moved` names. Its row:col keys may
+ * name other cells now, and a kind remembered for one cell must not land on
+ * another's entry: Save checks an observed kind ahead of the base's, so it
+ * could pass a real change. App suspends those stores for the whole refresh
+ * instead (`suspend_known_file_sides`); this is the same decision, once.
  */
 export function forget_known_file_sides_of_reshaped_sheets(
     registry: Pick<EditSessionRegistry, 'forget_known_file_sides'>,
     previous: readonly WorksheetSourceShape[],
     next: readonly WorksheetSourceShape[],
+    own_save?: ReadonlyMap<string, number>,
 ): void {
-    next.forEach((sheet, index) => {
-        const before = previous.find((candidate) => (
-            candidate.worksheetId !== undefined
-                ? candidate.worksheetId === sheet.worksheetId
-                : candidate.name === sheet.name
-        ));
-        if (
-            before === undefined
-            || before.sourceRowCount !== sheet.sourceRowCount
-            || before.columnCount !== sheet.columnCount
-        ) registry.forget_known_file_sides(index);
-    });
+    for (const index of sheets_whose_cells_may_have_moved(previous, next, own_save)) {
+        registry.forget_known_file_sides(index);
+    }
 }
 
 /**
@@ -1120,6 +1176,7 @@ export function create_edit_session_registry(
             });
         },
         value_edit_order_floor: () => value_edit_order_floor,
+        suspend_known_file_sides: (sheet_index) => stores.get(sheet_index)?.suspend_known_file_sides(),
         forget_known_file_sides: (sheet_index, rows) => {
             if (sheet_index !== undefined) {
                 stores.get(sheet_index)?.forget_known_file_sides(rows);
