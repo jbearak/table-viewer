@@ -97,8 +97,8 @@ describe('row text weight', () => {
         const long = await build_source_from_buffer(shared(3, 2, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
         try {
             const sheet = long.meta().sheets[0];
-            expect(sheet.columnNames?.[0]).toHaveLength(4_096);
-            expect(sheet.columnHeaderEditTexts?.[0]).toHaveLength(4_096);
+            expect(sheet.columnNames?.[0]).toHaveLength(1_024);
+            expect(sheet.columnHeaderEditTexts?.[0]).toHaveLength(1_024);
         } finally {
             long.close();
         }

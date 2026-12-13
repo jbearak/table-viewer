@@ -920,7 +920,7 @@ function manual_row_names(
 /** Header texts travel in every snapshot, several times over, so a long
  * one is cut: as a name it is still recognisable, and a rename based on a
  * cut text fails the base check on Save rather than changing anything. */
-const MAX_HEADER_SNAPSHOT_CHARACTERS = 4_096;
+const MAX_HEADER_SNAPSHOT_CHARACTERS = 1_024;
 
 function header_snapshot_text(text: string): string {
     return text.length > MAX_HEADER_SNAPSHOT_CHARACTERS ? text.slice(0, MAX_HEADER_SNAPSHOT_CHARACTERS) : text;
