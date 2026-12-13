@@ -3865,6 +3865,8 @@ export function GridShell({
         store.observe_file_bases(
             edit_session_id,
             new Map(Object.entries(host_observed_bases)),
+            // A Save conflict's: the host read these sides from the file.
+            { read_by_host: true },
         );
     }, [edit_session_id, host_observed_bases, store]);
     // The paint callback deliberately stays stable across edits. It reads the

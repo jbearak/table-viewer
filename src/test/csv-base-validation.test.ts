@@ -62,6 +62,31 @@ describe('base_validation_save_rejection', () => {
 });
 
 describe('validate_dirty_bases', () => {
+    it('conflicts a cell whose kind is no longer trusted, whatever its kinds say, while the kind reads (r26)', () => {
+        const read_kind = () => 'n' as const;
+        const unknown = edits({
+            // History's kind and the file's agree, and so does the text.
+            '0:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+            // A retyped entry with no kind of its own.
+            '0:1': { value: '9', base: '7', fileKindUnknown: true },
+            // Even an observed kind the renderer derived from its base.
+            '0:2': { value: 'x', base: '5', observedBase: { value: '5', kind: 'n' }, fileKindUnknown: true },
+        });
+        expect(validate_dirty_bases(unknown, 1, reader([['42', '7', '5']]), undefined, undefined, read_kind))
+            .toStrictEqual({
+                type: 'conflicts',
+                keys: ['0:0', '0:1', '0:2'],
+                observedBases: {
+                    '0:0': { value: '42', kind: 'n' },
+                    '0:1': { value: '7', kind: 'n' },
+                    '0:2': { value: '5', kind: 'n' },
+                },
+            });
+        // A kind that cannot be read leaves text to decide, as for any kind.
+        expect(validate_dirty_bases(unknown, 1, reader([['42', '7', '5']]), undefined, undefined, () => undefined))
+            .toStrictEqual({ type: 'valid' });
+    });
+
     it('conflicts a base whose stored kind changed under the same text', () => {
         const dirty = edits({
             '0:0': { value: '', base: '42', baseKind: 'n' },

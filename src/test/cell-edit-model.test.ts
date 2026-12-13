@@ -19,6 +19,7 @@ import {
     is_strict_wire_dirty_entry,
     is_wire_csv_save_rejection,
     stored_kind_change_detail,
+    unconfirmed_stored_kind_detail,
     sanitized_dirty_entry,
     sanitized_wire_dirty_entry,
     sanitized_wire_save_maps,
@@ -267,6 +268,17 @@ describe('stored kinds on dirty entries', () => {
         expect(stored_kind_change_detail({ baseKind: 'n' }, { kind: 'n' })).toBeUndefined();
         expect(stored_kind_change_detail({}, { kind: 't' })).toBeUndefined();
         expect(stored_kind_change_detail({ baseKind: 'n' }, undefined)).toBeUndefined();
+    });
+
+    it('gives a reason for a conflict whose file side shows nothing that changed', () => {
+        const reason = 'Table Viewer can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.';
+        expect(unconfirmed_stored_kind_detail({ base: '42', baseKind: 'n' }, { value: '42', kind: 'n' })).toBe(reason);
+        expect(unconfirmed_stored_kind_detail({ base: '42' }, { value: '42', kind: 't' })).toBe(reason);
+        // Something it can name, or no kind read: not this line.
+        expect(unconfirmed_stored_kind_detail({ base: '42', baseKind: 'n' }, { value: '42', kind: 't' })).toBeUndefined();
+        expect(unconfirmed_stored_kind_detail({ base: '42' }, { value: '43', kind: 'n' })).toBeUndefined();
+        expect(unconfirmed_stored_kind_detail({ base: '42' }, { value: '42' })).toBeUndefined();
+        expect(unconfirmed_stored_kind_detail({ base: '42' }, undefined)).toBeUndefined();
     });
 
     it('marks a kind-only file change, and only one both sides know', () => {

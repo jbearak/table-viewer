@@ -49,10 +49,12 @@ import {
 } from '../types';
 import {
     create_edit_session_store,
+    KNOWN_FILE_SIDE_LIMIT,
     type DirtyEntry,
     type EditSessionFormulaChange,
     type EditSessionFormulaInput,
     type EditSessionStore,
+    type KnownFileSideBudget,
 } from './edit-session-store';
 import type { StagedMutation } from './staged-mutation';
 import { collect_save_payload } from './csv-save-model';
@@ -166,6 +168,14 @@ export interface EditSessionRegistry {
      * renumber or reshape rows or columns, or give a row new content.
      */
     forget_known_file_sides(sheet_index?: number, rows?: ReadonlySet<number>): void;
+    /** `EditSessionStore.acknowledge_reported_kinds` on every live store, for the current session. */
+    acknowledge_reported_kinds(pressed_at?: number): void;
+    /**
+     * `EditSessionStore.distrust_known_file_sides` on one worksheet's store,
+     * or on every live and parked store, without creating one. For changes
+     * that may have moved rows or columns under the remembered kinds.
+     */
+    distrust_known_file_sides(sheet_index?: number, options?: { readonly entries?: true }): void;
     /**
      * `EditSessionStore.suspend_known_file_sides` on one worksheet's live
      * store, without creating one; `undefined` when it has none.
@@ -323,6 +333,27 @@ function only_pending_view_differs(
     return without_view(before) === without_view(after);
 }
 
+/**
+ * Whether two snapshots place rows or columns differently: a changed row or
+ * column layout, or Pending Columns added, removed or reordered. Compared by
+ * content, since a store rebuilds these objects for changes that move nothing
+ * (a Pending Column's width).
+ */
+export function pending_layout_differs(
+    before: PendingStructuralChanges,
+    after: PendingStructuralChanges,
+): boolean {
+    const differs = <T>(left: T | undefined, right: T | undefined): boolean =>
+        left !== right && JSON.stringify(left ?? null) !== JSON.stringify(right ?? null);
+    if (differs(before.rowLayout, after.rowLayout) || differs(before.columnLayout, after.columnLayout)) {
+        return true;
+    }
+    if (before.pendingColumns === after.pendingColumns) return false;
+    const prior = before.pendingColumns ?? [];
+    const next = after.pendingColumns ?? [];
+    return prior.length !== next.length || prior.some((column, index) => column.id !== next[index]!.id);
+}
+
 /** The shape of one worksheet's source, as a workbook snapshot reports it. */
 export interface WorksheetSourceShape {
     readonly name: string;
@@ -386,6 +417,42 @@ export function own_save_deltas_for_refresh(
 }
 
 /**
+ * Whether a refresh may have moved cells on any sheet, whatever each sheet's
+ * shape says: it brings bytes this window did not prove are its own Save's.
+ *
+ * New bytes can hold another program's or another panel's change, and a
+ * same-shape change (rows reordered, one row deleted and another added)
+ * moves cells as surely as a reshaping one. Bytes are new when the file's
+ * physical revision differs from the one last applied, whatever the
+ * delivery's reason (a header-row snapshot can replace an unapplied reload
+ * and carry its bytes), or when the source generation does on anything but
+ * a header-row change. Only this window's own Save, named by `savedRequest`
+ * and matched to the receipt it holds (`own_save_deltas_for_refresh`), is
+ * proven; `foreignSave` counts with no new bytes. The snapshot says nothing
+ * about which sheets the bytes changed, so every sheet counts.
+ */
+export function refresh_may_move_every_sheet(
+    snapshot: {
+        readonly presentation: 'initial' | 'refresh';
+        readonly reason: string;
+        readonly sourceGeneration: number;
+        readonly foreignSave?: true;
+        readonly identity?: { readonly sourceBasis?: { readonly physicalRevision: number } };
+    },
+    applied: { readonly sourceGeneration: number; readonly physicalRevision?: number },
+    own_save?: ReadonlyMap<string, number>,
+): boolean {
+    if (snapshot.presentation === 'initial') return false;
+    if (snapshot.foreignSave === true) return true;
+    if (own_save !== undefined) return false;
+    const physical = snapshot.identity?.sourceBasis?.physicalRevision;
+    if (physical !== undefined && applied.physicalRevision !== undefined && physical !== applied.physicalRevision) {
+        return true;
+    }
+    return snapshot.sourceGeneration !== applied.sourceGeneration && snapshot.reason !== 'excelHeader';
+}
+
+/**
  * The worksheets (indices into `next`) whose source cells a refresh may have
  * moved: a changed column count, or a changed row count that this window's
  * own Save does not exactly explain. `own_save` is that Save's
@@ -393,13 +460,17 @@ export function own_save_deltas_for_refresh(
  * the Save wrote (`own_save_deltas_for_refresh`); its appended and removed
  * rows are at the tail, so every other row:col still names the same cell.
  * Anything else may have inserted or deleted rows anywhere. A worksheet new
- * to the refresh counts as moved.
+ * to the refresh counts as moved, and so does every worksheet when the
+ * refresh may hold another panel's Save (`WorkbookSnapshot.foreignSave`):
+ * its row inserts and deletes can leave a sheet's shape as it was.
  */
 export function sheets_whose_cells_may_have_moved(
     previous: readonly WorksheetSourceShape[],
     next: readonly WorksheetSourceShape[],
     own_save?: ReadonlyMap<string, number>,
+    foreign_save = false,
 ): number[] {
+    if (foreign_save) return next.map((_sheet, index) => index);
     const moved: number[] = [];
     next.forEach((sheet, index) => {
         const key = worksheet_shape_key(sheet);
@@ -417,21 +488,29 @@ export function sheets_whose_cells_may_have_moved(
 }
 
 /**
- * Forget the known stored kinds (`EditSessionStore.known_file_side`) of each
- * worksheet `sheets_whose_cells_may_have_moved` names. Its row:col keys may
- * name other cells now, and a kind remembered for one cell must not land on
- * another's entry: Save checks an observed kind ahead of the base's, so it
- * could pass a real change. App suspends those stores for the whole refresh
- * instead (`suspend_known_file_sides`); this is the same decision, once.
+ * Distrust the known stored kinds (`EditSessionStore.known_file_side`) of
+ * each worksheet `sheets_whose_cells_may_have_moved` names. Its row:col keys
+ * may name other cells now: a kind remembered for one cell must not land on
+ * another's entry (Save checks an observed kind ahead of the base's, so it
+ * could pass a real change), and forgetting it would let history's kind
+ * pass unchecked; unknown makes Save show the file side. App suspends those
+ * stores for the whole refresh instead (`suspend_known_file_sides`); this is
+ * the same decision, once. Another panel's Save distrusts every store's,
+ * parked ones' too.
  */
-export function forget_known_file_sides_of_reshaped_sheets(
-    registry: Pick<EditSessionRegistry, 'forget_known_file_sides'>,
+export function distrust_known_file_sides_of_reshaped_sheets(
+    registry: Pick<EditSessionRegistry, 'distrust_known_file_sides'>,
     previous: readonly WorksheetSourceShape[],
     next: readonly WorksheetSourceShape[],
     own_save?: ReadonlyMap<string, number>,
+    foreign_save = false,
 ): void {
+    if (foreign_save) {
+        registry.distrust_known_file_sides(undefined, { entries: true });
+        return;
+    }
     for (const index of sheets_whose_cells_may_have_moved(previous, next, own_save)) {
-        registry.forget_known_file_sides(index);
+        registry.distrust_known_file_sides(index, { entries: true });
     }
 }
 
@@ -461,12 +540,31 @@ export function forget_known_file_sides_of_receipt_rows(
 
 export function create_edit_session_registry(
     current_session_id: () => string | undefined,
+    /** How many known stored kinds the workbook keeps (`KnownFileSideBudget`). */
+    known_file_side_limit = KNOWN_FILE_SIDE_LIMIT,
 ): EditSessionRegistry {
     let stores = new Map<number, EditSessionStore>();
     const parked = new Map<EditSessionStore, {
         target: WorksheetTarget;
         store: EditSessionStore;
     }>();
+    // One budget for every live and parked store of the workbook.
+    const live_stores = (): EditSessionStore[] => [...stores.values(), ...parked.keys()];
+    const known_file_side_budget: KnownFileSideBudget = {
+        limit: known_file_side_limit,
+        used: 0,
+        recount: () => live_stores().reduce((count, store) => count + store.known_file_side_count(), 0),
+        overflow_largest: () => {
+            let largest: EditSessionStore | undefined;
+            for (const store of live_stores()) {
+                if (store.known_file_side_count() === 0) continue;
+                if (largest === undefined || store.known_file_side_count() > largest.known_file_side_count()) {
+                    largest = store;
+                }
+            }
+            return largest?.enter_unknown_kind_mode() === true;
+        },
+    };
     let pending_stores = new Map<number, PendingRowStore>();
     const pending_parked = new Map<PendingRowStore, {
         target: WorksheetTarget;
@@ -1083,13 +1181,9 @@ export function create_edit_session_registry(
             last_snapshot = store.snapshot();
             // Inserted, deleted or moved rows or columns reshape the sheet a
             // known stored kind's row:col key describes.
-            if (
-                previous_snapshot.rowLayout !== last_snapshot.rowLayout
-                || previous_snapshot.columnLayout !== last_snapshot.columnLayout
-                || previous_snapshot.pendingColumns !== last_snapshot.pendingColumns
-            ) {
+            if (pending_layout_differs(previous_snapshot, last_snapshot)) {
                 for (const [sheetIndex, candidate] of pending_stores) {
-                    if (candidate === store) stores.get(sheetIndex)?.forget_known_file_sides();
+                    if (candidate === store) stores.get(sheetIndex)?.distrust_known_file_sides();
                 }
             }
             if (change.kind === 'reset' && only_pending_view_differs(previous_snapshot, last_snapshot)) {
@@ -1210,12 +1304,22 @@ export function create_edit_session_registry(
             for (const store of stores.values()) store.forget_known_file_sides();
             for (const { store } of parked.values()) store.forget_known_file_sides();
         },
+        acknowledge_reported_kinds: (pressed_at) => {
+            for (const store of stores.values()) store.acknowledge_reported_kinds(current_session_id(), pressed_at);
+        },
+        distrust_known_file_sides: (sheet_index, options) => {
+            if (sheet_index !== undefined) {
+                stores.get(sheet_index)?.distrust_known_file_sides(options);
+                return;
+            }
+            for (const store of live_stores()) store.distrust_known_file_sides(options);
+        },
         for_sheet: (sheet_index) => {
             const existing = stores.get(sheet_index);
             if (existing) return existing;
             const created = create_edit_session_store({
                 session_id: current_session_id(),
-            });
+            }, undefined, known_file_side_budget);
             stores.set(sheet_index, created);
             source_move_contributions.set(created, new Map());
             source_move_orders.set(created, new Map());

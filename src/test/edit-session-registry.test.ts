@@ -2,14 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
-    forget_known_file_sides_of_reshaped_sheets,
+    distrust_known_file_sides_of_reshaped_sheets,
     own_save_deltas_for_refresh,
     receipt_row_deltas,
+    refresh_may_move_every_sheet,
     sheets_whose_cells_may_have_moved,
 } from '../webview/edit-session-registry';
 import { worksheet_identity_key } from '../types';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES, type PendingStructuralChanges } from '../pending-changes';
 import { with_pending_column_widths } from '../webview/column-structure-model';
+import { commit_staged_transaction } from '../webview/staged-mutation';
 
 // Stands in for App's session id ref: one mutable authoritative value the
 // registry reads through the injected getter, exactly as production does.
@@ -1269,7 +1271,7 @@ describe('edit session registry: known stored kinds across reshaping', () => {
         return { registry, store };
     }
 
-    it('forgets them when the sheet\'s pending row or column layout changes, not for a width', () => {
+    it('distrusts them when the sheet\'s pending row or column layout changes, not for a width', () => {
         const { registry, store } = remembering();
         const pending = registry.pending_rows_for_sheet(0);
         const replace = (next: (before: PendingStructuralChanges) => PendingStructuralChanges) => {
@@ -1288,8 +1290,48 @@ describe('edit session registry: known stored kinds across reshaping', () => {
                 discardedPendingRows: [],
             },
         }));
-        expect(store.known_file_side('3:0')).toBeUndefined();
-        expect(store.known_file_side('5:1')).toBeUndefined();
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        expect(store.known_file_side('5:1')).toEqual({ unknown: true });
+    });
+
+    it('keeps them when a Pending Column is only resized or its layout rebuilt, not when columns move', () => {
+        const registry = create_edit_session_registry(() => 'session');
+        const store = registry.for_sheet(0);
+        const pending = registry.pending_rows_for_sheet(0);
+        const column = (id: string, createdOrder: number) => ({ id, header: '', cells: {}, format: { kind: 'none' as const }, createdOrder });
+        expect(pending.install({ session_id: 'session' }, {
+            columnLayout: {
+                columns: [
+                    { kind: 'source', sourceColumn: 0 },
+                    { kind: 'pending', pendingColumnId: 'a' },
+                    { kind: 'pending', pendingColumnId: 'b' },
+                ],
+                removedSourceColumns: [],
+                discardedPendingColumns: [],
+            },
+            pendingColumns: [column('a', 1), column('b', 2)],
+        })).toBe(true);
+        store.install({ session_id: 'session' }, { '3:0': receipt_entry });
+        store.remove('session', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        const replace = (next: (before: PendingStructuralChanges) => PendingStructuralChanges) => {
+            const before = pending.snapshot();
+            expect(commit_staged_transaction([pending.stage_replace('session', before, next(before))!])).toBe(true);
+        };
+
+        // A width, on new objects with the same coordinates.
+        replace((before) => ({
+            ...before,
+            columnLayout: structuredClone(before.columnLayout),
+            rowLayout: before.rowLayout === undefined ? undefined : structuredClone(before.rowLayout),
+            pendingColumns: before.pendingColumns!.map((entry) => ({ ...entry, viewerWidth: 120 })),
+        }));
+        expect(pending.snapshot().pendingColumns![0]!.viewerWidth).toBe(120);
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+
+        // The same Pending Columns in another order.
+        replace((before) => ({ ...before, pendingColumns: [...before.pendingColumns!].reverse() }));
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
     });
 
     it('forgets one sheet\'s rows, one sheet, or every sheet', () => {
@@ -1303,13 +1345,19 @@ describe('edit session registry: known stored kinds across reshaping', () => {
         expect(store.known_file_side('5:1')).toBeUndefined();
     });
 
-    it('forgets them for a sheet whose source changed shape, matched by identity', () => {
+    it('distrusts them for a sheet whose source changed shape, matched by identity, and all for another panel\'s Save', () => {
         const { registry, store } = remembering();
         const sheet = { name: 'People', worksheetId: 'p', sourceRowCount: 6, columnCount: 2 };
-        forget_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, name: 'Renamed' }]);
+        distrust_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, name: 'Renamed' }]);
         expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
-        forget_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, sourceRowCount: 5 }]);
-        expect(store.known_file_side('3:0')).toBeUndefined();
+        distrust_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, sourceRowCount: 5 }]);
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        const other = remembering();
+        distrust_known_file_sides_of_reshaped_sheets(other.registry, [sheet], [sheet], undefined, true);
+        expect(other.store.known_file_side('3:0')).toEqual({ unknown: true });
+        expect(other.store.known_file_side('5:1')).toEqual({ unknown: true });
+        // A cell no kind was known for stays as it was.
+        expect(other.store.known_file_side('2:0')).toBeUndefined();
     });
 
     it('forgets the rows a Save receipt appended or removed', () => {
@@ -1349,23 +1397,51 @@ describe('which sheets a refresh may have moved', () => {
         expect(sheets_whose_cells_may_have_moved([people], [{ ...people, worksheetId: 'q' }])).toEqual([0]);
     });
 
-    it('suspends a store: nothing remembered or carried until resume, which forgets again', () => {
+    it('suspends a store: kinds and entries distrusted, removals remembered as unknown, none carried until resume', () => {
         const registry = create_edit_session_registry(() => 'session');
         const store = registry.for_sheet(0);
         const kind = { value: '', base: '42', baseKind: 'n' as const };
-        store.install({ session_id: 'session' }, { '3:0': kind, '4:0': kind });
+        store.install({ session_id: 'session' }, { '3:0': kind, '4:0': kind, '6:0': kind });
         store.remove('session', '3:0');
         const resume = registry.suspend_known_file_sides(0)!;
-        expect(store.known_file_side('3:0')).toBeUndefined();
-        store.reconcile({ session_id: 'session' }, { '3:0': { value: '81', base: '42' } });
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        store.reconcile({ session_id: 'session' }, { '3:0': { value: '81', base: '42' }, '4:0': kind });
         expect(store.get('3:0')!.baseKind).toBeUndefined();
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        // Removed while the refresh may have moved it: its kind is not trusted.
+        expect(store.known_file_side('6:0')).toEqual({ unknown: true });
+        // An entry it held records a kind that may be another cell's now,
+        // and the host's copy of it does not undo that.
+        expect(store.get('4:0')!.fileKindUnknown).toBe(true);
         resume();
-        expect(store.known_file_side('4:0')).toBeUndefined();
+        expect(store.known_file_side('4:0')).toEqual({ unknown: true });
         expect(registry.suspend_known_file_sides(1)).toBeUndefined();
         store.remove('session', '3:0');
         store.install({ session_id: 'session' }, { '5:0': kind });
         store.remove('session', '5:0');
         expect(store.known_file_side('5:0')).toEqual({ value: '42', kind: 'n' });
+    });
+});
+
+describe('refresh_may_move_every_sheet', () => {
+    const refresh = {
+        presentation: 'refresh' as const, reason: 'fileReload', sourceGeneration: 5,
+        identity: { sourceBasis: { physicalRevision: 2 } },
+    };
+    const applied = (sourceGeneration: number, physicalRevision = 2) => ({ sourceGeneration, physicalRevision });
+    it('holds for new bytes this window did not prove its own, whatever their shape or label', () => {
+        expect(refresh_may_move_every_sheet(refresh, applied(4))).toBe(true);
+        // This window's own Save, named and matched to its receipt.
+        expect(refresh_may_move_every_sheet(refresh, applied(4, 1), new Map([['id:p', 1]]))).toBe(false);
+        // No new bytes: a state or projection delivery.
+        expect(refresh_may_move_every_sheet(refresh, applied(5))).toBe(false);
+        expect(refresh_may_move_every_sheet({ ...refresh, reason: 'excelHeader' }, applied(4))).toBe(false);
+        // A header-row snapshot that replaced an unapplied reload carries its bytes.
+        expect(refresh_may_move_every_sheet({ ...refresh, reason: 'excelHeader' }, applied(4, 1))).toBe(true);
+        expect(refresh_may_move_every_sheet(refresh, applied(5, 1))).toBe(true);
+        // Another panel's Save, even with no new source generation.
+        expect(refresh_may_move_every_sheet({ ...refresh, foreignSave: true }, applied(5))).toBe(true);
+        expect(refresh_may_move_every_sheet({ ...refresh, presentation: 'initial' }, applied(4, 1))).toBe(false);
     });
 });
 

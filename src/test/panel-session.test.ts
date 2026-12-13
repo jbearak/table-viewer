@@ -148,6 +148,7 @@ function make_session(options: {
     onNeedsResyncSource?: (value: PanelAdoption) => void;
     onCurrentAdoptionAcknowledged?: (value: PanelAdoption) => void;
     onAdoptionReleased?: (value: PanelAdoption) => void;
+    onDeliveryApplied?: (value: PanelAdoption, delivered: WorkbookSnapshot) => void;
 } = {}) {
     const scheduler = new ManualScheduler();
     const posted: SnapshotMessage[] = [];
@@ -168,6 +169,7 @@ function make_session(options: {
         onNeedsResyncSource: options.onNeedsResyncSource,
         onCurrentAdoptionAcknowledged: options.onCurrentAdoptionAcknowledged,
         onAdoptionReleased: options.onAdoptionReleased,
+        onDeliveryApplied: options.onDeliveryApplied,
     });
     return { session, scheduler, posted, post, responses };
 }
@@ -190,6 +192,92 @@ function ack(
 }
 
 describe('PanelSession lifecycle and reliable snapshot transport', () => {
+    it('repeats an adoption\'s savedRequest until the renderer applies a delivery carrying it', async () => {
+        const applied: (string | undefined)[] = [];
+        const { session, posted } = make_session({
+            onDeliveryApplied: (_value, delivered) => applied.push(delivered.savedRequest),
+        });
+        session.replace_adoption(adoption({ savedRequest: 'save-1' }));
+        session.ready();
+        await settle();
+        const first = snapshot(posted);
+        expect(first.savedRequest).toBe('save-1');
+        // Not applied yet: a new delivery of the same adoption says so again.
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        const second = snapshot(posted);
+        expect(second.identity.deliveryId).toBeGreaterThan(first.identity.deliveryId);
+        expect(second.savedRequest).toBe('save-1');
+        // The superseded first delivery, applied, spends it.
+        ack(session, first);
+        expect(applied).toEqual(['save-1']);
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        expect(snapshot(posted).savedRequest).toBeUndefined();
+    });
+
+    it('spends no marker on a late applied ACK from the receiver before a reload', async () => {
+        const applied = vi.fn();
+        const { session, posted } = make_session({ onDeliveryApplied: applied });
+        session.replace_adoption(adoption({ savedRequest: 'save-1', foreignSave: true }));
+        session.ready();
+        await settle();
+        const before_reload = snapshot(posted);
+        // The renderer reloads: a new receiver gets its own first delivery.
+        session.ready();
+        await settle();
+        const after_reload = snapshot(posted);
+        expect(after_reload.identity.deliveryId).toBeGreaterThan(before_reload.identity.deliveryId);
+        expect(after_reload).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+        // The old receiver's ACK arrives late: the new one applied nothing.
+        ack(session, before_reload);
+        expect(applied).not.toHaveBeenCalled();
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        expect(snapshot(posted)).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+    });
+
+    it('keeps an adoption\'s markers when the renderer takes a delivery as a duplicate', async () => {
+        const applied = vi.fn();
+        const { session, posted } = make_session({ onDeliveryApplied: applied });
+        session.replace_adoption(adoption({ savedRequest: 'save-1', foreignSave: true }));
+        session.ready();
+        await settle();
+        const first = snapshot(posted);
+        expect(first).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        ack(session, first, 'duplicate');
+        ack(session, snapshot(posted), 'duplicate');
+        expect(applied).not.toHaveBeenCalled();
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        expect(snapshot(posted)).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+        ack(session, snapshot(posted));
+        expect(applied).toHaveBeenCalledOnce();
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        expect(snapshot(posted).savedRequest).toBeUndefined();
+        expect(snapshot(posted).foreignSave).toBeUndefined();
+    });
+
+    it('keeps an adoption\'s savedRequest when the renderer refuses its delivery as stale', async () => {
+        const applied = vi.fn();
+        const resync = vi.fn();
+        const { session, posted } = make_session({ onDeliveryApplied: applied, onNeedsResyncSource: resync });
+        session.replace_adoption(adoption({ savedRequest: 'save-1' }));
+        session.ready();
+        await settle();
+        ack(session, snapshot(posted), 'stale');
+        expect(resync).toHaveBeenCalledOnce();
+        expect(applied).not.toHaveBeenCalled();
+        session.replace_adoption(adoption({ savedRequest: 'save-1', reason: 'recovery' }));
+        await settle();
+        expect(snapshot(posted).savedRequest).toBe('save-1');
+        ack(session, snapshot(posted));
+        expect(applied).toHaveBeenCalledOnce();
+    });
+
     it('requires snapshot posting configuration at construction', () => {
         expect(() => new PanelSession(
             {} as ConstructorParameters<typeof PanelSession>[0],

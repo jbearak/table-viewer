@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { create_edit_session_store } from '../webview/edit-session-store';
+import { create_edit_session_store, reported_kind_mark } from '../webview/edit-session-store';
+import { commit_staged_transaction } from '../webview/staged-mutation';
+import { create_edit_session_registry } from '../webview/edit-session-registry';
+import {
+    dirty_entries_equal,
+    dirty_entry_observed_base,
+    dirty_entry_with_known_file_kind,
+    is_strict_wire_dirty_entry,
+    sanitized_wire_dirty_entry,
+} from '../types';
 import { collect_save_payload } from '../webview/csv-save-model';
 
 // Models the paged cache: a row absent from `rows` is a page that is NOT
@@ -1200,5 +1209,249 @@ describe('edit session store: known stored kinds against the host\'s map', () =>
         store.forget_known_file_sides_at(['3:0']);
         expect(store.known_file_side('3:0')).toBeUndefined();
         expect(store.known_file_side('4:0')).toEqual({ value: '42', kind: 'n' });
+    });
+});
+
+describe('edit session store: the memory of known stored kinds is bounded', () => {
+    it('keeps long text as a digest that matches only that text (Sol r26 S4)', () => {
+        const long = `${'a'.repeat(40)}1`;
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: 'x', base: long, baseKind: 'n' },
+        });
+        store.remove('s', '3:0');
+        const known = store.known_file_side('3:0')!;
+        expect(known).not.toHaveProperty('value');
+        expect(known).toMatchObject({ kind: 'n' });
+        expect(JSON.stringify(known).length).toBeLessThan(80);
+        // The same text takes the kind back; another of the same length does not.
+        const kind_of = (base: string) => dirty_entry_observed_base(
+            dirty_entry_with_known_file_kind({ value: 'y', base }, known),
+        ).kind;
+        expect(kind_of(long)).toBe('n');
+        expect(kind_of(`${'a'.repeat(40)}2`)).toBeUndefined();
+    });
+
+    it('does not retain removed entries\' base text (Sol r26 S4)', () => {
+        const registry = create_edit_session_registry(() => 's');
+        const cells = registry.for_sheet(0);
+        const rows = 512;
+        const size = 32766;
+        for (let row = 0; row < rows; row += 1) {
+            const base = `${row}:`.padEnd(size, 'a');
+            cells.commit('s', `${row}:0`, { value: 'pending', base, baseKind: 't' });
+            cells.remove('s', `${row}:0`);
+        }
+        expect(cells.size()).toBe(0);
+        let retained = 0;
+        for (let row = 0; row < rows; row += 1) {
+            const known = cells.known_file_side(`${row}:0`);
+            expect(known?.kind).toBe('t');
+            retained += JSON.stringify(known).length;
+        }
+        expect(retained).toBeLessThan(rows * 80);
+    });
+
+    it('past the workbook\'s limit puts the sheet keeping the most in unknown mode instead of forgetting a kind', () => {
+        const registry = create_edit_session_registry(() => 's', 3);
+        const first = registry.for_sheet(0);
+        const second = registry.for_sheet(1);
+        const remember = (store: typeof first, key: string) => {
+            store.commit('s', key, { value: 'x', base: '42', baseKind: 'n' });
+            store.remove('s', key);
+        };
+        remember(first, '1:0');
+        remember(first, '2:0');
+        remember(second, '1:0');
+        first.commit('s', '8:0', { value: 'kept', base: 'k' });
+        // Full: the sheet keeping the most keeps nothing, and every cell of it
+        // with no entry reads as unknown, those it remembered and any other.
+        remember(second, '2:0');
+        expect(first.in_unknown_kind_mode()).toBe(true);
+        expect(first.known_file_side_count()).toBe(0);
+        expect(first.known_file_side('1:0')).toEqual({ unknown: true });
+        expect(first.known_file_side('9:9')).toEqual({ unknown: true });
+        // An entry it already had is as it was; one written there takes the sentinel.
+        expect(first.get('8:0')!.fileKindUnknown).toBeUndefined();
+        first.commit('s', '9:9', { value: 'typed', base: 'old' });
+        expect(first.get('9:9')!.fileKindUnknown).toBe(true);
+        // The requesting sheet keeps its kinds, the new one too.
+        expect(second.in_unknown_kind_mode()).toBe(false);
+        expect(second.known_file_side('1:0')).toMatchObject({ kind: 'n' });
+        expect(second.known_file_side('2:0')).toMatchObject({ kind: 'n' });
+        // The requester itself when it keeps the most.
+        remember(second, '3:0');
+        expect(second.in_unknown_kind_mode()).toBe(false);
+        remember(second, '4:0');
+        expect(second.in_unknown_kind_mode()).toBe(true);
+        expect(second.known_file_side('3:0')).toEqual({ unknown: true });
+        expect(second.known_file_side('4:0')).toEqual({ unknown: true });
+        // Forgetting does not leave the mode; a new document's stores start without it.
+        registry.forget_known_file_sides();
+        expect(first.known_file_side('1:0')).toEqual({ unknown: true });
+        registry.replace_document();
+        expect(registry.for_sheet(0).in_unknown_kind_mode()).toBe(false);
+    });
+});
+
+describe('edit session store: a kind no longer trusted (r26)', () => {
+    const acknowledged = {
+        value: '81', base: '42', baseKind: 'n' as const, observedBase: { value: '42', kind: 't' as const },
+    };
+
+    it('turns remembered kinds into the sentinel, which every entry written there takes', () => {
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': acknowledged, '4:0': { value: 'x', base: 'y' } });
+        store.remove('s', '3:0');
+        store.remove('s', '4:0');
+        store.distrust_known_file_sides();
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        // Only cells a kind was known for.
+        expect(store.known_file_side('4:0')).toBeUndefined();
+        // Whatever path writes it, and whatever kind it derived for itself.
+        store.commit('s', '3:0', { value: '90', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 'n' } });
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        // An entry written over it keeps it; removed, the cell is still unknown.
+        store.stage_writes('s', [{ key: '3:0', entry: { value: '91', base: '42', baseKind: 'n' } }])!.commit();
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        store.commit('s', '4:0', { value: 'z', base: 'y' });
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
+        // A whole map put back (replace) is no way around it.
+        store.replace('s', { '3:0': { value: '92', base: '42', baseKind: 'n' }, '4:0': { value: 'z', base: 'y' } });
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
+    });
+
+    it('records the host\'s read with its kind, and settles only when the person acknowledges it', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+            '4:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+        });
+        // The renderer's own observation derives a kind from the base.
+        store.observe_file_bases('s', new Map([['3:0', { value: '42', kind: 'n' as const }]]));
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        // The host's read without a kind reports nothing to acknowledge.
+        store.observe_file_bases('s', new Map([['3:0', { value: '42' }]]), { read_by_host: true });
+        store.acknowledge_reported_kinds('s');
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        // With a kind: recorded at adoption, still unconfirmed there.
+        store.observe_file_bases('s', new Map([
+            ['3:0', { value: '42', kind: 't' as const }],
+            ['4:0', { value: '42', kind: 'n' as const }],
+        ]), { read_by_host: true });
+        expect(store.get('3:0')).toMatchObject({ observedBase: { value: '42', kind: 't' }, fileKindUnknown: true });
+        expect(store.get('4:0')).toMatchObject({ baseKind: 'n', fileKindUnknown: true });
+        // An entry changed since is a new edit, not the one acknowledged.
+        store.commit('s', '4:0', { value: '82', base: '42', baseKind: 'n' });
+        store.acknowledge_reported_kinds('s');
+        expect(store.get('3:0')).toMatchObject({ observedBase: { value: '42', kind: 't' } });
+        expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
+        expect(store.get('4:0')!.fileKindUnknown).toBe(true);
+    });
+
+    it('gives the sentinel to a staged write committed after the cell\'s kind was distrusted', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n' },
+        });
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        // Planned while the remembered kind was trusted...
+        const staged = store.stage_writes('s', [{ key: '3:0', entry: { value: '90', base: '42', baseKind: 'n' } }])!;
+        // ...another panel's Save distrusts it before the write lands.
+        store.distrust_known_file_sides({ entries: true });
+        expect(commit_staged_transaction([staged])).toBe(true);
+        expect(store.get('3:0')).toMatchObject({ value: '90', fileKindUnknown: true });
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+    });
+
+    it('marks an entry a host map brings when the same map\'s removals overflow the sheet into unknown mode', () => {
+        const registry = create_edit_session_registry(() => 's', 2);
+        const store = registry.for_sheet(0);
+        store.install({ session_id: 's' }, { '1:0': { value: 'x', base: '42', baseKind: 'n' }, '2:0': { value: 'x', base: '42', baseKind: 'n' } });
+        store.remove('s', '1:0');
+        store.remove('s', '2:0');
+        store.commit('s', '5:0', { value: 'x', base: '42', baseKind: 'n' });
+        expect(store.known_file_side_count()).toBe(2);
+        // The host's map drops 5:0 (remembering it overflows the workbook)
+        // and brings a new entry at 9:0.
+        store.reconcile({ session_id: 's' }, { '9:0': { value: 'typed', base: 'old' } });
+        expect(store.in_unknown_kind_mode()).toBe(true);
+        expect(store.get('9:0')).toMatchObject({ value: 'typed', fileKindUnknown: true });
+    });
+
+    it('acknowledges only reads shown by the time Save was pressed', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+            '4:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+        });
+        store.observe_file_bases('s', new Map([['3:0', { value: '42', kind: 'n' as const }]]), { read_by_host: true });
+        const pressed = reported_kind_mark();
+        store.observe_file_bases('s', new Map([['4:0', { value: '42', kind: 'n' as const }]]), { read_by_host: true });
+        store.acknowledge_reported_kinds('s', pressed);
+        expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
+        expect(store.get('4:0')!.fileKindUnknown).toBe(true);
+        // Kept for the next press.
+        store.acknowledge_reported_kinds('s');
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
+    });
+
+    it('is kept when the host\'s map brings a different entry for the cell', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', fileKindUnknown: true },
+        });
+        // A refresh landing before a replay's answer: the host already has
+        // the replay's entry, without the sentinel this store gives it.
+        store.reconcile({ session_id: 's' }, { '3:0': { value: '90', base: '42', baseKind: 'n' } });
+        expect(store.get('3:0')).toMatchObject({ value: '90', fileKindUnknown: true });
+        store.install({ session_id: 's' }, { '3:0': { value: '91', base: '42' } });
+        expect(store.get('3:0')).toMatchObject({ value: '91', fileKindUnknown: true });
+    });
+
+    it('goes to an entry still waiting for its base, and stays when the base arrives', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n' },
+        });
+        store.remove('s', '3:0');
+        store.distrust_known_file_sides();
+        // The host's legacy text form: the base is read once the page loads,
+        // as text alone, so without the sentinel Save would compare text only.
+        store.install({ session_id: 's' }, { '3:0': '90' });
+        expect(store.get('3:0')).toMatchObject({ base_pending: true, fileKindUnknown: true });
+        store.resolve_pending_bases('s', () => ({ value: '42' }));
+        expect(store.get('3:0')).toMatchObject({ value: '90', base: '42', fileKindUnknown: true });
+        expect(store.get('3:0')!.base_pending).toBeUndefined();
+        // Removed while waiting, the cell is still unknown.
+        store.install({ session_id: 's' }, { '3:0': '91' });
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+    });
+
+    it('marks existing entries that record a kind only when asked to', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '1:0': { value: '81', base: '42', baseKind: 'n' },
+            '2:0': { value: '81', base: '42', observedBase: { value: '42', kind: 't' } },
+            '3:0': { value: 'x', base: 'y' },
+            '4:0': '90',
+        });
+        store.distrust_known_file_sides();
+        expect(store.get('1:0')!.fileKindUnknown).toBeUndefined();
+        store.distrust_known_file_sides({ entries: true });
+        expect(store.get('1:0')!.fileKindUnknown).toBe(true);
+        expect(store.get('2:0')!.fileKindUnknown).toBe(true);
+        // No kind recorded, nothing to distrust; a pending base records none.
+        expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
+    });
+
+    it('survives the wire and the durable guard', () => {
+        const entry = { value: '81', base: '42', baseKind: 'n' as const, fileKindUnknown: true as const };
+        expect(sanitized_wire_dirty_entry(entry)).toMatchObject({ fileKindUnknown: true });
+        expect(is_strict_wire_dirty_entry(entry)).toBe(true);
+        expect(is_strict_wire_dirty_entry({ ...entry, fileKindUnknown: false })).toBe(false);
+        expect(dirty_entries_equal(entry, { ...entry, fileKindUnknown: undefined } as never)).toBe(false);
+        const store = create_edit_session_store({ session_id: 's' }, {});
+        store.install({ session_id: 's' }, { '3:0': entry });
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
     });
 });

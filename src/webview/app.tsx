@@ -66,6 +66,7 @@ import {
     type StructuralSaveUnresolvedNotice,
     receipt_has_structure,
     stored_kind_change_detail,
+    unconfirmed_stored_kind_detail,
     structure_row_mapper,
     type CsvSaveLifecycle,
     type CsvSaveOperation,
@@ -256,11 +257,12 @@ import {
     forget_known_file_sides_of_receipt_rows,
     own_save_deltas_for_refresh,
     receipt_row_deltas,
+    refresh_may_move_every_sheet,
     sheets_whose_cells_may_have_moved,
     type EditSessionRegistry,
     type OwnSaveReceipt,
 } from './edit-session-registry';
-import { with_known_file_kinds, type DirtyEntry, type StoreWrite } from './edit-session-store';
+import { reported_kind_mark, with_known_file_kinds, type DirtyEntry, type StoreWrite } from './edit-session-store';
 import {
     create_history_store,
     type HistoryStore,
@@ -902,6 +904,11 @@ const FORMULA_REVIEW_DELAY_MS = 150;
 const EMPTY_CONFLICTS: readonly PendingStructuralConflict[] = Object.freeze([]);
 const GRID_FOCUS_RESTORE_RETRY_MS = 16;
 const EXTERNAL_CHANGE_FORMATTING_COMPARISON_BUDGET = 1_000_000;
+
+/** `entry` without `fileKindUnknown`, for matching a judged edit (`live_rejected_keys`). */
+function without_kind_unknown(entry: CsvDirtyEntry): CsvDirtyEntry {
+    return entry.fileKindUnknown === true ? copy_dirty_entry(entry, { fileKindUnknown: undefined }) : entry;
+}
 
 function review_value(value: string): string {
     return value === '' ? '(empty)' : value;
@@ -3218,6 +3225,8 @@ export function App(): React.JSX.Element {
         worksheet_id: string | undefined;
         entries: Record<string, CsvDirtyEntry>;
         observed_bases?: Readonly<Record<string, CsvObservedFileBase>>;
+        /** The source generation the window held when the host's read arrived. */
+        source_generation: number;
         removed_keys?: readonly string[];
     } | null>(null);
 
@@ -4576,6 +4585,12 @@ export function App(): React.JSX.Element {
         });
     }, [clear_save_verdict, csv_edit_session_id, fence_edit_session_exit, refused_for_reopen]);
 
+    /**
+     * While a Save pressed earlier runs (one a paste deferred): the
+     * `reported_kind_mark` of its press, so it acknowledges only the reads
+     * shown by then. Unset: a Save pressed now.
+     */
+    const save_pressed_at_ref = useRef<number | undefined>(undefined);
     const begin_save_operation = useCallback((): CsvSaveOperation | undefined => {
         // Both fences refuse before anything a Save starts (the notices
         // below), with a session or without one: nothing is asked of the file.
@@ -4607,6 +4622,10 @@ export function App(): React.JSX.Element {
             host_bridge.postMessage({ type: 'showWarning', message: VIEW_GESTURE_WAIT_MESSAGE });
             return undefined;
         }
+        // Pressing Save after a conflict showed a cell's file side is the
+        // person's acknowledgement of a stored type that could not be
+        // trusted: the kind the host read is what the next Save checks.
+        edit_session_registry_ref.current!.acknowledge_reported_kinds(save_pressed_at_ref.current);
         const sheets = meta_ref.current?.sheets ?? [];
         const preflight = edit_session_registry_ref.current!
             .collect_dirty_worksheets(sheets);
@@ -4833,7 +4852,7 @@ export function App(): React.JSX.Element {
             ) {
                 history_store_ref.current!.install_formula_rewrite_save_barrier();
                 // Cells moved: a known stored kind may name another cell now.
-                edit_session_registry_ref.current!.forget_known_file_sides();
+                edit_session_registry_ref.current!.distrust_known_file_sides(undefined, { entries: true });
             }
         };
         if (incoming.state === 'active') {
@@ -4927,7 +4946,7 @@ export function App(): React.JSX.Element {
             // No row change of this Save is an ordinary one's.
             own_save_receipt_ref.current = undefined;
             // Renumbered rows or columns: known stored kinds are keyed by them.
-            edit_session_registry_ref.current!.forget_known_file_sides();
+            edit_session_registry_ref.current!.distrust_known_file_sides(undefined, { entries: true });
             // Selection by identity: a cursor on a Pending Row lands on the
             // row it became, and a cursor on a source cell on the saved
             // coordinate the receipt maps it to.
@@ -5728,6 +5747,9 @@ export function App(): React.JSX.Element {
                     // check below.
                     const pending_basis_physical_revision = snapshot_identity_ref
                         .current?.sourceBasis.physicalRevision;
+                    // The file revision last applied, for whether this one
+                    // brings new bytes (`refresh_may_move_every_sheet`).
+                    const applied_physical_revision = pending_basis_physical_revision;
                     const pending_basis_source_generation = source_generation_ref.current;
                     snapshot_identity_ref.current = snapshot.identity;
                     // Each sheet's predecessor, by worksheet ID when it has one:
@@ -6118,11 +6140,26 @@ export function App(): React.JSX.Element {
                         // neither remembers the entries this refresh removes
                         // nor carries a kind onto those it brings, through
                         // the merge and the reconciles below: their row:col
-                        // may name other cells now.
+                        // may name other cells now. Bytes this window did not
+                        // prove are its own Save's (another panel's Save,
+                        // another program's change, of any shape) may have
+                        // moved any sheet's, parked sheets' too.
+                        const unproven_bytes = refresh_may_move_every_sheet(
+                            snapshot,
+                            {
+                                sourceGeneration: source_generation_ref.current,
+                                physicalRevision: applied_physical_revision,
+                            },
+                            own_save.deltas,
+                        );
+                        if (unproven_bytes) {
+                            edit_session_registry_ref.current!.distrust_known_file_sides(undefined, { entries: true });
+                        }
                         moved_sheet_indices = sheets_whose_cells_may_have_moved(
                             previous_sheets,
                             next_sheets,
                             own_save.deltas,
+                            unproven_bytes,
                         );
                         const merge_resumes = suspend_known_kinds(moved_sheet_indices);
                         try {
@@ -12475,6 +12512,8 @@ export function App(): React.JSX.Element {
         readonly ticket: number;
         readonly document: number;
         readonly session: string | undefined;
+        /** When it was pressed (`reported_kind_mark`): it acknowledges no read shown after. */
+        readonly pressed_at: number;
         /** Its bound on waiting, armed the first time it has to wait. */
         timer?: number;
     };
@@ -12546,7 +12585,12 @@ export function App(): React.JSX.Element {
                 warn_save_waits_for_header();
                 said = true;
             } else {
-                started = editing_ref.current?.request_save() ?? false;
+                save_pressed_at_ref.current = save.pressed_at;
+                try {
+                    started = editing_ref.current?.request_save() ?? false;
+                } finally {
+                    save_pressed_at_ref.current = undefined;
+                }
             }
         });
         if (!started && !said && edit_session_registry_ref.current!.has_dirty_entries()) {
@@ -12566,6 +12610,8 @@ export function App(): React.JSX.Element {
             ticket: gesture_ticket(),
             document: history_document_ref.current,
             session: csv_edit_session_id_ref.current,
+            // Deferred again while it runs: still the person's first press.
+            pressed_at: save_pressed_at_ref.current ?? reported_kind_mark(),
         };
         return () => {
             // One Save waits at a time: a newer one (a later session's)
@@ -13175,6 +13221,7 @@ export function App(): React.JSX.Element {
                         ...(rejection.observedBases !== undefined
                             ? { observed_bases: rejection.observedBases }
                             : {}),
+                        source_generation: source_generation_ref.current,
                         ...(rejection.removedKeys !== undefined
                             ? { removed_keys: rejection.removedKeys }
                             : {}),
@@ -14668,8 +14715,11 @@ export function App(): React.JSX.Element {
                 // value over a new base (genuinely unjudged), base alone misses
                 // a corrected value over the same stale base, and the run sides
                 // catch a formatting-only replacement.
-                const judged = save_rejection.entries[key];
-                if (dirty_entries_equal(live, judged)) return true;
+                // Whether a stored type is still unconfirmed is the
+                // conflict's own state, not a different edit: it changes when
+                // the person acknowledges, or when new bytes distrust it.
+                const judged = without_kind_unknown(save_rejection.entries[key]);
+                if (dirty_entries_equal(without_kind_unknown(live), judged)) return true;
                 const observed = save_rejection.observed_bases?.[key];
                 if (observed === undefined) return false;
                 // A host observation is handed to GridShell on the first render
@@ -14679,7 +14729,7 @@ export function App(): React.JSX.Element {
                 // edit. Anything else is a fresh, unsubmitted edit and expires the
                 // verdict.
                 return dirty_entries_equal(
-                    live,
+                    without_kind_unknown(live),
                     dirty_entry_with_observed_file_base(judged, observed),
                 );
             });
@@ -14697,12 +14747,18 @@ export function App(): React.JSX.Element {
         if (!save_rejection?.observed_bases || live_rejected_keys.length === 0) {
             return undefined;
         }
+        // The host read the file as it was then; a newer generation's cells
+        // are read again by the next Save, never given an older read.
+        if (save_rejection.source_generation !== source_generation_ref.current) return undefined;
         const entries = live_rejected_keys.flatMap((key) => {
             const observed = save_rejection.observed_bases?.[key];
             return observed === undefined ? [] : [[key, observed] as const];
         });
         return entries.length === 0 ? undefined : Object.fromEntries(entries);
-    }, [live_rejected_keys, save_rejection]);
+    // `applied_snapshot_count` moves with every applied snapshot, so the
+    // source generation read above is current.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [live_rejected_keys, save_rejection, applied_snapshot_count]);
 
     // The active worksheet's structural conflict, whose notice counts what
     // each salvage action does to formulas: Discard for either reason, Keep
@@ -16174,6 +16230,12 @@ export function App(): React.JSX.Element {
                                             {stored_kind_change_detail(entry, observed) !== undefined && (
                                                 <div className="external-change-detail">
                                                     {stored_kind_change_detail(entry, observed)}
+                                                </div>
+                                            )}
+                                            {!formatting_changed && !link_changed
+                                                && unconfirmed_stored_kind_detail(entry, observed) !== undefined && (
+                                                <div className="external-change-detail">
+                                                    {unconfirmed_stored_kind_detail(entry, observed)}
                                                 </div>
                                             )}
                                             {formatting_changed && (

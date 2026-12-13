@@ -1018,6 +1018,36 @@ describe('GridShell CSV save', () => {
         });
     });
 
+    it('records the conflict\'s file side for a kind it could not trust, and Save after acknowledging carries that kind (r26)', async () => {
+        grid_mock.source_row_for_display = () => 1;
+        const dirty: Record<string, CsvDirtyEntry> = {
+            '0:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+        };
+        const store = create_edit_session_store({ session_id: 'session-1' }, dirty);
+        const { post_message, editing_ref } = await render_grid(undefined, {
+            initial_edits: dirty,
+            edit_session: store,
+            host_rejected_keys: ['0:0'],
+            // The Save conflict's side: the host read the file stores text.
+            host_observed_bases: { '0:0': { value: '42', kind: 't' } },
+        });
+
+        // Recorded as the host read it; not yet confirmed by the person.
+        expect(store.get('0:0')).toEqual({
+            value: '81',
+            base: '42',
+            baseKind: 'n',
+            observedBase: { value: '42', kind: 't' },
+            fileKindUnknown: true,
+        });
+        // App's Save acknowledges first (`acknowledge_reported_kinds`).
+        store.acknowledge_reported_kinds('session-1');
+        expect(await request_save(editing_ref)).toBe(true);
+        expect(posted_save(post_message)?.worksheets[0].dirtyEdits).toEqual({
+            '0:0': { value: '81', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' } },
+        });
+    });
+
     it('saves restored equal-value write intent instead of treating it as a no-op', async () => {
         grid_mock.text_for_source_row = () => ['C'];
         const restored: Record<string, CsvDirtyEntry> = {
