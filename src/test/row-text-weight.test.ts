@@ -58,6 +58,9 @@ describe('row text weight', () => {
         const core = new ViewerPanelCore({ webview: { postMessage: async (m: unknown) => { posted.push(m); return true; } } } as any, source);
         try {
             expect(source.meta().sheets[0].estimatedRowBytes).toBeGreaterThan(MAX_ROW_TEXT_BYTES);
+            expect((source as { warnings?: string[] }).warnings).toContain(
+                'Sheet "S": rows 1, 2 hold more text than Excel allows in a cell and are shown empty.',
+            );
             await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId: 'r', generation: (core as any)._generation } as any);
             const rows = posted.find((m) => m.type === 'rowData');
             expect(rows).toMatchObject({ startRow: 0, rows: [], sourceRows: [] });
@@ -78,6 +81,27 @@ describe('row text weight', () => {
         const { estimate } = await page_size(bytes);
         // Three text rows alone fit a page; with 97 blank rows of 256 cells they do not.
         expect(estimate).toBeDefined();
+    });
+
+    it('posts a row within Excel\'s cell limits however heavy, and cuts long header names', async () => {
+        const legal = shared(3, 256, 'q'.repeat(32_767));
+        const source = await build_source_from_buffer(legal, 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
+        const posted: any[] = [];
+        const core = new ViewerPanelCore({ webview: { postMessage: async (m: unknown) => { posted.push(m); return true; } } } as any, source);
+        try {
+            await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId: 'r', generation: (core as any)._generation } as any);
+            expect(posted.find((m) => m.type === 'rowData').rows).toHaveLength(1);
+        } finally {
+            source.close();
+        }
+        const long = await build_source_from_buffer(shared(3, 2, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
+        try {
+            const sheet = long.meta().sheets[0];
+            expect(sheet.columnNames?.[0]).toHaveLength(32_767);
+            expect(sheet.columnHeaderEditTexts?.[0]).toHaveLength(32_767);
+        } finally {
+            long.close();
+        }
     });
 
     it('bounds any page whatever order its rows come in', () => {

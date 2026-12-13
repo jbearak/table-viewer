@@ -44,7 +44,7 @@ export class XlsDataSource implements DataSource {
     constructor(buf: Buffer) {
         const parsed = parse_xls_streaming(buf);
         const has_formatting = parsed.hasFormatting;
-        this.warnings = parsed.warnings;
+        const sheet_warnings: string[] = [];
         this.sheets = parsed.sheets.map((s) => {
             // Fill the columnar store directly from the parse working-set; no
             // intermediate (CellData|null)[][] is ever allocated. The fill seam
@@ -52,7 +52,8 @@ export class XlsDataSource implements DataSource {
             // used to apply inline.
             // Only rows that hold cells are stored, as in the .xlsx source, so
             // a DIMENSION declaring a million empty rows costs nothing.
-            const { store, estimatedRowBytes } = weighed_sheet_store(s);
+            const { store, estimatedRowBytes, warning } = weighed_sheet_store(s);
+            if (warning !== undefined) sheet_warnings.push(warning);
             return {
                 name: s.name,
                 rowCount: s.rowCount,
@@ -64,6 +65,7 @@ export class XlsDataSource implements DataSource {
                 store,
             };
         });
+        this.warnings = [...parsed.warnings, ...sheet_warnings];
         this._meta = {
             hasFormatting: has_formatting,
             sheets: this.sheets.map((s) => ({

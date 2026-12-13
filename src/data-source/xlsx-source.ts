@@ -100,12 +100,14 @@ export class XlsxDataSource implements DataSource {
     static async create(buf: Uint8Array): Promise<XlsxDataSource> {
         const parsed = await parse_xlsx_streaming(buf);
         const has_formatting = parsed.hasFormatting;
+        const sheet_warnings: string[] = [];
         const sheets: SheetEntry[] = parsed.sheets.map((s) => {
             // Fill the store directly from the parse working-set; no
             // intermediate (CellData|null)[][] is ever allocated. The fill seam
             // applies the same null/blank + raw-normalization rules this loop
             // used to apply inline, and stores only the rows that hold cells.
-            const { store, estimatedRowBytes } = weighed_sheet_store(s);
+            const { store, estimatedRowBytes, warning } = weighed_sheet_store(s);
+            if (warning !== undefined) sheet_warnings.push(warning);
             return {
                 name: s.name,
                 worksheetId: s.worksheetId,
@@ -133,7 +135,7 @@ export class XlsxDataSource implements DataSource {
                 store,
             };
         });
-        return new XlsxDataSource(sheets, has_formatting, parsed.warnings, buf);
+        return new XlsxDataSource(sheets, has_formatting, [...parsed.warnings, ...sheet_warnings], buf);
     }
 
     meta(): WorkbookMeta {

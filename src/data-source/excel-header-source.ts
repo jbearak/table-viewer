@@ -21,6 +21,7 @@ import {
 import type { MergeRange } from '../types';
 import { sanitize_excel_header_overrides } from '../types';
 import { normalized_column_name } from '../column-name';
+import { MAX_XLSX_CELL_TEXT_CHARACTERS } from '../spreadsheet-safety';
 
 const DETECTION_DATA_ROWS = 32;
 const DETECTION_MAX_COLUMNS = 256;
@@ -912,9 +913,16 @@ function manual_row_names(
         1,
     ).rows[0];
     for (const column of inherited_columns) {
-        names[column] = header_text(preceding_row?.[column] ?? null);
+        names[column] = header_snapshot_text(header_text(preceding_row?.[column] ?? null));
     }
     return names;
+}
+
+/** Header texts travel in every snapshot, several times over. One longer
+ * than an Excel cell holds is cut to that length: as a name it is still
+ * recognisable, and a rename based on it fails the base check on Save. */
+function header_snapshot_text(text: string): string {
+    return text.length > MAX_XLSX_CELL_TEXT_CHARACTERS ? text.slice(0, MAX_XLSX_CELL_TEXT_CHARACTERS) : text;
 }
 
 function first_row_names(
@@ -922,7 +930,7 @@ function first_row_names(
     row: readonly (RenderedCell | null)[] | undefined,
 ): string[] {
     return Array.from({ length: sheet.columnCount }, (_, column) => (
-        header_text(row?.[column] ?? null)
+        header_snapshot_text(header_text(row?.[column] ?? null))
     ));
 }
 
@@ -933,7 +941,7 @@ function header_row_edit_texts(
     return Array.from({ length: sheet.columnCount }, (_, column) => {
         const cell = row?.[column];
         if (!cell) return '';
-        return cell.formula ?? cell.raw ?? '';
+        return header_snapshot_text(cell.formula ?? cell.raw ?? '');
     });
 }
 

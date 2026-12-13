@@ -11,6 +11,8 @@ import { SparseRowStoreBuilder, type SheetStore } from './sparse-row-store';
 export function weighed_sheet_store(sheet: StreamingSheet): {
     store: SheetStore;
     estimatedRowBytes: number | undefined;
+    /** A warning naming rows shown empty because they hold too much text. */
+    warning?: string;
 } {
     // A sparse fill leaves rows it holds nothing for blank, and the grid is
     // still sent a blank cell for each of their columns.
@@ -38,5 +40,15 @@ export function weighed_sheet_store(sheet: StreamingSheet): {
         sheet.fill(weigh(dense));
         store = dense.build();
     }
-    return { store, estimatedRowBytes: weights.finish(GRID_PAGE_ROWS) };
+    const withheld = weights.withheld();
+    const named = withheld.slice(0, 3).map((row) => row + 1).join(', ');
+    return {
+        store,
+        estimatedRowBytes: weights.finish(GRID_PAGE_ROWS),
+        ...(withheld.length === 0 ? {} : {
+            warning: `Sheet "${sheet.name}": ${withheld.length === 1 ? 'row' : 'rows'} ${named}`
+                + `${withheld.length > 3 ? ` and ${withheld.length - 3} more` : ''} hold more text than Excel `
+                + 'allows in a cell and are shown empty.',
+        }),
+    };
 }
