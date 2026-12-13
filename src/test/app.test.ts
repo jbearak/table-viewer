@@ -10103,6 +10103,28 @@ describe('editing session save and release', () => {
         });
     });
 
+    it('does not run a Save deferred behind a paste in an edit session begun after its own ended', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        const { post_message } = await render_app();
+        const capabilities = (session: string) => ({
+            csvEditable: true,
+            csvEditingSupported: true,
+            csvEditSessionId: session,
+        });
+        await dispatch_host_message(
+            initial_snapshot_message(make_meta(['People'], false), { capabilities: capabilities('session-a') })
+        );
+        const asked = (grid_shell_mock.latest_props!.on_save_deferred_for_paste as () => () => void)();
+        await dispatch_host_message(refresh_snapshot_message(make_meta(['People'], false), {
+            capabilities: capabilities('session-b'),
+        }));
+        grid_shell_mock.request_save.mockClear();
+        post_message.mockClear();
+        await act(async () => { asked(); });
+        expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
+        expect(post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
     it('keeps the workbook session when a dirty sibling blocks save preflight', async () => {
         grid_shell_mock.has_uncommitted_changes = false;
         grid_shell_mock.request_save.mockReturnValue(false);

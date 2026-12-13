@@ -12453,7 +12453,11 @@ export function App(): React.JSX.Element {
     // the ordinary Save, by whichever grid is mounted then: one that replaced
     // the paste's grid (a refresh mid-wait) or, if none is mounted yet, the
     // next one.
-    const save_after_paste_ref = useRef<{ readonly ticket: number; readonly document: number } | null>(null);
+    const save_after_paste_ref = useRef<{
+        readonly ticket: number;
+        readonly document: number;
+        readonly session: string | undefined;
+    } | null>(null);
     const run_save_after_paste = useCallback(() => {
         const save = save_after_paste_ref.current;
         if (save === null) return;
@@ -12467,10 +12471,18 @@ export function App(): React.JSX.Element {
             host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_REPLACED_MESSAGE });
             return;
         }
+        // The edit session it was asked for has ended (a Discard, say) and
+        // another has begun: what that one holds was not asked to be saved,
+        // and what was is gone with its session.
+        if (csv_edit_session_id_ref.current !== save.session) return;
         with_gesture_ticket(save.ticket, () => request_save_or_remain_dirty());
     }, [request_save_or_remain_dirty, with_gesture_ticket]);
     const defer_save_for_paste = useCallback(() => {
-        const save = { ticket: gesture_ticket(), document: loaded_document_ref.current };
+        const save = {
+            ticket: gesture_ticket(),
+            document: loaded_document_ref.current,
+            session: csv_edit_session_id_ref.current,
+        };
         return () => {
             save_after_paste_ref.current = save;
             run_save_after_paste();

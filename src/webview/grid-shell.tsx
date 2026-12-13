@@ -8393,8 +8393,9 @@ export function GridShell({
         // (or stop for it) after the Save took a snapshot without its values.
         // The Save is taken, and runs once the paste has landed or stopped
         // (`admit_paste`); presses meanwhile ask for that one Save.
-        if (paste_tickets_ref.current[0]?.admitted !== undefined) {
-            save_after_paste_ref.current ??= on_save_deferred_for_paste_ref.current?.() ?? null;
+        const defer_for_paste = on_save_deferred_for_paste_ref.current;
+        if (paste_tickets_ref.current[0]?.admitted !== undefined && defer_for_paste !== undefined) {
+            save_after_paste_ref.current ??= defer_for_paste();
             return true;
         }
         // A press of Undo or Redo is waiting. The Save was asked for after it:

@@ -130,7 +130,7 @@ async function mount(options: {
     /** Hold each append admission until `release_append` is called. */
     readonly hold_append?: boolean;
     /** App's runner for a Save deferred behind a paste; by default the grid's own Save, as App's reaches it. */
-    readonly on_save_after_paste?: () => void;
+    readonly save_after_paste?: () => void;
     /** Show `append_in_flight` while App adds rows, as App does for a held append. */
     readonly show_append_in_flight?: boolean;
     readonly extra_props?: Partial<GridShellProps>;
@@ -201,7 +201,7 @@ async function mount(options: {
         on_append_rows,
         on_save_request,
         editing_ref,
-        on_save_deferred_for_paste: () => options.on_save_after_paste
+        on_save_deferred_for_paste: () => options.save_after_paste
             ?? (() => { editing_ref.current?.request_save(); }),
         ...options.extra_props,
     } as unknown as GridShellProps;
@@ -668,30 +668,30 @@ it('still saves, with the edit that stopped it, a Save asked for while a paste w
 });
 
 it("hands a Save asked for while a paste waited to App's Save once the paste ends", async () => {
-    const on_save_after_paste = vi.fn();
-    const view = await mount({ hold_append: true, on_save_after_paste });
+    const save_after_paste = vi.fn();
+    const view = await mount({ hold_append: true, save_after_paste });
     await view.show(ROWS - 16);
     await view.take('copy');
     const finish = await view.start_paste(ROWS - 30);
     await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
     act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
-    expect(on_save_after_paste).not.toHaveBeenCalled();
+    expect(save_after_paste).not.toHaveBeenCalled();
     view.release_append();
     await finish();
-    await vi.waitUntil(() => on_save_after_paste.mock.calls.length > 0);
-    expect(on_save_after_paste).toHaveBeenCalledTimes(1);
+    await vi.waitUntil(() => save_after_paste.mock.calls.length > 0);
+    expect(save_after_paste).toHaveBeenCalledTimes(1);
     expect(view.pending.snapshot().appendedRows).toHaveLength(30);
     expect(view.on_save_request).not.toHaveBeenCalled();
     // No Save asked for: none run.
     const again = await view.start_paste(ROWS - 30);
     view.release_append();
     await again();
-    expect(on_save_after_paste).toHaveBeenCalledTimes(1);
+    expect(save_after_paste).toHaveBeenCalledTimes(1);
 });
 
 it('hands App the Save asked for while a paste waited, even if the grid goes away first', async () => {
-    const on_save_after_paste = vi.fn();
-    const view = await mount({ hold_append: true, on_save_after_paste });
+    const save_after_paste = vi.fn();
+    const view = await mount({ hold_append: true, save_after_paste });
     await view.show(ROWS - 16);
     await view.take('copy');
     const finish = await view.start_paste(ROWS - 30);
@@ -701,7 +701,7 @@ it('hands App the Save asked for while a paste waited, even if the grid goes awa
     view.unmount();
     view.release_append();
     await finish();
-    await vi.waitUntil(() => on_save_after_paste.mock.calls.length > 0);
-    expect(on_save_after_paste).toHaveBeenCalledTimes(1);
+    await vi.waitUntil(() => save_after_paste.mock.calls.length > 0);
+    expect(save_after_paste).toHaveBeenCalledTimes(1);
     expect(ctx.warnings).toEqual([]);
 });
