@@ -64,6 +64,7 @@ import {
     capture_xlsx_append_row_format,
     write_xlsx_workbook_cell_edits,
     xlsx_append_style_dependency_fingerprint,
+    xlsx_stored_cell_kinds,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
@@ -195,6 +196,9 @@ import {
     type CsvDirtyEntry,
     type ExcelHeaderChange,
     dirty_entries_equal,
+    dirty_entry_observed_base,
+    is_stored_cell_kind,
+    type StoredCellKind,
     dirty_entry_link_changed,
     dirty_entry_writes_value,
     is_wire_save_correlation,
@@ -7955,6 +7959,65 @@ export function attach_viewer(
         return { revision: snapshot.revision, state: rest };
     }
 
+    /**
+     * The first worksheet whose entries recording a stored kind (a cell
+     * history replayed over a value a save wrote) no longer find that kind in
+     * `raw`, as a save rejection; undefined when none does. `raw` must be the
+     * digest-verified bytes this session parsed, so the kinds describe the
+     * same file, and the same worksheet order, as the text bases validated
+     * against `src`. Read synchronously: no wait opens between verification
+     * and the write. Every other save reads nothing here.
+     */
+    function stored_kind_rejection(
+        worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
+        raw: Uint8Array,
+        src: DataSource,
+        plan: SavePlan,
+    ): CsvSaveRejection | undefined {
+        if (file_format.id !== 'xlsx') return undefined;
+        for (const [index, worksheet] of worksheets.entries()) {
+            const kinded: Record<string, CsvDirtyEntry> = {};
+            const wanted: (readonly [number, number])[] = [];
+            for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
+                if (entry.baseKind === undefined && dirty_entry_observed_base(entry).kind === undefined) continue;
+                const coordinates = parse_cell_key(key);
+                if (coordinates === undefined) continue;
+                kinded[key] = entry;
+                wanted.push([coordinates.sourceRow, coordinates.sourceColumn]);
+            }
+            if (wanted.length === 0) continue;
+            let kinds: Map<string, StoredCellKind> | undefined = new Map();
+            try {
+                for (const [key, kind] of xlsx_stored_cell_kinds(raw, worksheet.sheetIndex, wanted)) {
+                    if (is_stored_cell_kind(kind)) kinds.set(key, kind);
+                }
+            } catch (error) {
+                // Kinds that cannot be read leave text alone to decide, as
+                // before kinds were recorded, rather than a conflict that no
+                // retry could clear.
+                log_sanitized_failure('Could not read the stored kinds of saved cells', error);
+                kinds = undefined;
+            }
+            const validation = validate_dirty_bases(
+                kinded,
+                src.meta().sheets[worksheet.sheetIndex]?.sourceRowCount ?? 0,
+                (source_row, col) => plan.observed_bases[index]?.get(`${source_row}:${col}`),
+                plan.observed_rich
+                    ? (source_row, col) => plan.observed_rich?.[index]?.get(`${source_row}:${col}`)
+                    : undefined,
+                plan.observed_links
+                    ? (source_row, col) => plan.observed_links?.[index]?.get(`${source_row}:${col}`)
+                    : undefined,
+                // A cell the verified scan found nothing stored in is `x`.
+                kinds === undefined
+                    ? undefined
+                    : (source_row, col) => kinds!.get(`${source_row}:${col}`) ?? 'x',
+            );
+            if (validation.type !== 'valid') return base_validation_save_rejection(validation, index);
+        }
+        return undefined;
+    }
+
     function validate_restored_pending_edits(
         src: DataSource,
         pending_edits: SheetPendingEditCells,
@@ -12714,6 +12777,9 @@ export function attach_viewer(
         operation: CsvSaveHostOperation,
         warning?: string,
         error?: unknown,
+        // A base the verified bytes contradict: reported as the early
+        // validation's rejections are, for the renderer to show.
+        rejection?: CsvSaveRejection,
     ): void {
         if (!save_operation_owns_lifecycle(operation)) return;
         active_save_operation = undefined;
@@ -12728,7 +12794,7 @@ export function attach_viewer(
             type: 'saveResult',
             success: false,
             lifecycle,
-            basesValidated: true,
+            ...(rejection === undefined ? { basesValidated: true as const } : { rejection }),
         });
     }
 
@@ -13369,6 +13435,8 @@ export function attach_viewer(
         for (let index = 0; index < identity.worksheets.length; index += 1) {
             const worksheet = identity.worksheets[index];
             const sheet_meta = sheet_metas[worksheet.sheetIndex];
+            // Text, runs and links only: stored kinds are checked once the
+            // bytes are verified (`stored_kind_rejection`).
             const validation = sheet_meta
                 ? validate_dirty_bases(
                     worksheet.dirtyEdits,
@@ -13549,6 +13617,15 @@ export function attach_viewer(
             // A refresh that adopts other bytes from here on bumps this, even
             // when they keep the size and mtime the final stat compares.
             const verified_physical_revision = file_coordinator.authority().physicalRevision;
+
+            // The stored kinds some replayed bases record, read from these same
+            // verified bytes: the number 42 and the text "42" read alike, so a
+            // kind another program changed is a conflict text cannot see.
+            const kind_rejection = stored_kind_rejection(identity.worksheets, current_raw, src, plan);
+            if (kind_rejection !== undefined) {
+                finish_save_failure(operation, undefined, undefined, kind_rejection);
+                return;
+            }
 
             // `current_raw` is now known to be the bytes this session parsed, so
             // it is the correct base for a splice as well as for the comparison

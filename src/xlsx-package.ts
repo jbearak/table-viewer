@@ -1256,6 +1256,71 @@ function stored_cell_kind(type: string | null, has_formula: boolean, has_value: 
     }
 }
 
+/** {@link stored_cell_kind} of one scanned `<c>` whose `t` attribute is `type`. */
+function stored_kind_of_cell(
+    xml: Uint8Array,
+    cell: { readonly inner_start: number; readonly inner_end: number },
+    type: string | null,
+): string | null {
+    if (cell.inner_end <= cell.inner_start) return null;
+    const string_item = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
+    return stored_cell_kind(
+        type,
+        find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+        holds_text(xml, 'v', cell.inner_start, cell.inner_end)
+            || (string_item !== null && holds_text(
+                xml,
+                't',
+                string_item.inner_start,
+                string_item.inner_end,
+                true,
+            )),
+    );
+}
+
+/**
+ * Each requested cell's {@link stored_cell_kind} in one worksheet of `raw`, by
+ * `row:col` key (zero-based worksheet coordinates, as edit keys name them). A
+ * cell with no stored `<c>`, or one holding nothing, is left out. One scan
+ * of the rows that hold a requested cell.
+ */
+export function xlsx_stored_cell_kinds(
+    raw: Uint8Array,
+    sheet_index: number,
+    keys: Iterable<readonly [number, number]>,
+): ReadonlyMap<string, string> {
+    const wanted = new Map<number, Set<number>>();
+    for (const [row, col] of keys) {
+        let cols = wanted.get(row);
+        if (cols === undefined) wanted.set(row, cols = new Set());
+        cols.add(col);
+    }
+    const kinds = new Map<string, string>();
+    if (wanted.size === 0) return kinds;
+    let zip: ZipPackage;
+    try {
+        zip = ZipPackage.open(raw);
+    } catch {
+        throw new Error('Not a valid .xlsx file');
+    }
+    const part = worksheet_part_entries_from_package(zip)[sheet_index];
+    if (!part) throw new Error('Could not locate a worksheet');
+    const content = read_part_bytes(zip, `/${part.path}`);
+    if (!content) throw new Error('Could not read a worksheet');
+    const xml = worksheet_scan_input(content);
+    const sheet_data = writable_worksheet_sheet_data(xml).element;
+    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        capture_cell: (row) => wanted.has(row),
+        on_cell: (row, col, cell) => {
+            if (!wanted.get(row)?.has(col)) return;
+            const kind = stored_kind_of_cell(xml, cell, get_tag_attr(xml, cell.start, cell.inner_start, 't'));
+            // As in `kinds_at`: the last `<c>` holding something wins.
+            if (kind !== null) kinds.set(`${row}:${col}`, kind);
+        },
+    });
+    return kinds;
+}
+
 /**
  * Whether the first `name` element in `[from, to)` (or, with `every`, any of
  * them: each run of an inline string has its own `<t>`) holds character data.
@@ -1369,23 +1434,7 @@ export function xlsx_saved_append_row_reader(
                 cells.push({
                     col,
                     raw_style: get_tag_attr(xml, cell.start, cell.inner_start, 's'),
-                    kind: cell.inner_end <= cell.inner_start
-                        ? null
-                        : stored_cell_kind(
-                            type,
-                            find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
-                            holds_text(xml, 'v', cell.inner_start, cell.inner_end)
-                                || (() => {
-                                    const string_item = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
-                                    return string_item !== null && holds_text(
-                                        xml,
-                                        't',
-                                        string_item.inner_start,
-                                        string_item.inner_end,
-                                        true,
-                                    );
-                                })(),
-                        ),
+                    kind: stored_kind_of_cell(xml, cell, type),
                 });
             },
         });

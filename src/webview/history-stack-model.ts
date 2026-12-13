@@ -21,14 +21,17 @@ import {
     type SavedAppendedRowSnapshot,
     type StructuralBasis,
     pending_rows,
+    saved_row_cell_is_stored,
     RESTORED_FORMAT_TEMPLATE_PREFIX,
 } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
 import { append_source_rows_to_layout, type ColumnLayout, type RowLayout } from '../worksheet-layout';
 import {
+    is_stored_cell_kind,
     same_worksheet_target,
     worksheet_target_key,
     worksheet_target_matches,
+    type StoredCellKind,
     type CellHighlightColor,
     type ExcelHeaderSide,
     type FilterEntry,
@@ -42,6 +45,7 @@ import {
     build_cell_history_delta,
     combined_overlay,
     history_value,
+    history_value_with_kind,
     history_values_equal,
     hyperlink_only_overlay,
     rebase_saved_cell_delta,
@@ -1190,14 +1194,39 @@ function rekey_saved_row_provenance(
     };
 }
 
+/**
+ * Each saved cell's stored kind, by column, from the receipt's `valueKinds`:
+ * one letter per stored cell of `cells` (`saved_row_cell_is_stored`), in key
+ * order (`saved-append-row.ts`'s `stored_value_kinds`). `x` (a link on an
+ * empty cell) records none, and a receipt without kinds, or one whose kinds
+ * do not line up, records nothing.
+ */
+function saved_row_cell_kinds(
+    saved: SavedHistoryRowAssignment['savedRow'],
+): ReadonlyMap<number, StoredCellKind> {
+    const kinds = new Map<number, StoredCellKind>();
+    // The receipt validator's own pairing: one letter per stored cell. On
+    // any mismatch no cell gets a kind rather than a shifted one.
+    const columns = Object.keys(saved.cells)
+        .filter((column) => saved_row_cell_is_stored(saved.cells[column]));
+    if (saved.valueKinds === undefined || saved.valueKinds.length !== columns.length) return kinds;
+    columns.forEach((column, index) => {
+        const kind = saved.valueKinds![index];
+        if (is_stored_cell_kind(kind)) kinds.set(Number(column), kind);
+    });
+    return kinds;
+}
+
 /** Represent a historical pending-row cell as an overlay over its saved value. */
 function saved_row_cell_overlay(
     historical: PendingRowCell | undefined,
     persisted: PendingRowCell | undefined,
     keep_move = false,
+    // How the save stored `persisted`, which its text alone does not say.
+    persisted_kind?: StoredCellKind,
 ): CellOverlayState {
     const value = pending_cell_value(historical);
-    const base = pending_cell_value(persisted);
+    const base = history_value_with_kind(pending_cell_value(persisted), persisted_kind);
     const link = pending_cell_link(historical);
     const base_link = pending_cell_link(persisted);
     const value_changed = !history_values_equal(value, base);
@@ -1265,7 +1294,9 @@ function saved_row_cell_changes(
         ...Object.keys(assignment.savedRow.cells),
     ].map(Number));
     const changes: HistoryChange[] = [];
+    const saved_kinds = saved_row_cell_kinds(assignment.savedRow);
     for (const source_column of [...columns].sort((left, right) => left - right)) {
+        const saved_kind = saved_kinds.get(source_column);
         const before = delta.before === null
             ? absent_overlay()
             : saved_row_cell_overlay(
@@ -1279,6 +1310,8 @@ function saved_row_cell_changes(
                     assignment.worksheet,
                     assignments,
                 ),
+                false,
+                saved_kind,
             );
         const after = delta.after === null
             ? absent_overlay()
@@ -1300,6 +1333,7 @@ function saved_row_cell_changes(
                     delta.before?.cells[source_column],
                     delta.after.cells[source_column],
                 ),
+                saved_kind,
             );
         const cell = build_cell_history_delta({
             worksheet: assignment.worksheet,

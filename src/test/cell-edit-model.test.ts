@@ -14,7 +14,10 @@ import {
 import {
     decode_stored_per_file_state,
     dirty_entries_equal,
+    dirty_entry_with_observed_file_base,
+    is_strict_wire_dirty_entry,
     is_wire_csv_save_rejection,
+    stored_kind_change_detail,
     sanitized_dirty_entry,
     sanitized_wire_dirty_entry,
     sanitized_wire_save_maps,
@@ -220,6 +223,44 @@ describe('sanitized_dirty_entry', () => {
             ...base,
             observedBase: { value: 'now', runs: { runs: [{ text: 'different' }] } },
         })).toEqual(base);
+    });
+});
+
+describe('stored kinds on dirty entries', () => {
+    it('keeps a valid stored kind and drops anything else', () => {
+        expect(sanitized_wire_dirty_entry({
+            value: '', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' },
+        })).toEqual({ value: '', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' } });
+        expect(sanitized_wire_dirty_entry({
+            value: '', base: '42', baseKind: 'number', observedBase: { value: '42', kind: 7 },
+        })).toEqual({ value: '', base: '42', observedBase: { value: '42' } });
+        expect(is_strict_wire_dirty_entry({ value: '', base: '42', baseKind: 'n' })).toBe(true);
+        expect(is_strict_wire_dirty_entry({ value: '', base: '42', baseKind: 'z' })).toBe(false);
+        expect(is_strict_wire_dirty_entry({
+            value: '', base: '42', observedBase: { value: '42', kind: 'q' },
+        })).toBe(false);
+    });
+
+    it('names a type change for the conflict notice', () => {
+        expect(stored_kind_change_detail({ baseKind: 'n' }, { kind: 't' }))
+            .toBe('Type changed in the file (number → text).');
+        expect(stored_kind_change_detail({ baseKind: 'n' }, { kind: 'n' })).toBeUndefined();
+        expect(stored_kind_change_detail({}, { kind: 't' })).toBeUndefined();
+        expect(stored_kind_change_detail({ baseKind: 'n' }, undefined)).toBeUndefined();
+    });
+
+    it('marks a kind-only file change, and only one both sides know', () => {
+        const entry = { value: '', base: '42', baseKind: 'n' as const };
+        expect(dirty_entry_with_observed_file_base(entry, { value: '42', kind: 't' }).observedBase)
+            .toEqual({ value: '42', kind: 't' });
+        expect(dirty_entry_with_observed_file_base(entry, { value: '42', kind: 'n' }).observedBase)
+            .toBeUndefined();
+        // The renderer's own observations carry no kind.
+        expect(dirty_entry_with_observed_file_base(entry, { value: '42' }).observedBase).toBeUndefined();
+        // An entry recorded without a kind adopts the host's.
+        expect(dirty_entry_with_observed_file_base({ value: '', base: '42' }, { value: '42', kind: 't' })
+            .observedBase).toBeUndefined();
+        expect(dirty_entries_equal(entry, { value: '', base: '42' })).toBe(false);
     });
 });
 

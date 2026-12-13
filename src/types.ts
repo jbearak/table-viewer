@@ -2201,6 +2201,13 @@ export interface CsvDirtyEntry {
      * and plain literal = strings. New literals always carry runs. */
     readonly baseFormula?: true;
     /**
+     * How the workbook stored `base`, when history knows it from a save
+     * receipt (see {@link StoredCellKind}). The number 42 and the text "42"
+     * read alike, so without it a Save validates a base whose kind another
+     * program changed as unchanged. Absent means unknown: text alone decides.
+     */
+    readonly baseKind?: StoredCellKind;
+    /**
      * Pending whole-cell hyperlink, when the user changed it: a link to write,
      * or `null` to clear. ABSENT means "no link change" — the value dimension
      * alone is dirty and the save leaves the cell's link untouched. A
@@ -2277,12 +2284,47 @@ export interface CsvDirtyEntry {
     readonly formulaAnchors?: FormulaAnchors;
 }
 
+/**
+ * What a stored XLSX `<c>` is, as one letter (`xlsx-package.ts`'s
+ * `stored_cell_kind`): `f` formula, `t` text, `b` boolean, `e` error, `i` ISO
+ * date cell, `n` number; and `x` for a cell that stores no value, such as a
+ * link's display text on an empty cell (the letter saved-row receipts use).
+ */
+export type StoredCellKind = 'f' | 't' | 'b' | 'e' | 'i' | 'n' | 'x';
+
+export function is_stored_cell_kind(value: unknown): value is StoredCellKind {
+    return value === 'f' || value === 't' || value === 'b'
+        || value === 'e' || value === 'i' || value === 'n' || value === 'x';
+}
+
+const STORED_CELL_KIND_NAMES: Readonly<Record<StoredCellKind, string>> = {
+    f: 'formula', t: 'text', b: 'true/false', e: 'error', i: 'date', n: 'number', x: 'no stored value',
+};
+
+/**
+ * A conflict notice's line for a cell whose stored type changed in the file
+ * (`type changed (number → text)`), or undefined when it did not or either
+ * side's type is unknown. A change of type alone leaves the text the same, so
+ * without it the notice would show two identical values.
+ */
+export function stored_kind_change_detail(
+    entry: Pick<CsvDirtyEntry, 'baseKind'>,
+    observed: Pick<CsvObservedFileBase, 'kind'> | undefined,
+): string | undefined {
+    const before = entry.baseKind;
+    const after = observed?.kind;
+    if (before === undefined || after === undefined || before === after) return undefined;
+    return `Type changed in the file (${STORED_CELL_KIND_NAMES[before]} → ${STORED_CELL_KIND_NAMES[after]}).`;
+}
+
 /** The latest persisted side of a cell carrying a pending edit. */
 export interface CsvObservedFileBase {
     readonly formula?: true;
     readonly value: string;
     readonly runs?: RichText;
     readonly link?: CellHyperlink | null;
+    /** How the file stored it, when the host read that (see `CsvDirtyEntry.baseKind`). */
+    readonly kind?: StoredCellKind;
 }
 
 export interface CellMoveIntent {
@@ -2562,6 +2604,7 @@ export type CsvDirtyMap = Readonly<Record<string, CsvDirtyEntry>>;
 
 export interface DirtyEntryOptions {
     readonly baseFormula?: true;
+    readonly baseKind?: StoredCellKind;
     readonly observedBase?: CsvObservedFileBase;
     readonly writeValue?: true;
     readonly retainValue?: true;
@@ -2594,6 +2637,7 @@ export function make_dirty_entry(
         ...(valueRuns !== undefined ? { valueRuns } : {}),
         ...(baseRuns !== undefined ? { baseRuns } : {}),
         ...(options.baseFormula === true ? { baseFormula: true as const } : {}),
+        ...(options.baseKind !== undefined ? { baseKind: options.baseKind } : {}),
         ...(link !== undefined ? { link } : {}),
         ...(baseLink !== undefined ? { baseLink } : {}),
         ...(options.observedBase !== undefined ? { observedBase: options.observedBase } : {}),
@@ -2636,6 +2680,7 @@ export function copy_dirty_entry(
         {
             observedBase: merged.observedBase,
             baseFormula: merged.baseFormula,
+            baseKind: merged.baseKind,
             writeValue: merged.writeValue,
             retainValue: merged.retainValue,
             formattingKnown: merged.formattingKnown,
@@ -2653,12 +2698,14 @@ export function make_observed_file_base(
     runs?: RichText,
     link?: CellHyperlink | null,
     formula?: true,
+    kind?: StoredCellKind,
 ): CsvObservedFileBase {
     return {
         ...(formula ? { formula } : {}),
         value,
         ...(runs !== undefined ? { runs } : {}),
         ...(link !== undefined ? { link } : {}),
+        ...(kind !== undefined ? { kind } : {}),
     };
 }
 
@@ -2669,6 +2716,7 @@ export function dirty_entry_observed_base(entry: CsvDirtyEntry): CsvObservedFile
         entry.baseRuns,
         entry.link !== undefined ? entry.baseLink ?? null : undefined,
         entry.baseFormula,
+        entry.baseKind,
     );
 }
 
@@ -2711,6 +2759,7 @@ export function dirty_entry_with_observed_file_base(
         observed.runs,
         entry.link !== undefined ? observed.link : undefined,
         observed.formula,
+        observed.kind,
     );
     const original = make_observed_file_base(
         entry.base,
@@ -2720,6 +2769,9 @@ export function dirty_entry_with_observed_file_base(
             : entry.baseRuns,
         entry.link !== undefined ? entry.baseLink ?? null : undefined,
         entry.baseFormula ?? (entry.baseRuns === undefined ? observed.formula : undefined),
+        // Kinds compare only when both are known. The renderer's own
+        // observations carry none, and an entry without one adopts the host's.
+        observed.kind === undefined ? undefined : entry.baseKind ?? observed.kind,
     );
     return copy_dirty_entry(entry, {
         observedBase: observed_file_bases_equal(owned_observed, original)
@@ -2747,6 +2799,7 @@ export function sanitized_dirty_entry(entry: {
     readonly valueRuns?: unknown;
     readonly baseRuns?: unknown;
     readonly baseFormula?: unknown;
+    readonly baseKind?: unknown;
     readonly link?: unknown;
     readonly baseLink?: unknown;
     readonly observedBase?: unknown;
@@ -2790,6 +2843,7 @@ export function sanitized_dirty_entry(entry: {
                 : undefined,
             entry.observedBase.formula === true && entry.observedBase.runs === undefined
                 && is_xlsx_formula_text(entry.observedBase.value) ? true : undefined,
+            is_stored_cell_kind(entry.observedBase.kind) ? entry.observedBase.kind : undefined,
         )
         : undefined;
     const previous_moves = is_plain_record(entry.movedFrom) && Array.isArray(entry.movedFrom.previous)
@@ -2843,6 +2897,7 @@ export function sanitized_dirty_entry(entry: {
             observedBase: observed,
             baseFormula: entry.baseFormula === true && entry.baseRuns === undefined
                 && is_xlsx_formula_text(entry.base) ? true : undefined,
+            baseKind: is_stored_cell_kind(entry.baseKind) ? entry.baseKind : undefined,
             writeValue: entry.writeValue === true ? true : undefined,
             retainValue: entry.retainValue === true ? true : undefined,
             formattingKnown: entry.formattingKnown === true ? true : undefined,
@@ -2883,6 +2938,7 @@ export function sanitized_wire_dirty_entry(entry: unknown): CsvDirtyEntry | unde
         readonly valueRuns?: unknown;
         readonly baseRuns?: unknown;
         readonly baseFormula?: unknown;
+        readonly baseKind?: unknown;
         readonly link?: unknown;
         readonly baseLink?: unknown;
         readonly observedBase?: unknown;
@@ -2929,6 +2985,7 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
     if (value.baseFormula !== undefined && (
         value.baseFormula !== true || value.baseRuns !== undefined || !is_xlsx_formula_text(value.base)
     )) return false;
+    if (value.baseKind !== undefined && !is_stored_cell_kind(value.baseKind)) return false;
     if (value.formattingKnown !== undefined && value.formattingKnown !== true) return false;
     if (value.movedFrom !== undefined && !is_valid_move_provenance(value.movedFrom)) return false;
     if (value.valueEditOrder !== undefined && !is_valid_value_edit_order(value.valueEditOrder)) {
@@ -2959,6 +3016,7 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
             value.observedBase.formula !== true || value.observedBase.runs !== undefined
             || !is_xlsx_formula_text(value.observedBase.value)
         ))
+        || (value.observedBase.kind !== undefined && !is_stored_cell_kind(value.observedBase.kind))
         || has_link !== (value.observedBase.link !== undefined)
     ) return false;
     return value.observedBase.link === undefined
@@ -3020,6 +3078,7 @@ export function dirty_entries_equal(
         && left.base === right.base
         && optional_runs_equal(left.valueRuns, right.valueRuns)
         && left.baseFormula === right.baseFormula
+        && left.baseKind === right.baseKind
         && optional_runs_equal(left.baseRuns, right.baseRuns)
         && optional_links_equal(left.link, right.link)
         && optional_links_equal(left.baseLink, right.baseLink)
@@ -3042,6 +3101,7 @@ export function observed_file_bases_equal(
     if (left === undefined || right === undefined) return left === right;
     return left.value === right.value
         && left.formula === right.formula
+        && left.kind === right.kind
         && optional_runs_equal(left.runs, right.runs)
         && optional_links_equal(left.link, right.link);
 }
@@ -3257,6 +3317,7 @@ export function is_wire_csv_save_rejection(
             observed.link !== undefined
             && !is_nullable_hyperlink(observed.link)
         ) return false;
+        if (observed.kind !== undefined && !is_stored_cell_kind(observed.kind)) return false;
     }
     return true;
 }
@@ -3653,6 +3714,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'valueRuns',
     'baseRuns',
     'baseFormula',
+    'baseKind',
     'link',
     'baseLink',
     'observedBase',

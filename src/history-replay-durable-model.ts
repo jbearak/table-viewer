@@ -146,6 +146,7 @@ export function entry_from_wire_overlay(
         link.kind === 'present' ? link.base : undefined,
         dimension.kind === 'present' ? {
             baseFormula: base.formula,
+            baseKind: base.kind,
             writeValue: dimension.writeValue,
             retainValue: dimension.retainValue,
             formattingKnown: dimension.formattingKnown,
@@ -200,13 +201,23 @@ export interface ReplayCellExpectation {
 function entry_with_persisted_side(
     entry: CsvDirtyEntry,
     expectation: ReplayCellExpectation,
+    stored: CsvDirtyEntry,
 ): CsvDirtyEntry {
     if (entry.link !== undefined && expectation.persistedHyperlink === undefined) return entry;
+    // The prepared persisted side is text: it cannot say how the file stores
+    // it. A kind a Save observed under that same text (a number re-stored as
+    // text, say) is still the file's, so it carries over rather than reading
+    // as a change and refusing every replay of the cell until the next Save.
+    const observed_kind = stored.observedBase?.kind !== undefined
+        && stored.observedBase.value === expectation.persisted.text
+        ? stored.observedBase.kind
+        : undefined;
     return dirty_entry_with_observed_file_base(entry, make_observed_file_base(
         expectation.persisted.text,
         expectation.persisted.runs,
         entry.link !== undefined ? expectation.persistedHyperlink : undefined,
         expectation.persisted.formula,
+        observed_kind,
     ));
 }
 
@@ -245,7 +256,7 @@ export function replay_cell_matches(
         : expected.entry;
     if (expected_entry === undefined) return false;
     if (expected.kind === 'entry') {
-        expected_entry = entry_with_persisted_side(expected_entry, expectation);
+        expected_entry = entry_with_persisted_side(expected_entry, expectation, actual);
     }
     return dirty_entries_equal(expected_entry, actual);
 }

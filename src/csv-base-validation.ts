@@ -42,6 +42,7 @@ import {
     type CsvCellSaveRejection,
     type CsvDirtyMap,
     type CsvObservedFileBase,
+    type StoredCellKind,
 } from './types';
 
 export type BaseValidationOutcome =
@@ -109,6 +110,19 @@ export function validate_dirty_bases(
      * letting the save overwrite a link nobody checked.
      */
     read_link?: (source_row: number, col: number) => CellHyperlink | null | undefined,
+    /**
+     * How the file stores the cell now (`StoredCellKind`, `x` for no stored
+     * value), or undefined when that cannot be read. Consulted only for an
+     * entry that records a kind (a cell history restored over a value a save
+     * wrote): the number 42 and the text "42" read alike, so another
+     * program's change between them is a conflict text cannot see. Compared
+     * exactly with the expected side's kind; an expected side observed with
+     * no kind (replay's or the renderer's text-only reading) conflicts once,
+     * reporting the kind, so the next Save can check it. An unreadable kind,
+     * or no reader, leaves text alone to decide: never a conflict that a
+     * retry cannot clear.
+     */
+    read_kind?: (source_row: number, col: number) => StoredCellKind | undefined,
 ): BaseValidationOutcome {
     const removed_keys: string[] = [];
     const conflicted_keys: string[] = [];
@@ -172,6 +186,9 @@ export function validate_dirty_bases(
                 changed = true;
             }
         }
+        const records_kind = entry.baseKind !== undefined || expected.kind !== undefined;
+        const current_kind = records_kind ? read_kind?.(source_row, col) : undefined;
+        if (!changed && current_kind !== undefined && current_kind !== expected.kind) changed = true;
         if (!changed) continue;
         conflicted_keys.push(key);
         // A missing link reader cannot establish a safe next compare-and-set
@@ -184,6 +201,7 @@ export function validate_dirty_bases(
             current_rich,
             entry.link !== undefined ? current_link : undefined,
             read_rich && !current_rich && is_xlsx_formula_text(current) ? true : undefined,
+            current_kind,
         );
     }
 

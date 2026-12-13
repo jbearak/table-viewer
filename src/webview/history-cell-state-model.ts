@@ -49,6 +49,7 @@ import {
     move_provenance_equal,
     worksheet_target_matches,
     type CsvDirtyEntry,
+    type StoredCellKind,
     type WorksheetTarget,
 } from '../types';
 
@@ -66,6 +67,17 @@ export interface HistoryValue {
     readonly formula?: true;
     readonly text: string;
     readonly runs?: RichText;
+    /**
+     * How a save stored this content, when a receipt said so: the `baseKind`
+     * a replayed entry carries. Not part of {@link history_values_equal}:
+     * it qualifies what the file held, not what the user saw or did.
+     */
+    readonly kind?: StoredCellKind;
+}
+
+/** `value` qualified by the kind a save stored it as, when known. */
+export function history_value_with_kind(value: HistoryValue, kind: StoredCellKind | undefined): HistoryValue {
+    return kind === undefined ? value : { ...value, kind };
 }
 
 export function history_value(text: string, runs?: RichText, formula?: true): HistoryValue {
@@ -291,7 +303,10 @@ export function overlay_state_from_dirty_entry(
     value_intent: ValueDimensionIntent = 'infer',
 ): PresentCellOverlayState {
     const value = history_value(entry.value, entry.valueRuns);
-    const base = history_value(entry.base, entry.baseRuns, entry.baseFormula);
+    const base = history_value_with_kind(
+        history_value(entry.base, entry.baseRuns, entry.baseFormula),
+        entry.baseKind,
+    );
     const base_pending = entry.base_pending === true;
     const link_present = entry.link !== undefined;
     // A link-only entry is the ONLY case where the value fields are not a
@@ -357,6 +372,7 @@ export function dirty_entry_from_overlay_state(
         state.hyperlink.kind === 'present' ? state.hyperlink.base : undefined,
         state.value.kind === 'present' ? {
             baseFormula: base.formula,
+            baseKind: base.kind,
             writeValue: state.value.writeValue,
             retainValue: state.value.retainValue,
             formattingKnown: state.value.formattingKnown,
@@ -1036,6 +1052,7 @@ function copy_value(value: HistoryValue, owner: HistoryActionOwner): HistoryValu
     return {
         text: owner.own_string(value.text),
         ...(value.formula ? { formula: value.formula } : {}),
+        ...(value.kind === undefined ? {} : { kind: value.kind }),
         ...(runs === undefined
             ? {}
             : { runs: { runs: copy_runs(runs.runs, owner) } }),

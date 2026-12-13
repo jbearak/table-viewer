@@ -604,6 +604,52 @@ describe('create_history_store, body starts', () => {
         expect(rows.snapshot().undoStack[0].bodyStarts).toEqual({ 'id:rId1': 2 });
     });
 
+    it('pairs a saved row’s kinds with its stored cells only, past a blank one', () => {
+        // Removing a link before Save can leave a blank cell in the receipt:
+        // it has no stored kind, so it must not shift the others' kinds.
+        const store = create_history_store();
+        const blank = { id: 'pending-a', cells: {}, formatTemplateId: 'plain', createdOrder: 1 };
+        const filled = { ...blank, cells: { 0: { value: '' }, 1: { value: '42' }, 2: { value: 'x' } } };
+        for (const [label, before, after] of [['Append row', null, blank], ['Edit cell', blank, filled]] as const) {
+            store.stage_record({
+                label,
+                changes: [{
+                    kind: 'rowAppend',
+                    delta: {
+                        worksheet: SHEET,
+                        pendingRowId: 'pending-a',
+                        before,
+                        after,
+                        beforeIndex: before === null ? null : 0,
+                        afterIndex: 0,
+                        formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                    },
+                }],
+            }).commit();
+        }
+        const savedRow = Object.freeze({
+            cells: { 0: { value: '' }, 1: { value: '42' }, 2: { value: 'x' } },
+            format: { kind: 'xlsx' as const, templateSourceRow: 8, styleFingerprint: 'styles', cellStyleIndexes: [null] },
+            valueKinds: 'nt',
+            rowXmlDigest: 'a'.repeat(64),
+        });
+        expect(store.rekey_saved_rows([{
+            worksheet: SHEET,
+            pendingRowId: 'pending-a',
+            sourceRow: 8,
+            savedFingerprint: saved_row_snapshot_fingerprint(savedRow),
+            savedRow,
+        }])).toEqual({ kind: 'rekeyed', changed: true });
+        const kinds = Object.fromEntries(store.snapshot().undoStack.at(-1)!.action.changes.flatMap((change) => {
+            if (change.kind !== 'cell') return [];
+            const before = change.delta.beforeOverlay;
+            return before.kind === 'present' && before.value.kind === 'present'
+                ? [[change.delta.sourceColumn, before.value.base.kind ?? null]]
+                : [];
+        }));
+        expect(kinds).toEqual({ 1: 'n', 2: 't' });
+    });
+
     it('keeps a saved workbook row’s kinds and digest in the removal its Undo stages', () => {
         // The host verifies the row by those kinds, and refuses a removal
         // whose saved row no longer matches its fingerprint.

@@ -84,8 +84,10 @@ import {
     copy_dirty_entry,
     sanitized_wire_dirty_entry,
     sanitized_wire_worksheet_target,
+    is_stored_cell_kind,
     type CellHighlightColor,
     type CsvDirtyEntry,
+    type StoredCellKind,
     type WorksheetTarget,
 } from './types';
 
@@ -116,6 +118,7 @@ export interface WireHistoryValue {
     readonly formula?: true;
     readonly text: string;
     readonly runs?: RichText;
+    readonly kind?: StoredCellKind;
 }
 
 export interface WireUntouchedValueDimension {
@@ -498,17 +501,19 @@ function is_source_index(value: unknown): value is number {
 
 function sanitized_wire_history_value(value: unknown): WireHistoryValue | undefined {
     if (!is_plain_record(value) || typeof value.text !== 'string') return undefined;
+    if (value.kind !== undefined && !is_stored_cell_kind(value.kind)) return undefined;
+    const kind = value.kind === undefined ? {} : { kind: value.kind };
     if (value.formula !== undefined) {
         if (value.formula !== true || value.runs !== undefined || !is_xlsx_formula_text(value.text)) return undefined;
-        return Object.freeze({ text: value.text, formula: true as const });
+        return Object.freeze({ text: value.text, formula: true as const, ...kind });
     }
-    if (value.runs === undefined) return Object.freeze({ text: value.text });
+    if (value.runs === undefined) return Object.freeze({ text: value.text, ...kind });
     // Runs must describe the text they accompany, the same smuggling boundary
     // `sanitized_dirty_entry` enforces — but rejected rather than dropped: a
     // history value with its styling silently removed is a different value, and
     // replaying it would rewrite formatting the user never touched.
     if (!is_matching_rich_text(value.runs, value.text)) return undefined;
-    return Object.freeze({ text: value.text, runs: value.runs });
+    return Object.freeze({ text: value.text, runs: value.runs, ...kind });
 }
 
 function sanitized_wire_nullable_hyperlink(
@@ -1042,6 +1047,11 @@ export function history_replay_proposal_digest(
                 write.entry.valueEditOrder ?? null,
                 write.entry.formulaReferenceBases ?? null,
                 write.entry.formulaAnchors ?? null,
+                // Appended only when present, so entries without stored
+                // kinds keep the digest they had before kinds existed.
+                ...(write.entry.baseKind === undefined && write.entry.observedBase?.kind === undefined
+                    ? []
+                    : [['kinds', write.entry.baseKind ?? null, write.entry.observedBase?.kind ?? null]]),
             ],
         ]);
     const highlights = [...request.highlights]

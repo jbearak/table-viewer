@@ -13340,6 +13340,29 @@ describe('editing session save and release', () => {
         expect(review_text).not.toContain('Your pending formatting');
     });
 
+    it('says the type changed when the file re-stored a number as the same text', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(
+            initial_snapshot_message(make_meta(['Sheet1'], false), {
+                capabilities: { csvEditable: true, csvEditingSupported: true },
+            }),
+        );
+        await acquire_editing_session(post_message);
+        await report_grid_editing(true, true, ['0:0'], {
+            '0:0': {
+                value: '',
+                base: '42',
+                baseKind: 'n',
+                formattingKnown: true,
+                observedBase: { value: '42', kind: 't' },
+            },
+        });
+        await click_button('Review changes');
+        const review_text = container!
+            .querySelector('.external-change-review')?.textContent ?? '';
+        expect(review_text).toContain('Type changed in the file (number → text).');
+    });
+
     it('omits Go to cell when the current projection cannot locate it', async () => {
         const { post_message } = await render_app();
         await dispatch_host_message(
