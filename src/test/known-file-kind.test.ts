@@ -19,7 +19,7 @@ import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
 import { use_editing } from '../webview/use-editing';
-import type { EditSessionStore } from '../webview/edit-session-store';
+import { KNOWN_FILE_SIDE_LIMIT, type EditSessionStore } from '../webview/edit-session-store';
 import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
@@ -990,6 +990,48 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before.sourceGeneration);
             expect(latest_snapshot(panel).savedRequest).toBeUndefined();
             expect(latest_snapshot(panel).foreignSave).toBe(true);
+        });
+    });
+
+    describe('past the workbook\'s memory of kinds (r26 overflow)', () => {
+        /** Fill another sheet's memory to the workbook's limit, so the next kind A4 leaves overflows it. */
+        const fill = (cell: Session) => {
+            const other = cell.registry.for_sheet(1);
+            other.install({ session_id: cell.session }, {});
+            for (let row = 0; row < KNOWN_FILE_SIDE_LIMIT; row += 1) {
+                other.commit(cell.session, `${row}:0`, { value: 'x', base: '1', baseKind: 'n' });
+                other.remove(cell.session, `${row}:0`);
+            }
+            return other;
+        };
+
+        it.each([
+            ['Undo of the revert', 'undo'],
+            ['a retype of the cell', 'retype'],
+        ])('ends %s in a conflict once the file stores the number again', async (_name, path) => {
+            const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
+            await acknowledge_text_kind(cell);
+            await cell.type('81');
+            const other = fill(cell);
+            await cell.type('42');
+            // Nothing forgotten silently: both sheets read every free cell as unknown.
+            expect(cell.store.in_unknown_kind_mode()).toBe(true);
+            expect(other.in_unknown_kind_mode()).toBe(true);
+            expect(cell.store.known_file_side('3:0')).toEqual({ unknown: true });
+            // Another program stores the receipt's number again: history's
+            // kind would now pass, and text alone would too.
+            await rewrite_sheet(cell.panel, TEXT_42, NUMBER_42, cell.registry);
+            await cell.reload();
+            if (path === 'undo') await cell.replay('undo');
+            else await cell.type('81');
+            expect(cell.store.get('3:0')).toMatchObject({ value: '81', fileKindUnknown: true });
+            await cell.publish();
+            const result = await cell.save(`overflow-${path}`);
+            expect(result).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', keys: ['3:0'], observedBases: { '3:0': { value: '42', kind: 'n' } } },
+            });
+            expect(tail()).toContain(NUMBER_42);
         });
     });
 

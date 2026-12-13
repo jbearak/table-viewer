@@ -516,8 +516,16 @@ export function create_edit_session_registry(
         limit: known_file_side_limit,
         used: 0,
         recount: () => live_stores().reduce((count, store) => count + store.known_file_side_count(), 0),
-        evict_elsewhere: (requester) => live_stores().some((store) =>
-            store !== requester && store.forget_oldest_known_file_side()),
+        overflow_elsewhere: (requester) => {
+            let largest: EditSessionStore | undefined;
+            for (const store of live_stores()) {
+                if (store === requester || store.known_file_side_count() === 0) continue;
+                if (largest === undefined || store.known_file_side_count() > largest.known_file_side_count()) {
+                    largest = store;
+                }
+            }
+            return largest?.enter_unknown_kind_mode() === true;
+        },
     };
     let pending_stores = new Map<number, PendingRowStore>();
     const pending_parked = new Map<PendingRowStore, {

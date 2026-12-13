@@ -185,15 +185,22 @@ export interface EditSessionStore {
      * sees another program change it. Kept until the cell has an entry again.
      *
      * `UnknownFileKind` where a kind was known but can no longer be trusted
-     * (`distrust_known_file_sides`), and for a cell whose current entry
-     * carries `fileKindUnknown`: an entry that comes back there takes the
-     * sentinel, so Save shows the file side before writing.
+     * (`distrust_known_file_sides`), for a cell whose current entry carries
+     * `fileKindUnknown`, and for every cell with no entry once the sheet's
+     * memory overflowed (`in_unknown_kind_mode`): an entry that comes back
+     * there takes the sentinel, so Save shows the file side before writing.
      */
     known_file_side(key: string): KnownFileKind | undefined;
     /** How many `known_file_side`s this store holds. */
     known_file_side_count(): number;
-    /** Forget the oldest `known_file_side`; false when there is none. */
-    forget_oldest_known_file_side(): boolean;
+    /**
+     * The workbook's `KnownFileSideBudget` overflowed here: no side is kept,
+     * and every cell with no entry reads as `UnknownFileKind`, until the
+     * store is replaced with its document.
+     */
+    in_unknown_kind_mode(): boolean;
+    /** Enter `in_unknown_kind_mode`, freeing every kept side; false when already in it. */
+    enter_unknown_kind_mode(): boolean;
     /**
      * Forget every `known_file_side`, or those in `rows`, for rows whose new
      * content the caller knows the kinds of (a Save receipt's appended or
@@ -487,9 +494,8 @@ export const KNOWN_FILE_SIDE_LIMIT = 100_000;
 
 /**
  * The `known_file_side`s one workbook's stores may keep between them. Past
- * `limit` the oldest are forgotten, the requesting store's first: a forgotten
- * kind leaves its cell's entry to compare text and its own base kind, as
- * before the kind was remembered.
+ * `limit` nothing is forgotten silently: the requesting sheet, then others
+ * as needed, the largest first, enter `in_unknown_kind_mode`.
  */
 export interface KnownFileSideBudget {
     readonly limit: number;
@@ -497,8 +503,8 @@ export interface KnownFileSideBudget {
     used: number;
     /** The exact count across the stores still live. */
     recount(): number;
-    /** Forget the oldest side of a live store other than `store`; false when none has one. */
-    evict_elsewhere(store: EditSessionStore): boolean;
+    /** Put a live store other than `store` that keeps sides into unknown mode; false when none does. */
+    overflow_elsewhere(store: EditSessionStore): boolean;
 }
 
 export function create_edit_session_store(
@@ -536,8 +542,10 @@ export function create_edit_session_store(
         limit: KNOWN_FILE_SIDE_LIMIT,
         used: 0,
         recount: () => known_file_sides.size,
-        evict_elsewhere: () => false,
+        overflow_elsewhere: () => false,
     };
+    // See `in_unknown_kind_mode`.
+    let unknown_kind_mode = false;
     const forget_known = (key: string): void => {
         if (known_file_sides.delete(key)) budget.used -= 1;
     };
@@ -545,10 +553,10 @@ export function create_edit_session_store(
         budget.used -= known_file_sides.size;
         known_file_sides.clear();
     };
-    const forget_oldest_known = (): boolean => {
-        const oldest = known_file_sides.keys().next();
-        if (oldest.done === true) return false;
-        forget_known(oldest.value);
+    const enter_unknown_kind_mode = (): boolean => {
+        if (unknown_kind_mode) return false;
+        unknown_kind_mode = true;
+        forget_all_known();
         return true;
     };
     const distrust_all_known = (): void => {
@@ -558,7 +566,7 @@ export function create_edit_session_store(
     // a removed entry's kind is remembered as unknown and no kind carries over.
     let suspended = 0;
     const remember_removed = (key: string, removed: DirtyEntry | undefined): void => {
-        if (removed === undefined || removed.base_pending) return;
+        if (unknown_kind_mode || removed === undefined || removed.base_pending) return;
         const side = dirty_entry_observed_base(removed);
         if (side.kind === undefined && removed.fileKindUnknown !== true) return;
         // Text and kind are all a consumer reads (`dirty_entry_with_known_file_kind`).
@@ -568,8 +576,14 @@ export function create_edit_session_store(
         forget_known(key);
         if (budget.used >= budget.limit) {
             budget.used = budget.recount();
-            while (budget.used >= budget.limit && (forget_oldest_known() || budget.evict_elsewhere(store))) {
-                // Each pass forgets one.
+            if (budget.used >= budget.limit) {
+                // Past the workbook's limit: this sheet's cells with no entry
+                // all read as unknown from here, rather than a kind forgotten.
+                enter_unknown_kind_mode();
+                while (budget.used >= budget.limit && budget.overflow_elsewhere(store)) {
+                    // Each pass empties one other sheet's memory.
+                }
+                return;
             }
         }
         known_file_sides.set(key, known);
@@ -578,7 +592,7 @@ export function create_edit_session_store(
     const known_file_side = (key: string): KnownFileKind | undefined => {
         const current = state.entries.get(key);
         if (current !== undefined) return current.fileKindUnknown === true ? UNKNOWN_FILE_KIND : undefined;
-        return known_file_sides.get(key);
+        return unknown_kind_mode ? UNKNOWN_FILE_KIND : known_file_sides.get(key);
     };
     // Every write that puts an entry on a cell whose kind is not trusted
     // (`known_file_side` is unknown) gives it the sentinel, whichever path
@@ -773,7 +787,8 @@ export function create_edit_session_store(
         has_pending_base: () => state.pending_base,
         known_file_side,
         known_file_side_count: () => known_file_sides.size,
-        forget_oldest_known_file_side: forget_oldest_known,
+        in_unknown_kind_mode: () => unknown_kind_mode,
+        enter_unknown_kind_mode,
         distrust_known_file_sides: distrust_all_known,
         entry_keeping_known_kind,
         suspend_known_file_sides: () => {
