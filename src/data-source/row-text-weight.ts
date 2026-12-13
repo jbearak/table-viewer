@@ -22,9 +22,18 @@ export const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
  * so such a row of control characters, a 96 MiB message, is withheld. */
 export const MAX_ROW_TEXT_BYTES = 40 * 1024 * 1024;
 
+/**
+ * A page of a sheet paged by measured text (Parquet, .dta) heavier than this
+ * is posted as smaller pages of MAX_SOURCE_BYTES_PER_PAGE instead. Higher than
+ * the page budget, so that ordinary text corpora (100 rows of 50 KB, about
+ * 19 MiB) page as they always have; the files this closes posted 80 and
+ * 200 MB a page.
+ */
+export const MEASURED_PAGE_GATE_BYTES = 24 * 1024 * 1024;
+
 /** Object overhead charged per cell and per rich-text run, generous enough
  * to cover what structured cloning adds around nested objects. */
-export const CELL_OVERHEAD = 96;
+const CELL_OVERHEAD = 96;
 const RUN_OVERHEAD = 64;
 
 /** A shared string's runs are one object referenced by many cells. */
@@ -126,18 +135,6 @@ export function rendered_cell_weight(cell: RenderedCell | null | undefined, memo
         weight += runs_weight;
     }
     return weight;
-}
-
-/**
- * A cell's text, at the same 2 bytes a character as {@link rendered_cell_weight},
- * without the per-cell object overhead. Pages of a source whose estimate comes
- * from the file are measured by this: the overhead is already bounded by the
- * grid's cells-per-page cap, so a wide sheet of short values is never treated
- * as heavy.
- */
-export function rendered_cell_text_weight(cell: RenderedCell | null | undefined): number {
-    if (cell === null || cell === undefined) return 0;
-    return rendered_cell_weight(cell) - CELL_OVERHEAD;
 }
 
 /**

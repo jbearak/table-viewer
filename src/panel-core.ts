@@ -56,9 +56,9 @@ import {
 } from './formula-divergence-review';
 import { MAX_SHEET_ROWS, MAX_WORKBOOK_FORMULAS } from './spreadsheet-safety';
 import {
-    CELL_OVERHEAD,
     MAX_ROW_TEXT_BYTES,
     MAX_SOURCE_BYTES_PER_PAGE,
+    MEASURED_PAGE_GATE_BYTES,
     page_rows_for_row_bytes,
     rendered_cell_weight,
     TextUnitMemo,
@@ -223,17 +223,22 @@ type RowWindowServed = (
 /**
  * What a decoded window of a sheet paged by measured text needs before it is
  * posted, given the request's page size and the sheet's current floor:
- * - `pageSize`: more than a page's text (or a row too heavy to post, in a
- *   page of more than one row). The grid is told to page by `rowBytes`,
- *   whose page size is smaller than `count`, and asks again.
+ * - `pageSize`: a page heavier than MEASURED_PAGE_GATE_BYTES (or a row too
+ *   heavy to post, in a page of more than one row). The grid is told to page
+ *   by `rowBytes`, whose pages hold MAX_SOURCE_BYTES_PER_PAGE and fewer rows
+ *   than `count`, and asks again.
  * - `withheld`: a one-row page whose row is too heavy to post at all.
- * - `raise`: a one-row page heavier than the floor: posted, after telling the
- *   grid so its cache and copy limits follow.
+ * - `raise`: a one-row page heavier than a page and the floor: posted, after
+ *   telling the grid so its cache and copy limits follow.
  * - `post`: as it is.
- * A row over MAX_ROW_TEXT_BYTES weighs MAX_SOURCE_BYTES_PER_PAGE + 1 here, as
- * in RowTextWeights.finish: it needs one-row pages, not limits of its own size.
+ * Weights are rendered_cell_weight's, so the bound on what is posted is
+ * approximate: a structured clone of a page stays near its weight, while JSON
+ * (VS Code's webview transport) can carry up to 1.5 times it for text that
+ * takes three UTF-8 bytes a character. A row over MAX_ROW_TEXT_BYTES weighs
+ * MAX_SOURCE_BYTES_PER_PAGE + 1 in the row weight, as in
+ * RowTextWeights.finish: it needs one-row pages, not limits of its own size.
  */
-export function measure_text_window(
+export function measure_window(
     window: Pick<TransformedRowWindow, 'rows'>,
     count: number,
     floor: number,
@@ -242,21 +247,14 @@ export function measure_text_window(
     let heaviest = 0;
     let withheld = false;
     for (const row of window.rows) {
-        let text = 0;
-        let full = 0;
-        for (const cell of row) {
-            const weight = rendered_cell_weight(cell);
-            full += weight;
-            // As rendered_cell_text_weight, without weighing the cell twice.
-            if (cell !== null && cell !== undefined) text += weight - CELL_OVERHEAD;
-        }
-        const over = full > MAX_ROW_TEXT_BYTES;
-        withheld ||= over;
-        const weight = over ? MAX_SOURCE_BYTES_PER_PAGE + 1 : text;
+        let weight = 0;
+        for (const cell of row) weight += rendered_cell_weight(cell);
         total += weight;
-        heaviest = Math.max(heaviest, weight);
+        const over = weight > MAX_ROW_TEXT_BYTES;
+        withheld ||= over;
+        heaviest = Math.max(heaviest, over ? MAX_SOURCE_BYTES_PER_PAGE + 1 : weight);
     }
-    if (count > 1 && (withheld || (window.rows.length > 1 && total > MAX_SOURCE_BYTES_PER_PAGE))) {
+    if (count > 1 && (withheld || (window.rows.length > 1 && total > MEASURED_PAGE_GATE_BYTES))) {
         const page_rows = Math.max(1, Math.min(
             count - 1,
             Math.floor(MAX_SOURCE_BYTES_PER_PAGE / Math.max(1, heaviest)),
@@ -2343,7 +2341,7 @@ export class ViewerPanelCore {
                 // given key, so caching the empty result is safe.
                 window = { startRow: start_row, rows: [], sourceRows: [] };
             }
-            const measure = measured ? measure_text_window(window, msg.count, floor) : undefined;
+            const measure = measured ? measure_window(window, msg.count, floor) : undefined;
             if (measure?.kind === 'pageSize') {
                 // Not cached: a request at the smaller size is answered from
                 // the source's own decoded-window cache.

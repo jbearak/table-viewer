@@ -5,7 +5,7 @@ import { ParquetDataSource } from '../data-source/parquet-source';
 import {
     MAX_SOURCE_BYTES_PER_PAGE,
     page_rows_for_row_bytes,
-    rendered_cell_text_weight,
+    rendered_cell_weight,
     withheld_rows_warning,
     WithheldRowNotices,
 } from '../data-source/row-text-weight';
@@ -48,8 +48,8 @@ class CountingSource extends FixtureSource {
     }
 }
 
-const text_bytes = (rows: (RenderedCell | null)[][]) =>
-    rows.reduce((total, row) => total + row.reduce((sum, cell) => sum + rendered_cell_text_weight(cell), 0), 0);
+const page_bytes = (rows: (RenderedCell | null)[][]) =>
+    rows.reduce((total, row) => total + row.reduce((sum, cell) => sum + rendered_cell_weight(cell), 0), 0);
 
 const heavy_sheet = (rows: string[][], extra: Partial<FixtureSheet> = {}): FixtureSheet => ({
     name: 'Sheet1',
@@ -68,7 +68,7 @@ describe('pages of a sheet paged by measured text', () => {
     });
 
     it('asks a real Parquet sheet for smaller pages and never posts more than a page of text', async () => {
-        const doc = 'x'.repeat(100_000);
+        const doc = 'x'.repeat(250_000);
         const source = await ParquetDataSource.create(writeParquet({
             variables: [
                 { name: 'id', type: 'long', values: Array.from({ length: 30 }, (_, i) => i) },
@@ -81,15 +81,16 @@ describe('pages of a sheet paged by measured text', () => {
             const [control] = await request(0, 100);
             expect(control.type).toBe('rowPageSize');
             const page = page_rows_for_row_bytes((control as Extract<Posted, { type: 'rowPageSize' }>).estimatedRowBytes);
-            // 400,000 text bytes a row (raw and formatted, 2 bytes a character).
-            expect(page).toBe(20);
+            // About 1,000,000 bytes a row (raw and formatted, 2 bytes a
+            // character): 30 MB, over the gate, in pages of 8 MiB.
+            expect(page).toBe(8);
             const [data] = await request(0, page);
             expect(data.type).toBe('rowData');
             const rows = (data as Extract<Posted, { type: 'rowData' }>).rows;
-            expect(rows).toHaveLength(20);
-            expect(text_bytes(rows)).toBeLessThanOrEqual(MAX_SOURCE_BYTES_PER_PAGE);
+            expect(rows).toHaveLength(8);
+            expect(page_bytes(rows)).toBeLessThanOrEqual(MAX_SOURCE_BYTES_PER_PAGE);
             // The text arrives whole.
-            expect(rows[19][1]!.raw).toBe(doc);
+            expect(rows[7][1]!.raw).toBe(doc);
         } finally {
             source.close();
         }
@@ -128,25 +129,30 @@ describe('pages of a sheet paged by measured text', () => {
     });
 
     it('raises the row weight for a one-row page heavier than a page, then posts it', async () => {
-        const big = 'w'.repeat(1_500_000);
-        const bigger = 'w'.repeat(2_500_000);
+        const big = 'w'.repeat(3_500_000);
+        const bigger = 'w'.repeat(4_000_000);
         const { request } = serve(new FixtureSource([heavy_sheet([['a', big], ['b', big], ['c', bigger]])]));
         const [control] = await request(0, 2);
-        // Two 6 MB rows: one-row pages, at a page's weight.
-        expect(control).toEqual(expect.objectContaining({ type: 'rowPageSize', estimatedRowBytes: MAX_SOURCE_BYTES_PER_PAGE }));
+        // Two 14 MB rows (96 bytes a cell, 4 a character): one-row pages.
+        expect(control).toEqual(expect.objectContaining({ type: 'rowPageSize', estimatedRowBytes: 14_000_196 }));
         expect((await request(0, 1)).map((reply) => reply.type)).toEqual(['rowData']);
         const replies = await request(2, 1);
         expect(replies.map((reply) => reply.type)).toEqual(['rowPageSize', 'rowData']);
-        expect((replies[0] as Extract<Posted, { type: 'rowPageSize' }>).estimatedRowBytes).toBe(10_000_004);
+        expect((replies[0] as Extract<Posted, { type: 'rowPageSize' }>).estimatedRowBytes).toBe(16_000_196);
         expect((replies[1] as Extract<Posted, { type: 'rowData' }>).rows[0][1]!.raw).toBe(bigger);
     });
 
-    it('posts an ordinary wide page whole: cell overhead is not text', async () => {
+    it('posts ordinary pages whole: a wide page, and 100 rows of 50 KB text', async () => {
         const rows = Array.from({ length: 65 }, () => Array.from({ length: 1000 }, () => 'abcdefghij'));
         const { request } = serve(new FixtureSource([heavy_sheet(rows)]));
         const [data] = await request(0, 65);
         expect(data.type).toBe('rowData');
         expect((data as Extract<Posted, { type: 'rowData' }>).rows).toHaveLength(65);
+        // About 20 MB, under the gate.
+        const corpus = Array.from({ length: 100 }, (_, i) => [String(i), `${i}`.padEnd(50_000, 'c')]);
+        const [page] = await serve(new FixtureSource([heavy_sheet(corpus)])).request(0, 100);
+        expect(page.type).toBe('rowData');
+        expect((page as Extract<Posted, { type: 'rowData' }>).rows).toHaveLength(100);
     });
 
     it('leaves sheets without the flag, Compare, and unknown sheets as they were', async () => {
