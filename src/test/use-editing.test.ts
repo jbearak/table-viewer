@@ -2091,6 +2091,25 @@ describe('use_editing — stored kinds across a re-edit', () => {
         });
     });
 
+    it('keeps the base kind when the cell is typed into again after a revert removed the entry', async () => {
+        await render_with(replayed_undo);
+        await act(async () => { hook_result!.commit_edit(3, 0, '42'); });
+        expect(hook_result!.dirty_cells.has('3:0')).toBe(false);
+        await act(async () => { hook_result!.commit_edit(3, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+    });
+
+    it('keeps the base kind when one gesture reverts the cell and then writes it again', async () => {
+        await render_with(replayed_undo);
+        await act(async () => {
+            hook_result!.commit_edits([
+                { source_row: 3, source_col: 0, value: '42' },
+                { source_row: 3, source_col: 0, value: '81' },
+            ]);
+        });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+    });
+
     it('keeps the base kind when a paste covers the cell', async () => {
         await render_with(replayed_undo);
         await act(async () => {

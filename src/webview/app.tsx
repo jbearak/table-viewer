@@ -2632,6 +2632,15 @@ export function App(): React.JSX.Element {
                     ? absent_overlay()
                     : overlay_state_from_dirty_entry(entry);
             },
+            read_known_file_side: (worksheet, source_row, source_column) => {
+                const sheets = meta_ref.current?.sheets;
+                if (sheets === undefined) return undefined;
+                const sheet_index = worksheet_target_index(sheets, worksheet);
+                if (sheet_index === undefined) return undefined;
+                return edit_session_registry_ref.current!
+                    .for_sheet(sheet_index)
+                    .known_file_side(cell_key(source_row, source_column));
+            },
             read_structural: (worksheet) => {
                 const sheets = meta_ref.current?.sheets;
                 if (sheets === undefined) return undefined;

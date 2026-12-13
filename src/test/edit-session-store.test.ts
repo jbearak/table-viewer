@@ -1133,3 +1133,36 @@ describe('edit session store', () => {
         });
     });
 });
+
+describe('edit session store: a removed entry\'s known stored kind', () => {
+    const acknowledged = {
+        value: '81', base: '42', baseKind: 'n' as const, observedBase: { value: '42', kind: 't' as const },
+    };
+
+    it('keeps the file side a removed entry knew a kind for, until the cell has an entry again', () => {
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': acknowledged, '4:0': { value: 'x', base: 'y' } });
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        const removal = store.stage_writes('s', [{ key: '3:0', entry: undefined }, { key: '4:0', entry: undefined }])!;
+        removal.commit();
+        // The acknowledged observation, not the receipt's base kind; an entry
+        // with no kind leaves nothing.
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+        expect(store.known_file_side('4:0')).toBeUndefined();
+        store.commit('s', '3:0', { value: '90', base: '42' });
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toBeUndefined();
+    });
+
+    it('keeps the base kind when the entry observed nothing newer, through remove, clear and discard', () => {
+        const receipt = { value: '', base: '42', baseKind: 'n' as const };
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': receipt, '5:1': receipt });
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        store.clear('s');
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        store.commit('s', '5:1', receipt);
+        store.stage_clear('s')!.commit();
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+    });
+});

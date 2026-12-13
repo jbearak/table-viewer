@@ -2786,6 +2786,27 @@ export function dirty_entry_with_observed_file_base(
 }
 
 /**
+ * `entry` with the stored kind its cell's file side was last known to have.
+ *
+ * `known` is the file side a removed entry of the same cell knew a kind for
+ * (a save receipt's, or a Save conflict the user acknowledged). An entry that
+ * comes back for that cell (a retype after a revert, Undo or Redo of one) is
+ * rebuilt from text, so without this it knows no kind and Save compares text
+ * alone. The kind goes on the entry's file side, never its base, and only
+ * while that side still shows the same text; an entry that already observed a
+ * kind of its own keeps it, as newer.
+ */
+export function dirty_entry_with_known_file_kind(
+    entry: CsvDirtyEntry,
+    known: CsvObservedFileBase | undefined,
+): CsvDirtyEntry {
+    if (known?.kind === undefined || entry.observedBase?.kind !== undefined) return entry;
+    const side = dirty_entry_observed_base(entry);
+    if (side.value !== known.value || side.kind === known.kind) return entry;
+    return dirty_entry_with_observed_file_base(entry, { ...side, kind: known.kind });
+}
+
+/**
  * Copy an untrusted dirty entry into the exact owned shape, keeping a run side
  * only when `is_matching_rich_text` accepts it — the same smuggling boundary
  * `validate_edit_cells` enforces. Unlike the durable validator this *drops* a

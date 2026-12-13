@@ -435,7 +435,7 @@ export function create_history_replay_coordinator(
             const result: ReplayPlanResult = plan_history_replay(
                 replay.replayEntry.action,
                 replay.direction,
-                read_state_from_prepared_replay(prepared),
+                read_state_from_prepared_replay(prepared, host.read_known_file_side),
             );
             if (result.kind === 'refused') {
                 host.post({

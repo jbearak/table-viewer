@@ -15,8 +15,10 @@
 import {
     copy_dirty_entry,
     dirty_entries_equal,
+    dirty_entry_observed_base,
     dirty_entry_value_dimension_present,
     dirty_entry_with_observed_file_base,
+    make_observed_file_base,
     sanitized_wire_dirty_entry,
     type CsvDirtyEntry,
     type CsvObservedFileBase,
@@ -166,6 +168,18 @@ export interface EditSessionStore {
     /** Read imperatively, never subscribed: the base-capture effect's early
      *  return must cost one field read (get_cell_raw rebinds every page load). */
     has_pending_base(): boolean;
+    /**
+     * The file side, with its stored kind, that the cell's last removed entry
+     * knew, while the cell has no entry; `undefined` otherwise.
+     *
+     * A stored kind (the number 42 or the text "42": a save receipt's, or a
+     * Save conflict the user acknowledged) lives on the entry, and an entry is
+     * removed by a revert, a discard or a replay. The entry that comes back
+     * for the cell (a retype, an Undo or Redo) is rebuilt from text and takes
+     * the kind from here (`dirty_entry_with_known_file_kind`), so Save still
+     * sees another program change it. Kept until the cell has an entry again.
+     */
+    known_file_side(key: string): CsvObservedFileBase | undefined;
     /** Install a worksheet-envelope admission check for local write gestures. */
     set_write_validator(
         validator: (entries: ReadonlyMap<string, DirtyEntry>) => boolean,
@@ -420,6 +434,19 @@ export function create_edit_session_store(
     const preserve_entry_order = (key: string, entry: DirtyEntry): DirtyEntry =>
         preserve_order_from(entry, state.entries.get(key));
     reset_entry_orders(state.entries);
+    // See `known_file_side`. Few: only an entry that knew a kind leaves one.
+    const known_file_sides = new Map<string, CsvObservedFileBase>();
+    const remember_removed = (key: string, removed: DirtyEntry | undefined): void => {
+        if (removed === undefined || removed.base_pending) return;
+        const side = dirty_entry_observed_base(removed);
+        if (side.kind === undefined) return;
+        known_file_sides.set(key, make_observed_file_base(side.value, side.runs, undefined, side.formula, side.kind));
+    };
+    const forget_present = (entries: ReadonlyMap<string, DirtyEntry>): void => {
+        for (const key of [...known_file_sides.keys()]) {
+            if (entries.has(key)) known_file_sides.delete(key);
+        }
+    };
     let write_validator: {
         readonly validate: (entries: ReadonlyMap<string, DirtyEntry>) => boolean;
         readonly on_refused: () => void;
@@ -484,6 +511,7 @@ export function create_edit_session_store(
             return;
         }
         state = { entries, pending_base };
+        forget_present(entries);
         notify(formula_change);
     };
 
@@ -491,11 +519,14 @@ export function create_edit_session_store(
     const staged_state = (writes: Iterable<StoreWrite>): {
         entries: Map<string, DirtyEntry>;
         pending_base: boolean;
+        removed: Set<string>;
     } => {
         const entries = new Map(state.entries);
+        const removed = new Set<string>();
         for (const { key, entry } of writes) {
             if (entry === undefined) {
                 entries.delete(key);
+                removed.add(key);
                 continue;
             }
             // `copy_dirty_entry` rebuilds only the wire fields, so the flag is
@@ -517,7 +548,7 @@ export function create_edit_session_store(
                 break;
             }
         }
-        return { entries, pending_base };
+        return { entries, pending_base, removed };
     };
 
     // Recompute the flag from what actually survived. The mutators that only ever
@@ -558,6 +589,7 @@ export function create_edit_session_store(
         insertion_order: (key: string) => dirty_entry_insertion_order(state.entries.get(key)),
         size: () => state.entries.size,
         has_pending_base: () => state.pending_base,
+        known_file_side: (key) => (state.entries.has(key) ? undefined : known_file_sides.get(key)),
         set_write_validator: (validator, on_refused) => {
             const installed = { validate: validator, on_refused };
             write_validator = installed;
@@ -608,6 +640,7 @@ export function create_edit_session_store(
         },
         remove: (session_id, key) => {
             if (!owns(session_id) || !state.entries.has(key)) return;
+            remember_removed(key, state.entries.get(key));
             const previous = formula_input(state.entries.get(key));
             const next = new Map(state.entries);
             next.delete(key);
@@ -618,11 +651,15 @@ export function create_edit_session_store(
         remove_keys: (session_id, keys) => {
             if (!owns(session_id)) return;
             const next = new Map(state.entries);
-            for (const key of keys) next.delete(key);
+            for (const key of keys) {
+                remember_removed(key, next.get(key));
+                next.delete(key);
+            }
             set_entries_recomputed(next);
         },
         clear: (session_id) => {
             if (!owns(session_id)) return;
+            for (const [key, entry] of state.entries) remember_removed(key, entry);
             set_entries(new Map(), false);
         },
         replace: (session_id, entries) => {
@@ -682,8 +719,13 @@ export function create_edit_session_store(
                 () => {
                     const changed = next.pending_base !== state.pending_base
                         || !entries_equal(state.entries, next.entries);
-                    if (changed) state = next;
-                    return changed;
+                    if (!changed) return false;
+                    for (const key of next.removed) {
+                        if (!next.entries.has(key)) remember_removed(key, state.entries.get(key));
+                    }
+                    state = { entries: next.entries, pending_base: next.pending_base };
+                    forget_present(state.entries);
+                    return true;
                 },
                 () => notify(),
             );
@@ -695,6 +737,7 @@ export function create_edit_session_store(
                 () => state === staged_from && owns(session_id),
                 () => {
                     if (state.entries.size === 0 && !state.pending_base) return false;
+                    for (const [key, entry] of state.entries) remember_removed(key, entry);
                     state = { entries: new Map(), pending_base: false };
                     return true;
                 },

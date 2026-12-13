@@ -14,6 +14,7 @@ import {
     dirty_entry_base_formatting_unknown,
     dirty_entry_observed_base,
     dirty_entry_value_changed,
+    dirty_entry_with_known_file_kind,
     dirty_entry_with_observed_file_base,
     dirty_keys_with_move_closure,
     dirty_entry_value_dimension_present,
@@ -254,6 +255,26 @@ interface PlannedOverlayWrite {
  */
 function planned(entry: DirtyEntry, intent: ValueDimensionIntent): PlannedOverlayWrite {
     return { entry, overlay: overlay_state_from_dirty_entry(entry, intent) };
+}
+
+/**
+ * A planned write whose entry takes the stored kind its cell's file side was
+ * last known to have (`dirty_entry_with_known_file_kind`). The overlay is
+ * re-read from the entry under the same intent, so a kind that became the
+ * base is what history records too.
+ */
+function with_known_file_kind(
+    write: PlannedOverlayWrite,
+    known: CsvObservedFileBase | undefined,
+): PlannedOverlayWrite {
+    if (write.entry === undefined || write.entry.base_pending === true) return write;
+    const entry = dirty_entry_with_known_file_kind(write.entry, known);
+    if (entry === write.entry) return write;
+    const overlay = write.overlay;
+    return planned(
+        entry,
+        overlay.kind === 'present' && overlay.value.kind === 'untouched' ? 'link-only' : 'in-overlay',
+    );
 }
 
 /** Attach the current persisted side only when it differs from an entry's
@@ -843,8 +864,20 @@ export function use_editing(
                         ? absent_overlay()
                         : overlay_state_from_dirty_entry(before_entry));
 
-                const planned = plan(edit, before_entry, before_overlay, persisted);
+                let planned = plan(edit, before_entry, before_overlay, persisted);
                 if (planned === undefined) continue;
+                // A cell with no entry may still have a known stored kind,
+                // left by the entry a revert or replay removed, or by the
+                // store's entry an earlier write in this gesture removed.
+                if (before_entry === undefined && planned.entry !== undefined) {
+                    const removed = active_store.get(key);
+                    planned = with_known_file_kind(
+                        planned,
+                        removed === undefined
+                            ? active_store.known_file_side(key)
+                            : removed.base_pending === true ? undefined : dirty_entry_observed_base(removed),
+                    );
+                }
 
                 writes.push({ key, entry: planned.entry });
                 working.set(key, planned);

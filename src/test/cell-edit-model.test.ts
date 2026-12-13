@@ -14,6 +14,7 @@ import {
 import {
     decode_stored_per_file_state,
     dirty_entries_equal,
+    dirty_entry_with_known_file_kind,
     dirty_entry_with_observed_file_base,
     is_strict_wire_dirty_entry,
     is_wire_csv_save_rejection,
@@ -456,5 +457,29 @@ describe('durable pendingEdits metadata', () => {
                 },
             }],
         })).toThrow();
+    });
+});
+
+describe('dirty_entry_with_known_file_kind', () => {
+    const known = { value: '42', kind: 't' as const };
+
+    it('gives a kindless entry the kind as its base kind when the base is that text', () => {
+        expect(dirty_entry_with_known_file_kind({ value: '81', base: '42' }, known))
+            .toEqual({ value: '81', base: '42', baseKind: 't' });
+    });
+
+    it('records the kind on the file side, keeping a different base kind intact', () => {
+        expect(dirty_entry_with_known_file_kind({ value: '81', base: '42', baseKind: 'n' }, known))
+            .toEqual({ value: '81', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' } });
+    });
+
+    it('leaves an entry over other text, one with its own observed kind, or no known kind alone', () => {
+        const other = { value: '81', base: '73' };
+        expect(dirty_entry_with_known_file_kind(other, known)).toBe(other);
+        const own = { value: '81', base: '42', observedBase: { value: '42', kind: 'b' as const } };
+        expect(dirty_entry_with_known_file_kind(own, known)).toBe(own);
+        const plain = { value: '81', base: '42' };
+        expect(dirty_entry_with_known_file_kind(plain, undefined)).toBe(plain);
+        expect(dirty_entry_with_known_file_kind(plain, { value: '42' })).toBe(plain);
     });
 });

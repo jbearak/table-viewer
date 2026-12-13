@@ -3,10 +3,12 @@ import { validate_dirty_bases } from '../csv-base-validation';
 import { replay_cell_matches, replay_entry_keeping_observed_kind } from '../history-replay-durable-model';
 import { dirty_entry_with_observed_file_base, type CsvDirtyEntry, type StoredCellKind } from '../types';
 import {
+    absent_overlay,
     build_cell_history_delta,
     history_value,
     overlay_state_from_dirty_entry,
 } from '../webview/history-cell-state-model';
+import { create_edit_session_store } from '../webview/edit-session-store';
 import { plan_history_replay } from '../webview/history-replay-model';
 import { wire_overlay_from_cell_overlay_state } from '../webview/history-replay-wire-model';
 
@@ -93,5 +95,50 @@ describe('stored kinds through Undo and Redo replays', () => {
         expect(undone.value).toBe('81');
         expect(save(undone, 't')).toBe('valid');
         expect(save(undone, 'n')).toBe('conflicts');
+    });
+});
+
+/**
+ * Sol r25 S2, at the planner: a replay that clears the cell (Redo of the
+ * typing) and the replay that brings the entry back (Undo again) meet only
+ * in the edit-session store, which keeps the removed entry's file side.
+ */
+describe('a stored kind across a replay that clears the cell', () => {
+    it('restores the acknowledged kind when Undo follows Redo', () => {
+        const key = '3:0';
+        const persisted = history_value('42');
+        const worksheet = { sheetIndex: 0, sheetName: 'People', worksheetId: 'people' };
+        // Undo of a saved typing left a clear over the receipt's number 42.
+        const undone_typing: CsvDirtyEntry = { value: '', base: '42', baseKind: 'n', formattingKnown: true };
+        const delta = build_cell_history_delta({
+            worksheet, sourceRow: 3, sourceColumn: 0,
+            before: overlay_state_from_dirty_entry(undone_typing),
+            after: absent_overlay(),
+            persistedValue: persisted, persistedHyperlink: null,
+        })!;
+        const action = { label: 'Edit cell', changes: [{ kind: 'cell' as const, delta }] };
+        const save = (entry: CsvDirtyEntry, kind: StoredCellKind) =>
+            validate_dirty_bases({ [key]: entry }, 4, () => '42', undefined, () => null, () => kind).type;
+        // Another program stored the text "42"; the user accepted that.
+        const acknowledged = dirty_entry_with_observed_file_base(undone_typing, { value: '42', kind: 't' });
+        const store = create_edit_session_store({ session_id: 's' }, { [key]: acknowledged });
+        const replay = (direction: 'undo' | 'redo') => {
+            const durable = store.get(key);
+            const plan = plan_history_replay(action, direction, () => ({
+                overlay: durable === undefined ? absent_overlay() : overlay_state_from_dirty_entry(durable),
+                persisted,
+                persistedHyperlink: null,
+                ...(durable === undefined ? { knownFileSide: store.known_file_side(key) } : {}),
+            }));
+            if (plan.kind !== 'plan') throw new Error(`Replay refused: ${plan.reason}`);
+            const entry = replay_entry_keeping_observed_kind(durable, plan.writes[0].entry ?? null, persisted, null);
+            store.stage_writes('s', [{ key, entry: entry === null ? undefined : entry as CsvDirtyEntry }], true)!.commit();
+            return store.get(key);
+        };
+        expect(replay('redo')).toBeUndefined();
+        const restored = replay('undo')!;
+        expect(restored.value).toBe('');
+        expect({ sameFile: save(restored, 't'), changedBack: save(restored, 'n') })
+            .toEqual({ sameFile: 'valid', changedBack: 'conflicts' });
     });
 });
