@@ -293,7 +293,7 @@ interface CachedRowWindow {
  *  MAX_ROW_TEXT_BYTES); the grid was sent a blank row in its place. */
 type RowWithheld = (sheet_index: number, source_row: number) => void;
 /** A file-backed source found its file changed on disk under it; see `SourceFileChangedError`. */
-type SourceChanged = (source: DataSource) => void;
+type SourceChanged = (source_generation: number) => void;
 
 type TransformOperationToken = number;
 let next_transform_operation_token = 0;
@@ -558,8 +558,8 @@ export class ViewerPanelCore {
     private readonly on_row_window_served?: RowWindowServed;
     private readonly on_row_withheld?: RowWithheld;
     private readonly on_source_changed?: SourceChanged;
-    /** The source `on_source_changed` was last called for, so it is called once per source. */
-    private source_change_reported?: DataSource;
+    /** The source generation `on_source_changed` was last called for. */
+    private source_change_reported?: number;
     private readonly on_transform_answered?: TransformAnswered;
     private readonly settles_transforms: boolean;
     private readonly transform_commit?: TransformCommitLookup;
@@ -1234,7 +1234,8 @@ export class ViewerPanelCore {
         let result: Answer | null | undefined;
         try {
             result = await compute({ isCancelled: cancelled });
-        } catch {
+        } catch (error) {
+            this.note_read_failure(error);
             result = null;
         }
         if (result === undefined || cancelled()) return;
@@ -1352,6 +1353,7 @@ export class ViewerPanelCore {
                 sourceGeneration: msg.sourceGeneration,
             }, receiver_epoch);
         } catch (error) {
+            this.note_read_failure(error);
             if (is_cancelled()) return;
             await this.post({
                 type: 'filterHistogram',
@@ -1421,6 +1423,7 @@ export class ViewerPanelCore {
                     this.changed_grid_rows(sheet_index, state),
                 );
             } catch (error) {
+                this.note_read_failure(error);
                 if (
                     error instanceof Error
                     && error.name === 'AbortError'
@@ -2048,6 +2051,7 @@ export class ViewerPanelCore {
                     receiver_epoch,
                 );
             } catch (error) {
+                this.note_read_failure(error);
                 if (!source_request_is_current()) return;
                 // Two failures, opposite answers. A lapsed commit admission means an
                 // edit phase moved under this request and will move back, so asking
@@ -2143,6 +2147,7 @@ export class ViewerPanelCore {
                 receiver_epoch,
             );
         } catch (error) {
+            this.note_read_failure(error);
             if (
                 !source_request_is_current()
                 || (msg.intent === 'restore' && !receiver_is_current())
@@ -2340,6 +2345,14 @@ export class ViewerPanelCore {
             return;
         }
 
+        // A source whose file changed answers nothing, from its kept windows
+        // either: the reload asked for answers under a new generation.
+        if (this.source.file_changed?.() === true) {
+            this.report_source_changed();
+            await this.post_rows_unavailable(msg, start_row, receiver_epoch);
+            return;
+        }
+
         const key = `${msg.sheetIndex}:${start_row}:${msg.count}`;
         const cached = this.cache.get(key);
         let window: TransformedRowWindow;
@@ -2364,15 +2377,7 @@ export class ViewerPanelCore {
                     // Not a property of the key: the reload this asks for
                     // answers it, under a new generation.
                     this.report_source_changed();
-                    await this.post({
-                        type: 'rowData',
-                        sheetIndex: msg.sheetIndex,
-                        startRow: start_row,
-                        rows: [],
-                        sourceRows: [],
-                        requestId: msg.requestId,
-                        generation: this._generation,
-                    }, receiver_epoch);
+                    await this.post_rows_unavailable(msg, start_row, receiver_epoch);
                     return;
                 }
                 // A source can throw (e.g. RangeError for an out-of-range
@@ -2455,10 +2460,38 @@ export class ViewerPanelCore {
         }, receiver_epoch);
     }
 
+    /**
+     * Ask the caller, once per source generation, to load a file that changed
+     * on disk under the current source. The generation, not the source, is
+     * remembered, so a closed source (and a Compare side's bytes) is not kept.
+     */
     private report_source_changed(): void {
-        if (this.source_change_reported === this.source) return;
-        this.source_change_reported = this.source;
-        this.on_source_changed?.(this.source);
+        if (this.source_change_reported === this._source_generation) return;
+        this.source_change_reported = this._source_generation;
+        this.on_source_changed?.(this._source_generation);
+    }
+
+    /** A read that failed because the source's file changed asks for the reload too. */
+    private note_read_failure(error: unknown): void {
+        if (is_source_file_changed(error)) this.report_source_changed();
+    }
+
+    /** No rows, not resident and not cached: the source's file changed (see `rowData.unavailable`). */
+    private post_rows_unavailable(
+        msg: Extract<WebviewMessage, { type: 'requestRows' }>,
+        start_row: number,
+        receiver_epoch: number,
+    ): Promise<boolean> {
+        return this.post({
+            type: 'rowData',
+            sheetIndex: msg.sheetIndex,
+            startRow: start_row,
+            rows: [],
+            sourceRows: [],
+            unavailable: true,
+            requestId: msg.requestId,
+            generation: this._generation,
+        }, receiver_epoch);
     }
 
     /** Cache a served window, replacing (and uncharging) any entry under its key. */

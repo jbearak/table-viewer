@@ -16,6 +16,7 @@ import {
     type Variable,
 } from '@jbearak/dta-parser';
 import { MAX_SHEET_COLUMNS } from '../spreadsheet-safety';
+import { SourceFileChangedError } from './source-file';
 import {
     DEFERRED_COMPARISON_IDENTITY,
     DEFERRED_FILTER_IDENTITY,
@@ -526,7 +527,19 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         if (this.reader_handle === undefined) {
             throw new Error(`${this.naming.format} source is closed`);
         }
+        // Every read starts here, including one a kept window or block would
+        // answer: a source whose file changed answers nothing from then on.
+        if (this.file_changed()) throw new SourceFileChangedError(this.naming.format);
         return this.reader_handle;
+    }
+
+    /**
+     * Whether a read found the source's file changed on disk since it opened
+     * (see `assert_source_current`). Such a source reads nothing more, kept
+     * windows included; the file is loaded again instead.
+     */
+    file_changed(): boolean {
+        return false;
     }
 
     /** Called by `close()` before the reader closes. */

@@ -40,6 +40,10 @@ export class FileParquetDataSource extends ParquetReaderSource {
         this.file?.assert_unchanged();
     }
 
+    override file_changed(): boolean {
+        return this.file?.changed === true;
+    }
+
     /**
      * A new reader over the same bytes. A file rewritten in place since it
      * opened is loaded again instead, not read on here: this throws

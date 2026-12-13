@@ -243,6 +243,12 @@ export interface DataSource {
         expected_digest: string,
         is_cancelled: () => boolean,
     ): Promise<boolean>;
+    /**
+     * Whether a read found the source's file changed on disk since it opened
+     * (`SourceFileChangedError`): it reads nothing more, and the file must be
+     * loaded again. Absent for sources that hold their bytes in memory.
+     */
+    file_changed?(): boolean;
     /** Recompute an XLSX append-template dependency hash without retaining the
      * complete package bytes at the controller boundary. */
     append_style_dependency_fingerprint?(

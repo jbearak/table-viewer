@@ -39,11 +39,13 @@ export function is_source_file_changed(error: unknown): boolean {
 }
 
 /**
- * The same bytes, as far as the file system says: the same file, size and
+ * The same bytes, as far as the file system can say: the same file, size and
  * modification time. The change time is left out on purpose. It also moves
  * when only the file's metadata does (permissions, owner, or the path
  * replaced by another file, which unlinks this one), none of which changes
- * what the descriptor reads; a write moves the modification time.
+ * what the descriptor reads. A write normally moves the modification time;
+ * one that keeps the size and then sets the modification time back exactly
+ * (or lands within a coarse file-system clock tick) is not seen here.
  */
 function same_descriptor(left: fs.Stats, right: fs.Stats): boolean {
     return left.dev === right.dev
@@ -60,28 +62,36 @@ function same_descriptor(left: fs.Stats, right: fs.Stats): boolean {
  */
 export class SourceFile {
     private fd: number | null;
-    /** The descriptor's file before anything was read through it. */
-    private readonly opened: fs.Stats;
-    private changed = false;
+    private _changed = false;
 
+    /**
+     * @param opened The descriptor's file before anything was read through
+     *   it: every later read is checked against it.
+     */
     constructor(
         fd: number,
         private readonly file_path: string,
         private readonly format: string,
+        private readonly opened: fs.Stats,
     ) {
         this.fd = fd;
-        this.opened = fs.fstatSync(fd);
+    }
+
+    /** Whether a check found the file changed: from then on nothing is read through it. */
+    get changed(): boolean {
+        return this._changed;
     }
 
     /**
      * Throw a {@link SourceFileChangedError} if the descriptor's bytes may no
      * longer be the ones it opened over, and from then on. A read checks
-     * after it returns: a write before or during it has moved the file's
-     * modification time by then, and one after it did not touch what it read.
+     * after it returns: a write before or during it has (see
+     * `same_descriptor`) moved the file's modification time by then, and one
+     * after it did not touch what it read.
      */
     assert_unchanged(): void {
-        if (!this.changed && same_descriptor(this.opened, fs.fstatSync(this.descriptor))) return;
-        this.changed = true;
+        if (!this._changed && same_descriptor(this.opened, fs.fstatSync(this.descriptor))) return;
+        this._changed = true;
         throw new SourceFileChangedError(this.format);
     }
 
@@ -175,15 +185,23 @@ export async function open_file_source<S extends { close(): void }>(
         // Non-blocking, so a FIFO with no writer cannot hang the host thread
         // in open(2); anything but a regular file is then refused. The flag
         // does nothing to reads of a regular file.
-        file = new SourceFile(
-            fs.openSync(file_path, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)),
-            file_path,
-            format,
-        );
-        if (!fs.fstatSync(file.descriptor).isFile()) throw new Error('not a regular file');
+        const fd = fs.openSync(file_path, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+        let opened: fs.Stats;
+        try {
+            opened = fs.fstatSync(fd);
+        } catch (error) {
+            fs.closeSync(fd);
+            throw error;
+        }
+        file = new SourceFile(fd, file_path, format, opened);
+        if (!opened.isFile()) throw new Error('not a regular file');
         source = build(file);
+        // What the build parsed (a footer, a header) and what the digest
+        // covers must be the bytes the descriptor opened over.
+        file.assert_unchanged();
         if (is_cancelled()) throw abort_error(format);
         const observed = await file.observe(include_digest, is_cancelled);
+        file.assert_unchanged();
         return { source, ...observed };
     } catch (error) {
         if (source !== undefined) source.close();

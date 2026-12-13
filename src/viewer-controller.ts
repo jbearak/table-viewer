@@ -20,6 +20,7 @@ import {
     read_source_rows_indexed,
     source_row_projection_signature,
 } from './data-source/interface';
+import { is_source_file_changed } from './data-source/source-file';
 import {
     InvalidPersistedTransformError,
     TransformAdmissionLapsedError,
@@ -5122,6 +5123,11 @@ export function attach_viewer(
             );
         } catch (error) {
             if (is_cancelled() || is_abort_error(error)) return;
+            if (is_source_file_changed(error)) {
+                // Not a comparison failure: the file is loaded again.
+                if (core !== undefined) reload_changed_source(core.source_generation);
+                return;
+            }
             if (!compare_diff_failure_notified.has(compare_source)) {
                 compare_diff_failure_notified.add(compare_source);
                 log_sanitized_failure('Failed to compare a visible table page', error);
@@ -5183,14 +5189,32 @@ export function attach_viewer(
     }
 
     /**
+     * The source generation whose file changed under it: no load keeps that
+     * source, whatever the file's bytes. A generation rather than the source,
+     * so the closed source is not held.
+     */
+    let changed_source_generation: number | undefined;
+    let source_changed_warned = false;
+
+    /**
      * A file-backed source found its file written in place before the watcher
      * reported it (or with no report at all): load the file again rather than
      * read on with the layout parsed when it opened. Forced, since a file
      * rewritten with the same bytes is otherwise kept, still over a
-     * descriptor that refuses every read.
+     * descriptor that refuses every read. A Copy, Find or Auto-fit loading
+     * rows at the time stops without a result; the warning says so, once.
      */
-    function reload_changed_source(changed: DataSource): void {
-        if (disposed || source !== changed) return;
+    function reload_changed_source(source_generation: number): void {
+        if (disposed || core === undefined || core.source_generation !== source_generation) return;
+        if (changed_source_generation === source_generation) return;
+        changed_source_generation = source_generation;
+        if (!source_changed_warned) {
+            source_changed_warned = true;
+            host.ui.show_warning(
+                `${display_file_name()} changed on disk while Table Viewer was reading it, so it is being loaded again. `
+                + 'A copy, search or column fit that was loading rows stopped; run it again.',
+            );
+        }
         void refresh_panel_source(true, 'fileReload');
     }
 
@@ -10589,7 +10613,11 @@ export function attach_viewer(
      * state, not in the bytes compared here, and only an adoption settles it.
      */
     function may_keep_acknowledged_source(candidate: SourceCandidate): boolean {
+        // A source whose descriptor refuses every read is replaced even when
+        // the file's bytes are the ones it opened over: a later, unforced
+        // load (a watcher's) may supersede the forced one it asked for.
         return header_settlement_waiter === undefined
+            && (core === undefined || core.source_generation !== changed_source_generation)
             && session.can_reuse_source(candidate.observation.digest)
             && candidate.observation.comparisonDigest
                 === source_observation?.comparisonDigest;

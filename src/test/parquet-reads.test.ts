@@ -467,10 +467,16 @@ describe('Parquet files changed under an open source', () => {
             // The block keeps the ids; the region is read later.
             expect(source.read_columns(0, 0, 10, [0]).rows.map((row) => row[0]?.raw))
                 .toEqual(Array.from({ length: 10 }, (_, row) => String(100_000 + row)));
+            // A window kept from before the rewrite.
+            expect(source.read_columns(0, 20, 5, [0]).rows[0][0]?.raw).toBe('100020');
             overwrite_in_place(file, revision_bytes(1));
             expect(() => source.read_rows(0, 0, 10)).toThrow(SourceFileChangedError);
-            // And keeps refusing: nothing read after the rewrite is served.
+            expect(source.file_changed()).toBe(true);
+            // And keeps refusing: nothing more is served, a kept window included.
             expect(() => source.read_rows(0, 300, 10)).toThrow(SourceFileChangedError);
+            expect(() => source.read_columns(0, 20, 5, [0])).toThrow(SourceFileChangedError);
+            await expect(source.read_raw_columns_async(0, 0, 10, [0], () => false))
+                .rejects.toThrow(SourceFileChangedError);
         } finally {
             source.close();
         }
@@ -492,15 +498,20 @@ describe('Parquet files changed under an open source', () => {
             });
             const data = posted.splice(0).filter((message) => message.type === 'rowData');
             expect(data).toHaveLength(1);
+            unavailable.push((data[0] as { unavailable?: true }).unavailable === true);
             return data[0].rows!.map((row) => row.map((cell) => cell?.raw));
         };
+        const unavailable: boolean[] = [];
         try {
             expect((await request(0, 10))[0]).toEqual(['100000', 'zone0']);
             overwrite_in_place(file, revision_bytes(1, 4096));
             expect(await request(3000, 10)).toEqual([]);
             expect(await request(3000, 10)).toEqual([]);
-            // Once per source, not per request.
-            expect(changed).toHaveBeenCalledTimes(1);
+            // Rows the core kept from before are not served either.
+            expect(await request(0, 10)).toEqual([]);
+            expect(unavailable).toEqual([false, true, true, true]);
+            // Once per source generation, not per request.
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
             // The reload's source serves the file as it is now.
             next = await FileParquetDataSource.open(file);
             expect(core.adopt_source(next).type).not.toBe('refused');

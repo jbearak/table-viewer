@@ -816,6 +816,10 @@ export class CompareDataSource implements DataSource {
         return this.padded_meta;
     }
 
+    file_changed(): boolean {
+        return this.modified.file_changed?.() === true || this.original.file_changed?.() === true;
+    }
+
     async physical_content_matches(
         expected_digest: string,
         is_cancelled: () => boolean,
