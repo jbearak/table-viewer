@@ -1715,13 +1715,16 @@ export function worksheet_cell_value_sources(
     if (!sheet_data || wanted.size === 0) return found;
     const text = (start: number, end: number): string =>
         Buffer.from(xml.subarray(start, end)).toString('utf8');
-    const cells: Array<{ row: number; col: number; cell: Span }> = [];
+    const cells: Array<{ row: number; col: number; cell: Span; owner: Span }> = [];
     const rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         capture_cell: (row, col) => wanted.has(`${row}:${col}`),
-        on_cell: (row, col, cell) => { cells.push({ row, col, cell }); },
+        on_cell: (row, col, cell, owner) => { cells.push({ row, col, cell, owner }); },
     });
     const inherited = sheet_scope_bindings(xml, sheet_data);
-    for (const { row, col, cell } of cells) {
+    // Read formulas and values as Open does, so a vendor `<f>` beside a
+    // plain value describes the same cell here.
+    const read_formula = cell_formula_reader(xml, sheet_data);
+    for (const { row, col, cell, owner } of cells) {
         const open = opening_tag_text(xml, cell);
         const bindings = new Map<string, string>(inherited);
         for (const span of rows.get(row) ?? []) {
@@ -1733,7 +1736,9 @@ export function worksheet_cell_value_sources(
         const own = new Map<string, string>();
         carried_attributes(open, own, false);
         for (const key of [...own.keys()]) if (key.startsWith('xmlns')) own.delete(key);
-        const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+        const read = read_formula(cell, owner);
+        const v = read && !read.formula ? read.value ?? null
+            : find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
         const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
         found.set(`${row}:${col}`, {
             inline: is === null ? null : text(is.inner_start, is.inner_end),
@@ -1745,7 +1750,7 @@ export function worksheet_cell_value_sources(
             vm: get_attr(open, 'vm'),
             cm: get_attr(open, 'cm'),
             ph: get_attr(open, 'ph'),
-            formula: find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+            formula: read?.formula !== undefined,
             attributes: [...own.values()].map((attribute) => ` ${attribute}`).join(''),
             bindings,
             inner: text(cell.inner_start, cell.inner_end),

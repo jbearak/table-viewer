@@ -865,6 +865,15 @@ describe('parts not encoded as UTF-8', () => {
             expect(b1?.raw).toBe(20);
         });
 
+        it('saves a cut of a styled blank cell that holds a vendor or extension formula', () => {
+            for (const payload of ['<f xmlns="urn:vendor">A1</f>', '<extLst><ext uri="urn:x"><f>A1</f></ext></extLst>']) {
+                const raw = sheet(`<row r="1"><c r="A1" s="1">${payload}</c></row>`);
+                // A blank source carries no clear of its own, as the grid sends it.
+                const edits = [{ row: 0, col: 3, value: '', movedFrom: { row: 0, col: 0 } }];
+                expect(() => save(raw, [{ sheetIndex: 0, edits }])).not.toThrow();
+            }
+        });
+
         it('reads formulas through a few wrappers but stops at a deep nesting', async () => {
             const nested = (depth: number) => {
                 let open = '', close = '';
