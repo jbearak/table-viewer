@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { tail_link_roots } from '../webview/formula-grid-impact';
 import {
     replay_cell_links,
     replay_rectangle_links,
@@ -224,4 +225,21 @@ it('probes only one column path for cuts in a gap between tall links', () => {
         expect(replay_rectangle_links(links, moves, undefined, stats).touched).toBe(false);
         expect(stats.visits).toBe(2 * n * 15);
     }
+});
+
+it('bounds overlapping link visits even when consecutive cuts emit no fragments', () => {
+    const link = { kind: 'internal' as const, location: 'S!B1' };
+    const ranges = Array.from({ length: 1200 }, () => ({ ...area('A1:A1000'), link }));
+    const moves = Array.from({ length: 1000 }, (_, row) => ({
+        sheetIndex: 0, sourceRow: row, destinationRow: row, sourceColumn: 0, destinationColumn: 5,
+    }));
+    const stats = { visits: 0 };
+    expect(() => replay_rectangle_links(ranges.map(box => ({ rects: [box] })), moves, undefined, stats))
+        .toThrow(/Can't save: .*too many links overlap the moved cells/i);
+    expect(stats.visits).toBeGreaterThan(1_000_000);
+    expect(stats.visits).toBeLessThan(1_050_000);
+    const sheets = [{ hyperlinkRanges: ranges }];
+    expect(tail_link_roots(sheets, [], moves)).toEqual([]);
+    // Scattered cuts reach the worksheet link limit before the visit limit.
+    expect(tail_link_roots(sheets, [], moves.filter((_, i) => i < 120 && i % 2 === 1))).toEqual([]);
 });

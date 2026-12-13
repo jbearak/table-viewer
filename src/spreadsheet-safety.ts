@@ -7,6 +7,7 @@ export const MAX_WORKBOOK_SHEETS = 64;
 export const MAX_SHEET_ROWS = 1_000_000;
 export const MAX_SHEET_COLUMNS = 256;
 export const MAX_SHEET_MERGES = 10_000;
+export const MAX_SHEET_HYPERLINKS = 65_530;
 export const MAX_WORKBOOK_CELLS = 50_000_000;
 /**
  * Total merged area (anchor plus covered cells) across a workbook. Merges are

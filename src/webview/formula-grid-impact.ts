@@ -1,4 +1,5 @@
-import { replay_rectangle_links, split_link_rows } from '../cut-link-replay';
+import { LinkReplayLimitError, replay_rectangle_links, split_link_rows } from '../cut-link-replay';
+import { MAX_SHEET_HYPERLINKS } from '../spreadsheet-safety';
 import type { XlsxFormulaCellMove } from '../xlsx-formula';
 import type { SheetMeta } from '../data-source/interface';
 import type { FormulaSheetImpact, WorkbookCellAddress } from '../formula-dependencies';
@@ -102,7 +103,16 @@ export function tail_link_roots(
         if (!ranges?.length) continue;
         const split = split_link_rows(rows);
         const starting = ranges.map(area => ({ rects: split(area) }));
-        const { links } = replay_rectangle_links(starting, cuts);
+        let links;
+        try {
+            ({ links } = replay_rectangle_links(starting, cuts, count => {
+                if (count > MAX_SHEET_HYPERLINKS) throw new LinkReplayLimitError();
+            }));
+        } catch (error) {
+            // Save reports the limit. Preview keeps the ordinary edit roots.
+            if (error instanceof LinkReplayLimitError) return [];
+            throw error;
+        }
         for (const { origin, changed, rects } of links) {
             if (!changed && starting[origin].rects[0] === ranges[origin]) continue;
             for (const rect of rects) {

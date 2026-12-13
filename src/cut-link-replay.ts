@@ -257,6 +257,8 @@ function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?:
     };
 }
 
+export class LinkReplayLimitError extends Error {}
+
 /**
  * Replay the moves over a worksheet's link elements.
  *
@@ -312,10 +314,18 @@ export function replay_rectangle_links(
         range.row = row;
         range.column = box.firstColumn;
     };
+    // Consecutive holes can consume whole columns without emitting a
+    // single fragment. Bound that work independently of the output limit.
+    const visit_limit = 1_000_000 + 8 * cells.size;
+    let visits = 0;
     const live = new Map<string, number>();
     if (covering) for (const { row, column } of [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column)) {
         let last = -1;
         for (const range of covering(row, column)) {
+            if (stats) stats.visits++;
+            if (++visits > visit_limit) {
+                throw new LinkReplayLimitError("Can't save: too many links overlap the moved cells.");
+            }
             last = Math.max(last, range.order);
             advance(range, row);
             if (range.column < column) {
