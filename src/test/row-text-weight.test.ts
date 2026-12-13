@@ -114,6 +114,9 @@ describe('row text weight', () => {
             const csv = await build_csv_source(Buffer.from(`${Array.from({ length: 10 }, () => 'n'.repeat(40_000)).join(',')}\n1\n`), 'h.csv');
             expect(snapshot_meta(csv.meta())).toBe(csv.meta());
             csv.close();
+            // Compare keeps promoted names but not the header capability.
+            const { excelFirstRowHeader: _dropped, ...compared } = long.meta().sheets[0];
+            expect(snapshot_meta({ ...long.meta(), sheets: [compared] }).sheets[0].columnNames?.[0]).toHaveLength(1_024);
             const compare = { gitCompare: { pairings: [], sheetStatuses: [], changedColumnNames: [
                 Array.from({ length: 10 }, (_, col) => ({ col, base: 'b'.repeat(40_000) })),
             ] } as unknown as WorkbookSnapshotCompare };

@@ -682,7 +682,9 @@ function total_length(texts: readonly string[] | undefined): number {
 export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
     let changed = false;
     const sheets = meta.sheets.map((sheet) => {
-        if (sheet.excelFirstRowHeader === undefined) return sheet;
+        // Workbook sheets only (Compare drops excelFirstRowHeader but keeps
+        // the promoted names); delimited, Parquet and .dta grids are unnamed.
+        if (sheet.unnamedSingleSheet === true) return sheet;
         if (total_length(sheet.columnNames) + total_length(sheet.columnHeaderEditTexts)
             <= MAX_SNAPSHOT_SHEET_HEADER_CHARACTERS) return sheet;
         changed = true;
