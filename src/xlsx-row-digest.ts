@@ -4,6 +4,7 @@ import { is_spreadsheetml, qname_prefix, SPREADSHEETML_NS } from './ooxml-spread
 import {
     find_tag_end, index_of_bytes, is_self_closing, opening_tag_text, utf8_text, xml_character_data, type Span,
 } from './ooxml-worksheet-scan';
+import { parse_relationships } from './ooxml-relationships';
 import { decode_xstring, get_attr, namespace_declarations, xml_attributes } from './ooxml-xml';
 import { parse_cell_ref } from './parse-xlsx';
 import { root_open_tag } from './xlsx-cell-write';
@@ -151,6 +152,26 @@ function decimal(text: string): unknown {
     return [match[1] === '-', digits.slice(0, end), Number(match[4] ?? 0) - fraction.length + digits.length - end];
 }
 
+/**
+ * {@link decimal}'s key written back as plain digits, so `18.0` and `18`
+ * read alike while `18` stays `18`, as the writer prints a height. Text
+ * that is no plain decimal, or whose exponent would need a long run of
+ * zeros, is kept as written.
+ */
+function plain_decimal(text: string): string {
+    const key = decimal(text.trim());
+    if (!Array.isArray(key)) return text;
+    if (key.length === 1) return '0';
+    const [negative, digits, exponent] = key as [boolean, string, number];
+    if (Math.abs(exponent) > 30) return text;
+    const sign = negative ? '-' : '';
+    if (exponent >= 0) return sign + digits + '0'.repeat(exponent);
+    const point = digits.length + exponent;
+    return point > 0
+        ? `${sign}${digits.slice(0, point)}.${digits.slice(point)}`
+        : `${sign}0.${'0'.repeat(-point)}${digits}`;
+}
+
 function is_element(element: Element | string, ns: string, name: string): element is Element {
     return typeof element !== 'string' && element.ns === ns && element.name === name;
 }
@@ -242,19 +263,50 @@ function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<numbe
     return hashes;
 }
 
-// The writer removes every one-cell rectangle with its row. Only a
-// singleton in the reader can also supply text for an absent cell.
-type LinkLabel = [column: number, display: string, singleton: boolean];
+// The writer removes every one-cell rectangle with its row. A singleton
+// (`ref="A4"`) is the cell's own link, which the receipt's cells already
+// carry, so only its label is added here: in the reader it can also
+// supply text for an absent cell. A range spelling (`ref="A4:A4"`) is no
+// cell's link, so everything it holds is added: label, destination and
+// tooltip. Undefined `destination`: its relationship could not be read.
+type LinkLabel = {
+    column: number;
+    singleton: boolean;
+    key: unknown[] | undefined;
+};
 
-function link_labels(sheet: Uint8Array): Map<number, LinkLabel[]> {
+function link_labels(
+    sheet: Uint8Array,
+    read_rels: () => Uint8Array | null,
+): Map<number, LinkLabel[]> {
     const labels = new Map<number, LinkLabel[]>();
     if (index_of_bytes(sheet, 'hyperlink') === -1) return labels;
-    for (const { ref, display } of scan_worksheet_hyperlinks(sheet)) {
-        if (display === null) continue;
+    let rels: ReturnType<typeof parse_relationships> | null | undefined;
+    const relationship = (id: string): unknown[] | undefined => {
+        try {
+            if (rels === undefined) {
+                const bytes = read_rels();
+                rels = bytes === null ? new Map() : parse_relationships(utf8_text(bytes));
+            }
+        } catch {
+            rels = null;
+        }
+        if (rels === null) return undefined;
+        const rel = rels.get(id);
+        return rel === undefined ? ['missing', id] : [rel.type, rel.target, rel.external];
+    };
+    for (const { ref, display, r_id, location, tooltip } of scan_worksheet_hyperlinks(sheet)) {
+        const singleton = parse_cell_ref(ref) !== null;
+        if (singleton && display === null) continue;
         const area = parse_link_ref(ref);
         if (!area || area.firstRow !== area.lastRow || area.firstColumn !== area.lastColumn) continue;
         const list = labels.get(area.firstRow) ?? [];
-        list.push([area.firstColumn, display, parse_cell_ref(ref) !== null]);
+        let key: unknown[] | undefined = [display];
+        if (!singleton) {
+            const destination = r_id === null ? null : relationship(r_id);
+            key = destination === undefined ? undefined : [display, destination, location, tooltip];
+        }
+        list.push({ column: area.firstColumn, singleton, key });
         labels.set(area.firstRow, list);
     }
     return labels;
@@ -266,10 +318,11 @@ export function row_xml_digest_reader(
     data: Span,
     wanted: ReadonlySet<number>,
     read_shared: () => Uint8Array | null,
+    read_rels: () => Uint8Array | null,
 ): (xml: Uint8Array, source_row: number) => string | null {
     let labels: ReturnType<typeof link_labels>;
     try {
-        labels = link_labels(sheet);
+        labels = link_labels(sheet, read_rels);
     } catch {
         return () => null;
     }
@@ -296,6 +349,13 @@ export function row_xml_digest_reader(
                 if (ns) return !(ns === AC_NS && name === 'dyDescent');
                 if (name === 'spans' || (name === 'outlineLevel' && value === '0')) return false;
                 return !(ROW_FLAGS.has(name) && (value === 'false' || value === '0'));
+            }).map(([ns, name, value]): Attribute => {
+                // Spellings the format reader takes as the same value, in
+                // the form the writer emits, so its receipts keep verifying.
+                if (ns) return [ns, name, value];
+                if (ROW_FLAGS.has(name) && value === 'true') return [ns, name, '1'];
+                if (name === 'ht') return [ns, name, plain_decimal(value)];
+                return [ns, name, value];
             });
             const default_style = (attr(row, 's') ?? '0') === '0';
             const content = [];
@@ -311,8 +371,9 @@ export function row_xml_digest_reader(
                 const address = parse_link_ref(attr(child, 'r')?.toUpperCase() ?? '');
                 if (address?.firstRow === source_row) present.add(address.firstColumn);
             }
-            const displays = links.map(([column, label, singleton]) =>
-                [column, label, singleton, singleton && present.has(column)]);
+            if (links.some(({ key }) => key === undefined)) return null;
+            const displays = links.map(({ column, singleton, key }) =>
+                [column, ...key!.slice(0, 1), singleton, singleton && present.has(column), ...key!.slice(1)]);
             return digest([row.ns, attrs, content, displays]);
         } catch {
             // Keep Save available, but never authorize removal from a partial read.

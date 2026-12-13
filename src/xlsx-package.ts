@@ -1574,6 +1574,7 @@ export function xlsx_saved_append_row_reader(
                 sheet_data,
                 shared_indices,
                 () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
+                () => read_part_bytes(zip, `/${rels_path_for_part(part.path)}`),
             );
             return row_digest(xml.subarray(owners[0].start, owners[0].end), row);
         },

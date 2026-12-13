@@ -8343,6 +8343,33 @@ describe('xlsx edit sessions', () => {
         return { panel, assignment, removal, validate, sheet_part };
     }
 
+    describe('a saved appended row under a row of custom height', () => {
+        beforeEach(() => {
+            const zip = ZipPackage.open(bytes);
+            const part = '/xl/worksheets/sheet1.xml';
+            zip.replace(part, Buffer.from(Buffer.from(zip.read(part)!).toString('utf8')
+                .replace('<row r="3"', '<row r="3" ht="18" customHeight="1"'), 'utf8'));
+            bytes = zip.write();
+        });
+
+        it.each([
+            ['the height respelled', 'r="4" ht="18"', 'r="4" ht="18.0"'],
+            ['the custom-height flag respelled', 'customHeight="1"', 'customHeight="true"'],
+        ] as const)('still validates Undo with %s', async (_change, original, replacement) => {
+            const { validate } = await rewrite_saved_row('CO2', 0, original, replacement);
+            expect(await validate('respelled')).toMatchObject({ valid: true });
+        });
+
+        it('refuses Undo after another program changes the height', async () => {
+            const { assignment, validate } = await rewrite_saved_row('CO2', 0, 'r="4" ht="18"', 'r="4" ht="19"');
+            expect(await validate('taller')).toMatchObject({
+                valid: false,
+                reason: 'changed',
+                tailRemovalId: assignment.pendingRowId,
+            });
+        });
+    });
+
     it('still validates Undo after a prefix-only rewrite of an inline string', async () => {
         const { validate } = await rewrite_saved_row(
             'CO2', 0, '<t xml:space="preserve">CO2</t>',
@@ -8360,6 +8387,12 @@ describe('xlsx edit sessions', () => {
         ['array formula', '=SUM(B2:B3*C2:C3)', 0, '<f>SUM(', '<f t="array" ref="A4">SUM('],
         ['date serial', '2023-06-01T00:00:00.000Z', 3, '<v>45078</v>', '<v>45078.00000001</v>'],
         ['hidden row', 'CO2', 0, '<row r="4"', '<row r="4" hidden="1"'],
+        // A one-cell rectangle is not a cell link to the reader, but Save
+        // drops it with the row all the same.
+        ['one-cell range link', 'CO2', 0, '</sheetData>',
+            '</sheetData><hyperlinks><hyperlink ref="A4:A4" location="People!A1"/></hyperlinks>'],
+        ['one-cell range link with a tooltip', 'CO2', 0, '</sheetData>',
+            '</sheetData><hyperlinks><hyperlink ref="A4:A4" location="People!A1" tooltip="New target"/></hyperlinks>'],
     ] as const)('keeps a saved appended row changed by another program (%s)', async (
         _change, value, column, original, replacement,
     ) => {
