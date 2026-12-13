@@ -18230,6 +18230,11 @@ export function attach_viewer(
             payload.cells,
             current_content.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined),
         )) return refused('document-changed');
+        // What each written cell's file shows now, for the kind its durable
+        // entry already knows (`replay_entry_keeping_observed_kind`).
+        const content_by_ordinal = new Map(payload.cells.map(
+            (cell, index) => [cell.ordinal, current_content[index]] as const,
+        ));
 
         const highlight_patches = replay_highlight_patches(highlights.map((highlight) => ({
             sheetIndex: payload.highlightSheetIndices.get(highlight.ordinal) ?? -1,
@@ -18313,6 +18318,8 @@ export function attach_viewer(
             // renderer installs exactly what is stored.
             const durable_by_sheet = new Map<number, SheetPendingEditCells | undefined>();
             const kept_writes = writes.map((write) => {
+                const content = content_by_ordinal.get(write.ordinal);
+                if (content === undefined) return write;
                 if (!durable_by_sheet.has(write.sheetIndex)) {
                     const sheet = identities[write.sheetIndex];
                     durable_by_sheet.set(write.sheetIndex, pending_edits_for_sheet(
@@ -18326,7 +18333,12 @@ export function attach_viewer(
                 const stored = cells !== undefined && Object.prototype.hasOwnProperty.call(cells, write.key)
                     ? cells[write.key]
                     : undefined;
-                const entry = replay_entry_keeping_observed_kind(stored, write.entry);
+                const entry = replay_entry_keeping_observed_kind(
+                    stored,
+                    write.entry,
+                    content.persisted,
+                    content.persistedHyperlink,
+                );
                 return entry === write.entry ? write : { ...write, entry };
             });
             committed_cells = committed_cells_for(kept_writes);

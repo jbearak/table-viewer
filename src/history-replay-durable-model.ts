@@ -280,32 +280,38 @@ export interface ReplayCellWrite {
 }
 
 /**
- * A replay's entry for a cell, keeping the stored kind a Save reported for the
- * file side the cell's durable entry has already observed.
+ * A replay's entry for a cell, keeping the stored kind the durable entry it
+ * replaces knows for the text the file shows now.
  *
  * History records what the user saw and did, not how the file stored it, so
- * the entry a replay proposes carries text only on its file side. When the
- * durable entry it replaces observed that same text with a kind (a number
- * another program re-stored as text, which the user acknowledged), the kind
- * is still the file's: dropping it would let a later change of that value
- * back to a number pass Save unseen. Anything else is returned unchanged.
+ * the entry a replay proposes carries text only on its file side. The durable
+ * entry it replaces may know more: a kind on its observed side (a number
+ * another program re-stored as text, which the user acknowledged), or on its
+ * base once that observation became the base. While the file still shows
+ * that text (`persisted`, the host's reading at commit), that kind is the
+ * file's, so the replayed entry records that file side with it, exactly as
+ * the next replay's compare (`entry_with_persisted_side`) expects. Dropped,
+ * Save would refuse an unchanged file, or let a later change of the value
+ * back to a number pass unseen. Anything else is returned unchanged.
  */
 export function replay_entry_keeping_observed_kind(
     stored: string | CsvDirtyEntry | undefined,
     entry: string | CsvDirtyEntry | null,
+    persisted: WireHistoryValue,
+    persisted_hyperlink?: CellHyperlink | null,
 ): string | CsvDirtyEntry | null {
     if (entry === null || typeof entry === 'string') return entry;
     if (stored === undefined || typeof stored === 'string') return entry;
-    const kind = stored.observedBase?.kind;
-    if (kind === undefined) return entry;
-    const side = dirty_entry_observed_base(entry);
-    if (entry.observedBase?.kind !== undefined || side.value !== stored.observedBase!.value) return entry;
+    const known = dirty_entry_observed_base(stored);
+    if (known.kind === undefined || known.value !== persisted.text) return entry;
+    if (entry.observedBase?.kind !== undefined) return entry;
+    if (entry.link !== undefined && persisted_hyperlink === undefined) return entry;
     return dirty_entry_with_observed_file_base(entry, make_observed_file_base(
-        side.value,
-        side.runs,
-        entry.link !== undefined ? side.link : undefined,
-        side.formula,
-        kind,
+        persisted.text,
+        persisted.runs,
+        entry.link !== undefined ? persisted_hyperlink : undefined,
+        persisted.formula,
+        known.kind,
     ));
 }
 
