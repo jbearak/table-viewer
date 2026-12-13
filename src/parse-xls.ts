@@ -1611,11 +1611,15 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
         break; // only the first SST is read
     }
     const populated = new Uint8Array(MAX_XLS_ROWS);
+    // The sheet shapes the parse will refuse, checked first so a file that
+    // cannot open is refused rather than asked about.
+    const shape_budget = create_workbook_budget();
     for (const slice of wb.sheets) {
         if (slice.range === null) continue;
         populated.fill(0);
         let row_count = 0;
         let col_count = 0;
+        let merges = 0;
         let numbers = 0;
         // A store's text pool is per sheet, so distinct numbers are too.
         const distinct = new DistinctNumberSketch((value, xf_index) =>
@@ -1634,6 +1638,13 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
             }
             if (type === RT_STRING) {
                 bytes += OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index);
+                continue;
+            }
+            if (type === RT_MERGECELLS) {
+                const merge_bytes = records.total_length_at(index);
+                if (merge_bytes >= 2) {
+                    merges += Math.min(records.uint16_at(index, 0), Math.floor((merge_bytes - 2) / 8));
+                }
                 continue;
             }
             if (!CELL_RECORD_TYPES.has(type) || length < 6) continue;
@@ -1655,6 +1666,7 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
                     + (type === RT_LABEL ? OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index) : 0);
             }
         }
+        assert_safe_sheet_shape(shape_budget, row_count, col_count, merges);
         bytes += numbers * OPEN_BYTES_PER_NUMBER + distinct.bytes(numbers);
         let rows = 0;
         for (let row = 0; row < Math.min(row_count, MAX_XLS_ROWS); row++) rows += populated[row];

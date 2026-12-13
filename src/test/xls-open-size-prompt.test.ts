@@ -10,6 +10,7 @@ import {
     biff8_workbook,
     dense_mulrk_workbook,
     dimension,
+    merge_cells,
     mulrk_cells,
     number_cell,
     number_format,
@@ -149,6 +150,28 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         expect(honest).toBeGreaterThan(50_000 * 170);
         expect(gamed).toBeGreaterThan(honest * 0.9);
         expect(gamed).toBeLessThan(honest * 1.1);
+    });
+
+    it('refuses a sheet it cannot open before asking about its memory', () => {
+        const refusal = (records: Buffer[]) => {
+            try {
+                parse_xls_streaming(biff8_workbook([], [{ name: 'Sheet1', records }]), { maxOpenBytes: 1 });
+            } catch (error) {
+                return error;
+            }
+            return undefined;
+        };
+        const cells = Array.from({ length: 100 }, (_unused, row) => mulrk_cells(row, 0, Array(200).fill(row)));
+        const too_tall = refusal([dimension(2_000_000, 200), ...cells]);
+        expect(too_tall).not.toBeInstanceOf(FileSizeLimitExceededError);
+        expect((too_tall as Error).message).toMatch(/too many rows/);
+        const too_merged = refusal([
+            dimension(100, 200), ...cells,
+            ...Array.from({ length: 11 }, (_unused, block) => merge_cells(Array.from({ length: 1000 }, (_unused2, i) =>
+                [block * 1000 + i, block * 1000 + i, 0, 1] as const))),
+        ]);
+        expect(too_merged).not.toBeInstanceOf(FileSizeLimitExceededError);
+        expect((too_merged as Error).message).toMatch(/too many merged ranges/);
     });
 
     it('does not ask about a 31 MB sheet of repeated numbers at the default limit', () => {
