@@ -40,9 +40,6 @@ describe('FileDtaDataSource', () => {
         const source = await FileDtaDataSource.open(copy);
         try {
             expect(source.read_rows(0, 0, 1).rows).toHaveLength(1);
-            fs.chmodSync(copy, 0o600);
-            (source as unknown as { forget_windows(): void }).forget_windows();
-            expect(source.read_rows(0, 0, 1).rows).toHaveLength(1);
             const bytes = fs.readFileSync(copy);
             fs.writeFileSync(copy, bytes);
             const later = new Date(Date.now() + 5_000);

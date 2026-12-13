@@ -1,6 +1,10 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeParquet } from 'dta-parser-1.1';
 import type * as vscode from 'vscode';
-import { attach_viewer, type ViewerProfile } from '../viewer-controller';
+import { attach_viewer, profile_for, type ViewerProfile } from '../viewer-controller';
 import { CsvDataSource } from '../data-source/csv-source';
 import { SourceFileChangedError } from '../data-source/source-file';
 import { with_in_memory_authority_transactions } from '../state-authority';
@@ -185,5 +189,53 @@ describe('a file-backed source whose file changed under it', () => {
         report(stale_generation);
         await new Promise((resolve) => setImmediate(resolve));
         expect(builds()).toBe(3);
+    });
+
+    it('reloads a Parquet file whose timestamp alone changed, without a warning', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-touched-'));
+        const file = path.join(directory, 'touched.parquet');
+        fs.writeFileSync(file, writeParquet({
+            variables: [{ name: 'id', type: 'long', values: Array.from({ length: 4096 }, (_, row) => row) }],
+        }, { rowGroupSize: 256 }));
+        vscode_mock.__setStatImplementation(async () => {
+            const stat = fs.statSync(file);
+            return { mtime: stat.mtime.getTime(), size: stat.size };
+        });
+        const warning = vi.spyOn(fake_viewer_host.ui, 'show_warning');
+        const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
+        const controller = attach_viewer(
+            panel as unknown as Parameters<typeof attach_viewer>[0],
+            vscode_mock.Uri.file(file) as unknown as vscode.Uri,
+            with_in_memory_authority_transactions(versioned_state_store().store),
+            profile_for(file),
+            fake_viewer_host,
+        );
+        try {
+            await panel.__receive({ type: 'ready' });
+            await vi.waitFor(() => expect(snapshots(panel)).toHaveLength(1));
+            const first = snapshots(panel)[0];
+            await panel.__receive({ type: 'snapshotApplied', identity: first.identity, disposition: 'applied' });
+            const later = new Date(Date.now() + 5_000);
+            fs.utimesSync(file, later, later);
+            await panel.__receive({
+                type: 'requestRows', sheetIndex: 0, startRow: 2500, count: 2,
+                requestId: 'touched', generation: first.generation,
+            });
+            expect(row_data(panel, 'touched')).toMatchObject({ rows: [], unavailable: true });
+            await vi.waitFor(() => expect(snapshots(panel)).toHaveLength(2));
+            const reloaded = snapshots(panel)[1];
+            await panel.__receive({ type: 'snapshotApplied', identity: reloaded.identity, disposition: 'applied' });
+            await panel.__receive({
+                type: 'requestRows', sheetIndex: 0, startRow: 2500, count: 2,
+                requestId: 'reloaded', generation: reloaded.generation,
+            });
+            await vi.waitFor(() => expect(row_data(panel, 'reloaded')).toBeDefined());
+            expect(row_data(panel, 'reloaded')!.rows.map((row) => row[0]?.raw)).toEqual(['2500', '2501']);
+            expect(warning).not.toHaveBeenCalled();
+        } finally {
+            controller.dispose();
+            panel.dispose();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
     });
 });

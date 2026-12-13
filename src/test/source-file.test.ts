@@ -36,12 +36,9 @@ describe('open_file_source', () => {
         expect(closed).toBe(true);
     });
 
-    it('opens a file left alone, and one whose permissions changed', async () => {
+    it('opens a file left alone', async () => {
         const file = file_with('first bytes');
-        const opened = await open_file_source(file, 'Test', true, () => false, () => {
-            fs.chmodSync(file, 0o600);
-            return { close: () => {} };
-        });
+        const opened = await open_file_source(file, 'Test', true, () => false, () => ({ close: () => {} }));
         expect(opened.size).toBe('first bytes'.length);
         opened.source.close();
     });

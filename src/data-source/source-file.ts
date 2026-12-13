@@ -30,6 +30,20 @@ export class SourceFileChangedError extends Error {
     }
 }
 
+/**
+ * Possibly not the same bytes, as far as the file system can say: anything
+ * but the same file, size, modification time and change time. The change
+ * time moves on every write, even one that keeps the size and sets the
+ * modification time back (setting it moves the change time); it also moves
+ * when only metadata does (permissions, or the path replaced by another file,
+ * which unlinks this one). Those cost a silent reload of the same bytes, where
+ * reading on could mix two versions of the file. A write within one tick of a
+ * coarse file-system clock (whole seconds on some volumes) is not seen.
+ */
+function same_revision(left: fs.Stats, right: fs.Stats): boolean {
+    return same_descriptor(left, right) && left.ctimeMs === right.ctimeMs;
+}
+
 /** Whether `error`, or an error it was raised for, is a {@link SourceFileChangedError}. */
 export function is_source_file_changed(error: unknown): boolean {
     for (let e = error; e instanceof Error; e = e.cause) {
@@ -38,15 +52,7 @@ export function is_source_file_changed(error: unknown): boolean {
     return false;
 }
 
-/**
- * The same bytes, as far as the file system can say: the same file, size and
- * modification time. The change time is left out on purpose. It also moves
- * when only the file's metadata does (permissions, owner, or the path
- * replaced by another file, which unlinks this one), none of which changes
- * what the descriptor reads. A write normally moves the modification time;
- * one that keeps the size and then sets the modification time back exactly
- * (or lands within a coarse file-system clock tick) is not seen here.
- */
+/** The same file, size and modification time: what the open-time observation compares. */
 function same_descriptor(left: fs.Stats, right: fs.Stats): boolean {
     return left.dev === right.dev
         && left.ino === right.ino
@@ -85,12 +91,12 @@ export class SourceFile {
     /**
      * Throw a {@link SourceFileChangedError} if the descriptor's bytes may no
      * longer be the ones it opened over, and from then on. A read checks
-     * after it returns: a write before or during it has (see
-     * `same_descriptor`) moved the file's modification time by then, and one
-     * after it did not touch what it read.
+     * after it returns: a write before or during it has (see `same_revision`)
+     * moved the file's change time by then, and one after it did not touch
+     * what it read.
      */
     assert_unchanged(): void {
-        if (!this._changed && same_descriptor(this.opened, fs.fstatSync(this.descriptor))) return;
+        if (!this._changed && same_revision(this.opened, fs.fstatSync(this.descriptor))) return;
         this._changed = true;
         throw new SourceFileChangedError(this.format);
     }

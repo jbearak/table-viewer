@@ -346,7 +346,7 @@ describe('Parquet reads the reader runs out of memory for', () => {
     });
 
     it.each(['permissions', 'path replaced by a copy'])(
-        'reopens over a file whose %s changed, and reads every row',
+        'reports a file whose %s changed as changed, never as rows read blank',
         async (change) => {
             const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-metadata-'));
             const file = path.join(directory, 'rows.parquet');
@@ -363,11 +363,12 @@ describe('Parquet reads the reader runs out of memory for', () => {
                     fs.copyFileSync(file, `${file}.next`);
                     fs.renameSync(`${file}.next`, file);
                 }
+                // The change time moved: the file is loaded again (the same
+                // bytes, silently), not read on with no way to tell a rewrite
+                // that kept size and modification time from a chmod.
                 stop_reads(64);
-                const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
-                expect(source.read_rows(0, 400, 300).rows.map((row) => row[1]?.raw))
-                    .toEqual(Array.from({ length: 300 }, (_, i) => `text ${400 + i}`));
-                expect(reopen).toHaveBeenCalled();
+                expect(() => source.read_rows(0, 400, 300)).toThrow(SourceFileChangedError);
+                expect(source.file_changed()).toBe(true);
             } finally {
                 source.close();
                 fs.rmSync(directory, { recursive: true, force: true });
@@ -453,10 +454,14 @@ describe('Parquet files changed under an open source', () => {
         fs.utimesSync(file, later, later);
     }
 
+    const OPENED_AT = new Date('2026-01-01T00:00:00Z');
+
     async function open_revision(rows = 1024): Promise<{ file: string; source: FileParquetDataSource }> {
         directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-revision-'));
         const file = path.join(directory, 'rows.parquet');
         fs.writeFileSync(file, revision_bytes(0, rows));
+        // A whole-second time, which a later write can set back exactly.
+        fs.utimesSync(file, OPENED_AT, OPENED_AT);
         expect(revision_bytes(1, rows).length).toBe(revision_bytes(0, rows).length);
         return { file, source: await FileParquetDataSource.open(file) };
     }
@@ -525,6 +530,99 @@ describe('Parquet files changed under an open source', () => {
         }
     });
 
+    it('does not mix versions after a rewrite in place that keeps size and modification time', async () => {
+        const { file, source } = await open_revision();
+        try {
+            expect(source.read_columns(0, 0, 1, [0]).rows[0][0]?.raw).toBe('100000');
+            const before = fs.statSync(file);
+            overwrite_in_place(file, revision_bytes(1));
+            fs.utimesSync(file, OPENED_AT, OPENED_AT);
+            expect(fs.statSync(file).mtimeMs).toBe(before.mtimeMs);
+            expect(() => source.read_rows(0, 0, 1)).toThrow(SourceFileChangedError);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('publishes nothing from a read in flight when another read finds the file changed', async () => {
+        const { file, source } = await open_revision(4096);
+        try {
+            const first = source.read_raw_columns_indexed_async(0, [0], [0], () => false);
+            overwrite_in_place(file, revision_bytes(1, 4096));
+            expect(() => source.read_rows_indexed(0, [3000])).toThrow(SourceFileChangedError);
+            await expect(first).rejects.toThrow(SourceFileChangedError);
+        } finally {
+            source.close();
+        }
+    });
+
+    function histogram_core(source: FileParquetDataSource) {
+        const posted: { type: string; requestId?: string; error?: string }[] = [];
+        const changed = vi.fn();
+        const core = new ViewerPanelCore({
+            webview: { postMessage: async (message: unknown) => { posted.push(message as never); return true; } },
+        } as never, source, { onSourceChanged: changed });
+        const histogram = (request_id: string) => core.handle_message({
+            type: 'requestFilterHistogram', requestId: request_id, sheetIndex: 0, columnIndex: 0,
+            sourceGeneration: core.source_generation, generation: core.generation,
+        });
+        const reply = (request_id: string) => posted.find((message) => message.requestId === request_id);
+        return { core, changed, histogram, reply };
+    }
+
+    it('serves no kept histogram once the file changed, and asks for the reload', async () => {
+        const { file, source } = await open_revision(4096);
+        const { core, changed, histogram, reply } = histogram_core(source);
+        try {
+            await histogram('warm');
+            expect(reply('warm')).toMatchObject({ type: 'filterHistogram' });
+            expect(reply('warm')).not.toHaveProperty('error');
+            overwrite_in_place(file, revision_bytes(1, 4096));
+            expect(() => source.read_rows_indexed(0, [3000])).toThrow(SourceFileChangedError);
+            await histogram('kept');
+            expect(reply('kept')).toMatchObject({ type: 'filterHistogram', error: expect.any(String) });
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('does not report a late failure of a read admitted against a source since replaced', async () => {
+        const { file, source } = await open_revision(4096);
+        const { core, changed, histogram } = histogram_core(source);
+        const read = source.read_raw_columns_async.bind(source);
+        let failed!: () => void;
+        const failing = new Promise<void>((resolve) => { failed = resolve; });
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => { release = resolve; });
+        vi.spyOn(source, 'read_raw_columns_async').mockImplementationOnce(async (...args) => {
+            try {
+                return await read(...args);
+            } catch (error) {
+                failed();
+                await released;
+                throw error;
+            }
+        });
+        let next: FileParquetDataSource | undefined;
+        try {
+            overwrite_in_place(file, revision_bytes(1, 4096));
+            const running = histogram('late');
+            await failing;
+            next = await FileParquetDataSource.open(file);
+            expect(core.adopt_source(next).type).not.toBe('refused');
+            release();
+            await running;
+            expect(changed).not.toHaveBeenCalled();
+        } finally {
+            release();
+            core.dispose();
+            source.close();
+            next?.close();
+        }
+    });
+
     it('opens a new reader only over the file as it was opened', async () => {
         const { file, source } = await open_revision();
         const reopen = () => (source as unknown as { reopen_reader(): { close(): void } | undefined }).reopen_reader();
@@ -532,17 +630,13 @@ describe('Parquet files changed under an open source', () => {
             const reader = reopen();
             expect(reader).toBeDefined();
             reader!.close();
-            // Permissions, or the path replaced by a copy, leave these bytes as they were.
-            fs.chmodSync(file, 0o600);
-            fs.copyFileSync(file, `${file}.next`);
-            fs.renameSync(`${file}.next`, file);
-            const same = reopen();
-            expect(same).toBeDefined();
-            same!.close();
-            // Its own bytes rewritten in place: the source is reloaded rather than read on.
-            const later = new Date(Date.now() + 5_000);
-            const fd = (source as unknown as { file: { descriptor: number } }).file.descriptor;
-            fs.futimesSync(fd, later, later);
+            // Rewritten in place keeping its size and modification time: the
+            // source is reloaded rather than read on.
+            const before = fs.statSync(file);
+            overwrite_in_place(file, revision_bytes(1));
+            fs.utimesSync(file, OPENED_AT, OPENED_AT);
+            const after = fs.statSync(file);
+            expect([after.ino, after.size, after.mtimeMs]).toEqual([before.ino, before.size, before.mtimeMs]);
             expect(reopen).toThrow(SourceFileChangedError);
         } finally {
             source.close();

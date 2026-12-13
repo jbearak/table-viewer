@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import { transform_states_equal } from './transform-state-equality';
 import type { DataSource, RawCell, SheetMeta } from './data-source/interface';
-import { is_source_file_changed } from './data-source/source-file';
+import { is_source_file_changed, SourceFileChangedError } from './data-source/source-file';
 import {
     projected_row_for_source,
     read_source_row_indices,
@@ -1235,7 +1235,7 @@ export class ViewerPanelCore {
         try {
             result = await compute({ isCancelled: cancelled });
         } catch (error) {
-            this.note_read_failure(error);
+            this.note_read_failure(error, source_generation);
             result = null;
         }
         if (result === undefined || cancelled()) return;
@@ -1327,8 +1327,10 @@ export class ViewerPanelCore {
             || this.source_epoch !== source_epoch
             || this.receiver_epoch !== receiver_epoch
             || this.histogram_operations.get(msg.requestId) !== operation_token;
-        const cache_key = `${this._source_generation}:${msg.sheetIndex}:${msg.columnIndex}`;
+        const source_generation = this._source_generation;
+        const cache_key = `${source_generation}:${msg.sheetIndex}:${msg.columnIndex}`;
         try {
+            this.assert_source_readable();
             const cached = this.histogram_cache.get(cache_key);
             const histogram = cached ?? await compute_column_histogram(
                 this.source,
@@ -1353,7 +1355,7 @@ export class ViewerPanelCore {
                 sourceGeneration: msg.sourceGeneration,
             }, receiver_epoch);
         } catch (error) {
-            this.note_read_failure(error);
+            this.note_read_failure(error, source_generation);
             if (is_cancelled()) return;
             await this.post({
                 type: 'filterHistogram',
@@ -1399,6 +1401,7 @@ export class ViewerPanelCore {
         const source_epoch = this.source_epoch;
         const receiver_epoch = this.receiver_epoch;
         const generation = this._generation;
+        const source_generation = this._source_generation;
         const sheets = this.source.meta().sheets;
         const changes: PreparedTransformChange[] = [];
         for (let sheet_index = 0; sheet_index < sheets.length; sheet_index += 1) {
@@ -1423,7 +1426,7 @@ export class ViewerPanelCore {
                     this.changed_grid_rows(sheet_index, state),
                 );
             } catch (error) {
-                this.note_read_failure(error);
+                this.note_read_failure(error, source_generation);
                 if (
                     error instanceof Error
                     && error.name === 'AbortError'
@@ -1973,6 +1976,7 @@ export class ViewerPanelCore {
         msg: SetTransformMessage,
     ): Promise<void> {
         const receiver_epoch = this.receiver_epoch;
+        const admitted_source_generation = this._source_generation;
         const sheet = this.source.meta().sheets[msg.sheetIndex];
         if (!sheet) {
             await this.post_transform_refusal(
@@ -2051,7 +2055,7 @@ export class ViewerPanelCore {
                     receiver_epoch,
                 );
             } catch (error) {
-                this.note_read_failure(error);
+                this.note_read_failure(error, admitted_source_generation);
                 if (!source_request_is_current()) return;
                 // Two failures, opposite answers. A lapsed commit admission means an
                 // edit phase moved under this request and will move back, so asking
@@ -2147,7 +2151,7 @@ export class ViewerPanelCore {
                 receiver_epoch,
             );
         } catch (error) {
-            this.note_read_failure(error);
+            this.note_read_failure(error, admitted_source_generation);
             if (
                 !source_request_is_current()
                 || (msg.intent === 'restore' && !receiver_is_current())
@@ -2465,15 +2469,26 @@ export class ViewerPanelCore {
      * on disk under the current source. The generation, not the source, is
      * remembered, so a closed source (and a Compare side's bytes) is not kept.
      */
-    private report_source_changed(): void {
-        if (this.source_change_reported === this._source_generation) return;
-        this.source_change_reported = this._source_generation;
-        this.on_source_changed?.(this._source_generation);
+    private report_source_changed(source_generation = this._source_generation): void {
+        // A read admitted against a source already replaced says nothing about this one.
+        if (source_generation !== this._source_generation) return;
+        if (this.source_change_reported === source_generation) return;
+        this.source_change_reported = source_generation;
+        this.on_source_changed?.(source_generation);
     }
 
-    /** A read that failed because the source's file changed asks for the reload too. */
-    private note_read_failure(error: unknown): void {
-        if (is_source_file_changed(error)) this.report_source_changed();
+    /**
+     * A read that failed because the source's file changed asks for the
+     * reload too, if the source it was admitted against (`source_generation`,
+     * taken before its first await) is still the one installed.
+     */
+    private note_read_failure(error: unknown, source_generation: number): void {
+        if (is_source_file_changed(error)) this.report_source_changed(source_generation);
+    }
+
+    /** Refuse a cached answer computed from a source whose file has since changed. */
+    private assert_source_readable(): void {
+        if (this.source.file_changed?.() === true) throw new SourceFileChangedError('source');
     }
 
     /** No rows, not resident and not cached: the source's file changed (see `rowData.unavailable`). */

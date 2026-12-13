@@ -850,6 +850,10 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
             throw this.abort_error();
         }
         if (is_cancelled()) throw this.abort_error();
+        // A read in flight when another one found the file changed publishes
+        // nothing: what it read before may be the old file, and what it reads
+        // next would not be.
+        if (this.file_changed()) throw new SourceFileChangedError(this.naming.format);
     }
 
     private abort_error(): Error {
