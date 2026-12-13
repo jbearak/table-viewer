@@ -92,8 +92,12 @@ export class FileDtaDataSource extends TableReaderSource<DtaReader> {
         this.file?.assert_unchanged();
     }
 
-    override file_changed(): boolean {
+    protected override file_change_found(): boolean {
         return this.file?.changed === true;
+    }
+
+    override file_changed(): boolean {
+        return this.file?.check_changed() === true;
     }
 
     close(): void {
@@ -105,7 +109,10 @@ export class FileDtaDataSource extends TableReaderSource<DtaReader> {
         expected_digest: string,
         is_cancelled: () => boolean,
     ): Promise<boolean> {
-        this.open_reader();
+        // Closed or latched throws (a caller takes that as not matching);
+        // otherwise a file changed since it opened answers false below,
+        // where `open_reader` would throw instead.
+        this.held_reader();
         if (this.file === null) throw new Error('Stata source is closed');
         return this.file.physical_content_matches(expected_digest, is_cancelled);
     }

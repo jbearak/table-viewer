@@ -244,9 +244,11 @@ export interface DataSource {
         is_cancelled: () => boolean,
     ): Promise<boolean>;
     /**
-     * Whether a read found the source's file changed on disk since it opened
-     * (`SourceFileChangedError`): it reads nothing more, and the file must be
-     * loaded again. Absent for sources that hold their bytes in memory.
+     * Whether the source's file changed on disk since it opened
+     * (`SourceFileChangedError`), checking the file now (one fstat): it reads
+     * nothing more, and the file must be loaded again. Checked before any
+     * answer that may read nothing (a kept window, histogram or analysis).
+     * Absent for sources that hold their bytes in memory.
      */
     file_changed?(): boolean;
     /** Recompute an XLSX append-template dependency hash without retaining the

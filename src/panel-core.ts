@@ -1427,6 +1427,16 @@ export class ViewerPanelCore {
                     this.column_analysis_cache,
                     this.changed_grid_rows(sheet_index, state),
                 );
+                // Still this preparation's source before asking it anything:
+                // a source adopted meanwhile is not this one's to report.
+                if (
+                    this.disposed
+                    || this.source_epoch !== source_epoch
+                    || this.receiver_epoch !== receiver_epoch
+                    || is_cancelled()
+                ) return undefined;
+                // A kept column analysis, or a read elsewhere since, may predate a file change.
+                this.assert_source_readable();
             } catch (error) {
                 this.note_read_failure(error, source_generation);
                 if (
@@ -1449,12 +1459,6 @@ export class ViewerPanelCore {
                 }
                 throw error;
             }
-            if (
-                this.disposed
-                || this.source_epoch !== source_epoch
-                || this.receiver_epoch !== receiver_epoch
-                || is_cancelled()
-            ) return undefined;
             changes.push({
                 sheetIndex: sheet_index,
                 state: clone_transform(state),
@@ -1479,6 +1483,12 @@ export class ViewerPanelCore {
             || this.receiver_epoch !== prepared.receiverEpoch
             || this._generation !== prepared.generation
         ) return false;
+        // Prepared over a file that has since changed: install no mapping of
+        // the old bytes. The reload reconciles the saved rules again.
+        if (this.source.file_changed?.() === true) {
+            this.report_source_changed();
+            return false;
+        }
         for (const change of prepared.changes) {
             const mapping_moved = mapping_change_moves_rows(
                 this.transform_indices.get(change.sheetIndex),
@@ -2020,6 +2030,19 @@ export class ViewerPanelCore {
             && installed_state
             && transform_states_equal(installed_state, msg.state)
         ) {
+            // Not over a file that changed: the mapping in place is of the old
+            // bytes. The reload applies the saved rules again.
+            if (this.source.file_changed?.() === true) {
+                this.report_source_changed();
+                await this.post_transform_refusal(
+                    msg,
+                    new SourceFileChangedError('source').message,
+                    'terminal',
+                    receiver_epoch,
+                );
+                this.settle_unadmitted_transform(msg, receiver_epoch);
+                return;
+            }
             // A no-op ack, and truthfully an install: the view the record describes
             // is the one already in place, on an unmoved generation.
             await this.post(
@@ -2052,6 +2075,9 @@ export class ViewerPanelCore {
                     receiver_epoch,
                 );
                 if (!source_request_is_current()) return;
+                // The file may have changed while the cancel was saved: the
+                // mapping in place is then of the old bytes.
+                this.assert_source_readable();
                 await this.post(
                     this.transform_installed_ack(msg, sheet),
                     receiver_epoch,
@@ -2117,6 +2143,9 @@ export class ViewerPanelCore {
                 !source_request_is_current()
                 || (msg.intent === 'restore' && !receiver_is_current())
             ) return;
+            // The file may have changed while the rules were saved: install no
+            // mapping of the old bytes. The reload applies the saved rules.
+            this.assert_source_readable();
 
             const mapping_moved = mapping_change_moves_rows(
                 this.transform_indices.get(msg.sheetIndex),
@@ -2354,7 +2383,8 @@ export class ViewerPanelCore {
         }
 
         // A source whose file changed answers nothing, from its kept windows
-        // either: the reload asked for answers under a new generation.
+        // or this cache either: the reload asked for answers under a new
+        // generation. Checked on every request, cached or not.
         if (this.source.file_changed?.() === true) {
             this.report_source_changed();
             await this.post_rows_unavailable(msg, start_row, receiver_epoch);
@@ -2496,7 +2526,7 @@ export class ViewerPanelCore {
         if (is_source_file_changed(error)) this.report_source_changed(source_generation);
     }
 
-    /** Refuse a cached answer computed from a source whose file has since changed. */
+    /** Refuse a cached answer computed from a source whose file has since changed (one fstat). */
     private assert_source_readable(): void {
         if (this.source.file_changed?.() === true) throw new SourceFileChangedError('source');
     }

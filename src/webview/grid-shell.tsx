@@ -5381,6 +5381,7 @@ export function GridShell({
                     return text;
                 },
                 is_stale,
+                is_unavailable: rows_unavailable,
                 yield_to_ui: () => new Promise((resolve) => setTimeout(resolve, 0)),
             });
             // Said once, at the search's end; not for one cancelled or superseded.
@@ -5400,6 +5401,7 @@ export function GridShell({
         plan_find_chunk,
         repage_count,
         report_rows_unavailable,
+        rows_unavailable,
         select_find_match,
         visible_source_columns.length,
     ]);
@@ -5710,6 +5712,9 @@ export function GridShell({
         if (is_current?.() === false) return false;
         const column = typeof display_column === 'function' ? display_column() : display_column;
         if (column === undefined) return false;
+        // A row already loaded skips the load above, which says when the
+        // file changed on disk: its row is outdated too, so stop as Go to does.
+        if (report_rows_unavailable()) return false;
         select_active_display_cell([column, display_row]);
         if (restore_focus) focus_grid();
         return true;
@@ -5718,6 +5723,7 @@ export function GridShell({
         ensure_rows_loaded,
         focus_grid,
         pending_projection,
+        report_rows_unavailable,
         select_active_display_cell,
         unloaded_display_row_for_source,
     ]);
@@ -12040,6 +12046,10 @@ export function GridShell({
             row_bytes,
         ),
     ) => {
+        // The host answered rows unavailable: the file changed on disk, so the
+        // rows on screen are outdated. Copy none of them (the clipboard keeps
+        // what it had) and say why, as an operation that loads rows does.
+        if (report_rows_unavailable()) return;
         // Snapshot the displayed edit layers once per copy. A row must still be
         // resident before edits are overlaid: one known dirty cell must not make an
         // otherwise-unloaded row look complete or suppress the nonresident warning.
@@ -12289,6 +12299,7 @@ export function GridShell({
         pending_rendered_rows,
         read_live_edit,
         removal_rendered_rows,
+        report_rows_unavailable,
         row_bytes,
         sheet_meta.columnCount,
         sheet_meta.columnNamesShortened,
@@ -12424,6 +12435,10 @@ export function GridShell({
         readonly copied: number;
         readonly selected: number;
     }): boolean => {
+        // First, before anything is read: the host answered rows unavailable
+        // (the file changed on disk), so every row on screen is outdated.
+        // Nothing is copied or cut, and the guarded copy's message says why.
+        if (report_rows_unavailable()) return false;
         const cut = event.action === 'cut';
         let non_resident = false;
         // A withheld Parquet or .dta row reads as a blank stand-in.
@@ -12476,7 +12491,7 @@ export function GridShell({
         return true;
     }, [
         get_source_row, is_row_withheld, merge_index, pending_column_row_target, pending_projection,
-        source_column_for_display, store,
+        report_rows_unavailable, source_column_for_display, store,
     ]);
 
     // Whole visible sheet with a header row (delegates to copy_rect, so the same

@@ -83,8 +83,30 @@ export class SourceFile {
         this.fd = fd;
     }
 
-    /** Whether a check found the file changed: from then on nothing is read through it. */
+    /**
+     * Whether a check already found the file changed: from then on nothing
+     * is read through it. Does not look at the file; see `check_changed`.
+     */
     get changed(): boolean {
+        return this._changed;
+    }
+
+    /**
+     * Whether the file changed, looking at it now (one fstat), latched as
+     * `assert_unchanged` latches. For an answer that reads nothing (a kept
+     * window, histogram or analysis), which no read's own check would catch.
+     * A closed descriptor reports only the latch. A file that cannot be
+     * looked at (its volume gone) counts as changed: it is loaded again.
+     */
+    check_changed(): boolean {
+        if (this._changed || this.fd === null) return this._changed;
+        let current: fs.Stats | undefined;
+        try {
+            current = fs.fstatSync(this.fd);
+        } catch {
+            current = undefined;
+        }
+        if (current === undefined || !same_revision(this.opened, current)) this._changed = true;
         return this._changed;
     }
 
@@ -93,12 +115,12 @@ export class SourceFile {
      * longer be the ones it opened over, and from then on. A read checks
      * after it returns: a write before or during it has (see `same_revision`)
      * moved the file's change time by then, and one after it did not touch
-     * what it read.
+     * what it read. A file that cannot be looked at counts as changed, as
+     * in `check_changed`.
      */
     assert_unchanged(): void {
-        if (!this._changed && same_revision(this.opened, fs.fstatSync(this.descriptor))) return;
-        this._changed = true;
-        throw new SourceFileChangedError(this.format);
+        if (!this._changed && this.fd === null) throw new Error(`${this.format} source is closed`);
+        if (this.check_changed()) throw new SourceFileChangedError(this.format);
     }
 
     get descriptor(): number {

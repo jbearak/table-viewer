@@ -5371,6 +5371,13 @@ export function App(): React.JSX.Element {
                 wake_header_drain();
             }
 
+            // The file changed on disk under the source: a kept histogram
+            // counts its old values, so the next filter editor asks the host
+            // (which answers it with an error until the reload lands).
+            if (msg.type === 'rowData' && msg.unavailable === true) {
+                histogram_cache_ref.current.clear();
+            }
+
             if (msg.type === 'filterHistogram') {
                 const pending = pending_histogram_ref.current;
                 if (!pending || pending.requestId !== msg.requestId) return;
@@ -12032,7 +12039,11 @@ export function App(): React.JSX.Element {
         const request_generation = generation_ref.current;
         const request_source_generation = source_generation_ref.current;
         const key = `${request_source_generation}:${sheet_index}:${column_index}`;
-        const cached = histogram_cache_ref.current.get(key);
+        // A Parquet or .dta sheet reads its file as it goes, and the file can
+        // change on disk with nothing here knowing: the host's own cache
+        // answers as fast and checks the file first.
+        const reads_file = meta_ref.current?.sheets[sheet_index]?.pagedByMeasuredText === true;
+        const cached = reads_file ? undefined : histogram_cache_ref.current.get(key);
         if (cached) {
             set_filter_histogram({
                 key,

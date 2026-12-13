@@ -5326,6 +5326,49 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         });
     });
 
+    test("A native copy the host refuses through onCopyRows reads and writes nothing", async () => {
+        vi.useFakeTimers();
+        const copyRows = vi.fn((): boolean => false);
+        const getCellContent = vi.fn(basicProps.getCellContent);
+        render(
+            <EventedDataEditor
+                {...basicProps}
+                getCellContent={getCellContent}
+                onCopyRows={copyRows}
+                gridSelection={{
+                    current: {
+                        cell: [0, 0],
+                        range: { x: 0, y: 0, width: 2, height: 2 },
+                        rangeStack: [],
+                    },
+                    rows: CompactSelection.empty(),
+                    columns: CompactSelection.empty(),
+                }}
+            />,
+            {
+                wrapper: Context,
+            }
+        );
+        prep();
+
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+
+        getCellContent.mockClear();
+        // Refused synchronously, so the browser's own copy is prevented too.
+        expect(fireEvent.copy(window)).toBe(false);
+        expect(copyRows).toHaveBeenCalledExactlyOnceWith({
+            action: "copy", rows: [{ start: 0, end: 1 }], columns: [0, 1], copied: 2, selected: 2,
+        });
+        expect(getCellContent).not.toHaveBeenCalled();
+        expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+
+        // Allowed: the copy runs as before.
+        copyRows.mockReturnValue(true);
+        fireEvent.copy(window);
+        await vi.waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalled());
+    });
+
     test("Cut rows past maxCopyRows cuts nothing, and says so", async () => {
         vi.useFakeTimers();
         const limited = vi.fn();

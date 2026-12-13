@@ -5995,6 +5995,72 @@ describe('GridShell column projection', () => {
         });
     });
 
+    describe('Copy of resident cells after the host answered rows unavailable', () => {
+        const file_changed_warnings = () => grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning');
+        const select_cell = async () => {
+            const on_selection_change = grid_mock.props!.onGridSelectionChange as
+                (selection: unknown) => void;
+            await act(async () => on_selection_change({
+                columns: compact([]), rows: compact([]),
+                current: { cell: [0, 0], range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] },
+            }));
+        };
+        const press_copy = async () => {
+            const on_key_down = grid_mock.props!.onKeyDown as (args: Record<string, unknown>) => void;
+            const cancel = vi.fn();
+            await act(async () => on_key_down({
+                key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false,
+                rawEvent: { code: 'KeyC', target: document.createElement('canvas') },
+                cancel, preventDefault: vi.fn(),
+            }));
+            return cancel;
+        };
+
+        it('copies nothing with Ctrl+C and says why', async () => {
+            const write_text = vi.fn(async (_text: string) => {});
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+            await render_grid(props());
+            await select_cell();
+            await press_copy();
+            expect(write_text).toHaveBeenCalledTimes(1);
+            write_text.mockClear();
+            grid_mock.rows_unavailable = true;
+            // Handled here (Glide's own copy does not run), and nothing written.
+            expect(await press_copy()).toHaveBeenCalled();
+            expect(write_text).not.toHaveBeenCalled();
+            expect(file_changed_warnings()).toEqual([[{
+                type: 'showWarning',
+                message: expect.stringMatching(/^The file changed on disk/u),
+            }]]);
+        });
+
+        it.each(['copy', 'cut'] as const)('refuses a native %s and says why, before reading a row', async (action) => {
+            await render_grid(props());
+            const on_copy_rows = grid_mock.props!.onCopyRows as (event: {
+                action: 'copy' | 'cut';
+                rows: { start: number; end: number }[];
+                columns: number[];
+                copied: number;
+                selected: number;
+            }) => boolean;
+            const event = { action, rows: [{ start: 0, end: 0 }], columns: [0], copied: 1, selected: 1 };
+            grid_mock.get_row.mockClear();
+            expect(on_copy_rows(event)).toBe(true);
+            // Checked the row it copies.
+            expect(grid_mock.get_row).toHaveBeenCalled();
+            expect(file_changed_warnings()).toEqual([]);
+            grid_mock.rows_unavailable = true;
+            grid_mock.get_row.mockClear();
+            expect(on_copy_rows(event)).toBe(false);
+            expect(grid_mock.get_row).not.toHaveBeenCalled();
+            expect(file_changed_warnings()).toEqual([[{
+                type: 'showWarning',
+                message: expect.stringMatching(/^The file changed on disk/u),
+            }]]);
+        });
+    });
+
     it('stops Copy Sheet and says why when the file changed on disk while its rows loaded', async () => {
         const write_text = vi.fn(async (_text: string) => {});
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
@@ -6012,7 +6078,7 @@ describe('GridShell column projection', () => {
         expect(grid_mock.post_message.mock.calls.filter(([message]) =>
             (message as { type?: string }).type === 'showWarning')).toEqual([[{
             type: 'showWarning',
-            message: expect.stringMatching(/^The file changed on disk \(its contents, timestamps or permissions\) while its rows were loading/u),
+            message: expect.stringMatching(/^The file changed on disk \(its contents, timestamps or permissions\), so it is being loaded again\. The operation was stopped/u),
         }]]);
     });
 
@@ -6355,6 +6421,28 @@ describe('GridShell pending-edit Diff painting', () => {
 
         expect(on_applied).not.toHaveBeenCalled();
         expect(document.activeElement).not.toBe(container!.querySelector('.data-editor-stub'));
+    });
+
+    it('reveals no loaded row once the host answered rows unavailable, and says why', async () => {
+        const editing_ref = React.createRef<EditingHandle | null>();
+        await render_grid(props({
+            editing_ref,
+            sheet_meta: { ...props().sheet_meta, rowCount: 3, sourceRowCount: 3 },
+        }));
+        const warnings = () => grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning');
+        // Loaded: revealed without loading anything.
+        await expect(editing_ref.current!.reveal_source_cell(1, 0)).resolves.toBe(true);
+        expect(grid_mock.ensure_rows_loaded).not.toHaveBeenCalled();
+        expect(grid_mock.scroll_to).toHaveBeenCalledWith(0, 1);
+        grid_mock.scroll_to.mockClear();
+        grid_mock.rows_unavailable = true;
+        await expect(editing_ref.current!.reveal_source_cell(2, 0)).resolves.toBe(false);
+        expect(grid_mock.scroll_to).not.toHaveBeenCalled();
+        expect(warnings()).toEqual([[{
+            type: 'showWarning',
+            message: expect.stringMatching(/^The file changed on disk/u),
+        }]]);
     });
 
     it('loads and reveals a nonresident source row in an identity view', async () => {
@@ -11541,6 +11629,28 @@ describe('GridShell find', () => {
             finish_load(true);
             expect(await scan).toEqual({ kind: 'stopped' });
         });
+    });
+
+    it('stops a search when rows come back unavailable while it reads one loaded chunk', async () => {
+        let notice_queued = false;
+        grid_mock.get_row.mockImplementation(((row?: number) => {
+            if (row === 9_999 && !notice_queued) {
+                notice_queued = true;
+                // The unavailable reply lands while the scan yields.
+                queueMicrotask(() => { grid_mock.rows_unavailable = true; });
+            }
+            return [cell(row === 10_001 ? 'needle' : 'alpha'), cell('hidden'), cell('beta')];
+        }) as never);
+        grid_mock.ensure_rows_loaded.mockImplementation(async () => !grid_mock.rows_unavailable);
+        const ref = await render_find({}, 10_010);
+        expect(await find(ref, 'needle')).toEqual({ kind: 'stopped' });
+        expect(notice_queued).toBe(true);
+        expect(selected_cell()).toBeUndefined();
+        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning')).toEqual([[{
+            type: 'showWarning',
+            message: expect.stringMatching(/^The file changed on disk/u),
+        }]]);
     });
 
     it('says once why a search stopped when the file changed on disk', async () => {
