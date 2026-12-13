@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import CFB from 'cfb';
 import { build_fixture_xlsx, cell } from './helpers/xlsx-structure-fixture';
+import { remove_formula_cached_values } from '../xlsx-cell-write';
 import { scan_xlsx_structural_support } from '../xlsx-structural-support';
 import { create_xlsx_append_style_dependency_fingerprinter, write_xlsx_workbook_cell_edits, type XlsxWorksheetCellEdits } from '../xlsx-package';
 import { MAX_STYLE_ELEMENTS, parse_workbook_xml, parse_xlsx } from '../parse-xlsx';
@@ -827,6 +828,35 @@ describe('parts not encoded as UTF-8', () => {
         });
         const edit_a1 = (raw: Uint8Array) =>
             part_text(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '11' }] }]), '/xl/worksheets/sheet1.xml')!;
+
+        it('keeps plain cells with extension or foreign formulas intact on open, edit and cut', async () => {
+            for (const payload of [
+                '<extLst><ext uri="urn:x"><f t="array" ref="B1:C1">A1</f></ext></extLst>',
+                '<extLst><ext uri="urn:x"><f>A1</f></ext></extLst>',
+                '<f xmlns="urn:vendor" t="array" ref="B1:C1">A1</f>',
+                '<f xmlns="urn:vendor" t="shared" ref="B1:C1" si="0">A1</f>',
+            ]) {
+                const plain = `<c r="B1"><v>20</v>${payload}</c>${cell('C1', 42)}`;
+                const raw = sheet(`<row r="1">${cell('A1', 10)}${plain}${cell('D1', 0)}</row>`);
+                const opened = (await parse_xlsx(raw)).data.sheets[0];
+                expect(opened.rows[0][1]?.formula).toBeUndefined();
+                const path = '/xl/worksheets/sheet1.xml';
+                const xml = part_bytes(raw, path)!;
+                expect(remove_formula_cached_values(xml, [{ row: 0, column: 1 }])).toEqual(xml);
+                for (const edits of [
+                    [{ row: 0, col: 0, value: '15' }],
+                    [{ row: 0, col: 0, value: '' }, { row: 0, col: 3, value: '10', movedFrom: { row: 0, col: 0 } }],
+                ]) {
+                    expect(part_text(save(raw, [{ sheetIndex: 0, edits }]), path)).toContain(plain);
+                }
+            }
+            for (const branch of ['Choice', 'Fallback']) {
+                const raw = sheet('<row r="1"><c r="A1">'
+                    + '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+                    + `<mc:${branch}><f>1+1</f></mc:${branch}></mc:AlternateContent><v>2</v></c></row>`);
+                expect((await parse_xlsx(raw)).data.sheets[0].rows[0][0]?.formula).toBe('=1+1');
+            }
+        });
 
         it('never erases a plain value for an array tag in an extension, a vendor element, or a copied cell', () => {
             const plain = `<row r="1">${cell('A1', 10)}${cell('D1', { f: 'A1*2', v: 20 })}${cell('E1', 42)}</row>`;
