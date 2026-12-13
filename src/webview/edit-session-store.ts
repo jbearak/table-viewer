@@ -587,7 +587,8 @@ export function create_edit_session_store(
     // a removed entry's kind is remembered as unknown and no kind carries over.
     let suspended = 0;
     const remember_removed = (key: string, removed: DirtyEntry | undefined): void => {
-        if (unknown_kind_mode || removed === undefined || removed.base_pending) return;
+        if (unknown_kind_mode || removed === undefined) return;
+        if (removed.base_pending && removed.fileKindUnknown !== true) return;
         const side = dirty_entry_observed_base(removed);
         if (side.kind === undefined && removed.fileKindUnknown !== true) return;
         // Text and kind are all a consumer reads (`dirty_entry_with_known_file_kind`).
@@ -618,9 +619,10 @@ export function create_edit_session_store(
     // Every write that puts an entry on a cell whose kind is not trusted
     // (`known_file_side` is unknown) gives it the sentinel, whichever path
     // built it: only the host's read settles it (`observe_file_bases`).
+    // An entry still waiting for its base takes it too: the base it resolves
+    // to is text alone, so without it Save would compare text only.
     const keeping_distrust = <E extends CsvDirtyEntry>(key: string, entry: E): E | DirtyEntry =>
-        (entry as DirtyEntry).base_pending === true || entry.fileKindUnknown === true
-            || !is_unknown_file_kind(known_file_side(key))
+        entry.fileKindUnknown === true || !is_unknown_file_kind(known_file_side(key))
             ? entry
             : with_sentinel(entry);
     // A host map (install, reconcile) keeps the kinds this store knows. An
@@ -630,7 +632,7 @@ export function create_edit_session_store(
     // before this store published it) keeps that kind. Before ranking, so a
     // rebuilt entry is the one ranked.
     const entry_keeping_known_kind = <E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry => {
-        if ((entry as DirtyEntry).base_pending === true) return entry;
+        if ((entry as DirtyEntry).base_pending === true) return keeping_distrust(key, entry);
         const current = state.entries.get(key);
         let known: KnownFileKind | CsvObservedFileBase | undefined;
         if (current === undefined || current.fileKindUnknown === true) {

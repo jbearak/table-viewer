@@ -1349,6 +1349,25 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.get('3:0')).toMatchObject({ value: '91', fileKindUnknown: true });
     });
 
+    it('goes to an entry still waiting for its base, and stays when the base arrives', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n' },
+        });
+        store.remove('s', '3:0');
+        store.distrust_known_file_sides();
+        // The host's legacy text form: the base is read once the page loads,
+        // as text alone, so without the sentinel Save would compare text only.
+        store.install({ session_id: 's' }, { '3:0': '90' });
+        expect(store.get('3:0')).toMatchObject({ base_pending: true, fileKindUnknown: true });
+        store.resolve_pending_bases('s', () => ({ value: '42' }));
+        expect(store.get('3:0')).toMatchObject({ value: '90', base: '42', fileKindUnknown: true });
+        expect(store.get('3:0')!.base_pending).toBeUndefined();
+        // Removed while waiting, the cell is still unknown.
+        store.install({ session_id: 's' }, { '3:0': '91' });
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+    });
+
     it('marks existing entries that record a kind only when asked to', () => {
         const store = create_edit_session_store({ session_id: 's' }, {
             '1:0': { value: '81', base: '42', baseKind: 'n' },
