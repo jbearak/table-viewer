@@ -12407,13 +12407,13 @@ export function GridShell({
         });
     }, [native_copy_row_limit]);
     // Glide reads a cell of an unloaded row as a blank unless an edit gives
-    // its value, so a native copy of one says so as the guarded copy does, and
-    // a native cut of one is refused: pasted, its blank would overwrite the
-    // destination (and, where the row kept its identity, clear the source).
-    // The cut must fill the clipboard inside its event, so it cannot wait for
-    // rows to load. That includes a merge whose anchor page was evicted: the
-    // label it paints comes from a paint-only sample, never copied. Covered
-    // merge cells copy blank whatever they hold.
+    // its value. A native cut of any unloaded row is refused: pasted, its
+    // blanks would overwrite the destination (and, where the row kept its
+    // identity, clear the source), and the cut must fill the clipboard inside
+    // its event, so it cannot wait for rows to load. A native copy says when a
+    // copied cell read that blank, as the guarded copy does. That includes a
+    // merge whose anchor page was evicted: the label it paints comes from a
+    // paint-only sample, never copied. Covered merge cells copy blank anyway.
     const on_copy_rows = useCallback((event: {
         readonly action: 'copy' | 'cut';
         readonly rows: readonly { readonly start: number; readonly end: number }[];
@@ -12421,6 +12421,7 @@ export function GridShell({
         readonly copied: number;
         readonly selected: number;
     }): boolean => {
+        const cut = event.action === 'cut';
         let non_resident = false;
         for (const { start, end } of event.rows) {
             for (let row = start; row <= end && !non_resident; row++) {
@@ -12428,6 +12429,10 @@ export function GridShell({
                 if (projected !== undefined && projected.kind !== 'source') continue;
                 const source_display_row = projected?.kind === 'source' ? projected.sourceDisplayRow : row;
                 if (get_row_ref.current(source_display_row) !== undefined) continue;
+                if (cut) {
+                    non_resident = true;
+                    break;
+                }
                 const source_row = projected?.kind === 'source'
                     ? projected.identity?.sourceRow ?? get_source_row(source_display_row)
                     : get_source_row(source_display_row);
@@ -12435,14 +12440,17 @@ export function GridShell({
                 non_resident = event.columns.some((column) => {
                     if (covered(column)) return false;
                     const source_column = source_column_for_display(column);
-                    // A Pending Column's cell is read from its column.
-                    if (source_column === undefined) return false;
-                    return source_row === undefined || store.get(cell_key(source_row, source_column)) === undefined;
+                    // A Pending Column's cell is read by its row's key.
+                    if (source_column === undefined) return pending_column_row_target(row) === undefined;
+                    const entry = source_row === undefined
+                        ? undefined
+                        : store.get(cell_key(source_row, source_column));
+                    return entry === undefined || !dirty_entry_value_dimension_present(entry);
                 });
             }
             if (non_resident) break;
         }
-        if (event.action === 'cut') {
+        if (cut) {
             if (!non_resident) return true;
             host_bridge.postMessage({ type: 'showWarning', message: NATIVE_CUT_UNLOADED_MESSAGE });
             return false;
@@ -12454,7 +12462,7 @@ export function GridShell({
         });
         if (message !== null) host_bridge.postMessage({ type: 'showWarning', message });
         return true;
-    }, [get_source_row, merge_index, pending_projection, source_column_for_display, store]);
+    }, [get_source_row, merge_index, pending_column_row_target, pending_projection, source_column_for_display, store]);
 
     // Whole visible sheet with a header row (delegates to copy_rect, so the same
     // clipboard-failure and truncation handling applies). Because this copies

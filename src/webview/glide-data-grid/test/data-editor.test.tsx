@@ -5216,10 +5216,9 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
 
     // A merge whose anchor row the host has not loaded reads blank, as the
     // host's getCellContent gives it. The clipboard keeps that blank (the
-    // payload and its paste identity are unchanged), and the rows whose cells
-    // come from the host are reported so it can say they were unloaded: the
-    // anchor's, not those whose copied cells are all covered. The payload
-    // assertions come first: they hold with or without the report.
+    // payload and its paste identity are unchanged), and the rows and columns
+    // it reads are reported so the host can say they were unloaded. The
+    // payload assertions come first: they hold with or without the report.
     test.each([
         ["an unloaded anchor", true, "\t\n\t\n\t"],
         ["a loaded anchor", false, "1, 2\t\n\t\n\t"],
@@ -5258,20 +5257,22 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         if (blank) expect(copied.get("text/html")).not.toContain("1, 2");
         else expect(copied.get("text/html")).toContain("1, 2");
         expect(copiedRows).toHaveBeenCalledExactlyOnceWith({
-            action: "copy", rows: [{ start: 2, end: 2 }], columns: [1, 2], copied: 3, selected: 3,
+            action: "copy", rows: [{ start: 2, end: 4 }], columns: [1, 2], copied: 3, selected: 3,
         });
     });
 
     // A cut of rows the host has not loaded would carry their blanks, and its
     // paste would write them over the destination while the source keeps its
-    // values. The host refuses it through onCopyRows: nothing is written and
-    // no cut is armed, so a paste takes what the clipboard already held.
+    // values. The host refuses it through onCopyRows: nothing is written, no
+    // cut is armed and onBeforeCut does not run (it would put back pre-Save
+    // values), so a paste takes what the clipboard already held.
     test.each([
         ["refused", false, "prior"],
         ["allowed", true, "\t\n\t"],
     ])("A native cut the host has %s", async (_name, allow, written) => {
         vi.useFakeTimers();
         const copyRows = vi.fn(() => allow);
+        const beforeCut = vi.fn();
         const editSpy = vi.fn();
         const getCellContent = (cell: Item): GridCell => cell[1] === 1 || cell[1] === 2
             ? { kind: GridCellKind.Text, data: "", displayData: "", allowOverlay: false }
@@ -5281,6 +5282,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 {...basicProps}
                 getCellContent={getCellContent}
                 onCopyRows={copyRows}
+                onBeforeCut={beforeCut}
                 onPaste={true}
                 onCellsEdited={editSpy}
                 gridSelection={{
@@ -5315,6 +5317,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
         const pasted = editSpy.mock.calls.flatMap(([edits]) => edits as EditListItem[]);
         expect(clipboard.get("text/plain")).toBe(written);
+        expect(beforeCut).toHaveBeenCalledTimes(allow ? 1 : 0);
         if (!allow) {
             expect(pasted).toEqual([expect.objectContaining({ value: expect.objectContaining({ data: "prior" }) })]);
         }

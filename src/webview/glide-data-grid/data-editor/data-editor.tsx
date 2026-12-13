@@ -668,12 +668,12 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
     }) => void;
     /**
      * Fork addition: a native copy or cut is about to read its cells for the
-     * clipboard. `rows` are the grid rows whose copied cells it takes from
-     * `getCellContent`, as inclusive runs (a row whose copied cells are all
-     * covered merge cells copies blanks whatever it holds, so is left out), and
-     * `columns` the columns it copies. `copied` is how many rows it reads and `selected` how many the selection
+     * clipboard. `rows` are the grid rows it reads, as inclusive runs, and
+     * `columns` the columns it copies (covered merge cells among them copy
+     * blank, as `mergedRanges` says). `copied` is how many rows it reads and `selected` how many the selection
      * holds, more when `maxCopyRows` clips a copy. Returning false refuses a
-     * cut before it replaces the last clipboard operation; a copy goes ahead.
+     * cut before `onBeforeCut` runs or it replaces the last clipboard
+     * operation; a copy goes ahead.
      * Table Viewer refuses a cut, and warns of a copy, with rows not loaded.
      */
     readonly onCopyRows?: (event: {
@@ -4318,8 +4318,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 );
             };
 
-            // Fork: the rows whose copied cells come from getCellContent, as
-            // runs, for onCopyRows. Covered cells copy blank (above).
+            // Fork: the rows this copy reads, as runs, for onCopyRows.
             const hostRows = (
                 rowIndexes: Iterable<number>,
                 gridColumns: readonly number[],
@@ -4329,7 +4328,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 let copied = 0;
                 for (const row of rowIndexes) {
                     copied++;
-                    if (mergedCells !== undefined && gridColumns.every(col => mergedCells.isCovered(col, row))) continue;
                     const last = runs.at(-1);
                     if (last !== undefined && last.end + 1 === row) last.end = row;
                     else runs.push({ start: row, end: row });
@@ -4403,6 +4401,8 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     e?.preventDefault();
                     return;
                 }
+                // Fork: only an admitted cut puts back what a Save displayed.
+                if (action === "cut") onBeforeCut?.();
                 operationId = beginClipboardOperation();
                 pendingClipboardOperationIdRef.current = operationId;
                 pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
@@ -4469,7 +4469,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
             }
         },
-        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows]
+        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut]
     );
 
     useEventListener("copy", onCopy, safeWindow, false, false);
@@ -4482,10 +4482,9 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 canvasRef.current?.contains(document.activeElement) === true;
 
             if (!focused) return;
-            onBeforeCut?.();
             await onCopy(e, undefined, "cut");
         },
-        [keybindings.cut, onBeforeCut, onCopy]
+        [keybindings.cut, onCopy]
     );
 
     useEventListener("cut", onCut, safeWindow, false, false);
