@@ -8670,6 +8670,8 @@ export function GridShell({
         const handler = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
                 e.preventDefault();
+                // A held key asks once: its repeats would stack refusals.
+                if (e.repeat) return;
                 // A Save asked for during an Auto-fit Rows scan ends the scan,
                 // as one from the toolbar does: what it measured may not hold.
                 row_fit_scan_ref.current?.cancel();
@@ -13401,7 +13403,13 @@ export function GridShell({
         const first_column = Math.max(0, target[0]);
         const end_column = Math.min(display_column_count, target[0] + width);
         const end_row = Math.min(projection.rowCount, target[1] + values.length);
-        for (let row = Math.max(0, target[1]); row < end_row && !withheld; row++) {
+        // Stops once the outcome is fixed: a held-back row, or an unloaded one
+        // among more pages than the cache keeps.
+        for (
+            let row = Math.max(0, target[1]);
+            row < end_row && !withheld && !(unloaded !== undefined && too_many());
+            row++
+        ) {
             const covered = merge_index.row_lookup(row);
             let writes = false;
             for (let column = first_column; column < end_column && !writes; column++) {
