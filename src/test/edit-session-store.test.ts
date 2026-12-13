@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { create_edit_session_store, reported_kind_mark } from '../webview/edit-session-store';
+import { commit_staged_transaction } from '../webview/staged-mutation';
 import { create_edit_session_registry } from '../webview/edit-session-registry';
 import {
     dirty_entries_equal,
@@ -1347,6 +1348,21 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.get('3:0')).toMatchObject({ observedBase: { value: '42', kind: 't' } });
         expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
         expect(store.get('4:0')!.fileKindUnknown).toBe(true);
+    });
+
+    it('gives the sentinel to a staged write committed after the cell\'s kind was distrusted', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n' },
+        });
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        // Planned while the remembered kind was trusted...
+        const staged = store.stage_writes('s', [{ key: '3:0', entry: { value: '90', base: '42', baseKind: 'n' } }])!;
+        // ...another panel's Save distrusts it before the write lands.
+        store.distrust_known_file_sides({ entries: true });
+        expect(commit_staged_transaction([staged])).toBe(true);
+        expect(store.get('3:0')).toMatchObject({ value: '90', fileKindUnknown: true });
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
     });
 
     it('acknowledges only reads shown by the time Save was pressed', () => {

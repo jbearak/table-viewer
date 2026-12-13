@@ -1044,6 +1044,15 @@ export function create_edit_session_store(
             return stage_mutation(
                 () => state === staged_from && owns(session_id),
                 () => {
+                    // A distrust can run between staging and commit without
+                    // moving the map (only the memory): the cells it wrote
+                    // take the sentinel as of now, not as of the staging.
+                    for (const key of next.set) {
+                        const staged = next.entries.get(key);
+                        if (staged === undefined) continue;
+                        const kept = keeping_distrust(key, staged);
+                        if (kept !== staged) next.entries.set(key, preserve_order_from(kept as DirtyEntry, staged));
+                    }
                     const changed = next.pending_base !== state.pending_base
                         || !entries_equal(state.entries, next.entries);
                     if (!changed) return false;
