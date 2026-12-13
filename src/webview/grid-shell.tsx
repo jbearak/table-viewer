@@ -11711,6 +11711,7 @@ export function GridShell({
                 // The pages shrank mid-load: plan this chunk again at the new size.
                 if (release === 'repaged' && ++repages <= MAX_REPAGE_RETRIES) continue;
                 if (typeof release !== 'function') return { kind: 'unloaded' };
+                repages = 0;
                 let measured: ReturnType<typeof measure_row_fits>;
                 try {
                     // The rows that just landed render before they are read,
@@ -12345,16 +12346,21 @@ export function GridShell({
     // doesn't come back blank with a "scroll to load" warning it can't act on.
     const copy_sheet = useCallback(async () => {
         if (row_count === 0 || display_column_count === 0) return;
-        for (let repages = 0; ; repages++) {
+        // A page carries every source column even when most are hidden, so the
+        // load budget must use the resident row width as well as the TSV width.
+        // The row weight is read when it is used: a Parquet or .dta sheet's can
+        // rise while its rows load.
+        const row_limit = () => max_copy_rows_for_columns(Math.max(
+            display_column_count,
+            sheet_meta.columnCount,
+        ), undefined, undefined, get_row_bytes());
+        // Restarts in a row that made the pages no smaller; every repage does,
+        // so this only guards against a loop.
+        let stalled = 0;
+        for (;;) {
             const revision = repage_count();
-            // A page carries every source column even when most are hidden, so the
-            // load budget must use the resident row width as well as the TSV width.
-            // The row weight is read now: a Parquet or .dta sheet's can rise while
-            // its rows load.
-            const copy_row_limit = max_copy_rows_for_columns(Math.max(
-                display_column_count,
-                sheet_meta.columnCount,
-            ), undefined, undefined, get_row_bytes());
+            const page_size = get_page_size();
+            const copy_row_limit = row_limit();
             const copy_row_count = Math.min(row_count, copy_row_limit);
             // The source-display rows behind the copied display rows: after a move
             // they are not the numeric prefix, and can lie far apart.
@@ -12377,12 +12383,14 @@ export function GridShell({
                 if (!loaded) {
                     repaged = repage_count() !== revision;
                 } else {
+                    // A raise that kept the page size leaves these rows
+                    // loaded; the copy still keeps to the raised budget.
                     copy_rect({
                         x: 0,
                         y: 0,
                         width: display_column_count,
                         height: row_count,
-                    }, true, copy_row_limit);
+                    }, true, Math.min(copy_row_limit, row_limit()));
                 }
             } finally {
                 // The TSV is materialized synchronously before the clipboard promise
@@ -12391,7 +12399,8 @@ export function GridShell({
                 trim_rows();
             }
             if (!repaged) return;
-            if (repages >= MAX_REPAGE_RETRIES) {
+            stalled = get_page_size() < page_size ? 0 : stalled + 1;
+            if (stalled > MAX_REPAGE_RETRIES) {
                 host_bridge.postMessage({
                     type: 'showWarning',
                     message: 'Nothing was copied: this sheet\'s rows kept proving heavier than expected while they loaded. '
@@ -12404,6 +12413,7 @@ export function GridShell({
         copy_rect,
         display_column_count,
         ensure_rows_loaded,
+        get_page_size,
         get_row_bytes,
         pending_projection,
         pin_rows,

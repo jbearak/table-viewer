@@ -172,20 +172,20 @@ describe('pages of a sheet paged by measured text', () => {
 
     it('names withheld rows and says what is lost', () => {
         expect(withheld_rows_warning({ name: 'Sheet1', unnamedSingleSheet: true }, [99])).toBe(
-            'Row 100 is too large to display; it shows empty, and Find and Copy skip it.',
+            'Row 100 is too large to display; it shows empty, Find cannot match it and Copy copies it blank.',
         );
         expect(withheld_rows_warning({ name: 'Data' }, [9, 2, 4, 7])).toBe(
-            'Sheet "Data": rows 3, 5, 8 and 1 more are too large to display; they show empty, and Find and Copy skip them.',
+            'Sheet "Data": rows 3, 5, 8 and 1 more are too large to display; they show empty, Find cannot match them and Copy copies them blank.',
         );
         expect(withheld_rows_warning({ name: 'Data' }, [2, 4])).toBe(
-            'Sheet "Data": rows 3 and 5 are too large to display; they show empty, and Find and Copy skip them.',
+            'Sheet "Data": rows 3 and 5 are too large to display; they show empty, Find cannot match them and Copy copies them blank.',
         );
     });
 
     it('warns for withheld rows at 1, 10, 100... rows per source and sheet', () => {
         const notices = new WithheldRowNotices();
         const source = new FixtureSource([heavy_sheet([['a']])]);
-        expect(notices.note(source, 0, 4)).toBe('Row 5 is too large to display; it shows empty, and Find and Copy skip it.');
+        expect(notices.note(source, 0, 4)).toBe('Row 5 is too large to display; it shows empty, Find cannot match it and Copy copies it blank.');
         expect(notices.note(source, 0, 4)).toBeUndefined();
         // A sheet of heavy rows warns at 1, 10, 100... rows, not once a row.
         const shown: string[] = [];
@@ -194,8 +194,8 @@ describe('pages of a sheet paged by measured text', () => {
             if (warning !== undefined) shown.push(warning);
         }
         expect(shown).toEqual([
-            'Rows 5, 11, 12 and 7 more are too large to display; they show empty, and Find and Copy skip them.',
-            'Rows 5, 11, 12 and 97 more are too large to display; they show empty, and Find and Copy skip them.',
+            'Rows 5, 11, 12 and 7 more are too large to display; they show empty, Find cannot match them and Copy copies them blank.',
+            'Rows 5, 11, 12 and 97 more are too large to display; they show empty, Find cannot match them and Copy copies them blank.',
         ]);
         // A reload is a new source: its rows are named again.
         expect(notices.note(new FixtureSource([heavy_sheet([['a']])]), 0, 4)).toMatch(/^Row 5 /);

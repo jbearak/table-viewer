@@ -67,10 +67,10 @@ export interface FindScanInput {
 const DEFAULT_YIELD_EVERY = 20_000;
 
 /**
- * How often a scan plans and loads a chunk again because the loader's pages
- * shrank. The pages only shrink when a page proves heavier than the sheet's
- * row weight so far, and that weight only rises, so a few repages cover a
- * sheet; past this many the scan stops rather than spin.
+ * How many times in a row a scan plans and loads a chunk again because the
+ * loader's pages shrank, before it stops rather than spin. Each repage makes
+ * the pages smaller, and a chunk that loads resets the count, so a sheet whose
+ * rows grow heavier as it goes can repage many times in one pass.
  */
 export const MAX_REPAGE_RETRIES = 8;
 
@@ -113,6 +113,7 @@ export async function scan_for_match(input: FindScanInput): Promise<FindScanResu
                     if (loaded === false) return { kind: 'stopped' };
                     if (loaded !== 'repaged') {
                         release = loaded;
+                        repages = 0;
                         break;
                     }
                     if (++repages > MAX_REPAGE_RETRIES) return { kind: 'stopped' };

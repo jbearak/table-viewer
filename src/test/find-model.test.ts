@@ -223,6 +223,28 @@ describe('scan_for_match across a repage', () => {
         expect(loads[0]).toEqual({ start: 0, end: 1 });
     });
 
+    it('repages as often as a pass needs, so long as each chunk then loads', async () => {
+        // Rows that grow heavier down the sheet: every chunk's first load is
+        // cut short by smaller pages, many more times than the cap.
+        const rows = Array.from({ length: 2 * (MAX_REPAGE_RETRIES + 4) }, (_, i) => [i === 2 * (MAX_REPAGE_RETRIES + 3) + 1 ? 'x' : 'a']);
+        const { input } = grid(rows);
+        const tried = new Set<number>();
+        let repaged = 0;
+        const result = await scan_for_match({
+            ...input,
+            load_chunk: async (chunk) => {
+                if (!tried.has(chunk.start)) {
+                    tried.add(chunk.start);
+                    repaged += 1;
+                    return 'repaged';
+                }
+                return input.load_chunk(chunk);
+            },
+        });
+        expect(result).toEqual({ kind: 'match', position: { row: rows.length - 1, column: 0 } });
+        expect(repaged).toBeGreaterThan(MAX_REPAGE_RETRIES);
+    });
+
     it('stops rather than spin when the pages keep shrinking', async () => {
         const { input } = grid([['a'], ['x']]);
         let calls = 0;

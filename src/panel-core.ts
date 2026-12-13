@@ -56,10 +56,10 @@ import {
 } from './formula-divergence-review';
 import { MAX_SHEET_ROWS, MAX_WORKBOOK_FORMULAS } from './spreadsheet-safety';
 import {
+    CELL_OVERHEAD,
     MAX_ROW_TEXT_BYTES,
     MAX_SOURCE_BYTES_PER_PAGE,
     page_rows_for_row_bytes,
-    rendered_cell_text_weight,
     rendered_cell_weight,
     TextUnitMemo,
 } from './data-source/row-text-weight';
@@ -245,8 +245,10 @@ export function measure_text_window(
         let text = 0;
         let full = 0;
         for (const cell of row) {
-            text += rendered_cell_text_weight(cell);
-            full += rendered_cell_weight(cell);
+            const weight = rendered_cell_weight(cell);
+            full += weight;
+            // As rendered_cell_text_weight, without weighing the cell twice.
+            if (cell !== null && cell !== undefined) text += weight - CELL_OVERHEAD;
         }
         const over = full > MAX_ROW_TEXT_BYTES;
         withheld ||= over;

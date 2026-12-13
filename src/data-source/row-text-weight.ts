@@ -24,7 +24,7 @@ export const MAX_ROW_TEXT_BYTES = 40 * 1024 * 1024;
 
 /** Object overhead charged per cell and per rich-text run, generous enough
  * to cover what structured cloning adds around nested objects. */
-const CELL_OVERHEAD = 96;
+export const CELL_OVERHEAD = 96;
 const RUN_OVERHEAD = 64;
 
 /** A shared string's runs are one object referenced by many cells. */
@@ -248,8 +248,9 @@ export function withheld_rows_warning(
     const where = sheet === undefined || sheet.unnamedSingleSheet
         ? subject.charAt(0).toUpperCase() + subject.slice(1)
         : `Sheet "${sheet.name}": ${subject}`;
+    const pronoun = one ? 'it' : 'them';
     return `${where} ${one ? 'is' : 'are'} too large to display; ${one ? 'it shows' : 'they show'} empty, `
-        + `and Find and Copy skip ${one ? 'it' : 'them'}.`;
+        + `Find cannot match ${pronoun} and Copy copies ${pronoun} blank.`;
 }
 
 /**
