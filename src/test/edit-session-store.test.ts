@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { create_edit_session_store } from '../webview/edit-session-store';
+import { create_edit_session_store, reported_kind_mark } from '../webview/edit-session-store';
 import { create_edit_session_registry } from '../webview/edit-session-registry';
 import {
     dirty_entries_equal,
@@ -1347,6 +1347,22 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.get('3:0')).toMatchObject({ observedBase: { value: '42', kind: 't' } });
         expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
         expect(store.get('4:0')!.fileKindUnknown).toBe(true);
+    });
+
+    it('acknowledges only reads shown by the time Save was pressed', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+            '4:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+        });
+        store.observe_file_bases('s', new Map([['3:0', { value: '42', kind: 'n' as const }]]), { read_by_host: true });
+        const pressed = reported_kind_mark();
+        store.observe_file_bases('s', new Map([['4:0', { value: '42', kind: 'n' as const }]]), { read_by_host: true });
+        store.acknowledge_reported_kinds('s', pressed);
+        expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
+        expect(store.get('4:0')!.fileKindUnknown).toBe(true);
+        // Kept for the next press.
+        store.acknowledge_reported_kinds('s');
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
     });
 
     it('is kept when the host\'s map brings a different entry for the cell', () => {

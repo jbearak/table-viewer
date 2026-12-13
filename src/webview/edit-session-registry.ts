@@ -169,7 +169,7 @@ export interface EditSessionRegistry {
      */
     forget_known_file_sides(sheet_index?: number, rows?: ReadonlySet<number>): void;
     /** `EditSessionStore.acknowledge_reported_kinds` on every live store, for the current session. */
-    acknowledge_reported_kinds(): void;
+    acknowledge_reported_kinds(pressed_at?: number): void;
     /**
      * `EditSessionStore.distrust_known_file_sides` on one worksheet's store,
      * or on every live and parked store, without creating one. For changes
@@ -1304,8 +1304,8 @@ export function create_edit_session_registry(
             for (const store of stores.values()) store.forget_known_file_sides();
             for (const { store } of parked.values()) store.forget_known_file_sides();
         },
-        acknowledge_reported_kinds: () => {
-            for (const store of stores.values()) store.acknowledge_reported_kinds(current_session_id());
+        acknowledge_reported_kinds: (pressed_at) => {
+            for (const store of stores.values()) store.acknowledge_reported_kinds(current_session_id(), pressed_at);
         },
         distrust_known_file_sides: (sheet_index, options) => {
             if (sheet_index !== undefined) {

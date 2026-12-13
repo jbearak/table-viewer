@@ -262,7 +262,7 @@ import {
     type EditSessionRegistry,
     type OwnSaveReceipt,
 } from './edit-session-registry';
-import { with_known_file_kinds, type DirtyEntry, type StoreWrite } from './edit-session-store';
+import { reported_kind_mark, with_known_file_kinds, type DirtyEntry, type StoreWrite } from './edit-session-store';
 import {
     create_history_store,
     type HistoryStore,
@@ -4585,6 +4585,12 @@ export function App(): React.JSX.Element {
         });
     }, [clear_save_verdict, csv_edit_session_id, fence_edit_session_exit, refused_for_reopen]);
 
+    /**
+     * While a Save pressed earlier runs (one a paste deferred): the
+     * `reported_kind_mark` of its press, so it acknowledges only the reads
+     * shown by then. Unset: a Save pressed now.
+     */
+    const save_pressed_at_ref = useRef<number | undefined>(undefined);
     const begin_save_operation = useCallback((): CsvSaveOperation | undefined => {
         // Both fences refuse before anything a Save starts (the notices
         // below), with a session or without one: nothing is asked of the file.
@@ -4619,7 +4625,7 @@ export function App(): React.JSX.Element {
         // Pressing Save after a conflict showed a cell's file side is the
         // person's acknowledgement of a stored type that could not be
         // trusted: the kind the host read is what the next Save checks.
-        edit_session_registry_ref.current!.acknowledge_reported_kinds();
+        edit_session_registry_ref.current!.acknowledge_reported_kinds(save_pressed_at_ref.current);
         const sheets = meta_ref.current?.sheets ?? [];
         const preflight = edit_session_registry_ref.current!
             .collect_dirty_worksheets(sheets);
@@ -12506,6 +12512,8 @@ export function App(): React.JSX.Element {
         readonly ticket: number;
         readonly document: number;
         readonly session: string | undefined;
+        /** When it was pressed (`reported_kind_mark`): it acknowledges no read shown after. */
+        readonly pressed_at: number;
         /** Its bound on waiting, armed the first time it has to wait. */
         timer?: number;
     };
@@ -12577,7 +12585,12 @@ export function App(): React.JSX.Element {
                 warn_save_waits_for_header();
                 said = true;
             } else {
-                started = editing_ref.current?.request_save() ?? false;
+                save_pressed_at_ref.current = save.pressed_at;
+                try {
+                    started = editing_ref.current?.request_save() ?? false;
+                } finally {
+                    save_pressed_at_ref.current = undefined;
+                }
             }
         });
         if (!started && !said && edit_session_registry_ref.current!.has_dirty_entries()) {
@@ -12597,6 +12610,7 @@ export function App(): React.JSX.Element {
             ticket: gesture_ticket(),
             document: history_document_ref.current,
             session: csv_edit_session_id_ref.current,
+            pressed_at: reported_kind_mark(),
         };
         return () => {
             // One Save waits at a time: a newer one (a later session's)

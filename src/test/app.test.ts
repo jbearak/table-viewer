@@ -34483,6 +34483,52 @@ describe('a Save conflict over a stored type that could not be trusted (r26 revi
             .toMatchObject({ type: 'conflicts', keys: [key] });
     });
 
+    /** The rejection's host read, adopted as GridShell does, after `before` ran. */
+    async function reject_after(before: () => void) {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities: caps }));
+        await acquire_editing_session(post_message);
+        await act(async () => { store().commit(session, key, unconfirmed); });
+        await report_grid_editing(true, true, [], { [key]: unconfirmed });
+        before();
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: false,
+            lifecycle: { revision: 12, state: 'failed', operation },
+            rejection: {
+                reason: 'baseMismatch', worksheetOperationIndex: 0, keys: [key],
+                observedBases: { [key]: { value: '42', kind: 'n' } },
+            },
+        });
+        await report_grid_editing(true, true, [], { [key]: unconfirmed });
+        await adopt_host_read();
+        expect(container!.querySelector('.external-change-banner')).not.toBeNull();
+    }
+
+    it('does not take a Save pressed during a paste, before the notice, as acknowledging it (#494)', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        let run: (() => void) | undefined;
+        // Pressed while a paste waits, before any conflict was shown.
+        await reject_after(() => { run = (props().on_save_deferred_for_paste as () => () => void)(); });
+        const cells = store();
+        // The paste lands; the Save runs now, after the read was shown.
+        await act(async () => { run!(); });
+        const dirty_edits = props().save_operation!.worksheets[0].dirtyEdits;
+        expect(dirty_edits[key]).toMatchObject({ fileKindUnknown: true });
+        expect(cells.get(key)).toMatchObject({ fileKindUnknown: true });
+        // The read waits for a press made after it was shown.
+        cells.acknowledge_reported_kinds(session);
+        expect(cells.get(key)!.fileKindUnknown).toBeUndefined();
+    });
+
+    it('takes a Save pressed during a paste after the notice as acknowledging it (#494)', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        await reject_after(() => {});
+        const run = (props().on_save_deferred_for_paste as () => () => void)();
+        await act(async () => { run(); });
+        expect(props().save_operation!.worksheets[0].dirtyEdits[key]).toEqual(pending);
+    });
+
     it('does not give a new file generation the previous generation’s host read', async () => {
         await reach_rejection();
         await adopt_host_read();

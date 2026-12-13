@@ -320,8 +320,13 @@ export interface EditSessionStore {
      * whose kind was not trusted: clear `fileKindUnknown` on each entry whose
      * host read `observe_file_bases` recorded, if it is still that very entry
      * (any change since makes it a new, unacknowledged edit).
+     *
+     * `pressed_at`: the `reported_kind_mark` when the person pressed Save,
+     * for a Save that runs later (one a paste deferred). A read recorded
+     * after the press was not shown when they pressed, so it is not
+     * acknowledged and stays for their next Save. Omitted: now.
      */
-    acknowledge_reported_kinds(session_id: string | undefined): void;
+    acknowledge_reported_kinds(session_id: string | undefined, pressed_at?: number): void;
     /** Capture true bases for base_pending entries whose page became resident.
      *  Notifies only when something changed. */
     resolve_pending_bases(session_id: string | undefined, get_cell_base: GetCellBase): void;
@@ -506,6 +511,16 @@ export function with_known_file_kinds<T extends { readonly cells: CsvDirtyMap }>
     return cells === undefined ? changes : { ...changes, cells };
 }
 
+// Orders host reads a Save conflict reported against presses of Save
+// (`acknowledge_reported_kinds`). One clock for every store: a press is
+// compared with reads on any sheet.
+let reported_kind_clock = 0;
+
+/** The current mark of `acknowledge_reported_kinds`' clock, for a Save pressed now. */
+export function reported_kind_mark(): number {
+    return reported_kind_clock;
+}
+
 /** About how many `known_file_side`s one workbook keeps. */
 export const KNOWN_FILE_SIDE_LIMIT = 100_000;
 
@@ -564,7 +579,7 @@ export function create_edit_session_store(
     // See `in_unknown_kind_mode`.
     let unknown_kind_mode = false;
     // Entries whose host read a Save conflict reported (`acknowledge_reported_kinds`).
-    const reported = new Map<string, DirtyEntry>();
+    const reported = new Map<string, { readonly entry: DirtyEntry; readonly shown: number }>();
     const forget_known = (key: string): void => {
         if (known_file_sides.delete(key)) budget.used -= 1;
     };
@@ -987,22 +1002,30 @@ export function create_edit_session_store(
             // The very objects stored, so any later change to a cell's entry
             // makes it a new edit the person has not acknowledged.
             const record_reported = () => {
-                for (const [key, adopted] of reported_now) reported.set(key, state.entries.get(key) ?? adopted);
+                if (reported_now.size === 0) return;
+                // Shown now: GridShell adopts the read the render that shows
+                // its notice hands it.
+                const shown = ++reported_kind_clock;
+                for (const [key, adopted] of reported_now) {
+                    reported.set(key, { entry: state.entries.get(key) ?? adopted, shown });
+                }
             };
             // The pending value did not move, so formula inputs are unchanged.
             set_entries(next, state.pending_base, false, { kind: 'none' });
             record_reported();
         },
-        acknowledge_reported_kinds: (session_id) => {
+        acknowledge_reported_kinds: (session_id, pressed_at = reported_kind_clock) => {
             if (!owns(session_id) || reported.size === 0) return;
             let next: Map<string, DirtyEntry> | undefined;
-            for (const [key, adopted] of reported) {
+            for (const [key, report] of [...reported]) {
+                // Shown after the press: kept for the person's next Save.
+                if (report.shown > pressed_at) continue;
+                reported.delete(key);
                 const entry = state.entries.get(key);
-                if (entry !== adopted || entry.fileKindUnknown !== true) continue;
+                if (entry !== report.entry || entry.fileKindUnknown !== true) continue;
                 next ??= new Map(state.entries);
                 next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { fileKindUnknown: undefined })));
             }
-            reported.clear();
             if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
         },
         stage_writes: (session_id, writes, envelope_prevalidated = false) => {
