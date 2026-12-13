@@ -588,7 +588,7 @@ export function cleared_display_texts(
     if (!any_clear) return [];
     const out: ClearedDisplay[] = [];
     const rels = rels_xml === null ? new Map<string, OoxmlRelationship>() : parse_relationships(rels_xml);
-    for (const [ref, text] of shown_displays(scan_worksheet_hyperlinks(sheet_xml), rels)) {
+    for (const [ref, text] of shown_displays(scan_worksheet_hyperlinks(sheet_xml), rels, 'first')) {
         const edit = by_ref.get(ref);
         if (!edit || edit.link !== null || text === null) continue;
         out.push({ row: edit.row, col: edit.col, text });
@@ -604,20 +604,30 @@ export function cleared_display_texts(
  * coordinate, and a later one only overwrites the cell's `.hyperlink`, never
  * its text. Taking the last instead changed a cell reading `first` into
  * `second`, and invented `second` outright when the first element carried no
- * display at all. An element the reader skips (no location and no hyperlink
- * relationship) supplies nothing. Nothing forbids two elements naming one
- * cell, as `B4` and `B4:B4` or as duplicates, so this is not hypothetical.
+ * display at all. Nothing forbids two elements naming one cell, as `B4` and
+ * `B4:B4` or as duplicates, so this is not hypothetical.
+ *
+ * When the reader accepts no element at a cell (e.g. its `r:id` names a
+ * relationship a missing or unreadable `.rels` part can't resolve), a stored
+ * `display` may still be the only copy of the cell's label, so `fallback`
+ * keeps it: the first element's for a clear, the last non-empty one for a
+ * replacement, as before the reader's choice was consulted.
  */
 function shown_displays(
     links: readonly ScannedWorksheetHyperlink[],
     rels: ReadonlyMap<string, OoxmlRelationship>,
+    fallback: 'first' | 'last',
 ): Map<string, string | null> {
     const shown = new Map<string, string | null>();
+    const unshown = new Map<string, string | null>();
     for (const link of links) {
         const ref = link_edit_ref(link.ref);
-        if (shown.has(ref) || scanned_link_target(link, rels) === null) continue;
-        shown.set(ref, link.display === null || link.display === '' ? null : link.display);
+        if (shown.has(ref)) continue;
+        const display = link.display === null || link.display === '' ? null : link.display;
+        if (scanned_link_target(link, rels) !== null) shown.set(ref, display);
+        else if (fallback === 'first' ? !unshown.has(ref) : display !== null) unshown.set(ref, display);
     }
+    for (const [ref, display] of unshown) if (!shown.has(ref)) shown.set(ref, display);
     return shown;
 }
 
@@ -748,7 +758,7 @@ export function apply_hyperlink_edits(
     const kept_r_ids = new Set<string>();
     const displaced_r_ids = new Set<string>();
     /** The text the replaced links gave their cell, so it survives the rebuild. */
-    const displaced_display = shown_displays(current.filter((link) => by_ref.has(link_edit_ref(link.ref))), rels);
+    const displaced_display = shown_displays(current.filter((link) => by_ref.has(link_edit_ref(link.ref))), rels, 'last');
     /** Internal `location` of the element an edit replaces, for `keepLocation`. */
     const displaced_location = new Map<string, string>();
     for (const link of current) {

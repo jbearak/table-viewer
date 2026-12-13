@@ -217,6 +217,44 @@ describe('Save of a cell whose links are spelled more than one way', () => {
         expect(cell?.hyperlink).toBeUndefined();
     });
 
+    // A label-only link whose `r:id` the reader can't resolve shows nothing,
+    // but its `display` is still the only stored copy of the cell's label.
+    const unresolved = '<hyperlink ref="B4:B4" r:id="rId7" display="Recoverable label"/>';
+    const with_rels = (bytes: Uint8Array, rels: string | null): Uint8Array => {
+        if (rels === null) return bytes;
+        const zip = ZipPackage.open(bytes);
+        zip.add('/xl/worksheets/_rels/sheet1.xml.rels', Buffer.from(rels, 'utf8'));
+        return zip.write();
+    };
+    it.each([
+        ['clearing', 'a missing rels part', null],
+        ['clearing', 'a malformed rels part', '<UnexpectedRoot/>'],
+        ['replacing', 'a missing rels part', null],
+        ['replacing', 'a malformed rels part', '<UnexpectedRoot/>'],
+    ] as const)('%s a link it can\'t resolve keeps its label, with %s', async (operation, _name, rels) => {
+        const before = with_rels(book(unresolved), rels);
+        if (operation === 'clearing') {
+            const cleared = link_edit(before, null);
+            expect(elements(cleared)).toEqual([]);
+            expect((await cell_at(cleared))?.raw).toBe('Recoverable label');
+        } else {
+            const replaced = link_edit(before, people);
+            expect(elements(replaced)).toEqual([
+                '<hyperlink ref="B4" location="People!A1" display="Recoverable label"/>',
+            ]);
+            expect(await cell_at(replaced)).toMatchObject({ raw: 'Recoverable label', hyperlink: people });
+        }
+    });
+
+    it('lets a link it shows decide the label over one it can\'t resolve', async () => {
+        const before = book(unresolved + link('B4', undefined, 'Inventory!A2'));
+        expect((await cell_at(before))?.formatted ?? '').toBe('');
+        expect(elements(link_edit(before, people))).toEqual(['<hyperlink ref="B4" location="People!A1"/>']);
+        const cleared = link_edit(before, null);
+        expect(elements(cleared)).toEqual([]);
+        expect((await cell_at(cleared))?.raw ?? '').toBe('');
+    });
+
     it.each(['B4', 'B4:B4'])('a link spelled %s over a stored value shows the value and the link', async (ref) => {
         const bytes = book(link(ref, LABEL), '<c r="B4"><v>7</v></c>');
         expect(await cell_at(bytes)).toMatchObject({
