@@ -10335,6 +10335,11 @@ export function attach_viewer(
                                 }, { deliver: false });
                             }
                             const material = core.snapshot_material();
+                            // The same bytes as the adoption this replaces,
+                            // whose delivery may not have been applied yet:
+                            // what it said of them still holds.
+                            const replaced_bytes_save_revision = session.current_adoption()?.bytesSaveRevision;
+                            const saved_request = own_save_claim(source_observation?.digest);
                             session.replace_adoption({
                                 source: 'commitReceipt',
                                 canonicalFileId: file_key,
@@ -10344,6 +10349,13 @@ export function attach_viewer(
                                 diagnostics: material.diagnostics,
                                 warnings: Object.freeze([...(source.warnings ?? [])]),
                                 reason: 'excelHeader',
+                                ...(saved_request === undefined ? {} : { savedRequest: saved_request }),
+                                ...(foreign_save_since_applied(file_coordinator.save_revision())
+                                    ? { foreignSave: true as const }
+                                    : {}),
+                                ...(replaced_bytes_save_revision === undefined
+                                    ? {}
+                                    : { bytesSaveRevision: replaced_bytes_save_revision }),
                                 project: () => ({
                                     configuration: {
                                         defaultTabOrientation: host.config.default_tab_orientation(),

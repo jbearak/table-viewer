@@ -130,7 +130,8 @@ interface CapturedAdoption {
     /**
      * The renderer applied a delivery carrying `material.savedRequest` or
      * `material.foreignSave`: later deliveries of this adoption leave them
-     * out. A delivery it rejected as stale spends nothing.
+     * out. A delivery it rejected as stale, or took as a duplicate, spends
+     * nothing.
      */
     markersApplied: boolean;
 }
@@ -538,7 +539,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         if (issued !== this.desired) {
             issued.status = disposition === 'stale' ? 'stale' : 'acked';
             this.ledger.delete(issued.snapshot.identity.deliveryId);
-            if (disposition !== 'stale') this.delivery_applied(issued);
+            if (disposition === 'applied') this.delivery_applied(issued);
             return;
         }
         if (issued.status === 'acked') return;
@@ -561,7 +562,8 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         this.invalidate_transport();
         issued.status = 'acked';
         this.acknowledged = issued;
-        this.delivery_applied(issued);
+        // A duplicate was not applied: the renderer acted on no marker.
+        if (disposition === 'applied') this.delivery_applied(issued);
         this.receiver_baseline_file_id = issued.adoption.material.canonicalFileId;
         if (issued.commandResult !== undefined) {
             const retained = this.retained_results.get(issued.commandResult.requestId);

@@ -216,6 +216,30 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
         expect(snapshot(posted).savedRequest).toBeUndefined();
     });
 
+    it('keeps an adoption\'s markers when the renderer takes a delivery as a duplicate', async () => {
+        const applied = vi.fn();
+        const { session, posted } = make_session({ onDeliveryApplied: applied });
+        session.replace_adoption(adoption({ savedRequest: 'save-1', foreignSave: true }));
+        session.ready();
+        await settle();
+        const first = snapshot(posted);
+        expect(first).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        ack(session, first, 'duplicate');
+        ack(session, snapshot(posted), 'duplicate');
+        expect(applied).not.toHaveBeenCalled();
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        expect(snapshot(posted)).toMatchObject({ savedRequest: 'save-1', foreignSave: true });
+        ack(session, snapshot(posted));
+        expect(applied).toHaveBeenCalledOnce();
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        expect(snapshot(posted).savedRequest).toBeUndefined();
+        expect(snapshot(posted).foreignSave).toBeUndefined();
+    });
+
     it('keeps an adoption\'s savedRequest when the renderer refuses its delivery as stale', async () => {
         const applied = vi.fn();
         const resync = vi.fn();
