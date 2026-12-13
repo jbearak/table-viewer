@@ -85,6 +85,8 @@ export function fit_column_width(
                     bold: style?.bold ?? false,
                     italic: style?.italic ?? false,
                 }),
+                // Positive: a column whose padding leaves no room is full at any width.
+                Math.max(widest, Number.MIN_VALUE),
             );
             if (w > max) max = w;
             continue;

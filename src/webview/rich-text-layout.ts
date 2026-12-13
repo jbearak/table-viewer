@@ -342,14 +342,18 @@ export function wrap_rich_text_lines(
  * Widest visual line, as the rich renderer draws it: each segment measured
  * with its own style, summed per line. Parameterized by the measurer so the
  * canvas renderer, the column fitter, and unit tests share one width rule.
+ * Stops at the first line at least `enough` wide, for a caller that only
+ * needs to know a line is that wide (the fitter, once one fills a column).
  */
 export function rich_lines_max_width(
     lines: readonly RichTextLine[],
     measure: (text: string, style: CellTextStyle | undefined) => number,
+    enough = Infinity,
 ): number {
     let max = 0;
     for (const line of lines) {
         max = Math.max(max, rich_line_width(line, measure));
+        if (max >= enough) break;
     }
     return max;
 }

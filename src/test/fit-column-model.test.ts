@@ -150,6 +150,23 @@ describe('fit_column_width', () => {
             expect(measured).toEqual(['a', long]);
         });
 
+        it('stops inside a styled multiline cell once one of its lines fills the column', () => {
+            const { measured, measure } = counting();
+            const long = 'x'.repeat(30_000);
+            // Line 1: 'a' (bold) + long; then three more long lines.
+            const rich: MeasurableCell = {
+                ...cell(`a${long}\n${long}\n${long}\n${long}`),
+                runs: [
+                    { text: 'a', style: { bold: true } },
+                    { text: `${long}\n${long}` },
+                    { text: `\n${long}\n${long}`, style: { italic: true } },
+                ],
+            };
+            expect(fit_column_width([rich], measure)).toBe(MAX_AUTO_FIT_COLUMN_WIDTH_PX);
+            // The first line's two segments, and nothing after it.
+            expect(measured).toEqual(['a', long]);
+        });
+
         it('fits a long line to its whole width, which a start of it can exceed', () => {
             // A start cut inside an emoji ZWJ sequence draws its pieces as
             // separate glyphs, wider than the joined one (Electron: 786 px for
