@@ -232,7 +232,8 @@ class RecordTable implements Iterable<BiffRecord> {
         let cells = 0;
         for (let index = start; index < end; index++) {
             const type = this.types[index];
-            if (type === RT_MULRK) cells += Math.max(0, Math.floor((this.lengths[index] - 6) / 6));
+            // A MULRK is read with its CONTINUE records appended.
+            if (type === RT_MULRK) cells += Math.max(0, Math.floor((this.total_length_at(index) - 6) / 6));
             else if (CELL_ADDING_TYPES.has(type)) cells++;
         }
         return cells;
@@ -1603,6 +1604,11 @@ const OPEN_BYTES_PER_DISTINCT_NUMBER = 170;
 const OPEN_BYTES_PER_OTHER_CELL = 20;
 /** Per record the scan keeps: its type, offset, length and CONTINUE count. */
 const OPEN_BYTES_PER_RECORD = 16;
+/**
+ * Per number the scan does not sample (a MULRK's cells in its CONTINUE
+ * records), beyond OPEN_BYTES_PER_NUMBER: as a distinct one, with a short text.
+ */
+const OPEN_BYTES_PER_UNSAMPLED_NUMBER = OPEN_BYTES_PER_DISTINCT_NUMBER + 10;
 /** Per byte of text, CONTINUE records included: its string, the copy it is decoded from, and its share of the peak. */
 const OPEN_BYTES_PER_TEXT_BYTE = 3;
 /** Per shared string, beyond its text: its string's header and its slot in the table. */
@@ -1718,6 +1724,11 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
         let col_count = 0;
         let merges = 0;
         let numbers = 0;
+        // The cells' own extent, for a missing or zeroed DIMENSION.
+        let highest_row = -1;
+        let highest_col = -1;
+        // Unsampled MULRK cells: (first column, count) pairs.
+        const unsampled: number[] = [];
         // A store's text pool is per sheet, so distinct numbers are too.
         const distinct = new DistinctNumberSketch((value, xf_index) =>
             format_value(value, xf_index, xfs, format_map, datemode).length);
@@ -1745,12 +1756,27 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
                 continue;
             }
             if (!CELL_RECORD_TYPES.has(type) || length < 6) continue;
-            populated[records.uint16_at(index, 0)] = 1;
+            const row = records.uint16_at(index, 0);
+            populated[row] = 1;
+            highest_row = Math.max(highest_row, row);
+            highest_col = Math.max(highest_col, records.uint16_at(index, 2));
             if (type === RT_MULRK) {
+                let own = 0;
                 for (let at = 4; at + 6 <= length - 2; at += 6) {
                     add(decode_rk(records.int32_at(index, at + 2)), records.uint16_at(index, at));
-                    numbers++;
+                    own++;
                 }
+                // The parse appends its CONTINUE records, up to a column for
+                // each of 65,536. Their cells are not sampled; those inside
+                // the sheet's columns are priced as distinct numbers (below,
+                // once the last DIMENSION is known), the rest are dropped
+                // when the sheet is filled.
+                const first_col = records.uint16_at(index, 2);
+                const cells = Math.min(MAX_XLS_COLUMNS, Math.max(own,
+                    Math.floor((records.total_length_at(index) - 6) / 6)));
+                numbers += cells;
+                if (cells > own) unsampled.push(first_col + own, cells - own);
+                highest_col = Math.max(highest_col, first_col + cells - 1);
             } else if (type === RT_RK && length >= 10) {
                 add(decode_rk(records.int32_at(index, 6)), records.uint16_at(index, 4));
                 numbers++;
@@ -1773,9 +1799,16 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
         }
         assert_safe_sheet_shape(shape_budget, row_count, col_count, merges);
         bytes += numbers * OPEN_BYTES_PER_NUMBER + distinct.bytes(numbers);
+        // A missing or zeroed DIMENSION is priced over the cells' own extent.
+        const rows_priced = Math.min(row_count > 0 ? row_count : highest_row + 1, MAX_XLS_ROWS);
+        const cols_priced = col_count > 0 ? col_count : highest_col + 1;
+        for (let at = 0; at < unsampled.length; at += 2) {
+            const inside = Math.min(unsampled[at + 1], Math.max(0, cols_priced - unsampled[at]));
+            bytes += inside * OPEN_BYTES_PER_UNSAMPLED_NUMBER;
+        }
         let rows = 0;
-        for (let row = 0; row < Math.min(row_count, MAX_XLS_ROWS); row++) rows += populated[row];
-        bytes += rows * col_count * OPEN_BYTES_PER_SLOT;
+        for (let row = 0; row < rows_priced; row++) rows += populated[row];
+        bytes += rows * cols_priced * OPEN_BYTES_PER_SLOT;
     }
     return bytes;
 }

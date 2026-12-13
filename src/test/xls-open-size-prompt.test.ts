@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for } from '../viewer-controller';
+import { XlsDataSource } from '../data-source/xls-source';
 import { estimate_xls_open_bytes, parse_xls_streaming } from '../parse-xls';
 import { FileSizeLimitExceededError } from '../spreadsheet-safety';
 import type { HostMessage } from '../types';
@@ -206,6 +207,37 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         expect(estimate_xls_open_bytes(sheet((row) => label_cell(row, 0, '')))
             - estimate_xls_open_bytes(sheet((row) => blank_cell(row, 0))))
             .toBe(2000 * (3 + 3 * 9 + 100));
+    });
+
+    it('prices a MULRK\'s cells in its CONTINUE records, those inside the sheet as distinct', () => {
+        // One MULRK of 200 equal numbers, the last 100 in a CONTINUE record,
+        // and the same MULRK whole (what a 65,536-cell MULRK does at 1,369).
+        const data = mulrk_cells(0, 0, Array(200).fill(1)).subarray(4);
+        const split = [biff_record(0x00BD, data.subarray(0, 4 + 6 * 100)), biff_record(0x003C, data.subarray(4 + 6 * 100))];
+        const whole = [biff_record(0x00BD, data)];
+        const workbook = (cols: number, records: Buffer[]) =>
+            biff8_workbook([], [{ name: 'Sheet1', records: [dimension(1, cols), ...records] }]);
+        const parsed = new XlsDataSource(workbook(200, split));
+        expect(parsed.read_rows(0, 0, 1).rows[0].map((cell) => cell?.raw)).toEqual(Array(200).fill('1'));
+        // The record's own bytes hold 99 whole cells before the 2 bytes a
+        // MULRK ends with; the other 101 are not sampled, so each is priced
+        // as a distinct number with its text (180). The split adds a header.
+        expect(estimate_xls_open_bytes(workbook(200, split)) - estimate_xls_open_bytes(workbook(200, whole)))
+            .toBe(101 * 180 + 4);
+        // Past the sheet's 100 columns they are dropped when it is filled:
+        // of the 101, only the one in column 99 is priced.
+        expect(estimate_xls_open_bytes(workbook(100, split)) - estimate_xls_open_bytes(workbook(100, whole)))
+            .toBe(180 + 4);
+    });
+
+    it('prices the store slots of a sheet whose DIMENSION is missing from its cells', () => {
+        const rows = Array.from({ length: 200 }, (_unused, row) => mulrk_cells(row, 0, Array(255).fill(row)));
+        const declared = estimate_xls_open_bytes(biff8_workbook([], [{ name: 'Sheet1', records: [dimension(200, 255), ...rows] }]));
+        const missing = estimate_xls_open_bytes(biff8_workbook([], [{ name: 'Sheet1', records: rows }]));
+        const zeroed = estimate_xls_open_bytes(biff8_workbook([], [{ name: 'Sheet1', records: [dimension(0, 0), ...rows] }]));
+        // Only the DIMENSION record's own bytes and table entry differ, not 51,000 slots.
+        expect(Math.abs(declared - missing)).toBeLessThan(100);
+        expect(zeroed).toBe(declared);
     });
 
     it('prices each record the scan keeps, as an empty BLANK costs no cell', () => {
