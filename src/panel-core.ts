@@ -247,9 +247,10 @@ export function measure_window(
     let total = 0;
     let heaviest = 0;
     let withheld = false;
+    const memo = new TextUnitMemo();
     for (const row of window.rows) {
         let weight = 0;
-        for (const cell of row) weight += rendered_cell_weight(cell);
+        for (const cell of row) weight += rendered_cell_weight(cell, memo);
         total += weight;
         const over = weight > MAX_ROW_TEXT_BYTES;
         withheld ||= over;
