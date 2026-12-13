@@ -17,8 +17,9 @@ export type FindDirection = 1 | -1;
 
 export type FindScanResult =
     | { readonly kind: 'match'; readonly position: FindPosition }
-    /** A full lap read every cell and none matched. */
-    | { readonly kind: 'none' }
+    /** A full lap read every cell and none matched. `skipped`: some rows were
+     *  too large to post, so their text was not searched. */
+    | { readonly kind: 'none'; readonly skipped?: true }
     /** The scan ended without reading every cell: stale, or rows failed to load. */
     | { readonly kind: 'stopped' };
 

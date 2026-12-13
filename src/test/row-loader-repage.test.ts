@@ -151,5 +151,27 @@ describe('RowLoader pages shrunk by the host', () => {
         expect(loader.get_row(7)).toEqual([null, null]);
         expect(loader.get_source_row(7)).toBe(7);
         expect(loader.has_source_row(7)).toBe(true);
+        // Not known to be withheld: the reply did not say so.
+        expect(loader.is_row_withheld(7)).toBe(false);
+    });
+
+    it('knows a withheld row\'s stand-in from an empty row', () => {
+        const { loader, requests } = harness(1000, weight_for(1));
+        loader.ensure_rows(7, 8);
+        for (const request of requests.splice(0)) {
+            loader.on_row_data({
+                type: 'rowData',
+                sheetIndex: 0,
+                startRow: request.startRow,
+                rows: [[null, null]],
+                sourceRows: [request.startRow],
+                ...(request.startRow === 7 ? { withheld: true as const } : {}),
+                requestId: request.requestId,
+                generation: 1,
+            });
+        }
+        expect(loader.is_row_withheld(7)).toBe(true);
+        expect(loader.is_row_withheld(8)).toBe(false);
+        expect(loader.is_row_withheld(9)).toBe(false);
     });
 });

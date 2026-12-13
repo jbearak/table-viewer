@@ -46,6 +46,8 @@ interface CachedPage {
      *  page (the host posts compareDiff right behind rowData), and living on
      *  the page so eviction, clear, and replacement can never strand it. */
     compare_rows?: (CompareRowDiff | undefined)[];
+    /** The page's one row is a blank stand-in for a row too heavy to post. */
+    readonly withheld?: true;
 }
 
 /**
@@ -436,6 +438,7 @@ export class RowLoader {
             rows: msg.rows,
             source_rows: msg.sourceRows,
             request_id: msg.requestId,
+            ...(msg.withheld === true ? { withheld: true as const } : {}),
         };
         if (this.saved_cells !== undefined) this.patch_page(page, this.saved_cells);
         this.pending.delete(start);
@@ -610,14 +613,18 @@ export class RowLoader {
     }
 
     /**
-     * Whether the host answered this row without its cells: its page is
-     * resident but stops short of it, as a row withheld for its weight
-     * (a one-row page that came back empty) does. A row not yet loaded is not.
+     * Whether the host answered this row without its cells, withheld for its
+     * weight. A workbook's one-row page comes back empty, so its page is
+     * resident but stops short of the row; a Parquet or .dta sheet's comes
+     * back as a blank stand-in marked `withheld`, which keeps the row's
+     * source row. Either reads as empty, but its text is not known. A row
+     * not yet loaded is not withheld.
      */
     is_row_withheld(row: number): boolean {
         if (row < 0 || row >= this.row_count) return false;
         const location = this.locate(row);
-        return location !== undefined && location.offset >= location.page.rows.length;
+        return location !== undefined
+            && (location.offset >= location.page.rows.length || location.page.withheld === true);
     }
 
     /** Canonical source-row identity for an absolute display row, when resident. */

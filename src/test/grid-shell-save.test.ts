@@ -178,6 +178,7 @@ vi.mock('../webview/use-row-loader', () => ({
         ensure_rows_loaded: async () => true,
         is_row_withheld: () => false,
         repage_count: () => 0,
+        get_page_size: () => 100,
         row_bytes: 0,
         get_row_bytes: () => 0,
         // Rows are looked up by display row but their *contents* are addressed by

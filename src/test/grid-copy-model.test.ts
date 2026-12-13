@@ -6,6 +6,7 @@ import {
     copy_truncation_message,
     display_row_indices,
     max_copy_rows_for_columns,
+    utf8_length,
 } from '../webview/grid-copy-model';
 import type { RenderedCell } from '../data-source/interface';
 import type { MergeRange } from '../types';
@@ -302,6 +303,47 @@ describe('format_selection_tsv', () => {
         expect(out.text).toBe('a\n');
         expect(out.rowCapped).toBe(true);
         expect(out.nonResident).toBe(true);
+    });
+});
+
+describe('format_selection_tsv copy limits', () => {
+    const grid = Object.fromEntries(Array.from({ length: 5 }, (_, row) => [row, [cell('x'.repeat(10)), cell('é')]]));
+    const selection = { y: 0, height: 5, source_columns: [0, 1] };
+
+    it('counts UTF-8 bytes as the clipboard holds them', () => {
+        expect(utf8_length('abc')).toBe(3);
+        expect(utf8_length('é')).toBe(2);
+        expect(utf8_length('中')).toBe(3);
+        expect(utf8_length('😀')).toBe(4);
+    });
+
+    it('stops before the row that would pass the byte budget, and names the rows copied', () => {
+        // Each line is 13 bytes ("x" x 10, a tab, two for é), plus a newline between lines.
+        const out = format_selection_tsv(selection, loader(grid), NO_MERGES, true, 100, undefined, { max_bytes: 41 });
+        expect(out.text.split('\n')).toHaveLength(3);
+        expect(out.rowCapped).toBe(true);
+        expect(out.rowCap).toBe(3);
+        expect(copy_truncation_message(out)).toBe(
+            'Copied data was clipped: only the first 3 rows of the selection were copied (copy limit).',
+        );
+    });
+
+    it('copies at least one row however small the budget', () => {
+        const out = format_selection_tsv(selection, loader(grid), NO_MERGES, true, 100, undefined, { max_bytes: 1 });
+        expect(out.text).toBe(`${'x'.repeat(10)}\té`);
+        expect(out.rowCap).toBe(1);
+    });
+
+    it('reports a withheld row copied blank, and nothing for copies that do not check', () => {
+        const blank = { ...grid, 2: [null, null] };
+        const checked = format_selection_tsv(selection, loader(blank), NO_MERGES, true, 100, undefined, {
+            is_withheld: (row) => row === 2,
+        });
+        expect(checked.withheld).toBe(true);
+        expect(copy_truncation_message(checked)).toBe('Copied data was clipped: rows too large to display were copied blank.');
+        const unchecked = format_selection_tsv(selection, loader(blank), NO_MERGES, true, 100);
+        expect(unchecked).not.toHaveProperty('withheld');
+        expect(copy_truncation_message(unchecked)).toBeNull();
     });
 });
 

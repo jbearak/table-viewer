@@ -143,6 +143,7 @@ import {
     copied_literal,
     format_selection_tsv,
     copy_truncation_message,
+    DEFAULT_MAX_COPY_SOURCE_BYTES,
     display_row_indices,
     max_copy_rows_for_columns,
 } from './grid-copy-model';
@@ -5164,6 +5165,12 @@ export function GridShell({
         );
     }, [pending_row_formula, show_formatting]);
     /** The text a cell paints, from the same inputs `get_cell_content` uses. */
+    /** Whether a display row shows the blank stand-in for a row too heavy to post. */
+    const display_row_withheld = useCallback((row: number): boolean => {
+        const projected = pending_projection_ref.current.row_at(row);
+        if (projected !== undefined && projected.kind !== 'source') return false;
+        return is_row_withheld(projected?.kind === 'source' ? projected.sourceDisplayRow : row);
+    }, [is_row_withheld]);
     const find_text_at = useCallback((position: FindPosition): string => {
         const source_column = visible_source_columns[position.column];
         if (source_column === undefined) return pending_column_painted_text(position.column, position.row);
@@ -5331,6 +5338,9 @@ export function GridShell({
             if (is_stale()) return { kind: 'stopped' };
             if (matches === undefined) return { kind: 'none' };
             const active = grid_selection_ref.current.current?.cell;
+            // A withheld row reads as empty: a pass that saw one says so
+            // rather than report a plain no-match.
+            let skipped = false;
             const result = await scan_for_match({
                 start: active === undefined ? undefined : { column: active[0], row: active[1] },
                 direction,
@@ -5341,7 +5351,11 @@ export function GridShell({
                 plan_chunk: plan_find_chunk,
                 load_chunk: load_find_chunk,
                 paging_revision: repage_count,
-                text_at: find_text_at,
+                text_at: (position) => {
+                    const text = find_text_at(position);
+                    if (text === '' && !skipped && display_row_withheld(position.row)) skipped = true;
+                    return text;
+                },
                 is_stale,
                 yield_to_ui: () => new Promise((resolve) => setTimeout(resolve, 0)),
             });
@@ -5349,11 +5363,12 @@ export function GridShell({
                 if (is_stale()) return { kind: 'stopped' };
                 select_find_match([result.position.column, result.position.row]);
             }
-            return result;
+            return result.kind === 'none' && skipped ? { kind: 'none', skipped: true } : result;
         })();
         find_in_flight_ref.current = run;
         return run;
     }, [
+        display_row_withheld,
         find_text_at,
         load_find_chunk,
         plan_find_chunk,
@@ -12179,6 +12194,13 @@ export function GridShell({
                     literal.push(literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
+            // A Parquet or .dta sheet's row weight can lag its text (rows that
+            // share one long value fit every page), so its copy also stops at
+            // the copy budget by the bytes it writes, and says when it copied
+            // a withheld row's blank stand-in.
+            sheet_meta.pagedByMeasuredText
+                ? { max_bytes: DEFAULT_MAX_COPY_SOURCE_BYTES, is_withheld: display_row_withheld }
+                : undefined,
         );
         const warning = [
             header_left_out ? SHORTENED_HEADER_COPY_MESSAGE : null,
@@ -12206,6 +12228,7 @@ export function GridShell({
         columns,
         copy_virtual_column,
         display_column_for_source,
+        display_row_withheld,
         edit_syntax,
         effective_column_names,
         formula_text_for,
@@ -12221,6 +12244,7 @@ export function GridShell({
         sheet_meta.columnCount,
         sheet_meta.columnNames,
         sheet_meta.columnNamesShortened,
+        sheet_meta.pagedByMeasuredText,
         show_formatting,
         safe_write_to_clipboard,
         store,
