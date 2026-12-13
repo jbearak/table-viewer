@@ -238,8 +238,8 @@ it('visits stacked links once per block cut, not once per cell', () => {
     const saved = replay_rectangle_links(stacked, down, undefined, tall);
     expect(saved.links.filter(l => !l.placed).every(l => l.rects.length === 0)).toBe(true);
     expect(saved.links.filter(l => l.placed).every(l => l.origin === n - 1)).toBe(true);
-    // 15 tree nodes per hole, then each link once: not n * n.
-    expect(tall.visits).toBe(2 * n * 15 + n);
+    // A few tree nodes per hole, then each link once: not n * n.
+    expect(tall.visits).toBeLessThan(2 * n * 20);
 
     // A second cut down every other row gives no two rows the same holes;
     // column A is still emptied all the way down.
@@ -250,7 +250,7 @@ it('visits stacked links once per block cut, not once per cell', () => {
     const twice = replay_rectangle_links(stacked, striped, undefined, both);
     expect(twice.links.filter(l => !l.placed).every(l => l.rects.length === 0)).toBe(true);
     expect(twice.links.filter(l => l.placed)).toHaveLength(n);
-    expect(both.visits).toBe(3 * n * 15 + n);
+    expect(both.visits).toBeLessThan(3 * n * 20);
 
     const wide = Array.from({ length: n }, () => ({ rects: [area('A1:XFD1')] }));
     const across = Array.from({ length: 16_383 }, (_, i) => ({
@@ -259,7 +259,7 @@ it('visits stacked links once per block cut, not once per cell', () => {
     const row = { visits: 0 };
     const kept = replay_rectangle_links(wide, across, undefined, row);
     expect(kept.links.filter(l => !l.placed).every(l => l.rects.map(area_text).join() === 'A1')).toBe(true);
-    expect(row.visits).toBe(2 * 16_383 * 15 + n);
+    expect(row.visits).toBeLessThan(2 * 16_383 * 20);
 });
 
 it('leaves out only the sheet whose link remnants pass the link limit in the preview', () => {

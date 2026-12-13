@@ -202,7 +202,8 @@ export class CsvDataSource implements DataSource {
         for (let at = this.index.offsetOf(row + this._dataStart); at < end; at++) {
             const byte = this.buf[at];
             if (byte === 0x0a || byte === 0x0d) return true;
-            if (byte !== 0x20 && byte !== 0x09) return false;
+            // A tab separates TSV fields: only one field can be blank.
+            if (byte !== 0x20 && (byte !== 0x09 || this.delimiter === '\t')) return false;
         }
         return true;
     }

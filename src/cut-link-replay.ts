@@ -124,33 +124,14 @@ export function subtract_cell(
  * removed row goes with it. A link over more cells is left whole: the
  * saved row never owned it (its receipt records one-cell links only), so
  * it was there before the row was appended, and trimming it would punch a
- * permanent hole in, say, a whole-column link.
- * Coalesce adjacent rows once. A long tail is a single interval. */
+ * permanent hole in, say, a whole-column link. */
 export function split_link_rows(rows: readonly number[]): (area: LinkRectangle) => LinkRectangle[] {
-    const runs: { first: number; last: number }[] = [];
-    for (const row of [...new Set(rows)].sort((a, b) => a - b)) {
-        const run = runs.at(-1);
-        if (run && run.last + 1 === row) run.last = row;
-        else runs.push({ first: row, last: row });
-    }
-    return area => {
-        if (area.firstRow !== area.lastRow || area.firstColumn !== area.lastColumn) return [area];
-        let lo = 0, hi = runs.length;
-        while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (runs[mid].last < area.firstRow) lo = mid + 1;
-            else hi = mid;
-        }
-        if (lo === runs.length || runs[lo].first > area.lastRow) return [area];
-        const rects: LinkRectangle[] = [];
-        let firstRow = area.firstRow;
-        for (; lo < runs.length && runs[lo].first <= area.lastRow; lo++) {
-            if (runs[lo].first > firstRow) rects.push({ ...area, firstRow, lastRow: runs[lo].first - 1 });
-            firstRow = runs[lo].last + 1;
-        }
-        if (firstRow <= area.lastRow) rects.push({ ...area, firstRow });
-        return rects;
-    };
+    const removed = new Set(rows);
+    return area => (
+        area.firstRow === area.lastRow && area.firstColumn === area.lastColumn && removed.has(area.firstRow)
+            ? []
+            : [area]
+    );
 }
 
 /** One link after the replay. */

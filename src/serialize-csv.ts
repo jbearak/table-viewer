@@ -1,6 +1,7 @@
 import { parse_cell_key } from './cell-key';
 import { get_raw_cell_text } from './cell-display';
 import type { CellData } from './types';
+import { MAX_CSV_FIELD_BYTES } from './spreadsheet-safety';
 
 export interface CsvSerializationOptions {
     readonly delimiter: ',' | '\t';
@@ -75,7 +76,7 @@ export function prepare_csv_serializer(
         }
         if (
             fields.length === 1
-            && BLANK_FIELD.test(fields[0])
+            && quotable_blank(fields[0])
             && (edited || (record_is_blank_line !== undefined && !record_is_blank_line(r)))
         ) return `"${fields[0]}"`;
         return fields.join(delimiter);
@@ -151,6 +152,12 @@ export function serialize_csv(
  */
 const BLANK_FIELD = /^[ \t]*$/;
 
+/** A blank field that stays openable once quoted: the reader counts the
+ * quotes toward its one-field limit, so a field at that limit stays bare. */
+function quotable_blank(value: string): boolean {
+    return value.length + 2 <= MAX_CSV_FIELD_BYTES && BLANK_FIELD.test(value);
+}
+
 function quote_field(value: string, delimiter: string): string {
     if (
         value.includes(delimiter) ||
@@ -174,7 +181,7 @@ export function serialize_delimited_values(
     line_ending: '\r\n' | '\r' | '\n' = '\n',
     keep_blank_line = false,
 ): string {
-    if (values.length === 1 && BLANK_FIELD.test(values[0]) && !values[0].includes(delimiter) && !keep_blank_line) {
+    if (values.length === 1 && quotable_blank(values[0]) && !values[0].includes(delimiter) && !keep_blank_line) {
         return `"${values[0]}"${line_ending}`;
     }
     return values.map((value) => quote_field(value, delimiter)).join(delimiter)
