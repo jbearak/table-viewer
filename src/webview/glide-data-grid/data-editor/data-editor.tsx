@@ -4374,14 +4374,15 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             if (focused && getCellsForSelection !== undefined) {
                 // Fork: a multiple selection copies as Excel copies it, its
                 // ranges joined when they share rows or columns (see
-                // joinSelectionRanges). Otherwise, and for any cut of more
-                // than one range, nothing is copied rather than one range.
+                // joinSelectionRanges). Otherwise, and for any cut of a
+                // range with ranges kept beside it, nothing is copied rather
+                // than one range.
                 const joined = gridSelection.current === undefined
                     ? undefined
                     : joinSelectionRanges([...gridSelection.current.rangeStack, gridSelection.current.range]);
                 if (
                     gridSelection.current !== undefined
-                    && (joined === undefined || (action === "cut" && joined.ranges.length > 1))
+                    && (joined === undefined || (action === "cut" && gridSelection.current.rangeStack.length > 0))
                 ) {
                     e?.preventDefault();
                     onMultipleSelectionsRefused?.(action);

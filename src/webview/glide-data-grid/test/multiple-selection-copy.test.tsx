@@ -127,6 +127,22 @@ it("native cut of ranges that share their rows cuts nothing and says so", () => 
     expect(grid.onCopyRows).not.toHaveBeenCalled();
 });
 
+it("native cut of a cursor inside a kept range cuts nothing and says so", () => {
+    const kept = { x: 0, y: 0, width: 2, height: 2 };
+    const grid = setup({ cell: [0, 0], range: kept, rangeStack: [] });
+    // Alt+Right moves the cursor to B1, inside the kept A1:B2.
+    fireEvent.keyDown(grid.canvas, { key: "ArrowRight", code: "ArrowRight", altKey: true });
+    expect(grid.onSelectionChange.mock.lastCall?.[0].current).toEqual({
+        cell: [1, 0],
+        range: { x: 1, y: 0, width: 1, height: 1 },
+        rangeStack: [kept],
+    });
+    const { written } = grid.clipboard("cut");
+    expect([...written]).toEqual([]);
+    expect(grid.onMultipleSelectionsRefused).toHaveBeenCalledWith("cut");
+    expect(grid.onCopyRows).not.toHaveBeenCalled();
+});
+
 it("native copy of a cursor inside a kept range copies that range", () => {
     const kept = { x: 0, y: 0, width: 2, height: 2 };
     const grid = setup(cell({ x: 1, y: 1, width: 1, height: 1 }, [kept]));

@@ -1134,8 +1134,8 @@ export const NATIVE_CUT_UNLOADED_MESSAGE =
     'Nothing was cut: some of the selected rows are not loaded yet. Scroll through the selection to load it, then cut again.';
 /**
  * A copy or cut of a multiple selection Excel would refuse: a copy whose
- * ranges share neither their rows nor their columns, or any cut of more than
- * one range. Nothing is copied or cut.
+ * ranges share neither their rows nor their columns, or any cut of a range
+ * with ranges kept beside it. Nothing is copied or cut.
  */
 export function multiple_selections_message(action: 'copy' | 'cut'): string {
     return action === 'cut'
@@ -12374,11 +12374,10 @@ export function GridShell({
             });
             return;
         }
-        const row_indices = joined.ranges.flatMap((range) =>
-            Array.from({ length: range.height }, (_, offset) => range.y + offset));
         copy_source_selection({
-            row_indices,
-            row_count: row_indices.length,
+            row_indices: display_row_indices(joined.ranges.map((range) =>
+                ({ start: range.y, end: range.y + range.height - 1 }))),
+            row_count: joined.ranges.reduce((total, range) => total + range.height, 0),
             source_columns: copy_columns.slice(first.x, first.x + first.width),
         });
     }, [copy_columns, copy_rect, copy_source_selection]);
