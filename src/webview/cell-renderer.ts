@@ -601,7 +601,8 @@ export function build_grid_cell(
 /** Characters of an evicted merge label laid out as rich text, per side. */
 const MERGE_ANCHOR_LABEL_LIMIT = 256;
 
-/** Separator when the current value leads and the old one follows. */
+/** Separator when the current value leads and the old one follows: it
+ * points at the current value, which an RTL line puts on the right. */
 const DIFF_BACK_ARROW = ' ← ';
 
 function one_line(text: string): string {
@@ -609,12 +610,12 @@ function one_line(text: string): string {
 }
 
 /** The start of `text` on one line, at most MERGE_ANCHOR_LABEL_LIMIT
- * characters, never ending inside a surrogate pair. */
+ * code units with its '…', never ending inside a surrogate pair. */
 function clipped_line(text: string): string {
-    let end = Math.min(text.length, MERGE_ANCHOR_LABEL_LIMIT);
-    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1] ?? '')) end -= 1;
-    const head = one_line(text.slice(0, end));
-    return end < text.length ? head + '…' : head;
+    if (text.length <= MERGE_ANCHOR_LABEL_LIMIT) return one_line(text);
+    let end = MERGE_ANCHOR_LABEL_LIMIT - 1;
+    if (/[\uD800-\uDBFF]/.test(text[end - 1] ?? '')) end -= 1;
+    return one_line(text.slice(0, end)) + '…';
 }
 
 /** A visible merge whose heavy page was evicted. Never cache rich layouts
@@ -626,16 +627,19 @@ export function build_merge_anchor_cell(
     overlay: CellEditOverlay | undefined,
     font_size: number,
     colors: DiffColors,
+    /** Git Compare is on. The Diff toggle and a pending row removal use the
+     * same overlay fields and keep the plain-text fallback. */
+    compare = false,
 ): GridCell {
     const paint = { ...overlay, editable: false, refused: true };
     const display = displayed_text(cell, formatting, paint);
     const base = paint.diff_base;
     const runs = paint.dirty_rich?.runs ?? cell?.richText?.runs;
     if (display.length + (base?.length ?? 0) + (runs?.length ?? 0) > MERGE_ANCHOR_LABEL_LIMIT) {
-        if (base === undefined && !paint.compare_deleted) return {
+        if (!compare || (base === undefined && !paint.compare_deleted)) return {
             kind: GridCellKind.Text,
             data: display,
-            displayData: one_line(display),
+            displayData: one_line(base === undefined ? display : base + DIFF_ARROW + display),
             allowOverlay: false,
             readonly: true,
             ...(paint.bg ? { themeOverride: { bgCell: paint.bg } } : {}),
@@ -644,11 +648,12 @@ export function build_merge_anchor_cell(
         // current value leads, so a narrow column never shows only the old
         // value as if it were current; the old one follows struck through.
         const deleted = { style: { strikethrough: true as const }, diff_color: colors.deleted };
+        const rtl = direction(display) === 'rtl';
         const line = paint.compare_deleted
             ? [{ text: clipped_line(display), ...deleted }]
             : [
                 { text: clipped_line(display), diff_color: colors.added },
-                { text: DIFF_BACK_ARROW },
+                { text: rtl ? DIFF_ARROW : DIFF_BACK_ARROW },
                 { text: clipped_line(base!), ...deleted },
             ];
         return {
@@ -657,7 +662,7 @@ export function build_merge_anchor_cell(
                 kind: 'rich-text',
                 lines: [line.filter((segment) => segment.text !== '')],
                 font_size_px: font_size,
-                ...(direction(display) === 'rtl' ? { rtl: true as const } : {}),
+                ...(rtl ? { rtl: true as const } : {}),
             },
             copyData: display,
             allowOverlay: false,
