@@ -861,6 +861,12 @@ const HIDE_RESOLUTION_TIMEOUT_MESSAGE = STRUCTURE_BUSY_MESSAGE;
  */
 export const SAVE_AFTER_PASTE_REPLACED_MESSAGE =
     'The Save asked for during a paste did not run: the file was reloaded before the paste finished. Save again to save it as it is now.';
+/**
+ * A Save asked for while a paste waited for its rows, when the edit session
+ * it was asked for ended (a Discard, say) before the paste ended.
+ */
+export const SAVE_AFTER_PASTE_SESSION_ENDED_MESSAGE =
+    'The Save asked for during a paste did not run: the edits it was for were discarded before the paste finished. Save again to save the edits made since.';
 /** How long a header change waits for the host to acknowledge the session's publications. */
 const HEADER_ACK_WAIT_MS = 15_000;
 /** After this long without a result, the person is told to reload. */
@@ -12468,9 +12474,11 @@ export function App(): React.JSX.Element {
         }
         // The edit session it was asked for has ended (a Discard, say) and
         // another may have begun: what that one holds was not asked to be
-        // saved, and what was is gone with its session.
+        // saved, and what was is gone with its session. Said, as every Save
+        // that does not run is.
         if (csv_edit_session_id_ref.current !== save.session) {
             save_after_paste_ref.current = null;
+            host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_SESSION_ENDED_MESSAGE });
             return;
         }
         // A window that must be reopened mounts no grid: it says so now.

@@ -10146,7 +10146,10 @@ describe('editing session save and release', () => {
         post_message.mockClear();
         await act(async () => { asked(); });
         expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
-        expect(post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+        expect(post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: (await import('../webview/app')).SAVE_AFTER_PASTE_SESSION_ENDED_MESSAGE,
+        });
     });
 
     it('keeps the workbook session when a dirty sibling blocks save preflight', async () => {

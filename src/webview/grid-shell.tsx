@@ -4216,7 +4216,10 @@ export function GridShell({
      * A Save asked for while an admitted paste waited for the rows it
      * appends: run once that paste ends (`admit_paste`), not refused.
      */
-    const save_after_paste_ref = useRef<(() => void) | null>(null);
+    const save_after_paste_ref = useRef<{
+        readonly session: string | undefined;
+        readonly run: () => void;
+    } | null>(null);
     /** Whether a Save asked for now waits for the pastes queued before it. */
     const save_waits_for_paste = useCallback(
         (): boolean => paste_tickets_ref.current.length > 0,
@@ -4333,7 +4336,7 @@ export function GridShell({
             const save = save_after_paste_ref.current;
             if (save !== null && paste_tickets_ref.current.length === 0) {
                 save_after_paste_ref.current = null;
-                save();
+                save.run();
             }
             notify_session_idle();
         });
@@ -8399,9 +8402,16 @@ export function GridShell({
         // without its values. The Save is taken, and runs once every paste
         // queued has landed or stopped (`admit_paste`); presses meanwhile,
         // until it runs, ask for that one Save.
+        // A press in the session the pending Save was asked for asks for
+        // that Save; one in a later session (after a Discard) is its own,
+        // and replaces it (App drops the earlier one, saying so). It waits
+        // for every paste queued, including any queued after the Save was
+        // asked for: more is saved then, never less.
+        const pending_save = save_after_paste_ref.current;
+        if (pending_save !== null && pending_save.session === edit_session_id) return true;
         const defer_for_paste = on_save_deferred_for_paste_ref.current;
-        if (save_after_paste_ref.current !== null || (save_waits_for_paste() && defer_for_paste !== undefined)) {
-            save_after_paste_ref.current ??= defer_for_paste!();
+        if (defer_for_paste !== undefined && (pending_save !== null || save_waits_for_paste())) {
+            save_after_paste_ref.current = { session: edit_session_id, run: defer_for_paste() };
             return true;
         }
         // A press of Undo or Redo is waiting. The Save was asked for after it:

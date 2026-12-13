@@ -270,6 +270,9 @@ async function mount(options: {
     return {
         store, history, pending, on_append_rows, on_save_request, show, select, take, start_paste, paste_at,
         unmount: () => ui.unmount(),
+        rerender: (extra: Partial<GridShellProps>) => act(() => {
+            ui.rerender(React.createElement(GridShell, { ...props, ...extra }));
+        }),
         editing: () => editing_ref.current,
         scroll_through, text,
         release_append: () => held_appends.shift()?.(),
@@ -683,6 +686,36 @@ it('folds a second Save press into the deferred one while the next queued paste 
     } finally {
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: clipboard });
     }
+});
+
+it('takes a Save pressed in a later edit session as its own, not as the earlier session\'s deferred Save', async () => {
+    const runs: string[] = [];
+    const asked: string[] = [];
+    const view = await mount({
+        hold_append: true,
+        extra_props: {
+            on_save_deferred_for_paste: () => {
+                const name = `save ${asked.length + 1}`;
+                asked.push(name);
+                return () => { runs.push(name); };
+            },
+        },
+    });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(asked).toEqual(['save 1']);
+    // A Discard ended that session; a new one began while the paste waits.
+    await view.rerender({ edit_session_id: 's2' } as Partial<GridShellProps>);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(asked).toEqual(['save 1', 'save 2']);
+    view.release_append();
+    await finish();
+    await vi.waitUntil(() => runs.length > 0);
+    expect(runs).toEqual(['save 2']);
 });
 
 it('still saves, with the edit that stopped it, a Save asked for while a paste waited', async () => {
