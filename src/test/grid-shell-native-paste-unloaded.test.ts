@@ -2107,10 +2107,24 @@ it('stops a queued paste reaching into a row added by something other than a pas
     });
     view.release_append();
     await finish_first();
-    await finish_second();
-    // The second does not take row 50 as rows a paste ahead of it appended.
+    // The second either ends, refused, or takes row 50 as a paste ahead's
+    // and asks for row 51: whichever comes first, and soon.
+    let second_ended = false;
+    const second = finish_second().then(() => { second_ended = true; });
+    try {
+        await vi.waitUntil(
+            () => second_ended || view.on_append_rows.mock.calls.length > 1,
+            { timeout: 2000 },
+        );
+        // The second does not take row 50 as rows a paste ahead of it appended.
+        expect(view.on_append_rows).toHaveBeenCalledTimes(1);
+        expect(second_ended).toBe(true);
+    } finally {
+        // A second that asked for rows is let go, so it ends here.
+        view.release_append();
+        await second;
+    }
     expect(ctx.warnings).toEqual([NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE, NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE]);
-    expect(view.on_append_rows).toHaveBeenCalledTimes(1);
     expect(view.pending.snapshot().appendedRows.map((row) => row.id)).toEqual(['other']);
     expect(view.store.snapshot().size).toBe(0);
     expect([48, 49, 50].map((row) => view.text(1, row))).toEqual(['old48', 'old49', '']);
