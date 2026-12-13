@@ -260,6 +260,7 @@ export class RowLoader {
             !same_rows
             || next_page_size !== this.page_size
             || next_meta_row_bytes !== this.meta_row_bytes;
+        const resized = this.row_count !== row_count;
         this.sheet_index = sheet_index;
         this.row_count = row_count;
         this._generation = generation;
@@ -270,8 +271,10 @@ export class RowLoader {
         this.page_size = next_page_size;
         if (source_changed) {
             this.clear();
+        } else if (resized) {
+            this.anchors.reset(this.page_size, this.row_count);
         }
-        if (source_changed && this.viewport_set && enabled) {
+        if ((source_changed || resized) && this.viewport_set && enabled) {
             this.pump_requests();
         }
     }
@@ -290,7 +293,7 @@ export class RowLoader {
         intervals: readonly { readonly start: number; readonly end: number }[],
         anchors: readonly MergeAnchor[] = [],
     ): void {
-        this.anchors.set_view(anchors, this.page_size);
+        this.anchors.set_view(anchors, this.page_size, this.row_count);
         this.viewport = intervals.map(({ start, end }) => ({ start, end }));
         this.viewport_set = true;
         if (!this.enabled || this.row_count <= 0) return;
@@ -298,7 +301,17 @@ export class RowLoader {
     }
 
     subscribe_anchor_requests(): () => void {
-        return this.anchor_requests.subscribe(() => this.pump_requests());
+        return this.anchor_requests.subscribe(id => {
+            // A failed row post still completes. Retire its pending claim so
+            // a normal waiter can fetch it, without looping on the same view.
+            for (const [start, pending] of this.pending) {
+                if (pending !== id) continue;
+                this.pending.delete(start);
+                this.anchors.abandon(start);
+                break;
+            }
+            this.pump_requests();
+        });
     }
 
     get_merge_anchor(row: number, column: number) {
@@ -539,7 +552,7 @@ export class RowLoader {
     }
 
     private repage(): void {
-        this.anchors.reset(this.page_size);
+        this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
         this.source_to_page.clear();
         this.pending.clear();
@@ -790,7 +803,7 @@ export class RowLoader {
 
     clear(): void {
         this.saved_cells = undefined;
-        this.anchors.reset(this.page_size);
+        this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
         this.source_to_page.clear();
         this.pending.clear();

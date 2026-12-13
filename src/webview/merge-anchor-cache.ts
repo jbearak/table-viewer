@@ -25,7 +25,7 @@ interface AnchorSlot extends MergeAnchor {
  * after a sheet switch. Waiting views keep only their current coordinates. */
 export class AnchorRequests {
     private readonly active = new Set<string>();
-    private readonly listeners = new Set<() => void>();
+    private readonly listeners = new Set<(id: string) => void>();
 
     reserve(id: string): boolean {
         if (this.active.size >= 2) return false;
@@ -39,10 +39,10 @@ export class AnchorRequests {
 
     complete(id: string): void {
         if (!this.active.delete(id)) return;
-        for (const listener of this.listeners) listener();
+        for (const listener of this.listeners) listener(id);
     }
 
-    subscribe(listener: () => void): () => void {
+    subscribe(listener: (id: string) => void): () => void {
         this.listeners.add(listener);
         return () => { this.listeners.delete(listener); };
     }
@@ -57,7 +57,11 @@ function bounded_text(text: string, limit = MAX_XLSX_CELL_TEXT_CHARACTERS): stri
 function capture_cell(cell: RenderedCell | null): RenderedCell | null {
     if (!cell) return null;
     // Even a small cell may key a large cached rich layout. Detach the key.
-    if (rendered_cell_weight(cell) <= 128 * 1024) return { ...cell };
+    if ((cell.raw?.length ?? 0) <= MAX_XLSX_CELL_TEXT_CHARACTERS
+        && cell.formatted.length <= MAX_XLSX_CELL_TEXT_CHARACTERS
+        && (cell.formula?.length ?? 0) <= MAX_XLSX_FORMULA_CHARACTERS + 1
+        && (cell.numberFormat?.code.length ?? 0) <= MAX_XLSX_CELL_TEXT_CHARACTERS
+        && rendered_cell_weight(cell) <= 128 * 1024) return { ...cell };
     // Keep text and the inputs for saved/dirty scalar formatting, without
     // carrying large rich runs, links or comparison keys past eviction.
     return {
@@ -85,10 +89,11 @@ export class MergeAnchorCache {
     private pages = new Map<number, AnchorSlot[]>();
     private wanted: readonly MergeAnchor[] = [];
 
-    set_view(anchors: readonly MergeAnchor[], page_size: number): void {
+    set_view(anchors: readonly MergeAnchor[], page_size: number, row_count: number): void {
         // All these disjoint merges cross the same row at the top of the view.
         if (!anchors.length && !this.wanted.length) return;
-        this.wanted = anchors.slice(0, MAX_SHEET_COLUMNS);
+        this.wanted = anchors.filter(({ row }) => Number.isInteger(row) && row >= 0 && row < row_count)
+            .slice(0, MAX_SHEET_COLUMNS);
         const next = new Map<number, AnchorSlot[]>();
         for (const { row, column } of this.wanted) {
             const start = Math.floor(row / page_size) * page_size;
@@ -100,9 +105,13 @@ export class MergeAnchorCache {
         this.pages = next;
     }
 
-    reset(page_size: number): void {
+    reset(page_size: number, row_count: number): void {
         this.pages.clear();
-        this.set_view(this.wanted, page_size);
+        this.set_view(this.wanted, page_size, row_count);
+    }
+
+    abandon(start: number): void {
+        for (const slot of this.pages.get(start) ?? []) slot.sample ??= null;
     }
 
     *missing_pages(): Iterable<number> {

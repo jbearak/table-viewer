@@ -104,6 +104,42 @@ describe('visible merge anchors past the protected page limit', () => {
         expect(requests).toHaveLength(3);
     });
 
+    it('retires a request completed without data and lets Copy fetch the page normally', async () => {
+        const budget = new AnchorRequests();
+        const { loader, requests, answer } = setup(budget);
+        loader.ensure_row_intervals(view, anchors);
+        answer(requests[0]);
+        budget.complete(requests[1].requestId);
+        expect(requests).toHaveLength(2); // no immediate retry loop
+        const copy = loader.ensure_rows_loaded(1, 2);
+        expect(requests).toHaveLength(3);
+        expect(requests[2].mergeAnchor).toBeUndefined();
+        expect(answer(requests[1])).toBe(false);
+        answer(requests[2], [[], [cell('A')], []]);
+        await expect(copy).resolves.toBe(true);
+    });
+
+    it('bounds individual fields even when the full cell weighs less than 128 KiB', () => {
+        const { loader, requests, answer } = setup();
+        loader.ensure_row_intervals(view, anchors);
+        answer(requests[0]);
+        answer(requests[1], [[], [
+            { ...cell('A'), formula: '=' + '1'.repeat(9_000), numberFormat: { code: 'x'.repeat(40_000) } },
+            { ...cell('B'), formatted: 'x'.repeat(40_000) },
+        ]]);
+        expect(loader.get_merge_anchor(1, 0)?.cell?.formula).toHaveLength(8193);
+        expect(loader.get_merge_anchor(1, 0)?.cell?.numberFormat).toBeUndefined();
+        expect(loader.get_merge_anchor(1, 1)?.cell?.formatted).toHaveLength(32_767);
+    });
+
+    it('skips coordinates past the last row even if the page starts inside the sheet', () => {
+        const { loader, requests, answer } = setup();
+        loader.configure(0, 150, 1);
+        loader.ensure_row_intervals([{ start: 0, end: 1 }], [{ row: 199, column: 0 }]);
+        answer(requests[0]);
+        expect(requests).toHaveLength(1);
+    });
+
     it('holds two slots across sheet and generation changes without blocking a real viewport', () => {
         const budget = new AnchorRequests();
         const many = [1, 101, 201].map(row => ({ row, column: 0 }));
