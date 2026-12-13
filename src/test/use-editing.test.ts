@@ -2048,3 +2048,98 @@ describe('the history-ordering reservation', () => {
         });
     });
 });
+
+// A replayed Undo over a value a Save wrote carries the kind the file stored it
+// as (`baseKind`). Typing or pasting over that entry keeps the same base, so it
+// must keep its kind: without it, Save compares text alone and writes over
+// another program's change of the number 42 to the text "42".
+describe('use_editing — stored kinds across a re-edit', () => {
+    let kind_store: EditSessionStore | null = null;
+    const kind_rows: (CellData | null)[][] = [
+        [cell('Name'), cell('Age')],
+        [cell('a'), cell('b')],
+        [cell('c'), cell('d')],
+        [cell('42'), cell('')],
+    ];
+
+    function KindHarness() {
+        hook_result = use_editing(make_get_cell_raw(kind_rows), 0, undefined, kind_store!);
+        return null;
+    }
+
+    async function render_with(entry: Record<string, unknown>) {
+        kind_store = create_edit_session_store({ session_id: undefined }, { '3:0': entry } as never);
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+            root!.render(React.createElement(KindHarness));
+        });
+    }
+
+    const replayed_undo = { value: '', base: '42', baseKind: 'n', formattingKnown: true };
+
+    it('keeps the base kind when the cell is typed into again', async () => {
+        await render_with(replayed_undo);
+        await act(async () => { hook_result!.commit_edit(3, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+        // What Save receives, so the host checks the kind on the verified bytes.
+        expect(collect_save_payload(hook_result!.dirty_cells)).toMatchObject({
+            status: 'ready',
+            edits: { '3:0': '81' },
+            dirtyEdits: { '3:0': { value: '81', base: '42', baseKind: 'n' } },
+        });
+    });
+
+    it('keeps the base kind when a paste covers the cell', async () => {
+        await render_with(replayed_undo);
+        await act(async () => {
+            hook_result!.commit_edits([
+                { source_row: 3, source_col: 0, value: '81' },
+                { source_row: 3, source_col: 1, value: 'x' },
+            ], 'Paste');
+        });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+        expect(hook_result!.dirty_cells.get('3:1')?.baseKind).toBeUndefined();
+    });
+
+    it('keeps the base kind when the typing goes back to the file value with a link pending', async () => {
+        await render_with({
+            ...replayed_undo,
+            link: { kind: 'external', target: 'https://example.com/' },
+            baseLink: null,
+        });
+        await act(async () => { hook_result!.commit_edit(3, 0, '42'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({ value: '42', base: '42', baseKind: 'n' });
+    });
+
+    it('keeps an acknowledged stored kind while the file still shows that value', async () => {
+        await render_with({ ...replayed_undo, observedBase: { value: '42', kind: 't' } });
+        await act(async () => { hook_result!.commit_edit(3, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({
+            value: '81',
+            base: '42',
+            baseKind: 'n',
+            observedBase: { value: '42', kind: 't' },
+        });
+    });
+
+    it('keeps both stored kinds when a link is added to the cell', async () => {
+        await render_with({ ...replayed_undo, observedBase: { value: '42', kind: 't' } });
+        await act(async () => {
+            hook_result!.commit_hyperlink(3, 0, { kind: 'external', target: 'https://example.com/' });
+        });
+        expect(hook_result!.dirty_cells.get('3:0')).toMatchObject({
+            value: '',
+            base: '42',
+            baseKind: 'n',
+            observedBase: { value: '42', kind: 't' },
+        });
+    });
+
+    it('records no kind on a cell whose entry had none', async () => {
+        await render_with({ value: '', base: '42', formattingKnown: true });
+        await act(async () => { hook_result!.commit_edit(3, 0, '81'); });
+        expect(hook_result!.dirty_cells.get('3:0')).toEqual({ value: '81', base: '42', formattingKnown: true });
+    });
+});
