@@ -5757,6 +5757,40 @@ describe('GridShell column projection', () => {
         });
     });
 
+    async function copy_measured_column(values: readonly (string | null)[]): Promise<string> {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+        const grid_actions_ref = React.createRef<import('../webview/grid-shell').GridActionsHandle>();
+        grid_mock.get_row.mockImplementation((row = 0) => {
+            const value = values[row];
+            return [value === null ? null : { raw: value, formatted: value, bold: false, italic: false }];
+        });
+        await render_grid(props({
+            row_count: values.length,
+            sheet_meta: {
+                ...props().sheet_meta, rowCount: values.length, sourceRowCount: values.length,
+                columnCount: 1, columnNames: ['v'], estimatedRowBytes: 8, pagedByMeasuredText: true,
+            },
+            column_projection: { visible_to_source: [0], source_to_visible: [0], hidden_count: 0 },
+            grid_actions_ref,
+        }));
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        return write_text.mock.calls[0][0];
+    }
+
+    it('keeps the last record when Copy Sheet fits exactly including the header', async () => {
+        // One header byte, four newlines and three bytes in the last record.
+        const value = 'x'.repeat((32 * 1024 * 1024 - 8) / 3);
+        const text = await copy_measured_column([value, value, value, 'end']);
+        expect(text.length).toBe(32 * 1024 * 1024);
+        expect(text.endsWith('\nend')).toBe(true);
+        expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
+    it('keeps the newline for a sole empty record in Copy Sheet', async () => {
+        expect(await copy_measured_column([null])).toBe('v\n');
+    });
+
     it('loads a Parquet or .dta Copy Sheet a few pages at a time and stops at the copy budget', async () => {
         const write_text = vi.fn(async (_text: string) => {});
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });

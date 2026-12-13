@@ -58,8 +58,10 @@ export interface TsvResult {
     withheld?: boolean;
 }
 
-/** What a copy checks beyond its row cap. */
+/** Additional options for the clipboard text. */
 export interface CopyLimits {
+    /** Included in the text and its byte budget, but not the data row cap. */
+    readonly header?: readonly string[];
     /**
      * Stop before the row whose text would take the copy past this many UTF-8
      * bytes (at least one row is copied). For sheets whose row estimate came
@@ -112,6 +114,13 @@ export function utf8_length(text: string): number {
         // Two bytes below U+0800, three above; a surrogate pair is four.
         if (code >= 0x80) bytes += code < 0x800 || (code >= 0xd800 && code <= 0xdfff) ? 1 : 2;
     }
+    return bytes;
+}
+
+/** Tabs between fields and one newline between records, even for empty records. */
+export function tsv_line_bytes(cells: readonly string[], has_previous: boolean): number {
+    let bytes = Math.max(0, cells.length - 1) + (has_previous ? 1 : 0);
+    for (const cell of cells) bytes += utf8_length(cell);
     return bytes;
 }
 
@@ -250,7 +259,8 @@ export function format_selection_tsv(
 ): TsvResult {
     let non_resident = false;
     let withheld = false;
-    let bytes = 0;
+    let bytes = limits.max_bytes !== undefined && limits.header !== undefined
+        ? tsv_line_bytes(limits.header, false) : 0;
     let byte_capped = false;
     const explicit_rows = selection.row_indices;
     const selected_row_count = explicit_rows === undefined
@@ -260,7 +270,8 @@ export function format_selection_tsv(
     const cap_truncated = row_limit < selected_row_count;
     const row_iterator = explicit_rows?.[Symbol.iterator]();
 
-    const lines: string[] = [];
+    const lines = limits.header === undefined ? [] : [limits.header.join('\t')];
+    const header_lines = lines.length;
     for (let r = 0; r < row_limit; r++) {
         const next_row = row_iterator?.next();
         if (next_row?.done) break;
@@ -288,10 +299,9 @@ export function format_selection_tsv(
             }
             cells.push(copied_cell_text(cell, show_formatting));
         }
-        const line = cells.join('\t');
         if (limits.max_bytes !== undefined) {
-            const line_bytes = utf8_length(line) + (lines.length > 0 ? 1 : 0);
-            if (lines.length > 0 && bytes + line_bytes > limits.max_bytes) {
+            const line_bytes = tsv_line_bytes(cells, lines.length > 0);
+            if (r > 0 && bytes + line_bytes > limits.max_bytes) {
                 byte_capped = true;
                 break;
             }
@@ -300,14 +310,14 @@ export function format_selection_tsv(
         non_resident ||= row_non_resident;
         withheld ||= row_withheld;
         on_row?.(abs_row, cells);
-        lines.push(line);
+        lines.push(cells.join('\t'));
     }
 
     return {
         text: lines.join('\n'),
         rowCapped: cap_truncated || byte_capped,
         nonResident: non_resident,
-        rowCap: byte_capped ? lines.length : max_rows,
+        rowCap: byte_capped ? lines.length - header_lines : max_rows,
         ...(limits.is_withheld === undefined ? {} : { withheld }),
     };
 }

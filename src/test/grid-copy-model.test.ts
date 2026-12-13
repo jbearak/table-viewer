@@ -329,6 +329,15 @@ describe('format_selection_tsv copy limits', () => {
         );
     });
 
+    it('charges the header once without counting it as a data row', () => {
+        // Four header bytes, then 14 per record including its leading newline.
+        const out = format_selection_tsv(selection, loader(grid), NO_MERGES, true, 100, undefined, {
+            header: ['é', 'B'], max_bytes: 31,
+        });
+        expect(out.text).toBe('é\tB\nxxxxxxxxxx\té');
+        expect(out.rowCap).toBe(1);
+    });
+
     it('copies at least one row however small the budget', () => {
         const out = format_selection_tsv(selection, loader(grid), NO_MERGES, true, 100, undefined, { max_bytes: 1 });
         expect(out.text).toBe(`${'x'.repeat(10)}\té`);
