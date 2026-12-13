@@ -1224,6 +1224,19 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             expect(second.savedRequest).toBeUndefined();
         });
 
+        it('reaches the renderer after its Save\'s receipt: the host posts the result first', async () => {
+            const panel = await open_ready();
+            const opened = latest_snapshot(panel);
+            await save_appended_row(panel, '42', 'order');
+            await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened.sourceGeneration);
+            const result_index = panel.__messages.findIndex((message) => typed(message) === 'saveResult'
+                && (message as { receipt?: unknown }).receipt !== undefined);
+            const claim_index = panel.__messages.findIndex((message) => typed(message) === 'workbookSnapshot'
+                && (message as { snapshot: { savedRequest?: string } }).snapshot.savedRequest === 'order-save-append');
+            expect(result_index).toBeGreaterThanOrEqual(0);
+            expect(claim_index).toBeGreaterThan(result_index);
+        });
+
         it('is carried by the recovery of a delivery the renderer refused as stale, so the kind is kept', async () => {
             const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
             await acknowledge_text_kind(cell);

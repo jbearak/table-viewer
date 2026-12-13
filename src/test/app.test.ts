@@ -24480,6 +24480,40 @@ describe('known stored kinds at App boundaries', () => {
         expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : { unknown: true });
     });
 
+    it('distrusts it if this window\'s Save refresh were to come before the Save\'s receipt (r26)', async () => {
+        // The host posts the result first; were the order ever reversed, the
+        // refresh is not proven and distrusts, at the cost of a conflict.
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        await act(async () => { props().on_save_request?.(); });
+        const operation = props().save_operation as CsvSaveOperation;
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            reason: 'fileReload',
+            savedRequest: operation.saveRequestId,
+            capabilities: { ...capabilities, csvEditSessionId: SESSION },
+            state: { pendingEdits: [] },
+        }));
+        expect(store().known_file_side('3:1')).toEqual({ unknown: true });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 1, state: 'succeeded', operation },
+            receipt: { appendedRows: [], removedSourceRows: [] },
+        });
+        expect(store().known_file_side('3:1')).toEqual({ unknown: true });
+    });
+
+    it('control: keeps it when the receipt lands first, as the host sends them', async () => {
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        const operation = await save_with({});
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            reason: 'fileReload',
+            savedRequest: operation.saveRequestId,
+            capabilities: { ...capabilities, csvEditSessionId: SESSION },
+            state: { pendingEdits: [] },
+        }));
+        expect(store().known_file_side('3:1')).toEqual({ value: '42', kind: 'n' });
+    });
+
     it('spends the own Save receipt on its refresh: a later one with the same row change is not explained', async () => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
         const operation = await save_with({
