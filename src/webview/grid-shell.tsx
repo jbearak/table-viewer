@@ -26,6 +26,7 @@ import {
     type GridMouseEventArgs,
     type GridSelection,
     type Item,
+    type PasteId,
     type ProvideEditorCallback,
     type Rectangle,
     direction,
@@ -688,6 +689,7 @@ function pending_rendered_cell(
 import {
     host_bridge,
     pending_changes_durability,
+    warnings_posted_count,
 } from './host-bridge';
 import { pending_signal, type PendingSignal } from './pending-signal';
 import {
@@ -754,6 +756,7 @@ import {
     appended_rows,
     is_inserted_row,
     has_live_layout_change,
+    MAX_PENDING_USER_CHANGES_ENCODED_BYTES,
     // `pending_rows` names this shell's structural snapshot below.
     pending_rows as stored_pending_rows,
 } from '../pending-changes';
@@ -768,6 +771,7 @@ import {
     index_column_layout,
     index_row_layout,
     row_identity_key,
+    row_identities_equal,
     source_column_layout,
     type ColumnIdentity,
     type RowLayout,
@@ -1159,12 +1163,58 @@ export const NATIVE_PASTE_CUT_UNLOADED_MESSAGE =
  */
 export const NATIVE_PASTE_CHANGED_MESSAGE =
     'Nothing was pasted: cells changed while the paste was waiting for its new rows. Paste again.';
+/** An edit to a row a waiting paste appended, which it would roll back with the paste. */
+export const PASTE_ROWS_BEING_ADDED_MESSAGE =
+    'Those rows are still being added by a paste. Try again in a moment.';
 /** A paste whose rows the loader cannot hold resident together, however one scrolls. */
 export const NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE =
     'Nothing was pasted: it changes more rows than can be loaded at once. Paste a smaller range.';
+/**
+ * A paste (or a cut's move) whose cells would take the pending changes past
+ * their size limit, which is in encoded bytes, not cells.
+ */
+export function native_paste_too_large_message(cells: number, moved: boolean): string {
+    const limit = Math.round(MAX_PENDING_USER_CHANGES_ENCODED_BYTES / (1024 * 1024));
+    const size = `${cells.toLocaleString('en-US')} cells; pending changes are limited to about ${limit} MB`;
+    return moved
+        ? `Nothing was moved: the cut is too large to apply at once (${size}). Cut a smaller range.`
+        : `Nothing was pasted: it is too large to apply at once (${size}). Paste a smaller range.`;
+}
 /** A paste that would change a row too large to display, whose cells read as a blank stand-in. */
 export const NATIVE_PASTE_WITHHELD_MESSAGE =
     'Nothing was pasted: some of the rows it would change are too large to display.';
+
+/** Work the "paste a smaller range" check did, for tests to bound. */
+export const paste_fit_counters = { merges_visited: 0 };
+/** The message a paste stops with when its destination can no longer be found. */
+export const NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE =
+    'The table layout changed while pasting. No cells were changed.';
+/** Rows a paste's gesture names by identity; any more are named while the layout holds still. */
+const PASTE_DESTINATION_CAPTURED_ROWS = 10_000;
+
+/**
+ * Where a paste was aimed when its gesture came, by identity: its rows from
+ * the target down (while they can be named) and its columns from the target
+ * right, with the layout they were in. However long the paste then waits,
+ * it lands on these rows and columns, wherever they are by then, or stops.
+ */
+interface PasteDestination {
+    /** The target's display row then, and the rows the grid had. */
+    readonly anchorRow: number;
+    readonly rowCount: number;
+    readonly topologyKey: string;
+    /** From the target row down; completed when the paste's size is known. */
+    readonly rows: RowIdentity[];
+    /** Column keys from the target column right. */
+    readonly columns: readonly string[];
+    /** The clipboard's rows and widest row, once `onPaste` has them. */
+    size?: { readonly rows: number; readonly columns: number };
+    /**
+     * The pastes queued ahead of it then, whose new rows can be where its
+     * own would have gone: rows the person's earlier pastes added.
+     */
+    readonly ahead: readonly { readonly appendedRowIds?: ReadonlySet<string> }[];
+}
 
 /** What GridShell reads of a cut source cell Glide hands `onPaste`. */
 interface PasteCutSource {
@@ -3091,6 +3141,7 @@ export function GridShell({
             post();
             return;
         }
+        if (refuse_waiting_paste_rows(pending_heights.keys())) return;
         const before = pending_store.snapshot();
         const after: PendingStructuralChanges = {
             ...before,
@@ -4200,6 +4251,12 @@ export function GridShell({
     const paste_tickets_ref = useRef<{
         readonly ticket: number | undefined;
         edited: boolean;
+        /** The paste's id from Glide: each of its callbacks names it. */
+        readonly id?: PasteId;
+        /** The rows it appended, once they are in (`append_rows_for_paste`). */
+        appendedRowIds?: ReadonlySet<string>;
+        /** Where its gesture aimed it (`capture_paste_destination`). */
+        readonly destination?: PasteDestination;
         /** Row holds `loaded_paste_rows` took for the rows it vetted, released when the paste ends. */
         pins?: symbol[];
         /**
@@ -4227,10 +4284,87 @@ export function GridShell({
         (): boolean => paste_tickets_ref.current.length > 0,
         [],
     );
-    const running_paste_ticket = useCallback(
-        (): number | undefined => paste_tickets_ref.current[0]?.ticket,
+    type PasteTicket = (typeof paste_tickets_ref.current)[number];
+    /**
+     * The paste a Glide callback is for, by the id it passes: never the
+     * queue's head, which can be another grid's paste (a grid remounted while
+     * a paste in its predecessor waits starts a queue of its own).
+     */
+    const paste_ticket_for = useCallback(
+        (paste_id: PasteId | undefined): PasteTicket | undefined => (
+            paste_id === undefined ? undefined : paste_tickets_ref.current.find((entry) => entry.id === paste_id)
+        ),
         [],
     );
+    /** The paste whose write `on_cells_edited` is running, if any. */
+    const committing_paste_ref = useRef<PasteTicket | undefined>(undefined);
+    const unpin_paste_rows_ref = useRef(unpin_rows);
+    unpin_paste_rows_ref.current = unpin_rows;
+    /**
+     * The rows each waiting paste appended, by the paste (its ticket; none
+     * for a paste the grid holds no ticket for), for its own write to record
+     * in the same action and for every other gesture to leave alone. One per
+     * paste, as a paste in a remounted grid can wait while its predecessor's
+     * paste still does.
+     */
+    const paste_appends_ref = useRef(new Map<PasteTicket | undefined, {
+        readonly before: PendingStructuralChanges;
+        readonly rowIds: ReadonlySet<string>;
+        /** Takes the rows back out (what Glide's rollback of the paste does). */
+        rollback: () => void;
+    }>());
+    /**
+     * The grid went away (every column hidden, say): the pastes it queued are
+     * over. Each is stopped (its callbacks find no ticket), and the rows it
+     * holds loaded are let go; one whose new rows are in rolls them back when
+     * it next looks (Glide sees its grid remounted). A grid mounted next
+     * queues its own.
+     */
+    const retire_grid_pastes = useCallback(() => {
+        for (const entry of paste_tickets_ref.current) {
+            for (const pin of entry.pins ?? []) unpin_paste_rows_ref.current(pin);
+            entry.pins = [];
+            // Its new rows go now, before a grid mounted next shows them.
+            paste_appends_ref.current.get(entry)?.rollback();
+        }
+        paste_tickets_ref.current = [];
+    }, []);
+    // The grid is shown exactly while a column is.
+    useLayoutEffect(() => {
+        if (!has_visible_columns) retire_grid_pastes();
+    }, [has_visible_columns, retire_grid_pastes]);
+    /** The committing paste's appended rows, read for its own write only. */
+    const paste_history_for = useCallback((source: CellEditSource) => (
+        source === 'paste' ? paste_appends_ref.current.get(committing_paste_ref.current) ?? null : null
+    ), []);
+    /** The Pending Row a Pending Column cell's row key (`p:<id>`) names. */
+    const pending_row_of_key = (row_key: string): string | undefined => (
+        row_key.startsWith('p:') ? row_key.slice(2) : undefined
+    );
+    /**
+     * Refuse, and say why, an edit to a row the waiting paste appended: the
+     * paste rolls its rows back if it stops, which would take the edit with
+     * them and leave its Undo entry over rows that are gone. The paste's own
+     * write is not refused.
+     */
+    const refuse_waiting_paste_rows = useCallback((
+        pending_row_ids: Iterable<string | undefined>,
+    ): boolean => {
+        // Every waiting paste's rows but the committing paste's own, which
+        // its write records.
+        const waiting: ReadonlySet<string>[] = [];
+        for (const [owner, appended] of paste_appends_ref.current) {
+            if (owner !== undefined && owner === committing_paste_ref.current) continue;
+            waiting.push(appended.rowIds);
+        }
+        if (waiting.length === 0) return false;
+        for (const id of pending_row_ids) {
+            if (id === undefined || !waiting.some((rows) => rows.has(id))) continue;
+            host_bridge.postMessage({ type: 'showWarning', message: PASTE_ROWS_BEING_ADDED_MESSAGE });
+            return true;
+        }
+        return false;
+    }, []);
     // What display coordinates currently mean. A gesture held for the session
     // is replayed only if this has not changed underneath it.
     const view_identity_ref = useRef('');
@@ -4315,12 +4449,42 @@ export function GridShell({
      * until it is granted: a paste that changes nothing, or is dropped, leaves
      * no store change to prompt App's idle check, so this asks for it.
      */
-    const admit_paste = useCallback((pasted: Promise<void>) => {
+    /** Name, by identity, where a paste is aimed at its gesture (`PasteDestination`). */
+    const capture_paste_destination = useCallback((target: Item): PasteDestination => {
+        const projection = pending_projection_ref.current;
+        const rows: RowIdentity[] = [];
+        for (
+            let row = target[1];
+            row < projection.rowCount && rows.length < PASTE_DESTINATION_CAPTURED_ROWS;
+            row++
+        ) {
+            // An unloaded row cannot be named; the rest are named later, if
+            // the layout holds still until then.
+            const identity = projection.row_at(row)?.identity;
+            if (identity === undefined) break;
+            rows.push(identity);
+        }
+        return {
+            anchorRow: target[1],
+            rowCount: projection.rowCount,
+            topologyKey: paste_topology_key_ref.current,
+            rows,
+            columns: projected_columns.slice(Math.max(0, target[0])).map((column) => column.key),
+            ahead: [...paste_tickets_ref.current],
+        };
+    }, [projected_columns]);
+    const admit_paste = useCallback((pasted: Promise<void>, target?: Item, paste_id?: PasteId) => {
         session_requests_ref.current += 1;
         // Taken now, while the event that carries the person's intent is
         // live: the paste then crosses the session, the clipboard, and the
-        // rows it needs added before it reaches the store.
-        const queued: (typeof paste_tickets_ref.current)[number] = { ticket: take_gesture_ticket(), edited: false };
+        // rows it needs added before it reaches the store. So is where it
+        // was aimed.
+        const queued: (typeof paste_tickets_ref.current)[number] = {
+            ticket: take_gesture_ticket(),
+            edited: false,
+            ...(paste_id === undefined ? {} : { id: paste_id }),
+            ...(target === undefined ? {} : { destination: capture_paste_destination(target) }),
+        };
         paste_tickets_ref.current.push(queued);
         void pasted.then(() => {
             session_requests_ref.current -= 1;
@@ -4343,7 +4507,10 @@ export function GridShell({
             notify_session_idle();
         });
         return ensure_edit_session();
-    }, [ensure_edit_session, gesture_unrecorded, notify_session_idle, take_gesture_ticket, unpin_rows]);
+    }, [
+        capture_paste_destination, ensure_edit_session, gesture_unrecorded, notify_session_idle,
+        take_gesture_ticket, unpin_rows,
+    ]);
     const acquire_session_for_drag = useCallback(() => {
         if (drag_holds_session_ref.current) return;
         drag_holds_session_ref.current = true;
@@ -4851,6 +5018,10 @@ export function GridShell({
                 }
             }
         }
+        if (refuse_waiting_paste_rows([
+            ...pending_ids,
+            ...column_highlights.map((highlight) => pending_row_of_key(highlight.rowKey)),
+        ])) return false;
         if (pending_ids.size === 0 && column_highlights.length === 0) {
             if (source_intervals.length > 0) {
                 on_highlight_selection({
@@ -5520,6 +5691,7 @@ export function GridShell({
             || (gestures_admitted !== undefined && !gestures_admitted())) return false;
         const ids = new Set(pending_row_ids);
         if (ids.size === 0) return false;
+        if (refuse_waiting_paste_rows(ids)) return false;
         const before = pending_store.snapshot();
         const removed = pending_store.remove_rows(edit_session_id, ids);
         if (removed === undefined || removed.length === 0) return false;
@@ -5676,6 +5848,9 @@ export function GridShell({
             refused_for_history_press();
             return false;
         }
+        if (refuse_waiting_paste_rows(runs.map((run) => (
+            run.kind === 'pending' ? run.identity.pendingRowId : undefined
+        )))) return false;
         const display_column = grid_selection_ref.current.current?.cell[0] ?? 0;
         const before = pending_store.snapshot();
         // Where the first deleted row was, for focus once a deleted Pending
@@ -5710,6 +5885,7 @@ export function GridShell({
         focus_after_row_delete(affected, from_row, display_column);
         return true;
     }, [
+        refuse_waiting_paste_rows,
         action_structure_context,
         commit_row_structure_plan,
         focus_after_row_delete,
@@ -6476,36 +6652,60 @@ export function GridShell({
             }
             const before = pending_store.snapshot();
             const refusal_before = envelope_refusal_sequence_ref.current;
-            const added = pending_store.append_rows(
-                edit_session_id,
-                admitted.rowIds,
-                admitted.formatTemplate,
-                // Past every Pending Row's order: rows "Keep new rows at the
-                // end" converted may sit above the edit-value clock.
-                insert_created_order(before, issue_value_edit_order()),
-                admitted.appendBasis,
-                typeof seed_cells === 'function' ? seed_cells(admitted.rowIds) : seed_cells,
-                seed_column_cells?.(admitted.rowIds),
-            );
-            if (!added) {
-                admitted.settle(false);
-                if (envelope_refusal_sequence_ref.current !== refusal_before) {
-                    show_pending_size_warning();
-                } else {
-                    host_bridge.postMessage({
-                        type: 'showWarning',
-                        message: 'The row could not be added because the pending worksheet changed.',
-                    });
-                }
-                return undefined;
-            }
-            admitted.settle(true);
-            if (record_history) {
-                record_pending_row_gesture(
-                    count === 1 ? 'Append row' : `Append ${count} rows`,
-                    before,
-                    pending_store.snapshot(),
+            // The rows are this install's until it hands them on: what throws
+            // before then (a store subscriber told of them, App settling them)
+            // takes them back out, and an admission not yet settled is
+            // released, so neither a blank row nor the host's reservation is
+            // left behind.
+            let settled = false;
+            try {
+                const added = pending_store.append_rows(
+                    edit_session_id,
+                    admitted.rowIds,
+                    admitted.formatTemplate,
+                    // Past every Pending Row's order: rows "Keep new rows at the
+                    // end" converted may sit above the edit-value clock.
+                    insert_created_order(before, issue_value_edit_order()),
+                    admitted.appendBasis,
+                    typeof seed_cells === 'function' ? seed_cells(admitted.rowIds) : seed_cells,
+                    seed_column_cells?.(admitted.rowIds),
                 );
+                if (!added) {
+                    settled = true;
+                    admitted.settle(false);
+                    if (envelope_refusal_sequence_ref.current !== refusal_before) {
+                        show_pending_size_warning();
+                    } else {
+                        host_bridge.postMessage({
+                            type: 'showWarning',
+                            message: 'The row could not be added because the pending worksheet changed.',
+                        });
+                    }
+                    return undefined;
+                }
+                settled = true;
+                admitted.settle(true);
+                if (record_history) {
+                    record_pending_row_gesture(
+                        count === 1 ? 'Append row' : `Append ${count} rows`,
+                        before,
+                        pending_store.snapshot(),
+                    );
+                }
+            } catch (error) {
+                const ids = new Set(admitted.rowIds);
+                try {
+                    if ([...ids].some((id) => pending_store.row_index(id) !== undefined)) {
+                        pending_store.remove_rows(edit_session_id, ids);
+                    }
+                } catch {
+                    // Told of the removal, a subscriber threw again: the rows
+                    // are out all the same, and the first error is the one.
+                } finally {
+                    // Released whatever taking the rows out did.
+                    if (!settled) admitted.settle(false);
+                }
+                throw error;
             }
             return { rowIds: admitted.rowIds, before };
         };
@@ -6612,6 +6812,7 @@ export function GridShell({
             refused_for_history_press();
             return false;
         }
+        if (refuse_waiting_paste_rows([anchor.kind === 'pending' ? anchor.pendingRowId : undefined])) return false;
         // The menu was built before this click: re-check that no sort,
         // filter, or hide was installed or started since.
         if (structure_context_ref.current.bodyViewTransformed) {
@@ -6674,7 +6875,14 @@ export function GridShell({
                 }
                 return false;
             }
-            admitted.settle(true);
+            // Committed with its Undo entry, as one step: kept if App's
+            // settling throws (removing it would strand the entry), and the
+            // error reported apart, as a paste that landed before a throw is.
+            try {
+                admitted.settle(true);
+            } catch (error) {
+                queueMicrotask(() => { throw error; });
+            }
             void focus_new_row(admitted.rowIds[0]!, display_column);
             return true;
         });
@@ -6752,6 +6960,9 @@ export function GridShell({
             refused_for_history_press();
             return false;
         }
+        if (refuse_waiting_paste_rows([...identities, ...(before === 'end' ? [] : [before])].map((identity) => (
+            identity.kind === 'pending' ? identity.pendingRowId : undefined
+        )))) return false;
         // The menu or drag was set up before this gesture: re-check that no
         // sort, filter, or hide was installed or started since.
         if (structure_context_ref.current.bodyViewTransformed) {
@@ -7050,7 +7261,14 @@ export function GridShell({
                 }
                 return false;
             }
-            admitted.settle(true);
+            // Committed with its Undo entry, as one step: kept if App's
+            // settling throws (removing it would strand the entry), and the
+            // error reported apart, as a paste that landed before a throw is.
+            try {
+                admitted.settle(true);
+            } catch (error) {
+                queueMicrotask(() => { throw error; });
+            }
             const key = `p:${admitted.columnIds[0]!}`;
             when_columns_show(
                 (columns) => columns.some((column) => column.key === key),
@@ -7358,39 +7576,51 @@ export function GridShell({
         structure_context.worksheet,
         structure_gesture_admitted,
     ]);
-    const pending_paste_history_ref = useRef<{
-        readonly before: PendingStructuralChanges;
-        readonly rowIds: ReadonlySet<string>;
-    } | null>(null);
     const append_rows_for_paste = useCallback(async (
         count: number,
         expected_topology_key: unknown,
+        paste_id?: PasteId,
     ): Promise<
         false | { readonly topologyKey: unknown; readonly rollback: () => void }
     > => {
-        pending_paste_history_ref.current = null;
+        const running = paste_ticket_for(paste_id);
+        paste_appends_ref.current.delete(running);
         const appended = await admit_pending_rows(
             count,
             false,
             () => paste_topology_key_ref.current === expected_topology_key,
             undefined,
             undefined,
-            // The rows are for the paste Glide is running.
-            { ticket: running_paste_ticket() },
+            // The rows are for this paste.
+            { ticket: running?.ticket },
         );
-        if (appended === undefined) return false;
+        if (appended === undefined) {
+            // Refused because the layout moved while the host admitted them
+            // (a column moved, say): said here, once, as Glide takes a
+            // refused admission as already explained.
+            if (paste_topology_key_ref.current !== expected_topology_key) {
+                host_bridge.postMessage({ type: 'showWarning', message: NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE });
+            }
+            return false;
+        }
         // The paste's own rows are not a change to its cells; anything the
         // pending rows took before them is.
-        const admitted = paste_tickets_ref.current[0]?.admitted;
+        const admitted = running?.admitted;
         if (admitted !== undefined) {
             if (appended.before !== admitted.pending) admitted.changed = true;
             admitted.pending = pending_store.snapshot();
         }
-        pending_paste_history_ref.current = {
-            before: appended.before,
-            rowIds: new Set(appended.rowIds),
-        };
         const admitted_ids = new Set(appended.rowIds);
+        const own_appends = {
+            before: appended.before,
+            rowIds: admitted_ids,
+            rollback: () => {
+                if (paste_appends_ref.current.get(running) === own_appends) paste_appends_ref.current.delete(running);
+                pending_store.remove_rows(edit_session_id, admitted_ids);
+            },
+        };
+        paste_appends_ref.current.set(running, own_appends);
+        if (running !== undefined) running.appendedRowIds = admitted_ids;
         const admitted_pending_topology_key = pending_topology_signature_for_rows(
             [
                 ...topology_row_keys(stored_pending_rows(appended.before)),
@@ -7407,10 +7637,7 @@ export function GridShell({
         ].join(':');
         return new Promise((resolve) => {
             let attempts = 0;
-            const rollback = () => {
-                pending_paste_history_ref.current = null;
-                pending_store.remove_rows(edit_session_id, admitted_ids);
-            };
+            const rollback = () => own_appends.rollback();
             const poll = () => {
                 // Only the rows admitted by this paste may distinguish the
                 // post-admission topology from the topology DataEditor vetted.
@@ -7429,6 +7656,8 @@ export function GridShell({
                         && rendered_topology_key !== admitted_topology_key
                     )
                 ) {
+                    // Said here: Glide takes a refused admission as explained.
+                    host_bridge.postMessage({ type: 'showWarning', message: NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE });
                     rollback();
                     resolve(false);
                     return;
@@ -7474,6 +7703,7 @@ export function GridShell({
                 }
                 attempts += 1;
                 if (attempts >= 120) {
+                    host_bridge.postMessage({ type: 'showWarning', message: NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE });
                     rollback();
                     resolve(false);
                     return;
@@ -7487,6 +7717,7 @@ export function GridShell({
         column_topology_key,
         edit_session_id,
         mapping_generation,
+        paste_ticket_for,
         pending_store,
         tail_removal_projection_key,
     ]);
@@ -8245,6 +8476,7 @@ export function GridShell({
         edits: readonly PendingColumnTextEdit[],
         label: string,
     ): boolean => {
+        if (refuse_waiting_paste_rows(edits.map((edit) => pending_row_of_key(edit.rowKey)))) return false;
         const before = pending_store.snapshot();
         const plan = plan_pending_column_text(edits, before);
         if (plan === 'refused') return false;
@@ -8330,6 +8562,7 @@ export function GridShell({
                 equalsIntent: live.equalsIntent,
             }], 'Edit cell') || refused();
         }
+        if (refuse_waiting_paste_rows([live.pendingRowId])) return false;
         const parsed = parse_cell_edit(live.value, edit_syntax, live.equalsIntent);
         const before = pending_store.snapshot();
         const current = stored_pending_rows(before).find(
@@ -8374,6 +8607,7 @@ export function GridShell({
         }
         return refused();
     }, [
+        refuse_waiting_paste_rows,
         commit_edit,
         commit_formula_fields,
         commit_pending_column_cells,
@@ -10135,6 +10369,19 @@ export function GridShell({
      */
     const on_cells_edited = useCallback(
         (items: readonly EditListItem[], source: CellEditSource): boolean | 'refused' => {
+            const gesture_items = items;
+            /** Say the gesture is too large for the pending changes; a paste says how large. */
+            const say_too_large = (message: string) => {
+                if (source !== 'paste') {
+                    host_bridge.postMessage({ type: 'showWarning', message });
+                    return;
+                }
+                const moved = gesture_items.filter((item) => item.movedFrom !== undefined).length;
+                host_bridge.postMessage({
+                    type: 'showWarning',
+                    message: native_paste_too_large_message(moved > 0 ? moved : gesture_items.length, moved > 0),
+                });
+            };
             // No session yet: acquire one and run the batch on the grant. A
             // delete is the batch that arrives this way; a paste waits for the
             // session before it is assembled (see `onPasteAdmission`), and an
@@ -10169,6 +10416,14 @@ export function GridShell({
                 return 'refused';
             }
             if (source === 'edit' && overlay_admission_revoked_ref.current) return 'refused';
+            // Any edit but the waiting paste's own write leaves its new rows alone.
+            if (paste_history_for(source) === null && refuse_waiting_paste_rows((function* () {
+                for (const item of items) {
+                    const identity = item.targetRowIdentity
+                        ?? pending_projection_ref.current.row_at(item.location[1])?.identity;
+                    yield identity?.kind === 'pending' ? identity.pendingRowId : undefined;
+                }
+            })())) return 'refused';
             const open_overlay = open_overlay_row_ref.current;
             if (
                 source === 'edit'
@@ -10276,7 +10531,7 @@ export function GridShell({
             }
             // A paste that admitted rows below the sheet records them in the
             // same action, so it takes the combined path below.
-            if (column_edits.length > 0 && rest.length === 0 && pending_paste_history_ref.current === null) {
+            if (column_edits.length > 0 && rest.length === 0 && paste_history_for(source) === null) {
                 return commit_pending_column_cells(
                     column_edits,
                     edit_history_label(source, column_edits.length),
@@ -10669,8 +10924,10 @@ export function GridShell({
             }
             const envelope_refusal_before = envelope_refusal_sequence_ref.current;
             let pending_changed = false;
-            const deferred_paste = pending_paste_history_ref.current;
-            pending_paste_history_ref.current = null;
+            // Only the paste that appended the rows records them: any other
+            // edit leaves them to it.
+            const deferred_paste = paste_history_for(source);
+            if (deferred_paste !== null) paste_appends_ref.current.delete(committing_paste_ref.current);
             const has_pending_arm = pending_cell_edits.length > 0
                 || column_edits.length > 0
                 || deferred_paste !== null;
@@ -10742,10 +10999,7 @@ export function GridShell({
                             rollback.notify();
                         }
                     }
-                    host_bridge.postMessage({
-                        type: 'showWarning',
-                        message: 'The edit is too large to keep as pending changes.',
-                    });
+                    say_too_large('The edit is too large to keep as pending changes.');
                     return 'refused' as const;
                 }
                 const admitted_rows_remain = deferred_paste !== null
@@ -10867,10 +11121,15 @@ export function GridShell({
                         rollback.notify();
                     }
                 }
-                host_bridge.postMessage({
-                    type: 'showWarning',
-                    message: 'The paste could not be applied completely, so nothing was changed.',
-                });
+                // Refused for the pending changes' size: said so.
+                if (envelope_refusal_sequence_ref.current !== envelope_refusal_before) {
+                    say_too_large('The edit is too large to keep as pending changes.');
+                } else {
+                    host_bridge.postMessage({
+                        type: 'showWarning',
+                        message: 'The paste could not be applied completely, so nothing was changed.',
+                    });
+                }
                 return 'refused' as const;
             }
             if (envelope_refusal_sequence_ref.current !== envelope_refusal_before) {
@@ -10886,10 +11145,7 @@ export function GridShell({
                         rollback.notify();
                     }
                 }
-                host_bridge.postMessage({
-                    type: 'showWarning',
-                    message: 'The edit is too large to keep as pending changes.',
-                });
+                say_too_large('The edit is too large to keep as pending changes.');
                 return 'refused' as const;
             }
             if ((pending_changed || deferred_paste !== null) && source_result === 'noop') {
@@ -10957,6 +11213,8 @@ export function GridShell({
             issue_value_edit_order,
             edit_syntax,
             history_capture,
+            paste_history_for,
+            refuse_waiting_paste_rows,
             pasted_copy_of_cell,
             pending_projection,
             pending_store,
@@ -12863,6 +13121,9 @@ export function GridShell({
                         : { kind: 'source', sourceRow: source_row };
                 })();
             if (row_identity === undefined) return;
+            if (refuse_waiting_paste_rows([
+                row_identity.kind === 'pending' ? row_identity.pendingRowId : undefined,
+            ])) return;
             const before = pending_store.snapshot();
             const plan = plan_pending_move_discard(
                 store.snapshot(),
@@ -13047,6 +13308,7 @@ export function GridShell({
             const pending_row_id = target.row_identity.kind === 'pending'
                 ? target.row_identity.pendingRowId
                 : undefined;
+            if (refuse_waiting_paste_rows([pending_row_id])) return false;
             const pending_before = pending_row_id === undefined
                 ? undefined
                 : pending_store.snapshot();
@@ -13111,6 +13373,7 @@ export function GridShell({
             return true;
         },
         [
+            refuse_waiting_paste_rows,
             commit_hyperlinks,
             moved_links,
             display_column_for_source,
@@ -13392,10 +13655,13 @@ export function GridShell({
     // before a press of Undo or Redo is then admitted at each of its steps,
     // and one made while a press waits is refused at the first.
     const on_cells_edited_for_glide = useCallback(
-        (items: readonly EditListItem[], source: CellEditSource): boolean | 'refused' | 'stopped' => {
+        (items: readonly EditListItem[], source: CellEditSource, paste_id?: PasteId): boolean | 'refused' | 'stopped' => {
             if (source !== 'paste') return on_cells_edited(items, source);
-            const running = paste_tickets_ref.current[0];
+            const running = paste_ticket_for(paste_id);
             const admitted = running?.admitted;
+            // First: the host answered rows unavailable while the paste waited
+            // (the file changed on disk), so the rows it vetted are outdated.
+            if (admitted !== undefined && report_rows_unavailable()) return 'stopped';
             if (
                 admitted !== undefined
                 && (admitted.changed
@@ -13405,12 +13671,48 @@ export function GridShell({
                 host_bridge.postMessage({ type: 'showWarning', message: NATIVE_PASTE_CHANGED_MESSAGE });
                 return 'stopped';
             }
-            const result = run_with_ticket(running?.ticket, () => on_cells_edited(items, source));
+            const edits_before = store.snapshot();
+            const pending_before = pending_store.snapshot();
+            const history_before = history_store?.snapshot();
+            let result: boolean | 'refused';
+            const warnings_before = warnings_posted_count();
+            // Its own appended rows are the ones this write records.
+            committing_paste_ref.current = running;
+            try {
+                result = run_with_ticket(running?.ticket, () => on_cells_edited(items, source));
+            } catch (error) {
+                // Glide rolls back the paste's appended rows when this throws,
+                // so it throws only for a paste that applied nothing. One whose
+                // edits or Undo entry landed first is kept, and the error is
+                // reported apart.
+                if (store.snapshot() !== edits_before || history_store?.snapshot() !== history_before) {
+                    if (running !== undefined) running.edited = true;
+                    queueMicrotask(() => { throw error; });
+                    return true;
+                }
+                // Nothing landed: undo what it set on pending rows on the way.
+                if (pending_store.snapshot() !== pending_before) {
+                    const restore = pending_store.stage_replace(edit_session_id, pending_store.snapshot(), pending_before);
+                    if (restore?.valid()) {
+                        restore.commit();
+                        restore.notify();
+                    }
+                }
+                throw error;
+            } finally {
+                committing_paste_ref.current = undefined;
+            }
+            // Refused, and already said why: Glide rolls back without a
+            // message of its own, which would say the table is busy.
+            if (result === 'refused' && warnings_posted_count() !== warnings_before) return 'stopped';
             // Taken (or a paste of what the cells already hold): not unrecorded.
             if (result !== 'refused' && running !== undefined) running.edited = true;
             return result;
         },
-        [on_cells_edited, pending_store, run_with_ticket, store],
+        [
+            edit_session_id, history_store, on_cells_edited, paste_ticket_for, pending_store,
+            report_rows_unavailable, run_with_ticket, store,
+        ],
     );
     // Glide writes nothing to a cell of an unloaded row (it has no source
     // identity, so it reads as refused), and only a cut counts that missing
@@ -13427,6 +13729,7 @@ export function GridShell({
         target: Item,
         values: readonly (readonly string[])[],
         cut_sources: readonly PasteCutSource[] | undefined,
+        running: PasteTicket | undefined,
     ): boolean => {
         // First: the host answered rows unavailable (the file changed on
         // disk), so every resident source row is outdated.
@@ -13439,6 +13742,10 @@ export function GridShell({
         const pages = new Set<number>();
         let unloaded: string | undefined;
         let withheld = false;
+        // The display rows of the source-backed rows it depends on, and their span.
+        const depended_rows = new Set<number>();
+        let first_row = Infinity;
+        let last_row = -Infinity;
         // Note a source-backed row the paste depends on; false for a pending
         // or removed row (the store holds it, or it takes no write).
         const depend_on = (row: number, unloaded_message: string): boolean => {
@@ -13446,6 +13753,9 @@ export function GridShell({
             if (projected !== undefined && projected.kind !== 'source') return false;
             const source_display_row = projected?.kind === 'source' ? projected.sourceDisplayRow : row;
             loader_rows.add(source_display_row);
+            depended_rows.add(row);
+            first_row = Math.min(first_row, row);
+            last_row = Math.max(last_row, row);
             pages.add(Math.floor(source_display_row / page_size));
             // First: a workbook's heavy row is a resident page that stops
             // short of it, which reads as no row but will never load.
@@ -13453,19 +13763,86 @@ export function GridShell({
             else if (get_row_ref.current(source_display_row) === undefined) unloaded ??= unloaded_message;
             return true;
         };
-        // More pages than the cache keeps: no scrolling loads them all.
-        const too_many = () => pages.size > max_pages;
-        const width = values.reduce((max, row) => Math.max(max, row.length), 0);
+        // More pages than the cache keeps, and no view that keeps them all:
+        // no scrolling loads them together. The loader never evicts the pages
+        // of the rows in view (whole pages, so rows just outside it can be
+        // kept too), nor those of the anchors of merges reaching into it
+        // (`load_view_rows`, which keeps only so many for heavy rows).
+        const view_rows = visible_ref.current.height;
+        const heavy = (sheet_meta.estimatedRowBytes ?? 0) > 0;
+        const anchor_cap = heavy ? MAX_HEAVY_VIEW_ANCHORS : vertical_merged_ranges.length;
+        const loader_page_of = (display_row: number): number | undefined => {
+            const at = projection.row_at(display_row);
+            const loader_row = at === undefined ? display_row : at.kind === 'source' ? at.sourceDisplayRow : undefined;
+            return loader_row === undefined ? undefined : Math.floor(loader_row / page_size);
+        };
+        /**
+         * Whether the view of `view_rows` rows from `start` keeps every page
+         * the paste needs, given the merges anchored above `start` that
+         * reach into it.
+         */
+        const view_keeps = (start: number, reaching: Iterable<{ readonly y: number }>): boolean => {
+            const kept = new Set<number>();
+            const end = Math.min(projection.rowCount, start + view_rows);
+            for (let row = start; row < end; row++) {
+                const page = loader_page_of(row);
+                if (page !== undefined) kept.add(page);
+            }
+            const anchor_pages = new Set<number>();
+            for (const merge of reaching) {
+                paste_fit_counters.merges_visited += 1;
+                const page = loader_page_of(merge.y);
+                if (page !== undefined && !kept.has(page)) anchor_pages.add(page);
+            }
+            if (anchor_pages.size > anchor_cap) return false;
+            for (const page of pages) {
+                if (!kept.has(page) && !anchor_pages.has(page)) return false;
+            }
+            return true;
+        };
+        const fits_one_view = (): boolean => {
+            if (view_rows <= 0) return false;
+            // More pages than any view keeps (one per row, one per anchor).
+            if (pages.size > view_rows + anchor_cap) return false;
+            const tallest_merge = vertical_merged_ranges.reduce((tallest, merge) => Math.max(tallest, merge.height), 1);
+            // Every view that could reach a row of the paste, through a page or
+            // a merge. Past a bound of work, not proved not to fit: said as
+            // rows to scroll through, never as a range too large.
+            const first_start = Math.max(0, first_row - view_rows - page_size - tallest_merge);
+            const last_start = last_row;
+            if ((last_start - first_start + 1) * view_rows > 2_000_000) return true;
+            // The merges reaching into each view, swept once as its start
+            // moves down: those anchored above it that span it.
+            const near = vertical_merged_ranges
+                .filter((merge) => merge.y < last_start && merge.y + merge.height > first_start)
+                .sort((left, right) => left.y - right.y);
+            const reaching = new Set<(typeof near)[number]>();
+            let next = 0;
+            for (let start = first_start; start <= last_start; start++) {
+                while (next < near.length && near[next].y < start) reaching.add(near[next++]);
+                for (const merge of reaching) {
+                    if (merge.y + merge.height <= start) reaching.delete(merge);
+                }
+                if (view_keeps(start, reaching)) return true;
+            }
+            return false;
+        };
+        const too_many = () => pages.size > max_pages && !fits_one_view();
+        // Settled for good once its pages are more than any view keeps: one
+        // page per row in view and one per anchor. Pages only grow.
+        const settled_too_many = () => pages.size > max_pages && pages.size > view_rows + anchor_cap;
         const first_column = Math.max(0, target[0]);
-        const end_column = Math.min(display_column_count, target[0] + width);
         const end_row = Math.min(projection.rowCount, target[1] + values.length);
         // Stops once the outcome is fixed: a held-back row, or an unloaded one
-        // among more pages than the cache keeps.
+        // among more rows than can be loaded together.
         for (
             let row = Math.max(0, target[1]);
-            row < end_row && !withheld && !(unloaded !== undefined && too_many());
+            row < end_row && !withheld && !(unloaded !== undefined && settled_too_many());
             row++
         ) {
+            // This row's own clipboard cells, as Glide writes them: a short
+            // row (or the empty one after a final line break) writes fewer.
+            const end_column = Math.min(display_column_count, target[0] + values[row - target[1]].length);
             const covered = merge_index.row_lookup(row);
             let writes = false;
             for (let column = first_column; column < end_column && !writes; column++) {
@@ -13506,7 +13883,6 @@ export function GridShell({
             host_bridge.postMessage({ type: 'showWarning', message: failure });
             return false;
         }
-        const running = paste_tickets_ref.current[0];
         if (running !== undefined) {
             running.admitted = {
                 edits: store.snapshot(),
@@ -13526,21 +13902,117 @@ export function GridShell({
         return true;
     }, [
         display_column_count, get_max_resident_pages, get_page_size, is_row_withheld,
-        merge_index, pending_store, pin_rows, report_rows_unavailable, store,
+        merge_index, pending_store, pin_rows, report_rows_unavailable, sheet_meta.estimatedRowBytes, store,
+        vertical_merged_ranges,
     ]);
+    /**
+     * Where the running paste's destination is now (`PasteDestination`), or
+     * undefined when it can no longer be found whole: a row or column it named
+     * is gone, they are no longer side by side in order, a row it would have
+     * appended is now another row, or (for rows it could not name) the layout
+     * moved. Glide asks once the clipboard is read and again once its new
+     * rows are in; `allow_paste_for_glide` asks with the paste's size.
+     */
+    const paste_target_for_glide = useCallback((gesture_target: Item, paste_id?: PasteId): Item | undefined => {
+        const running = paste_ticket_for(paste_id);
+        const destination = running?.destination;
+        if (destination === undefined) return gesture_target;
+        const projection = pending_projection_ref.current;
+        const unmoved = paste_topology_key_ref.current === destination.topologyKey;
+        // The row it named is still there, as itself and not marked removed:
+        // looking a removed source row up can find the row that replaced it.
+        const still_there = (display_row: number, identity: RowIdentity): boolean => {
+            const at = projection.row_at(display_row);
+            const state = projection.row_state(display_row);
+            return at !== undefined
+                && at.kind !== 'removal'
+                && state !== 'removed'
+                && state !== 'tail-removal'
+                && at.identity !== undefined
+                && row_identities_equal(at.identity, identity);
+        };
+        const row = destination.rows.length > 0
+            ? projection.display_row_for_identity(destination.rows[0])
+            : unmoved ? destination.anchorRow : undefined;
+        if (row !== undefined && destination.rows.length > 0 && !still_there(row, destination.rows[0])) return undefined;
+        const column = projected_columns.findIndex((candidate) => candidate.key === destination.columns[0]);
+        if (row === undefined || column < 0) return undefined;
+        const size = destination.size;
+        if (size !== undefined) {
+            const width = Math.min(size.columns, destination.columns.length);
+            for (let offset = 1; offset < width; offset++) {
+                if (projected_columns[column + offset]?.key !== destination.columns[offset]) return undefined;
+            }
+            // Clipped at the right edge at its gesture: still clipped there,
+            // not now writing into a column shown since.
+            if (size.columns > destination.columns.length
+                && column + destination.columns.length !== display_column_count) return undefined;
+            const existing = Math.min(size.rows, destination.rowCount - destination.anchorRow);
+            if (existing > destination.rows.length) return undefined;
+            for (let offset = 1; offset < existing; offset++) {
+                if (projection.display_row_for_identity(destination.rows[offset]) !== row + offset) return undefined;
+                if (!still_there(row + offset, destination.rows[offset])) return undefined;
+            }
+            // Below them, rows it appends: none yet, its own, or ones the
+            // pastes queued ahead of it appended.
+            const own = running === undefined ? undefined : paste_appends_ref.current.get(running)?.rowIds;
+            const appended_here = (id: string) => own?.has(id) === true
+                || destination.ahead.some((earlier) => earlier.appendedRowIds?.has(id) === true);
+            for (let offset = existing; offset < size.rows && row + offset < projection.rowCount; offset++) {
+                const below = projection.row_at(row + offset)?.identity;
+                if (below?.kind !== 'pending' || !appended_here(below.pendingRowId)) return undefined;
+            }
+        }
+        return [column, row];
+    }, [display_column_count, paste_ticket_for, projected_columns]);
     const allow_paste_for_glide = useCallback(
         (
             target: Item,
             values: readonly (readonly string[])[],
             cut_sources?: readonly PasteCutSource[],
-        ): boolean => (
-            run_with_ticket(running_paste_ticket(), () => (
-                // Without appends, a paste wider than the columns is clipped, as before.
-                (on_append_rows === undefined || allow_rectangular_paste(target, values))
-                && loaded_paste_rows(target, values, cut_sources)
-            ))
-        ),
-        [allow_rectangular_paste, loaded_paste_rows, on_append_rows, run_with_ticket, running_paste_ticket],
+            paste_id?: PasteId,
+        ): boolean => run_with_ticket(paste_ticket_for(paste_id)?.ticket, () => {
+            const running = paste_ticket_for(paste_id);
+            // A paste the grid has no ticket for: its event was not aimed at
+            // the grid (focus came in only after it), or its grid went away.
+            // Nothing guards where it would land, so it does not.
+            if (paste_id !== undefined && running === undefined) return false;
+            const destination = running?.destination;
+            if (destination !== undefined) {
+                destination.size = {
+                    rows: values.length,
+                    columns: values.reduce((widest, row) => Math.max(widest, row.length), 0),
+                };
+                // Rows it could not name at its gesture (not loaded then),
+                // named now if nothing has moved since.
+                const existing = Math.min(values.length, destination.rowCount - destination.anchorRow);
+                const unmoved = paste_topology_key_ref.current === destination.topologyKey;
+                if (unmoved) {
+                    const projection = pending_projection_ref.current;
+                    while (destination.rows.length < existing) {
+                        const identity = projection.row_at(destination.anchorRow + destination.rows.length)?.identity;
+                        if (identity === undefined) break;
+                        destination.rows.push(identity);
+                    }
+                }
+                // Still unnamed while nothing moved: a row not loaded, which
+                // the checks below refuse, saying so.
+                const now = unmoved && destination.rows.length < existing
+                    ? target
+                    : paste_target_for_glide(target, paste_id);
+                if (now === undefined || now[0] !== target[0] || now[1] !== target[1]) {
+                    host_bridge.postMessage({ type: 'showWarning', message: NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE });
+                    return false;
+                }
+            }
+            // Without appends, a paste wider than the columns is clipped, as before.
+            return (on_append_rows === undefined || allow_rectangular_paste(target, values))
+                && loaded_paste_rows(target, values, cut_sources, running);
+        }),
+        [
+            allow_rectangular_paste, loaded_paste_rows, on_append_rows, paste_target_for_glide,
+            paste_ticket_for, run_with_ticket,
+        ],
     );
 
     // Controlled keyboard nav. Tab/Shift+Tab use row-major wrapping and
@@ -14732,6 +15204,7 @@ export function GridShell({
                 // a session too: the hook is where a paste takes its ticket,
                 // when its event arrives.
                 onPasteAdmission={admit_paste}
+                onPasteTarget={paste_target_for_glide}
                 // Glide asks before it opens an editor. With no session the
                 // request is held for one; with or without, it is refused
                 // while a press of Undo or Redo is waiting.
@@ -14744,6 +15217,8 @@ export function GridShell({
                 clipboardSource={clipboard_source}
                 clipboardProjectionGeneration={mapping_generation}
                 onClipboardPasteError={(message) => {
+                    // A paste that outlived its grid: nothing shown to warn on.
+                    if (grid_unmounted_ref.current) return;
                     host_bridge.postMessage({ type: 'showWarning', message });
                 }}
                 // Do not expose Glide's drag-to-fill affordance. It is easy to

@@ -1065,20 +1065,26 @@ describe('GridShell telling App held keys have reached an editor, or will not', 
         const on_gesture_unrecorded = vi.fn();
         const edit_session = create_edit_session_store({ session_id: 'session' });
         await render_grid(base_props({ edit_session, ...app.grid_props, on_gesture_unrecorded }));
+        // Each paste's id, which Glide hands every callback it makes.
+        let paste_id: object = {};
         const paste = async (run: () => void) => {
             let finish!: () => void;
+            paste_id = {};
             await act(async () => {
-                await prop<(pasted: Promise<void>) => Promise<unknown>>('onPasteAdmission')(
+                await prop<(pasted: Promise<void>, target?: unknown, id?: object) => Promise<unknown>>('onPasteAdmission')(
                     new Promise<void>((resolve) => { finish = resolve; }),
+                    undefined,
+                    paste_id,
                 );
             });
             await act(async () => { run(); });
             finish();
             await flush();
         };
-        const edit = (data: string) => prop<(items: unknown[], source: string) => unknown>('onCellsEdited')(
+        const edit = (data: string) => prop<(items: unknown[], source: string, id?: object) => unknown>('onCellsEdited')(
             [{ location: [1, 0], value: { kind: 'text', data } }],
             'paste',
+            paste_id,
         );
 
         // Glide gave up before any edit (its rows or rectangle refused).

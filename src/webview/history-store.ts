@@ -193,8 +193,16 @@ export function create_history_store(
     const listeners = new Set<() => void>();
 
     const notify = (): void => {
-        // Copy first: a listener may unsubscribe during the walk.
-        for (const listener of [...listeners]) listener();
+        // Copy first: a listener may unsubscribe during the walk. Each is told
+        // whatever an earlier one throws (the Undo menu among them stays
+        // current); what they threw is reported afterwards, each on its own.
+        for (const listener of [...listeners]) {
+            try {
+                listener();
+            } catch (error) {
+                queueMicrotask(() => { throw error; });
+            }
+        }
     };
 
     return {

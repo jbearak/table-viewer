@@ -28,7 +28,8 @@ import { peek_history } from '../webview/history-stack-model';
 import { webview_formula_workbook } from '../webview/formula-anchor-model';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES, inserted_rows, own_pending_structural_changes, type PendingColumn, type PendingRowCell, type StructuralBasis } from '../pending-changes';
 import { plan_pending_row_history_replay } from '../webview/pending-row-history';
-import { create_pending_row_store, keep_inserted_rows_at_end } from '../webview/pending-row-store';
+import { create_pending_row_store, discard_layout_changes, keep_inserted_rows_at_end } from '../webview/pending-row-store';
+import { commit_staged_transaction } from '../webview/staged-mutation';
 import {
     LAST_COLUMN_RESIZE_GUTTER_PX,
     MAX_AUTO_FIT_COLUMN_WIDTH_PX,
@@ -11161,7 +11162,7 @@ describe('GridShell history capture', () => {
         const handler = grid_mock.props!.onCellsEdited as (
             batch: readonly Record<string, unknown>[],
             gesture: string,
-        ) => boolean | 'refused';
+        ) => boolean | 'refused' | 'stopped';
         const accepted = handler([{
             location: [0, 0],
             value: { kind: 'text', data: 'source edit' },
@@ -11174,7 +11175,9 @@ describe('GridShell history capture', () => {
             targetSourceColumn: 0,
         }], 'paste');
 
-        expect(accepted).toBe('refused');
+        // Refused, and already said why (the target is not loaded): stopped,
+        // so Glide adds no "busy" message of its own.
+        expect(accepted).toBe('stopped');
         expect(cells.snapshot()).toEqual(new Map());
         expect(pending.snapshot().appendedRows[0].cells).toEqual({});
         expect(history.snapshot().undoStack).toEqual([]);
@@ -12411,6 +12414,66 @@ describe('row Insert in the row-gutter menu', () => {
         await vi.waitFor(() => expect(caret()).toEqual([0, 2]));
     });
 
+    /** Run `body` with errors thrown in microtasks collected instead of raised. */
+    const collect_microtask_errors = async (body: () => Promise<void>, until: () => boolean) => {
+        const reported: unknown[] = [];
+        const real_queue = globalThis.queueMicrotask;
+        const queue = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation((callback) => {
+            real_queue(() => {
+                try {
+                    callback();
+                } catch (error) {
+                    reported.push(error);
+                }
+            });
+        });
+        try {
+            await body();
+            await vi.waitUntil(until);
+        } finally {
+            queue.mockRestore();
+        }
+        return reported;
+    };
+    it('keeps an inserted row as one undoable step when App settling it throws, and reports the error', async () => {
+        const pending = create_pending_row_store({ session_id: 'session' });
+        const history = create_history_store();
+        const failure = new Error('settle failed');
+        const settled: boolean[] = [];
+        await render_grid(structure_props({
+            edit_session: create_edit_session_store({ session_id: 'session' }),
+            pending_row_store: pending,
+            history_store: history,
+            on_insert_rows: vi.fn(async () => ({
+                rowIds: ['ins-a'],
+                formatTemplate: template,
+                structuralBasis: basis,
+                appendBasis: append_basis,
+                settle: (accepted: boolean) => {
+                    settled.push(accepted);
+                    if (accepted) throw failure;
+                },
+            })),
+        }));
+        const before = pending.snapshot();
+        await open_row_menu(1);
+        const reported = await collect_microtask_errors(
+            async () => { await act(async () => menu_item('Insert row below')!.click()); },
+            () => settled.length > 0,
+        );
+        await vi.waitFor(() => expect(reported).toEqual([failure]));
+        expect(settled).toEqual([true]);
+        // Kept, with its one Undo entry.
+        expect(inserted_rows(pending.snapshot()).map((row) => row.id)).toEqual(['ins-a']);
+        expect(history.snapshot().undoStack).toHaveLength(1);
+        expect(history.snapshot().undoStack[0]!.action.label).toBe('Insert row');
+        // That one Undo takes the row back out, to the layout before it.
+        const undo = plan_pending_row_history_replay(history.snapshot().undoStack[0]!.action, 'undo', () => pending.snapshot());
+        if (undo.kind !== 'plan') throw new Error(`no undo: ${undo.kind}`);
+        expect(inserted_rows(undo.plans[0]!.next)).toEqual([]);
+        expect(undo.plans[0]!.next.rowLayout).toEqual(before.rowLayout);
+    });
+
     it('records and undoes a cell edit in an inserted row', async () => {
         const pending = create_pending_row_store({ session_id: 'session' });
         const history = create_history_store();
@@ -12599,6 +12662,82 @@ describe('row Insert in the row-gutter menu', () => {
         await act(async () => { pending.apply_structure('session', kept.outcome); });
         expect(pending.snapshot().appendedRows.map((row) => row.id)).toEqual(['ins-a']);
         expect(topology_key()).not.toBe(restored);
+    });
+
+    it('stops a paste whose new rows wait while App discards the layout, leaving the discard one clean Undo step', async () => {
+        const append_basis_for_band = { sourceRowCount: 4, columnCount: 3, schemaFingerprint: 'sha256:x' };
+        let answer!: (admission: AppendRowsAdmission) => void;
+        const on_append_rows = vi.fn(() => new Promise<AppendRowsAdmission>((resolve) => { answer = resolve; }));
+        const { pending, history, GridShell } = await insert_after_first({ on_append_rows });
+        const initial = structure_props({
+            edit_session: grid_mock.props!.edit_session as never,
+            pending_row_store: pending,
+            history_store: history,
+            on_append_rows,
+        });
+        const rerender = (next: Partial<GridShellProps>) => act(async () => {
+            root!.render(React.createElement(GridShell, { ...initial, ...next }));
+        });
+        expect(inserted_rows(pending.snapshot()).map((row) => row.id)).toEqual(['ins-a']);
+
+        // A paste's new row is in, and it waits for App's answer to its request.
+        const admit_for_paste = grid_mock.props!.onPasteRowsNeeded as (
+            count: number,
+            topology_key: unknown,
+        ) => Promise<false | { readonly topologyKey: unknown; readonly rollback: () => void }>;
+        const expected = topology_key();
+        let admission: false | { readonly topologyKey: unknown; readonly rollback: () => void } | undefined;
+        void admit_for_paste(1, expected).then((result) => { admission = result; });
+        await vi.waitUntil(() => on_append_rows.mock.calls.length === 1);
+        await rerender({ append_in_flight: true });
+        await act(async () => {
+            answer({ rowIds: ['paste-row'], formatTemplate: template, appendBasis: append_basis_for_band, settle: () => {} });
+        });
+        await vi.waitUntil(() => pending.snapshot().appendedRows.some((row) => row.id === 'paste-row'));
+        await act(async () => {});
+
+        // App's "Discard row and column changes", as App makes it, meanwhile.
+        const before = pending.snapshot();
+        const discarded = discard_layout_changes(before, {
+            worksheet: { sheetIndex: 0 },
+            bodyStart: 0,
+            sourceRowCount: 4,
+            sourceColumnCount: 3,
+            bodyViewTransformed: false,
+        });
+        if (!discarded.ok) throw new Error(discarded.refusal.message);
+        await act(async () => {
+            commit_staged_transaction([
+                history.stage_record({
+                    label: 'Discard row and column changes on Sheet1',
+                    changes: [discarded.outcome.change, ...(discarded.outcome.additionalChanges ?? [])],
+                }),
+                pending.stage_replace('session', before, discarded.outcome.next)!,
+            ]);
+        });
+        expect(inserted_rows(pending.snapshot())).toEqual([]);
+
+        // App answers; the admission is handed back, but the layout it was
+        // for is gone: Glide stops the paste there and rolls its row back.
+        await rerender({ append_in_flight: false });
+        await vi.waitFor(async () => {
+            await act(async () => {});
+            expect(admission).toBeDefined();
+        });
+        if (admission === false || admission === undefined) throw new Error('no admission');
+        expect(topology_key()).not.toBe(expected);
+        expect(topology_key()).not.toBe(admission.topologyKey);
+        await act(async () => { (admission as { readonly rollback: () => void }).rollback(); });
+        expect(pending.snapshot().appendedRows.map((row) => row.id)).not.toContain('paste-row');
+
+        // The discard is one Undo step that still replays: it brings the
+        // inserted row back and no row of the stopped paste.
+        const undo = plan_pending_row_history_replay(
+            history.snapshot().undoStack.at(-1)!.action, 'undo', () => pending.snapshot());
+        if (undo.kind !== 'plan') throw new Error(`no undo: ${undo.kind}`);
+        expect(inserted_rows(undo.plans[0]!.next).map((row) => row.id)).toEqual(['ins-a']);
+        // (Inserted rows are kept among the Pending Rows too.)
+        expect(undo.plans[0]!.next.appendedRows.map((row) => row.id)).toEqual(['ins-a']);
     });
 
     it('appends after rows "Keep new rows at the end" placed above the edit clock', async () => {
@@ -13698,6 +13837,104 @@ describe('columns: Insert, Delete, Restore, Move, rename, Pending Column cells, 
         ).toEqual([1, 0]));
     });
 
+    it('keeps an inserted column as one undoable step when App settling it throws, and reports the error', async () => {
+        const failure = new Error('settle failed');
+        const settled: boolean[] = [];
+        const { pending, history } = await render_columns({
+            on_insert_columns: vi.fn(async () => ({
+                columnIds: ['c1'],
+                structuralBasis: basis,
+                settle: (accepted: boolean) => {
+                    settled.push(accepted);
+                    if (accepted) throw failure;
+                },
+            })) as never,
+        });
+        const before = pending.snapshot();
+        const reported = await (async () => {
+            const collected: unknown[] = [];
+            const real_queue = globalThis.queueMicrotask;
+            const queue = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation((callback) => {
+                real_queue(() => {
+                    try {
+                        callback();
+                    } catch (error) {
+                        collected.push(error);
+                    }
+                });
+            });
+            try {
+                await insert_right_of_first();
+                await vi.waitUntil(() => settled.length > 0 && collected.length > 0);
+            } finally {
+                queue.mockRestore();
+            }
+            return collected;
+        })();
+
+        await vi.waitFor(() => expect(reported).toEqual([failure]));
+        expect(settled).toEqual([true]);
+        expect(pending.snapshot().pendingColumns?.map((column) => column.id)).toEqual(['c1']);
+        expect(history.snapshot().undoStack).toHaveLength(1);
+        expect(last_action(history).label).toBe('Insert column');
+        // That one Undo takes the column back out.
+        const undo = plan_pending_row_history_replay(last_action(history), 'undo', () => pending.snapshot());
+        if (undo.kind !== 'plan') throw new Error(`no undo: ${undo.kind}`);
+        expect(undo.plans[0]!.next.pendingColumns ?? []).toEqual(before.pendingColumns ?? []);
+        expect(undo.plans[0]!.next.columnLayout).toEqual(before.columnLayout);
+    });
+
+    it('undoes a Pending Column delete made while a paste waits with new rows, once the paste rolls them back', async () => {
+        const on_append_rows = vi.fn(async (count: number): Promise<AppendRowsAdmission> => ({
+            rowIds: Array.from({ length: count }, (_, index) => `paste-row-${index}`),
+            formatTemplate: { id: 'plain', format: { kind: 'none' } },
+            appendBasis: {
+                sourceRowCount: 2,
+                provisionalStartRow: 2,
+                columnCount: 3,
+                schemaFingerprint: 'schema',
+            },
+            settle: vi.fn(),
+        }));
+        const { pending, history } = await render_columns({ on_append_rows });
+        await insert_right_of_first();
+        expect(pending.snapshot().pendingColumns?.map((column) => column.id)).toEqual(['c1']);
+        const before_paste = pending.snapshot();
+
+        // A paste's two new rows are in, and it waits to write.
+        const admit_for_paste = grid_mock.props!.onPasteRowsNeeded as (
+            count: number,
+            topology_key: unknown,
+        ) => Promise<false | { readonly rollback: () => void }>;
+        let admission: false | { readonly rollback: () => void } | undefined;
+        // Outside act: the admission waits for the grid to render its rows.
+        void admit_for_paste(2, grid_mock.props!.pasteTopologyKey).then((result) => { admission = result; });
+        await vi.waitFor(async () => {
+            await act(async () => {});
+            expect(admission).toBeDefined();
+        });
+        expect(admission).not.toBe(false);
+        expect(pending.snapshot().appendedRows.map((row) => row.id)).toEqual(['paste-row-0', 'paste-row-1']);
+
+        // The column is deleted meanwhile: taken, as it names none of the
+        // paste's rows (they are blank until the paste writes).
+        await open_header_menu(1);
+        await act(async () => menu_item('Delete column')!.click());
+        expect(pending.snapshot().pendingColumns ?? []).toEqual([]);
+        expect(last_action(history).label).toBe('Delete column');
+
+        // The paste stops on the change and rolls its rows back, as Glide does.
+        await act(async () => { (admission as { readonly rollback: () => void }).rollback(); });
+        expect(pending.snapshot().appendedRows).toEqual([]);
+
+        // The delete's Undo restores the column, and only the column.
+        const undo = plan_pending_row_history_replay(last_action(history), 'undo', () => pending.snapshot());
+        if (undo.kind !== 'plan') throw new Error(`no undo: ${undo.kind}`);
+        expect(undo.plans[0]!.next.pendingColumns?.map((column) => column.id)).toEqual(['c1']);
+        expect(undo.plans[0]!.next.appendedRows).toEqual([]);
+        expect(undo.plans[0]!.next.columnLayout).toEqual(before_paste.columnLayout);
+    });
+
     it('cancels an insert whose anchor was deleted while the host answered', async () => {
         let release!: () => void;
         const { pending, settle } = await render_columns({
@@ -14313,7 +14550,8 @@ describe('columns: Insert, Delete, Restore, Move, rename, Pending Column cells, 
                     { location: [1, 0], value: { kind: 'text', data: 'new' } },
                 ], 'paste');
             });
-            expect(result).toBe('refused');
+            // Said why itself, so Glide adds nothing.
+            expect(result).toBe('stopped');
         } finally {
             grid_mock.unloaded_source_rows.clear();
         }
