@@ -96,6 +96,7 @@ import {
 import {
     remove_hyperlink_relationships,
     replay_worksheet_links,
+    shown_link_labels,
     type XlsxHyperlinkEdit,
 } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
@@ -2281,13 +2282,21 @@ export function write_xlsx_workbook_cell_edits(
             }
             // A cut carries the stored value, which a rewrite from the grid's
             // text would lose: a string's runs and phonetic reading, a picture
-            // placed in the cell (`vm`), cell metadata (`cm`). Only while the
-            // moved text is still what that cell shows: an edit made after the
-            // cut (`content: null`), or a source changed since, is written as
-            // its text.
+            // placed in the cell (`vm`), cell metadata (`cm`), and the type and
+            // exact value of a number, date or boolean, which the clipboard
+            // text would be read back as typed input (1/3 as the text
+            // "0.3333333333333333", serial 60 as the 59 its date reads as).
+            // Only while the moved text is still what that cell shows: an edit
+            // made after the cut (`content: null`), or a source changed since,
+            // is written as its text.
             const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
             const carried: Array<{ edit: XlsxCellEdit; source: WorksheetCellValueSource }> = [];
+            // Moves of a cell with no `<c>`, whose one-cell link's display is
+            // the text the grid showed: written as that text, as Excel holds
+            // it, not as the number `1e3` reads as.
+            const labelled = new Set<string>();
+            let labels: Map<string, string | null> | undefined;
             const legacy_formatted = (worksheet?.edits ?? []).filter((edit) =>
                 edit.movedFrom !== undefined && edit.movedFrom.content === undefined && edit.runs !== undefined);
             const destinations = legacy_formatted.length === 0
@@ -2310,21 +2319,32 @@ export function write_xlsx_workbook_cell_edits(
                     )) continue;
                 }
                 const source = stored.get(`${from.row}:${from.col}`);
-                if (source === undefined) continue;
+                if (source === undefined) {
+                    if (edit.movedFrom?.content == null || edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
+                    const part = parts[sheet_index];
+                    labels ??= shown_link_labels(
+                        worksheet_scan_input(content),
+                        part === undefined ? null : read_rels_text(`/${rels_path_for_part(part.path)}`),
+                    );
+                    const label = labels.get(`${from.row}:${from.col}`);
+                    if (label != null && lines(label) === lines(edit.value)) labelled.add(`${edit.row}:${edit.col}`);
+                    continue;
+                }
                 // A formula moves through the formula path: its text is
                 // retargeted and Excel recalculates its result, picture included.
                 if (source.formula) continue;
                 const metadata = source.vm !== null || source.cm !== null || source.ph !== null;
-                // Numbers, dates and booleans keep the writer's own reading:
-                // the destination's style decides how they show. A Header Row
-                // name is written as the name the rename checks used.
-                if (!metadata && source.type !== 's' && source.type !== 'inlineStr') continue;
-                // The grid planned a formula's calculation before Save.
+                const string = source.type === 's' || source.type === 'inlineStr';
+                // A number, date or boolean with no value (a styled blank
+                // cell) moves nothing. The destination's style decides how
+                // what does move shows.
+                if (!metadata && !string && (source.value_text ?? '').trim() === '') continue;
+                // A Header Row name is written as the name the rename checks
+                // used. The grid planned a formula's calculation before Save.
                 if (edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
                 const text = shown(source);
                 if (text === null) continue;
-                const string = source.type === 's' || source.type === 'inlineStr';
-                // A number, date or error with metadata reads in the grid as its
+                // A number, date, boolean or error reads in the grid as its
                 // format shows it, not as the stored `<v>`: with the cut's own
                 // record, the record is enough. A move recorded before the
                 // record existed must still match, as a number when it is one.
@@ -2361,13 +2381,16 @@ export function write_xlsx_workbook_cell_edits(
                     inner: source.inner,
                 });
             }
-            if (carried_by_cell.size > 0) {
+            if (carried_by_cell.size > 0 || labelled.size > 0) {
                 active = active.map((entry) => entry.sheetIndex !== sheet_index ? entry : {
                     ...entry,
                     edits: entry.edits.map((edit) => {
-                        const carried = carried_by_cell.get(`${edit.row}:${edit.col}`);
-                        // Carried content is the stored value: never a formula, date or number.
-                        return carried === undefined ? edit : { ...edit, carried, force_text: true, runs: undefined };
+                        const key = `${edit.row}:${edit.col}`;
+                        const carried = carried_by_cell.get(key);
+                        // Carried content is the stored value, written as it
+                        // is: never read as a formula, or as typed input.
+                        if (carried !== undefined) return { ...edit, carried, force_text: true, runs: undefined };
+                        return labelled.has(key) ? { ...edit, force_text: true, runs: undefined } : edit;
                     }),
                 });
             }

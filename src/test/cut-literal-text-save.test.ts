@@ -18,6 +18,7 @@ import { build_source_from_buffer } from '../data-source/from-buffer';
 import { create_edit_session_store, type EditSessionStore } from '../webview/edit-session-store';
 import { create_pending_row_store, type PendingRowStore } from '../webview/pending-row-store';
 import { collect_save_payload } from '../webview/csv-save-model';
+import { copied_cell_text } from '../webview/grid-copy-model';
 import { parse_xlsx } from '../parse-xlsx';
 import { csv_table_profile, simulate_process_restart_for_tests } from '../viewer-controller';
 import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
@@ -503,4 +504,107 @@ it('keeps a blank-to-blank move in the saved rectangle of rules', async () => {
     expect(xml).toContain('<conditionalFormatting sqref="B7:D9">');
     expect(xml).toContain('<formula>B7="red"</formula>');
     expect(xml).toContain('<dataValidation sqref="B7:D9"');
+});
+
+// openpyxl wrote each case's source in column B and gave column C (blank)
+// the destination's number format: see fixtures/move-stored-type/generate.py.
+// Rows 15-17 have no B cell; a one-cell link supplies the label.
+const MOVED_TYPES = 'src/test/fixtures/move-stored-type/moved-types.xlsx';
+const MOVED_ISO = 'src/test/fixtures/move-stored-type/moved-iso.xlsx';
+
+/** The `t` (`n` when absent), `s` and `<v>` of a saved cell, or null where it has no `<c>`. */
+function stored(bytes: Uint8Array, ref: string): { t: string | null; s: string | null; v: string | null } | null {
+    const xml = cell_xml(bytes, ref);
+    if (xml === undefined) return null;
+    const open = /^<c\b[^>]*>/.exec(xml)![0];
+    return {
+        t: / t="([^"]*)"/.exec(open)?.[1] ?? 'n',
+        s: / s="([^"]*)"/.exec(open)?.[1] ?? null,
+        v: /<v>([^<]*)<\/v>/.exec(xml)?.[1] ?? null,
+    };
+}
+
+/** Open `path`, show its first `rows` rows, and hand back the viewer and store. */
+async function open_moves(path: string, rows: number) {
+    const bytes = new Uint8Array(readFileSync(path));
+    const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+    const source = await build_source_from_buffer(bytes, 'moves.xlsx');
+    const loaded = source.read_rows(0, 0, rows).rows;
+    const store = create_edit_session_store({ session_id: SESSION });
+    await render_grid(loaded, 3, { edit_session: store });
+    return { bytes, viewer, store, loaded };
+}
+
+async function save_store(viewer: Awaited<ReturnType<typeof open_xlsx>>, store: EditSessionStore) {
+    const payload = collect_save_payload(store.snapshot());
+    if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+    expect(await viewer.save([{ sheetIndex: 0, cells: payload.dirtyEdits as never }]))
+        .toMatchObject({ success: true });
+}
+
+/** The text Copy puts on the clipboard for a loaded cell, Formatting off. */
+function copy_text(loaded: RowWindow['rows'], row: number, col: number): string {
+    return copied_cell_text(loaded[row][col] as never, false);
+}
+
+describe('a cut keeps the stored type and value of what it moves', () => {
+    // [row, case]: a number, boolean or date moves as the file stores it, in
+    // the destination's own style, whatever the clipboard text reads as.
+    it.each([
+        [1, 'a percentage'],
+        [2, 'sixteen digits'],
+        [3, 'a decimal past fifteen digits'],
+        [4, 'TRUE'],
+        [5, 'FALSE'],
+        [6, 'a date into a General cell'],
+        [7, 'serial 60, Excel\'s 1900-02-29'],
+        [8, 'a date with sub-millisecond time'],
+        [9, 'a number into a text-format cell'],
+        // Already kept as the number before: the clipboard text reads as it.
+        [14, 'a plain number'],
+    ])('row %i: %s', async (row, _case) => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 17);
+        await cut_cell([1, row - 1], [2, row - 1], copy_text(loaded, row - 1, 1));
+        await save_store(viewer, store);
+        const before = stored(bytes, `B${row}`)!;
+        const destination = stored(bytes, `C${row}`);
+        expect(stored(viewer.file.bytes, `C${row}`)).toEqual({ t: before.t, s: destination?.s ?? null, v: before.v });
+        expect(stored(viewer.file.bytes, `B${row}`)?.v ?? null).toBeNull();
+    });
+
+    it('moves a stored ISO date as the date it is', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_ISO, 1);
+        await cut_cell([1, 0], [2, 0], copy_text(loaded, 0, 1));
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C1')).toEqual({ t: 'd', s: null, v: stored(bytes, 'B1')!.v });
+    });
+
+    it('moves nothing from a styled cell with no value', async () => {
+        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17);
+        expect(copy_text(loaded, 12, 1)).toBe('');
+        await cut_cell([1, 12], [2, 12], '');
+        const payload = collect_save_payload(store.snapshot());
+        if (payload.status === 'ready' && Object.keys(payload.dirtyEdits).length > 0) {
+            await save_store(viewer, store);
+        }
+        expect(stored(viewer.file.bytes, 'C13')?.v ?? null).toBeNull();
+    });
+
+    // A link with no cell of its own shows its display text, which a cut
+    // moves as that text with the link, not as the number it reads as.
+    it.each([[15, 'B15', '1e3'], [16, 'B16:B16', '1e3'], [17, 'B17', '123']])(
+        'row %i: the label of a one-cell link %s',
+        async (row, _ref, label) => {
+            const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17);
+            expect(copy_text(loaded, row - 1, 1)).toBe(label);
+            await cut_cell([1, row - 1], [2, row - 1], label);
+            await save_store(viewer, store);
+            const saved = stored(viewer.file.bytes, `C${row}`);
+            expect(saved?.t).toBe('inlineStr');
+            await expect_saved_text(viewer.file.bytes, `C${row}`, row - 1, 2, label);
+            const reopened = (await parse_xlsx(viewer.file.bytes)).data.sheets[0].rows[row - 1];
+            expect(reopened[2]?.hyperlink).toMatchObject({ location: 'Data!A1' });
+            expect(reopened[1]?.hyperlink).toBeUndefined();
+        },
+    );
 });

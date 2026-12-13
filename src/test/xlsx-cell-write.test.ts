@@ -2782,6 +2782,58 @@ describe('write_xlsx_cell_edits', () => {
         expect(saved({ row: 1, col: 1, content: null }, '1.50')).not.toContain('vm=');
     });
 
+    it('moves a number, boolean or date as the file stores it, in the destination style', () => {
+        // D2 is the serial 45306 under a date style; C2 is TRUE. E5 has no cell.
+        const sheet = (edits: XlsxCellEdit[]): string => part(
+            write_xlsx_workbook_cell_edits(patched_basic([]), [{ sheetIndex: 0, edits }]),
+            '/xl/worksheets/sheet1.xml',
+        )!.toString('utf8');
+        const moved = (col: number, value: string, content: boolean | null = true): XlsxCellEdit[] => [
+            { row: 1, col, value: '' },
+            { row: 4, col: 4, value, movedFrom: {
+                row: 1, col, ...(content === null ? { content: null } : content ? { content: { row: 1, col } } : {}),
+            } },
+        ];
+        const e5 = (xml: string): string => /<c r="E5"[^>]*?(?:\/>|>.*?<\/c>)/.exec(xml)?.[0] ?? '';
+        // The clipboard's ISO text would read as text in E5's General style.
+        expect(e5(sheet(moved(3, '2024-01-15T00:00:00.000Z')))).toBe('<c r="E5"><v>45306</v></c>');
+        expect(e5(sheet(moved(2, 'true')))).toBe('<c r="E5" t="b"><v>1</v></c>');
+        // Written over after the cut: the text, read as typed input.
+        expect(e5(sheet(moved(3, '2024-01-15T00:00:00.000Z', null)))).not.toContain('45306');
+        // A move from a draft saved before the record existed carries the
+        // number only while its text still reads as it.
+        expect(e5(sheet(moved(1, '30', false)))).toBe('<c r="E5"><v>30</v></c>');
+        expect(e5(sheet(moved(3, '2024-01-15T00:00:00.000Z', false)))).not.toContain('45306');
+        // A styled cell with no value moves nothing.
+        const blank = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" s="1"/>']]);
+        expect(e5(part(write_xlsx_workbook_cell_edits(blank, [{ sheetIndex: 0, edits: moved(1, '') }]),
+            '/xl/worksheets/sheet1.xml')!.toString('utf8'))).not.toContain('<v>');
+    });
+
+    it('moves a link label as the text it shows', () => {
+        // F2 has no cell: the first one-cell link the reader accepts there
+        // gives its text. `B4:B4`-style refs count; a later link does not.
+        const linked = patched_basic([['/xl/worksheets/sheet1.xml', '<pageMargins',
+            '<hyperlinks><hyperlink ref="F2:F2" location="People!A1" display="1e3"/>'
+            + '<hyperlink ref="F2" location="People!A1" display="2e3"/>'
+            + '<hyperlink ref="G2" location="People!A1"/></hyperlinks><pageMargins']]);
+        const e5 = (col: number, value: string, content: boolean | null = true): string => {
+            const xml = part(write_xlsx_workbook_cell_edits(linked, [{ sheetIndex: 0, edits: [{
+                row: 4, col: 4, value, movedFrom: {
+                    row: 1, col, ...(content === null ? { content: null } : content ? { content: { row: 1, col } } : {}),
+                },
+            }] }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+            return /<c r="E5"[^>]*?(?:\/>|>.*?<\/c>)/.exec(xml)?.[0] ?? '';
+        };
+        expect(e5(5, '1e3')).toBe('<c r="E5" t="inlineStr"><is><t xml:space="preserve">1e3</t></is></c>');
+        // Not the label it showed, or written over since: read as typed input.
+        expect(e5(5, '2e3')).toBe('<c r="E5"><v>2e3</v></c>');
+        expect(e5(5, '1e3', null)).toBe('<c r="E5"><v>1e3</v></c>');
+        expect(e5(5, '1e3', false)).toBe('<c r="E5"><v>1e3</v></c>');
+        // A link with no display gives no label.
+        expect(e5(6, '7')).toBe('<c r="E5"><v>7</v></c>');
+    });
+
     it('moves formatted text and phonetic readings with a cut', () => {
         // A2 is shared string 4 ("Alice"); A3 becomes an inline string with a reading.
         const formatted = patched_basic([
@@ -2847,7 +2899,7 @@ describe('write_xlsx_cell_edits', () => {
         ]);
         expect(cell(block, 'A3')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
         expect(cell(block, 'A4')).toContain('<rPh sb="0" eb="3"><t>ボブ</t></rPh>');
-        // Numbers keep the writer's own reading of the text.
+        // A number moves as the file stores it.
         expect(cell(sheet([
             { row: 1, col: 1, value: '' },
             { row: 5, col: 4, value: '30', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },

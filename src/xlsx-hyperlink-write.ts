@@ -632,6 +632,27 @@ function shown_displays(
 }
 
 /**
+ * The text each cell's link gives it, keyed `row:col`, as the reader shows it
+ * where the sheet has no `<c>` there: the `display` of the first link it
+ * accepts at that one cell (`B4` or `B4:B4`), null when that one has none.
+ */
+export function shown_link_labels(
+    source: Uint8Array | string,
+    rels_xml: string | null,
+): Map<string, string | null> {
+    const rels = rels_xml === null ? new Map<string, OoxmlRelationship>() : parse_relationships(rels_xml);
+    const labels = new Map<string, string | null>();
+    for (const link of scan_worksheet_hyperlinks(source)) {
+        const area = parse_link_ref(link.ref);
+        if (area === null || area.firstRow !== area.lastRow || area.firstColumn !== area.lastColumn) continue;
+        const key = `${area.firstRow}:${area.firstColumn}`;
+        if (labels.has(key) || scanned_link_target(link, rels) === null) continue;
+        labels.set(key, link.display === null || link.display === '' ? null : link.display);
+    }
+    return labels;
+}
+
+/**
  * The ref an edit names a scanned link by. The reader shows a one-cell
  * rectangle (`B4:B4`, `B04`) as cell `B4`'s own link, so an edit there
  * replaces or clears it rather than adding a second link beside it.
