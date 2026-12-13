@@ -99,6 +99,7 @@ import {
     type PendingAppendBasis,
     type PendingStructuralChanges,
     type PendingStructuralConflict,
+    type PendingTailRemoval,
     pending_rows,
     appended_rows,
     pending_changes_carry_layout,
@@ -9525,16 +9526,28 @@ export function App(): React.JSX.Element {
                             );
                             return;
                         }
-                        const suffix_is_safe = planned.plans.every((plan) => {
+                        const ends_worksheet = (
+                            plan: PendingRowHistoryPlan,
+                            removals: readonly PendingTailRemoval[],
+                        ): boolean => {
                             const sheet_index = worksheet_target_index(sheets, plan.worksheet);
                             if (sheet_index === undefined) return false;
                             const source_row_count = sheets[sheet_index]?.sourceRowCount;
                             if (source_row_count === undefined) return false;
-                            return plan.next.tailRemovals.every(
-                                (removal, index, removals) => removal.sourceRow
+                            return removals.every(
+                                (removal, index) => removal.sourceRow
                                     === source_row_count - removals.length + index,
                             );
-                        });
+                        };
+                        const suffix_is_safe = planned.plans.every(
+                            (plan) => ends_worksheet(plan, plan.next.tailRemovals),
+                        );
+                        // Removals earlier Undos staged that no longer end the
+                        // worksheet are theirs, not this step's: Save's conflict
+                        // notice offers to cancel them.
+                        const staged_is_safe = planned.plans.every(
+                            (plan) => ends_worksheet(plan, plan.expected.tailRemovals),
+                        );
                         // The saved rows this step would remove, beyond those
                         // earlier Undos already staged.
                         const added_ids = new Set(planned.plans.flatMap((plan) => {
@@ -9566,9 +9579,9 @@ export function App(): React.JSX.Element {
                         if (!suffix_is_safe) {
                             // Rows another program added or removed: the saved
                             // rows are no longer the worksheet's last.
-                            skip_unremovable_rows(
-                                "Can't undo appended rows because the worksheet changed after they were saved.",
-                            );
+                            const said = "Can't undo appended rows because the worksheet changed after they were saved.";
+                            if (staged_is_safe) skip_unremovable_rows(said);
+                            else refuse_history_press(said);
                             return;
                         }
                         const removals_to_validate = planned.plans.flatMap((plan) => {
