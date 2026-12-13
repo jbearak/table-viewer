@@ -903,6 +903,11 @@ export function create_edit_session_store(
             if (!owns(session_id)) return;
             const next = normalize(entries, false);
             if (!next) return;
+            // Not a way around the sentinel (never added to a base_pending entry).
+            for (const [key, entry] of next.entries) {
+                const kept = keeping_distrust(key, entry);
+                if (kept !== entry) next.entries.set(key, kept);
+            }
             reset_entry_orders(next.entries);
             forget_present(next.entries);
             set_entries(next.entries, next.pending_base);

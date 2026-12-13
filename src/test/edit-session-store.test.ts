@@ -1320,6 +1320,10 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.known_file_side('3:0')).toEqual({ unknown: true });
         store.commit('s', '4:0', { value: 'z', base: 'y' });
         expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
+        // A whole map put back (replace) is no way around it.
+        store.replace('s', { '3:0': { value: '92', base: '42', baseKind: 'n' }, '4:0': { value: 'z', base: 'y' } });
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
     });
 
     it('settles only on the host\'s read of the file side with its kind', () => {
