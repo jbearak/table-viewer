@@ -14169,3 +14169,52 @@ describe('GridShell merge anchors above the view', () => {
         expect(intervals.slice(1)).toHaveLength(columns);
     });
 });
+
+describe('GridShell rows that never loaded', () => {
+    it('offers no editor, cut or edit on a source row a pending row layout places but the grid never got', async () => {
+        const resident = (raw: string) => [
+            { raw, formatted: raw, bold: false, italic: false },
+            { raw: 'b', formatted: 'b', bold: false, italic: false },
+            { raw: 'c', formatted: 'c', bold: false, italic: false },
+        ];
+        // Source row 1 is withheld: its one-row page came back empty.
+        grid_mock.get_row.mockImplementation(((row: number) => row === 1 ? undefined : resident(`row ${row}`)) as never);
+        grid_mock.source_row_for_display = (row) => row === 1 ? undefined : row;
+        const pending = create_pending_row_store({ session_id: 'withheld' });
+        expect(pending.install({ session_id: 'withheld' }, {
+            ...EMPTY_PENDING_STRUCTURAL_CHANGES,
+            formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+            appendedRows: [{ id: 'new', origin: 'insert', cells: { 0: { value: 'inserted' } }, formatTemplateId: 'plain', createdOrder: 1 }],
+            rowLayout: { runs: [{ kind: 'pending', ids: ['new'] }, { kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        })).toBe(true);
+        const edits = create_edit_session_store({ session_id: 'withheld' });
+        await render_grid(props({
+            sheet_meta: { ...props().sheet_meta, rowCount: 3, sourceRowCount: 3 },
+            row_count: 4,
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            edit_session_id: 'withheld',
+            edit_session: edits,
+            pending_row_store: pending,
+            history_store: create_history_store(),
+        }));
+        const painted = (row: number) => (grid_mock.props!.getCellContent as (cell: [number, number]) => {
+            allowOverlay: boolean; clipboardData?: unknown;
+        })([0, row]);
+        // Display row 3 is resident: editable, with its source for a cut.
+        expect(painted(3)).toMatchObject({ allowOverlay: true, clipboardData: { rowIdentity: { kind: 'source' } } });
+        // Display row 2 reads the row the grid never got.
+        expect(painted(2).allowOverlay).toBe(false);
+        expect(painted(2).clipboardData).toBeUndefined();
+        const on_cells_edited = grid_mock.props!.onCellsEdited as (
+            items: readonly { location: [number, number]; value: { kind: string; data: string } }[],
+            source: string,
+        ) => unknown;
+        await act(async () => {
+            on_cells_edited([{ location: [0, 2], value: { kind: 'text', data: 'changed' } }], 'paste');
+            on_cells_edited([{ location: [0, 2], value: { kind: 'text', data: 'changed' } }], 'edit');
+        });
+        expect(edits.snapshot().size).toBe(0);
+    });
+});

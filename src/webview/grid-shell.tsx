@@ -7860,16 +7860,20 @@ export function GridShell({
      */
     const commit_source_row = useCallback((row: number): number | undefined => {
         const projected = pending_projection.row_at(row);
+        // A pending row layout names a source row whose cells may never have
+        // reached the grid (withheld for its weight); an edit needs them, as
+        // in the natural order, where an unloaded row resolves to nothing.
         const resident = projected?.kind === 'source'
-            ? projected.identity?.sourceRow
-                ?? get_source_row(projected.sourceDisplayRow)
+            ? get_row(projected.sourceDisplayRow) === undefined
+                ? undefined
+                : projected.identity?.sourceRow ?? get_source_row(projected.sourceDisplayRow)
             : get_source_row(row);
         if (resident !== undefined) return resident;
         const captured = open_overlay_row_ref.current;
         return captured !== null && captured.display_cell[1] === row
             ? captured.source_row
             : undefined;
-    }, [get_source_row, pending_projection]);
+    }, [get_row, get_source_row, pending_projection]);
 
     // The session ending (or a save taking the grid read-only) makes provide_editor
     // stop supplying an editor, which unmounts it and runs the cleanup below — but
@@ -9653,7 +9657,10 @@ export function GridShell({
             // edited; it shows `??` with the reason instead.
             const formula_unrenderable = source_row !== undefined
                 && unrenderable_formula_for_cell(loaded_cell, dirty) !== undefined;
-            const editable = cells_accept_edits && source_row !== undefined
+            // A row the grid never got (still loading, or withheld for its
+            // weight) is not editable: a pending row layout knows its source
+            // row without its cells, as the natural order does not.
+            const editable = cells_accept_edits && source_row !== undefined && loaded_row !== undefined
                 && !pending_removal && !layout_removal && !formula_unrenderable;
             const value_overlay = source_row === undefined || key === undefined
                 ? undefined
@@ -9789,7 +9796,8 @@ export function GridShell({
                 link_modifier_held,
                 diff_colors,
             );
-            if (source_row === undefined) return grid_cell;
+            // No cut or copy provenance for cells the grid does not hold.
+            if (source_row === undefined || loaded_row === undefined) return grid_cell;
             const dirty_formula_source = edit_syntax === 'markdown'
                 && dirty !== undefined
                 && xlsx_edit_writes_formula(dirty.value, dirty.valueRuns?.runs)
