@@ -2,8 +2,8 @@
 // ranges kept beside it in `rangeStack`) copy as Excel does, or copy nothing
 // and say so. They never copy one range alone.
 import * as React from "react";
-import { cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     CompactSelection,
     DataEditor,
@@ -180,4 +180,81 @@ it("native copy of ranges that leave a hole in the grid copies nothing and says 
     const { written } = grid.clipboard("copy");
     expect([...written]).toEqual([]);
     expect(grid.onMultipleSelectionsRefused).toHaveBeenCalledWith("copy");
+});
+
+describe("pasting a joined copy back", () => {
+    // Six columns by four rows; each cell reads "column,row".
+    function pasteHarness(current: NonNullable<GridSelection["current"]>) {
+        const onCellsEdited = vi.fn();
+        const select: { to?: (selection: GridSelection) => void } = {};
+        function Harness() {
+            const [selection, setSelection] = React.useState<GridSelection>({
+                current,
+                rows: CompactSelection.empty(),
+                columns: CompactSelection.empty(),
+            });
+            select.to = setSelection;
+            return React.createElement(DataEditor, {
+                columns: Array.from({ length: 6 }, (_, index) => ({ title: `C${index}`, width: 100 })),
+                rows: 4,
+                getCellsForSelection: true,
+                getCellContent: ([column, row]) => ({
+                    kind: GridCellKind.Text,
+                    data: `${column},${row}`,
+                    displayData: `${column},${row}`,
+                    allowOverlay: true,
+                }),
+                gridSelection: selection,
+                onGridSelectionChange: setSelection,
+                onPaste: true,
+                onCellsEdited,
+            });
+        }
+        render(React.createElement(Harness));
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockReturnValue(canvas);
+        const copied = new Map<string, string>();
+        fireEvent(window, createEvent.copy(window, {
+            clipboardData: { types: [], setData: (type: string, data: string) => copied.set(type, data) },
+        }));
+        act(() => select.to?.({
+            current: { cell: [4, 0], range: { x: 4, y: 0, width: 1, height: 1 }, rangeStack: [] },
+            rows: CompactSelection.empty(),
+            columns: CompactSelection.empty(),
+        }));
+        fireEvent(window, createEvent.paste(window, {
+            clipboardData: {
+                types: [...copied.keys()],
+                getData: (type: string) => copied.get(type) ?? "",
+            },
+        }));
+        return { copied, onCellsEdited };
+    }
+    const pasted = (onCellsEdited: ReturnType<typeof vi.fn>) =>
+        (onCellsEdited.mock.lastCall?.[0] as { location: readonly number[]; value: { data: string } }[])
+            .map(edit => [edit.location, edit.value.data]);
+
+    it("lands a grid join (A1, C1, A3, C3) pasted at E1 as a 2 by 2 block", async () => {
+        const one = (x: number, y: number) => ({ x, y, width: 1, height: 1 });
+        const { copied, onCellsEdited } = pasteHarness(cell(one(2, 2), [one(0, 0), one(2, 0), one(0, 2)]));
+        expect(copied.get("text/plain")).toBe("0,0\t2,0\n0,2\t2,2");
+        await vi.waitFor(() => expect(onCellsEdited).toHaveBeenCalled());
+        expect(pasted(onCellsEdited)).toEqual([
+            [[4, 0], "0,0"], [[5, 0], "2,0"],
+            [[4, 1], "0,2"], [[5, 1], "2,2"],
+        ]);
+    });
+
+    it("lands a row join (A1:A2 and C1:C2) pasted at E1 side by side", async () => {
+        const { copied, onCellsEdited } = pasteHarness(cell(
+            { x: 2, y: 0, width: 1, height: 2 },
+            [{ x: 0, y: 0, width: 1, height: 2 }],
+        ));
+        expect(copied.get("text/plain")).toBe("0,0\t2,0\n0,1\t2,1");
+        await vi.waitFor(() => expect(onCellsEdited).toHaveBeenCalled());
+        expect(pasted(onCellsEdited)).toEqual([
+            [[4, 0], "0,0"], [[5, 0], "2,0"],
+            [[4, 1], "0,1"], [[5, 1], "2,1"],
+        ]);
+    });
 });
