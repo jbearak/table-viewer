@@ -680,3 +680,31 @@ it('clears numeric followers of an array returning the text "#SPILL!"', async ()
         expect(part_text(bytes, 'xl/worksheets/sheet1.xml')).not.toContain('<c r="B2"><v>2</v></c>');
     }
 });
+
+// XlsxWriter cannot interleave markup in a cached value or substitute
+// a foreign element. Use its blocked spill and edit only the anchor.
+it.each([
+    ['comment', '<v>#SP<!--' + 'x'.repeat(100) + '-->ILL!</v>'],
+    ['qualified', '<m:v xmlns:m="http://schemas.openxmlformats.org/spreadsheetml/2006/main">&#35;SP<![CDATA[ILL]]>!</m:v>'],
+    ['foreign default', '<v xmlns="urn:other">7</v>'],
+    ['foreign prefix', '<x:v xmlns:x="urn:other">7</x:v>'],
+])('preserves the numeric blocker through Save with a %s cache', async (_, cache) => {
+    const zip = ZipPackage.open(fixture('blocked'));
+    const path = '/xl/worksheets/sheet1.xml';
+    zip.replace(path, Buffer.from(zip.read_text(path)!.replace('ref="D1"', 'ref="D1:D4"')
+        .replace('SEQUENCE(4)', 'SEQUENCE(A1)').replace('<v>#SPILL!</v>', cache)));
+    const raw = zip.write();
+    const sheets = (await parse_xlsx(raw)).data.sheets;
+    const anchor = sheets[0].rows[0][3];
+    if (cache.includes('urn:other')) expect(anchor?.formulaResultPending).toBe(true);
+    else expect(anchor?.raw).toBe('#SPILL!');
+    const owners = compile(sheets).invalidatedBy([edit(0, '7')]).forSheet(0);
+    expect(grid_formula_impact(owners, sheets[0].formulaCache).has(1, 3)).toBe(false);
+    for (const options of [{}, { formulaDependencies: sheets }]) {
+        const bytes = save(raw, [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '7' }] }], options);
+        const xml = ZipPackage.open(bytes).read_text(path)!;
+        expect(xml).toContain('<c r="D2"><v>99</v>');
+        expect(xml.includes(cache)).toBe(cache.includes('urn:other'));
+        expect((await XlsxDataSource.create(bytes)).read_rows(0, 1, 1).rows[0][3]?.raw).toBe('99');
+    }
+});

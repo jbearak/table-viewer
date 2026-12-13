@@ -524,3 +524,32 @@ it.each([
     }]);
     expect(part(out, chart1)).toBe(before.replace(original, expected));
 });
+
+it('resolves a percent-escaped chart relationship and keeps its target spelling', () => {
+    const escaped = part(book, drawingRels).replace('chart1.xml', 'chart%31.xml');
+    const out = save(values, variant({ [drawingRels]: escaped }));
+    expect(part(out, chart1)).toContain('$F$7:$F$9');
+    expect(part(out, drawingRels)).toBe(escaped);
+});
+
+// XlsxWriter cannot share drawings or emit over-limit series. Construct
+// those chart parts directly, using the same XML as the other source tests.
+it('does the host walk only for unqualified operands in a mixed series', () => {
+    const names = ['Data', ...Array.from({ length: 63 }, (_, i) => 'Other' + i)];
+    const moves = new RuleMoves(names, [a1]);
+    const absolute = vi.spyOn(moves, 'absolute');
+    const xml = chart('<q:ser>' + f('Data!A1').repeat(1000) + f('B2') + '</q:ser>');
+    const out = move_chart_sources(xml, chart1, new Set(names.keys()), moves);
+    expect(Buffer.from(out).toString()).toBe(xml.toString().replaceAll('Data!A1', 'Data!D4'));
+    expect(absolute.mock.calls.length).toBeLessThanOrEqual(2 * 1000 + names.length);
+});
+
+it('bounds chart discovery before translating or editing an oversized series list', () => {
+    const moves = new RuleMoves(['Data'], [a1]);
+    const xml = chart('<q:ser>'.concat(f('Data!A1').repeat(3), '</q:ser>').repeat(33_334));
+    expect(() => move_chart_sources(xml, chart1, new Set([0]), moves)).toThrow(/too many chart sources/);
+    expect(moves.operations).toBe(0);
+    expect(() => move_chart_sources(chart('<q:ser/>'.repeat(1_000_000)), chart1, new Set([0]), moves))
+        .toThrow(/too many chart elements/);
+    expect(moves.operations).toBe(0);
+}, 30_000);

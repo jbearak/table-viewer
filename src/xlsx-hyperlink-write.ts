@@ -912,7 +912,9 @@ export function replay_worksheet_links(
     const split = split_link_rows(clear_rows);
     const starting = areas.map(area => area === null ? [] : split(area));
     const tail_changed = areas.some((area, i) => area !== null && starting[i][0] !== area);
-    const replayed = replay_rectangle_links(starting.map((rects) => ({ rects })), moves);
+    const opaque_count = areas.filter(area => area === null).length;
+    const replayed = replay_rectangle_links(starting.map((rects) => ({ rects })), moves,
+        count => assert_worksheet_link_count(count + opaque_count));
     if (!replayed.touched && !tail_changed) return unchanged;
 
     const elements_of = (origin: number, rects: readonly LinkRectangle[]): string => {

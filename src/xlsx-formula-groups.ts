@@ -1,5 +1,5 @@
 import { parse_relationships, resolve_internal_target } from './ooxml-relationships';
-import { direct_child_elements, find_first_element_by_local_name, get_tag_attr, type Span } from './ooxml-worksheet-scan';
+import { direct_child_elements, find_first_element_by_local_name, get_tag_attr, xml_character_data, type Span } from './ooxml-worksheet-scan';
 import { a1_formula_reference_at } from './xlsx-formula';
 import { collect_formula_output, stored_spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import type { ZipPackage } from './zip-package';
@@ -55,6 +55,14 @@ function dynamic_records(zip: ZipPackage): boolean[] {
             return !type || (type === 'XLDAPR' && (!/^\d+$/.test(v) || (future[Number(v)] ?? true)));
         });
     }));
+}
+
+/** A present cache establishes a result even for an empty string. Only
+ * errors need their contents decoded. XML markup can be arbitrarily longer
+ * than the error itself, e.g. a comment in the middle of #SPILL!. */
+export function group_cache_value(xml: Uint8Array, value: Span | undefined, type: string | null): string | undefined {
+    if (!value) return undefined;
+    return type === 'e' ? xml_character_data(xml, value.inner_start, value.inner_end) : 'cached';
 }
 
 /** A blocked spill can advertise its attempted extent. Once its error

@@ -83,7 +83,7 @@ import {
     worksheet_part_entries_from_package,
 } from './parse-xlsx';
 import type { DateMode } from './spreadsheet-format';
-import { parse_relationships, rels_path_for_part, scan_relationships_document, type OoxmlRelationship } from './ooxml-relationships';
+import { parse_relationships, part_name_key, rels_path_for_part, scan_relationships_document, type OoxmlRelationship } from './ooxml-relationships';
 import {
     resolve_target,
     rewrite_excel_table_formulas,
@@ -3069,21 +3069,6 @@ const CONTENT_TYPES_NAMESPACES: ReadonlySet<string> = new Set([
     'http://purl.oclc.org/ooxml/package/content-types',
 ]);
 const WORKBOOK_RELS_PATH = '/xl/_rels/workbook.xml.rels';
-
-/**
- * A part name as OPC compares them: no leading slash, percent-escapes decoded,
- * ASCII case folded. `/xl/CALCCHAIN.xml` and `calc%43hain.xml` (resolved) both
- * name `xl/calcChain.xml`, and missing either left a reference to a deleted part.
- */
-function part_name_key(name: string): string {
-    let decoded = name;
-    try {
-        decoded = decodeURIComponent(name);
-    } catch {
-        // A malformed escape is compared as written.
-    }
-    return decoded.replace(/^\/+/, '').replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-}
 
 const SPREADSHEETML_MAIN_NAMESPACES: ReadonlySet<string> = new Set([
     'http://schemas.openxmlformats.org/spreadsheetml/2006/main',

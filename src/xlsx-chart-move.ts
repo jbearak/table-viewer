@@ -1,10 +1,12 @@
 /** Chart formulas name concrete cells, including when written without '$'.
  * Caches, drawing geometry and all non-source XML stay as stored. */
 import { shallow_tree, type Node } from './ooxml-element-tree';
-import { rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
+import { part_name_key, rels_path_for_part, scan_relationships_document } from './ooxml-relationships';
 import { get_attr } from './ooxml-xml';
 import { index_of_bytes, utf8_text } from './ooxml-worksheet-scan';
-import { MAX_WORKBOOK_FILE_BYTES, MAX_XLSX_FORMULA_CHARACTERS } from './spreadsheet-safety';
+import {
+    MAX_WORKBOOK_FILE_BYTES, MAX_WORKBOOK_FORMULAS, MAX_WORKBOOK_FORMULA_REFERENCES, MAX_XLSX_FORMULA_CHARACTERS,
+} from './spreadsheet-safety';
 import { apply_utf8_splices, encode_xml } from './xlsx-cell-write';
 import {
     a1_column_letters, a1_formula_reference_at, find_sheet_index, formula_delimiters_balanced,
@@ -83,19 +85,79 @@ function drawingPath() {
     };
 }
 
-// Discard cache points on close. Keep only the paths to chart sources.
-function scanPart(xml: Uint8Array, chart: boolean, ids: Set<string>): Node | undefined {
+const pairedScopes = new Set(['numRef', 'strRef', 'multiLvlStrRef', 'val', 'cat', 'xVal', 'yVal', 'bubbleSize', 'tx']);
+interface Slot {
+    start: number;
+    inner_start: number;
+    inner_end: number;
+    end: number;
+    scope?: Scope;
+    kind?: 'full' | 'formula';
+}
+interface ChartBudget { nodes: number; sources: number; references: number }
+function chartBudget(): ChartBudget {
+    return { nodes: 1_000_000, sources: MAX_WORKBOOK_FORMULAS, references: MAX_WORKBOOK_FORMULA_REFERENCES };
+}
+
+// Discovery precedes host resolution. Retain only source offsets and
+// shared scopes, never a path of XML nodes per source or cached data point.
+function scanPart(xml: Uint8Array, path: string, chart: boolean, ids: Set<string>, budget: ChartBudget): Slot[][] | undefined {
     const link = chart ? 'userShapes' : 'chart';
+    const groups: Slot[][] = [];
+    interface Frame {
+        scope?: Scope;
+        group?: Slot[];
+        kind?: Slot['kind'];
+        children: number;
+        child?: string;
+    }
+    const stack: Frame[] = [];
     const root = shallow_tree(xml, Infinity, {
-        keep: chart ? undefined : drawingPath(),
+        keep: chart ? (local, ns) => {
+            // Large caches have a pt and v for every plotted value. Neither
+            // is retained or contributes to the source structure.
+            if (!(CHART.has(ns) && (local === 'pt' || local === 'v')) && --budget.nodes < 0) {
+                unreadable(path, 'too many chart elements');
+            }
+            const parent = stack.at(-1);
+            let scope = parent?.scope, group = parent?.group, kind = parent?.kind;
+            if (CHART.has(ns)) {
+                const paired = pairedScopes.has(local);
+                if (paired || local === 'ser' || (!scope && local === 'ext')) {
+                    scope = { parent: scope, full: [], formula: [], paired };
+                    group ??= [];
+                }
+                if (local === 'fullRef') kind = 'full';
+                if (local === 'formulaRef') kind = 'formula';
+            }
+            stack.push({ scope, group, kind, children: 0 });
+            return true;
+        } : drawingPath(),
         scope: local => local === link,
         retain(node) {
             if (node.local === link && CHART.has(node.namespace)) relationshipId(xml, node, ids);
-            return chart && (node.children.length > 0 || slot(node));
+            if (!chart) return false;
+            const { scope, group, kind, children, child } = stack.pop()!;
+            const parent = stack.at(-1)!;
+            if (children || slot(node)) {
+                parent.children++;
+                parent.child = node.local;
+            }
+            if (!slot(node)) return false;
+            if (wrappers.has(node.local) && children) {
+                if (children !== 1 || child !== 'sqref') unreadable(path, 'has an unreadable full chart reference');
+                return false;
+            }
+            if (--budget.sources < 0) unreadable(path, 'too many chart sources');
+            const items = group ?? [];
+            if (!items.length) groups.push(items);
+            items.push({ start: node.start, inner_start: node.tag_end + 1, inner_end: node.inner_end,
+                end: node.inner_end, scope, kind });
+            return false;
         },
     });
-    if (chart && (!root || root.local !== 'chartSpace' || !CHART.has(root.namespace))) return;
-    return root;
+    if (!root || chart && (root.local !== 'chartSpace' || !CHART.has(root.namespace))) return;
+    return groups;
 }
 
 function hostAffected(hosts: Hosts, moves: RuleMoves): boolean {
@@ -150,50 +212,27 @@ function mayReadCut(text: string, hosts: Hosts, moves: RuleMoves): boolean {
         || ((targets.unqualified || !targets.sheets.size) && hostAffected(hosts, moves));
 }
 
-function sources(xml: Uint8Array, root: Node, hosts: Hosts, moves: RuleMoves, names: ReadonlySet<string>): Source[][] {
-    const groups: Source[][] = [];
-    const pending: { node: Node; group?: Source[]; scope?: Scope; kind?: 'full' | 'formula' }[] = [{ node: root }];
-    while (pending.length) {
-        let { node, scope, group, kind } = pending.pop()!;
-        if (CHART.has(node.namespace)) {
-            const paired = ['numRef', 'strRef', 'multiLvlStrRef', 'val', 'cat', 'xVal', 'yVal', 'bubbleSize', 'tx']
-                .includes(node.local);
-            if (paired || node.local === 'ser' || (!scope && node.local === 'ext')) {
-                scope = { parent: scope, full: [], formula: [], paired };
-                if (!group) {
-                    group = [];
-                    groups.push(group);
-                }
-            }
+function sources(
+    xml: Uint8Array, group: Slot[], hosts: Hosts, moves: RuleMoves, names: ReadonlySet<string>, budget: ChartBudget,
+): Source[] {
+    const result: Source[] = [];
+    for (const slot of group) {
+        const text = element_formula_text(xml, slot);
+        if (!text?.trim() || text.replace(/^=/, '').length > MAX_XLSX_FORMULA_CHARACTERS
+            || !formula_delimiters_balanced(text) || parenthesis_depth_exceeds(text)) {
+            if (text && !mayReadCut(text, hosts, moves)) continue;
+            return moves.refuse('has an unreadable chart source formula');
         }
-        if (slot(node)) {
-            if (node.local === 'fullRef') kind = 'full';
-            if (node.local === 'formulaRef') kind = 'formula';
-            if (!wrappers.has(node.local) || !node.children.length) {
-                const start = node.tag_end + 1, end = node.inner_end;
-                const text = element_formula_text(xml, { start: node.start, inner_start: start, inner_end: end, end });
-                if (!text?.trim() || text.replace(/^=/, '').length > MAX_XLSX_FORMULA_CHARACTERS
-                    || !formula_delimiters_balanced(text) || parenthesis_depth_exceeds(text)) {
-                    if (text && !mayReadCut(text, hosts, moves)) continue;
-                    return moves.refuse('has an unreadable chart source formula');
-                }
-                const { references: refs, issues, invalid } = chart_formula_tokens(text, moves.names, names);
-                if (issues.some(issue => affected(text, issue, hosts, moves)) || invalid && mayReadCut(text, hosts, moves)) {
-                    return moves.refuse('has a chart source that cannot safely follow the cut');
-                }
-                if (kind) scope?.[kind].push(...refs);
-                const source = { start, end, text, scope, refs };
-                if (group) group.push(source);
-                else groups.push([source]);
-                continue;
-            }
-            if (node.children.length !== 1 || node.children[0].local !== 'sqref') {
-                return moves.refuse('has an unreadable full chart reference');
-            }
+        const { references: refs, issues, invalid } = chart_formula_tokens(text, moves.names, names);
+        if (issues.some(issue => affected(text, issue, hosts, moves)) || invalid && mayReadCut(text, hosts, moves)) {
+            return moves.refuse('has a chart source that cannot safely follow the cut');
         }
-        for (const child of node.children) pending.push({ node: child, group, scope, kind });
+        budget.references -= refs.length;
+        if (budget.references < 0) return moves.refuse('has too many chart source references');
+        if (slot.kind) slot.scope?.[slot.kind].push(...refs);
+        result.push({ start: slot.inner_start, end: slot.inner_end, text, scope: slot.scope, refs });
     }
-    return groups;
+    return result;
 }
 
 function area(ref: FormulaReferenceToken) {
@@ -245,17 +284,24 @@ class Anchors {
 
 // A fullRef governs filtered formulaRef/levelRef representations too.
 // Without a fullRef, formulaRef itself supplies the complete source.
-function shifts(group: Source[], host: number, moves: RuleMoves): Map<Ref, Delta> {
-    const sheet = (ref: Ref) => ref.sheetName === undefined ? host : find_sheet_index(moves.names, ref.sheetName);
-    const indexes = new Map<Scope, Map<number, Anchors>>();
+function translations(group: Source[], hosts: Hosts, moves: RuleMoves): Map<Ref, Delta> {
+    const local = group.some(s => s.refs.some(ref => ref.sheetName === undefined));
+    const owners = local ? hosts() : undefined;
+    const unknown = owners?.has(-1);
+    const sheets = unknown ? [...moves.names.keys()] : owners ? [...owners] : [];
+    // A paired scope can disagree on only some of the shared drawing's
+    // worksheets. Keep that set as one mask (at most 64 worksheets).
+    const bit = (sheet: number) => 1n << BigInt(sheet);
+    const all = local ? sheets.reduce((mask, sheet) => mask | bit(sheet), 0n) : 1n;
+    const inconsistent = new Map<Scope, bigint>();
+    const indexes = new Map<Scope, Map<number | undefined, Anchors>>();
     const anchors = (scope: Scope) => {
         let bySheet = indexes.get(scope);
         if (bySheet) return bySheet;
-        bySheet = new Map<number, Anchors>();
+        bySheet = new Map<number | undefined, Anchors>();
         for (const ref of scope.full.length ? scope.full : scope.formula) {
-            const index = sheet(ref), box = area(ref);
-            // AreaIndex visits lower orders first. Prefer the broadest
-            // enclosing source when there is no exact counterpart.
+            const index = ref.sheetName === undefined ? undefined : find_sheet_index(moves.names, ref.sheetName);
+            const box = area(ref);
             const order = -(box.lastRow - box.firstRow + 1) * (box.lastColumn - box.firstColumn + 1);
             const set = bySheet.get(index) ?? new Anchors();
             set.add({ box, order });
@@ -265,57 +311,67 @@ function shifts(group: Source[], host: number, moves: RuleMoves): Map<Ref, Delta
         return bySheet;
     };
     const result = new Map<Ref, Delta>();
-    const inconsistent = new Set<Scope>();
-    for (const source of group) {
-        for (const ref of source.refs) {
-            const index = sheet(ref), box = area(ref);
+    const moving = new Map<Ref, bigint>();
+    for (const source of group) for (const ref of source.refs) {
+        const box = area(ref);
+        const resolve = (sheet: number, onHost: boolean, mask: bigint) => {
+            if (!mask) return;
             let origin: Anchor | undefined;
+            // Charge deep nesting in batches. Normal series have just
+            // a role, a reference and the series itself.
+            let depth = 0;
             for (let scope = source.scope; scope; scope = scope.parent) {
+                if (++depth % 8 === 0) moves.charge(8);
                 if (!scope.full.length && !scope.formula.length) continue;
-                origin = anchors(scope).get(index)?.find(box, moves);
+                const index = anchors(scope);
+                origin = index.get(sheet)?.find(box, moves);
+                const shared = onHost ? index.get(undefined)?.find(box, moves) : undefined;
+                // Prefer exact matches, then the broadest enclosing source.
+                if (shared && (!origin || contains(box, shared.box)
+                    || !contains(box, origin.box) && shared.order < origin.order)) origin = shared;
                 if (origin) break;
-                // A reference's own visible and full sources disagree
-                // (including the host of an unqualified source). Preserve
-                // the pair. A series-level extension may instead belong
-                // to a different axis or to the series title.
                 if (scope.paired) {
-                    inconsistent.add(scope);
+                    inconsistent.set(scope, (inconsistent.get(scope) ?? 0n) | mask);
                     break;
                 }
             }
-            result.set(ref, moves.absolute(index, origin?.box ?? box));
+            const delta = moves.absolute(sheet, origin?.box ?? box);
+            if (!delta.row && !delta.col) return;
+            const previous = result.get(ref);
+            // A disagreement matters only if the pair is not subsequently
+            // held still on every moving host.
+            result.set(ref, previous && (previous.row !== delta.row || previous.col !== delta.col) ? still : delta);
+            moving.set(ref, (moving.get(ref) ?? 0n) | mask);
+        };
+        if (ref.sheetName === undefined) {
+            for (const host of sheets) {
+                moves.charge();
+                resolve(host, true, bit(host));
+            }
+        } else {
+            // A qualified source depends on its host only when an
+            // unqualified anchor could resolve to this very sheet.
+            const sheet = find_sheet_index(moves.names, ref.sheetName);
+            const same = local && sheet >= 0 ? all & bit(sheet) : 0n;
+            resolve(sheet, true, same);
+            resolve(sheet, false, all ^ same);
         }
     }
-    if (inconsistent.size) {
-        for (const source of group) {
-            for (let scope = source.scope; scope; scope = scope.parent) {
-                if (!inconsistent.has(scope)) continue;
-                for (const ref of source.refs) result.set(ref, still);
-                break;
+    for (const source of group) {
+        let active = all;
+        for (let scope = source.scope; scope && inconsistent.size; scope = scope.parent) {
+            moves.charge();
+            active &= ~(inconsistent.get(scope) ?? 0n);
+        }
+        for (const ref of source.refs) {
+            const shifted = active & (moving.get(ref) ?? 0n);
+            if (!shifted) result.delete(ref);
+            else if (shifted !== all || result.get(ref) === still || unknown && ref.sheetName === undefined) {
+                return moves.refuse('has no unambiguous worksheet for an unqualified chart source');
             }
         }
     }
     return result;
-}
-
-function translations(group: Source[], hosts: Hosts, moves: RuleMoves): Map<Ref, Delta> {
-    if (!group.some(s => s.refs.some(ref => ref.sheetName === undefined))) return shifts(group, -1, moves);
-    const owners = hosts();
-    const unknown = owners.has(-1);
-    let result: Map<Ref, Delta> | undefined;
-    for (const host of unknown ? moves.names.keys() : owners) {
-        const current = shifts(group, host, moves);
-        for (const [ref, d] of current) {
-            moves.charge();
-            const prev = result?.get(ref);
-            if ((unknown && ref.sheetName === undefined && (d.row || d.col))
-                || (prev && (prev.row !== d.row || prev.col !== d.col))) {
-                return moves.refuse('has no unambiguous worksheet for an unqualified chart source');
-            }
-        }
-        result = current;
-    }
-    return result ?? new Map();
 }
 
 function rewrite(source: Source, deltas: Map<Ref, Delta>, moves: RuleMoves): string {
@@ -346,17 +402,21 @@ export function move_chart_sources(
     xml: Uint8Array, path: string, hosts: ReadonlySet<number>, moves: RuleMoves,
 ): Uint8Array {
     if (!moves.hasCuts) return xml;
-    const root = scanPart(xml, true, new Set());
+    const budget = chartBudget();
+    const root = scanPart(xml, path, true, new Set(), budget);
     if (!root) return unreadable(path, 'cannot read the chart');
-    return rewriteChart(xml, path, () => hosts, moves, root);
+    return rewriteChart(xml, path, () => hosts, moves, root, budget);
 }
 
 function rewriteChart(
-    xml: Uint8Array, path: string, hosts: Hosts, moves: RuleMoves, root: Node, names: ReadonlySet<string> = new Set(),
+    xml: Uint8Array, path: string, hosts: Hosts, moves: RuleMoves, groups: Slot[][],
+    budget: ChartBudget, names: ReadonlySet<string> = new Set(),
 ): Uint8Array {
     moves.at(`chart "${path}"`);
     const edits: { start: number; end: number; text: string }[] = [];
-    for (const group of sources(xml, root, hosts, moves, names)) {
+    for (const slots of groups) {
+        const group = sources(xml, slots, hosts, moves, names, budget);
+        slots.length = 0; // release scopes and tokens as soon as this group is written
         const deltas = translations(group, hosts, moves);
         for (const source of group) {
             const text = rewrite(source, deltas, moves);
@@ -401,7 +461,7 @@ function links(zip: ZipPackage, path: string, ids: Set<string>, kinds: string[])
         const target = get_attr(openTag, 'Target');
         if (!target) return unreadable(rels, 'incomplete chart relationship');
         const part = resolve_target(path, target);
-        const stored = zip.find_part_name(part);
+        const stored = zip.find_part_name(part_name_key(part)) ?? zip.find_part_name(part);
         if (!stored) return unreadable(rels, `missing chart or drawing part "${part}"`);
         result.set(id, stored);
     }
@@ -500,14 +560,15 @@ export function moved_chart_parts(
     for (const path of links(zip, 'xl/workbook.xml', new Set(workbook.sheets.map(s => s.rId)), ['chartsheet'])) {
         sheet(path, -1, readable(zip.read(path)!));
     }
-    const charts: { part: Part; raw: Uint8Array; xml: Uint8Array; root: Node }[] = [];
+    const budget = chartBudget();
+    const charts: { part: Part; raw: Uint8Array; xml: Uint8Array; root: Slot[][] }[] = [];
     // Map iteration includes the nodes discovered during the walk.
     for (const part of graph.values()) {
         const { path, chart } = part;
         const raw = zip.read(path)!;
         const xml = readable(raw);
         const ids = new Set<string>();
-        const root = scanPart(xml, chart, ids);
+        const root = scanPart(xml, path, chart, ids, budget);
         if (!root) unreadable(path, 'cannot read the chart or drawing');
         if (chart) charts.push({ part, raw, xml, root });
         const kinds = chart ? ['chartUserShapes'] : ['chart', CHART_EX_RELATIONSHIP];
@@ -518,7 +579,7 @@ export function moved_chart_parts(
     const names = new Set(workbook.names?.map(name => name.key));
     for (const { part, raw, xml, root } of charts) {
         const moves = getMoves();
-        const bytes = rewriteChart(xml, part.path, () => hostsOf(part, moves), moves, root, names);
+        const bytes = rewriteChart(xml, part.path, () => hostsOf(part, moves), moves, root, budget, names);
         if (bytes === xml) continue;
         checkEncoding(raw, part.path);
         changes.push({ path: '/' + part.path, bytes });

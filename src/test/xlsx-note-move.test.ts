@@ -10,6 +10,7 @@ import {
     moved_shape_style,
     scan_comment_refs,
     scan_vml_notes,
+    shifted_matches,
     worksheet_geometry,
     worksheet_layout,
 } from '../xlsx-note-move';
@@ -595,4 +596,27 @@ describe('a cut moves its notes', () => {
         for (const value of box.values) expect(String(value)).toMatch(/^\d+(\.\d{1,6})?$/);
         expect(box.values).toEqual([4, 0.1, 0, 2, 6, 46.1, 3, 16]);
     });
+});
+
+it('amortizes repeated wide and tall anchor comparisons per shift', () => {
+    const size = 16_384;
+    let visits = 0;
+    const same = shifted_matches(size, (index, shift) => {
+        visits++;
+        return index !== size - shift;
+    });
+    for (let i = 0; i < 1000; i++) {
+        const shift = i % 2 + 1;
+        expect(same(i, size - shift, shift)).toBe(true);
+        expect(same(i, size, shift)).toBe(false);
+    }
+    expect(visits).toBeLessThan(6 * size);
+    // Shifted spans can have the same custom count but differ in position.
+    const layout = worksheet_layout(SHEET('<sheetData>'
+        + '<row r="2" ht="20"/><row r="4" ht="20"/><row r="8" ht="20"/></sheetData>'))!;
+    for (let i = 0; i < 10; i++) {
+        expect(layout.rows_same(0, 1, 2)).toBe(true);
+        expect(layout.rows_same(0, 1, 7)).toBe(false);
+        expect(layout.rows_same(2, 3, -2)).toBe(true);
+    }
 });

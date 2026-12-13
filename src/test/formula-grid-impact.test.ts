@@ -1,8 +1,9 @@
+import { moved_name_impact } from '../formula-move-impact';
 import { describe, expect, it, vi } from 'vitest';
 import * as targets from '../formula-targets';
 import { defined_name_collector } from '../xlsx-defined-names';
 import { LayoutFormulaGraph, layout_affected_sheets } from '../formula-layout-impact';
-import { all_workbook_formula_cells_impact, plan_workbook_cache_reset } from '../formula-dependencies';
+import { all_workbook_formula_cells_impact, compile_workbook_formula_graph, plan_workbook_cache_reset } from '../formula-dependencies';
 import { grid_formula_impact, tail_link_roots } from '../webview/formula-grid-impact';
 
 describe('grid output masks', () => {
@@ -104,4 +105,41 @@ describe('grid output masks', () => {
         expect(tail_link_roots([{ hyperlinkRanges }], [{ sheetIndex: 0, row: 3 }, { sheetIndex: 0, row: 2 }]))
             .toEqual([{ sheetIndex: 0, row: 1, column: 2 }, { sheetIndex: 0, row: 4, column: 2 }]);
     });
+});
+
+it('consumes a failed quoted qualifier once and resumes at the next operand', () => {
+    const text = "'".repeat(65_536) + "+Data!A1+'O''Brien'!B2+Units";
+    let reads = 0;
+    const counted = new Proxy(new String(text), { get(target, key) {
+        if (++reads > 3 * text.length) throw new Error('repeated quote scan');
+        const value = Reflect.get(target, key);
+        return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const result = targets.formula_targets(counted as unknown as string);
+    expect([...result.sheets]).toEqual(['data', "o'brien"]);
+    expect([...result.identifiers]).toEqual(['units']);
+    expect(result.unqualified).toBe(false);
+});
+
+it('stops dense alias walks at the reference budget and still invalidates every reader', () => {
+    const graph = new LayoutFormulaGraph(['Data', 'Calc']);
+    // Use the same set for every definition to count the walk independently
+    // of the cost of lexing one million tokens in the test.
+    const identifiers = new Set(Array.from({ length: 1000 }, (_, i) => '_name' + i));
+    for (let i = 0; i < 2000; i++) graph.define('_name' + i, 'aliases');
+    const scan = vi.spyOn(targets, 'formula_targets').mockReturnValue({
+        sheets: new Set(), everySheet: false, unqualified: false, identifiers,
+    });
+    try {
+        expect(layout_affected_sheets([0], graph.edges())).toEqual(new Set([0, 1]));
+        expect(scan.mock.calls.length).toBeLessThanOrEqual(1001);
+        scan.mockClear();
+        const sheets = [{ formulaCells: [] }, { formulaCells: [7, 2] }];
+        const impact = moved_name_impact(graph.inputs, new Set(['_name0']), [], sheets,
+            compile_workbook_formula_graph(sheets), { remaining: 8_000_000 });
+        expect(impact.forSheet(1).has(7, 2)).toBe(true);
+        expect(scan.mock.calls.length).toBeLessThanOrEqual(1001);
+    } finally {
+        scan.mockRestore();
+    }
 });

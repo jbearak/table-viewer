@@ -1,4 +1,5 @@
 import { formula_targets } from './formula-targets';
+import { MAX_WORKBOOK_FORMULA_REFERENCES } from './spreadsheet-safety';
 import { sheet_name_key } from './sheet-name-key';
 
 /** Only name definitions and packed coordinates cross the snapshot boundary.
@@ -73,6 +74,16 @@ export function layout_edges(inputs: FormulaLayoutInputs, sheets: ReadonlyMap<st
     if (!inputs.definitions.length) return inputs.sheets;
     const cached = compiled.get(inputs);
     if (cached) return cached;
+    // A name may mention every other name. Once the reference budget
+    // runs out, invalidate all sheets on a layout change instead of
+    // retaining a partial graph that could miss a reader.
+    let remaining = MAX_WORKBOOK_FORMULA_REFERENCES - inputs.readers.length / 4;
+    const fallback = () => {
+        const all = [...sheets.values()].flatMap(sheet => [-1, sheet]);
+        compiled.set(inputs, all);
+        return all;
+    };
+    if (remaining < 0) return fallback();
     const edges = inputs.sheets.slice();
     const names = new Map<string, number>();
     const node = (id: number) => id === -1 ? -1 : sheets.size + id;
@@ -82,6 +93,8 @@ export function layout_edges(inputs: FormulaLayoutInputs, sheets: ReadonlyMap<st
     for (const { key, text } of inputs.definitions) {
         const id = names.get(key)!;
         const targets = text === undefined ? undefined : formula_targets(text);
+        remaining -= 1 + (targets ? targets.sheets.size + targets.identifiers.size : 0);
+        if (remaining < 0) return fallback();
         if (!targets || targets.everySheet || targets.unqualified || targets.identifiers.has('indirect')) {
             edges.push(-1, id);
             continue;

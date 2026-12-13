@@ -51,6 +51,7 @@ function sheet_name_end(formula: string, offset: number): number {
 }
 
 interface Qualifier {
+    /** Empty for quoted text without a following !. Consume the whole span. */
     readonly names: readonly string[];
     readonly length: number;
 }
@@ -61,12 +62,12 @@ function qualifier_at(formula: string, offset: number): Qualifier | undefined {
         for (let index = offset + 1; index < formula.length; index += 1) {
             if (formula[index] !== "'") continue;
             if (formula[index + 1] === "'") { index += 1; continue; }
-            if (formula[index + 1] !== '!') return undefined;
+            if (formula[index + 1] !== '!') return { names: [], length: index + 1 - offset };
             const text = formula.slice(offset + 1, index).replace(/''/g, "'");
             // Excel forbids `:` in sheet names, so inside quotes it is a 3D span.
             return { names: text.split(':'), length: index + 2 - offset };
         }
-        return undefined;
+        return { names: [], length: formula.length - offset };
     }
     const first_end = sheet_name_end(formula, offset);
     if (first_end === offset) return undefined;
@@ -129,7 +130,7 @@ export function formula_targets(formula: string): FormulaTargets {
             if (external) {
                 // `[1]Sheet1!A1` or `[Book.xlsx]Sheet1!A1`: another workbook.
                 const qualifier = qualifier_at(formula, index);
-                if (qualifier !== undefined) {
+                if (qualifier?.names.length) {
                     index += qualifier.length;
                     const skipped = a1_formula_reference_at(formula, index);
                     if (skipped !== undefined) index += skipped.length;
@@ -149,13 +150,7 @@ export function formula_targets(formula: string): FormulaTargets {
             if (qualifier.names.length > 1) every_sheet = true;
             for (const name of qualifier.names) sheets.add(sheet_name_key(name));
             index += qualifier.length;
-            qualified_next = true;
-            continue;
-        }
-        if (char === "'") { // a quoted name that is not a qualifier
-            const close = formula.indexOf("'", index + 1);
-            index = close === -1 ? formula.length : close + 1;
-            qualified_next = false;
+            qualified_next = qualifier.names.length > 0;
             continue;
         }
         const reference = a1_formula_reference_at(formula, index);
