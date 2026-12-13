@@ -34521,6 +34521,25 @@ describe('a Save conflict over a stored type that could not be trusted (r26 revi
         expect(cells.get(key)!.fileKindUnknown).toBeUndefined();
     });
 
+    it('keeps the first press\'s mark when the grid defers the Save again behind another paste', async () => {
+        let run: (() => void) | undefined;
+        await reject_after(() => { run = (props().on_save_deferred_for_paste as () => () => void)(); });
+        const cells = store();
+        // When it runs, another paste is waiting: the grid defers it again.
+        let rerun: (() => void) | undefined;
+        grid_shell_mock.refused_save_asks_nothing = true;
+        grid_shell_mock.request_save.mockImplementationOnce(() => {
+            rerun = (props().on_save_deferred_for_paste as () => () => void)();
+            return false;
+        });
+        grid_shell_mock.request_save.mockReturnValue(true);
+        await act(async () => { run!(); });
+        expect(rerun).toBeDefined();
+        await act(async () => { rerun!(); });
+        expect(props().save_operation!.worksheets[0].dirtyEdits[key]).toMatchObject({ fileKindUnknown: true });
+        expect(cells.get(key)).toMatchObject({ fileKindUnknown: true });
+    });
+
     it('takes a Save pressed during a paste after the notice as acknowledging it (#494)', async () => {
         grid_shell_mock.request_save.mockReturnValue(true);
         await reject_after(() => {});

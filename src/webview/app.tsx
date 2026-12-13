@@ -12610,7 +12610,8 @@ export function App(): React.JSX.Element {
             ticket: gesture_ticket(),
             document: history_document_ref.current,
             session: csv_edit_session_id_ref.current,
-            pressed_at: reported_kind_mark(),
+            // Deferred again while it runs: still the person's first press.
+            pressed_at: save_pressed_at_ref.current ?? reported_kind_mark(),
         };
         return () => {
             // One Save waits at a time: a newer one (a later session's)
