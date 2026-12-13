@@ -309,6 +309,10 @@ function plan_cell_replay(
             ...(state.persistedHyperlink !== undefined
                 ? { persistedHyperlink: state.persistedHyperlink }
                 : {}),
+            // A later step of the same plan on this cell reads this state,
+            // not the store: a kind not trusted must stay so for it too. (A
+            // remembered kind does not: the entry this step writes has it.)
+            ...(is_unknown_file_kind(state.knownFileSide) ? { knownFileSide: state.knownFileSide } : {}),
         },
         write: {
             worksheet,

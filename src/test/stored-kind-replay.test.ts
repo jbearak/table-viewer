@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { validate_dirty_bases } from '../csv-base-validation';
 import { replay_cell_matches, replay_entry_keeping_observed_kind } from '../history-replay-durable-model';
-import { dirty_entry_with_observed_file_base, type CsvDirtyEntry, type StoredCellKind } from '../types';
+import { dirty_entry_with_observed_file_base, UNKNOWN_FILE_KIND, type CsvDirtyEntry, type StoredCellKind } from '../types';
 import {
     absent_overlay,
     build_cell_history_delta,
@@ -140,5 +140,33 @@ describe('a stored kind across a replay that clears the cell', () => {
         expect(restored.value).toBe('');
         expect({ sameFile: save(restored, 't'), changedBack: save(restored, 'n') })
             .toEqual({ sameFile: 'valid', changedBack: 'conflicts' });
+    });
+});
+
+describe('a kind not trusted across a replay that touches one cell twice', () => {
+    it('stays on the entry each step writes', () => {
+        const persisted = history_value('42');
+        const worksheet = { sheetIndex: 0, sheetName: 'People', worksheetId: 'people' };
+        const entry = (value: string): CsvDirtyEntry => ({ value, base: '42', formattingKnown: true });
+        const step = (before: ReturnType<typeof absent_overlay> | ReturnType<typeof overlay_state_from_dirty_entry>, value: string) =>
+            build_cell_history_delta({
+                worksheet, sourceRow: 3, sourceColumn: 0,
+                before, after: overlay_state_from_dirty_entry(entry(value)),
+                persistedValue: persisted, persistedHyperlink: null,
+            })!;
+        // One gesture: the cell to 81, then to 82 (a paste over its own source, say).
+        const action = {
+            label: 'Paste',
+            changes: [
+                { kind: 'cell' as const, delta: step(absent_overlay(), '81') },
+                { kind: 'cell' as const, delta: step(overlay_state_from_dirty_entry(entry('81')), '82') },
+            ],
+        };
+        const plan = plan_history_replay(action, 'redo', () => ({
+            overlay: absent_overlay(), persisted, persistedHyperlink: null, knownFileSide: UNKNOWN_FILE_KIND,
+        }));
+        if (plan.kind !== 'plan') throw new Error(`Replay refused: ${plan.reason}`);
+        expect(plan.writes.map((write) => write.entry?.value)).toEqual(['81', '82']);
+        expect(plan.writes.map((write) => write.entry?.fileKindUnknown)).toEqual([true, true]);
     });
 });
