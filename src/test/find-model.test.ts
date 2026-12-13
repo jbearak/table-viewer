@@ -206,21 +206,25 @@ describe('scan_for_match across a repage', () => {
     });
 
     it('plans a chunk again when its load reports the pages shrank', async () => {
-        const { input, loads } = grid([['a'], ['b'], ['x']]);
-        let repaged = false;
-        const load = input.load_chunk;
+        const { input } = grid([['a'], ['b'], ['c'], ['d'], ['x']]);
+        // Chunks of four rows until the pages shrink, then of two.
+        let rows_per_chunk = 4;
+        const attempts: FindChunk[] = [];
         const result = await scan_for_match({
             ...input,
+            plan_chunk: (row) => ({ start: row, end: row + rows_per_chunk - 1 }),
             load_chunk: async (chunk) => {
-                if (!repaged) {
-                    repaged = true;
+                attempts.push(chunk);
+                if (attempts.length === 1) {
+                    rows_per_chunk = 2;
                     return 'repaged';
                 }
-                return load(chunk);
+                return () => {};
             },
         });
-        expect(result).toEqual({ kind: 'match', position: { row: 2, column: 0 } });
-        expect(loads[0]).toEqual({ start: 0, end: 1 });
+        expect(result).toEqual({ kind: 'match', position: { row: 4, column: 0 } });
+        // The retry is planned again at the smaller size, not the old chunk reused.
+        expect(attempts.slice(0, 2)).toEqual([{ start: 0, end: 3 }, { start: 0, end: 1 }]);
     });
 
     it('repages as often as a pass needs, so long as each chunk then loads', async () => {
@@ -228,21 +232,31 @@ describe('scan_for_match across a repage', () => {
         // cut short by smaller pages, many more times than the cap.
         const rows = Array.from({ length: 2 * (MAX_REPAGE_RETRIES + 4) }, (_, i) => [i === 2 * (MAX_REPAGE_RETRIES + 3) + 1 ? 'x' : 'a']);
         const { input } = grid(rows);
+        const attempts: FindChunk[] = [];
         const tried = new Set<number>();
         let repaged = 0;
         const result = await scan_for_match({
             ...input,
+            // Two rows a chunk until a chunk's load is cut short, then one.
+            plan_chunk: (row) => ({ start: row, end: Math.min(rows.length - 1, row + (tried.has(row) ? 0 : 1)) }),
             load_chunk: async (chunk) => {
+                attempts.push(chunk);
                 if (!tried.has(chunk.start)) {
                     tried.add(chunk.start);
                     repaged += 1;
                     return 'repaged';
                 }
-                return input.load_chunk(chunk);
+                return () => {};
             },
         });
         expect(result).toEqual({ kind: 'match', position: { row: rows.length - 1, column: 0 } });
         expect(repaged).toBeGreaterThan(MAX_REPAGE_RETRIES);
+        // Each retry loads a chunk planned at the smaller size.
+        for (let i = 1; i < attempts.length; i++) {
+            // A one-row chunk (the last row) has no smaller size to retry at.
+            if (attempts[i].start !== attempts[i - 1].start || attempts[i - 1].end === attempts[i - 1].start) continue;
+            expect(attempts[i].end - attempts[i].start).toBeLessThan(attempts[i - 1].end - attempts[i - 1].start);
+        }
     });
 
     it('stops rather than spin when the pages keep shrinking', async () => {
