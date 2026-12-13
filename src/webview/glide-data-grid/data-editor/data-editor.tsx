@@ -1475,6 +1475,11 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
     }, []);
     const onPasteTargetRef = React.useRef(onPasteTarget);
     onPasteTargetRef.current = onPasteTarget;
+    // Fork addition: the paste handler current when the clipboard has been
+    // read, not the one this paste's run began with: the grid it judges for
+    // (its columns, which of them are removed) may have changed while it read.
+    const onPasteRef = React.useRef(onPaste);
+    onPasteRef.current = onPaste;
     React.useLayoutEffect(() => {
         pasteTopologyKeyRef.current = pasteTopologyKey;
     }, [pasteTopologyKey]);
@@ -4047,6 +4052,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     }
                     target = followed;
                 }
+                const onPaste = onPasteRef.current;
 
                 const [targetCol, targetRow] = target;
                 const destinationClipboard = getMangledCellContent(target).clipboardData;
@@ -4357,7 +4363,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             keybindings.paste,
             mangledCols.length,
             mangledRows,
-            onPaste,
             onPasteRowsNeeded,
             pasteTopologyKey,
             clipboardSource,

@@ -13937,11 +13937,15 @@ export function GridShell({
         if (row !== undefined && destination.rows.length > 0 && !still_there(row, destination.rows[0])) return undefined;
         const column = projected_columns.findIndex((candidate) => candidate.key === destination.columns[0]);
         if (row === undefined || column < 0) return undefined;
+        // A column marked removed stays in view, under its key, and takes no
+        // write: a paste over it would land in part.
+        if (projected_columns[column].state === 'removed') return undefined;
         const size = destination.size;
         if (size !== undefined) {
             const width = Math.min(size.columns, destination.columns.length);
             for (let offset = 1; offset < width; offset++) {
-                if (projected_columns[column + offset]?.key !== destination.columns[offset]) return undefined;
+                const at = projected_columns[column + offset];
+                if (at?.key !== destination.columns[offset] || at.state === 'removed') return undefined;
             }
             // Clipped at the right edge at its gesture: still clipped there,
             // not now writing into a column shown since.

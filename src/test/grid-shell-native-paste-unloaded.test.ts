@@ -2000,3 +2000,91 @@ it('takes back an old grid\'s waiting paste rows when it goes away, and guards t
     expect(undo).toHaveLength(1);
     expect(plan_pending_row_history_replay(undo[0].action, 'undo', () => view.pending.snapshot()).kind).toBe('plan');
 });
+
+it('stops, whole, a paste whose destination column was deleted while it read the clipboard', async () => {
+    const view = await mount({
+        rows: 50,
+        columns: 3,
+        extra_props: {
+            transform_sections: true,
+            structural_support: {
+                rows: { supported: true },
+                columns: { supported: true },
+                basis: { kind: 'delimited', byteLength: 10, digest: 'digest', sourceRowCount: 50, sourceColumnCount: 3 },
+            },
+        } as unknown as Partial<GridShellProps>,
+    });
+    await view.show(0);
+    await view.select(0, 10, 1);
+    let resolve_clipboard!: (text: string) => void;
+    const readText = vi.fn(() => new Promise<string>((resolve) => { resolve_clipboard = resolve; }));
+    Object.assign(navigator.clipboard, { readText });
+    try {
+        const pasting = ctx.editor!.emit('paste');
+        await vi.waitUntil(() => readText.mock.calls.length === 1);
+        // The second destination column is deleted meanwhile: it stays in
+        // view, marked removed.
+        await act(async () => {
+            (ctx.props!.onHeaderContextMenu as unknown as (column: number, event: Record<string, unknown>) => void)(1, {
+                preventDefault: vi.fn(),
+                bounds: { x: 140, y: 0, width: 100, height: 36 },
+                localEventX: 10,
+                localEventY: 10,
+            });
+        });
+        await act(async () => fireEvent.click(view.ui.getByRole('menuitem', { name: 'Delete column' })));
+        expect(view.pending.snapshot().columnLayout?.removedSourceColumns).toEqual([1]);
+        await act(async () => {
+            resolve_clipboard('first destination\tsecond destination');
+            await pasting;
+        });
+    } finally {
+        delete (navigator.clipboard as { readText?: unknown }).readText;
+    }
+    expect({
+        values: [view.text(0, 10), view.text(1, 10)],
+        edits: view.store.snapshot().size,
+        warnings: ctx.warnings,
+    }).toEqual({ values: ['v10', 'v10'], edits: 0, warnings: [NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE] });
+});
+
+it('stops, whole, a paste that reaches across a column already marked removed', async () => {
+    const view = await mount({
+        rows: 50,
+        columns: 3,
+        extra_props: {
+            transform_sections: true,
+            structural_support: {
+                rows: { supported: true },
+                columns: { supported: true },
+                basis: { kind: 'delimited', byteLength: 10, digest: 'digest', sourceRowCount: 50, sourceColumnCount: 3 },
+            },
+        } as unknown as Partial<GridShellProps>,
+    });
+    await view.show(0);
+    await act(async () => {
+        (ctx.props!.onHeaderContextMenu as unknown as (column: number, event: Record<string, unknown>) => void)(1, {
+            preventDefault: vi.fn(),
+            bounds: { x: 140, y: 0, width: 100, height: 36 },
+            localEventX: 10,
+            localEventY: 10,
+        });
+    });
+    await act(async () => fireEvent.click(view.ui.getByRole('menuitem', { name: 'Delete column' })));
+    expect(view.pending.snapshot().columnLayout?.removedSourceColumns).toEqual([1]);
+    await view.select(0, 10, 1);
+    const readText = vi.fn(async () => 'first\tsecond\tthird');
+    Object.assign(navigator.clipboard, { readText });
+    try {
+        await act(async () => {
+            await ctx.editor!.emit('paste');
+        });
+    } finally {
+        delete (navigator.clipboard as { readText?: unknown }).readText;
+    }
+    expect({
+        values: [view.text(0, 10), view.text(1, 10), view.text(2, 10)],
+        edits: view.store.snapshot().size,
+        warnings: ctx.warnings,
+    }).toEqual({ values: ['v10', 'v10', 'v10'], edits: 0, warnings: [NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE] });
+});
