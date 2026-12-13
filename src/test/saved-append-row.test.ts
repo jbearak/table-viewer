@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { build_source_from_buffer } from '../data-source/from-buffer';
+import { write_xlsx_cell_edits } from '../xlsx-package';
 import { ZipPackage } from '../zip-package';
 import {
     first_changed_saved_row,
@@ -30,7 +31,9 @@ function snapshot_of(
         return persisted_saved_row_snapshot({ cells }, physical_row_format(source, 0, source_row, undefined), cells);
     }
     const reader = physical_row_receipt_reader(source, 0, [source_row], xlsx_bytes);
-    return persisted_saved_row_snapshot({ cells }, reader.format_at(0), cells, reader.value_kinds_at(0, cells));
+    return persisted_saved_row_snapshot(
+        { cells }, reader.format_at(0), cells, reader.value_kinds_at(0, cells), reader.digest_at(0),
+    );
 }
 
 const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
@@ -160,6 +163,7 @@ describe('saved appended rows', () => {
             // The worksheet, and its relationships (for notes), once each.
             const paths = reads.mock.calls.map(([path]) => path);
             expect(paths.filter((path) => path === '/xl/worksheets/sheet1.xml')).toHaveLength(1);
+            expect(paths.filter((path) => path === '/xl/sharedStrings.xml')).toHaveLength(1);
             expect(paths.filter((path) => path === '/xl/worksheets/_rels/sheet1.xml.rels'))
                 .toHaveLength(1);
         } finally {
@@ -273,7 +277,7 @@ describe('saved appended rows', () => {
             const savedRow = snapshot_of(source, 2, bytes);
             expect(savedRow.valueKinds).toBe('t');
             // As an older receipt records it, the text verifies.
-            const { valueKinds: _, ...older_row } = savedRow;
+            const { valueKinds: _, rowXmlDigest: _digest, ...older_row } = savedRow;
             expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow: older_row }, bytes)).toBe(true);
             expect(await verifies(row, row)).toBe(true);
             expect(await verifies(row, '<c r="A3"><v>42</v></c>')).toBe(false);
@@ -292,6 +296,271 @@ describe('saved appended rows', () => {
                 '<c r="A3" t="s"><v>11</v></c>',
                 '<c r="A3" t="inlineStr"><is><r><rPr><b/></rPr><t>Bob</t></r></is></c>',
             )).toBe(true);
+        });
+
+        it('follows the shared string even if only a run property changes in the strings part', async () => {
+            const bytes = with_last_row('<c r="A3" t="s"><v>11</v></c>');
+            const before = await build_source_from_buffer(bytes, 'book.xlsx');
+            const savedRow = snapshot_of(before, 2, bytes);
+            const zip = ZipPackage.open(bytes);
+            const part = '/xl/sharedStrings.xml';
+            const xml = Buffer.from(zip.read(part)!).toString('utf8');
+            zip.replace(part, enc.encode(xml.replace('<b/>', '<b/><vertAlign val="superscript"/>')));
+            const changed = zip.write();
+            const after = await build_source_from_buffer(changed, 'book.xlsx');
+            expect(saved_row_unchanged(after, 0, { sourceRow: 2, savedRow }, changed)).toBe(false);
+        });
+
+        it('compares expanded names, attributes and content beyond the display model', async () => {
+            const cell = '<c r="A3" xmlns:x="urn:one" x:key="abc"><v>42</v></c>';
+            expect(await verifies(cell, '<c xmlns:y="urn:one" y:key="a&#98;c" t="n" r="A3">\n<v>42</v></c>'))
+                .toBe(true);
+            expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+            expect(await verifies(cell, cell.replace('abc', 'def'))).toBe(false);
+            expect(await verifies(cell, cell.replace('</c>', '<extLst><ext uri="test"/></extLst></c>')))
+                .toBe(false);
+        });
+
+        // Cut can carry a cell's opaque extension markup into a new row.
+        // Change only its payload, without a workbook rewrite stripping it.
+        function extension(payload: string): string {
+            return '<c r="A3"><v>42</v><extLst><ext uri="test">' + payload + '</ext></extLst></c>';
+        }
+
+        it('preserves significant whitespace inside an extension', async () => {
+            const cell = extension('<p:payload xmlns:p="urn:p" xml:space="preserve"> <p:field/></p:payload>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('> <', '>  <'))).toBe(false);
+        });
+
+        it('compares the namespace of a type named in an extension', async () => {
+            const cell = extension('<p:payload xmlns:p="urn:p" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                + 'xmlns:t="urn:one" xsi:type="t:value"/>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+            expect(await verifies(cell, cell.replace('xmlns:t', 'xmlns:q').replace('t:value', 'q:value'))).toBe(true);
+        });
+
+        it('keeps namespace bindings used by opaque extension values', async () => {
+            const cell = extension('<p:data xmlns:p="urn:p" xmlns:t="urn:one" kind="t:name">t:text</p:data>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+        });
+
+        it.each(['kind="[t:name]"/>', 'kind="/p:x/t:name"/>', '>@t:name</p:data>', 'select="/root[1e1-t:item=7]"/>'])(
+            'resolves prefixes inside punctuation in opaque extension data (%s)', async (payload) => {
+                const cell = extension(`<p:data xmlns:p="urn:p" xmlns:t="urn:one" ${payload}`);
+                expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+                const renamed = cell.replaceAll('p:data', 'q:data').replace('xmlns:p', 'xmlns:q="urn:p" xmlns:p');
+                expect(await verifies(cell, renamed)).toBe(true);
+            },
+        );
+
+        it('bounds the serialized row when opaque fields share many namespace bindings', async () => {
+            const prefixes = Array.from({ length: 60 }, (_, i) => 'a'.repeat(i + 1));
+            const declarations = prefixes.map((prefix) => `xmlns:${prefix}="urn:${prefix}"`).join(' ');
+            const field = `<p:field>${prefixes.at(-1)}</p:field>`;
+            const cells = extension(`<p:data xmlns:p="urn:p" ${declarations}>${field.repeat(100)}</p:data>`);
+            const bytes = with_last_row(cells);
+            const source = await build_source_from_buffer(bytes, 'book.xlsx');
+            const reader = physical_row_receipt_reader(source, 0, [2], bytes);
+            const stringify = vi.spyOn(JSON, 'stringify');
+            try {
+                expect(reader.digest_at(0)).toMatch(/^[a-f0-9]{64}$/u);
+                // Repeating all matching prefixes in every field makes this
+                // row over half a million characters long during hashing.
+                const sizes = stringify.mock.results.map((result) => result.value?.length ?? 0);
+                expect(Math.max(...sizes)).toBeLessThan(cells.length * 4);
+            } finally {
+                stringify.mockRestore();
+            }
+            expect(await verifies(cells, cells.replace('urn:aaa"', 'urn:new"'))).toBe(false);
+        });
+
+        it('recognizes XML name characters beyond identifier letters in a selector', async () => {
+            const cell = extension('<p:data xmlns:p="urn:p" xmlns:🍎="urn:one" select="/🍎:name"/>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+        });
+
+        it.each(['mc:Ignorable', 'mc:MustUnderstand', 'Requires'])(
+            'resolves the bare prefixes listed in %s', async (attribute) => {
+                const cell = extension('<mc:Choice xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+                    + `xmlns:t="urn:one" xmlns:u="urn:one" ${attribute}="t u"><u:option/></mc:Choice>`);
+                expect(await verifies(cell, cell.replace('xmlns:t="urn:one"', 'xmlns:t="urn:two"'))).toBe(false);
+                const renamed = cell.replace('xmlns:t', 'xmlns:q').replace('"t u"', '"q u"');
+                expect(await verifies(cell, renamed)).toBe(true);
+            },
+        );
+
+        it('keeps the writer’s plain text equivalent when another program shares it', async () => {
+            expect(await verifies(
+                '<c r="A3" t="inlineStr"><is><t xml:space="preserve">Bob</t></is></c>',
+                '<c r="A3" t="s"><v>5</v></c>',
+            )).toBe(true);
+        });
+
+        it('preserves exact stored decimals even when they round to the same number', async () => {
+            const number = (value: string) => `<c r="A3"><v>${value}</v></c>`;
+            expect(await verifies(number('1.0e-3'), number('0.001'))).toBe(true);
+            expect(await verifies(number('1e-320'), number('1.00001e-320'))).toBe(false);
+        });
+
+        it('resolves string escapes once across inline and shared strings', async () => {
+            const shared = '<c r="A3" t="s"><v>5</v></c>';
+            const inline = (text: string) => `<c r="A3" t="inlineStr"><is><t>${text}</t></is></c>`;
+            expect(await verifies(shared, inline('Bo_x0062_'))).toBe(true);
+            expect(await verifies(shared, inline('Bo_x005F_x0062_'))).toBe(false);
+            expect(await verifies(inline('_xD800_'), inline('�'))).toBe(false);
+        });
+
+        it('ignores regenerated row hints only in their own namespaces', async () => {
+            const cell = '<c r="A3"><v>0.001</v></c>';
+            const original = with_last_row(cell);
+            const zip = ZipPackage.open(original);
+            const xml = Buffer.from(zip.read(SHEET)!).toString('utf8');
+            zip.replace(SHEET, enc.encode(xml.replace('<row r="3" spans="1:4">', '<row r="3">')));
+            const bytes = zip.write();
+            const before = await build_source_from_buffer(bytes, 'book.xlsx');
+            const savedRow = snapshot_of(before, 2, bytes);
+            const verifies_hints = async (uri: string) => {
+                const now = with_last_row('<c r="A3" t="n"><v>1E-3</v></c>', ` xmlns:a="${uri}" a:dyDescent="0.25"`);
+                const after = await build_source_from_buffer(now, 'book.xlsx');
+                return saved_row_unchanged(after, 0, { sourceRow: 2, savedRow }, now);
+            };
+            expect(await verifies_hints('http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac')).toBe(true);
+            expect(await verifies_hints('urn:other')).toBe(false);
+        });
+
+        it('can verify rows with template flags, rich text, escaped text and different stored types', async () => {
+            for (const cells of [
+                '<c r="A3" t="inlineStr"><is><t xml:space="preserve"> a\nb_x005F_x1234_ </t></is></c>',
+                '<c r="A3" t="inlineStr"><is><r><rPr><b/></rPr><t>字</t></r><rPh sb="0" eb="1"><t>ジ</t></rPh></is></c>',
+                '<c r="A3"><f>1+1</f><v>2</v></c><c r="B3" s="1"/>',
+                '<c r="A3" t="b"><v>1</v></c><c r="B3" t="e"><v>#N/A</v></c>',
+                '<c r="A3" t="d"><v>2023-06-01T00:00:00.000Z</v></c>',
+            ]) {
+                const bytes = with_last_row(cells,
+                    ' ht="20" customHeight="1" s="1" customFormat="1" thickTop="1" thickBot="1" ph="1"');
+                const source = await build_source_from_buffer(bytes, 'book.xlsx');
+                const savedRow = snapshot_of(source, 2, bytes);
+                expect(savedRow.rowXmlDigest, cells).toMatch(/^[a-f0-9]{64}$/u);
+                expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, bytes), cells).toBe(true);
+            }
+        });
+
+        it('keeps an unverifiable receipt distinct from a legacy receipt', async () => {
+            const source = await build_source_from_buffer(basic, 'book.xlsx');
+            const saved = snapshot_of(source, 2, basic);
+            const { rowXmlDigest: _, ...legacy } = saved;
+            const marker = own_saved_appended_row_snapshot({ ...saved, rowXmlDigest: null });
+            expect(marker.rowXmlDigest).toBeNull();
+            expect(saved_row_snapshot_fingerprint(marker)).not.toBe(saved_row_snapshot_fingerprint(legacy));
+            expect(saved_row_snapshot_fingerprint(saved)).not.toBe(saved_row_snapshot_fingerprint(legacy));
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow: legacy }, basic)).toBe(true);
+            expect(first_unremovable_saved_row(source, 0, [{ sourceRow: 2, savedRow: marker }], basic))
+                .toEqual({ index: 0, reason: 'changed' });
+            expect(() => own_saved_appended_row_snapshot({ ...saved, rowXmlDigest: 'bad' })).toThrow();
+        });
+
+        it('keeps the row when only a hyperlink outside its XML changed', async () => {
+            const original = with_last_row('<c r="A3"><v>42</v></c>');
+            const linked = (ref: string, location: string) => {
+                const zip = ZipPackage.open(original);
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                zip.replace(SHEET, enc.encode(xml.replace('</sheetData>',
+                    `</sheetData><hyperlinks><hyperlink ref="${ref}" location="${location}"/></hyperlinks>`)));
+                return zip.write();
+            };
+            for (const [before, after] of [
+                [original, linked('B3', 'People!A1')],
+                [linked('B3', 'People!A1'), original],
+                [linked('A3', 'People!A1'), linked('A3', 'People!A2')],
+            ]) {
+                const savedRow = snapshot_of(await build_source_from_buffer(before, 'book.xlsx'), 2, before);
+                const source = await build_source_from_buffer(after, 'book.xlsx');
+                expect(snapshot_of(source, 2, after).rowXmlDigest).toBe(savedRow.rowXmlDigest);
+                expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
+            }
+        });
+
+        it.each([
+            ['B3', ''],
+            // A pre-existing label becomes visible when the empty cell goes
+            // away, even if the hyperlink spells its coordinate differently.
+            ['b03', ' display="Approved by Maria"'],
+        ])('keeps a link-only label at %s when the empty cell disappears', async (ref, original_label) => {
+            const linked = (cell: string, label: string) => {
+                const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c>' + cell));
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                zip.replace(SHEET, enc.encode(xml.replace('</sheetData>',
+                    `</sheetData><hyperlinks><hyperlink ref="${ref}" location="People!A1"${label}/></hyperlinks>`)));
+                return zip.write();
+            };
+            const before = linked('<c r="B3"/>', original_label);
+            const savedRow = snapshot_of(await build_source_from_buffer(before, 'book.xlsx'), 2, before);
+            const after = linked('', ' display="Approved by Maria"');
+            const source = await build_source_from_buffer(after, 'book.xlsx');
+            expect(source_row_cells_for_fingerprint(source, 0, 2)[1].value).toBe('Approved by Maria');
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
+        });
+
+        it.each([
+            ['<hyperlink ref=" B03 " location="People!A1" display="Approved"/>', 'Original'],
+            ['<hyperlink ref="B03" location="People!A1"/>', ''],
+        ])('keeps a row when the visible label changes after %s', async (first, original) => {
+            const linked = (links: string) => {
+                const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c>'));
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                zip.replace(SHEET, enc.encode(xml.replace('</sheetData>', '</sheetData><hyperlinks>'
+                    + links + '<hyperlink ref="B3" location="People!A1" display="Original"/></hyperlinks>')));
+                return zip.write();
+            };
+            const approved = '<hyperlink ref="B03" location="People!A1" display="Approved"/>';
+            // A range cannot supply cell text. An earlier, unlabelled
+            // singleton can also hide another label at the same coordinate.
+            const before = linked(first + (original === '' ? approved : ''));
+            const savedRow = snapshot_of(await build_source_from_buffer(before, 'book.xlsx'), 2, before);
+            expect(savedRow.cells[1].value).toBe(original);
+            const after = linked(approved);
+            const source = await build_source_from_buffer(after, 'book.xlsx');
+            expect(source_row_cells_for_fingerprint(source, 0, 2)[1].value).toBe('Approved');
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
+        });
+
+        it.each([' B03 ', 'B3:B3'])('keeps an edited label on a one-cell rectangle %s', async (ref) => {
+            // The reader treats these as ranges, while Undo removes both
+            // with the row. Neither label appears as the stored cell value.
+            const linked = (label: string) => {
+                const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c><c r="B3"><v>7</v></c>'));
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                zip.replace(SHEET, enc.encode(xml.replace('</sheetData>',
+                    `</sheetData><hyperlinks><hyperlink ref="${ref}" location="People!A1" display="${label}"/></hyperlinks>`)));
+                return zip.write();
+            };
+            const before = linked('Original');
+            const source = await build_source_from_buffer(before, 'book.xlsx');
+            const savedRow = snapshot_of(source, 2, before);
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, before)).toBe(true);
+            const after = linked('Approved');
+            const changed = await build_source_from_buffer(after, 'book.xlsx');
+            expect(saved_row_unchanged(changed, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
+        });
+
+        it('ignores an empty default cell but keeps a cell with style or metadata', async () => {
+            const cell = '<c r="A3"><v>42</v></c>';
+            expect(await verifies(cell, cell + '<c r="B3" t="n" s="0"/>')).toBe(true);
+            expect(await verifies(cell, cell + '<c r="B3" s="1"/>')).toBe(false);
+            expect(await verifies(cell, cell + '<c r="B3" cm="1"/>')).toBe(false);
+        });
+
+        it('can remove a row after a save invalidates its cached formula result', async () => {
+            const original = with_last_row('<c r="A3"><f>B2*2</f><v>50</v></c>');
+            const savedRow = snapshot_of(await build_source_from_buffer(original, 'book.xlsx'), 2, original);
+            const after = write_xlsx_cell_edits(original, 0, [{ row: 1, col: 1, value: '17' }]);
+            expect(Buffer.from(ZipPackage.open(after).read(SHEET)!).toString()).not.toContain('<v>50</v>');
+            const source = await build_source_from_buffer(after, 'book.xlsx');
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(true);
         });
 
         it('keeps a formula whose cached result alone changed', async () => {
@@ -335,7 +604,7 @@ describe('saved appended rows', () => {
             ) {
                 const saved_bytes = with_last_row(saved, row_attributes);
                 const before = await build_source_from_buffer(saved_bytes, 'book.xlsx');
-                const { valueKinds: _, ...older_row } = snapshot_of(before, 2, saved_bytes);
+                const { valueKinds: _, rowXmlDigest: _digest, ...older_row } = snapshot_of(before, 2, saved_bytes);
                 const now_bytes = with_last_row(now, row_attributes);
                 const after = await build_source_from_buffer(now_bytes, 'book.xlsx');
                 return first_unremovable_saved_row(
@@ -429,6 +698,7 @@ describe('saved appended rows', () => {
             const savedRow = snapshot_of(source, 2, basic);
             const stored = own_saved_appended_row_snapshot(JSON.parse(JSON.stringify(savedRow)));
             expect(stored.valueKinds).toBe('tnbn');
+            expect(stored.rowXmlDigest).toMatch(/^[a-f0-9]{64}$/u);
             expect(saved_row_snapshot_fingerprint(stored)).toBe(saved_row_snapshot_fingerprint(savedRow));
             // A receipt whose kinds were stripped no longer matches its fingerprint.
             const { valueKinds: _, ...stripped } = savedRow;

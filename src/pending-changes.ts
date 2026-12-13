@@ -445,6 +445,8 @@ export interface SavedAppendedRowSnapshot {
      * removed.
      */
     readonly valueKinds?: string;
+    /** SHA-256 of the normalized stored row. Null means unreadable, absent means legacy or CSV. */
+    readonly rowXmlDigest?: string | null;
     readonly viewerRowHeight?: number;
     readonly highlights?: Readonly<Record<string, CellHighlightColor>>;
 }
@@ -1140,8 +1142,13 @@ const SAVED_VALUE_KINDS = /^[tnbeifx]*$/u;
 function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     if (
         !is_plain_record(value)
-        || !has_only_keys(value, ['cells', 'format', 'valueKinds', 'viewerRowHeight', 'highlights'])
+        || !has_only_keys(value, ['cells', 'format', 'valueKinds', 'rowXmlDigest', 'viewerRowHeight', 'highlights'])
     ) pending_row_error('contain an invalid saved-row snapshot');
+    const format = own_pending_row_format(value.format);
+    const digest = value.rowXmlDigest;
+    if (digest !== undefined && (format.kind !== 'xlsx'
+        || (digest !== null && (typeof digest !== 'string' || !/^[a-f0-9]{64}$/u.test(digest)))
+    )) pending_row_error('contain an invalid saved-row digest');
     if (value.valueKinds !== undefined && !(
         typeof value.valueKinds === 'string'
         && value.valueKinds.length <= MAX_SHEET_COLUMNS
@@ -1160,7 +1167,8 @@ function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     ) pending_row_error('contain invalid saved-row value kinds');
     return Object.freeze({
         cells,
-        format: own_pending_row_format(value.format),
+        format,
+        ...(digest === undefined ? {} : { rowXmlDigest: digest }),
         ...(value.valueKinds !== undefined ? { valueKinds: value.valueKinds as string } : {}),
         ...(value.viewerRowHeight !== undefined
             ? { viewerRowHeight: value.viewerRowHeight as number }

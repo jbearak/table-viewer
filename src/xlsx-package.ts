@@ -1,3 +1,4 @@
+import { row_xml_digest_reader } from './xlsx-row-digest';
 import { createHash } from 'node:crypto';
 import { output_walk_budget } from './formula-output-readers';
 import { group_context } from './xlsx-formula-groups';
@@ -1282,6 +1283,7 @@ export function xlsx_saved_append_row_reader(
     readonly note_rows: () => ReadonlySet<number>;
     /** Each stored cell's {@link stored_cell_kind}, by column, for the request's row; empty cells left out. */
     readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
+    readonly digest_at: (index: number) => string | null;
 } {
     if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
         throw new Error('Invalid worksheet append format request');
@@ -1320,7 +1322,7 @@ export function xlsx_saved_append_row_reader(
     });
     if (requests.length === 0) {
         const invalid = (): never => { throw new Error('Invalid worksheet append format request'); };
-        return { format_at: invalid, note_rows: invalid, kinds_at: invalid };
+        return { format_at: invalid, note_rows: invalid, kinds_at: invalid, digest_at: invalid };
     }
 
     let zip: ZipPackage;
@@ -1342,6 +1344,7 @@ export function xlsx_saved_append_row_reader(
     // with their raw `s` attribute.
     const wanted_rows = new Set<number>();
     for (const row of template_rows) if (row !== null) wanted_rows.add(row);
+    const shared_indices = new Set<number>();
     const row_cells = new Map<number, { col: number; raw_style: string | null; kind: string | null }[]>();
     const rows: ReturnType<typeof scan_rows> = wanted_rows.size === 0
         ? new Map()
@@ -1353,13 +1356,18 @@ export function xlsx_saved_append_row_reader(
                     cells = [];
                     row_cells.set(row, cells);
                 }
+                const type = get_tag_attr(xml, cell.start, cell.inner_start, 't');
+                if (type === 's') {
+                    const value = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+                    if (value) shared_indices.add(Number(xml_character_data(xml, value.inner_start, value.inner_end)));
+                }
                 cells.push({
                     col,
                     raw_style: get_tag_attr(xml, cell.start, cell.inner_start, 's'),
                     kind: cell.inner_end <= cell.inner_start
                         ? null
                         : stored_cell_kind(
-                            get_tag_attr(xml, cell.start, cell.inner_start, 't'),
+                            type,
                             find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
                             holds_text(xml, 'v', cell.inner_start, cell.inner_end)
                                 || (() => {
@@ -1553,8 +1561,22 @@ export function xlsx_saved_append_row_reader(
         });
     };
     let note_rows: ReadonlySet<number> | undefined;
+    let row_digest: ReturnType<typeof row_xml_digest_reader> | undefined;
     return {
         format_at,
+        digest_at: (index) => {
+            const row = template_rows[index];
+            if (row == null) return null;
+            const owners = rows.get(row);
+            if (owners?.length !== 1) return null;
+            row_digest ??= row_xml_digest_reader(
+                xml,
+                sheet_data,
+                shared_indices,
+                () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
+            );
+            return row_digest(xml.subarray(owners[0].start, owners[0].end), row);
+        },
         note_rows: () => note_rows ??= worksheet_note_rows(zip, part.path),
         kinds_at: (index) => {
             const row = template_rows[index];

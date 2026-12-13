@@ -572,7 +572,7 @@ function sheet_relationship_id(open_tag: string, inherited: ReadonlyMap<string, 
 // --- Worksheet Parsing ---
 
 /** An A1 cell ref, letters in either case, as Excel reads `a1:c100`. */
-function parse_cell_ref(ref: string): { row: number; col: number } | null {
+export function parse_cell_ref(ref: string): { row: number; col: number } | null {
     const match = ref.match(/^([A-Za-z]+)(\d+)$/);
     if (!match) return null;
     return {

@@ -102,6 +102,18 @@ function scan_attributes(
     return -1;
 }
 
+/** All qualified attribute names and decoded values, in document order. */
+export function xml_attributes(tag: string): [string, string][] {
+    const result: [string, string][] = [];
+    scan_attributes(tag, (start, end, value_start) => {
+        const stop = tag.indexOf(tag[value_start - 1], value_start);
+        if (stop === -1) throw new Error('Unclosed XML attribute');
+        result.push([tag.slice(start, end), decode_xml(tag.slice(value_start, stop))]);
+        return false;
+    });
+    return result;
+}
+
 /**
  * Every namespace declaration on one opening tag, by prefix (`''` for the
  * default namespace), read in one pass. Each value is what `get_attr` returns

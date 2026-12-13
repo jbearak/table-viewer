@@ -13623,6 +13623,7 @@ export function attach_viewer(
                             format,
                             cells,
                             reader.value_kinds_at(read_index, cells),
+                            reader.digest_at(read_index),
                         );
                         persisted_append_snapshots.set(assignment.pendingRowId, savedRow);
                         return Object.freeze({

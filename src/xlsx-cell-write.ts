@@ -1624,7 +1624,7 @@ function carried_attributes(tag: string, into: Map<string, string>, only_namespa
 }
 
 /** The opening tag of the document's root element, skipping the prolog. */
-function root_open_tag(xml: Uint8Array, before: number): string {
+export function root_open_tag(xml: Uint8Array, before: number): string {
     let at = xml.indexOf(0x3c);
     while (at >= 0 && at < before) {
         if (xml[at + 1] === 0x3f) {

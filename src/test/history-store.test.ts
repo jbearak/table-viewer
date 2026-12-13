@@ -604,7 +604,7 @@ describe('create_history_store, body starts', () => {
         expect(rows.snapshot().undoStack[0].bodyStarts).toEqual({ 'id:rId1': 2 });
     });
 
-    it('keeps a saved workbook row’s value kinds in the removal its Undo stages', () => {
+    it('keeps a saved workbook row’s kinds and digest in the removal its Undo stages', () => {
         // The host verifies the row by those kinds, and refuses a removal
         // whose saved row no longer matches its fingerprint.
         const store = create_history_store();
@@ -630,8 +630,9 @@ describe('create_history_store, body starts', () => {
         }).commit();
         const savedRow = Object.freeze({
             cells: { 0: { value: '42' } },
-            format: { kind: 'none' as const },
+            format: { kind: 'xlsx' as const, templateSourceRow: 8, styleFingerprint: 'styles', cellStyleIndexes: [null] },
             valueKinds: 'n',
+            rowXmlDigest: 'a'.repeat(64),
         });
         const savedFingerprint = saved_row_snapshot_fingerprint(savedRow);
         expect(store.rekey_saved_rows([{
@@ -645,6 +646,7 @@ describe('create_history_store, body starts', () => {
         if (change.kind !== 'tailRemoval') throw new Error('expected a saved-row removal');
         const removal = change.delta.before ?? change.delta.after;
         expect(removal?.savedRow.valueKinds).toBe('n');
+        expect(removal?.savedRow.rowXmlDigest).toBe(savedRow.rowXmlDigest);
         expect(removal?.savedFingerprint).toBe(savedFingerprint);
         expect(saved_row_snapshot_fingerprint(removal!.savedRow)).toBe(savedFingerprint);
     });

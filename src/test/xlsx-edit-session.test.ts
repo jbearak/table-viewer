@@ -31,6 +31,7 @@ import { fake_viewer_host } from './mocks/host-ports';
 import { sheet_cells } from './pending-edits-helper';
 import { saved_row_snapshot_fingerprint } from '../saved-append-row';
 import { create_pending_row_store } from '../webview/pending-row-store';
+import { pending_change_notices } from '../webview/pending-change-notices';
 import { tail_removals_after_cancellation } from '../webview/pending-row-history';
 import { commit_staged_transaction } from '../webview/staged-mutation';
 
@@ -486,6 +487,7 @@ describe('xlsx edit sessions', () => {
         panel: Awaited<ReturnType<typeof open_ready_xlsx>>,
         prefix: string,
         value = `${prefix}-saved`,
+        column = 0,
     ) {
         await panel.__receive({
             type: 'requestEditSession',
@@ -517,7 +519,7 @@ describe('xlsx edit sessions', () => {
         });
         const original_row = {
             id: admission.rowIds![0],
-            cells: { 0: { value, valueEditOrder: 1 } },
+            cells: { [column]: { value, valueEditOrder: 1 } },
             formatTemplateId: admission.formatTemplate!.id,
             createdOrder: 1,
         };
@@ -8254,12 +8256,46 @@ describe('xlsx edit sessions', () => {
         expect(Buffer.from(bytes).equals(before_save)).toBe(true);
     });
 
-    it('refuses to remove a saved appended row whose number another program stored as text', async () => {
-        // The number 42 and the text "42" look the same in General format, so
-        // a product ID corrected to text would have been deleted by Undo.
+    it.each([[1, ''], [0, 'CO2']] as const)(
+        'can remove the append after saving and reversing an edit in column %i',
+        async (column, original) => {
+            const panel = await open_ready_xlsx(file_path);
+            const assignment = await save_appended_row(panel, 'reverse', 'CO2');
+            const sheet = () => Buffer.from(ZipPackage.open(bytes).read('/xl/worksheets/sheet1.xml')!).toString();
+            const tail = () => sheet().slice(sheet().lastIndexOf('<row '), sheet().indexOf('</sheetData>'));
+            const saved = tail();
+            const save = async (id: string, changes: Record<string, unknown>) => {
+                const session = await request_edit_session_when_available(panel, id);
+                await panel.__receive({
+                    type: 'saveCsv', operation: workbook_request(session, id, save_worksheet(changes)),
+                });
+                const result = () => save_results(panel).find((r) => r.lifecycle.operation.saveRequestId === id);
+                await wait_for_observable(() => result() !== undefined);
+                expect(result()).toMatchObject({ success: true });
+            };
+            const key = `${assignment.sourceRow}:${column}`;
+            await save('type', { edits: { [key]: '42' }, dirtyEdits: { [key]: { value: '42', base: original } } });
+            expect(tail()).toContain('<v>42</v>');
+            await save('undo-type', { edits: { [key]: original }, dirtyEdits: { [key]: { value: original, base: '42' } } });
+            expect(tail().replace('<c r="B4"/>', '')).toBe(saved);
+            await save('undo-append', {
+                edits: {}, dirtyEdits: {},
+                structuralChanges: {
+                    formatTemplates: [], appendedRows: [], conflicts: [],
+                    tailRemovals: [{
+                        appendHistoryId: assignment.pendingRowId, sourceRow: assignment.sourceRow,
+                        savedFingerprint: assignment.savedFingerprint, savedRow: assignment.savedRow!,
+                    }],
+                },
+            });
+            expect(sheet()).not.toContain('<row r="4"');
+        },
+    );
+
+    async function rewrite_saved_row(value: string, column: number, original: string, replacement: string) {
         const panel = await open_ready_xlsx(file_path, versioned_state_store({}));
         const opened = latest_snapshot(panel).sourceGeneration;
-        const assignment = await save_appended_row(panel, 'kind', '42');
+        const assignment = await save_appended_row(panel, 'kind', value, column);
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened);
         const people = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
         await panel.__receive({
@@ -8286,20 +8322,17 @@ describe('xlsx edit sessions', () => {
                 && message !== null
                 && (message as { type?: unknown }).type === 'tailRemovalReplayValidated'
                 && (message as { requestId?: unknown }).requestId === request_id
-            )) as { valid?: boolean } | undefined)?.valid;
+            )) as Extract<import('../types').HostMessage, { type: 'tailRemovalReplayValidated' }> | undefined);
         };
-        expect(await validate('kind-saved')).toBe(true);
+        expect(await validate('kind-saved')).toMatchObject({ valid: true });
 
-        // Another program stores the same text as a string, in place, keeping
-        // the cell's style, so nothing else about the row changes.
+        // Change just one property in the writer's output. A full workbook
+        // rewrite would also change unrelated formatting and mask the bug.
         const sheet_part = '/xl/worksheets/sheet1.xml';
         const zip = ZipPackage.open(bytes);
         const xml = Buffer.from(zip.read(sheet_part)!).toString('utf8');
-        const ref = `A${assignment.sourceRow + 1}`;
-        const changed = xml.replace(
-            new RegExp(`(<c r="${ref}"(?: s="\\d+")?)><v>42</v></c>`),
-            '$1 t="inlineStr"><is><t>42</t></is></c>',
-        );
+        const start = xml.lastIndexOf('<row ');
+        const changed = xml.slice(0, start) + xml.slice(start).replace(original, replacement);
         expect(changed).not.toBe(xml);
         zip.replace(sheet_part, Buffer.from(changed, 'utf8'));
         const before_change = latest_snapshot(panel).sourceGeneration;
@@ -8307,14 +8340,42 @@ describe('xlsx edit sessions', () => {
         await vscode_mock.__getActiveWatchers()[0].__fireChange();
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before_change);
 
-        expect(await validate('kind-text')).toBe(false);
+        return { panel, assignment, removal, validate, sheet_part };
+    }
+
+    it('still validates Undo after a prefix-only rewrite of an inline string', async () => {
+        const { validate } = await rewrite_saved_row(
+            'CO2', 0, '<t xml:space="preserve">CO2</t>',
+            '<x:t xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xml:space="preserve">CO2</x:t>',
+        );
+        expect(await validate('prefixed')).toMatchObject({ valid: true });
+    });
+
+    it.each([
+        ['number stored as text', '42', 0, '><v>42</v></c>', ' t="inlineStr"><is><t>42</t></is></c>'],
+        ['subscript', 'CO2', 0, '<t xml:space="preserve">CO2</t>',
+            '<r><t>CO</t></r><r><rPr><vertAlign val="subscript"/></rPr><t>2</t></r>'],
+        ['run colour', 'CO2', 0, '<t xml:space="preserve">CO2</t>',
+            '<r><t>CO</t></r><r><rPr><color rgb="FFFF0000"/></rPr><t>2</t></r>'],
+        ['array formula', '=SUM(B2:B3*C2:C3)', 0, '<f>SUM(', '<f t="array" ref="A4">SUM('],
+        ['date serial', '2023-06-01T00:00:00.000Z', 3, '<v>45078</v>', '<v>45078.00000001</v>'],
+        ['hidden row', 'CO2', 0, '<row r="4"', '<row r="4" hidden="1"'],
+    ] as const)('keeps a saved appended row changed by another program (%s)', async (
+        _change, value, column, original, replacement,
+    ) => {
+        const { panel, assignment, removal, validate, sheet_part } = await rewrite_saved_row(
+            value, column, original, replacement,
+        );
+        expect(await validate('changed')).toMatchObject({
+            valid: false,
+            reason: 'changed',
+            tailRemovalId: assignment.pendingRowId,
+        });
         const before_save = new Uint8Array(bytes);
         const session = await request_edit_session_when_available(panel, 'kind-save-edit');
         await panel.__receive({
             type: 'saveCsv',
             operation: workbook_request(session, 'kind-save', save_worksheet({
-                edits: {},
-                dirtyEdits: {},
                 structuralChanges: {
                     formatTemplates: [],
                     appendedRows: [],
@@ -8352,9 +8413,20 @@ describe('xlsx edit sessions', () => {
                 tailRemovalIds: [assignment.pendingRowId],
             }],
         })!])).toBe(true);
+        const [notice] = pending_change_notices({
+            singleTable: false,
+            activeSheetIndex: 0,
+            worksheets: [{ name: 'People', columnNames: [] }],
+            refusals: [],
+            dismissed: new Set(),
+            conflicts: { worksheetKey: 'People', items: pending.snapshot().conflicts, columnValuesLost: 0 },
+        });
+        expect(notice.sentences).toContain('The saved worksheet suffix changed.');
+        const cancel = notice.actions.find((action) => action.label === 'Cancel affected row removals')?.intent;
+        if (cancel?.kind !== 'cancelTailRemovals') throw new Error('Missing cancellation action');
         expect(pending.replace_tail_removals('webview', tail_removals_after_cancellation(
             pending.snapshot().tailRemovals,
-            new Set([assignment.pendingRowId]),
+            new Set(cancel.tailRemovalIds),
         )!)).toBe(true);
         expect(pending.snapshot()).toMatchObject({ tailRemovals: [], conflicts: [] });
         const keep_session = await request_edit_session_when_available(panel, 'kind-keep-edit');
@@ -8372,7 +8444,7 @@ describe('xlsx edit sessions', () => {
         )?.success).toBe(true);
         const kept = Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
         expect(kept).toContain('Alicia');
-        expect(kept).toMatch(new RegExp(`<c r="${ref}"[^>]*t="inlineStr"><is><t>42</t></is></c>`));
+        expect(kept.slice(kept.lastIndexOf('<row '))).toContain(replacement);
     });
 
     it('checks a saved row an older version recorded by what Save wrote its values as', async () => {
@@ -8386,7 +8458,7 @@ describe('xlsx edit sessions', () => {
             const assignment = await save_appended_row(saving, prefix, value);
             controller_of(saving).dispose();
             await controller_of(saving).drain();
-            const { valueKinds: _, ...older_row } = assignment.savedRow!;
+            const { valueKinds: _, rowXmlDigest: _digest, ...older_row } = assignment.savedRow!;
             const removal = {
                 appendHistoryId: assignment.pendingRowId,
                 sourceRow: assignment.sourceRow,
