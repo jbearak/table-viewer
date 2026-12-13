@@ -861,6 +861,13 @@ const ERROR_CATCHING_CALL = /(?:IFERROR|IS[A-Z]+|ERROR\.TYPE)\(/i;
 
 const ERROR_LITERAL = /#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|GETTING_DATA|SPILL!|CALC!|FIELD!|BLOCKED!|CONNECT!|BUSY!|UNKNOWN!|EXTERNAL!|PYTHON!)/iy;
 
+// Cached errors use the exact Excel spelling, unlike tokens in formula text.
+const CACHED_ERROR = new RegExp(`^${ERROR_LITERAL.source}$`);
+
+export function is_cached_error(value: string): boolean {
+    return CACHED_ERROR.test(value);
+}
+
 const NUMBER_WORD = /^(?:\d+\.?\d*|\.\d+)E?$/i;
 
 function word_character(char: string | undefined): boolean {

@@ -1,6 +1,6 @@
 import { parse_relationships, resolve_internal_target } from './ooxml-relationships';
 import { direct_child_elements, find_first_element_by_local_name, get_tag_attr, xml_character_data, type Span } from './ooxml-worksheet-scan';
-import { a1_formula_reference_at } from './xlsx-formula';
+import { a1_formula_reference_at, is_cached_error } from './xlsx-formula';
 import { collect_formula_output, stored_spill_formula, spill_origin, type FormulaCacheDependencies } from './xlsx-formula-cache';
 import type { ZipPackage } from './zip-package';
 
@@ -57,17 +57,17 @@ function dynamic_records(zip: ZipPackage): boolean[] {
     }));
 }
 
-/** Only a successful result can establish ownership of an array extent.
- * For other formulas even an empty string is a present cache. */
+/** An empty string is a result. A missing or malformed array cache
+ * cannot establish ownership of the advertised extent. */
 export function group_cache_value(
     xml: Uint8Array, value: Span | undefined, type: string | null, array: boolean,
 ): string | undefined {
     if (!value) return undefined;
     if (!array && type !== 'e') return 'cached';
     const text = xml_character_data(xml, value.inner_start, value.inner_end);
-    if (type === 'e') return text;
-    if (!text.trim() || direct_child_elements(xml, value, 0).length) return undefined;
-    if (type === 'str') return text;
+    if (array && direct_child_elements(xml, value, 0).length) return undefined;
+    if (type === 'e' || type === 'str') return text;
+    if (!text.trim()) return undefined;
     if (type === 'b') return /^(0|1|true|false)$/.test(text) ? text : undefined;
     if (type === 's') return /^\d+$/.test(text) ? text : undefined;
     if (type === 'd') return Number.isFinite(Date.parse(text)) ? text : undefined;
@@ -76,13 +76,14 @@ export function group_cache_value(
         && Number.isFinite(Number(text)) ? text : undefined;
 }
 
-/** A spill can advertise its attempted extent without cell metadata.
- * After its error cache is cleared the extent still proves nothing. */
+/** #SPILL! describes a blocked extent. Other Excel errors can be the
+ * first element of a successful array, with or without cell metadata. */
 export function owns_cached_followers(
     kind: string | null, cm: string | null, cellType: string | null, value: string | undefined,
 ): boolean {
-    if (kind === 'array' || cm !== null) return value !== undefined && cellType !== 'e';
-    return !(cellType === 'e' && value === '#SPILL!');
+    if (cellType === 'e' && value === '#SPILL!') return false;
+    if (kind !== 'array' && cm === null) return true;
+    return value !== undefined && (cellType !== 'e' || is_cached_error(value));
 }
 
 export function collect_group(

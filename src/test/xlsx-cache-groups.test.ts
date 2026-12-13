@@ -709,11 +709,51 @@ it.each([
     }
 });
 
+// XlsxWriter can't emit all of Excel's error caches and metadata variants.
+// Keep the real spill and its numeric follower, varying the first result.
+it.each([
+    { type: 'e', value: '#DIV/0!' }, { type: 'e', value: '#N/A' }, { type: 'e', value: '#VALUE!' },
+    { type: 'str', value: '' }, { type: 'str', value: ' ' },
+].flatMap(result => [true, false].map(metadata => ({ ...result, metadata }))))(
+    'invalidates B2 for t="$type" with <v>$value</v> and metadata=$metadata', async ({ type, value, metadata }) => {
+        const zip = ZipPackage.open(fixture('spill-result-string'));
+        const path = '/xl/worksheets/sheet1.xml';
+        const xml = zip.read_text(path)!.replace('t="str"', `t="${type}"`)
+            .replace('"#SPILL!"', type === 'str' ? `"${value}"` : value).replace('<v>#SPILL!</v>', `<v>${value}</v>`);
+        zip.replace(path, Buffer.from(metadata ? xml : xml.replace(' cm="1"', '')));
+        const raw = zip.write();
+        const sheets = (await parse_xlsx(raw)).data.sheets;
+        const impact = compile(sheets).invalidatedBy([edit(0, '30', 1)]).forSheet(0);
+        expect(grid_formula_impact(impact, sheets[0].formulaCache).has(1, 1)).toBe(true);
+        for (const bytes of await writes(raw, 0, 1, 0, '0')) {
+            await check(bytes, { 0: { B1: null } });
+            expect(ZipPackage.open(bytes).read_text(path)).not.toContain('<c r="B2"><v>');
+        }
+    },
+);
+
+it('invalidates a legacy array follower when its first result is #DIV/0!', async () => {
+    const zip = ZipPackage.open(fixture('fixed'));
+    const path = '/xl/worksheets/sheet1.xml';
+    zip.replace(path, Buffer.from(zip.read_text(path)!.replace('<c r="D1">', '<c r="D1" t="e">')
+        .replace('A1*{1,2}</f><v>5</v>', '10/(A1-{5,4})</f><v>#DIV/0!</v>')));
+    const raw = zip.write();
+    const sheets = (await parse_xlsx(raw)).data.sheets;
+    const impact = compile(sheets).invalidatedBy([edit(0, '30')]).forSheet(0);
+    expect(grid_formula_impact(impact, sheets[0].formulaCache).has(0, 4)).toBe(true);
+    for (const bytes of await writes(raw, 0, 0, 0, '5')) {
+        await check(bytes, { 0: { D1: null, H1: null } });
+        expect(ZipPackage.open(bytes).read_text(path)).not.toContain('<c r="E1"><v>');
+    }
+});
+
 // A generator cannot produce an ambiguous spill result on demand. A cut
 // or a previous Save may already have removed the anchor's original error.
 it.each([
     ['e', '<v>#SP<!--memo-->ILL!</v>'], ['e', '<v> #SPILL! </v>'], ['e', '<v/>'],
-    ['e', '<v>#VALUE!</v>'], ['e', '<q:v xmlns:q="urn:custom">7</q:v>'],
+    ['e', '<v> #VALUE! </v>'], ['e', '<v>#BAD!</v>'], ['e', '<q:v xmlns:q="urn:custom">7</q:v>'],
+    ['e', '<v><x>#N/A</x></v>'], ['str', '<v><x/></v>'],
+    ['b', '<v>2</v>'], ['s', '<v>-1</v>'], ['d', '<v>unknown</v>'],
     ['n', '<v xmlns="urn:other">7</v>'], ['n', '<v/>'], ['n', '<v>unknown</v>'], ['n', '<v>1</v><v>2</v>'],
     ['n', '<v><x xmlns="urn:other">7</x></v>'], ['n', ''],
 ])('keeps D2 across two saves of a spill with t="%s" and %s', async (type, cache) => {
