@@ -14064,6 +14064,36 @@ describe('GridShell header names the snapshot shortened', () => {
         expect(write_text.mock.calls.every(([text]) => !text.includes('a'.repeat(100)))).toBe(true);
     });
 
+    it('copies long names under the limit whole, each distinct', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+        grid_mock.source_row_for_display = (row) => row + 1;
+        const names = ['a', 'b', 'c'].map((suffix) => `${'q'.repeat(1_099)}${suffix}`);
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        const { columnNamesShortened: _n, columnHeaderEditTextsShortened: _e, ...whole } = shortened_meta();
+        await render_grid(props({
+            row_count: 2,
+            sheet_meta: { ...whole, columnNames: names, columnHeaderEditTexts: names },
+            grid_actions_ref,
+        }));
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        expect(write_text).toHaveBeenLastCalledWith(`${names[0]}\t${names[2]}\nsource-a\tsource-c\nsource-a\tsource-c`);
+        expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
+    it('titles a changed column in Compare without an original name too long to compare', async () => {
+        await render_grid(props({
+            git_compare: true,
+            compare_changed_column_names: [{ col: 0, base: '' }],
+            compare_changed_column_names_too_long: true,
+        }));
+        const titles = (grid_mock.props!.columns as { title: string }[]).map((column) => column.title);
+        expect(titles[0]).toBe('A name (renamed; names too long to compare)');
+        expect(titles[1]).toBe('C name');
+    });
+
     it('offers no rename, and says why', async () => {
         grid_mock.source_row_for_display = (row) => row + 1;
         await render_grid(props({

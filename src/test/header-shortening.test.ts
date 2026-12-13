@@ -137,11 +137,13 @@ describe('header names in the webview snapshot', () => {
             formulaCells: [5, 0],
             structuredFormulaReferences: { names: [long], references: [5, 0, 0, 0, 0] },
             sourceRowCount: 6,
-            columnNames: ['short', long.slice(0, 1_024)],
+            // Two cut names the reference may be: it depends on both.
+            columnNames: ['short', long.slice(0, 1_024), 'other', long.slice(0, 1_024)],
             columnNamesShortened: true,
             excelFirstRowHeader: { active: true, sourceRow: 0 },
         }]);
         expect(graph.invalidatedBy([{ sheetIndex: 0, row: 2, column: 1 }]).forSheet(0).has(5, 0)).toBe(true);
+        expect(graph.invalidatedBy([{ sheetIndex: 0, row: 2, column: 3 }]).forSheet(0).has(5, 0)).toBe(true);
         expect(graph.invalidatedBy([{ sheetIndex: 0, row: 2, column: 0 }]).size).toBe(0);
     });
 });

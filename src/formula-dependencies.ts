@@ -586,12 +586,22 @@ export interface FormulaDependencySheet {
  * keeps `HEADER_PREVIEW_CHARACTERS`; its last two are left out of the test so
  * a pair or a combining mark split by the cut cannot hide a match.
  */
+const cut_name_keys = new WeakMap<readonly string[], readonly (readonly [number, string])[]>();
+
 function cut_name_candidates(column_names: readonly string[], name_key: string): number[] {
+    let keys = cut_name_keys.get(column_names);
+    if (keys === undefined) {
+        const built: (readonly [number, string])[] = [];
+        column_names.forEach((name, column) => {
+            if (name.length === HEADER_PREVIEW_CHARACTERS) {
+                built.push([column, header_name_key(name.slice(0, HEADER_PREVIEW_CHARACTERS - 2))]);
+            }
+        });
+        keys = built;
+        cut_name_keys.set(column_names, keys);
+    }
     const columns: number[] = [];
-    column_names.forEach((name, column) => {
-        if (name.length !== HEADER_PREVIEW_CHARACTERS) return;
-        if (name_key.startsWith(header_name_key(name.slice(0, HEADER_PREVIEW_CHARACTERS - 2)))) columns.push(column);
-    });
+    for (const [column, key] of keys) if (name_key.startsWith(key)) columns.push(column);
     return columns;
 }
 
@@ -654,13 +664,22 @@ function resolved_structured_dependencies(
         const source = sheets[source_sheet];
         if (!source.excelFirstRowHeader?.active || !source.columnNames) continue;
         const name_key = name_keys[name_index] ??= header_name_key(packed.names[name_index]);
-        let matches = header_columns(header_index, source_sheet, source.columnNames)
+        const exact = header_columns(header_index, source_sheet, source.columnNames)
             .get(name_key) ?? [];
-        // A name past a cut header can be any column whose cut name it
-        // begins with: depend on each, so no result goes stale.
-        const cut = matches.length === 0 && source.columnNamesShortened === true;
-        if (cut) matches = cut_name_candidates(source.columnNames, name_key);
-        if (matches.length === 0 || (!cut && matches.length !== 1)) continue;
+        let first_column: number;
+        let last_column: number;
+        if (source.columnNamesShortened !== true) {
+            if (exact.length !== 1) continue;
+            first_column = last_column = exact[0];
+        } else {
+            // On a sheet whose names the snapshot cut, a name can match any
+            // column whose cut name it equals or begins with: depend on the
+            // span of them, one record, so no result goes stale.
+            const candidates = [...exact, ...cut_name_candidates(source.columnNames, name_key)];
+            if (candidates.length === 0) continue;
+            first_column = Math.min(...candidates);
+            last_column = Math.max(...candidates);
+        }
         const header_row = source.excelFirstRowHeader.sourceRow ?? 0;
         const source_row_count = source.sourceRowCount ?? 0;
         const first_row = intersection === 1 ? formula_row : header_row + 1;
@@ -671,17 +690,15 @@ function resolved_structured_dependencies(
             || last_row < first_row
             || last_row >= source_row_count
         ) continue;
-        for (const column of matches) {
-            dependencies.push(
-                formula_row,
-                formula_column,
-                source_sheet,
-                first_row,
-                column,
-                last_row,
-                column,
-            );
-        }
+        dependencies.push(
+            formula_row,
+            formula_column,
+            source_sheet,
+            first_row,
+            first_column,
+            last_row,
+            last_column,
+        );
     }
     return dependencies;
 }

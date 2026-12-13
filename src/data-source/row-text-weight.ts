@@ -18,7 +18,8 @@ export const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
  * (a one-row page, which only a heavy sheet gets). A row at Excel's limits
  * (256 columns of 32,767 characters, raw and formatted) weighs about
  * 33.5 MiB; with about thirty such rows on screen the renderer stays near
- * 1.7 GB. */
+ * 1.7 GB. Characters JSON escapes in six count six times (see text_units),
+ * so such a row of control characters, a 96 MiB message, is withheld. */
 export const MAX_ROW_TEXT_BYTES = 40 * 1024 * 1024;
 
 /** Object overhead charged per cell and per rich-text run, generous enough
