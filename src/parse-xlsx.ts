@@ -1169,8 +1169,8 @@ function parse_worksheet_core(
         }
     }
 
-    // Keep ranges sparse for cut replay. Only a single-cell link synthesizes
-    // a blank cell when it has no data entry.
+    // Keep ranges sparse for cut replay. Only a one-cell link (`B4`, or
+    // `B4:B4`) synthesizes a blank cell when it has no data entry.
     const hyperlinkRanges: WorksheetHyperlinkRange[] = [];
     // Markup-aware on both levels: a `<hyperlink>` inside a comment or CDATA
     // is not a link the sheet declares, and neither is a whole `<hyperlinks>`
@@ -1201,18 +1201,23 @@ function parse_worksheet_core(
                 if (!location) continue;
                 hyperlink = { kind: 'internal', location, ...(tooltip !== undefined ? { tooltip } : {}) };
             }
+            // Range links before this one in XML order: a later range over the
+            // same cell takes precedence (see cut-links.ts).
+            const range_offset = hyperlinkRanges.length;
+            let target = cell_ref;
             if (!cell_ref) {
                 if (!range) continue;
                 hyperlinkRanges.push({ ...range, link: hyperlink });
+                if (range.firstRow !== range.lastRow || range.firstColumn !== range.lastColumn) continue;
                 // `B4:B4` is the one cell `B4` is, and holds its row the same
                 // way: an append must start below it, not on top of it.
-                if (range.firstRow === range.lastRow && range.firstColumn === range.lastColumn) {
-                    if (range.firstRow + 1 > max_row) max_row = range.firstRow + 1;
-                    if (range.firstColumn + 1 > max_col) max_col = range.firstColumn + 1;
-                }
-                continue;
+                if (range.firstRow + 1 > max_row) max_row = range.firstRow + 1;
+                if (range.firstColumn + 1 > max_col) max_col = range.firstColumn + 1;
+                // It is also the cell's link, and with no cell of its own,
+                // its display is the cell's text, as they are for `B4`.
+                target = { row: range.firstRow, col: range.firstColumn };
             }
-            const { row, col } = cell_ref;
+            const { row, col } = target!;
             const key = `${row}:${col}`;
             let cell = cells.get(key);
             if (!cell) {
@@ -1234,7 +1239,7 @@ function parse_worksheet_core(
                 if (col + 1 > max_col) max_col = col + 1;
             }
             cell.hyperlink = hyperlink;
-            if (hyperlinkRanges.length) cell.hyperlinkRangeOffset = hyperlinkRanges.length;
+            if (range_offset) cell.hyperlinkRangeOffset = range_offset;
     }
 
     const sorted_formula_cells: number[] = [];

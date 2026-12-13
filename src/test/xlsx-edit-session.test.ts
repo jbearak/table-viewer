@@ -8996,12 +8996,14 @@ describe('xlsx edit sessions', () => {
         };
         const save = async (
             panel: Awaited<ReturnType<typeof open_ready_xlsx>>, id: string, structural: unknown, held?: string,
+            cells: Record<string, unknown> = { edits: {}, dirtyEdits: {} },
         ) => {
             const session = held ?? await request_edit_session_when_available(panel, `${id}-edit`);
             await panel.__receive({
                 type: 'saveCsv',
                 operation: workbook_request(session, id, save_worksheet({
-                    edits: {}, dirtyEdits: {}, structuralChanges: structural,
+                    ...cells,
+                    ...(structural === undefined ? {} : { structuralChanges: structural }),
                 })),
             });
             const result = () => save_results(panel).find((r) => (
@@ -9184,6 +9186,64 @@ describe('xlsx edit sessions', () => {
                 expect(link_element()).toContain('ref="B4:B4"');
             },
         );
+
+        // With no `<c r="B4">`, the link's display is B4's text however its
+        // ref is spelled, and Save treats the link as B4's own.
+        describe.each(['B4', 'B4:B4', 'b4:b4', '$B$4:$B$4', 'B04:B04'])('spelled %s, holding the cell\'s label', (ref) => {
+            const shown_link = { kind: 'internal' as const, location: 'Inventory!A1', tooltip: 'Jump to inventory' };
+            const link_elements = () => sheet().match(/<hyperlink [^>]*\/>/g) ?? [];
+            const b4 = async () => (await parse_xlsx(bytes)).data.sheets[0].rows[3]?.[1];
+            const save_b4 = async (id: string, entry: Record<string, unknown>, edits: Record<string, string> = {}) => {
+                const panel = await open_ready_xlsx(file_path);
+                return save(panel, id, undefined, undefined, { edits, dirtyEdits: { '3:1': entry } });
+            };
+
+            it('keeps the link and its spelling when another cell is saved', async () => {
+                add_link(ref);
+                const linked = link_element();
+                const panel = await open_ready_xlsx(file_path);
+                const result = await save(panel, 'other-cell', undefined, undefined, {});
+                expect(result.success).toBe(true);
+                expect(sheet()).toContain('Alicia');
+                expect(link_elements()).toEqual([linked]);
+                expect(sheet()).not.toContain('<c r="B4"');
+                expect(await b4()).toMatchObject({ raw: 'Inventory', hyperlink: shown_link });
+            });
+
+            it('keeps the link and its spelling when its label is typed over', async () => {
+                add_link(ref);
+                const linked = link_element();
+                const result = await save_b4('label', { value: 'Stock', base: 'Inventory' }, { '3:1': 'Stock' });
+                expect(result.success).toBe(true);
+                expect(link_elements()).toEqual([linked]);
+                expect(await b4()).toMatchObject({ raw: 'Stock', hyperlink: shown_link });
+            });
+
+            it('replaces the link with one element that keeps the label', async () => {
+                add_link(ref);
+                const result = await save_b4('replace', {
+                    value: 'Inventory', base: 'Inventory',
+                    link: { kind: 'internal', location: 'People!A1' }, baseLink: shown_link,
+                });
+                expect(result.success).toBe(true);
+                expect(link_elements()).toEqual(['<hyperlink ref="B4" location="People!A1" display="Inventory"/>']);
+                expect(await b4()).toMatchObject({
+                    raw: 'Inventory', hyperlink: { kind: 'internal', location: 'People!A1' },
+                });
+            });
+
+            it('removes the link and keeps its label as the cell\'s value', async () => {
+                add_link(ref);
+                const result = await save_b4('remove', {
+                    value: 'Inventory', base: 'Inventory', link: null, baseLink: shown_link,
+                });
+                expect(result.success).toBe(true);
+                expect(link_elements()).toEqual([]);
+                const cell = await b4();
+                expect(cell?.raw).toBe('Inventory');
+                expect(cell?.hyperlink).toBeUndefined();
+            });
+        });
     });
 
     it('refuses to remove a saved row with a range link when the worksheet relationships do not parse', async () => {

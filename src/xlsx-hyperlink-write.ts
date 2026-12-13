@@ -569,14 +569,27 @@ export function cleared_display_texts(
     // elements naming one ref, so this is not a hypothetical shape.
     const seen = new Set<string>();
     for (const link of scan_worksheet_hyperlinks(sheet_xml)) {
-        if (seen.has(link.ref)) continue;
-        seen.add(link.ref);
-        const edit = by_ref.get(link.ref);
+        const ref = link_edit_ref(link.ref);
+        if (seen.has(ref)) continue;
+        seen.add(ref);
+        const edit = by_ref.get(ref);
         if (!edit || edit.link !== null) continue;
         if (link.display === null || link.display === '') continue;
         out.push({ row: edit.row, col: edit.col, text: link.display });
     }
     return out;
+}
+
+/**
+ * The ref an edit names a scanned link by. The reader shows a one-cell
+ * rectangle (`B4:B4`, `B04`) as cell `B4`'s own link, so an edit there
+ * replaces or clears it rather than adding a second link beside it.
+ */
+function link_edit_ref(ref: string): string {
+    const area = parse_link_ref(ref);
+    return area !== null && area.firstRow === area.lastRow && area.firstColumn === area.lastColumn
+        ? cell_ref(area.firstRow, area.firstColumn)
+        : ref;
 }
 
 /**
@@ -698,13 +711,14 @@ export function apply_hyperlink_edits(
     /** Internal `location` of the element an edit replaces, for `keepLocation`. */
     const displaced_location = new Map<string, string>();
     for (const link of current) {
-        if (by_ref.has(link.ref)) {
+        const ref = link_edit_ref(link.ref);
+        if (by_ref.has(ref)) {
             if (link.r_id) displaced_r_ids.add(link.r_id);
             else if (link.location !== null && link.location !== '') {
-                displaced_location.set(link.ref, link.location);
+                displaced_location.set(ref, link.location);
             }
             if (link.display !== null && link.display !== '') {
-                displaced_display.set(link.ref, link.display);
+                displaced_display.set(ref, link.display);
             }
         } else {
             kept.push(link.element);
