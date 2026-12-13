@@ -123,12 +123,8 @@ describe('Parquet block cache and bounded reads', () => {
             expect(window.map((row) => row.map((cell) => cell!.raw)))
                 .toEqual(Array.from({ length: 256 }, (_, i) => expected_raw(later + i)));
             expect(calls.length).toBeGreaterThan(0);
-            // The run's row group averages 200 KB a row: its text is decoded
-            // in windows of 128 rows (PARQUET_WINDOW_BUDGET), the numbers whole.
             for (const call of calls.splice(0)) {
-                expect(call.start).toBeGreaterThanOrEqual(later);
-                expect(call.start + call.count).toBeLessThanOrEqual(later + 256);
-                expect(call.count).toBe(call.columns.includes(1) ? 128 : 256);
+                expect(call).toMatchObject({ start: later, count: 256 });
             }
 
             // A block clear of the run is kept and read once for its windows.
@@ -360,6 +356,16 @@ describe('Parquet reads the reader runs out of memory for', () => {
                 .toEqual(['text 301', null]);
             await expect(source.read_raw_columns_async(0, 0, 1000, [1], () => false))
                 .rejects.toThrow(/row 301 is too large to read/u);
+            // The row is skipped from now on: windows keep their size, and
+            // reading its rows again does not stop a reader.
+            const window_rows_at = (row: number) =>
+                (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+            expect(window_rows_at(300)).toBe(256);
+            const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
+            (source as unknown as { forget_windows(): void }).forget_windows();
+            expect(source.read_rows(0, 256, 100).rows[44]).toEqual([null, null]);
+            expect(source.read_rows(0, 299, 3).rows.map((row) => row[0]?.raw ?? null)).toEqual(['299', null, '301']);
+            expect(reopen).not.toHaveBeenCalled();
         } finally {
             source.close();
         }

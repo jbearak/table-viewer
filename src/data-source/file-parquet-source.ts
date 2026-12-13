@@ -28,17 +28,29 @@ function read_tail(fd: number): { tail: Uint8Array; size: number } {
  * source hashes the same descriptor when it opens.
  */
 export class FileParquetDataSource extends ParquetReaderSource {
+    /** The descriptor's file as it was opened, to reopen the reader only over the same bytes. */
+    private readonly opened: fs.Stats | undefined;
+
     private constructor(
         reader: ParquetReader,
         private readonly file: SourceFile | null,
         private readonly options: ParquetSourceOptions,
     ) {
         super(reader);
+        this.opened = file === null ? undefined : fs.fstatSync(file.descriptor);
     }
 
     protected override reopen_reader(): ParquetReader | undefined {
-        if (this.file === null) return undefined;
-        return openParquetFile(this.file.descriptor, parquet_reader_options(this.options));
+        if (this.file === null || this.opened === undefined) return undefined;
+        const descriptor = this.file.descriptor;
+        // A file rewritten in place since it opened is reloaded, not read again here.
+        if (!same_file_revision(this.opened, fs.fstatSync(descriptor))) return undefined;
+        const reader = openParquetFile(descriptor, parquet_reader_options(this.options));
+        if (!same_file_revision(this.opened, fs.fstatSync(descriptor))) {
+            reader.close();
+            return undefined;
+        }
+        return reader;
     }
 
     static async open(
@@ -93,4 +105,9 @@ export class FileParquetDataSource extends ParquetReaderSource {
         if (this.file === null) throw new Error('Parquet source is closed');
         return this.file.physical_content_matches(expected_digest, is_cancelled);
     }
+}
+
+function same_file_revision(left: fs.Stats, right: fs.Stats): boolean {
+    return left.dev === right.dev && left.ino === right.ino && left.size === right.size
+        && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs;
 }

@@ -610,7 +610,7 @@ describe('Parquet limits and damage', () => {
         }
     });
 
-    it('sizes windows by the heaviest row group, not the average row', async () => {
+    it('sizes windows by each row group, not the average row', async () => {
         const body = 'z'.repeat(600 * 1024);
         const values = Array.from({ length: 2200 }, (_, i) => i < 2000 ? `${i}` : `${i}:${body}`);
         const source = await ParquetDataSource.create(writeParquet({
@@ -621,6 +621,13 @@ describe('Parquet limits and damage', () => {
             const rows = source.read_rows(0, 1990, 210).rows;
             expect(rows.map((row) => String(row[0]?.raw).split(':')[0]))
                 .toEqual(Array.from({ length: 210 }, (_, i) => String(1990 + i)));
+            // The light group keeps 256-row windows; the heavy one decodes 32.
+            const window_rows_at = (row: number) =>
+                (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+            expect(window_rows_at(0)).toBe(256);
+            expect(window_rows_at(1700)).toBe(256);
+            expect(window_rows_at(1800)).toBe(32);
+            expect(window_rows_at(2100)).toBe(32);
         } finally {
             source.close();
         }
@@ -635,8 +642,13 @@ describe('Parquet limits and damage', () => {
             ],
         }, { compression: 'zstd' }));
         try {
+            // A window of the id column alone, kept before the row was found out.
+            expect(source.read_columns(0, 222, 1, [0]).rows[0][0]?.raw).toBe('222');
             const rows = source.read_rows(0, 200, 100).rows;
             expect(rows[22]).toEqual([null, null]);
+            expect(source.read_columns(0, 222, 1, [0]).rows[0][0]).toBeNull();
+            expect((await source.read_rows_indexed_async(0, [223, 222], () => false)).rows.map((row) => row[0]?.raw ?? null))
+                .toEqual(['223', null]);
             expect(source.row_unreadable(0, 222)).toBe(true);
             expect(rows.filter((_, i) => i !== 22).every((row, i) => row[1]?.raw === 'ok' && row[0] !== null)).toBe(true);
             expect(source.read_rows_indexed(0, [223, 222, 0]).rows.map((row) => row[0]?.raw ?? null))

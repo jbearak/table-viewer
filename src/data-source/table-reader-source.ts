@@ -193,11 +193,6 @@ export interface TableShape {
     /** The table's columns, in order. */
     readonly variables: readonly Variable[];
     readonly estimatedRowBytes: number;
-    /**
-     * Rows a rendered window decodes: a power of two up to (and by default)
-     * `DECODE_WINDOW_ROWS`. A source of very large rows decodes fewer.
-     */
-    readonly decodeWindowRows?: number;
     readonly naming: SourceNaming;
     /** The header tooltip's details, by column (see `SheetMeta.columnDetails`). */
     readonly columnDetails?: (ColumnDetails | null)[];
@@ -226,8 +221,6 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     protected readonly variables: readonly Variable[];
     protected readonly all_columns: readonly number[];
     protected readonly naming: SourceNaming;
-    /** Rows a rendered window decodes (see `TableShape.decodeWindowRows`). */
-    protected decode_window_rows: number;
     private readonly windows = new Map<string, CachedWindow>();
     private window_cache_cells = 0;
     private window_cache_bytes = 0;
@@ -241,7 +234,6 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     protected constructor(reader: R, shape: TableShape) {
         this.reader_handle = reader;
         this.naming = shape.naming;
-        this.decode_window_rows = shape.decodeWindowRows ?? DECODE_WINDOW_ROWS;
         this.nobs = reader.info.nobs;
         this.variables = shape.variables;
         this.all_columns = shape.variables.map((_, index) => index);
@@ -282,7 +274,7 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         for (const row of requested) this.assert_row(row);
         if (requested.length === 0) return { rows: [] };
         const materialized = new Map<number, (RenderedCell | null)[]>();
-        for (const { start, count } of row_runs(requested, this.decode_window_rows)) {
+        for (const { start, count } of row_runs(requested, DECODE_WINDOW_ROWS)) {
             const window = this.decoded_window(start, count, this.all_columns);
             for (let offset = 0; offset < count; offset++) {
                 materialized.set(start + offset, window.rows[offset]);
@@ -498,6 +490,22 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         return true;
     }
 
+    /**
+     * Rows a rendered window holding `row` decodes: a power of two that
+     * divides `DECODE_WINDOW_ROWS`, the same for every row of its
+     * `DECODE_WINDOW_ROWS`-row stretch. A source of very large rows decodes fewer.
+     */
+    protected window_rows_at(_row: number): number {
+        return DECODE_WINDOW_ROWS;
+    }
+
+    /** Forget every rendered window kept, as for cells a later read found out about. */
+    protected forget_windows(): void {
+        this.windows.clear();
+        this.window_cache_cells = 0;
+        this.window_cache_bytes = 0;
+    }
+
     /** Read with `reader` from now on, closing the one it replaces. */
     protected replace_reader(reader: R): void {
         const old = this.reader_handle;
@@ -505,10 +513,8 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
             reader.close();
             throw new Error(`${this.naming.format} source is closed`);
         }
+        // Rendered windows kept are plain cells, and the new reader reads the same file.
         this.reader_handle = reader;
-        this.windows.clear();
-        this.window_cache_cells = 0;
-        this.window_cache_bytes = 0;
         try {
             old.close();
         } catch {
@@ -596,8 +602,9 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     ): (RenderedCell | null)[][] {
         const rows: (RenderedCell | null)[][] = [];
         for (let row = start; row < end;) {
-            const window_rows = this.decode_window_rows;
-            const window_start = Math.floor(row / window_rows) * window_rows;
+            const window_rows = this.window_rows_at(row);
+            const chunk = Math.floor(row / DECODE_WINDOW_ROWS) * DECODE_WINDOW_ROWS;
+            const window_start = chunk + Math.floor((row - chunk) / window_rows) * window_rows;
             const window = this.decoded_window(
                 window_start,
                 Math.min(window_rows, this.nobs - window_start),
