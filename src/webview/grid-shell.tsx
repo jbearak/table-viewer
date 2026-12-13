@@ -9814,7 +9814,9 @@ export function GridShell({
                 };
             }
             if (anchor) {
-                return build_merge_anchor_cell(anchor.cell, show_formatting, overlay, font_size_px, diff_colors);
+                return build_merge_anchor_cell(
+                    anchor.cell, show_formatting, overlay, font_size_px, diff_colors, git_compare,
+                );
             }
             const grid_cell = build_grid_cell(
                 source_column,

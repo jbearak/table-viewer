@@ -299,8 +299,12 @@ export const rich_text_cell_renderer: CustomRenderer<RichTextGridCell> = {
             for (const segment of line) {
                 if (rtl ? pen_x <= left : pen_x >= right) break;
                 const truncated = segment.text.length > max_chars;
+                // Never hand fillText half of a surrogate pair.
                 const text = truncated
-                    ? segment.text.slice(0, max_chars)
+                    ? segment.text.slice(
+                        0,
+                        /[\uD800-\uDBFF]/.test(segment.text[max_chars - 1] ?? '') ? max_chars - 1 : max_chars,
+                    )
                     : segment.text;
                 const font = variant_of(variants, segment.style);
                 if (font !== last_font) {

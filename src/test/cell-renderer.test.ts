@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { GridCellKind } from '../webview/glide-data-grid';
+import { GridCellKind, getDefaultTheme } from '../webview/glide-data-grid';
+import { is_rich_text_cell, rich_text_cell_renderer } from '../webview/rich-text-cell-renderer';
 import {
     build_grid_cell,
     build_merge_anchor_cell,
@@ -965,11 +966,114 @@ describe('evicted merge anchor paint', () => {
         expect(first.data).not.toBe(second.data);
     });
 
-    it('shows both sides of long compare labels without wrapping or rich layout', () => {
-        const text = 'x\n'.repeat(16_000);
-        const painted = build_merge_anchor_cell(rc(text), true, { diff_base: 'old', bg: 'red' }, 13, colors);
+    /** Draw a painted anchor through the renderer Glide uses for its kind,
+     * at a narrow column, and return the text runs in paint order. */
+    const painted_text = (painted: ReturnType<typeof build_merge_anchor_cell>, width: number): string[] => {
+        if (painted.kind !== GridCellKind.Custom || !is_rich_text_cell(painted)) {
+            throw new Error('Expected a rich text cell');
+        }
+        const calls: string[] = [];
+        const ctx = {
+            font: '', fillStyle: '', textBaseline: 'middle',
+            measureText: (s: string) => ({ width: s.length * 7, actualBoundingBoxAscent: 9, actualBoundingBoxDescent: 3 }),
+            fillText(text: string) { calls.push(text); },
+            fillRect() {}, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {},
+            moveTo() {}, lineTo() {}, stroke() {},
+        } as unknown as CanvasRenderingContext2D;
+        rich_text_cell_renderer.draw({
+            ctx, theme: {
+                ...getDefaultTheme(), baseFontFull: '13px sans', headerFontFull: '600 13px sans',
+                markerFontFull: '9px sans', fontFamily: 'sans',
+            },
+            rect: { x: 0, y: 0, width, height: 24 }, cell: painted, col: 0, row: 0,
+            highlighted: false, hoverAmount: 0, hoverX: undefined, hoverY: undefined,
+            cellFillColor: '#fff', imageLoader: undefined as never, spriteManager: undefined as never,
+            hyperWrapping: false, requestAnimationFrame: () => {}, drawState: [undefined, () => {}],
+            frameTime: 0, overrideCursor: undefined,
+        }, painted);
+        return calls;
+    };
+
+    it('paints the current value of a long compare label first, the old one struck through', () => {
+        // 287 characters of old label: past the bounded rich layout, like the
+        // overflow merge whose page was evicted.
+        const old = 'DENIED The previous application ' + 'x\n'.repeat(128);
+        const painted = build_merge_anchor_cell(rc('APPROVED'), true, { diff_base: old, bg: 'red' }, 13, colors, true);
         expect(painted).toMatchObject({
-            kind: GridCellKind.Text, displayData: 'old → ' + 'x '.repeat(16_000),
+            kind: GridCellKind.Custom, allowOverlay: false, readonly: true,
+            copyData: 'APPROVED', themeOverride: { bgCell: 'red' },
+        });
+        if (painted.kind !== GridCellKind.Custom || !is_rich_text_cell(painted)) throw new Error('rich');
+        const { lines, allow_wrapping } = painted.data;
+        expect(allow_wrapping).toBeUndefined();
+        expect(lines).toHaveLength(1);
+        const [current, , before] = lines[0];
+        expect(current).toEqual({ text: 'APPROVED', diff_color: 'green' });
+        expect(before).toMatchObject({ style: { strikethrough: true }, diff_color: 'red' });
+        expect(before.text.startsWith('DENIED The previous application x x')).toBe(true);
+        // A 100 px column shows the current value before anything else.
+        expect(painted_text(painted, 100)[0]).toBe('APPROVED');
+    });
+
+    it('bounds both sides of a long compare label', () => {
+        const text = 'x\n'.repeat(16_000);
+        const painted = build_merge_anchor_cell(rc(text), true, { diff_base: 'y'.repeat(40_000) }, 13, colors, true);
+        if (painted.kind !== GridCellKind.Custom || !is_rich_text_cell(painted)) throw new Error('rich');
+        const segments = painted.data.lines.flat();
+        expect(segments.length).toBe(3);
+        for (const segment of [segments[0], segments[2]]) {
+            expect(segment.text.length).toBeLessThanOrEqual(256);
+            expect(segment.text.endsWith('…')).toBe(true);
+        }
+        expect(segments[0]).toMatchObject({ diff_color: 'green' });
+        expect(segments[0].text.startsWith('x x x')).toBe(true);
+        expect(segments.at(-1)).toMatchObject({ style: { strikethrough: true }, diff_color: 'red' });
+        expect(painted.copyData).toBe(text);
+    });
+
+    it('strikes through a long label Compare shows as deleted', () => {
+        const old = 'DENIED ' + 'x'.repeat(400);
+        const painted = build_merge_anchor_cell(rc(old), true, { compare_deleted: true }, 13, colors, true);
+        if (painted.kind !== GridCellKind.Custom || !is_rich_text_cell(painted)) throw new Error('rich');
+        expect(painted.data.lines.flat()).toEqual([
+            expect.objectContaining({ style: { strikethrough: true }, diff_color: 'red' }),
+        ]);
+        expect(painted_text(painted, 100)[0].startsWith('DENIED')).toBe(true);
+    });
+
+    it('draws a long right-to-left compare label right to left', () => {
+        const hebrew = 'אושר '.repeat(80);
+        const painted = build_merge_anchor_cell(rc(hebrew), true, { diff_base: 'נדחה '.repeat(80) }, 13, colors, true);
+        if (painted.kind !== GridCellKind.Custom || !is_rich_text_cell(painted)) throw new Error('rich');
+        expect(painted.data.rtl).toBe(true);
+        // The arrow points at the current value, which RTL puts on the right.
+        expect(painted.data.lines.flat()[1].text).toBe(' → ');
+        const latin = build_merge_anchor_cell(rc('x'.repeat(400)), true, { diff_base: 'y' }, 13, colors, true);
+        if (latin.kind !== GridCellKind.Custom || !is_rich_text_cell(latin)) throw new Error('rich');
+        expect(latin.data.rtl).toBeUndefined();
+    });
+
+    it('keeps the Diff toggle and pending removals on the plain old → new text outside Compare', () => {
+        const old = 'DENIED ' + 'x'.repeat(300);
+        const diffed = build_merge_anchor_cell(rc('APPROVED'), true, { diff_base: old }, 13, colors);
+        expect(diffed).toMatchObject({ kind: GridCellKind.Text, displayData: old + ' → APPROVED' });
+        const removed = build_merge_anchor_cell(rc(old), true, { compare_deleted: true }, 13, colors);
+        expect(removed).toMatchObject({ kind: GridCellKind.Text, displayData: old });
+    });
+
+    it('never paints half of a surrogate pair at a narrow width', () => {
+        const painted = build_merge_anchor_cell(
+            rc('a'.repeat(24) + '😀' + 'z'.repeat(300)), true, { diff_base: 'old' }, 13, colors, true,
+        );
+        const first = painted_text(painted, 100)[0];
+        expect(first).toBe('a'.repeat(24));
+    });
+
+    it('keeps a long label with no comparison as plain text', () => {
+        const text = 'x\n'.repeat(16_000);
+        const painted = build_merge_anchor_cell(rc(text), true, { bg: 'red' }, 13, colors);
+        expect(painted).toMatchObject({
+            kind: GridCellKind.Text, displayData: 'x '.repeat(16_000),
             themeOverride: { bgCell: 'red' }, allowOverlay: false, readonly: true,
         });
         expect(painted).not.toHaveProperty('allowWrapping');
