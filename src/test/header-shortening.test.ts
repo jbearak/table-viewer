@@ -22,9 +22,14 @@ function letters(column: number): string {
 
 /** One sheet "S" with Header Row on: `columns` distinct names of `length` characters over two data rows. */
 async function headed(columns: number, length: number) {
-    const names = Array.from({ length: columns }, (_, column) => `${'Q'.repeat(length - 3)}${String(column).padStart(3, '0')}`);
+    return opened(Array.from({ length: columns }, (_, column) => `${'Q'.repeat(length - 3)}${String(column).padStart(3, '0')}`));
+}
+
+async function opened(names: readonly string[], formula?: string) {
     const body = `<sheetData>${row(1, names.map((name, column) => cell(`${letters(column)}1`, name)))}`
-        + `${row(2, names.map((_, column) => cell(`${letters(column)}2`, column + 1)))}`
+        + `${row(2, names.map((_, column) => (column === 2 && formula !== undefined
+            ? cell('C2', { f: formula, v: 1 })
+            : cell(`${letters(column)}2`, column + 1))))}`
         + `${row(3, names.map((_, column) => cell(`${letters(column)}3`, column + 2)))}</sheetData>`;
     const source = await build_source_from_buffer(
         build_fixture_xlsx({ sheets: [{ name: 'S', body }] }),
@@ -43,15 +48,41 @@ describe('header names in the webview snapshot', () => {
         expect(transform_schema_for_sheet(webview)).toBe(transform_schema_for_sheet(host));
     });
 
-    it('cuts and marks names past the limit, and both sides build the same schema from the cut', async () => {
+    it('cuts and marks names past the limit, and sends the schema the host takes from the full names', async () => {
         const { host, webview } = await headed(256, 2_100);
         expect(256 * 2_100).toBeGreaterThan(HEADER_TEXTS_SHORTENED_ABOVE);
         expect(host.columnNames?.[0]).toHaveLength(2_100);
         expect(webview).toMatchObject({ columnNamesShortened: true, columnHeaderEditTextsShortened: true });
         expect(webview.columnNames?.[0]).toHaveLength(1_024);
         const schema = transform_schema_for_sheet(host);
+        expect(webview.transformSchema).toBe(schema);
         expect(transform_schema_for_sheet(webview)).toBe(schema);
-        expect(schema.length).toBeLessThan(256 * 1_030);
+        expect(schema).toMatch(/^\["S",256,"sha256:[0-9a-f]{64}"\]$/);
+    });
+
+    it('names a sheet by its full names in order, so columns trading places keep their views apart', async () => {
+        const names = Array.from({ length: 256 }, (_, column) => `${'Q'.repeat(2_100)}${column}`);
+        const original = (await opened(names)).host;
+        const swapped_source = (await opened([names[1], names[0], ...names.slice(2)])).source;
+        const swapped = swapped_source.meta().sheets[0];
+        const schema = transform_schema_for_sheet(original);
+        expect(transform_schema_for_sheet(swapped)).not.toBe(schema);
+        const legacy = JSON.stringify([original.name, original.columnCount, original.columnNames]);
+        for (const stored of [schema, legacy]) {
+            const state = normalize_workbook_snapshot_state({
+                transforms: [{ schema: stored, sort: [{ colIndex: 0, direction: 'asc' }], filters: [] }],
+                columnVisibility: [{ schema: stored, hiddenColumns: [0] }],
+            } as never, swapped_source.meta());
+            expect(state.transforms?.[0]).toBeUndefined();
+            expect(state.columnVisibility?.[0]).toBeUndefined();
+        }
+    });
+
+    it('counts header texts at what JSON writes them as', async () => {
+        // 256 names of 2,048 control characters: 524,288 characters, but six times that in JSON.
+        const { webview } = await opened(Array.from({ length: 256 }, (_, column) => `${'_x0001_'.repeat(2_044)}${String(column).padStart(4, '0')}`));
+        expect(webview.columnNamesShortened).toBe(true);
+        expect(JSON.stringify(webview.columnNames).length).toBeLessThan(2 * 1024 * 1024);
     });
 
     it('judges edit texts on their own total, and leaves them out of the schema', () => {
@@ -129,6 +160,18 @@ describe('header names in the webview snapshot', () => {
         expect(prospective).toBe(transform_schema_for_sheet(reopened));
         expect(prospective_transform_schema(host, { ...entry, columnMap: entry.columnMap, insertedColumns: [] }, undefined))
             .toBe(transform_schema_for_sheet(host));
+    });
+
+    it('keeps a structured dependency whose name normalization reorders across the cut', async () => {
+        const target = `${'Q'.repeat(1_000)}a${'\u0315'.repeat(220)}\u0300`;
+        const names = ['Other', target, ...Array.from({ length: 254 }, (_, column) => `${'M'.repeat(2_100)}${column}`)];
+        const { source } = await opened(names, `[@${target}]`);
+        const host = source.meta();
+        const sent = snapshot_meta(host);
+        expect(sent.sheets[0].columnNamesShortened).toBe(true);
+        const edits = [{ sheetIndex: 0, row: 1, column: 1 }];
+        expect(compile_workbook_formula_graph(host.sheets).invalidatedBy(edits).forSheet(0).has(1, 2)).toBe(true);
+        expect(compile_workbook_formula_graph(sent.sheets).invalidatedBy(edits).forSheet(0).has(1, 2)).toBe(true);
     });
 
     it('keeps a formula\'s dependency on a column named past the cut', () => {

@@ -12,7 +12,7 @@ import { project_renderable_cell_highlight_state } from './cell-highlights';
 import {
     HEADER_TEXTS_SHORTENED_ABOVE,
     header_names_shortened,
-    header_texts_length,
+    header_texts_units,
     sanitize_excel_header_active,
     sanitize_excel_header_overrides,
     shortened_header_text,
@@ -673,9 +673,9 @@ export function normalize_workbook_snapshot_state(
  * names, or header edit texts, add up to more than
  * `HEADER_TEXTS_SHORTENED_ABOVE` gets them cut for the webview and marked
  * (`columnNamesShortened`, `columnHeaderEditTextsShortened`); the webview
- * then copies and renames no header of that sheet, and its views are kept
- * under the schema both sides build from the cut names. The host keeps the
- * full names. Delimited, Parquet and .dta headers are file text and are
+ * then copies and renames no header of that sheet, and keeps its views under
+ * the `transformSchema` the host took from the full names. The host keeps
+ * the full names. Delimited, Parquet and .dta headers are file text and are
  * never cut; the schema rule reads their full names on both sides.
  */
 export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
@@ -685,13 +685,18 @@ export function snapshot_meta(meta: WorkbookMeta): WorkbookMeta {
         // the promoted names); delimited, Parquet and .dta grids are unnamed.
         if (sheet.unnamedSingleSheet === true) return sheet;
         const names = header_names_shortened(sheet);
-        const edit_texts = header_texts_length(sheet.columnHeaderEditTexts) > HEADER_TEXTS_SHORTENED_ABOVE;
+        const edit_texts = header_texts_units(sheet.columnHeaderEditTexts) > HEADER_TEXTS_SHORTENED_ABOVE;
         if (!names && !edit_texts) return sheet;
         changed = true;
         return {
             ...sheet,
             ...(names && sheet.columnNames !== undefined
-                ? { columnNames: sheet.columnNames.map(shortened_header_text), columnNamesShortened: true as const }
+                ? {
+                    columnNames: sheet.columnNames.map(shortened_header_text),
+                    columnNamesShortened: true as const,
+                    // Taken from the full names, which the webview no longer has.
+                    transformSchema: transform_schema_for_sheet(sheet),
+                }
                 : {}),
             ...(edit_texts && sheet.columnHeaderEditTexts !== undefined
                 ? {
@@ -723,7 +728,7 @@ export function snapshot_configuration<C extends { readonly gitCompare?: Workboo
         if (changes.length === 0) return changes;
         if (
             (sheet === undefined || !header_names_shortened(sheet))
-            && header_texts_length(changes.map((change) => change.base)) <= HEADER_TEXTS_SHORTENED_ABOVE
+            && header_texts_units(changes.map((change) => change.base)) <= HEADER_TEXTS_SHORTENED_ABOVE
         ) return changes;
         (too_long ??= compare.changedColumnNames.map(() => false))[index] = true;
         return changes.map(({ col }) => ({ col, base: '' }));

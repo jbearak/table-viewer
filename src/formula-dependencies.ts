@@ -582,26 +582,22 @@ export interface FormulaDependencySheet {
 }
 
 /**
- * Columns whose cut name could begin a longer referenced name. A cut name
- * keeps `HEADER_PREVIEW_CHARACTERS`; its last two are left out of the test so
- * a pair or a combining mark split by the cut cannot hide a match.
+ * Columns whose name the snapshot cut. Normalization and case folding can
+ * shorten or reorder a name across the cut, so no test on the kept part says
+ * which longer names a reference cannot be: any of them may be its column.
  */
-const cut_name_keys = new WeakMap<readonly string[], readonly (readonly [number, string])[]>();
+const cut_columns_of = new WeakMap<readonly string[], readonly number[]>();
 
-function cut_name_candidates(column_names: readonly string[], name_key: string): number[] {
-    let keys = cut_name_keys.get(column_names);
-    if (keys === undefined) {
-        const built: (readonly [number, string])[] = [];
+function cut_columns(column_names: readonly string[]): readonly number[] {
+    let columns = cut_columns_of.get(column_names);
+    if (columns === undefined) {
+        const built: number[] = [];
         column_names.forEach((name, column) => {
-            if (name.length === HEADER_PREVIEW_CHARACTERS) {
-                built.push([column, header_name_key(name.slice(0, HEADER_PREVIEW_CHARACTERS - 2))]);
-            }
+            if (name.length === HEADER_PREVIEW_CHARACTERS) built.push(column);
         });
-        keys = built;
-        cut_name_keys.set(column_names, keys);
+        columns = built;
+        cut_columns_of.set(column_names, columns);
     }
-    const columns: number[] = [];
-    for (const [column, key] of keys) if (name_key.startsWith(key)) columns.push(column);
     return columns;
 }
 
@@ -672,13 +668,13 @@ function resolved_structured_dependencies(
             if (exact.length !== 1) continue;
             first_column = last_column = exact[0];
         } else {
-            // On a sheet whose names the snapshot cut, a name can match any
-            // column whose cut name it equals or begins with: depend on the
-            // span of them, one record, so no result goes stale.
-            const candidates = [...exact, ...cut_name_candidates(source.columnNames, name_key)];
-            if (candidates.length === 0) continue;
-            first_column = Math.min(...candidates);
-            last_column = Math.max(...candidates);
+            // On a sheet whose names the snapshot cut, a name can be any cut
+            // column's: depend on the span of them and of its exact matches,
+            // one record, so no result goes stale.
+            const cut = cut_columns(source.columnNames);
+            if (exact.length === 0 && cut.length === 0) continue;
+            first_column = Math.min(...exact, ...cut);
+            last_column = Math.max(...exact, ...cut);
         }
         const header_row = source.excelFirstRowHeader.sourceRow ?? 0;
         const source_row_count = source.sourceRowCount ?? 0;
