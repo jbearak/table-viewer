@@ -14554,7 +14554,7 @@ describe('sorting and filtering', () => {
     it('asks the host for a Parquet or .dta histogram on every reopen, as the file can change on disk', async () => {
         const { post_message } = await render_app();
         const meta = make_meta(['Sheet1']);
-        meta.sheets[0] = { ...meta.sheets[0], pagedByMeasuredText: true };
+        meta.sheets[0] = { ...meta.sheets[0], pagedByMeasuredText: true, readsFileOnDemand: true };
         await dispatch_host_message(initial_snapshot_message(meta));
         post_message.mockClear();
         await open_grid_filter();
@@ -14571,6 +14571,42 @@ describe('sorting and filtering', () => {
         expect(latest_histogram_request(post_message)).toMatchObject({
             columnIndex: 0, generation: 1, sourceGeneration: 1,
         });
+    });
+
+    it('asks the host for a Parquet or .dta histogram on every reopen under Compare, which pages without the measure', async () => {
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sheet1']);
+        // As Compare sends a Parquet or .dta working-tree sheet: its pages
+        // carry the other side's text, so it drops the host's page measure,
+        // but the sheet still reads its file as it goes.
+        meta.sheets[0] = { ...meta.sheets[0], readsFileOnDemand: true };
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            configuration: {
+                gitCompare: {
+                    pairings: [],
+                    sheetStatuses: ['matched'],
+                    changedColumnNames: [[]],
+                    counts: { addedRows: 0, deletedRows: 0, movedRows: 0, changedCells: 0 },
+                    degraded: false, moveSearchTruncated: false,
+                },
+            },
+        }));
+        post_message.mockClear();
+        await open_grid_filter();
+        const first = latest_histogram_request(post_message);
+        await dispatch_host_message({
+            type: 'filterHistogram', sheetIndex: 0, columnIndex: 0,
+            requestId: first.requestId, generation: 1, sourceGeneration: 1,
+            bins: [{ lo: 0, hi: 1, count: 7 }],
+        });
+        await click_button('Cancel');
+        post_message.mockClear();
+        // The file may have been rewritten in place with no row request since:
+        // the host, which checks the file, answers.
+        await open_grid_filter();
+        const second = latest_histogram_request(post_message);
+        expect(second).toMatchObject({ columnIndex: 0, generation: 1, sourceGeneration: 1 });
+        expect(second.requestId).not.toBe(first.requestId);
     });
 
     it('asks the host again for a kept histogram once rows came back unavailable', async () => {

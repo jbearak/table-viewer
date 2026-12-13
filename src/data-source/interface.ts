@@ -188,6 +188,14 @@ export interface SheetMeta {
      * panel-core.ts `row_page_size_reply`). Set only by Parquet and .dta.
      */
     pagedByMeasuredText?: true;
+    /**
+     * The sheet's rows are read from its file as they are asked for, and the
+     * file can be rewritten in place with nothing in the webview knowing, so
+     * the webview keeps no answer of its own (a filter histogram) and asks the
+     * host, whose caches check the file first. Set only by Parquet and .dta;
+     * Compare keeps it where it drops `pagedByMeasuredText`.
+     */
+    readsFileOnDemand?: true;
     merges: MergeRange[];             // from types.ts (rowSpan + colSpan)
     hasFormatting: boolean;
     /** Workbook-resolved A1 references used to invalidate cached formula results. */

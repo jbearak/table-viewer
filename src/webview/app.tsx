@@ -12041,8 +12041,9 @@ export function App(): React.JSX.Element {
         const key = `${request_source_generation}:${sheet_index}:${column_index}`;
         // A Parquet or .dta sheet reads its file as it goes, and the file can
         // change on disk with nothing here knowing: the host's own cache
-        // answers as fast and checks the file first.
-        const reads_file = meta_ref.current?.sheets[sheet_index]?.pagedByMeasuredText === true;
+        // answers as fast and checks the file first. Compare keeps this flag
+        // (not the page measure) for such a working-tree file.
+        const reads_file = meta_ref.current?.sheets[sheet_index]?.readsFileOnDemand === true;
         const cached = reads_file ? undefined : histogram_cache_ref.current.get(key);
         if (cached) {
             set_filter_histogram({

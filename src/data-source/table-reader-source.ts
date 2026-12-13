@@ -248,6 +248,7 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
                 columnCount: this.variables.length,
                 estimatedRowBytes: shape.estimatedRowBytes,
                 pagedByMeasuredText: true,
+                readsFileOnDemand: true,
                 merges: [],
                 hasFormatting: true,
                 columnNames: this.variables.map((variable) => variable.name),
