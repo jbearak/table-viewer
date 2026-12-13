@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CellHyperlink, RichText } from '../cell-content';
 import {
     entry_from_wire_overlay,
+    replay_entry_keeping_observed_kind,
     pending_edits_with_replay_writes,
     prepared_content_unchanged,
     replay_cell_key,
@@ -609,5 +610,43 @@ describe('prepared_content_unchanged', () => {
 
     it('refuses when the cell count moved', () => {
         expect(prepared_content_unchanged([cell('a')], [cell('a'), cell('b')])).toBe(false);
+    });
+});
+
+describe('replay_entry_keeping_observed_kind', () => {
+    const acknowledged: CsvDirtyEntry = {
+        value: '81', base: '42', baseKind: 'n', formattingKnown: true, observedBase: { value: '42', kind: 't' },
+    };
+
+    it('keeps the kind the replaced entry observed under the same file text', () => {
+        expect(replay_entry_keeping_observed_kind(
+            acknowledged,
+            { value: '', base: '42', baseKind: 'n', formattingKnown: true },
+        )).toEqual({ value: '', base: '42', baseKind: 'n', formattingKnown: true, observedBase: { value: '42', kind: 't' } });
+        expect(replay_entry_keeping_observed_kind(
+            acknowledged,
+            { value: '', base: '30', formattingKnown: true, observedBase: { value: '42' } },
+        )).toEqual({ value: '', base: '30', formattingKnown: true, observedBase: { value: '42', kind: 't' } });
+    });
+
+    it('leaves an entry alone when the file side it names is different or already has a kind', () => {
+        const other_text: CsvDirtyEntry = { value: '', base: '73', formattingKnown: true };
+        expect(replay_entry_keeping_observed_kind(acknowledged, other_text)).toBe(other_text);
+        const own_kind: CsvDirtyEntry = { value: '', base: '42', observedBase: { value: '42', kind: 'b' } };
+        expect(replay_entry_keeping_observed_kind(acknowledged, own_kind)).toBe(own_kind);
+        const plain: CsvDirtyEntry = { value: '', base: '42', formattingKnown: true };
+        expect(replay_entry_keeping_observed_kind({ value: '1', base: '42' }, plain)).toBe(plain);
+        expect(replay_entry_keeping_observed_kind('legacy', plain)).toBe(plain);
+        expect(replay_entry_keeping_observed_kind(undefined, plain)).toBe(plain);
+        expect(replay_entry_keeping_observed_kind(acknowledged, null)).toBe(null);
+        expect(replay_entry_keeping_observed_kind(acknowledged, 'legacy')).toBe('legacy');
+    });
+
+    it('drops nothing when the kept kind matches the base the entry records', () => {
+        // The observation equals the entry's own base side, so no observed side is stored.
+        expect(replay_entry_keeping_observed_kind(
+            { value: '1', base: '42', baseKind: 't', observedBase: { value: '42', kind: 't' } },
+            { value: '', base: '42', baseKind: 't' },
+        )).toEqual({ value: '', base: '42', baseKind: 't' });
     });
 });

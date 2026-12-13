@@ -8564,7 +8564,7 @@ describe('xlsx edit sessions', () => {
                 await panel.__receive({
                     type: 'saveCsv',
                     operation: workbook_request(session, id, save_worksheet({
-                        edits: { '3:0': entry.value },
+                        edits: { '3:0': dirty.value as string },
                         dirtyEdits: { '3:0': dirty },
                     })),
                 });
@@ -8588,7 +8588,7 @@ describe('xlsx edit sessions', () => {
                 await vscode_mock.__getActiveWatchers()[0].__fireChange();
                 await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before);
             };
-            return { entry, save, tail, saved, rewrite_again };
+            return { entry, save, tail, saved, rewrite_again, panel, session, people };
         }
 
         it('keeps a value another program re-stored as text with the same digits', async () => {
@@ -8619,6 +8619,104 @@ describe('xlsx edit sessions', () => {
             const confirmed = await save('undo-typing-confirmed', adopted as never);
             expect(confirmed.success).toBe(true);
             expect(tail()).not.toContain('<is><t>42</t></is>');
+        });
+
+        it('keeps an acknowledged kind conflict when Undo and Redo replay a retype over it', async () => {
+            const { build_cell_history_delta, history_value, overlay_state_from_dirty_entry } = await import(
+                '../webview/history-cell-state-model'
+            );
+            const { create_history_store } = await import('../webview/history-store');
+            const { build_prepare_request, build_commit_request } = await import(
+                '../webview/history-replay-request-model'
+            );
+            const { read_state_from_prepared_replay } = await import('../webview/history-replay-wire-model');
+            const { plan_history_replay } = await import('../webview/history-replay-model');
+            const { entry, save, tail, rewrite_again, panel, session, people } = await undo_saved_typing(
+                (row) => row.replace('><v>42</v></c>', ' t="inlineStr"><is><t>42</t></is></c>'),
+            );
+            // The user saw the number-to-text change and accepted it.
+            const refused = await save('acknowledge-kind', entry);
+            const observed = (refused as unknown as {
+                rejection: { observedBases: Record<string, unknown> };
+            }).rejection.observedBases['3:0'];
+            expect(observed).toEqual({ value: '42', kind: 't' });
+            const acknowledged = dirty_entry_with_observed_file_base(entry as never, observed as never);
+            // Then typed 81 over the cell (the editor keeps both kinds), as one recorded gesture.
+            const retyped = { ...acknowledged, value: '81' };
+            await panel.__receive({
+                type: 'pendingEditsChanged',
+                editSessionId: session,
+                sequence: 1,
+                sheetIndex: 0,
+                sheetName: 'People',
+                worksheetId: people.worksheetId,
+                edits: { '3:0': retyped },
+            });
+            await wait_for_observable(() => panel.__messages.some((message) => (
+                (message as { type?: string }).type === 'pendingEditsAcknowledged'
+            )));
+            const history = create_history_store();
+            history.stage_record({
+                label: 'Edit cell',
+                changes: [{
+                    kind: 'cell',
+                    delta: build_cell_history_delta({
+                        worksheet: people,
+                        sourceRow: 3,
+                        sourceColumn: 0,
+                        before: overlay_state_from_dirty_entry(acknowledged),
+                        after: overlay_state_from_dirty_entry(retyped as never),
+                        persistedValue: history_value('42'),
+                        persistedHyperlink: null,
+                    })!,
+                }],
+            })!.commit();
+            let durable: Record<string, unknown> = retyped;
+            const replay = async (direction: 'undo' | 'redo') => {
+                const top = history.snapshot().undoStack.at(-1)!;
+                const before = panel.__messages.length;
+                const request = build_prepare_request(top, direction, {
+                    read_overlay: () => overlay_state_from_dirty_entry(durable as never),
+                    next_id: (prefix: string) => `${prefix}-retype-${direction}`,
+                } as never)!;
+                await panel.__receive({ type: 'prepareHistoryReplay', request });
+                const reply = (...types: string[]) => () => panel.__messages.slice(before).find(
+                    (message) => types.includes((message as { type?: string }).type ?? ''),
+                ) as { type: string; prepared?: never; committed?: { cells: { entry: unknown }[] } } | undefined;
+                const prepared_reply = reply('historyReplayPrepared', 'historyReplayPrepareRefused');
+                await wait_for_observable(() => prepared_reply() !== undefined);
+                expect(prepared_reply()!.type).toBe('historyReplayPrepared');
+                const prepared = prepared_reply()!.prepared!;
+                const plan = plan_history_replay(top.action, direction, read_state_from_prepared_replay(prepared));
+                if (plan.kind !== 'plan') throw new Error(`${direction} refused: ${plan.reason}`);
+                await panel.__receive({
+                    type: 'commitHistoryReplay',
+                    request: build_commit_request(prepared, plan, `mutation-retype-${direction}`, 0)!,
+                });
+                const committed = reply('historyReplayCommitted', 'historyReplayCommitRefused');
+                await wait_for_observable(() => committed() !== undefined);
+                expect(committed()!.type).toBe('historyReplayCommitted');
+                // What the host stored is what the renderer installs.
+                durable = committed()!.committed!.cells[0].entry as Record<string, unknown>;
+                return durable;
+            };
+            expect(await replay('undo')).toMatchObject({
+                value: '', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' },
+            });
+            expect(await replay('redo')).toMatchObject({
+                value: '81', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 't' },
+            });
+            // Another program stores the number again: that is a change since
+            // the user's acknowledgment, so Save must say so.
+            await rewrite_again(
+                '<c r="A4" t="inlineStr"><is><t>42</t></is></c>',
+                '<c r="A4"><v>42</v></c>',
+            );
+            expect(await save('after-retype-replay', durable)).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', keys: ['3:0'], observedBases: { '3:0': { value: '42', kind: 'n' } } },
+            });
+            expect(tail()).toContain('<c r="A4"><v>42</v></c>');
         });
 
         it('reads the stored kind from the bytes Save verified, not an earlier read', async () => {
