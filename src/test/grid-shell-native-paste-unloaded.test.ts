@@ -2088,3 +2088,30 @@ it('stops, whole, a paste that reaches across a column already marked removed', 
         warnings: ctx.warnings,
     }).toEqual({ values: ['v10', 'v10', 'v10'], edits: 0, warnings: [NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE] });
 });
+
+it('stops a queued paste reaching into a row added by something other than a paste ahead of it', async () => {
+    const view = await mount({ hold_append: true, rows: 50 });
+    await view.take('copy', 2);
+    // The first would append row 50.
+    const finish_first = await view.start_paste(49);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    // The second, queued, reaches past the last row to row 51.
+    view.external_text('p2a\np2b\np2c\np2d');
+    const finish_second = await view.start_paste(48, false);
+    // Meanwhile a row is added by something other than a paste (a composed
+    // row, say): it takes row 50, and the first stops, appending nothing.
+    await act(async () => {
+        expect(view.pending.append_rows('s', ['other'], {
+            id: 'plain', format: { kind: 'none' },
+        }, 1)).toBe(true);
+    });
+    view.release_append();
+    await finish_first();
+    await finish_second();
+    // The second does not take row 50 as rows a paste ahead of it appended.
+    expect(ctx.warnings).toEqual([NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE, NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE]);
+    expect(view.on_append_rows).toHaveBeenCalledTimes(1);
+    expect(view.pending.snapshot().appendedRows.map((row) => row.id)).toEqual(['other']);
+    expect(view.store.snapshot().size).toBe(0);
+    expect([48, 49, 50].map((row) => view.text(1, row))).toEqual(['old48', 'old49', '']);
+});
