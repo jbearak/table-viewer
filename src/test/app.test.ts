@@ -13664,6 +13664,8 @@ describe('editing session save and release', () => {
         await click_button('Review changes');
         const review_text = container!
             .querySelector('.external-change-review')?.textContent ?? '';
+        // The review is there, naming the change it can name.
+        expect(review_text).toContain('Type changed in the file (number → text).');
         expect(review_text).not.toContain('can\'t confirm');
     });
 
