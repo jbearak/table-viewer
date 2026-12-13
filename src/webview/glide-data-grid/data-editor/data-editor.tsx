@@ -4373,7 +4373,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
 
             if (focused && getCellsForSelection !== undefined) {
                 // Fork: a multiple selection copies as Excel copies it, its
-                // ranges joined when they share rows or columns (see
+                // ranges closed up into one block when they tile a grid (see
                 // joinSelectionRanges). Otherwise, and for any cut of a
                 // range with ranges kept beside it, nothing is copied rather
                 // than one range.
@@ -4409,17 +4409,14 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 const toCopy: number[] = [];
                 let copied: ReturnType<typeof hostRows> | undefined;
                 if (joined !== undefined) {
-                    const [{ x, y, width, height }] = joined.ranges;
-                    if (joined.axis === "rows") {
-                        copied = hostRows(
-                            range(y, y + height),
-                            joined.ranges.flatMap(r => range(r.x, r.x + r.width)),
-                            height
-                        );
-                    } else {
-                        const rowsRead = joined.ranges.flatMap(r => range(r.y, r.y + r.height));
-                        copied = hostRows(rowsRead, range(x, x + width), rowsRead.length);
-                    }
+                    const rowsRead = joined.rowSpans.length === 1
+                        ? range(joined.rowSpans[0].y, joined.rowSpans[0].y + joined.rowSpans[0].height)
+                        : joined.rowSpans.flatMap(span => range(span.y, span.y + span.height));
+                    copied = hostRows(
+                        rowsRead,
+                        joined.columnSpans.flatMap(span => range(span.x, span.x + span.width)),
+                        rowsRead.length
+                    );
                 } else if (rowSelection) {
                     // Fork: read no more rows than the host allows (a cut past
                     // it was refused above).
@@ -4443,20 +4440,47 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
                 pendingCutCellsRef.current = undefined;
                 if (joined !== undefined) {
-                    const parts: (readonly (readonly GridCell[])[])[] = [];
-                    for (const r of joined.ranges) {
-                        let thunk = getCellsForSelection(r, abortControllerRef.current.signal);
-                        if (typeof thunk !== "object") {
-                            thunk = await thunk();
+                    // Synchronous when the cells are at hand, so the write
+                    // lands while the event's clipboard is writable.
+                    const read = (r: Rectangle) => {
+                        const thunk = getCellsForSelection(r, abortControllerRef.current.signal);
+                        return typeof thunk === "object"
+                            ? blankCoveredCells(thunk, r.x, r.y)
+                            : thunk().then(cells => blankCoveredCells(cells, r.x, r.y));
+                    };
+                    const { rowSpans, columnSpans } = joined;
+                    let cells: readonly (readonly GridCell[])[];
+                    if (rowSpans.length === 1 && columnSpans.length === 1) {
+                        // One range copies the fetched cells as they are.
+                        const block = read({ ...rowSpans[0], ...columnSpans[0] });
+                        cells = block instanceof Promise ? await block : block;
+                    } else {
+                        // Each row span's blocks, left to right, then the
+                        // next row span below them.
+                        const joinedRows: (readonly GridCell[])[] = [];
+                        for (const rowSpan of rowSpans) {
+                            const parts: (readonly (readonly GridCell[])[])[] = [];
+                            for (const columnSpan of columnSpans) {
+                                const block = read({ ...rowSpan, ...columnSpan });
+                                parts.push(block instanceof Promise ? await block : block);
+                            }
+                            if (parts.length === 1) {
+                                for (const rowCells of parts[0]) joinedRows.push(rowCells);
+                                continue;
+                            }
+                            for (let row = 0; row < rowSpan.height; row++) {
+                                const joinedRow: GridCell[] = [];
+                                for (const part of parts) {
+                                    for (const cell of part[row]) joinedRow.push(cell);
+                                }
+                                joinedRows.push(joinedRow);
+                            }
                         }
-                        parts.push(blankCoveredCells(thunk, r.x, r.y));
+                        cells = joinedRows;
                     }
-                    const columnRanges = joined.axis === "rows" ? joined.ranges : joined.ranges.slice(0, 1);
                     copyToClipboardWithHeaders(
-                        joined.axis === "rows"
-                            ? parts[0].map((_, row) => parts.flatMap(part => part[row]))
-                            : parts.flat(),
-                        columnRanges.flatMap(r => range(r.x - rowMarkerOffset, r.x + r.width - rowMarkerOffset))
+                        cells,
+                        columnSpans.flatMap(span => range(span.x - rowMarkerOffset, span.x + span.width - rowMarkerOffset))
                     );
                 } else if (rowSelection) {
                     const cells = toCopy.map(rowIndex => {

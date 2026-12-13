@@ -6575,12 +6575,12 @@ describe('GridShell pending-edit Diff painting', () => {
 
 describe('GridShell Copy of a multiple selection', () => {
     // The harness hides source column B: display columns 0 and 1 are A and C.
-    const copy_with = async (current: Record<string, unknown>) => {
+    const copy_with = async (current: Record<string, unknown>, unloaded?: number) => {
         const write = vi.fn(async (_text: string) => {});
         Object.defineProperty(navigator, 'clipboard', {
             configurable: true, value: { writeText: write },
         });
-        grid_mock.get_row.mockImplementation((row = 0) => [
+        grid_mock.get_row.mockImplementation((row = 0) => row === unloaded ? undefined : [
             { raw: `a${row}`, formatted: `a${row}`, bold: false, italic: false },
             { raw: `b${row}`, formatted: `b${row}`, bold: false, italic: false },
             { raw: `c${row}`, formatted: `c${row}`, bold: false, italic: false },
@@ -6630,6 +6630,46 @@ describe('GridShell Copy of a multiple selection', () => {
             rangeStack: [{ x: 0, y: 0, width: 2, height: 1 }],
         });
         expect(write).toHaveBeenCalledWith('a0\tc0\na2\tc2');
+    });
+
+    it('Ctrl+C closes up ranges that tile a grid on both axes', async () => {
+        const one = (x: number, y: number) => ({ x, y, width: 1, height: 1 });
+        const write = await copy_with({ cell: [1, 2], range: one(1, 2), rangeStack: [one(0, 0), one(1, 0), one(0, 2)] });
+        expect(write).toHaveBeenCalledWith('a0\tc0\na2\tc2');
+        expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
+    it('Ctrl+C of joined ranges with a row not loaded copies blanks for it and says so', async () => {
+        const write = await copy_with({
+            cell: [0, 2],
+            range: { x: 0, y: 2, width: 2, height: 1 },
+            rangeStack: [{ x: 0, y: 0, width: 2, height: 1 }],
+        }, 2);
+        expect(write).toHaveBeenCalledWith('a0\tc0\n\t');
+        expect(grid_mock.post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringContaining('rows beyond the loaded range were blank'),
+        });
+    });
+
+    it('the cell menu offers Copy selection from a one-cell cursor with a kept range', async () => {
+        await render_grid(props());
+        const select = grid_mock.props!.onGridSelectionChange as (selection: unknown) => void;
+        await act(async () => select({
+            columns: compact([]),
+            rows: compact([]),
+            current: {
+                cell: [1, 0],
+                range: { x: 1, y: 0, width: 1, height: 1 },
+                rangeStack: [{ x: 0, y: 0, width: 1, height: 2 }],
+            },
+        }));
+        const open = grid_mock.props!.onCellContextMenu as (cell: [number, number], event: unknown) => void;
+        await act(async () => open([1, 0], {
+            bounds: { x: 120, y: 20, width: 140, height: 20 },
+            localEventX: 10, localEventY: 10, preventDefault: vi.fn(),
+        }));
+        expect(menu_button_labels()).toContain('Copy selection');
     });
 
     it('a refused native Copy or Cut of a multiple selection says why', async () => {
@@ -6716,6 +6756,27 @@ describe('GridShell link-only edits', () => {
         }));
         expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
         expect(write).toHaveBeenCalledWith('added externally');
+    });
+
+    it('native Copy keeps the reloaded cell value kind with a pending link only', async () => {
+        // A link-only entry must not decide how the copied text pastes: the
+        // loaded string 00123 pastes as the string it is.
+        grid_mock.get_row.mockReturnValue([
+            { raw: '00123', rawType: 'string', formatted: '00123', bold: false, italic: false },
+            null, null,
+        ]);
+        const store = create_edit_session_store({ session_id: 'copy-reload' }, {
+            '0:0': { value: '', base: '', link: { kind: 'internal', location: 'Sheet1!A2' }, baseLink: null },
+        });
+        await render_grid(props({
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            edit_session_id: 'copy-reload',
+            edit_session: store,
+        }));
+        const read = grid_mock.props!.getCellContent as (cell: [number, number]) => unknown;
+        expect(read([0, 0])).toMatchObject({ copyData: '00123', clipboardData: { literal: 'string' } });
     });
 
     it('guarded Copy of a formatted number with a pending link only copies what the grid shows', async () => {

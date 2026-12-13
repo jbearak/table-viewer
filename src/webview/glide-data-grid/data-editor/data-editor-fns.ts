@@ -237,16 +237,18 @@ export function toggleBoolean(data: boolean | null | undefined): boolean | null 
 
 /**
  * Fork addition: how a copy reads a selection's ranges (the current range and
- * its `rangeStack`), as Excel copies a multiple selection. Ranges that share
- * their rows join side by side, left to right (`axis: "rows"`); ranges that
- * share their columns join top to bottom (`axis: "columns"`). One range reads
- * as itself. A range inside another adds no cell and is dropped. Anything
- * else, partly overlapping ranges among them, is undefined: Excel's "This
- * action won't work on multiple selections".
+ * its `rangeStack`), as Excel copies a multiple selection: the ranges must
+ * tile a grid of row spans by column spans, which the copy closes up into one
+ * block. Ranges that share their rows join side by side (one row span);
+ * ranges that share their columns join top to bottom (one column span); A1,
+ * C1, A3 and C3 join as a 2 by 2 block. Spans are in grid order. One range
+ * reads as itself. A range inside another adds no cell and is dropped.
+ * Anything else, partly overlapping ranges among them, is undefined: Excel's
+ * "This action won't work on multiple selections".
  */
 export interface JoinedSelectionRanges {
-    readonly axis: "rows" | "columns";
-    readonly ranges: readonly Rectangle[];
+    readonly rowSpans: readonly { readonly y: number; readonly height: number }[];
+    readonly columnSpans: readonly { readonly x: number; readonly width: number }[];
 }
 
 export function joinSelectionRanges(ranges: readonly Rectangle[]): JoinedSelectionRanges | undefined {
@@ -258,25 +260,29 @@ export function joinSelectionRanges(ranges: readonly Rectangle[]): JoinedSelecti
     // Of two equal ranges the first is kept.
     const kept = ranges.filter((range, index) => !ranges.some((other, otherIndex) =>
         otherIndex !== index && contains(other, range) && (!contains(range, other) || otherIndex < index)));
-    if (kept.length <= 1) return { axis: "rows", ranges: kept };
-    const [first] = kept;
-    const join = (
-        axis: "rows" | "columns",
-        start: (range: Rectangle) => number,
-        size: (range: Rectangle) => number
-    ): JoinedSelectionRanges | undefined => {
-        const sorted = [...kept].sort((left, right) => start(left) - start(right));
-        for (let index = 1; index < sorted.length; index++) {
-            const previous = sorted[index - 1];
-            if (start(previous) + size(previous) > start(sorted[index])) return undefined;
+    // The distinct spans on one axis, in order, or undefined when two overlap.
+    const spans = (start: (range: Rectangle) => number, size: (range: Rectangle) => number) => {
+        const distinct: Rectangle[] = [];
+        for (const range of kept) {
+            if (!distinct.some(span => start(span) === start(range) && size(span) === size(range))) {
+                distinct.push(range);
+            }
         }
-        return { axis, ranges: sorted };
+        distinct.sort((left, right) => start(left) - start(right));
+        for (let index = 1; index < distinct.length; index++) {
+            const previous = distinct[index - 1];
+            if (start(previous) + size(previous) > start(distinct[index])) return undefined;
+        }
+        return distinct;
     };
-    if (kept.every(range => range.y === first.y && range.height === first.height)) {
-        return join("rows", range => range.x, range => range.width);
+    const rows = spans(range => range.y, range => range.height);
+    const columns = spans(range => range.x, range => range.width);
+    // Kept ranges are distinct, so as many as the grid has blocks fill it.
+    if (rows === undefined || columns === undefined || kept.length !== rows.length * columns.length) {
+        return undefined;
     }
-    if (kept.every(range => range.x === first.x && range.width === first.width)) {
-        return join("columns", range => range.y, range => range.height);
-    }
-    return undefined;
+    return {
+        rowSpans: rows.map(({ y, height }) => ({ y, height })),
+        columnSpans: columns.map(({ x, width }) => ({ x, width })),
+    };
 }

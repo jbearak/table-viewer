@@ -21,11 +21,12 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
-const columns = [{ title: "A", width: 140 }, { title: "B", width: 140 }];
-const values = [["Alpha", "Bravo"], ["Charlie", "Delta"], ["Echo", "Foxtrot"]];
+const columns = [{ title: "A", width: 140 }, { title: "B", width: 140 }, { title: "C", width: 140 }];
+const values = [["Alpha", "Bravo", "Xray"], ["Charlie", "Delta", "Yankee"], ["Echo", "Foxtrot", "Zulu"]];
 
 function setup(current: NonNullable<GridSelection["current"]>) {
     const onCopyRows = vi.fn();
+    const onBeforeCut = vi.fn();
     const onMultipleSelectionsRefused = vi.fn();
     const onSelectionChange = vi.fn();
     function Harness() {
@@ -50,6 +51,7 @@ function setup(current: NonNullable<GridSelection["current"]>) {
                 setSelection(next);
             },
             onCopyRows,
+            onBeforeCut,
             onMultipleSelectionsRefused,
         });
     }
@@ -67,7 +69,7 @@ function setup(current: NonNullable<GridSelection["current"]>) {
         fireEvent(window, event);
         return { written, prevented: event.defaultPrevented };
     };
-    return { canvas, clipboard, onCopyRows, onMultipleSelectionsRefused, onSelectionChange };
+    return { canvas, clipboard, onBeforeCut, onCopyRows, onMultipleSelectionsRefused, onSelectionChange };
 }
 
 const cell = (range: Rectangle, rangeStack: readonly Rectangle[]) => ({
@@ -137,8 +139,11 @@ it("native cut of a cursor inside a kept range cuts nothing and says so", () => 
         range: { x: 1, y: 0, width: 1, height: 1 },
         rangeStack: [kept],
     });
-    const { written } = grid.clipboard("cut");
+    // The review probe: the cut ran onBeforeCut and wrote all four cells.
+    const { written, prevented } = grid.clipboard("cut");
+    expect(prevented).toBe(true);
     expect([...written]).toEqual([]);
+    expect(grid.onBeforeCut).not.toHaveBeenCalled();
     expect(grid.onMultipleSelectionsRefused).toHaveBeenCalledWith("cut");
     expect(grid.onCopyRows).not.toHaveBeenCalled();
 });
@@ -153,6 +158,25 @@ it("native copy of a cursor inside a kept range copies that range", () => {
 
 it("native copy of partly overlapping ranges copies nothing and says so", () => {
     const grid = setup(cell({ x: 0, y: 1, width: 1, height: 2 }, [{ x: 0, y: 0, width: 1, height: 2 }]));
+    const { written } = grid.clipboard("copy");
+    expect([...written]).toEqual([]);
+    expect(grid.onMultipleSelectionsRefused).toHaveBeenCalledWith("copy");
+});
+
+it("native copy closes up ranges that tile a grid on both axes (A1, C1, A3, C3)", () => {
+    const one = (x: number, y: number) => ({ x, y, width: 1, height: 1 });
+    const grid = setup(cell(one(2, 2), [one(0, 0), one(2, 0), one(0, 2)]));
+    const { written } = grid.clipboard("copy");
+    expect(written.get("text/plain")).toBe("Alpha\tXray\nEcho\tZulu");
+    expect(grid.onCopyRows).toHaveBeenCalledWith(expect.objectContaining({
+        action: "copy", rows: [{ start: 0, end: 0 }, { start: 2, end: 2 }], columns: [0, 2], copied: 2, selected: 2,
+    }));
+    expect(grid.onMultipleSelectionsRefused).not.toHaveBeenCalled();
+});
+
+it("native copy of ranges that leave a hole in the grid copies nothing and says so", () => {
+    const one = (x: number, y: number) => ({ x, y, width: 1, height: 1 });
+    const grid = setup(cell(one(0, 2), [one(0, 0), one(2, 0)]));
     const { written } = grid.clipboard("copy");
     expect([...written]).toEqual([]);
     expect(grid.onMultipleSelectionsRefused).toHaveBeenCalledWith("copy");

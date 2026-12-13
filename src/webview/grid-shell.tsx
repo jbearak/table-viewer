@@ -9878,23 +9878,28 @@ export function GridShell({
             );
             // No cut or copy provenance for cells the host withheld.
             if (source_row === undefined || row_withheld) return grid_cell;
+            // A link-only entry leaves the value, its formula and its kind
+            // to the loaded cell, as the copied text does.
+            const value_dirty = dirty !== undefined && dirty_entry_value_dimension_present(dirty)
+                ? dirty
+                : undefined;
             const dirty_formula_source = edit_syntax === 'markdown'
-                && dirty !== undefined
-                && xlsx_edit_writes_formula(dirty.value, dirty.valueRuns?.runs)
-                ? dirty.value
+                && value_dirty !== undefined
+                && xlsx_edit_writes_formula(value_dirty.value, value_dirty.valueRuns?.runs)
+                ? value_dirty.value
                 : undefined;
             const dirty_formula = dirty_formula_source === undefined
                 ? undefined
                 : formula_text_for(
                     dirty_formula_source,
-                    dirty?.formulaAnchors,
-                    dirty?.valueEditOrder ?? 0,
+                    value_dirty?.formulaAnchors,
+                    value_dirty?.valueEditOrder ?? 0,
                 );
             const loaded_formula = loaded_cell?.formula === undefined
                 ? undefined
                 : formula_text_for(loaded_cell.formula, undefined);
             const formula = dirty_formula ?? (
-                dirty === undefined && edit_syntax === 'markdown'
+                value_dirty === undefined && edit_syntax === 'markdown'
                     ? loaded_formula
                     : undefined
             );
@@ -9909,7 +9914,7 @@ export function GridShell({
                     ...(formula === undefined ? {} : { formula }),
                     ...(() => {
                         const literal = edit_syntax === 'markdown'
-                            ? copied_literal(loaded_cell, dirty)
+                            ? copied_literal(loaded_cell, value_dirty)
                             : undefined;
                         return literal === undefined ? {} : { literal };
                     })(),
@@ -12349,8 +12354,9 @@ export function GridShell({
     );
 
     // A range and the ranges kept beside it (Alt+arrow), copied as Excel
-    // copies a multiple selection: joined when they share rows or columns,
-    // else refused with a message. Never one range alone.
+    // copies a multiple selection: closed up into one block when they tile a
+    // grid (joinSelectionRanges), else refused with a message. Never one
+    // range alone.
     const copy_selection_ranges = useCallback((
         current: NonNullable<GridSelection['current']>,
     ) => {
@@ -12359,28 +12365,22 @@ export function GridShell({
             host_bridge.postMessage({ type: 'showWarning', message: multiple_selections_message('copy') });
             return;
         }
-        const [first] = joined.ranges;
-        if (first === undefined) return;
-        if (joined.ranges.length === 1) {
-            copy_rect(first);
-            return;
-        }
-        if (joined.axis === 'rows') {
-            copy_source_selection({
-                y: first.y,
-                height: first.height,
-                source_columns: joined.ranges.flatMap((range) =>
-                    copy_columns.slice(range.x, range.x + range.width)),
-            });
+        const { rowSpans, columnSpans } = joined;
+        const source_columns = columnSpans.flatMap((span) =>
+            copy_columns.slice(span.x, span.x + span.width));
+        const [row_span] = rowSpans;
+        if (row_span === undefined) return;
+        if (rowSpans.length === 1) {
+            copy_source_selection({ y: row_span.y, height: row_span.height, source_columns });
             return;
         }
         copy_source_selection({
-            row_indices: display_row_indices(joined.ranges.map((range) =>
-                ({ start: range.y, end: range.y + range.height - 1 }))),
-            row_count: joined.ranges.reduce((total, range) => total + range.height, 0),
-            source_columns: copy_columns.slice(first.x, first.x + first.width),
+            row_indices: display_row_indices(rowSpans.map((span) =>
+                ({ start: span.y, end: span.y + span.height - 1 }))),
+            row_count: rowSpans.reduce((total, span) => total + span.height, 0),
+            source_columns,
         });
-    }, [copy_columns, copy_rect, copy_source_selection]);
+    }, [copy_columns, copy_source_selection]);
 
     const copy_display_rows = useCallback((intervals: readonly DisplayRowInterval[]) => {
         const row_count_total = intervals.reduce(
@@ -14284,6 +14284,8 @@ export function GridShell({
             discard_edit_cell_count,
             has_distinct_copy_selection: has_explicit_column_selection
                 || has_explicit_row_selection
+                // Ranges kept beside the cursor (Alt+arrow) are part of the selection.
+                || (current_selection?.rangeStack.length ?? 0) > 0
                 || has_distinct_copy_selection(
                     range,
                     merge_index.is_anchor(row, display_col),
