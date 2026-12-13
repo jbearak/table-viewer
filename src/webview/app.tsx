@@ -10083,7 +10083,13 @@ export function App(): React.JSX.Element {
         set_find_status('searching');
         handle.find(query, direction, inclusive).then((result) => {
             if (find_sequence_ref.current !== sequence) return;
-            set_find_status(result.kind !== 'none' ? 'idle' : result.skipped ? 'none-skipped' : 'none');
+            // A scan that stopped short (rows that would not load, or pages
+            // that kept shrinking) did not search every cell: say so.
+            set_find_status(
+                result.kind === 'stopped' ? 'stopped'
+                    : result.kind !== 'none' ? 'idle'
+                        : result.skipped ? 'none-skipped' : 'none',
+            );
         }, (error: unknown) => {
             console.error('Find failed', error);
             if (find_sequence_ref.current === sequence) set_find_status('idle');
