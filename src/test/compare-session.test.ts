@@ -1,3 +1,4 @@
+import { SourceFileChangedError } from '../data-source/source-file';
 import { describe, expect, it, vi } from 'vitest';
 import { CompareDataSource, align_workbook } from '../diff-compare/compare-session';
 import {
@@ -295,6 +296,24 @@ describe('CompareDataSource', () => {
         )).resolves.toBe(true);
         expect(matches).toHaveBeenCalledOnce();
         expect(matches).toHaveBeenCalledWith('expected-digest', is_cancelled);
+    });
+
+    it('serves no diff page, kept or in flight, once a side\'s file changed', async () => {
+        class ChangingSource extends FixtureSource {
+            changed = false;
+            file_changed(): boolean {
+                return this.changed;
+            }
+        }
+        const modified = new ChangingSource([{ name: 'Sheet1', rows: [['a'], ['b']] }]);
+        const source = new CompareDataSource(modified, new FixtureSource([{ name: 'Sheet1', rows: [['a'], ['c']] }]));
+        expect(await source.diff_rows(0, [0, 1])).toBeDefined();
+        modified.changed = true;
+        await expect(source.diff_rows(0, [0, 1])).rejects.toBeInstanceOf(SourceFileChangedError);
+        modified.changed = false;
+        const in_flight = source.diff_rows(0, [1]);
+        modified.changed = true;
+        await expect(in_flight).rejects.toBeInstanceOf(SourceFileChangedError);
     });
 
     it('pads matched sheets to the larger side so deleted rows have grid rows', () => {

@@ -73,6 +73,10 @@ import {
 } from './pending-row-store';
 import type { PendingRowProjection } from './pending-row-projection';
 
+/** A bulk load (Copy Sheet, Find, Go to) ended because the file changed on disk under it. */
+export const FILE_CHANGED_WHILE_LOADING_MESSAGE =
+    'The file changed on disk (its contents, timestamps or permissions) while its rows were loading, '
+    + 'so it is being loaded again. What was loading them stopped; run it again once the file has loaded.';
 export const ROWS_NOT_LOADED_MESSAGE =
     "Some selected rows haven't loaded yet. Scroll to them, then try again.";
 export const FIXED_ROWS_MESSAGE = "The header row and the rows above it can't be deleted.";

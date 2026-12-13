@@ -16,6 +16,7 @@ import {
     type Variable,
 } from '@jbearak/dta-parser';
 import { MAX_SHEET_COLUMNS } from '../spreadsheet-safety';
+import { SourceFileChangedError } from './source-file';
 import {
     DEFERRED_COMPARISON_IDENTITY,
     DEFERRED_FILTER_IDENTITY,
@@ -400,11 +401,12 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
                 this.assert_async_active(epoch, is_cancelled);
             }
         }
-        return {
-            rows: await this.project_indexed(
-                requested, materialized, columns, column_indices, per_chunk, epoch, is_cancelled,
-            ),
-        };
+        const rows = await this.project_indexed(
+            requested, materialized, columns, column_indices, per_chunk, epoch, is_cancelled,
+        );
+        // Published only if no read found the file changed while this one waited.
+        this.assert_async_active(epoch, is_cancelled);
+        return { rows };
     }
 
     column_filter_metadata(
@@ -526,7 +528,19 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         if (this.reader_handle === undefined) {
             throw new Error(`${this.naming.format} source is closed`);
         }
+        // Every read starts here, including one a kept window or block would
+        // answer: a source whose file changed answers nothing from then on.
+        if (this.file_changed()) throw new SourceFileChangedError(this.naming.format);
         return this.reader_handle;
+    }
+
+    /**
+     * Whether a read found the source's file changed on disk since it opened
+     * (see `assert_source_current`). Such a source reads nothing more, kept
+     * windows included; the file is loaded again instead.
+     */
+    file_changed(): boolean {
+        return false;
     }
 
     /** Called by `close()` before the reader closes. */
@@ -646,18 +660,34 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         return this.reading(() => this.open_reader().readColumns(columns, { start, count }));
     }
 
-    /** Run a read of the reader, naming the format in a failure. */
+    /**
+     * Throw if what the reader reads may no longer be the file it opened
+     * over (see `SourceFile.assert_unchanged`). Nothing to check for bytes
+     * held in memory.
+     */
+    protected assert_source_current(): void {}
+
+    /**
+     * Run a read of the reader, naming the format in a failure. A read over
+     * a file changed since the reader opened fails as that change, whether
+     * it threw or not: its values may be the new file's read by the old
+     * file's layout, or mix with values read before.
+     */
     protected reading<T>(read: () => T): T {
+        let result: T;
         try {
-            return read();
+            result = read();
         } catch (error) {
             if (this.reader_handle === undefined) throw error;
+            this.assert_source_current();
             const detail = error instanceof Error ? error.message : String(error);
             const what = (error as Partial<DtaError>).code === 'DTA_CORRUPT'
                 ? this.naming.corrupt
                 : this.naming.failed;
             throw new Error(`${what}: ${detail}`, { cause: error });
         }
+        this.assert_source_current();
+        return result;
     }
 
     /** Canonical raw representation shared by rendered and raw-only reads. */
@@ -821,6 +851,10 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
             throw this.abort_error();
         }
         if (is_cancelled()) throw this.abort_error();
+        // A read in flight when another one found the file changed publishes
+        // nothing: what it read before may be the old file, and what it reads
+        // next would not be.
+        if (this.file_changed()) throw new SourceFileChangedError(this.naming.format);
     }
 
     private abort_error(): Error {

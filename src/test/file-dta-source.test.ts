@@ -9,6 +9,7 @@ import {
     MAX_FILE_BACKED_DTA_ROWS,
     assert_file_backed_dta_row_size,
 } from '../data-source/file-dta-source';
+import { SourceFileChangedError } from '../data-source/source-file';
 
 const fixture = path.join(__dirname, 'fixtures', 'all_types_v118.dta');
 
@@ -29,6 +30,42 @@ describe('FileDtaDataSource', () => {
         } finally {
             file_backed.close();
             buffered.close();
+        }
+    });
+
+    it('reads nothing more from a file rewritten in place after it opened', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-dta-revision-'));
+        const copy = path.join(directory, 'copy.dta');
+        fs.copyFileSync(fixture, copy);
+        const source = await FileDtaDataSource.open(copy);
+        try {
+            expect(source.read_rows(0, 0, 1).rows).toHaveLength(1);
+            const bytes = fs.readFileSync(copy);
+            fs.writeFileSync(copy, bytes);
+            const later = new Date(Date.now() + 5_000);
+            fs.utimesSync(copy, later, later);
+            (source as unknown as { forget_windows(): void }).forget_windows();
+            expect(() => source.read_rows(0, 0, 1)).toThrow(SourceFileChangedError);
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('publishes no indexed read that another read found the file changed under', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-dta-in-flight-'));
+        const copy = path.join(directory, 'copy.dta');
+        fs.copyFileSync(fixture, copy);
+        const source = await FileDtaDataSource.open(copy);
+        try {
+            const first = source.read_raw_columns_indexed_async(0, [0], [0], () => false);
+            const later = new Date(fs.statSync(copy).mtimeMs + 10_000);
+            fs.utimesSync(copy, later, later);
+            expect(() => source.read_rows_indexed(0, [0])).toThrow(SourceFileChangedError);
+            await expect(first).rejects.toThrow(SourceFileChangedError);
+        } finally {
+            source.close();
+            fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 

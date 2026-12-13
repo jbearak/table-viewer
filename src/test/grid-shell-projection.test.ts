@@ -153,6 +153,8 @@ const grid_mock = vi.hoisted(() => ({
     ensure_rows_loaded: vi.fn(async (_start?: number, _end?: number, _on_repage?: 'keep' | 'abandon') => true),
     // The loader's repage counter and row weight (see RowLoader.on_row_page_size).
     repage_count: 0,
+    // Whether the host answered rows `unavailable` (the file changed on disk).
+    rows_unavailable: false,
     row_bytes: 0,
     trim_rows: vi.fn(),
     // Eviction holds. Recorded rather than simulated: what the loader does with a
@@ -285,6 +287,7 @@ vi.mock('../webview/use-row-loader', () => ({
             ensure_row_intervals: grid_mock.ensure_row_intervals,
             ensure_rows_loaded: grid_mock.ensure_rows_loaded,
             repage_count: () => grid_mock.repage_count,
+            rows_unavailable: () => grid_mock.rows_unavailable,
             is_row_withheld: (row: number) => grid_mock.withheld_rows.has(row),
             row_bytes: row_bytes(),
             get_row_bytes: row_bytes,
@@ -577,6 +580,7 @@ afterEach(() => {
     grid_mock.ensure_rows_loaded.mockReset();
     grid_mock.ensure_rows_loaded.mockImplementation(async () => true);
     grid_mock.repage_count = 0;
+    grid_mock.rows_unavailable = false;
     grid_mock.row_bytes = 0;
     grid_mock.trim_rows.mockReset();
     grid_mock.pin_rows.mockReset();
@@ -5854,6 +5858,27 @@ describe('GridShell column projection', () => {
         });
     });
 
+    it('stops Copy Sheet and says why when the file changed on disk while its rows loaded', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        await render_grid(props({ grid_actions_ref }));
+        grid_mock.ensure_rows_loaded.mockImplementation(async () => {
+            grid_mock.rows_unavailable = true;
+            return false;
+        });
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        expect(write_text).not.toHaveBeenCalled();
+        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledTimes(1);
+        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning')).toEqual([[{
+            type: 'showWarning',
+            message: expect.stringMatching(/^The file changed on disk \(its contents, timestamps or permissions\) while its rows were loading/u),
+        }]]);
+    });
+
     it('budgets whole-sheet loading by source width when most columns are hidden', async () => {
         const write_text = vi.fn(async (_text: string) => {});
         Object.defineProperty(navigator, 'clipboard', {
@@ -8868,6 +8893,23 @@ describe('GridShell row auto-fit', () => {
             expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual([[0, 3, 'abandon'], [0, 3, 'abandon']]);
         });
 
+        it('ends fileChanged, saying nothing itself, when the file changed while its rows loaded', async () => {
+            const grid_actions_ref = actions();
+            await render_fit(rows, { grid_actions_ref });
+            grid_mock.ensure_rows_loaded.mockImplementation(async () => {
+                grid_mock.rows_unavailable = true;
+                return false;
+            });
+            let outcome: import('../webview/grid-shell').RowFitScanOutcome | undefined;
+            await act(async () => {
+                outcome = await grid_actions_ref.current!.scan_row_fits();
+            });
+            expect(outcome).toEqual({ kind: 'fileChanged' });
+            // The window shows the outcome's one warning.
+            expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+                (message as { type?: string }).type === 'showWarning')).toEqual([]);
+        });
+
         it('answers cancelled at once when cancelled mid-load, and lets the load\'s pins go when it settles', async () => {
             const grid_actions_ref = actions();
             await render_fit(rows, { grid_actions_ref });
@@ -11362,6 +11404,43 @@ describe('GridShell find', () => {
             finish_load(true);
             expect(await scan).toEqual({ kind: 'stopped' });
         });
+    });
+
+    it('says once why a search stopped when the file changed on disk', async () => {
+        rows_of([['alpha', 'x', 'beta']]);
+        grid_mock.ensure_rows_loaded.mockImplementation(async () => {
+            grid_mock.rows_unavailable = true;
+            return false;
+        });
+        const ref = await render_find({}, 1);
+        expect(await find(ref, 'zzz')).toEqual({ kind: 'stopped' });
+        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning')).toEqual([[{
+            type: 'showWarning',
+            message: expect.stringMatching(/^The file changed on disk/u),
+        }]]);
+    });
+
+    it('says nothing about a changed file for a search cancelled while it loaded', async () => {
+        rows_of([['alpha', 'x', 'beta']]);
+        let finish_load!: (loaded: boolean) => void;
+        grid_mock.ensure_rows_loaded.mockImplementationOnce(() => new Promise((resolve) => {
+            finish_load = resolve;
+        }));
+        const ref = await render_find({}, 1);
+        let scan: Promise<unknown> | undefined;
+        act(() => {
+            scan = ref.current!.find('zzz', 1, true);
+        });
+        await vi.waitFor(() => expect(finish_load).toBeTypeOf('function'));
+        act(() => ref.current!.cancel_find());
+        await act(async () => {
+            grid_mock.rows_unavailable = true;
+            finish_load(false);
+            await scan;
+        });
+        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning')).toEqual([]);
     });
 
     it('a superseded or cancelled search never moves the selection', async () => {

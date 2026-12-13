@@ -35,6 +35,8 @@ export interface UseRowLoader {
     ensure_rows_loaded(start_row: number, end_row: number, on_repage?: OnRepage): Promise<boolean>;
     /** Bumps each time the host shrinks this sheet's pages; see RowLoader. */
     repage_count(): number;
+    /** Whether the host answered `unavailable`: the file changed and is loading again; see RowLoader. */
+    rows_unavailable(): boolean;
     /** The row weight pages, the cache and copies are sized by; see RowLoader. */
     readonly row_bytes: number;
     /** {@link row_bytes} as it is now, for code running after an await. */
@@ -177,6 +179,7 @@ export function use_row_loader(
         [loader],
     );
     const repage_count = useCallback(() => loader.repage_count, [loader]);
+    const rows_unavailable = useCallback(() => loader.source_unavailable, [loader]);
     const get_row_bytes = useCallback(() => loader.row_bytes, [loader]);
     const trim_rows = useCallback(() => loader.trim(), [loader]);
     const pin_rows = useCallback(
@@ -226,6 +229,7 @@ export function use_row_loader(
         get_merge_anchor,
         ensure_rows_loaded,
         repage_count,
+        rows_unavailable,
         get_row_bytes,
         // Read at render: every raise calls on_change, which re-renders.
         row_bytes: loader.row_bytes,

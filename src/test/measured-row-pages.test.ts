@@ -168,6 +168,42 @@ describe('pages of a sheet paged by measured text', () => {
         expect((replies[1] as Extract<Posted, { type: 'rowData' }>).rows[0][1]!.raw).toBe(bigger);
     });
 
+    it('posts no page read before a file change found while its raise was posted', async () => {
+        const big = 'w'.repeat(3_500_000);
+        const bigger = 'w'.repeat(4_000_000);
+        class ChangingSource extends FixtureSource {
+            changed = false;
+            file_changed(): boolean {
+                return this.changed;
+            }
+        }
+        const source = new ChangingSource([heavy_sheet([['a', big], ['b', big], ['c', bigger]])]);
+        const posted: Posted[] = [];
+        const reloads: number[] = [];
+        const core = new ViewerPanelCore({
+            webview: {
+                postMessage: async (message: unknown) => {
+                    posted.push(message as Posted);
+                    // Another read finds the file changed while the raise is posted.
+                    if ((message as Posted).type === 'rowPageSize' && posted.length > 2) source.changed = true;
+                    return true;
+                },
+            },
+        } as never, source, { onSourceChanged: (generation) => reloads.push(generation) });
+        const request = async (start: number, count: number, id: string) => {
+            await core.handle_message({
+                type: 'requestRows', sheetIndex: 0, startRow: start, count, requestId: id, generation: core.generation,
+            });
+        };
+        await request(0, 2, 'first');
+        await request(0, 1, 'second');
+        await request(2, 1, 'raised');
+        const replies = posted.filter((message) => message.requestId === 'raised');
+        expect(replies.map((reply) => reply.type)).toEqual(['rowPageSize', 'rowData']);
+        expect(replies[1]).toMatchObject({ rows: [], unavailable: true });
+        expect(reloads).toEqual([core.source_generation]);
+    });
+
     it('posts ordinary pages whole: a wide page, and 100 rows of 50 KB text', async () => {
         const rows = Array.from({ length: 65 }, () => Array.from({ length: 1000 }, () => 'abcdefghij'));
         const { request } = serve(new FixtureSource([heavy_sheet(rows)]));

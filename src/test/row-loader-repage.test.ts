@@ -175,3 +175,20 @@ describe('RowLoader pages shrunk by the host', () => {
         expect(loader.is_row_withheld(9)).toBe(false);
     });
 });
+
+describe('RowLoader replies for a source whose file changed', () => {
+    it('stores no page, fails the bulk load, and asks again only under a new generation', async () => {
+        const { loader, requests, reply } = harness();
+        const loaded = loader.ensure_rows_loaded(0, 150);
+        const first = requests.shift()!;
+        requests.length = 0;
+        expect(loader.on_row_data({ ...reply(first, 0), unavailable: true })).toBe(true);
+        await expect(loaded).resolves.toBe(false);
+        expect(loader.get_row(0)).toBeUndefined();
+        // Not asked again while the file is reloaded: the same answer would come back.
+        loader.ensure_rows(0, 30);
+        expect(requests).toHaveLength(0);
+        loader.configure(0, 1000, 2, true, 2, 1);
+        expect(requests.map((request) => [request.startRow, request.generation])).toEqual([[0, 2]]);
+    });
+});

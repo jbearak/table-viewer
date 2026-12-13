@@ -710,6 +710,7 @@ import {
     only_appended_rows,
     only_appended_runs,
     ROWS_NOT_LOADED_MESSAGE,
+    FILE_CHANGED_WHILE_LOADING_MESSAGE,
     plan_row_delete,
     plan_row_delete_runs,
     plan_row_restore,
@@ -1608,7 +1609,7 @@ const ROW_FIT_SCAN_CHUNK_PAGES = 16;
 /** How an Auto-fit Rows scan ended: see `scan_row_fits` in GridShell. */
 export type RowFitScanOutcome =
     | { readonly kind: 'fitted'; readonly runs: readonly SourceRowHeightRun[] }
-    | { readonly kind: 'cancelled' | 'changed' | 'unloaded' | 'limit' };
+    | { readonly kind: 'cancelled' | 'changed' | 'unloaded' | 'fileChanged' | 'limit' };
 
 /** What a row fit fits: see `fit_row_heights` in GridShell. */
 type RowFitTarget =
@@ -2433,6 +2434,7 @@ export function GridShell({
         get_merge_anchor,
         ensure_rows_loaded,
         repage_count,
+        rows_unavailable,
         row_bytes,
         get_row_bytes,
         trim_rows,
@@ -5263,6 +5265,16 @@ export function GridShell({
         }
         return { start, end };
     }, [get_page_size]);
+    /**
+     * Tell the user that the operation whose rows did not load stopped because
+     * the file changed on disk (the host loads it again without a word: a
+     * scroll over the change needs none). Once per stopped operation.
+     */
+    const report_rows_unavailable = useCallback((): boolean => {
+        if (!rows_unavailable()) return false;
+        host_bridge.postMessage({ type: 'showWarning', message: FILE_CHANGED_WHILE_LOADING_MESSAGE });
+        return true;
+    }, [rows_unavailable]);
     /** Pin and load each page the chunk's source-backed rows sit on. */
     const load_find_chunk = useCallback(async (
         chunk: FindChunk,
@@ -5365,6 +5377,8 @@ export function GridShell({
                 is_stale,
                 yield_to_ui: () => new Promise((resolve) => setTimeout(resolve, 0)),
             });
+            // Said once, at the search's end; not for one cancelled or superseded.
+            if (result.kind === 'stopped' && !is_stale()) report_rows_unavailable();
             if (result.kind === 'match') {
                 if (is_stale()) return { kind: 'stopped' };
                 select_find_match([result.position.column, result.position.row]);
@@ -5379,6 +5393,7 @@ export function GridShell({
         load_find_chunk,
         plan_find_chunk,
         repage_count,
+        report_rows_unavailable,
         select_find_match,
         visible_source_columns.length,
     ]);
@@ -5675,7 +5690,10 @@ export function GridShell({
                 ?? unloaded_display_row_for_source(source_row);
             if (loader_row === undefined) return false;
             const loaded = await ensure_rows_loaded(loader_row, loader_row);
-            if (!loaded) return false;
+            if (!loaded) {
+                report_rows_unavailable();
+                return false;
+            }
             if (is_current?.() === false) return false;
             display_row = pending_projection.display_row_for_identity({
                 kind: 'source',
@@ -11742,7 +11760,7 @@ export function GridShell({
                 }
                 // The pages shrank mid-load: plan this chunk again at the new size.
                 if (release === 'repaged' && ++repages <= MAX_REPAGE_RETRIES) continue;
-                if (typeof release !== 'function') return { kind: 'unloaded' };
+                if (typeof release !== 'function') return { kind: rows_unavailable() ? 'fileChanged' : 'unloaded' };
                 repages = 0;
                 let measured: ReturnType<typeof measure_row_fits>;
                 try {
@@ -11790,7 +11808,7 @@ export function GridShell({
         } finally {
             if (row_fit_scan_ref.current === token) row_fit_scan_ref.current = null;
         }
-    }, [load_find_chunk, plan_find_chunk]);
+    }, [load_find_chunk, plan_find_chunk, rows_unavailable]);
     const cancel_row_fit_scan = useCallback(() => row_fit_scan_ref.current?.cancel(), []);
     useEffect(() => () => row_fit_scan_ref.current?.cancel(), []);
     // The strip sits where a border was when the pointer last moved. A scroll
@@ -12464,6 +12482,7 @@ export function GridShell({
                 // copy rather than overwrite the clipboard with a now-empty grid.
                 if (rows_to_copy === undefined) {
                     repaged = repage_count() !== revision;
+                    if (!repaged && report_rows_unavailable()) return;
                 } else {
                     // A raise that kept the page size leaves these rows
                     // loaded; the copy still keeps to the raised budget.

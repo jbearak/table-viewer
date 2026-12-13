@@ -88,6 +88,14 @@ export class FileDtaDataSource extends TableReaderSource<DtaReader> {
         });
     }
 
+    protected override assert_source_current(): void {
+        this.file?.assert_unchanged();
+    }
+
+    override file_changed(): boolean {
+        return this.file?.changed === true;
+    }
+
     close(): void {
         super.close();
         this.file?.close();

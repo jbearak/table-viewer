@@ -143,6 +143,12 @@ export class RowLoader {
     /** The heavier row weight the host measured (see {@link on_row_page_size}). */
     private raised_row_bytes = 0;
     private _repage_count = 0;
+    /**
+     * The generation an `unavailable` reply came for: its source's file
+     * changed on disk, and nothing more is asked of it (every answer would be
+     * the same) until the reload brings a new generation.
+     */
+    private unavailable_generation: number | undefined;
     // Outstanding bulk-copy loads: each holds its own range's pages resident
     // until that range is fully cached and the promise settles.
     private load_waiters: Array<{
@@ -367,6 +373,7 @@ export class RowLoader {
     /** Fill available request slots, prioritizing the visible range over copies. */
     private pump_requests(): void {
         if (!this.enabled || this.row_count <= 0) return;
+        if (this.unavailable_generation === this._generation) return;
         if (this.viewport_set) {
             for (const interval of this.viewport) this.request_missing_pages(interval.start, interval.end);
         }
@@ -412,6 +419,7 @@ export class RowLoader {
             this.request_missing_pages(start, end); // touch for LRU recency
             return Promise.resolve(true);
         }
+        if (this.unavailable_generation === this._generation) return Promise.resolve(false);
         return new Promise<boolean>((resolve) => {
             // Register the waiter before requesting, so its range is protected
             // from eviction the moment any of its pages start arriving.
@@ -463,12 +471,33 @@ export class RowLoader {
         return this.pins.size;
     }
 
+    /**
+     * Whether the host answered this generation `unavailable` (its file changed
+     * on disk and is being loaded again): a bulk load that ended `false` ended
+     * for that, not for a sheet switch or a repage.
+     */
+    get source_unavailable(): boolean {
+        return this.unavailable_generation === this._generation;
+    }
+
     /** Ingest a host `rowData` reply. Returns false (and ignores) when stale or malformed. */
     on_row_data(msg: RowDataMsg): boolean {
         if (msg.generation !== this._generation) return false;
         if (msg.sheetIndex !== this.sheet_index) return false;
         const start = msg.startRow;
         if (this.pending.get(start) !== msg.requestId) return false;
+        if (msg.unavailable === true) {
+            this.pending.delete(start);
+            if (this.anchor_requests.has(msg.requestId)) this.anchors.abandon(start);
+            this.unavailable_generation = this._generation;
+            // Bulk loads (Copy, Find, Auto-fit) end unsuccessfully rather than
+            // finish over pages that hold none of their rows.
+            const waiters = this.load_waiters;
+            this.load_waiters = [];
+            for (const waiter of waiters) waiter.resolve(false);
+            this.on_change();
+            return true;
+        }
         if (!Array.isArray(msg.rows) || !Array.isArray(msg.sourceRows)) return false;
         if (msg.rows.length !== msg.sourceRows.length) return false;
         for (let i = 0; i < msg.rows.length; i++) {

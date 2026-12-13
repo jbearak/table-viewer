@@ -3978,7 +3978,10 @@ export type HostMessage =
     // `withheld`: the one row is a blank stand-in for a row of a Parquet or
     // .dta sheet too heavy to post (MAX_ROW_TEXT_BYTES); Find and Copy say so.
     | { type: 'mergeAnchorComplete'; requestId: string }
-    | { type: 'rowData'; sheetIndex: number; startRow: number; rows: (RenderedCell | null)[][]; sourceRows: number[]; withheld?: true; requestId: string; generation: number }
+    // `unavailable`: no rows, because the source's file changed on disk under
+    // it; the host is loading the file again, under a new generation. The page
+    // is not resident, and the grid does not ask for it again in this generation.
+    | { type: 'rowData'; sheetIndex: number; startRow: number; rows: (RenderedCell | null)[][]; sourceRows: number[]; withheld?: true; unavailable?: true; requestId: string; generation: number }
     // Sent instead of (or ahead of) `rowData` for a sheet the host pages by
     // measured text (SheetMeta.pagedByMeasuredText): rows of this sheet weigh at
     // least `estimatedRowBytes`, so page by it. When it makes the grid's pages
