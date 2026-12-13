@@ -16,6 +16,7 @@ import {
     type SavedTailRemovalCommit,
 } from '../webview/history-stack-model';
 import type { PendingTailRemoval } from '../pending-changes';
+import { saved_row_snapshot_fingerprint } from '../saved-append-row';
 import { history_refusal_warning } from '../webview/history-command-model';
 import { create_history_store } from '../webview/history-store';
 import { create_edit_session_store } from '../webview/edit-session-store';
@@ -601,6 +602,51 @@ describe('create_history_store, body starts', () => {
         }])).toEqual({ kind: 'rekeyed', changed: true });
         expect(rows.snapshot().undoStack[0].action.changes[0].kind).toBe('tailRemoval');
         expect(rows.snapshot().undoStack[0].bodyStarts).toEqual({ 'id:rId1': 2 });
+    });
+
+    it('keeps a saved workbook row’s value kinds in the removal its Undo stages', () => {
+        // The host verifies the row by those kinds, and refuses a removal
+        // whose saved row no longer matches its fingerprint.
+        const store = create_history_store();
+        store.stage_record({
+            label: 'Append row',
+            changes: [{
+                kind: 'rowAppend',
+                delta: {
+                    worksheet: SHEET,
+                    pendingRowId: 'pending-a',
+                    before: null,
+                    after: {
+                        id: 'pending-a',
+                        cells: { 0: { value: '42' } },
+                        formatTemplateId: 'plain',
+                        createdOrder: 1,
+                    },
+                    beforeIndex: null,
+                    afterIndex: 0,
+                    formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+                },
+            }],
+        }).commit();
+        const savedRow = Object.freeze({
+            cells: { 0: { value: '42' } },
+            format: { kind: 'none' as const },
+            valueKinds: 'n',
+        });
+        const savedFingerprint = saved_row_snapshot_fingerprint(savedRow);
+        expect(store.rekey_saved_rows([{
+            worksheet: SHEET,
+            pendingRowId: 'pending-a',
+            sourceRow: 8,
+            savedFingerprint,
+            savedRow,
+        }])).toEqual({ kind: 'rekeyed', changed: true });
+        const change = store.snapshot().undoStack[0].action.changes[0];
+        if (change.kind !== 'tailRemoval') throw new Error('expected a saved-row removal');
+        const removal = change.delta.before ?? change.delta.after;
+        expect(removal?.savedRow.valueKinds).toBe('n');
+        expect(removal?.savedFingerprint).toBe(savedFingerprint);
+        expect(saved_row_snapshot_fingerprint(removal!.savedRow)).toBe(savedFingerprint);
     });
 
     it('has no barrier a Header Row change installs', () => {

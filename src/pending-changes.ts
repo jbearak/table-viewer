@@ -436,8 +436,9 @@ export interface SavedAppendedRowSnapshot {
     readonly format: PendingRowFormat;
     /**
      * What each stored cell of an XLSX row is, which its text alone does not
-     * say (the number 42 and the text "42" read alike): one letter per cell
-     * in `cells`' physical order, read back from the saved workbook. Absent on
+     * say (the number 42 and the text "42" read alike): one letter per
+     * non-empty stored cell, in column order, read back from the saved
+     * workbook. Absent on
      * CSV/TSV rows and on receipts recorded before it existed; an XLSX row
      * without it cannot be verified and is never removed.
      */
