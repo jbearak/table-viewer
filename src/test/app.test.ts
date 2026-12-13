@@ -10103,6 +10103,30 @@ describe('editing session save and release', () => {
         });
     });
 
+    it('says a Save deferred behind a paste did not run when a document with no grid replaced its own', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['People'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true, csvEditSessionId: 'outgoing-session' },
+        }));
+        const props = grid_shell_mock.latest_props!;
+        const asked = (props.on_save_deferred_for_paste as () => () => void)();
+        await dispatch_host_message(initial_snapshot_message(make_meta([], false), {
+            generation: 2,
+            sourceGeneration: 2,
+        }));
+        // No grid is mounted for a document with no sheets.
+        (props.editing_ref as { current: unknown }).current = null;
+        grid_shell_mock.request_save.mockClear();
+        post_message.mockClear();
+        await act(async () => { asked(); });
+        expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
+        expect(post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: (await import('../webview/app')).SAVE_AFTER_PASTE_REPLACED_MESSAGE,
+        });
+    });
+
     it('does not run a Save deferred behind a paste in an edit session begun after its own ended', async () => {
         grid_shell_mock.request_save.mockReturnValue(true);
         const { post_message } = await render_app();

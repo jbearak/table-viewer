@@ -4217,6 +4217,11 @@ export function GridShell({
      * appends: run once that paste ends (`admit_paste`), not refused.
      */
     const save_after_paste_ref = useRef<(() => void) | null>(null);
+    /** Whether a Save asked for now waits for the pastes queued before it. */
+    const save_waits_for_paste = useCallback(
+        (): boolean => paste_tickets_ref.current.length > 0,
+        [],
+    );
     const running_paste_ticket = useCallback(
         (): number | undefined => paste_tickets_ref.current[0]?.ticket,
         [],
@@ -8388,14 +8393,15 @@ export function GridShell({
         if (edit_admission_is_fenced() || save_in_flight_ref.current || !edit_session_id) {
             return false;
         }
-        // First, before either editor is folded into the store: an admitted
-        // paste is waiting for its new rows, and would write over the fold
-        // (or stop for it) after the Save took a snapshot without its values.
-        // The Save is taken, and runs once the paste has landed or stopped
-        // (`admit_paste`); presses meanwhile ask for that one Save.
+        // First, before either editor is folded into the store: a paste is
+        // queued, and an admitted one waiting for its new rows would write
+        // over the fold (or stop for it) after the Save took a snapshot
+        // without its values. The Save is taken, and runs once every paste
+        // queued has landed or stopped (`admit_paste`); presses meanwhile,
+        // until it runs, ask for that one Save.
         const defer_for_paste = on_save_deferred_for_paste_ref.current;
-        if (paste_tickets_ref.current[0]?.admitted !== undefined && defer_for_paste !== undefined) {
-            save_after_paste_ref.current ??= defer_for_paste();
+        if (save_after_paste_ref.current !== null || (save_waits_for_paste() && defer_for_paste !== undefined)) {
+            save_after_paste_ref.current ??= defer_for_paste!();
             return true;
         }
         // A press of Undo or Redo is waiting. The Save was asked for after it:
@@ -8452,6 +8458,7 @@ export function GridShell({
         on_save_request,
         read_live_edit,
         refused_for_history_press,
+        save_waits_for_paste,
         worksheet_payload,
     ]);
 
@@ -8704,7 +8711,7 @@ export function GridShell({
         if (!editable_cells && !edits_held_by_pause && !append_in_flight) return;
         const handler = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
-                const paste_waits = paste_tickets_ref.current[0]?.admitted !== undefined;
+                const paste_waits = save_waits_for_paste() || save_after_paste_ref.current !== null;
                 if (!editable_cells && !edits_held_by_pause && !paste_waits) return;
                 e.preventDefault();
                 // A held key asks once: its repeats would stack refusals.
@@ -8718,7 +8725,7 @@ export function GridShell({
         };
         window.addEventListener('keydown', handler);
         return () => window.removeEventListener('keydown', handler);
-    }, [append_in_flight, editable_cells, edits_held_by_pause, on_save_paused, request_save]);
+    }, [append_in_flight, editable_cells, edits_held_by_pause, on_save_paused, request_save, save_waits_for_paste]);
 
     const guarded_clear_dirty = useCallback(() => {
         if (edit_admission_is_fenced() || save_in_flight_ref.current) return;

@@ -640,6 +640,51 @@ it('runs a deferred Save before a press of Undo made after it, and refuses a Sav
     expect(on_history_hold_gesture).toHaveBeenCalledTimes(1);
 });
 
+it('folds a second Save press into the deferred one while the next queued paste reads the clipboard', async () => {
+    const view = await mount({ hold_append: true });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish_first = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    // A second paste whose event carries no data: it reads the clipboard
+    // once it runs, and is not admitted until that read returns.
+    let provide!: (text: string) => void;
+    const read_text = vi.fn(() => new Promise<string>((resolve) => { provide = resolve; }));
+    const clipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { ...clipboard, readText: read_text } });
+    try {
+        ctx.pasted = undefined;
+        act(() => { fireEvent.paste(window, {}); });
+        const second = ctx.pasted!;
+        expect(second).toBeDefined();
+        let saved: { undo: number } | undefined;
+        view.on_save_request.mockImplementation(() => {
+            saved = { undo: view.history.snapshot().undoStack.length };
+            return undefined;
+        });
+        view.release_append();
+        await finish_first();
+        await vi.waitUntil(() => read_text.mock.calls.length === 1);
+        act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+        expect(view.on_save_request).not.toHaveBeenCalled();
+        const was_act = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+        try {
+            provide('second paste');
+            await second;
+        } finally {
+            (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = was_act;
+        }
+        await act(async () => {});
+        await vi.waitUntil(() => view.on_save_request.mock.calls.length > 0);
+        expect(view.on_save_request).toHaveBeenCalledTimes(1);
+        expect(saved).toEqual({ undo: 2 });
+    } finally {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: clipboard });
+    }
+});
+
 it('still saves, with the edit that stopped it, a Save asked for while a paste waited', async () => {
     const view = await mount({ hold_append: true });
     await view.show(ROWS - 16);

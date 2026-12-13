@@ -1245,9 +1245,6 @@ export function App(): React.JSX.Element {
     // so the row loader remounts clean; a new file can otherwise collide with the
     // previous one's generation (both start at 1) and surface stale cached pages.
     const [load_epoch, set_load_epoch] = useState(0);
-    // Counts documents: a new one replaces every store (an initial snapshot).
-    // Bumped where it arrives, before the render that mounts its grid.
-    const loaded_document_ref = useRef(0);
     // Most generation changes replace the grid because transforms and external
     // reloads can change row identity under selection and open UI. A successful
     // save over a natural view only replaces the backing pages, so keep that
@@ -6903,7 +6900,6 @@ export function App(): React.JSX.Element {
                     let correction_required = false;
                     if (snapshot.presentation === 'initial') {
                         note_grid_replaced();
-                        loaded_document_ref.current += 1;
                         set_load_epoch((n) => n + 1);
                         const normalized = initial_normalized_state!;
                         const base = normalize_complete_per_file_state(
@@ -12461,26 +12457,31 @@ export function App(): React.JSX.Element {
     const run_save_after_paste = useCallback(() => {
         const save = save_after_paste_ref.current;
         if (save === null) return;
-        // A window that must be reopened mounts no grid: it says so now.
-        if (editing_ref.current === null && !reopen_required_ref.current) return;
-        save_after_paste_ref.current = null;
-        // Another document replaced this one before the paste ended: its
-        // stores came from the file and its state, not from what was asked
-        // to be saved, and this Save is not the person's for them.
-        if (loaded_document_ref.current !== save.document) {
+        // Another document replaced this one before the paste ended (whether
+        // or not it mounts a grid): its stores came from the file and its
+        // state, not from what was asked to be saved, and this Save is not
+        // the person's for them.
+        if (history_document_ref.current !== save.document) {
+            save_after_paste_ref.current = null;
             host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_REPLACED_MESSAGE });
             return;
         }
         // The edit session it was asked for has ended (a Discard, say) and
-        // another has begun: what that one holds was not asked to be saved,
-        // and what was is gone with its session.
-        if (csv_edit_session_id_ref.current !== save.session) return;
+        // another may have begun: what that one holds was not asked to be
+        // saved, and what was is gone with its session.
+        if (csv_edit_session_id_ref.current !== save.session) {
+            save_after_paste_ref.current = null;
+            return;
+        }
+        // A window that must be reopened mounts no grid: it says so now.
+        if (editing_ref.current === null && !reopen_required_ref.current) return;
+        save_after_paste_ref.current = null;
         with_gesture_ticket(save.ticket, () => request_save_or_remain_dirty());
     }, [request_save_or_remain_dirty, with_gesture_ticket]);
     const defer_save_for_paste = useCallback(() => {
         const save = {
             ticket: gesture_ticket(),
-            document: loaded_document_ref.current,
+            document: history_document_ref.current,
             session: csv_edit_session_id_ref.current,
         };
         return () => {
