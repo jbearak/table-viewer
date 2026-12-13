@@ -26,7 +26,6 @@ import {
     type WorksheetCellValueSource,
     type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
-    root_open_tag,
     type XlsxCellEdit,
 } from './xlsx-cell-write';
 import {
@@ -1567,15 +1566,16 @@ export function xlsx_saved_append_row_reader(
         format_at,
         digest_at: (index) => {
             const row = template_rows[index];
-            const owners = row == null ? undefined : rows.get(row);
+            if (row == null) return null;
+            const owners = rows.get(row);
             if (owners?.length !== 1) return null;
             row_digest ??= row_xml_digest_reader(
-                root_open_tag(xml, sheet_data.start),
-                opening_tag_text(xml, sheet_data),
+                xml,
+                sheet_data,
                 shared_indices,
                 () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
             );
-            return row_digest(xml.subarray(owners[0].start, owners[0].end));
+            return row_digest(xml.subarray(owners[0].start, owners[0].end), row);
         },
         note_rows: () => note_rows ??= worksheet_note_rows(zip, part.path),
         kinds_at: (index) => {

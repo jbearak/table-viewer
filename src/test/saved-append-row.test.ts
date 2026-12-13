@@ -321,6 +321,32 @@ describe('saved appended rows', () => {
                 .toBe(false);
         });
 
+        // Cut can carry a cell's opaque extension markup into a new row.
+        // Change only its payload, without a workbook rewrite stripping it.
+        function extension(payload: string): string {
+            return '<c r="A3"><v>42</v><extLst><ext uri="test">' + payload + '</ext></extLst></c>';
+        }
+
+        it('preserves significant whitespace inside an extension', async () => {
+            const cell = extension('<p:payload xmlns:p="urn:p" xml:space="preserve"> <p:field/></p:payload>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('> <', '>  <'))).toBe(false);
+        });
+
+        it('compares the namespace of a type named in an extension', async () => {
+            const cell = extension('<p:payload xmlns:p="urn:p" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+                + 'xmlns:t="urn:one" xsi:type="t:value"/>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+            expect(await verifies(cell, cell.replace('xmlns:t', 'xmlns:q').replace('t:value', 'q:value'))).toBe(true);
+        });
+
+        it('keeps namespace bindings used by opaque extension values', async () => {
+            const cell = extension('<p:data xmlns:p="urn:p" xmlns:t="urn:one" kind="t:name">t:text</p:data>');
+            expect(await verifies(cell, cell)).toBe(true);
+            expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
+        });
+
         it('keeps the writer’s plain text equivalent when another program shares it', async () => {
             expect(await verifies(
                 '<c r="A3" t="inlineStr"><is><t xml:space="preserve">Bob</t></is></c>',
@@ -410,6 +436,22 @@ describe('saved appended rows', () => {
                 expect(snapshot_of(source, 2, after).rowXmlDigest).toBe(savedRow.rowXmlDigest);
                 expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
             }
+        });
+
+        it('keeps a new hyperlink label when an empty cell becomes a link-only cell', async () => {
+            const linked = (cell: string, label: string) => {
+                const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c>' + cell));
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                zip.replace(SHEET, enc.encode(xml.replace('</sheetData>',
+                    `</sheetData><hyperlinks><hyperlink ref="B3" location="People!A1"${label}/></hyperlinks>`)));
+                return zip.write();
+            };
+            const before = linked('<c r="B3"/>', '');
+            const savedRow = snapshot_of(await build_source_from_buffer(before, 'book.xlsx'), 2, before);
+            const after = linked('', ' display="Approved by Maria"');
+            const source = await build_source_from_buffer(after, 'book.xlsx');
+            expect(source_row_cells_for_fingerprint(source, 0, 2)[1].value).toBe('Approved by Maria');
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
         });
 
         it('ignores an empty default cell but keeps a cell with style or metadata', async () => {

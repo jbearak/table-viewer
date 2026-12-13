@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import { shallow_tree, type Node } from './ooxml-element-tree';
 import { is_spreadsheetml, qname_prefix, SPREADSHEETML_NS } from './ooxml-spreadsheetml';
-import { find_tag_end, is_self_closing, utf8_text, xml_character_data } from './ooxml-worksheet-scan';
-import { decode_xstring, namespace_declarations, xml_attributes } from './ooxml-xml';
+import {
+    find_tag_end, index_of_bytes, is_self_closing, opening_tag_text, utf8_text, xml_character_data, type Span,
+} from './ooxml-worksheet-scan';
+import { decode_xstring, get_attr, namespace_declarations, xml_attributes } from './ooxml-xml';
 import { root_open_tag } from './xlsx-cell-write';
+import { parse_link_ref, scan_worksheet_hyperlinks } from './xlsx-hyperlink-write';
 
 // A stored row can contain much more than the grid renders. Compare the XML
 // tree, normalizing only representations the writer or Excel can interchange.
@@ -14,8 +17,10 @@ interface Element {
     attrs: Attribute[];
     content: (Element | string)[];
 }
-type Scope = (prefix: string) => string;
+type Scope = (prefix: string, optional?: boolean) => string;
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
+const XSI_NS = 'http://www.w3.org/2001/XMLSchema-instance';
+const ELEMENT_ONLY = new Set(['row', 'c', 'is', 'si', 'r', 'rPr', 'rPh', 'extLst']);
 const AC_NS = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac';
 const ROW_FLAGS = new Set(['hidden', 'customHeight', 'customFormat', 'collapsed', 'thickTop', 'thickBot', 'ph']);
 
@@ -23,9 +28,10 @@ function digest(value: unknown): string {
     return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-function document_scope(prefix: string): string {
+function document_scope(prefix: string, optional = false): string {
     if (prefix === 'xml') return XML_NS;
     if (prefix === '') return SPREADSHEETML_NS;
+    if (optional) return '';
     throw new Error('Unknown namespace prefix');
 }
 
@@ -34,12 +40,26 @@ function scope_at(tag: string, parent: Scope): Scope {
     // Repeating a very long namespace URI on every descendant can dwarf the
     // original part. Represent each nonstandard URI once, at its declaration.
     for (const [prefix, uri] of bindings) {
-        if (uri && uri !== XML_NS && uri !== AC_NS && !is_spreadsheetml(uri)) bindings.set(prefix, digest(uri));
+        if (uri && uri !== XML_NS && uri !== AC_NS && uri !== XSI_NS && !is_spreadsheetml(uri)) {
+            bindings.set(prefix, digest(uri));
+        }
     }
-    return bindings.size === 0 ? parent : (prefix) => bindings.get(prefix) ?? parent(prefix);
+    return bindings.size === 0 ? parent : (prefix, optional) => bindings.get(prefix) ?? parent(prefix, optional);
 }
 
-function read_element(xml: Uint8Array, node: Node, parent: Scope): Element {
+// A vocabulary we don't know may use qualified names as data. Keep the
+// literal value and the bindings of possible prefixes, including inherited
+// ones. Only a known QName such as xsi:type can shed its prefix spelling.
+function extension_value(value: string, scope: Scope): string {
+    const bindings = new Map<string, string>();
+    for (const match of value.matchAll(/(?:^|\s)([^\s:]+):/gu)) {
+        const prefix = match[1];
+        bindings.set(prefix, scope(prefix, true));
+    }
+    return JSON.stringify([value, scope(''), [...bindings]]);
+}
+
+function read_element(xml: Uint8Array, node: Node, parent: Scope, preserve_space: boolean): Element {
     const tag = utf8_text(xml, node.start, node.tag_end + 1);
     const scope = scope_at(tag, parent);
     const ns = scope(qname_prefix(tag.slice(1).split(/[\s/>]/u, 1)[0]));
@@ -47,20 +67,32 @@ function read_element(xml: Uint8Array, node: Node, parent: Scope): Element {
     for (const [key, value] of xml_attributes(tag)) {
         if (key === 'xmlns' || key.startsWith('xmlns:')) continue;
         const prefix = qname_prefix(key);
-        attrs.push(prefix ? [scope(prefix), key.slice(prefix.length + 1), value] : ['', key, value]);
+        const uri = prefix ? scope(prefix) : '';
+        const local = prefix ? key.slice(prefix.length + 1) : key;
+        if (uri === XML_NS && local === 'space') preserve_space = value === 'preserve';
+        if (uri === XSI_NS && local === 'type') {
+            // Unlike ordinary text, this attribute names a type in scope.
+            const type = value.trim();
+            attrs.push([uri, local, JSON.stringify([scope(qname_prefix(type)), type.slice(type.indexOf(':') + 1)])]);
+        } else {
+            const opaque = (!is_spreadsheetml(ns) && !uri) || (uri && uri !== XML_NS && uri !== AC_NS);
+            attrs.push([uri, local, opaque ? extension_value(value, scope) : value]);
+        }
     }
     attrs.sort(([a, b], [c, d]) => a < c ? -1 : a > c ? 1 : b < d ? -1 : b > d ? 1 : 0);
     const content: Element['content'] = [];
     let position = node.tag_end + 1;
+    const ignore_indent = !preserve_space && is_spreadsheetml(ns) && ELEMENT_ONLY.has(node.local);
     const text_until = (end: number) => {
         if (end <= position) return;
         const text = xml_character_data(xml, position, end);
-        if (text === '' || (node.children.length && /^[ \t\n\r]+$/u.test(text))) return;
-        content.push(node.local === 't' && is_spreadsheetml(ns) ? decode_xstring(text) : text);
+        if (text === '' || (ignore_indent && /^[ \t\n\r]+$/u.test(text))) return;
+        content.push(!is_spreadsheetml(ns) ? extension_value(text, scope)
+            : node.local === 't' ? decode_xstring(text) : text);
     };
     for (const child of node.children) {
         text_until(child.start);
-        content.push(read_element(xml, child, scope));
+        content.push(read_element(xml, child, scope, preserve_space));
         position = is_self_closing(xml, child.start, child.tag_end)
             ? child.tag_end + 1 : find_tag_end(xml, child.inner_end) + 1;
     }
@@ -154,7 +186,9 @@ function check_depth(depth: number): boolean {
 /** Read only the requested items into the result, releasing each tree on close. */
 function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<number, string> {
     const hashes = new Map<number, string>();
-    const scope = scope_at(root_open_tag(xml, xml.length), document_scope);
+    const root_tag = root_open_tag(xml, xml.length);
+    const scope = scope_at(root_tag, document_scope);
+    const preserve = get_attr(root_tag, 'xml:space') === 'preserve';
     let index = -1;
     let root: Node | undefined;
     const tree = shallow_tree(xml, MAX_DEPTH + 1, {
@@ -167,7 +201,7 @@ function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<numbe
         },
         retain: (node) => {
             if (node !== root?.children[0]) return true;
-            hashes.set(index, string_digest(read_element(xml, node, scope)));
+            hashes.set(index, string_digest(read_element(xml, node, scope, preserve)));
             return false;
         },
     });
@@ -177,13 +211,38 @@ function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<numbe
     return hashes;
 }
 
+// A single-cell link supplies the cell's visible label only when the c
+// element is absent. Capture both the stored label and whether it is active.
+function link_labels(sheet: Uint8Array): Map<number, [string, string][]> {
+    const labels = new Map<number, [string, string][]>();
+    if (index_of_bytes(sheet, 'hyperlink') === -1) return labels;
+    for (const { ref, display } of scan_worksheet_hyperlinks(sheet)) {
+        if (display === null || ref.includes(':')) continue;
+        const address = parse_link_ref(ref);
+        if (!address) continue;
+        const list = labels.get(address.firstRow) ?? [];
+        list.push([ref, display]);
+        labels.set(address.firstRow, list);
+    }
+    return labels;
+}
+
 /** One reader per worksheet. Only a row using shared strings needs their part. */
 export function row_xml_digest_reader(
-    worksheet: string,
-    sheet_data: string,
+    sheet: Uint8Array,
+    data: Span,
     wanted: ReadonlySet<number>,
     read_shared: () => Uint8Array | null,
-): (xml: Uint8Array) => string | null {
+): (xml: Uint8Array, source_row: number) => string | null {
+    let labels: ReturnType<typeof link_labels>;
+    try {
+        labels = link_labels(sheet);
+    } catch {
+        return () => null;
+    }
+    const worksheet = root_open_tag(sheet, data.start);
+    const sheet_data = opening_tag_text(sheet, data);
+    const preserve = (get_attr(sheet_data, 'xml:space') ?? get_attr(worksheet, 'xml:space')) === 'preserve';
     const scope = scope_at(sheet_data, scope_at(worksheet, document_scope));
     let shared = new Map<number, string>();
     if (wanted.size) {
@@ -194,11 +253,11 @@ export function row_xml_digest_reader(
             // Only rows whose cells need a missing item are unverifiable.
         }
     }
-    return (xml) => {
+    return (xml, source_row) => {
         try {
             const tree = shallow_tree(xml, MAX_DEPTH + 1, { keep: (_, __, depth) => check_depth(depth) });
             if (!tree) return null;
-            const row = read_element(xml, tree, scope);
+            const row = read_element(xml, tree, scope, preserve);
             if (!is_spreadsheetml(row.ns) || row.name !== 'row') return null;
             const attrs = row.attrs.filter(([ns, name, value]) => {
                 if (ns) return !(ns === AC_NS && name === 'dyDescent');
@@ -211,7 +270,11 @@ export function row_xml_digest_reader(
                 const key = is_element(child, row.ns, 'c') ? cell_key(child, shared, default_style) : child;
                 if (key !== undefined) content.push(key);
             }
-            return digest([row.ns, attrs, content]);
+            const links = labels.get(source_row);
+            if (!links) return digest([row.ns, attrs, content]);
+            const present = new Set(row.content.flatMap((child) =>
+                is_element(child, row.ns, 'c') ? [attr(child, 'r')?.toUpperCase()] : []));
+            return digest([row.ns, attrs, content, links.map(([ref, label]) => [ref, label, present.has(ref)])]);
         } catch {
             // Keep Save available, but never authorize removal from a partial read.
             return null;
