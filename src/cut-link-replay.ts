@@ -228,7 +228,8 @@ export function last_covering_ranges(
 
 /** Sweep in row order. Each active link occupies disjoint nodes of a
  * segment tree over Excel's columns. A point lookup walks just the 15
- * ancestors of its leaf, even in a gap between thousands of tall links. */
+ * ancestors of its leaf, even in a gap between thousands of tall links.
+ * `update` takes a link out of the lookups for a while and puts it back. */
 function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?: { visits: number }) {
     const starts = entries.sort((a, b) => a.box.firstRow - b.box.firstRow);
     const ends = entries.slice().sort((a, b) => a.box.lastRow - b.box.lastRow);
@@ -243,7 +244,7 @@ function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?:
         };
         column_nodes(range.box, change);
     };
-    return function* (row: number, column: number): Generator<T> {
+    const query = function* (row: number, column: number): Generator<T> {
         while (start < starts.length && starts[start].box.firstRow <= row) {
             const range = starts[start++];
             if (range.box.lastRow >= row) update(range, true);
@@ -255,6 +256,43 @@ function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?:
             if (set) yield* set;
         }
     };
+    return { query, update };
+}
+
+/** A link set aside until the walk reaches a cell, in reading order. */
+interface Resume<T> { row: number; column: number; range: T }
+
+function resumes_before<T>(a: Resume<T>, b: Resume<T>): boolean {
+    return a.row < b.row || (a.row === b.row && a.column < b.column);
+}
+
+function push_resume<T>(heap: Resume<T>[], item: Resume<T>) {
+    let i = heap.length;
+    heap.push(item);
+    while (i > 0) {
+        const parent = (i - 1) >> 1;
+        if (!resumes_before(item, heap[parent])) break;
+        heap[i] = heap[parent];
+        i = parent;
+    }
+    heap[i] = item;
+}
+
+function pop_resume<T>(heap: Resume<T>[]): Resume<T> {
+    const top = heap[0];
+    const tail = heap.pop()!;
+    if (heap.length) {
+        let i = 0;
+        while (2 * i + 1 < heap.length) {
+            let child = 2 * i + 1;
+            if (child + 1 < heap.length && resumes_before(heap[child + 1], heap[child])) child++;
+            if (!resumes_before(heap[child], tail)) break;
+            heap[i] = heap[child];
+            i = child;
+        }
+        heap[i] = tail;
+    }
+    return top;
 }
 
 export class LinkReplayLimitError extends Error {}
@@ -297,7 +335,7 @@ export function replay_rectangle_links(
         box, order, rects: [], row: box.firstRow, column: box.firstColumn,
     })));
     const entries = ranges.flat();
-    const covering = entries.length && cells.size ? covering_ranges(entries, stats) : undefined;
+    const covering = entries.length && cells.size ? covering_ranges(entries.slice(), stats) : undefined;
     let count = 0;
     const emit = (range: Range, rect: LinkRectangle) => {
         check_count?.(++count);
@@ -322,22 +360,69 @@ export function replay_rectangle_links(
     // single fragment. Bound that work independently of the output limit.
     const visit_limit = bound_visits ? 1_000_000 + 8 * cells.size : Infinity;
     let visits = 0;
-    const live = new Map<string, number>();
-    if (covering) for (const { row, column } of [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column)) {
-        let last = -1;
-        for (const range of covering(row, column)) {
+    const holes = [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column);
+    // A link is visited once per run of adjacent holes along a row, and a
+    // run that empties the link's whole row covers it for every following
+    // row whose holes are the same: thousands of stacked links over a
+    // block cut cost one visit each, not one per cell.
+    const run_end = new Int32Array(holes.length);
+    const block_end = new Int32Array(holes.length);
+    for (let i = holes.length - 1; i >= 0; i--) {
+        const { row, column } = holes[i];
+        const next = holes[i + 1];
+        run_end[i] = next?.row === row && next.column === column + 1 ? run_end[i + 1] : column;
+    }
+    for (let first = holes.length; first > 0;) {
+        const row = holes[first - 1].row;
+        let start = first - 1;
+        while (start > 0 && holes[start - 1].row === row) start--;
+        // The next row repeats this one when it has exactly the same holes.
+        let last = row;
+        const width = first - start;
+        if (first + width <= holes.length && (first + width === holes.length || holes[first + width].row !== row + 1)) {
+            let same = true;
+            for (let k = 0; same && k < width; k++) {
+                same = holes[first + k].row === row + 1 && holes[first + k].column === holes[start + k].column;
+            }
+            if (same) last = block_end[first];
+        }
+        block_end.fill(last, start, first);
+        first = start;
+    }
+    const resumes: Resume<Range>[] = [];
+    if (covering) for (let i = 0; i < holes.length; i++) {
+        const { row, column } = holes[i];
+        while (resumes.length && !resumes_before({ row, column, range: resumes[0].range }, resumes[0])) {
+            const { range } = pop_resume(resumes);
+            if (range.box.lastRow >= row) covering.update(range, true);
+        }
+        for (const range of covering.query(row, column)) {
             if (stats) stats.visits++;
             if (++visits > visit_limit) {
                 throw new LinkReplayLimitError('Too many links overlap the moved cells.');
             }
-            last = Math.max(last, range.order);
             advance(range, row);
             if (range.column < column) {
                 emit(range, { firstRow: row, lastRow: row, firstColumn: range.column, lastColumn: column - 1 });
             }
-            range.column = column + 1;
+            const { box } = range;
+            const end = Math.min(run_end[i], box.lastColumn);
+            range.column = end + 1;
+            covering.update(range, false);
+            if (end < box.lastColumn) {
+                push_resume(resumes, { row, column: end + 1, range });
+                continue;
+            }
+            if (column === box.firstColumn) range.row = Math.min(block_end[i], box.lastRow);
+            if (range.row < box.lastRow) push_resume(resumes, { row: range.row + 1, column: -1, range });
         }
-        if (last >= 0) live.set(cell_key(row, column), last);
+    }
+    const live = new Map<string, number>();
+    if (covering) {
+        for (const [key, index] of last_covering_ranges(entries.map(({ box }) => box),
+            holes.map(({ row, column }) => ({ row, col: column })))) {
+            live.set(key, entries[index].order);
+        }
     }
     const links: ReplayedRectangleLink[] = ranges.map((parts, origin) => {
         let changed = false;

@@ -228,28 +228,56 @@ it('probes only one column path for cuts in a gap between tall links', () => {
     }
 });
 
+it('visits stacked links once per block cut, not once per cell', () => {
+    const n = 2000;
+    const stacked = Array.from({ length: n }, () => ({ rects: [area(`A1:A${n}`)] }));
+    const down = Array.from({ length: n }, (_, row) => ({
+        sourceRow: row, destinationRow: row, sourceColumn: 0, destinationColumn: 5,
+    }));
+    const tall = { visits: 0 };
+    const saved = replay_rectangle_links(stacked, down, undefined, tall);
+    expect(saved.links.filter(l => !l.placed).every(l => l.rects.length === 0)).toBe(true);
+    expect(saved.links.filter(l => l.placed).every(l => l.origin === n - 1)).toBe(true);
+    // 15 tree nodes per hole, then each link once: not n * n.
+    expect(tall.visits).toBe(2 * n * 15 + n);
+
+    const wide = Array.from({ length: n }, () => ({ rects: [area('A1:XFD1')] }));
+    const across = Array.from({ length: 16_383 }, (_, i) => ({
+        sourceRow: 0, destinationRow: 2, sourceColumn: i + 1, destinationColumn: i + 1,
+    }));
+    const row = { visits: 0 };
+    const kept = replay_rectangle_links(wide, across, undefined, row);
+    expect(kept.links.filter(l => !l.placed).every(l => l.rects.map(area_text).join() === 'A1')).toBe(true);
+    expect(row.visits).toBe(2 * 16_383 * 15 + n);
+});
+
 it('bounds overlapping link visits in the preview, never on Save', () => {
     const link = { kind: 'internal' as const, location: 'S!B1' };
     const ranges = Array.from({ length: 1200 }, () => ({ ...area('A1:A1000'), link }));
+    // Every other row also cuts column C, so no two rows have the same
+    // holes and each stacked link is visited once per row.
     const moves = Array.from({ length: 1000 }, (_, row) => ({
         sheetIndex: 0, sourceRow: row, destinationRow: row, sourceColumn: 0, destinationColumn: 5,
     }));
+    const striped = [...moves, ...moves.filter((_, row) => row % 2 === 0).map(move => ({
+        ...move, sourceColumn: 2, destinationColumn: 6,
+    }))];
     const elements = ranges.map(box => ({ rects: [box] }));
     // Save finishes: every stacked link leaves column A, the last one moves.
-    const saved = replay_rectangle_links(elements, moves);
+    const saved = replay_rectangle_links(elements, striped);
     expect(saved.links.filter(l => !l.placed).every(l => l.rects.length === 0)).toBe(true);
     expect(saved.links.filter(l => l.placed)).toHaveLength(1000);
     expect(saved.links.filter(l => l.placed).every(l => l.origin === 1199)).toBe(true);
-    // Consecutive holes emit no fragments, so only the visit bound stops the preview.
+    // Rows that empty the links emit no fragments, so only the visit bound stops the preview.
     const stats = { visits: 0 };
-    expect(() => replay_rectangle_links(elements, moves, undefined, stats, true))
+    expect(() => replay_rectangle_links(elements, striped, undefined, stats, true))
         .toThrow(LinkReplayLimitError);
     expect(stats.visits).toBeGreaterThan(1_000_000);
-    expect(stats.visits).toBeLessThan(1_050_000);
+    expect(stats.visits).toBeLessThan(1_100_000);
     // The bounded sheet loses only its own remnants.
     const sheets = [{ hyperlinkRanges: ranges }, { hyperlinkRanges: [{ ...area('A1:B1'), link }] }];
     const other = { sheetIndex: 1, sourceRow: 0, sourceColumn: 1, destinationRow: 0, destinationColumn: 5 };
-    expect(tail_link_roots(sheets, [], [...moves, other])).toEqual([
+    expect(tail_link_roots(sheets, [], [...striped, other])).toEqual([
         { sheetIndex: 1, row: 0, column: 0 },
         { sheetIndex: 1, row: 0, column: 5 },
     ]);
