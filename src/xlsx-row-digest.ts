@@ -154,15 +154,17 @@ function decimal(text: string): unknown {
 
 /**
  * A row height as the writer would print it (`String(Number(...))`), when
- * that is exactly the same decimal: `18.0` reads as `18`. The writer's own
+ * that is exactly the same decimal: `18.0` and ` 18 ` read as `18`. The writer's own
  * spelling, and anything that doesn't round-trip exactly, stays as written.
  */
 function height_spelling(text: string): string {
-    const number = Number(text);
+    // An attribute value's surrounding XML whitespace is not part of the number.
+    const trimmed = text.replace(/^[ \t\n\r]+|[ \t\n\r]+$/gu, '');
+    const number = Number(trimmed);
     if (!Number.isFinite(number)) return text;
     const written = String(number);
     if (written === text) return text;
-    return JSON.stringify(decimal(written)) === JSON.stringify(decimal(text)) ? written : text;
+    return JSON.stringify(decimal(written)) === JSON.stringify(decimal(trimmed)) ? written : text;
 }
 
 function is_element(element: Element | string, ns: string, name: string): element is Element {
@@ -279,10 +281,14 @@ function link_labels(
     if (index_of_bytes(sheet, 'hyperlink') === -1) return labels;
     let rels: ReadonlyMap<string, OoxmlRelationship> | null | undefined;
     const relationship = (id: string): unknown[] | undefined => {
-        try {
-            rels ??= read_rels();
-        } catch {
-            rels = null;
+        // Read once per worksheet, a failure included: a sheet of many
+        // range links must not read an unreadable part once for each.
+        if (rels === undefined) {
+            try {
+                rels = read_rels();
+            } catch {
+                rels = null;
+            }
         }
         if (rels === null) return undefined;
         const rel = rels.get(id);

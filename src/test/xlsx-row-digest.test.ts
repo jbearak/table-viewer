@@ -57,6 +57,20 @@ describe('saved row XML digest', () => {
         expect(digest(row, link('location="People!A1"', 'A3:A3'))).toBe(plain);
     });
 
+    it('reads equal heights alike around XML whitespace', () => {
+        expect(digest(row.replace('ht="18"', 'ht=" 18.0 "'))).toBe(digest(row));
+        expect(digest(row.replace('ht="18"', 'ht=" 19 "'))).not.toBe(digest(row));
+    });
+
+    it('reads unreadable relationships once for the whole worksheet', () => {
+        let reads = 0;
+        const unreadable: WorksheetRelationshipsReader = () => { reads += 1; throw new Error('unreadable'); };
+        const links = '<hyperlinks>' + Array.from({ length: 50 }, (_, index) =>
+            `<hyperlink ref="A${index + 4}:A${index + 4}" r:id="rId1"/>`).join('') + '</hyperlinks>';
+        expect(digest(row, links, unreadable)).toBeNull();
+        expect(reads).toBe(1);
+    });
+
     it('leaves a row with a range link unreadable when the relationships part is', () => {
         const unreadable: WorksheetRelationshipsReader = () => { throw new Error('unreadable'); };
         expect(digest(row, link('r:id="rId1"'), unreadable)).toBeNull();
