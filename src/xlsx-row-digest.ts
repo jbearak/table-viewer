@@ -35,19 +35,27 @@ function digest(value: unknown): string {
 // for declared prefixes in the literal value instead of tokenizing it.
 class Scope {
     private readonly bindings: Map<string, string | null>;
-    private readonly many_bindings?: string;
+    private readonly prefix_count: number;
+    private readonly prefix_length: number;
+    private scope_digest?: string;
 
     constructor(tag: string, private readonly parent?: Scope) {
         this.bindings = namespace_declarations(tag);
+        this.prefix_count = (parent?.prefix_count ?? 0) + this.bindings.size;
+        this.prefix_length = parent?.prefix_length ?? 0;
         for (const [prefix, uri] of this.bindings) {
+            this.prefix_length += prefix.length;
             // Don't repeat a long URI on every descendant.
             if (uri && !KNOWN_NAMESPACES.has(uri) && !is_spreadsheetml(uri)) {
                 this.bindings.set(prefix, digest(uri));
             }
         }
-        // Bound the number of substring searches per ancestor. For very
-        // large scopes conservatively include all bindings, hashed once.
-        if (this.bindings.size > 64) this.many_bindings = digest([...this.bindings].sort(by_prefix));
+    }
+
+    private all_bindings(): string {
+        const parent = this.parent?.all_bindings() ?? '';
+        if (!this.bindings.size) return parent;
+        return this.scope_digest ??= digest([parent, [...this.bindings].sort(by_prefix)]);
     }
 
     resolve(prefix: string): string {
@@ -60,18 +68,17 @@ class Scope {
     }
 
     opaque(value: string): string {
+        // Bound matching across the entire ancestor chain. In a large
+        // scope keep all declarations, hashed once. Either way the row
+        // receives just a fixed-size digest per field.
+        if (this.prefix_count > 64 || this.prefix_length > 1024) return digest([value, this.all_bindings()]);
         const used = new Map<string, string>();
-        const large: string[] = [];
         for (let scope: Scope | undefined = this; scope; scope = scope.parent) {
-            if (scope.many_bindings) {
-                large.push(scope.many_bindings);
-                continue;
-            }
             for (const prefix of scope.bindings.keys()) {
                 if (prefix && value.includes(prefix) && !used.has(prefix)) used.set(prefix, this.resolve(prefix));
             }
         }
-        return JSON.stringify([value, this.resolve(''), [...used].sort(by_prefix), large]);
+        return digest([value, this.resolve(''), [...used].sort(by_prefix)]);
     }
 }
 
@@ -235,20 +242,20 @@ function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<numbe
     return hashes;
 }
 
-// A single-cell link supplies the cell's visible label only when the c
-// element is absent. Capture both the stored label and whether it is active.
-function link_labels(sheet: Uint8Array): Map<number, [number, string][]> {
-    const labels = new Map<number, [number, string][]>();
+// The writer removes every one-cell rectangle with its row. Only a
+// singleton in the reader can also supply text for an absent cell.
+type LinkLabel = [column: number, display: string, singleton: boolean];
+
+function link_labels(sheet: Uint8Array): Map<number, LinkLabel[]> {
+    const labels = new Map<number, LinkLabel[]>();
     if (index_of_bytes(sheet, 'hyperlink') === -1) return labels;
     for (const { ref, display } of scan_worksheet_hyperlinks(sheet)) {
-        // Match the reader exactly. Its range parser also accepts padded
-        // whitespace, but only a singleton can supply the cell's text.
         if (display === null) continue;
-        const address = parse_cell_ref(ref);
-        if (!address) continue;
-        const list = labels.get(address.row) ?? [];
-        list.push([address.col, display]);
-        labels.set(address.row, list);
+        const area = parse_link_ref(ref);
+        if (!area || area.firstRow !== area.lastRow || area.firstColumn !== area.lastColumn) continue;
+        const list = labels.get(area.firstRow) ?? [];
+        list.push([area.firstColumn, display, parse_cell_ref(ref) !== null]);
+        labels.set(area.firstRow, list);
     }
     return labels;
 }
@@ -304,7 +311,9 @@ export function row_xml_digest_reader(
                 const address = parse_link_ref(attr(child, 'r')?.toUpperCase() ?? '');
                 if (address?.firstRow === source_row) present.add(address.firstColumn);
             }
-            return digest([row.ns, attrs, content, links.map(([col, label]) => [col, label, present.has(col)])]);
+            const displays = links.map(([column, label, singleton]) =>
+                [column, label, singleton, singleton && present.has(column)]);
+            return digest([row.ns, attrs, content, displays]);
         } catch {
             // Keep Save available, but never authorize removal from a partial read.
             return null;

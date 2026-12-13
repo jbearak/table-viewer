@@ -356,6 +356,27 @@ describe('saved appended rows', () => {
             },
         );
 
+        it('bounds the serialized row when opaque fields share many namespace bindings', async () => {
+            const prefixes = Array.from({ length: 60 }, (_, i) => 'a'.repeat(i + 1));
+            const declarations = prefixes.map((prefix) => `xmlns:${prefix}="urn:${prefix}"`).join(' ');
+            const field = `<p:field>${prefixes.at(-1)}</p:field>`;
+            const cells = extension(`<p:data xmlns:p="urn:p" ${declarations}>${field.repeat(100)}</p:data>`);
+            const bytes = with_last_row(cells);
+            const source = await build_source_from_buffer(bytes, 'book.xlsx');
+            const reader = physical_row_receipt_reader(source, 0, [2], bytes);
+            const stringify = vi.spyOn(JSON, 'stringify');
+            try {
+                expect(reader.digest_at(0)).toMatch(/^[a-f0-9]{64}$/u);
+                // Repeating all matching prefixes in every field makes this
+                // row over half a million characters long during hashing.
+                const sizes = stringify.mock.results.map((result) => result.value?.length ?? 0);
+                expect(Math.max(...sizes)).toBeLessThan(cells.length * 4);
+            } finally {
+                stringify.mockRestore();
+            }
+            expect(await verifies(cells, cells.replace('urn:aaa"', 'urn:new"'))).toBe(false);
+        });
+
         it('recognizes XML name characters beyond identifier letters in a selector', async () => {
             const cell = extension('<p:data xmlns:p="urn:p" xmlns:🍎="urn:one" select="/🍎:name"/>');
             expect(await verifies(cell, cell)).toBe(true);
@@ -505,6 +526,25 @@ describe('saved appended rows', () => {
             const source = await build_source_from_buffer(after, 'book.xlsx');
             expect(source_row_cells_for_fingerprint(source, 0, 2)[1].value).toBe('Approved');
             expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
+        });
+
+        it.each([' B03 ', 'B3:B3'])('keeps an edited label on a one-cell rectangle %s', async (ref) => {
+            // The reader treats these as ranges, while Undo removes both
+            // with the row. Neither label appears as the stored cell value.
+            const linked = (label: string) => {
+                const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c><c r="B3"><v>7</v></c>'));
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                zip.replace(SHEET, enc.encode(xml.replace('</sheetData>',
+                    `</sheetData><hyperlinks><hyperlink ref="${ref}" location="People!A1" display="${label}"/></hyperlinks>`)));
+                return zip.write();
+            };
+            const before = linked('Original');
+            const source = await build_source_from_buffer(before, 'book.xlsx');
+            const savedRow = snapshot_of(source, 2, before);
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, before)).toBe(true);
+            const after = linked('Approved');
+            const changed = await build_source_from_buffer(after, 'book.xlsx');
+            expect(saved_row_unchanged(changed, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
         });
 
         it('ignores an empty default cell but keeps a cell with style or metadata', async () => {
