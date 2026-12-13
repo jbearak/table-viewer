@@ -24465,12 +24465,14 @@ describe('known stored kinds at App boundaries', () => {
     });
 
     it.each([
-        ['forgets it on a refresh that may hold another panel\'s Save, though no sheet changed shape', true, false],
-        ['control: keeps it on a same-shape refresh with no other panel\'s Save', false, true],
-    ])('%s (Sol r26 S1)', async (_name, foreign_save, kept) => {
+        ['distrusts it on a refresh that may hold another panel\'s Save, though no sheet changed shape', true, 2, false],
+        ['distrusts it on a same-shape refresh of new bytes this window did not prove its own', false, 2, false],
+        ['control: keeps it on a refresh that brings no new bytes', false, 1, true],
+    ])('%s (Sol r26 S1)', async (_name, foreign_save, source_generation, kept) => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
         await dispatch_host_message(refresh_snapshot_message(meta, {
             reason: 'fileReload',
+            sourceGeneration: source_generation,
             ...(foreign_save ? { foreignSave: true } : {}),
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [] },
@@ -24603,6 +24605,8 @@ describe('known stored kinds at App boundaries', () => {
         }, 1, true);
         const stages = vi.spyOn(cell_store, 'stage_writes');
         await dispatch_host_message(refresh_snapshot_message(meta, {
+            // The host's pending state over the bytes already applied.
+            sourceGeneration: 1,
             capabilities,
             state: { pendingEdits: [slot('published-local', { '1:0': { value: '81', base: '42' } })] },
         }));
@@ -24613,6 +24617,8 @@ describe('known stored kinds at App boundaries', () => {
         // has heard this store's publication: the kind stays.
         stages.mockClear();
         await dispatch_host_message(refresh_snapshot_message(meta, {
+            // The host's pending state over the bytes already applied.
+            sourceGeneration: 1,
             capabilities,
             state: { pendingEdits: [slot('published-local', { '1:0': { value: '81', base: '42' } })] },
         }));
@@ -24632,13 +24638,15 @@ describe('known stored kinds at App boundaries', () => {
     });
 
     it.each([
-        ['more rows', { sourceRowCount: 6, rowCount: 6 }, false],
-        ['another column', { columnCount: 3 }, false],
-        ['control: the same shape', {}, true],
-    ])('distrusts a remembered kind when a refresh brings %s', async (_name, shape, kept) => {
+        ['more rows', { sourceRowCount: 6, rowCount: 6 }, 2, false],
+        ['another column', { columnCount: 3 }, 2, false],
+        ['new bytes of the same shape', {}, 2, false],
+        ['control: no new bytes', {}, 1, true],
+    ])('distrusts a remembered kind when a refresh brings %s', async (_name, shape, source_generation, kept) => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
         const next = { ...meta, sheets: [{ ...meta.sheets[0], ...shape }] };
         await dispatch_host_message(refresh_snapshot_message(next, {
+            sourceGeneration: source_generation,
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [{
                 sheetName: 'Sheet1',
@@ -24652,6 +24660,8 @@ describe('known stored kinds at App boundaries', () => {
     it('gives an entry the host brings back to the cell the remembered kind', async () => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
         await dispatch_host_message(refresh_snapshot_message(meta, {
+            // The host's pending state over the bytes already applied.
+            sourceGeneration: 1,
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [{
                 sheetName: 'Sheet1',
@@ -24728,6 +24738,8 @@ describe('known stored kinds at App boundaries', () => {
             ? { ...meta, sheets: [{ ...meta.sheets[0], rowCount: 6, sourceRowCount: 6 }] }
             : meta;
         await dispatch_host_message(refresh_snapshot_message(refreshed, {
+            // The Undo's own refresh brings no new bytes; the shift does.
+            sourceGeneration: shifted ? 2 : 1,
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [{
                 sheetName: 'Sheet1',

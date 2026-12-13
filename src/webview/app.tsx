@@ -257,6 +257,7 @@ import {
     forget_known_file_sides_of_receipt_rows,
     own_save_deltas_for_refresh,
     receipt_row_deltas,
+    refresh_may_move_every_sheet,
     sheets_whose_cells_may_have_moved,
     type EditSessionRegistry,
     type OwnSaveReceipt,
@@ -6119,17 +6120,23 @@ export function App(): React.JSX.Element {
                         // neither remembers the entries this refresh removes
                         // nor carries a kind onto those it brings, through
                         // the merge and the reconciles below: their row:col
-                        // may name other cells now. Another panel's Save may
-                        // have moved any sheet's, parked sheets' too.
-                        const foreign_save = snapshot.foreignSave === true;
-                        if (foreign_save) {
+                        // may name other cells now. Bytes this window did not
+                        // prove are its own Save's (another panel's Save,
+                        // another program's change, of any shape) may have
+                        // moved any sheet's, parked sheets' too.
+                        const unproven_bytes = refresh_may_move_every_sheet(
+                            snapshot,
+                            source_generation_ref.current,
+                            own_save.deltas,
+                        );
+                        if (unproven_bytes) {
                             edit_session_registry_ref.current!.distrust_known_file_sides(undefined, { entries: true });
                         }
                         moved_sheet_indices = sheets_whose_cells_may_have_moved(
                             previous_sheets,
                             next_sheets,
                             own_save.deltas,
-                            foreign_save,
+                            unproven_bytes,
                         );
                         const merge_resumes = suspend_known_kinds(moved_sheet_indices);
                         try {

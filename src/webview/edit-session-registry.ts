@@ -415,6 +415,36 @@ export function own_save_deltas_for_refresh(
 }
 
 /**
+ * Whether a refresh may have moved cells on any sheet, whatever each sheet's
+ * shape says: it brings bytes this window did not prove are its own Save's.
+ *
+ * New bytes (a source generation other than the one last applied) can hold
+ * another program's or another panel's change, and a same-shape change (rows
+ * reordered, one row deleted and another added) moves cells as surely as a
+ * reshaping one. Only this window's own Save, named by `savedRequest` and
+ * matched to the receipt it holds (`own_save_deltas_for_refresh`), is proven.
+ * A header-row re-adoption carries the bytes already applied; `foreignSave`
+ * marks one that does not. The snapshot says nothing about which sheets the
+ * bytes changed, so every sheet counts.
+ */
+export function refresh_may_move_every_sheet(
+    snapshot: {
+        readonly presentation: 'initial' | 'refresh';
+        readonly reason: string;
+        readonly sourceGeneration: number;
+        readonly foreignSave?: true;
+    },
+    applied_source_generation: number,
+    own_save?: ReadonlyMap<string, number>,
+): boolean {
+    if (snapshot.presentation === 'initial') return false;
+    if (snapshot.foreignSave === true) return true;
+    return snapshot.sourceGeneration !== applied_source_generation
+        && snapshot.reason !== 'excelHeader'
+        && own_save === undefined;
+}
+
+/**
  * The worksheets (indices into `next`) whose source cells a refresh may have
  * moved: a changed column count, or a changed row count that this window's
  * own Save does not exactly explain. `own_save` is that Save's

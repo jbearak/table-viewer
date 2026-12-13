@@ -5,6 +5,7 @@ import {
     distrust_known_file_sides_of_reshaped_sheets,
     own_save_deltas_for_refresh,
     receipt_row_deltas,
+    refresh_may_move_every_sheet,
     sheets_whose_cells_may_have_moved,
 } from '../webview/edit-session-registry';
 import { worksheet_identity_key } from '../types';
@@ -1419,6 +1420,21 @@ describe('which sheets a refresh may have moved', () => {
         store.install({ session_id: 'session' }, { '5:0': kind });
         store.remove('session', '5:0');
         expect(store.known_file_side('5:0')).toEqual({ value: '42', kind: 'n' });
+    });
+});
+
+describe('refresh_may_move_every_sheet', () => {
+    const refresh = { presentation: 'refresh' as const, reason: 'fileReload', sourceGeneration: 5 };
+    it('holds for new bytes this window did not prove its own, whatever their shape', () => {
+        expect(refresh_may_move_every_sheet(refresh, 4)).toBe(true);
+        // This window's own Save, named and matched to its receipt.
+        expect(refresh_may_move_every_sheet(refresh, 4, new Map([['id:p', 1]]))).toBe(false);
+        // No new bytes: a state or projection delivery.
+        expect(refresh_may_move_every_sheet(refresh, 5)).toBe(false);
+        expect(refresh_may_move_every_sheet({ ...refresh, reason: 'excelHeader' }, 4)).toBe(false);
+        // Another panel's Save, even with no new source generation.
+        expect(refresh_may_move_every_sheet({ ...refresh, foreignSave: true }, 5)).toBe(true);
+        expect(refresh_may_move_every_sheet({ ...refresh, presentation: 'initial' }, 4)).toBe(false);
     });
 });
 
