@@ -951,9 +951,9 @@ function parse_worksheet_core(
                 const value = formula ? read_cache(cell_span, owner)
                     : find_first_element(xml, 'v', cell_span.inner_start, cell_span.inner_end) ?? undefined;
                 const v_bytes = value ? xml.subarray(value.inner_start, value.inner_end) : null;
-                const cached = group_cache_value(xml, value, t);
+                const type = formula ? get_tag_attr(xml, formula.start, formula.inner_start, 't') : null;
+                const cached = group_cache_value(xml, value, t, type === 'array');
                 if (formula) {
-                    const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
                     const reference = get_tag_attr(xml, formula.start, formula.inner_start, 'ref');
                     assert_safe_xlsx_formula_xml_bytes(
                         formula.inner_end - formula.inner_start,

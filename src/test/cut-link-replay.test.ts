@@ -210,3 +210,18 @@ it('splits out-of-order holes and adjacent cells without charging temporary frag
     ], count => expect(count).toBeLessThanOrEqual(4));
     expect(result.links[0].rects.map(area_text)).toEqual(['A1:D1', 'A3:D3', 'A4', 'C4:D4']);
 });
+
+it('probes only one column path for cuts in a gap between tall links', () => {
+    for (const n of [1024, 2048]) {
+        const links = Array.from({ length: n }, (_, i) => {
+            const col = i % 2 ? n / 2 + 2 + (i >> 1) : i >> 1;
+            return { rects: [{ firstRow: i, lastRow: 99_999, firstColumn: col, lastColumn: col }] };
+        });
+        const moves = links.map((_, i) => ({
+            sourceRow: n + i, destinationRow: n + i, sourceColumn: n / 2, destinationColumn: n / 2 + 1,
+        }));
+        const stats = { visits: 0 };
+        expect(replay_rectangle_links(links, moves, undefined, stats).touched).toBe(false);
+        expect(stats.visits).toBe(2 * n * 15);
+    }
+});

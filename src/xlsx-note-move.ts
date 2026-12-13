@@ -397,29 +397,50 @@ export interface SheetLayout {
     rows_same(first: number, last: number, shift: number): boolean;
 }
 
-/** Count mismatches for a repeated shift. Short, one-off moves compare
- * directly. Build a prefix only after doing a full axis worth of work,
- * and bound retained prefixes even for a long history of distinct cuts. */
-export function shifted_matches(size: number, same: (index: number, shift: number) => boolean) {
-    const shifts = new Map<number, { work: number; prefix?: Uint32Array }>();
-    return (from: number, to: number, shift: number) => {
-        if (from >= to || !shift) return true;
-        let entry = shifts.get(shift);
-        if (!entry) {
-            if (shifts.size >= 8) shifts.delete(shifts.keys().next().value!);
-            shifts.set(shift, entry = { work: 0 });
+/** Compare equal-length sequences at arbitrary offsets. On repeated long
+ * comparisons, assign exact IDs to every block of 1, 2, 4, ... keys.
+ * Two possibly overlapping blocks cover any query. The index is shared
+ * by every shift, and built only up to the largest requested length. */
+export function layout_range_matcher(size: number, key: (index: number) => string) {
+    const levels: Uint32Array[] = [];
+    let comparisons = 0;
+    return (a: number, b: number, length: number) => {
+        if (a === b || !length) return true;
+        if (length < 16 || comparisons < size) {
+            for (let i = 0; i < length; i++) {
+                comparisons++;
+                if (key(a + i) !== key(b + i)) return false;
+            }
+            return true;
         }
-        if (!entry.prefix && entry.work >= size) {
-            const prefix = new Uint32Array(size + 1);
-            for (let i = 0; i < size; i++) prefix[i + 1] = prefix[i] + (same(i, shift) ? 0 : 1);
-            entry.prefix = prefix;
+        if (!levels.length) {
+            const ids = new Map<string, number>();
+            const first = new Uint32Array(size);
+            for (let i = 0; i < size; i++) {
+                const value = key(i);
+                if (!ids.has(value)) ids.set(value, ids.size);
+                first[i] = ids.get(value)!;
+            }
+            levels.push(first);
         }
-        if (entry.prefix) return entry.prefix[from] === entry.prefix[to];
-        for (let i = from; i < to; i++) {
-            entry.work++;
-            if (!same(i, shift)) return false;
+        const level = 31 - Math.clz32(length);
+        while (levels.length <= level) {
+            const half = 1 << (levels.length - 1);
+            const previous = levels.at(-1)!;
+            const next = new Uint32Array(previous.length - half);
+            const pairs = new Map<number, number>();
+            for (let i = 0; i < next.length; i++) {
+                // Both IDs are below size (at most 2^20), so this is
+                // an exact integer pair, with no hash collisions.
+                const pair = previous[i] * size + previous[i + half];
+                if (!pairs.has(pair)) pairs.set(pair, pairs.size);
+                next[i] = pairs.get(pair)!;
+            }
+            levels.push(next);
         }
-        return true;
+        const ids = levels[level];
+        const tail = length - (1 << level);
+        return ids[a] === ids[b] && ids[a + tail] === ids[b + tail];
     };
 }
 
@@ -537,18 +558,14 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
         return low;
     };
     const row_y = (row: number) => row * default_row + extra[before(row)];
-    // A matching custom row at each shifted position plus equal counts
-    // proves all intervening default rows match, too.
-    const same_rows = shifted_matches(rows.length, (i, shift) => {
-        const target = rows[i] + shift;
-        const j = before(target);
-        return rows[j] === target && keys[j] === keys[i];
-    });
+    // Keep the row index sparse. Match the first custom row explicitly,
+    // then each remaining height together with its gap from the previous row.
+    const same_rows = layout_range_matcher(rows.length, i =>
+        `${keys[i]}:${i ? rows[i] - rows[i - 1] : 0}`);
     const column_key = (col: number) => column_hidden[col] === 1 ? 'hidden'
         : !Number.isNaN(column_chars[col]) ? String(column_chars[col])
             : !Number.isNaN(default_width) ? String(default_width) : `base ${base_width}`;
-    const same_columns = shifted_matches(column_chars.length,
-        (i, shift) => column_key(i) === column_key(i + shift));
+    const same_columns = layout_range_matcher(column_chars.length, column_key);
     const height_of = (row: number) => row_y(row + 1) - row_y(row);
     const row_at = (y: number) => {
         let low = 0;
@@ -566,11 +583,13 @@ function read_layout(xml: Uint8Array): SheetLayout | undefined {
 
     const geometries = new Map<number, SheetGeometry>();
     return {
-        columns_same: (first, last, shift) => same_columns(first, last + 1, shift),
+        columns_same: (first, last, shift) => same_columns(first, first + shift, last - first + 1),
         rows_same: (first, last, shift) => {
-            const from = before(first), to = before(last + 1);
-            return to - from === before(last + 1 + shift) - before(first + shift)
-                && same_rows(from, to, shift);
+            const a = before(first), b = before(first + shift);
+            const length = before(last + 1) - a;
+            if (length !== before(last + 1 + shift) - b) return false;
+            return !length || rows[a] + shift === rows[b] && keys[a] === keys[b]
+                && same_rows(a + 1, b + 1, length - 1);
         },
         geometry: (digit_width) => {
             const cached = geometries.get(digit_width);

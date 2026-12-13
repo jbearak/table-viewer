@@ -57,18 +57,32 @@ function dynamic_records(zip: ZipPackage): boolean[] {
     }));
 }
 
-/** A present cache establishes a result even for an empty string. Only
- * errors need their contents decoded. XML markup can be arbitrarily longer
- * than the error itself, e.g. a comment in the middle of #SPILL!. */
-export function group_cache_value(xml: Uint8Array, value: Span | undefined, type: string | null): string | undefined {
+/** Only a successful result can establish ownership of an array extent.
+ * For other formulas even an empty string is a present cache. */
+export function group_cache_value(
+    xml: Uint8Array, value: Span | undefined, type: string | null, array: boolean,
+): string | undefined {
     if (!value) return undefined;
-    return type === 'e' ? xml_character_data(xml, value.inner_start, value.inner_end) : 'cached';
+    if (!array && type !== 'e') return 'cached';
+    const text = xml_character_data(xml, value.inner_start, value.inner_end);
+    if (type === 'e') return text;
+    if (!text.trim() || direct_child_elements(xml, value, 0).length) return undefined;
+    if (type === 'str') return text;
+    if (type === 'b') return /^(0|1|true|false)$/.test(text) ? text : undefined;
+    if (type === 's') return /^\d+$/.test(text) ? text : undefined;
+    if (type === 'd') return Number.isFinite(Date.parse(text)) ? text : undefined;
+    if (type !== null && type !== 'n') return undefined;
+    return /^[+\-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+\-]?\d+)?$/.test(text.trim())
+        && Number.isFinite(Number(text)) ? text : undefined;
 }
 
-/** A blocked spill can advertise its attempted extent. Once its error
- * has been cleared, the missing cache still cannot establish ownership. */
-export function owns_cached_followers(cm: string | null, cellType: string | null, value: string | undefined): boolean {
-    return !(value === undefined && cm !== null) && !(cellType === 'e' && value === '#SPILL!');
+/** A spill can advertise its attempted extent without cell metadata.
+ * After its error cache is cleared the extent still proves nothing. */
+export function owns_cached_followers(
+    kind: string | null, cm: string | null, cellType: string | null, value: string | undefined,
+): boolean {
+    if (kind === 'array' || cm !== null) return value !== undefined && cellType !== 'e';
+    return !(cellType === 'e' && value === '#SPILL!');
 }
 
 export function collect_group(
@@ -99,7 +113,7 @@ export function collect_group(
     }
     // Keep the potential output for calculator read guards. Only a
     // verified extent can hide a stored value in the live grid.
-    if (!owns_cached_followers(cm, cellType, value)) {
+    if (!owns_cached_followers(type, cm, cellType, value)) {
         cache.outputs[before] = { ...cache.outputs[before], unowned: true };
     }
     if (type !== 'dataTable') return;

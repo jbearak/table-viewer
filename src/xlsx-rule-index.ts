@@ -65,9 +65,9 @@ export class AreaIndex<T extends { box: Box; order: number; extent?: Box }> {
     }
 
     *query(
-        moves: RuleMoves | undefined, matches: (box: Box, extent: Box) => boolean, after = -Infinity, through = () => Infinity,
+        moves: RuleMoves, matches: (box: Box, extent: Box) => boolean, after = -Infinity, through = () => Infinity,
     ): Generator<T> {
-        moves?.charge();
+        moves.charge();
         if (this.last <= after || this.first > through() || !matches(this.box, this.extent)) return;
         if (this.entry) yield this.entry;
         else for (const child of this.children!) yield* child.query(moves, matches, after, through);

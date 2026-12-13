@@ -5,7 +5,7 @@ import { part_name_key, rels_path_for_part, scan_relationships_document } from '
 import { get_attr } from './ooxml-xml';
 import { index_of_bytes, utf8_text } from './ooxml-worksheet-scan';
 import {
-    MAX_WORKBOOK_FILE_BYTES, MAX_WORKBOOK_FORMULAS, MAX_WORKBOOK_FORMULA_REFERENCES, MAX_XLSX_FORMULA_CHARACTERS,
+    MAX_WORKBOOK_FILE_BYTES, MAX_WORKBOOK_FORMULA_REFERENCES, MAX_XLSX_FORMULA_CHARACTERS,
 } from './spreadsheet-safety';
 import { apply_utf8_splices, encode_xml } from './xlsx-cell-write';
 import {
@@ -94,16 +94,28 @@ interface Slot {
     scope?: Scope;
     kind?: 'full' | 'formula';
 }
-interface ChartBudget { nodes: number; sources: number; references: number }
-function chartBudget(): ChartBudget {
-    return { nodes: 1_000_000, sources: MAX_WORKBOOK_FORMULAS, references: MAX_WORKBOOK_FORMULA_REFERENCES };
+// Discover only the relationships needed to resolve hosts. Discard each
+// XML node on close, including all formatting, caches and source formulas.
+function linkedIds(xml: Uint8Array, chart: boolean, path: string): Set<string> {
+    const link = chart ? 'userShapes' : 'chart';
+    const ids = new Set<string>();
+    const root = shallow_tree(xml, Infinity, {
+        keep: chart ? undefined : drawingPath(),
+        scope: local => local === link,
+        retain(node) {
+            if (node.local === link && CHART.has(node.namespace)) relationshipId(xml, node, ids);
+            return false;
+        },
+    });
+    if (!root) unreadable(path, 'cannot read the chart or drawing');
+    return ids;
 }
 
-// Discovery precedes host resolution. Retain only source offsets and
-// shared scopes, never a path of XML nodes per source or cached data point.
-function scanPart(xml: Uint8Array, path: string, chart: boolean, ids: Set<string>, budget: ChartBudget): Slot[][] | undefined {
-    const link = chart ? 'userShapes' : 'chart';
-    const groups: Slot[][] = [];
+// A full or filtered reference can follow its visible sibling. Hold at
+// most one such group until its closing tag. Ordinary sources, including
+// thousands of custom labels, can be processed independently on close.
+function scanSources(xml: Uint8Array, path: string, visit: (group: Slot[]) => void): void {
+    const coupled = index_of_bytes(xml, 'fullRef') >= 0 || index_of_bytes(xml, 'formulaRef') >= 0;
     interface Frame {
         scope?: Scope;
         group?: Slot[];
@@ -113,17 +125,12 @@ function scanPart(xml: Uint8Array, path: string, chart: boolean, ids: Set<string
     }
     const stack: Frame[] = [];
     const root = shallow_tree(xml, Infinity, {
-        keep: chart ? (local, ns) => {
-            // Large caches have a pt and v for every plotted value. Neither
-            // is retained or contributes to the source structure.
-            if (!(CHART.has(ns) && (local === 'pt' || local === 'v')) && --budget.nodes < 0) {
-                unreadable(path, 'too many chart elements');
-            }
+        keep(local, ns) {
             const parent = stack.at(-1);
             let scope = parent?.scope, group = parent?.group, kind = parent?.kind;
             if (CHART.has(ns)) {
                 const paired = pairedScopes.has(local);
-                if (paired || local === 'ser' || (!scope && local === 'ext')) {
+                if (coupled && (paired || local === 'ser' || (!scope && local === 'ext'))) {
                     scope = { parent: scope, full: [], formula: [], paired };
                     group ??= [];
                 }
@@ -132,32 +139,31 @@ function scanPart(xml: Uint8Array, path: string, chart: boolean, ids: Set<string
             }
             stack.push({ scope, group, kind, children: 0 });
             return true;
-        } : drawingPath(),
-        scope: local => local === link,
+        },
         retain(node) {
-            if (node.local === link && CHART.has(node.namespace)) relationshipId(xml, node, ids);
-            if (!chart) return false;
             const { scope, group, kind, children, child } = stack.pop()!;
             const parent = stack.at(-1)!;
             if (children || slot(node)) {
                 parent.children++;
                 parent.child = node.local;
             }
-            if (!slot(node)) return false;
-            if (wrappers.has(node.local) && children) {
-                if (children !== 1 || child !== 'sqref') unreadable(path, 'has an unreadable full chart reference');
-                return false;
+            if (slot(node)) {
+                if (wrappers.has(node.local) && children) {
+                    if (children !== 1 || child !== 'sqref') unreadable(path, 'unreadable full chart reference');
+                } else {
+                    const source = { start: node.start, inner_start: node.tag_end + 1, inner_end: node.inner_end,
+                        end: node.inner_end, scope, kind };
+                    if (group) group.push(source);
+                    else visit([source]);
+                }
             }
-            if (--budget.sources < 0) unreadable(path, 'too many chart sources');
-            const items = group ?? [];
-            if (!items.length) groups.push(items);
-            items.push({ start: node.start, inner_start: node.tag_end + 1, inner_end: node.inner_end,
-                end: node.inner_end, scope, kind });
+            if (group?.length && group !== parent.group) visit(group);
             return false;
         },
     });
-    if (!root || chart && (root.local !== 'chartSpace' || !CHART.has(root.namespace))) return;
-    return groups;
+    if (!root || root.local !== 'chartSpace' || !CHART.has(root.namespace)) {
+        unreadable(path, 'cannot read the chart or drawing');
+    }
 }
 
 function hostAffected(hosts: Hosts, moves: RuleMoves): boolean {
@@ -213,8 +219,9 @@ function mayReadCut(text: string, hosts: Hosts, moves: RuleMoves): boolean {
 }
 
 function sources(
-    xml: Uint8Array, group: Slot[], hosts: Hosts, moves: RuleMoves, names: ReadonlySet<string>, budget: ChartBudget,
+    xml: Uint8Array, group: Slot[], hosts: Hosts, moves: RuleMoves, names: ReadonlySet<string>,
 ): Source[] {
+    let remaining = MAX_WORKBOOK_FORMULA_REFERENCES;
     const result: Source[] = [];
     for (const slot of group) {
         const text = element_formula_text(xml, slot);
@@ -227,8 +234,8 @@ function sources(
         if (issues.some(issue => affected(text, issue, hosts, moves)) || invalid && mayReadCut(text, hosts, moves)) {
             return moves.refuse('has a chart source that cannot safely follow the cut');
         }
-        budget.references -= refs.length;
-        if (budget.references < 0) return moves.refuse('has too many chart source references');
+        remaining -= refs.length;
+        if (remaining < 0) return moves.refuse('has too many references in one linked chart source group');
         if (slot.kind) slot.scope?.[slot.kind].push(...refs);
         result.push({ start: slot.inner_start, end: slot.inner_end, text, scope: slot.scope, refs });
     }
@@ -268,6 +275,20 @@ class Anchors {
 
     add(anchor: Anchor): void {
         this.exact.set(boxKey(anchor.box), anchor);
+    }
+
+    private combined?: Anchors;
+
+    // Use the same spatial ordering for equal-size enclosing ranges as
+    // for a single worksheet. Comparing two independent winners loses
+    // that ordering. Each sheet in a scope shares the same local set.
+    including(local: Anchors): Anchors {
+        if (!this.combined) {
+            this.combined = new Anchors();
+            for (const a of this.exact.values()) this.combined.add(a);
+            for (const a of local.exact.values()) this.combined.add(a);
+        }
+        return this.combined;
     }
 
     find(box: Box, moves: RuleMoves): Anchor | undefined {
@@ -324,11 +345,10 @@ function translations(group: Source[], hosts: Hosts, moves: RuleMoves): Map<Ref,
                 if (++depth % 8 === 0) moves.charge(8);
                 if (!scope.full.length && !scope.formula.length) continue;
                 const index = anchors(scope);
-                origin = index.get(sheet)?.find(box, moves);
-                const shared = onHost ? index.get(undefined)?.find(box, moves) : undefined;
-                // Prefer exact matches, then the broadest enclosing source.
-                if (shared && (!origin || contains(box, shared.box)
-                    || !contains(box, origin.box) && shared.order < origin.order)) origin = shared;
+                const fixed = index.get(sheet);
+                const relative = onHost ? index.get(undefined) : undefined;
+                const candidates = fixed && relative ? fixed.including(relative) : fixed ?? relative;
+                origin = candidates?.find(box, moves);
                 if (origin) break;
                 if (scope.paired) {
                     inconsistent.set(scope, (inconsistent.get(scope) ?? 0n) | mask);
@@ -402,21 +422,16 @@ export function move_chart_sources(
     xml: Uint8Array, path: string, hosts: ReadonlySet<number>, moves: RuleMoves,
 ): Uint8Array {
     if (!moves.hasCuts) return xml;
-    const budget = chartBudget();
-    const root = scanPart(xml, path, true, new Set(), budget);
-    if (!root) return unreadable(path, 'cannot read the chart');
-    return rewriteChart(xml, path, () => hosts, moves, root, budget);
+    return rewriteChart(xml, path, () => hosts, moves);
 }
 
 function rewriteChart(
-    xml: Uint8Array, path: string, hosts: Hosts, moves: RuleMoves, groups: Slot[][],
-    budget: ChartBudget, names: ReadonlySet<string> = new Set(),
+    xml: Uint8Array, path: string, hosts: Hosts, moves: RuleMoves, names: ReadonlySet<string> = new Set(),
 ): Uint8Array {
     moves.at(`chart "${path}"`);
     const edits: { start: number; end: number; text: string }[] = [];
-    for (const slots of groups) {
-        const group = sources(xml, slots, hosts, moves, names, budget);
-        slots.length = 0; // release scopes and tokens as soon as this group is written
+    scanSources(xml, path, slots => {
+        const group = sources(xml, slots, hosts, moves, names);
         const deltas = translations(group, hosts, moves);
         for (const source of group) {
             const text = rewrite(source, deltas, moves);
@@ -425,7 +440,7 @@ function rewriteChart(
             moves.reserve(Math.max(0, Buffer.byteLength(encoded) - (source.end - source.start)));
             edits.push({ start: source.start, end: source.end, text: encoded });
         }
-    }
+    });
     const size = edits.reduce((n, e) => n + Buffer.byteLength(e.text) - (e.end - e.start), xml.length);
     if (size > MAX_WORKBOOK_FILE_BYTES) moves.refuse('would exceed the chart part size limit');
     return apply_utf8_splices(xml, edits);
@@ -560,26 +575,23 @@ export function moved_chart_parts(
     for (const path of links(zip, 'xl/workbook.xml', new Set(workbook.sheets.map(s => s.rId)), ['chartsheet'])) {
         sheet(path, -1, readable(zip.read(path)!));
     }
-    const budget = chartBudget();
-    const charts: { part: Part; raw: Uint8Array; xml: Uint8Array; root: Slot[][] }[] = [];
-    // Map iteration includes the nodes discovered during the walk.
+    // Map iteration includes the nodes discovered during the walk. Most
+    // charts have no relationships, so only read them in the rewrite pass.
     for (const part of graph.values()) {
         const { path, chart } = part;
-        const raw = zip.read(path)!;
-        const xml = readable(raw);
-        const ids = new Set<string>();
-        const root = scanPart(xml, path, chart, ids, budget);
-        if (!root) unreadable(path, 'cannot read the chart or drawing');
-        if (chart) charts.push({ part, raw, xml, root });
+        if (chart && !zip.has(rels_path_for_part(path))) continue;
+        const ids = linkedIds(readable(zip.read(path)!), chart, path);
         const kinds = chart ? ['chartUserShapes'] : ['chart', CHART_EX_RELATIONSHIP];
         for (const target of links(zip, path, ids, kinds)) discover(target, !chart).parents.push(part);
     }
     const changes: { path: string; bytes: Uint8Array }[] = [];
-    if (!charts.length) return changes;
     const names = new Set(workbook.names?.map(name => name.key));
-    for (const { part, raw, xml, root } of charts) {
+    for (const part of graph.values()) {
+        if (!part.chart) continue;
+        const raw = zip.read(part.path)!;
+        const xml = readable(raw);
         const moves = getMoves();
-        const bytes = rewriteChart(xml, part.path, () => hostsOf(part, moves), moves, root, budget, names);
+        const bytes = rewriteChart(xml, part.path, () => hostsOf(part, moves), moves, names);
         if (bytes === xml) continue;
         checkEncoding(raw, part.path);
         changes.push({ path: '/' + part.path, bytes });

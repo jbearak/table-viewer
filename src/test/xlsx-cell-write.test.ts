@@ -4590,3 +4590,34 @@ describe('worksheet namespace preflight', () => {
         }
     });
 });
+
+// XlsxWriter cannot attach arbitrary namespace declarations to a sheet.
+it('resolves inherited cache prefixes without copying the bindings per formula on Open or cut Save', async () => {
+    const n = 512;
+    const path = '/xl/worksheets/sheet1.xml';
+    const zip = ZipPackage.open(readFileSync('src/test/fixtures/cache-groups/blocked.xlsx'));
+    const bindings = Array.from({ length: n }, (_, i) => ` xmlns:extra${i}="urn:ns${i}"`).join('');
+    const rows = Array.from({ length: n }, (_, i) => `<row r="${i + 1}" xmlns:local="urn:row">`
+        + `<c r="A${i + 1}"><f>1+1</f><m:v>2</m:v></c>` + (i ? '' : '<c r="B1"><v>5</v></c>') + '</row>');
+    const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    zip.replace(path, Buffer.from(`<worksheet xmlns="${ns}" xmlns:m="${ns}"${bindings}>`
+        + '<sheetData>' + rows.join('') + '</sheetData></worksheet>'));
+    const raw = zip.write();
+    const original = Map.prototype[Symbol.iterator];
+    let copied = 0;
+    Map.prototype[Symbol.iterator] = function () {
+        if (this.has('extra0')) copied += this.size;
+        return original.call(this);
+    };
+    try {
+        const sheet = (await parse_xlsx(raw)).data.sheets[0];
+        expect(sheet.rows[n - 1][0]?.raw).toBe(2);
+        expect(write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits: [
+            { row: 0, col: 1, value: '' },
+            { row: 0, col: 2, value: '5', movedFrom: { row: 0, col: 1, order: 1 } },
+        ] }])).toBeDefined();
+        expect(copied).toBeLessThan(n * 8);
+    } finally {
+        Map.prototype[Symbol.iterator] = original;
+    }
+});

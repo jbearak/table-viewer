@@ -1,5 +1,3 @@
-import { AreaIndex } from './xlsx-rule-index';
-
 /**
  * Where a session's cuts leave each hyperlink: one pure replay that the grid
  * and Save share, so the link a cell shows before Save is the link Save
@@ -161,6 +159,44 @@ export interface ReplayedRectangleLink {
     readonly changed: boolean;
 }
 
+/** Sweep in row order. Each active link occupies disjoint nodes of a
+ * segment tree over Excel's columns. A point lookup walks just the 15
+ * ancestors of its leaf, even in a gap between thousands of tall links. */
+function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?: { visits: number }) {
+    const starts = entries.sort((a, b) => a.box.firstRow - b.box.firstRow);
+    const ends = entries.slice().sort((a, b) => a.box.lastRow - b.box.lastRow);
+    let start = 0, end = 0;
+    const base = 16_384;
+    const active = new Map<number, Set<T>>();
+    const update = (range: T, add: boolean) => {
+        const change = (node: number) => {
+            const set = active.get(node);
+            if (!add) set?.delete(range);
+            else if (set) set.add(range);
+            else active.set(node, new Set([range]));
+        };
+        let left = base + range.box.firstColumn, right = base + range.box.lastColumn + 1;
+        while (left < right) {
+            if (left & 1) change(left++);
+            if (right & 1) change(--right);
+            left >>>= 1;
+            right >>>= 1;
+        }
+    };
+    return function* (row: number, column: number): Generator<T> {
+        while (start < starts.length && starts[start].box.firstRow <= row) {
+            const range = starts[start++];
+            if (range.box.lastRow >= row) update(range, true);
+        }
+        while (end < ends.length && ends[end].box.lastRow < row) update(ends[end++], false);
+        for (let node = base + column; node > 0; node >>>= 1) {
+            if (stats) stats.visits++;
+            const set = active.get(node);
+            if (set) yield* set;
+        }
+    };
+}
+
 /**
  * Replay the moves over a worksheet's link elements.
  *
@@ -173,6 +209,7 @@ export function replay_rectangle_links(
     elements: readonly { readonly rects: readonly LinkRectangle[] }[],
     moves: readonly CutLinkMove[],
     check_count?: (count: number) => void,
+    stats?: { visits: number },
 ): { readonly links: readonly ReplayedRectangleLink[]; readonly touched: boolean } {
     // An original loses every cell touched by any gesture, exactly once.
     // Later gestures can only put single-cell copies back. Visit those holes
@@ -194,7 +231,7 @@ export function replay_rectangle_links(
         box, order, rects: [], row: box.firstRow, column: box.firstColumn,
     })));
     const entries = ranges.flat();
-    const index = entries.length && cells.size ? new AreaIndex(entries) : undefined;
+    const covering = entries.length && cells.size ? covering_ranges(entries, stats) : undefined;
     let count = 0;
     const emit = (range: Range, rect: LinkRectangle) => {
         check_count?.(++count);
@@ -216,9 +253,9 @@ export function replay_rectangle_links(
         range.column = box.firstColumn;
     };
     const live = new Map<string, number>();
-    if (index) for (const { row, column } of [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column)) {
+    if (covering) for (const { row, column } of [...cells.values()].sort((a, b) => a.row - b.row || a.column - b.column)) {
         let last = -1;
-        for (const range of index.query(undefined, box => covers(box, row, column))) {
+        for (const range of covering(row, column)) {
             last = Math.max(last, range.order);
             advance(range, row);
             if (range.column < column) {

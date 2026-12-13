@@ -544,12 +544,21 @@ it('does the host walk only for unqualified operands in a mixed series', () => {
     expect(absolute.mock.calls.length).toBeLessThanOrEqual(2 * 1000 + names.length);
 });
 
-it('bounds chart discovery before translating or editing an oversized series list', () => {
-    const moves = new RuleMoves(['Data'], [a1]);
-    const xml = chart('<q:ser>'.concat(f('Data!A1').repeat(3), '</q:ser>').repeat(33_334));
-    expect(() => move_chart_sources(xml, chart1, new Set([0]), moves)).toThrow(/too many chart sources/);
-    expect(moves.operations).toBe(0);
-    expect(() => move_chart_sources(chart('<q:ser/>'.repeat(1_000_000)), chart1, new Set([0]), moves))
-        .toThrow(/too many chart elements/);
-    expect(moves.operations).toBe(0);
+// Compress the two dashboard repros into one chart part each. XlsxWriter
+// cannot emit these counts in a single series. A cut outside the labels
+// should still update the final visible source.
+it.each([
+    ['point formatting', '<q:dPt><q:idx val="0"/><q:spPr><q:solidFill/></q:spPr></q:dPt>'.repeat(250_001)],
+    ['cell-linked labels', ('<q:dLbl><q:tx><q:strRef>' + f('Data!C1') + '</q:strRef></q:tx></q:dLbl>').repeat(100_001)],
+])('streams a dashboard with many %s through a cut', (_, body) => {
+    const xml = chart('<q:ser>' + body + '<q:val><q:numRef>' + f('Data!A1') + '</q:numRef></q:val></q:ser>');
+    expect(rewrite(xml, [a1])).toBe(xml.toString().replace('Data!A1', 'Data!D4'));
 }, 30_000);
+
+it.each(['(A2:B2,Data!B2:C2)', '(Data!A2:B2,B2:C2)'])(
+    'resolves tied enclosing ranges in spatial order across local and qualified operands in %s', union => {
+        const xml = chart('<q:numRef>' + f('Data!$B$2') + full('fullRef', union) + '</q:numRef>');
+        expect(rewrite(xml, [cut(1, 0, 4, 4), cut(1, 1, 4, 5)]))
+            .toBe(xml.toString().replace('$B$2', '$F$5').replace('A2:B2', 'E5:F5'));
+    },
+);
