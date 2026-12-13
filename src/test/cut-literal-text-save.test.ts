@@ -543,9 +543,9 @@ async function save_store(viewer: Awaited<ReturnType<typeof open_xlsx>>, store: 
         .toMatchObject({ success: true });
 }
 
-/** The text Copy puts on the clipboard for a loaded cell, Formatting off. */
-function copy_text(loaded: RowWindow['rows'], row: number, col: number): string {
-    return copied_cell_text(loaded[row][col] as never, false);
+/** The text Copy puts on the clipboard for a loaded cell. */
+function copy_text(loaded: RowWindow['rows'], row: number, col: number, show_formatting = false): string {
+    return copied_cell_text(loaded[row][col] as never, show_formatting);
 }
 
 describe('a cut keeps the stored type and value of what it moves', () => {
@@ -563,9 +563,11 @@ describe('a cut keeps the stored type and value of what it moves', () => {
         [9, 'a number into a text-format cell'],
         // Already kept as the number before: the clipboard text reads as it.
         [14, 'a plain number'],
-    ])('row %i: %s', async (row, _case) => {
-        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 17);
-        await cut_cell([1, row - 1], [2, row - 1], copy_text(loaded, row - 1, 1));
+    ].flatMap(([row, name]) => [[row, name, false], [row, name, true]] as const))(
+        'row %i: %s, Formatting on: %s', async (row, _case, show_formatting) => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 17, show_formatting);
+        // With Formatting on the clipboard holds what the cell shows: 33.33%, 2024-03-15.
+        await cut_cell([1, row - 1], [2, row - 1], copy_text(loaded, row - 1, 1, show_formatting));
         await save_store(viewer, store);
         const before = stored(bytes, `B${row}`)!;
         const destination = stored(bytes, `C${row}`);
