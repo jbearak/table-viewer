@@ -1128,6 +1128,9 @@ function pending_values_equal(left: unknown, right: unknown): boolean {
 export const MAX_PENDING_COLUMN_HIGHLIGHTS = 100_000;
 export const TOO_MANY_PENDING_COLUMN_HIGHLIGHTS_MESSAGE =
     'Highlight fewer cells in new columns at once.';
+/** A native cut of rows not loaded yet, refused before it replaces the clipboard. */
+export const NATIVE_CUT_UNLOADED_MESSAGE =
+    'Nothing was cut: some of the selected rows are not loaded yet. Scroll through the selection to load it, then cut again.';
 
 /** Build the row-owned history transition represented by two store snapshots. */
 export function pending_row_history_changes(
@@ -12395,8 +12398,7 @@ export function GridShell({
         readonly selected: number;
         readonly copied: number;
     }) => {
-        // A clipped copy is reported with the rows it read (on_copied_rows),
-        // in one message with any it found unloaded.
+        // Only a cut is refused here; a clipped copy is said in on_copy_rows.
         if (event.action !== 'cut') return;
         host_bridge.postMessage({
             type: 'showWarning',
@@ -12404,36 +12406,55 @@ export function GridShell({
                 + `(${native_copy_row_limit.toLocaleString('en-US')}). Select fewer rows, or copy them instead.`,
         });
     }, [native_copy_row_limit]);
-    // Glide reads an unloaded row's cells as blanks, so the native copy says
-    // so as the guarded copy does. That includes a merge whose anchor page was
-    // evicted: the label it paints comes from a paint-only sample, never copied.
-    // Rows whose copied cells are all covered merge cells copy blank anyway and
-    // are not in `rows`.
-    const on_copied_rows = useCallback((event: {
+    // Glide reads a cell of an unloaded row as a blank unless an edit gives
+    // its value, so a native copy of one says so as the guarded copy does, and
+    // a native cut of one is refused: pasted, its blank would overwrite the
+    // destination (and, where the row kept its identity, clear the source).
+    // The cut must fill the clipboard inside its event, so it cannot wait for
+    // rows to load. That includes a merge whose anchor page was evicted: the
+    // label it paints comes from a paint-only sample, never copied. Covered
+    // merge cells copy blank whatever they hold.
+    const on_copy_rows = useCallback((event: {
         readonly action: 'copy' | 'cut';
         readonly rows: readonly { readonly start: number; readonly end: number }[];
+        readonly columns: readonly number[];
         readonly copied: number;
         readonly selected: number;
-    }) => {
+    }): boolean => {
         let non_resident = false;
         for (const { start, end } of event.rows) {
             for (let row = start; row <= end && !non_resident; row++) {
                 const projected = pending_projection.row_at(row);
                 if (projected !== undefined && projected.kind !== 'source') continue;
-                non_resident = get_row_ref.current(
-                    projected?.kind === 'source' ? projected.sourceDisplayRow : row,
-                ) === undefined;
+                const source_display_row = projected?.kind === 'source' ? projected.sourceDisplayRow : row;
+                if (get_row_ref.current(source_display_row) !== undefined) continue;
+                const source_row = projected?.kind === 'source'
+                    ? projected.identity?.sourceRow ?? get_source_row(source_display_row)
+                    : get_source_row(source_display_row);
+                const covered = merge_index.row_lookup(row);
+                non_resident = event.columns.some((column) => {
+                    if (covered(column)) return false;
+                    const source_column = source_column_for_display(column);
+                    // A Pending Column's cell is read from its column.
+                    if (source_column === undefined) return false;
+                    return source_row === undefined || store.get(cell_key(source_row, source_column)) === undefined;
+                });
             }
             if (non_resident) break;
+        }
+        if (event.action === 'cut') {
+            if (!non_resident) return true;
+            host_bridge.postMessage({ type: 'showWarning', message: NATIVE_CUT_UNLOADED_MESSAGE });
+            return false;
         }
         const message = copy_truncation_message({
             rowCapped: event.copied < event.selected,
             nonResident: non_resident,
             rowCap: event.copied,
-            cut: event.action === 'cut',
         });
         if (message !== null) host_bridge.postMessage({ type: 'showWarning', message });
-    }, [pending_projection]);
+        return true;
+    }, [get_source_row, merge_index, pending_projection, source_column_for_display, store]);
 
     // Whole visible sheet with a header row (delegates to copy_rect, so the same
     // clipboard-failure and truncation handling applies). Because this copies
@@ -14337,7 +14358,7 @@ export function GridShell({
                 getCellsForSelection={true}
                 maxCopyRows={native_copy_row_limit}
                 onCopyRowsLimited={on_copy_rows_limited}
-                onCopiedRows={on_copied_rows}
+                onCopyRows={on_copy_rows}
                 onBeforeCut={restore_saved}
                 gridSelection={grid_selection}
                 onGridSelectionChange={on_grid_selection_change}

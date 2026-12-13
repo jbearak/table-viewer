@@ -654,7 +654,7 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * takes nothing, and `onCopyRowsLimited` says which. Unset, no limit.
      */
     readonly maxCopyRows?: number;
-    /** Fork addition: a row selection's copy was clipped, or its cut refused, by `maxCopyRows`. */
+    /** Fork addition: a row selection's cut was refused by `maxCopyRows`. A clipped copy is in `onCopyRows`. */
     /**
      * Called as a cut begins, before the selection is read for the clipboard.
      * Table Viewer: puts back cells a Save put on screen, so a cut takes what
@@ -667,19 +667,22 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
         readonly copied: number;
     }) => void;
     /**
-     * Fork addition: a native copy or cut wrote the clipboard. `rows` are the
-     * grid rows whose copied cells it took from `getCellContent`, as inclusive
-     * runs (a row whose copied cells are all covered merge cells copies blanks
-     * whatever it holds, so is left out). `copied` is how many rows it read and
-     * `selected` how many the selection held, more when `maxCopyRows` clipped
-     * a copy. Table Viewer says when any of `rows` was not loaded.
+     * Fork addition: a native copy or cut is about to read its cells for the
+     * clipboard. `rows` are the grid rows whose copied cells it takes from
+     * `getCellContent`, as inclusive runs (a row whose copied cells are all
+     * covered merge cells copies blanks whatever it holds, so is left out), and
+     * `columns` the columns it copies. `copied` is how many rows it reads and `selected` how many the selection
+     * holds, more when `maxCopyRows` clips a copy. Returning false refuses a
+     * cut before it replaces the last clipboard operation; a copy goes ahead.
+     * Table Viewer refuses a cut, and warns of a copy, with rows not loaded.
      */
-    readonly onCopiedRows?: (event: {
+    readonly onCopyRows?: (event: {
         readonly action: "copy" | "cut";
         readonly rows: readonly { readonly start: number; readonly end: number }[];
+        readonly columns: readonly number[];
         readonly copied: number;
         readonly selected: number;
-    }) => void;
+    }) => boolean | void;
 
     /** The number of columns which should remain in place when scrolling horizontally. The row marker column, if
      * enabled is always frozen and is not included in this count.
@@ -907,7 +910,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         getCellsForSelection: getCellsForSelectionIn,
         maxCopyRows,
         onCopyRowsLimited,
-        onCopiedRows,
+        onCopyRows,
         onBeforeCut,
         onGroupHeaderContextMenu,
         onGroupHeaderRenamed,
@@ -4316,7 +4319,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             };
 
             // Fork: the rows whose copied cells come from getCellContent, as
-            // runs, for onCopiedRows. Covered cells copy blank (above).
+            // runs, for onCopyRows. Covered cells copy blank (above).
             const hostRows = (
                 rowIndexes: Iterable<number>,
                 gridColumns: readonly number[],
@@ -4331,13 +4334,12 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     if (last !== undefined && last.end + 1 === row) last.end = row;
                     else runs.push({ start: row, end: row });
                 }
-                return { rows: runs, copied, selected };
+                return { rows: runs, columns: gridColumns.map(col => col - rowMarkerOffset), copied, selected };
             };
 
             const copyToClipboardWithHeaders = (
                 cells: readonly (readonly GridCell[])[],
-                columnIndexes: readonly number[],
-                copied: ReturnType<typeof hostRows>
+                columnIndexes: readonly number[]
             ) => {
                 if (operationId === undefined
                     || pendingClipboardOperationIdRef.current !== operationId) return;
@@ -4358,7 +4360,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     })) as GridCell[];
                     copyToClipboard([headers, ...cells], columnIndexes, e, action, operationId);
                 }
-                onCopiedRows?.({ action, ...copied });
             };
 
             if (focused && getCellsForSelection !== undefined) {
@@ -4376,31 +4377,46 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     onCopyRowsLimited?.({ action, selected: selectedRows.length, copied: 0 });
                     return;
                 }
-                operationId = beginClipboardOperation();
-                pendingClipboardOperationIdRef.current = operationId;
-                pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
-                pendingCutCellsRef.current = undefined;
-                if (gridSelection.current !== undefined) {
-                    let thunk = getCellsForSelection(gridSelection.current.range, abortControllerRef.current.signal);
-                    if (typeof thunk !== "object") {
-                        thunk = await thunk();
-                    }
-                    const { x, y, width, height } = gridSelection.current.range;
-                    copyToClipboardWithHeaders(
-                        blankCoveredCells(thunk, x, y),
-                        range(x - rowMarkerOffset, x + width - rowMarkerOffset),
-                        hostRows(range(y, y + height), range(x, x + width), height)
-                    );
-                } else if (selectedRows !== undefined && selectedRows.length > 0) {
+                // Fork: the rows this copy reads, decided before it begins so
+                // the host can refuse a cut the same way.
+                const currentRange = gridSelection.current?.range;
+                const rowSelection = currentRange === undefined
+                    && selectedRows !== undefined && selectedRows.length > 0;
+                const toCopy: number[] = [];
+                let copied: ReturnType<typeof hostRows> | undefined;
+                if (currentRange !== undefined) {
+                    const { x, y, width, height } = currentRange;
+                    copied = hostRows(range(y, y + height), range(x, x + width), height);
+                } else if (rowSelection) {
                     // Fork: read no more rows than the host allows (a cut past
                     // it was refused above).
-                    const selected = selectedRows.length;
-                    const toCopy: number[] = [];
                     for (const rowIndex of selectedRows) {
                         if (toCopy.length >= rowLimit) break;
                         toCopy.push(rowIndex);
                     }
-                    if (toCopy.length < selected) onCopyRowsLimited?.({ action, selected, copied: toCopy.length });
+                    copied = hostRows(
+                        toCopy, range(rowMarkerOffset, rowMarkerOffset + columnsIn.length), selectedRows.length);
+                } else if (selectedColumns.length > 0) {
+                    copied = hostRows(range(rows), [...selectedColumns], rows);
+                }
+                if (copied !== undefined && onCopyRows?.({ action, ...copied }) === false && action === "cut") {
+                    e?.preventDefault();
+                    return;
+                }
+                operationId = beginClipboardOperation();
+                pendingClipboardOperationIdRef.current = operationId;
+                pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
+                pendingCutCellsRef.current = undefined;
+                if (currentRange !== undefined) {
+                    let thunk = getCellsForSelection(currentRange, abortControllerRef.current.signal);
+                    if (typeof thunk !== "object") {
+                        thunk = await thunk();
+                    }
+                    copyToClipboardWithHeaders(
+                        blankCoveredCells(thunk, currentRange.x, currentRange.y),
+                        range(currentRange.x - rowMarkerOffset, currentRange.x + currentRange.width - rowMarkerOffset)
+                    );
+                } else if (rowSelection) {
                     const cells = toCopy.map(rowIndex => {
                         const thunk = getCellsForSelection(
                             {
@@ -4418,13 +4434,11 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     });
                     const blankRows = (settled: readonly (readonly GridCell[])[]) =>
                         settled.map((rowCells, i) => blankCoveredCells([rowCells], rowMarkerOffset, toCopy[i])[0]);
-                    const copied = hostRows(
-                        toCopy, range(rowMarkerOffset, rowMarkerOffset + columnsIn.length), selected);
                     if (cells.some(x => x instanceof Promise)) {
                         const settled = await Promise.all(cells);
-                        copyToClipboardWithHeaders(blankRows(settled), range(columnsIn.length), copied);
+                        copyToClipboardWithHeaders(blankRows(settled), range(columnsIn.length));
                     } else {
-                        copyToClipboardWithHeaders(blankRows(cells as (readonly GridCell[])[]), range(columnsIn.length), copied);
+                        copyToClipboardWithHeaders(blankRows(cells as (readonly GridCell[])[]), range(columnsIn.length));
                     }
                 } else if (selectedColumns.length > 0) {
                     const results: (readonly (readonly GridCell[])[])[] = [];
@@ -4445,18 +4459,17 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                         results.push(blankCoveredCells(thunk, col, 0));
                         cols.push(col - rowMarkerOffset);
                     }
-                    const copied = hostRows(range(rows), [...selectedColumns], rows);
                     if (results.length === 1) {
-                        copyToClipboardWithHeaders(results[0], cols, copied);
+                        copyToClipboardWithHeaders(results[0], cols);
                     } else {
                         // FIXME: this is dumb
                         const toCopy = results.reduce((pv, cv) => pv.map((row, index) => [...row, ...cv[index]]));
-                        copyToClipboardWithHeaders(toCopy, cols, copied);
+                        copyToClipboardWithHeaders(toCopy, cols);
                     }
                 }
             }
         },
-        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopiedRows]
+        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows]
     );
 
     useEventListener("copy", onCopy, safeWindow, false, false);

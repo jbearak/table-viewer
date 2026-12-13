@@ -4924,10 +4924,13 @@ describe('GridShell column projection', () => {
         // A clipped copy says so once, with the rows it read.
         act(() => limited({ action: 'copy', selected: 250_000, copied: limit }));
         expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
-        const copied_rows = grid_mock.props!.onCopiedRows as (event: {
-            action: 'copy' | 'cut'; rows: { start: number; end: number }[]; copied: number; selected: number;
-        }) => void;
-        act(() => copied_rows({ action: 'copy', rows: [{ start: 0, end: limit - 1 }], copied: limit, selected: 250_000 }));
+        const copied_rows = grid_mock.props!.onCopyRows as (event: {
+            action: 'copy' | 'cut'; rows: { start: number; end: number }[]; columns: number[];
+            copied: number; selected: number;
+        }) => boolean;
+        act(() => {
+            copied_rows({ action: 'copy', rows: [{ start: 0, end: limit - 1 }], columns: [0, 1], copied: limit, selected: 250_000 });
+        });
         expect(grid_mock.post_message).toHaveBeenLastCalledWith({
             type: 'showWarning',
             message: `Copied data was clipped: only the first ${limit.toLocaleString('en-US')} rows of the selection were copied (copy limit).`,
@@ -4938,6 +4941,49 @@ describe('GridShell column projection', () => {
             message: `Nothing was cut: 250,000 rows are more than a cut can take (${limit.toLocaleString('en-US')}). `
                 + 'Select fewer rows, or copy them instead.',
         });
+    });
+
+    // Sol's case: a row whose page is not loaded but whose layout kept its
+    // source identity. A copied cell an edit gives copies whole; one that
+    // reads the missing-value blank is said for a copy and refuses a cut,
+    // whose paste would blank the destination and clear the source.
+    it('warns of, or refuses, a native copy or cut only for cells read as unloaded blanks', async () => {
+        const cells = create_edit_session_store({ session_id: 'session' }, {
+            '2:0': { value: 'edited', base: 'source-a', valueEditOrder: 1 },
+        });
+        const loaded = grid_mock.get_row.getMockImplementation()!;
+        grid_mock.get_row.mockImplementation(((row?: number) => row === 2 ? undefined : loaded(row)) as any);
+        grid_mock.source_row_for_display = (display_row: number) => display_row;
+        await render_grid(props({
+            row_count: 5,
+            editing_session_held: true,
+            csv_editable: true,
+            edit_session_id: 'session',
+            edit_session: cells,
+        }));
+        const copy_rows = grid_mock.props!.onCopyRows as (event: {
+            action: 'copy' | 'cut'; rows: { start: number; end: number }[]; columns: number[];
+            copied: number; selected: number;
+        }) => boolean;
+        const event = (action: 'copy' | 'cut', columns: number[]) =>
+            ({ action, rows: [{ start: 1, end: 3 }], columns, copied: 3, selected: 3 });
+        const warnings = () => grid_mock.post_message.mock.calls
+            .map(([msg]) => msg as { type: string; message?: string })
+            .filter((msg) => msg.type === 'showWarning')
+            .map((msg) => msg.message);
+        // The edited cell is whole: nothing to say, and the cut goes ahead.
+        expect(copy_rows(event('copy', [0]))).toBe(true);
+        expect(copy_rows(event('cut', [0]))).toBe(true);
+        expect(warnings()).toEqual([]);
+        // Its neighbour reads blank.
+        expect(copy_rows(event('copy', [0, 1]))).toBe(true);
+        expect(copy_rows(event('cut', [0, 1]))).toBe(false);
+        expect(warnings()).toEqual([
+            'Copied data was clipped: rows beyond the loaded range were blank — '
+                + 'scroll through the selection to load it, then copy again.',
+            'Nothing was cut: some of the selected rows are not loaded yet. '
+                + 'Scroll through the selection to load it, then cut again.',
+        ]);
     });
 
     it('preserves an inside multi-row marker selection and hides its coalesced intervals', async () => {
@@ -14537,12 +14583,13 @@ describe('GridShell merge anchors above the view', () => {
         expect(requests.filter((start) => start === 50)).toHaveLength(1);
     });
 
-    // Glide's own copy (a host's Edit menu Copy, or Cut, which no key handler
-    // sees) reads cells through getCellContent, which gives an evicted anchor
-    // as a blank: the painted label is a paint-only sample. That copy must say
-    // so, as the guarded copy does. Glide reports only the rows whose copied
-    // cells are not all covered, so a merge's copy reports its anchor row.
-    it('says a native copy of a merge whose anchor page was evicted copied it blank', async () => {
+    // Glide's own copy (VS Code's Edit menu Copy, or Cut, which no key
+    // handler sees) reads cells through getCellContent, which gives an evicted
+    // anchor as a blank: the painted label is a paint-only sample. That copy
+    // must say so, as the guarded copy does, and that cut is refused: pasted,
+    // its blank would overwrite the destination. Glide reports only the rows
+    // whose copied cells are not all covered, so a merge reports its anchor row.
+    it('says a native copy of a merge whose anchor page was evicted copied it blank, and refuses its cut', async () => {
         const indices = Array.from({ length: 10 }, (_, i) => i);
         const requests: number[] = [];
         grid_mock.post_message.mockImplementation((msg) => {
@@ -14574,28 +14621,29 @@ describe('GridShell merge anchors above the view', () => {
         }), true);
         const show = grid_mock.props!.onVisibleRegionChanged as (range: object) => void;
         const read = grid_mock.props!.getCellContent as (cell: [number, number], paint?: boolean) => unknown;
-        const copied_rows = grid_mock.props!.onCopiedRows as (event: {
-            action: 'copy' | 'cut'; rows: { start: number; end: number }[]; copied: number; selected: number;
-        }) => void;
+        const copied_rows = grid_mock.props!.onCopyRows as (event: {
+            action: 'copy' | 'cut'; rows: { start: number; end: number }[]; columns: number[];
+            copied: number; selected: number;
+        }) => boolean;
         const warnings = () => grid_mock.post_message.mock.calls
             .map(([msg]) => msg as { type: string; message?: string })
             .filter((msg) => msg.type === 'showWarning');
-        const merge_copy = { rows: [{ start: 50, end: 50 }], copied: 52, selected: 52 };
+        const merge_copy = { rows: [{ start: 50, end: 50 }], columns: [0, 1], copied: 52, selected: 52 };
 
         await act(async () => show({ x: 1, y: 100, width: 9, height: 5 }));
         // The label paints, but the copy reads the anchor blank.
         expect(read([0, 50], true)).toMatchObject({ displayData: 'label 50,0' });
         expect(read([0, 50])).toMatchObject({ displayData: '' });
-        act(() => copied_rows({ action: 'copy', ...merge_copy }));
-        act(() => copied_rows({ action: 'cut', ...merge_copy }));
+        expect(copied_rows({ action: 'copy', ...merge_copy })).toBe(true);
+        expect(copied_rows({ action: 'cut', ...merge_copy })).toBe(false);
         expect(warnings()).toEqual([{
             type: 'showWarning',
             message: 'Copied data was clipped: rows beyond the loaded range were blank — '
                 + 'scroll through the selection to load it, then copy again.',
         }, {
             type: 'showWarning',
-            message: 'Cut data was clipped: rows beyond the loaded range were blank — '
-                + 'scroll through the selection to load it, then cut again.',
+            message: 'Nothing was cut: some of the selected rows are not loaded yet. '
+                + 'Scroll through the selection to load it, then cut again.',
         }]);
         // Ctrl/Cmd+C, the guarded copy, already said so.
         grid_mock.post_message.mockClear();
@@ -14615,7 +14663,8 @@ describe('GridShell merge anchors above the view', () => {
         }]);
 
         // Control: with the anchor's page loaded and the merge's other rows
-        // not, the copy reads the label with its paste identity and says nothing.
+        // not, the copy reads the label with its paste identity, and the copy
+        // and cut go ahead without a word.
         grid_mock.post_message.mockClear();
         await act(async () => show({ x: 0, y: 50, width: 9, height: 2 }));
         await vi.waitFor(() => expect(read([0, 50])).toMatchObject({ displayData: 'label 50,0' }));
@@ -14624,8 +14673,8 @@ describe('GridShell merge anchors above the view', () => {
             clipboardData: { location: [0, 50], rowIdentity: { kind: 'source', sourceRow: 50 } },
         });
         expect(requests).not.toContain(80);
-        act(() => copied_rows({ action: 'copy', ...merge_copy }));
-        act(() => copied_rows({ action: 'cut', ...merge_copy }));
+        expect(copied_rows({ action: 'copy', ...merge_copy })).toBe(true);
+        expect(copied_rows({ action: 'cut', ...merge_copy })).toBe(true);
         expect(warnings()).toEqual([]);
     });
 
