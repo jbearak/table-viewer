@@ -3914,6 +3914,12 @@ export type HostMessage =
     | { type: 'editCommand'; command: 'copy' | 'selectAll' | 'undo' | 'redo' | 'find' }
     | { type: 'workbookSnapshot'; snapshot: WorkbookSnapshot }
     | { type: 'rowData'; sheetIndex: number; startRow: number; rows: (RenderedCell | null)[][]; sourceRows: number[]; requestId: string; generation: number }
+    // Sent instead of (or ahead of) `rowData` for a sheet the host pages by
+    // measured text (SheetMeta.pagedByMeasuredText): rows of this sheet weigh at
+    // least `estimatedRowBytes`, so page by it. When it makes the grid's pages
+    // smaller, the request it answers (`requestId`) gets no rowData and is asked
+    // again at the new size.
+    | { type: 'rowPageSize'; sheetIndex: number; estimatedRowBytes: number; requestId: string; generation: number }
     | {
         type: 'sourceDisplayRows';
         requestId: string;

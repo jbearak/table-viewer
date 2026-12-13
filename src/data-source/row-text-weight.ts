@@ -6,7 +6,7 @@
  * `estimatedRowBytes` is set from these weights so the grid asks for pages
  * small enough to stay within its page budget.
  */
-import type { RenderedCell } from './interface';
+import type { RenderedCell, SheetMeta } from './interface';
 
 /** Rows in a full grid page (webview/grid-model.ts PAGE_SIZE). */
 export const GRID_PAGE_ROWS = 100;
@@ -128,6 +128,28 @@ export function rendered_cell_weight(cell: RenderedCell | null | undefined, memo
     return weight;
 }
 
+/**
+ * A cell's text, at the same 2 bytes a character as {@link rendered_cell_weight},
+ * without the per-cell object overhead. Pages of a source whose estimate comes
+ * from the file are measured by this: the overhead is already bounded by the
+ * grid's cells-per-page cap, so a wide sheet of short values is never treated
+ * as heavy.
+ */
+export function rendered_cell_text_weight(cell: RenderedCell | null | undefined): number {
+    if (cell === null || cell === undefined) return 0;
+    return rendered_cell_weight(cell) - CELL_OVERHEAD;
+}
+
+/**
+ * Rows in one grid page of rows weighing `row_bytes` each, before the grid's
+ * row and cell caps (webview/row-loader.ts). The host sizes a page with this
+ * so the grid's next request asks for exactly that many rows.
+ */
+export function page_rows_for_row_bytes(row_bytes: number): number {
+    if (!Number.isFinite(row_bytes) || row_bytes <= 0) return GRID_PAGE_ROWS;
+    return Math.min(GRID_PAGE_ROWS, Math.max(1, Math.floor(MAX_SOURCE_BYTES_PER_PAGE / Math.floor(row_bytes))));
+}
+
 /** What the grid is sent for a row the sheet stores nothing in. */
 export function blank_row_weight(columns: number): number {
     return Math.max(0, columns) * CELL_OVERHEAD;
@@ -204,4 +226,28 @@ export class RowTextWeights {
         // floor, so the grid's floor(budget / estimate) comes back to `rows` exactly.
         return Math.floor(MAX_SOURCE_BYTES_PER_PAGE / Math.max(1, rows));
     }
+}
+
+/**
+ * The warning for rows of a sheet paged by measured text that were shown
+ * blank because each holds more than MAX_ROW_TEXT_BYTES (0-based source rows).
+ * It says what is lost: Find cannot match their text and Copy copies them
+ * blank.
+ */
+export function withheld_rows_warning(
+    sheet: Pick<SheetMeta, 'name' | 'unnamedSingleSheet'> | undefined,
+    source_rows: readonly number[],
+): string {
+    const rows = [...source_rows].sort((a, b) => a - b);
+    const named = rows.slice(0, 3).map((row) => (row + 1).toLocaleString('en-US'));
+    const list = rows.length <= 3
+        ? named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`
+        : `${named.join(', ')} and ${(rows.length - 3).toLocaleString('en-US')} more`;
+    const one = rows.length === 1;
+    const subject = `${one ? 'row' : 'rows'} ${list}`;
+    const where = sheet === undefined || sheet.unnamedSingleSheet
+        ? subject.charAt(0).toUpperCase() + subject.slice(1)
+        : `Sheet "${sheet.name}": ${subject}`;
+    return `${where} ${one ? 'is' : 'are'} too large to display; ${one ? 'it shows' : 'they show'} empty, `
+        + `and Find and Copy skip ${one ? 'it' : 'them'}.`;
 }

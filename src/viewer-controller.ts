@@ -8,6 +8,7 @@ import {
     csv_source_from_buffer,
 } from './data-source/from-buffer';
 import { ExcelHeaderDataSource } from './data-source/excel-header-source';
+import { withheld_rows_warning } from './data-source/row-text-weight';
 import type {
     DataSource,
     RenderedCell,
@@ -5165,6 +5166,25 @@ export function attach_viewer(
         compare_diff_sidecars.add(sidecar);
     }
 
+    /**
+     * Rows a Parquet or .dta sheet showed blank because they hold too much
+     * text to post (see ViewerPanelCore's `onRowWithheld`), by source and
+     * sheet. Each row is named once; a workbook's withheld rows are named at
+     * open instead.
+     */
+    const withheld_rows = new WeakMap<DataSource, Map<number, Set<number>>>();
+    function note_row_withheld(sheet_index: number, source_row: number): void {
+        const current = source;
+        if (disposed || current === undefined) return;
+        let sheets = withheld_rows.get(current);
+        if (sheets === undefined) withheld_rows.set(current, sheets = new Map());
+        let rows = sheets.get(sheet_index);
+        if (rows === undefined) sheets.set(sheet_index, rows = new Set());
+        if (rows.has(source_row)) return;
+        rows.add(source_row);
+        host.ui.show_warning(withheld_rows_warning(current.meta().sheets[sheet_index], [...rows]));
+    }
+
     function flush_sheet_selections(): void {
         if (
             disposed
@@ -9697,6 +9717,7 @@ export function attach_viewer(
                     durablePendingEditKeys: durable_pending_edit_keys,
                     durableRowHeights: durable_row_heights,
                     ...(compare_mode ? { onRowWindowServed: start_compare_diff } : {}),
+                    onRowWithheld: note_row_withheld,
                     onTransformAnswered: note_transform_answered,
                     settleTransforms: true,
                     transformCommit: transform_commit_record,
