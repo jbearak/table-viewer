@@ -38,6 +38,7 @@ import {
     type SheetPairStatus,
 } from './compare-source';
 import { cells_exactly_equal, get_raw_cell_text } from '../cell-display';
+import { SourceFileChangedError } from '../data-source/source-file';
 import type { MergeRange } from '../types';
 import {
     ABSENT,
@@ -820,6 +821,11 @@ export class CompareDataSource implements DataSource {
         return this.modified.file_changed?.() === true || this.original.file_changed?.() === true;
     }
 
+    /** A page compared over a side whose file changed is not served, kept or not: the file is loaded again. */
+    private assert_files_unchanged(): void {
+        if (this.file_changed()) throw new SourceFileChangedError('compared');
+    }
+
     async physical_content_matches(
         expected_digest: string,
         is_cancelled: () => boolean,
@@ -963,6 +969,7 @@ export class CompareDataSource implements DataSource {
         }
         const alignment = this.alignment_of(sheet_index);
         if (!alignment) return undefined;
+        this.assert_files_unchanged();
         const key = `${sheet_index}:${rows.join(',')}`;
         const cached = this.diff_cache.get(key);
         if (cached !== undefined) {
@@ -1006,6 +1013,8 @@ export class CompareDataSource implements DataSource {
                 );
             }).then((window) => {
                 if (shared_is_cancelled()) throw compare_abort_error();
+                // Neither kept nor posted if a side's file changed while it was computed.
+                this.assert_files_unchanged();
                 this.cache_diff(key, window, created.epoch);
                 return window;
             }).catch((error) => {
@@ -1031,6 +1040,7 @@ export class CompareDataSource implements DataSource {
                 || this.lifecycle_epoch !== operation.epoch
                 || is_cancelled()
             ) throw compare_abort_error();
+            this.assert_files_unchanged();
             return window;
         } finally {
             operation.waiters.delete(waiter);

@@ -2102,6 +2102,8 @@ export class ViewerPanelCore {
                 this.transform_cell_overrides(msg.sheetIndex, msg.cellValues),
             );
             if (compute_is_cancelled()) return;
+            // A kept column analysis, or a read elsewhere since, may predate a file change.
+            this.assert_source_readable();
 
             // Transform preferences are host-owned. In particular, an explicit
             // Cancel must be durably recorded before its terminal acknowledgement
@@ -2446,6 +2448,12 @@ export class ViewerPanelCore {
                     || this.receiver_epoch !== receiver_epoch
                     || msg.generation !== this._generation
                 ) return;
+                // A read elsewhere may have found the file changed while this waited.
+                if (this.source.file_changed?.() === true) {
+                    this.report_source_changed();
+                    await this.post_rows_unavailable(msg, start_row, receiver_epoch);
+                    return;
+                }
             }
         }
 

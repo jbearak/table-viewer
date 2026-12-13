@@ -9,6 +9,7 @@ import { DEFERRED_COMPARISON_IDENTITY, type RawCell, type RenderedCell } from '.
 import { ParquetDataSource } from '../data-source/parquet-source';
 import { SourceFileChangedError } from '../data-source/source-file';
 import { ViewerPanelCore } from '../panel-core';
+import { transform_schema_for_sheet } from '../types';
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'parquet');
 
@@ -604,6 +605,32 @@ describe('Parquet files changed under an open source', () => {
         try {
             await histogram('in-flight');
             expect(reply('in-flight')).toMatchObject({ type: 'filterHistogram', error: expect.any(String) });
+            expect(changed.mock.calls).toEqual([[core.source_generation]]);
+        } finally {
+            core.dispose();
+            source.close();
+        }
+    });
+
+    it('installs no sort from a kept column analysis once the file changed', async () => {
+        const { file, source } = await open_revision(4096);
+        const { core, changed, reply } = histogram_core(source);
+        const sort = (request_id: string, direction: 'asc' | 'desc') => core.handle_message({
+            type: 'setTransform', sheetIndex: 0, requestId: request_id,
+            generation: core.generation, sourceGeneration: core.source_generation, intent: 'user',
+            state: {
+                sort: [{ colIndex: 0, direction }],
+                filters: [],
+                schema: transform_schema_for_sheet(source.meta().sheets[0]),
+            },
+        });
+        try {
+            await sort('analysed', 'desc');
+            expect(reply('analysed')?.type).toBe('transformInstalled');
+            overwrite_in_place(file, revision_bytes(1, 4096));
+            expect(() => source.read_rows_indexed(0, [3000])).toThrow(SourceFileChangedError);
+            await sort('kept', 'asc');
+            expect(reply('kept')?.type).toBe('transformRefused');
             expect(changed.mock.calls).toEqual([[core.source_generation]]);
         } finally {
             core.dispose();
