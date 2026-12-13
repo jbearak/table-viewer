@@ -78,6 +78,7 @@ export function prepare_csv_serializer(
             && fields[0] === ''
             && (edited || (record_is_blank_line !== undefined && !record_is_blank_line(r)))
         ) return QUOTED_EMPTY_FIELD;
+        if (fields.length === 1 && BLANK_FIELD.test(fields[0])) return `"${fields[0]}"`;
         return fields.join(delimiter);
     };
 
@@ -149,6 +150,12 @@ export function serialize_csv(
  */
 const QUOTED_EMPTY_FIELD = '""';
 
+/**
+ * A record of only spaces or tabs, unquoted, is a blank line to pandas,
+ * which skips it. Such a lone field is written quoted.
+ */
+const BLANK_FIELD = /^[ \t]+$/;
+
 function quote_field(value: string, delimiter: string): string {
     if (
         value.includes(delimiter) ||
@@ -174,6 +181,9 @@ export function serialize_delimited_values(
 ): string {
     if (values.length === 1 && values[0] === '' && !keep_blank_line) {
         return QUOTED_EMPTY_FIELD + line_ending;
+    }
+    if (values.length === 1 && BLANK_FIELD.test(values[0]) && !values[0].includes(delimiter)) {
+        return `"${values[0]}"${line_ending}`;
     }
     return values.map((value) => quote_field(value, delimiter)).join(delimiter)
         + line_ending;

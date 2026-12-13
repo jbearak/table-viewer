@@ -256,4 +256,14 @@ describe('serialize_delimited_values one empty field', () => {
         expect(serialize_delimited_values([''], ',', '\n', true)).toBe('\n');
         expect(serialize_delimited_values(['', ''], ',', '\n')).toBe(',\n');
     });
+
+    it('quotes a record of one field of only spaces or tabs, which pandas would skip', () => {
+        expect(serialize_delimited_values(['   '], ',', '\n')).toBe('"   "\n');
+        expect(serialize_delimited_values([' \t'], ',', '\n')).toBe('" \t"\n');
+        expect(serialize_delimited_values(['  '], '\t', '\n')).toBe('"  "\n');
+        expect(serialize_delimited_values([' \t'], '\t', '\n')).toBe('" \t"\n');
+        expect(serialize_delimited_values(['   ', 'x'], ',', '\n')).toBe('   ,x\n');
+        expect(serialize_csv([[cell('   ')], [cell(' a ')]], ',')).toBe('"   "\n a \n');
+        expect(serialize_csv([[cell('x')]], '\t', { '0:0': '  ' })).toBe('"  "\n');
+    });
 });

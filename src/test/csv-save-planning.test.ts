@@ -314,6 +314,11 @@ describe('plan_csv_save records of one empty field', () => {
         expect(await save('name\nA\n\nB\n', { '0:0': 'C' })).toBe('name\nC\n\nB\n');
     });
 
+    it('keeps a record of only spaces quoted, so pandas still reads it', async () => {
+        expect(await save('name\n"   "\nA\n', { '1:0': 'B' })).toBe('name\n"   "\nB\n');
+        expect(await save('name\n"   "\nA\n', { '1:0': 'B' }, 'names.tsv')).toBe('name\n"   "\nB\n');
+    });
+
     it('quotes a value the user emptied', async () => {
         expect(await save('name\nA\nB\n', { '0:0': '' })).toBe('name\n""\nB\n');
     });
