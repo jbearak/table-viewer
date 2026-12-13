@@ -1341,6 +1341,18 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
     });
 
+    it('is kept when the host\'s map brings a different entry for the cell', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', fileKindUnknown: true },
+        });
+        // A refresh landing before a replay's answer: the host already has
+        // the replay's entry, without the sentinel this store gives it.
+        store.reconcile({ session_id: 's' }, { '3:0': { value: '90', base: '42', baseKind: 'n' } });
+        expect(store.get('3:0')).toMatchObject({ value: '90', fileKindUnknown: true });
+        store.install({ session_id: 's' }, { '3:0': { value: '91', base: '42' } });
+        expect(store.get('3:0')).toMatchObject({ value: '91', fileKindUnknown: true });
+    });
+
     it('survives the wire and the durable guard', () => {
         const entry = { value: '81', base: '42', baseKind: 'n' as const, fileKindUnknown: true as const };
         expect(sanitized_wire_dirty_entry(entry)).toMatchObject({ fileKindUnknown: true });

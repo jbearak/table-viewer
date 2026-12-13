@@ -176,9 +176,9 @@ export function read_state_from_prepared_replay(
     const by_address = new Map<string, CellReplayState>();
     for (const cell of prepared.cells) {
         const overlay = cell_overlay_state_from_wire(cell.overlay);
-        const known = overlay.kind === 'absent'
-            ? read_known_file_side?.(cell.worksheet, cell.sourceRow, cell.sourceColumn)
-            : undefined;
+        // For a cell with no entry its remembered kind; for one with an
+        // entry, whether that entry's kind is not trusted.
+        const known = read_known_file_side?.(cell.worksheet, cell.sourceRow, cell.sourceColumn);
         by_address.set(
             replay_cell_address(cell.worksheet, cell.sourceRow, cell.sourceColumn),
             {

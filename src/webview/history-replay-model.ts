@@ -45,6 +45,7 @@ import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
 import {
     dirty_entry_with_known_file_kind,
     dirty_entry_with_observed_file_base,
+    is_unknown_file_kind,
     make_observed_file_base,
     move_provenance_equal,
     type CsvObservedFileBase,
@@ -69,7 +70,9 @@ export interface CellReplayState {
      * For a cell with no entry: the file side, with its stored kind, that the
      * entry last removed from it knew (`EditSessionStore.known_file_side`).
      * History records text, so an entry a replay brings back takes the kind
-     * from here while the file still shows that text.
+     * from here while the file still shows that text. `UnknownFileKind`, for
+     * a cell with or without an entry, when its kind is not trusted: the
+     * entry the replay writes carries `fileKindUnknown`.
      */
     readonly knownFileSide?: KnownFileKind;
 }
@@ -291,7 +294,11 @@ function plan_cell_replay(
     if (result === undefined) return refuse('base-pending');
     let entry = result.kind === 'absent' ? undefined : dirty_entry_from_overlay_state(result);
     if (entry !== undefined) entry = entry_with_persisted_side(entry, state);
-    if (entry !== undefined && entry.base_pending !== true && current.kind === 'absent') {
+    if (
+        entry !== undefined
+        && entry.base_pending !== true
+        && (current.kind === 'absent' || is_unknown_file_kind(state.knownFileSide))
+    ) {
         entry = dirty_entry_with_known_file_kind(entry, state.knownFileSide);
     }
     return {

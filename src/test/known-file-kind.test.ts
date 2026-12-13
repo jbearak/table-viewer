@@ -1051,7 +1051,14 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             await rewrite_sheet(cell.panel, TEXT_42, NUMBER_42, cell.registry);
             await cell.reload();
             if (path === 'undo') await cell.replay('undo');
-            else await cell.type('81');
+            else {
+                await cell.type('82');
+                await cell.type('81');
+                // Undo and Redo over an entry that carries it commit and keep it.
+                await cell.replay('undo');
+                expect(cell.store.get('3:0')).toMatchObject({ value: '82', fileKindUnknown: true });
+                await cell.replay('redo');
+            }
             expect(cell.store.get('3:0')).toMatchObject({ value: '81', fileKindUnknown: true });
             await cell.publish();
             const result = await cell.save(`overflow-${path}`);

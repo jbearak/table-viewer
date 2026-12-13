@@ -40,6 +40,7 @@ import type {
     WireHistoryValue,
 } from './history-replay-protocol';
 import {
+    copy_dirty_entry,
     dirty_entries_equal,
     dirty_entry_observed_base,
     dirty_entry_with_observed_file_base,
@@ -264,6 +265,11 @@ export function replay_cell_matches(
     if (expected_entry === undefined) return false;
     if (expected.kind === 'entry') {
         expected_entry = entry_with_persisted_side(expected_entry, expectation, actual);
+    }
+    // The overlay cannot carry `fileKindUnknown`: a fact about the file side,
+    // not about what history records, so the stored entry's stands.
+    if (actual.fileKindUnknown === true && expected_entry.fileKindUnknown !== true) {
+        expected_entry = copy_dirty_entry(expected_entry, { fileKindUnknown: true });
     }
     return dirty_entries_equal(expected_entry, actual);
 }

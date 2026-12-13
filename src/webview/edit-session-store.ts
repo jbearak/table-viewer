@@ -623,7 +623,9 @@ export function create_edit_session_store(
         if (known === undefined || (!is_unknown_file_kind(known) && known.kind === undefined)) return entry;
         const kept = dirty_entry_with_known_file_kind(entry, known);
         if (kept === entry) return entry;
-        if (current !== undefined && !dirty_entries_equal(kept, current)) return entry;
+        // A kind is kept only on the host's copy of this very entry; the
+        // sentinel on whatever the host brings for the cell.
+        if (current !== undefined && !is_unknown_file_kind(known) && !dirty_entries_equal(kept, current)) return entry;
         return kept;
     };
     const with_known_kinds = (entries: Map<string, DirtyEntry>): void => {
