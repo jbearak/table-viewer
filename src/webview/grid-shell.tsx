@@ -1837,7 +1837,7 @@ export interface GridShellProps {
     /**
      * Runs a Save asked for while a paste waited for the rows it appends, once
      * that paste has ended, through App's Save (which reaches whichever grid
-     * is mounted then). Without it the grid runs its own Save, if mounted.
+     * is mounted then, or the next one to mount).
      */
     on_save_after_paste?: () => void;
     /** Diff toolbar toggle: dirty cells paint before/after instead of just the
@@ -4215,8 +4215,6 @@ export function GridShell({
      * appends: run once that paste ends (`admit_paste`), not refused.
      */
     const save_after_paste_ref = useRef(false);
-    // The current `request_save`, for a paste that ends after it was made.
-    const request_save_ref = useRef<() => boolean>(() => false);
     const running_paste_ticket = useCallback(
         (): number | undefined => paste_tickets_ref.current[0]?.ticket,
         [],
@@ -4322,16 +4320,12 @@ export function GridShell({
             // pending-changes limit, say). It recorded nothing.
             if (!queued.edited) gesture_unrecorded(queued.ticket);
             // A Save asked for while this paste waited for its rows runs now
-            // that it has landed or stopped (`request_save`), unless a paste
-            // behind it has already been admitted, which it then waits for.
-            if (
-                save_after_paste_ref.current
-                && !paste_tickets_ref.current.some((paste) => paste.admitted !== undefined)
-            ) {
+            // that it has landed or stopped (`request_save`), unless pastes
+            // made before it are still queued behind this one: it runs after
+            // the last of them, as the person asked for them in that order.
+            if (save_after_paste_ref.current && paste_tickets_ref.current.length === 0) {
                 save_after_paste_ref.current = false;
-                const run_save = on_save_after_paste_ref.current;
-                if (run_save !== undefined) run_save();
-                else if (!grid_unmounted_ref.current) request_save_ref.current();
+                on_save_after_paste_ref.current?.();
             }
             notify_session_idle();
         });
@@ -8450,7 +8444,6 @@ export function GridShell({
         refused_for_history_press,
         worksheet_payload,
     ]);
-    request_save_ref.current = request_save;
 
     /**
      * Grow a row to fit hard line breaks (Shift+Alt+Enter) in the text just committed to

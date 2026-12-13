@@ -129,7 +129,7 @@ async function mount(options: {
     readonly merges?: readonly MergeRange[];
     /** Hold each append admission until `release_append` is called. */
     readonly hold_append?: boolean;
-    /** App's runner for a Save deferred behind a paste; the grid runs its own without one. */
+    /** App's runner for a Save deferred behind a paste; by default the grid's own Save, as App's reaches it. */
     readonly on_save_after_paste?: () => void;
 } = {}) {
     const total = options.rows ?? ROWS;
@@ -150,10 +150,12 @@ async function mount(options: {
     const history = create_history_store();
     const pending = create_pending_row_store({ session_id: 's' });
     let next_row = 0;
-    let release_append = () => {};
-    const on_save_request = vi.fn(() => undefined);
+    // Held append admissions, oldest first; `release_append` lets the oldest go.
+    const held_appends: (() => void)[] = [];
+    const on_save_request = vi.fn((): unknown => undefined);
+    const editing_ref: { current: { request_save(): boolean } | null } = { current: null };
     const on_append_rows = vi.fn(async (count: number): Promise<AppendRowsAdmission> => {
-        if (options.hold_append) await new Promise<void>((resolve) => { release_append = resolve; });
+        if (options.hold_append) await new Promise<void>((resolve) => { held_appends.push(resolve); });
         return admission(count);
     });
     const admission = (count: number): AppendRowsAdmission => ({
@@ -189,7 +191,8 @@ async function mount(options: {
         pending_row_store: pending,
         on_append_rows,
         on_save_request,
-        on_save_after_paste: options.on_save_after_paste,
+        editing_ref,
+        on_save_after_paste: options.on_save_after_paste ?? (() => { editing_ref.current?.request_save(); }),
     } as unknown as GridShellProps;
     const ui = render(React.createElement(GridShell, props));
     const canvas = ui.getByTestId('data-grid-canvas');
@@ -257,7 +260,7 @@ async function mount(options: {
         store, history, pending, on_append_rows, on_save_request, show, select, take, start_paste, paste_at,
         unmount: () => ui.unmount(),
         scroll_through, text,
-        release_append: () => release_append(),
+        release_append: () => held_appends.shift()?.(),
         /** Answer later requests with another source row for each display row. */
         remap: (next: (display: number) => number) => { source_row = next; },
     };
@@ -535,6 +538,29 @@ it('takes Cmd+S while it waits for the rows it appends, and saves once the paste
     await view.show(ROWS - 30);
     expect(Array.from({ length: 60 }, (_, i) => view.text(1, ROWS - 30 + i)))
         .toEqual(Array.from({ length: 60 }, (_, i) => `new${i}`));
+});
+
+it('runs a Save asked for while two pastes are queued after both, losing neither', async () => {
+    const view = await mount({ hold_append: true });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish_first = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    // The second ten rows higher, over rows the first appends: it appends none.
+    const finish_second = await view.start_paste(ROWS - 40);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    let saved: { undo: number } | undefined;
+    view.on_save_request.mockImplementation(() => {
+        saved = { undo: view.history.snapshot().undoStack.length };
+        return undefined;
+    });
+    view.release_append();
+    await finish_first();
+    await finish_second();
+    await vi.waitUntil(() => view.on_save_request.mock.calls.length > 0);
+    expect(view.on_save_request).toHaveBeenCalledTimes(1);
+    expect(saved).toEqual({ undo: 2 });
+    expect(ctx.warnings).toEqual([]);
 });
 
 it('still saves, with the edit that stopped it, a Save asked for while a paste waited', async () => {

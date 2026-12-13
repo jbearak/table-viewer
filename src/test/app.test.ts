@@ -10032,6 +10032,30 @@ describe('editing session save and release', () => {
         expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps a Save deferred behind a paste whose grid went away, and runs it once a grid is mounted', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        await render_app();
+        await dispatch_host_message(
+            initial_snapshot_message(make_meta(['People', 'Inventory'], false), {
+                capabilities: {
+                    csvEditable: true,
+                    csvEditingSupported: true,
+                    csvEditSessionId: 'restored-session',
+                },
+            })
+        );
+        grid_shell_mock.request_save.mockClear();
+        const props = grid_shell_mock.latest_props!;
+        // The paste's grid is gone and the next has not mounted.
+        (props.editing_ref as { current: unknown }).current = null;
+        await act(async () => { (props.on_save_after_paste as () => void)(); });
+        expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
+        await click_sheet_tab('Inventory');
+        expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+        await click_sheet_tab('People');
+        expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps the workbook session when a dirty sibling blocks save preflight', async () => {
         grid_shell_mock.has_uncommitted_changes = false;
         grid_shell_mock.request_save.mockReturnValue(false);
