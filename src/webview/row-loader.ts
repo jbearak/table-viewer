@@ -57,6 +57,11 @@ export type SavedCellPatch = (original: RenderedCell | null) => RenderedCell | n
 export type SavedCellPatches = ReadonlyMap<number, ReadonlyMap<number, SavedCellPatch>>;
 
 let next_loader_id = 0;
+const MAX_CELLS_PER_PAGE = 64 * 1024;
+const DEFAULT_MAX_CACHED_CELLS = 1_000_000;
+const DEFAULT_MAX_CACHED_SOURCE_BYTES = 64 * 1024 * 1024;
+/** Keep bulk operations from synchronously flooding the extension host. */
+export const MAX_PENDING_PAGE_REQUESTS = 16;
 
 function sanitize_row_bytes(row_bytes: number): number {
     return Number.isFinite(row_bytes) ? Math.max(0, Math.floor(row_bytes)) : 0;
@@ -70,11 +75,6 @@ function page_size_for(column_count: number, row_bytes: number): number {
         row_bytes > 0 ? page_rows_for_row_bytes(row_bytes) : PAGE_SIZE,
     );
 }
-const MAX_CELLS_PER_PAGE = 64 * 1024;
-const DEFAULT_MAX_CACHED_CELLS = 1_000_000;
-const DEFAULT_MAX_CACHED_SOURCE_BYTES = 64 * 1024 * 1024;
-/** Keep bulk operations from synchronously flooding the extension host. */
-export const MAX_PENDING_PAGE_REQUESTS = 16;
 
 /**
  * Demand-paged row store for the Glide grid. Pure (no React, no vscode import):

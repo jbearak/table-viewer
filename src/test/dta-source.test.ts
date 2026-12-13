@@ -695,6 +695,7 @@ describe('DtaDataSource', () => {
                 sourceRowCount: 4,
                 columnCount: 5,
                 estimatedRowBytes: 23,
+                pagedByMeasuredText: true,
                 merges: [],
                 hasFormatting: true,
                 columnNames: ['status', 'amount', 'name', 'missing', 'long_text'],
