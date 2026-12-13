@@ -706,6 +706,22 @@ describe('a cut string stays the string it was, before Save too', () => {
         }
     });
 
+    it('shows a cut string as text when it lands on a cell showing the same text', async () => {
+        const bytes = build_fixture_xlsx({
+            sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>1e3</t></is></c>'
+                + '<c r="B1" t="inlineStr"><is><t>1e3</t></is></c></row></sheetData>' }],
+        });
+        const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        const source = await build_source_from_buffer(bytes, 'cut-same-text.xlsx');
+        const store = create_edit_session_store({ session_id: SESSION });
+        await render_grid(source.read_rows(0, 0, 1).rows, 2, { edit_session: store }, true);
+        await cut_cell([0, 0], [1, 0], '1e3');
+        expect(store.get('0:1')?.valueKind).toBe('t');
+        expect(painted(1, 0)).toBe('1e3');
+        await save_store(viewer, store);
+        await expect_saved_text(viewer.file.bytes, 'B1', 0, 1, '1e3');
+    });
+
     it('reads typed or outside text as typed input, as before', async () => {
         const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
         // A cut string retyped by hand, and text from another program.

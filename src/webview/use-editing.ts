@@ -511,6 +511,10 @@ function plan_value_write(
                     // Back at the base the entry already had: how the file
                     // stored it is still known.
                     baseKind: before_entry?.base === persisted.text ? before_entry.baseKind : undefined,
+                    // A cut string onto a cell showing the same text is still
+                    // the string it was.
+                    valueKind: edit.literal === 'string' && edit.movedFrom !== undefined
+                        && moved_from?.content !== undefined && kept.text !== '' ? 't' : undefined,
                     formattingKnown: persisted_formatting_known
                         && (moved_from !== undefined || value_edit_order !== undefined)
                         ? true
