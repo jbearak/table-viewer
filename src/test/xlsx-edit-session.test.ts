@@ -8120,7 +8120,7 @@ describe('xlsx edit sessions', () => {
 
     it('leaves a whole-column link whole when Undo removes a saved appended row', async () => {
         const sheet_path = '/xl/worksheets/sheet1.xml';
-        const sheet_xml = () => Buffer.from(ZipPackage.open(bytes).read(sheet_path)).toString('utf8');
+        const sheet_xml = () => Buffer.from(ZipPackage.open(bytes).read(sheet_path)!).toString('utf8');
         const link = '<hyperlink ref="$E$1:$E$1048576" location="People!A1"/>';
         const zip = ZipPackage.open(bytes);
         zip.replace(sheet_path, Buffer.from(sheet_xml().replace('</sheetData>', `</sheetData><hyperlinks>${link}</hyperlinks>`)));

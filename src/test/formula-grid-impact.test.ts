@@ -83,19 +83,17 @@ describe('grid output masks', () => {
         }
     });
 
-    it('keeps singletons between separate removal runs and after a cut', () => {
+    it('leaves a ranged link whole across removal runs and keeps singletons after a cut', () => {
         const link = { kind: 'internal' as const, location: 'Data!B1' };
         const sheets = [{ hyperlinkRanges: [{ firstRow: 0, lastRow: 6, firstColumn: 2, lastColumn: 2, link }] }];
         const removed = [4, 2, 1].map(row => ({ sheetIndex: 0, row }));
-        expect(tail_link_roots(sheets, removed)).toEqual([
-            { sheetIndex: 0, row: 0, column: 2 }, { sheetIndex: 0, row: 3, column: 2 },
-        ]);
+        expect(tail_link_roots(sheets, removed)).toEqual([]);
         expect(tail_link_roots(sheets, [], [{
             sheetIndex: 0, sourceRow: 1, sourceColumn: 2, destinationRow: 1, destinationColumn: 5,
         }])).toContainEqual({ sheetIndex: 0, row: 0, column: 2 });
     });
 
-    it('finds single-cell link remnants on both sides of the tail without expanding ranges', () => {
+    it('leaves ranged links whole when tail rows go, so no single-cell remnant appears', () => {
         const link = { kind: 'internal' as const, location: 'Data!B1' };
         const hyperlinkRanges = [
             { firstRow: 1, lastRow: 4, firstColumn: 2, lastColumn: 2, link },
@@ -103,7 +101,7 @@ describe('grid output masks', () => {
             { firstRow: 0, lastRow: 1_048_575, firstColumn: 5, lastColumn: 5, link },
         ];
         expect(tail_link_roots([{ hyperlinkRanges }], [{ sheetIndex: 0, row: 3 }, { sheetIndex: 0, row: 2 }]))
-            .toEqual([{ sheetIndex: 0, row: 1, column: 2 }, { sheetIndex: 0, row: 4, column: 2 }]);
+            .toEqual([]);
     });
 });
 
