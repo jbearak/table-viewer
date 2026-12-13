@@ -1,5 +1,5 @@
 /* eslint-disable sonarjs/no-duplicate-string */
-import { CompactSelection, type GridSelection } from "../index.js";
+import { CompactSelection, type GridSelection, type Rectangle } from "../index.js";
 import { expandSelection, joinSelectionRanges, unquote } from "../data-editor/data-editor-fns.js"; // Adjust the import path to your setup
 import { vi, expect, describe, it, afterEach } from "vitest";
 
@@ -203,5 +203,108 @@ describe("joinSelectionRanges", () => {
         expect(joinSelectionRanges([r(0, 0, 1, 2), r(1, 0)])).toBeUndefined();
         expect(joinSelectionRanges([r(0, 0, 1, 2), r(0, 1, 1, 2)])).toBeUndefined();
         expect(joinSelectionRanges([r(0, 0, 2, 1), r(1, 0, 2, 1)])).toBeUndefined();
+    });
+
+    // The join as it compared every pair of ranges (#489), kept as the reference.
+    function joinByPairs(ranges: readonly Rectangle[]) {
+        const contains = (outer: Rectangle, inner: Rectangle) =>
+            inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.x + inner.width <= outer.x + outer.width
+            && inner.y + inner.height <= outer.y + outer.height;
+        const kept = ranges.filter((range, index) => !ranges.some((other, otherIndex) =>
+            otherIndex !== index && contains(other, range) && (!contains(range, other) || otherIndex < index)));
+        const spans = (start: (range: Rectangle) => number, size: (range: Rectangle) => number) => {
+            const distinct: Rectangle[] = [];
+            for (const range of kept) {
+                if (!distinct.some(span => start(span) === start(range) && size(span) === size(range))) {
+                    distinct.push(range);
+                }
+            }
+            distinct.sort((left, right) => start(left) - start(right));
+            for (let index = 1; index < distinct.length; index++) {
+                const previous = distinct[index - 1];
+                if (start(previous) + size(previous) > start(distinct[index])) return undefined;
+            }
+            return distinct;
+        };
+        const rows = spans(range => range.y, range => range.height);
+        const columns = spans(range => range.x, range => range.width);
+        if (rows === undefined || columns === undefined || kept.length !== rows.length * columns.length) {
+            return undefined;
+        }
+        return {
+            rowSpans: rows.map(({ y, height }) => ({ y, height })),
+            columnSpans: columns.map(({ x, width }) => ({ x, width })),
+        };
+    }
+
+    it("joins exactly as comparing every pair of ranges did", () => {
+        let seed = 489;
+        const random = (below: number) => {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            return Math.floor(seed / 2 ** 32 * below);
+        };
+        const shuffle = <T,>(items: T[]) => {
+            for (let index = items.length - 1; index > 0; index--) {
+                const other = random(index + 1);
+                [items[index], items[other]] = [items[other], items[index]];
+            }
+            return items;
+        };
+        // Spans on one axis: disjoint, touching, or (rarely) overlapping.
+        const axis = () => {
+            const spans: [number, number][] = [];
+            let at = random(3);
+            for (let count = 1 + random(3); count > 0; count--) {
+                const size = 1 + random(3);
+                spans.push([at, size]);
+                at += size + random(3) - (random(8) === 0 ? 2 : 0);
+            }
+            return spans;
+        };
+        let defined = 0;
+        for (let trial = 0; trial < 4000; trial++) {
+            const ranges: Rectangle[] = [];
+            const rows = axis();
+            const columns = axis();
+            for (const [y, height] of rows) {
+                for (const [x, width] of columns) {
+                    if (random(12) !== 0) ranges.push(r(x, y, width, height));
+                    if (random(4) === 0) ranges.push(r(x, y, width, height));
+                    if (random(3) === 0) {
+                        const dy = random(height);
+                        const dx = random(width);
+                        ranges.push(r(x + dx, y + dy, 1 + random(width - dx), 1 + random(height - dy)));
+                    }
+                }
+            }
+            for (let extra = random(5) === 0 ? 1 + random(2) : 0; extra > 0; extra--) {
+                ranges.push(r(random(10), random(10), random(6) === 0 ? random(2) - 1 : 1 + random(4), 1 + random(4)));
+            }
+            shuffle(ranges);
+            const expected = joinByPairs(ranges);
+            if (expected !== undefined) defined++;
+            expect(joinSelectionRanges(ranges)).toEqual(expected);
+        }
+        // Both outcomes are well represented.
+        expect(defined).toBeGreaterThan(400);
+        expect(defined).toBeLessThan(3600);
+    });
+
+    it("reads each range a bounded number of times, not once per other range", () => {
+        let reads = 0;
+        const counted = (x: number, y: number) => {
+            const range = { x, y, width: 1, height: 1 };
+            return new Proxy(range, { get: (target, key: keyof Rectangle) => (reads++, target[key]) });
+        };
+        // A 40 by 50 grid of single cells, as Cmd+clicked one by one.
+        const ranges: Rectangle[] = [];
+        for (let y = 0; y < 80; y += 2) for (let x = 0; x < 100; x += 2) ranges.push(counted(x, y));
+        const joined = joinSelectionRanges(ranges.reverse());
+        expect(joined?.rowSpans).toHaveLength(40);
+        expect(joined?.columnSpans).toHaveLength(50);
+        // Comparing every pair read each range thousands of times (8 million reads).
+        expect(reads).toBeLessThan(50 * ranges.length);
     });
 });
