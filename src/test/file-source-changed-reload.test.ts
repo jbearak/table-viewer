@@ -6,6 +6,8 @@ import { SourceFileChangedError } from '../data-source/source-file';
 import { with_in_memory_authority_transactions } from '../state-authority';
 import type { HostMessage } from '../types';
 import { versioned_state_store } from './helpers/versioned-state-store';
+import { ViewerPanelCore } from '../panel-core';
+import { transform_schema_for_sheet } from '../types';
 import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
 
@@ -41,7 +43,7 @@ describe('a file-backed source whose file changed under it', () => {
      * A viewer over a file-backed source rewritten with the same bytes. With
      * `hold_forced`, the reload the change asks for waits until released.
      */
-    async function open_changing(hold_forced: boolean) {
+    async function open_changing(hold_forced: boolean, digest_of = (_build: number) => 'same-bytes') {
         const bytes = enc.encode('h\na\nb\n');
         vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime: 1 }));
         const sources: CsvDataSource[] = [];
@@ -58,8 +60,8 @@ describe('a file-backed source whose file changed under it', () => {
                 if (builds === 2 && hold_forced) await forced.promise;
                 const source = await CsvDataSource.create(bytes, ',', 10, { firstRowIsHeader: true });
                 sources.push(source);
-                // Rewritten with the same bytes: the digest does not change.
-                return { source, digest: 'same-bytes', size: bytes.byteLength, mtime: 1 };
+                // Rewritten with the same bytes, unless a test says otherwise.
+                return { source, digest: digest_of(builds), size: bytes.byteLength, mtime: 1 };
             },
         };
         const warning = vi.spyOn(fake_viewer_host.ui, 'show_warning');
@@ -98,17 +100,27 @@ describe('a file-backed source whose file changed under it', () => {
         expect(await request('before', 10)).toEqual({ rows: [['a'], ['b']], unavailable: false });
 
         const refuse = () => { throw new SourceFileChangedError('Parquet'); };
-        vi.spyOn(sources[0], 'read_rows').mockImplementation(refuse);
-        vi.spyOn(sources[0], 'read_rows_indexed').mockImplementation(refuse);
-        expect(await request('changed', 11)).toEqual({ rows: [], unavailable: true });
-        await vi.waitFor(() => expect(builds).toBe(2));
-        expect(warning).toHaveBeenCalledOnce();
-        expect(warning.mock.calls[0][0]).toMatch(/changed on disk while Table Viewer was reading it/u);
-        return { panel, ack, request, forced, builds: () => builds };
+        /** Make the first source refuse every read, as one whose file changed does. */
+        const change = () => {
+            vi.spyOn(sources[0], 'read_rows').mockImplementation(refuse);
+            vi.spyOn(sources[0], 'read_rows_indexed').mockImplementation(refuse);
+            vi.spyOn(sources[0], 'read_columns').mockImplementation(refuse);
+        };
+        return { panel, ack, request, forced, builds: () => builds, change, warning, sources };
+    }
+
+    async function open_changed_by_rows(hold_forced: boolean) {
+        const opened = await open_changing(hold_forced);
+        opened.change();
+        expect(await opened.request('changed', 11)).toEqual({ rows: [], unavailable: true });
+        await vi.waitFor(() => expect(opened.builds()).toBe(2));
+        expect(opened.warning).toHaveBeenCalledOnce();
+        expect(opened.warning.mock.calls[0][0]).toMatch(/changed on disk while Table Viewer was reading it/u);
+        return opened;
     }
 
     it('is replaced by the reload it asks for', async () => {
-        const { panel, ack, request } = await open_changing(false);
+        const { panel, ack, request } = await open_changed_by_rows(false);
         await vi.waitFor(() => expect(snapshots(panel).length).toBeGreaterThan(1));
         await ack();
         // The source that refused is gone: these rows come from a new one.
@@ -116,7 +128,7 @@ describe('a file-backed source whose file changed under it', () => {
     });
 
     it('is replaced even when a later ordinary reload finds the same bytes', async () => {
-        const { panel, ack, request, forced, builds } = await open_changing(true);
+        const { panel, ack, request, forced, builds } = await open_changed_by_rows(true);
         // A watcher's unforced reload supersedes the forced one.
         await vscode_mock.__getWatchers()[0].__fireChange();
         await vi.waitFor(() => expect(builds()).toBe(3));
@@ -124,5 +136,54 @@ describe('a file-backed source whose file changed under it', () => {
         await vi.waitFor(() => expect(snapshots(panel).length).toBeGreaterThan(1));
         await ack();
         expect(await request('after', 12)).toEqual({ rows: [['a'], ['b']], unavailable: false });
+    });
+
+    it('is replaced when a sort finds the change, and not on a report for an older source', async () => {
+        let core: ViewerPanelCore | undefined;
+        const handle = ViewerPanelCore.prototype.handle_message;
+        vi.spyOn(ViewerPanelCore.prototype, 'handle_message').mockImplementation(function (
+            this: ViewerPanelCore,
+            ...args: Parameters<ViewerPanelCore['handle_message']>
+        ) {
+            core = this;
+            return handle.apply(this, args);
+        });
+        // The third build finds other bytes, so a watcher reload replaces the source.
+        const { panel, ack, request, builds, change, sources } = await open_changing(
+            false, (build) => build >= 3 ? 'other-bytes' : 'same-bytes',
+        );
+        const stale_generation = core!.source_generation;
+        change();
+        const snapshot = snapshots(panel).at(-1)!;
+        await panel.__receive({
+            type: 'setTransform',
+            sheetIndex: 0,
+            requestId: 'sort',
+            generation: snapshot.generation,
+            sourceGeneration: core!.source_generation,
+            intent: 'user',
+            state: {
+                sort: [{ colIndex: 0, direction: 'desc' }],
+                filters: [],
+                schema: transform_schema_for_sheet(sources[0].meta().sheets[0]),
+            },
+        });
+        await vi.waitFor(() => expect(builds()).toBe(2));
+        await vi.waitFor(() => expect(core!.source_generation).toBeGreaterThan(stale_generation));
+        await vi.waitFor(() => expect(snapshots(panel).length).toBeGreaterThan(1));
+        await ack();
+        expect(await request('after-sort', 12)).toEqual({ rows: [['a'], ['b']], unavailable: false });
+
+        // An ordinary reload of other bytes replaces that source in turn.
+        const replaced_generation = core!.source_generation;
+        await vscode_mock.__getWatchers()[0].__fireChange();
+        await vi.waitFor(() => expect(core!.source_generation).toBeGreaterThan(replaced_generation));
+        expect(builds()).toBe(3);
+        // A late report naming a source already replaced asks for nothing.
+        const report = (core as unknown as { on_source_changed(generation: number): void }).on_source_changed;
+        report(replaced_generation);
+        report(stale_generation);
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(builds()).toBe(3);
     });
 });
