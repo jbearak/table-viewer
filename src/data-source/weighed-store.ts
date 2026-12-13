@@ -46,9 +46,11 @@ export function weighed_sheet_store(sheet: StreamingSheet): {
         store,
         estimatedRowBytes: weights.finish(GRID_PAGE_ROWS),
         ...(withheld.length === 0 ? {} : {
-            warning: `Sheet "${sheet.name}": ${withheld.length === 1 ? 'row' : 'rows'} ${named}`
-                + `${withheld.length > 3 ? ` and ${withheld.length - 3} more` : ''} hold too much text to show `
-                + 'and are shown empty.',
+            warning: withheld.length === 1
+                ? `Sheet "${sheet.name}": row ${named} holds too much text to show and is shown empty.`
+                : `Sheet "${sheet.name}": rows ${named}`
+                    + `${withheld.length > 3 ? ` and ${withheld.length - 3} more` : ''} hold too much text to show `
+                    + 'and are shown empty.',
         }),
     };
 }

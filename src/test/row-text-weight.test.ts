@@ -150,6 +150,25 @@ describe('row text weight', () => {
         expect(weights.finish(100)).toBe(8 * 1024 * 1024 + 1);
     });
 
+    it('names one withheld row in the singular', async () => {
+        let body = '<sheetData>';
+        for (const r of [1, 2, 3]) {
+            body += `<row r="${r}">`;
+            const columns = r === 3 ? 256 : 1;
+            for (let c = 0; c < columns; c++) body += `<c r="${letters(c)}${r}" t="s"><v>0</v></c>`;
+            body += '</row>';
+        }
+        const bytes = build_fixture_xlsx({ sheets: [{ name: 'S', body: `${body}</sheetData>` }], sharedStrings: ['y'.repeat(100_000)] });
+        const source = await build_source_from_buffer(bytes, 'one.xlsx', { excelHeaderOverrides: { S: 'off' } });
+        try {
+            expect((source as { warnings?: string[] }).warnings).toContain(
+                'Sheet "S": row 3 holds too much text to show and is shown empty.',
+            );
+        } finally {
+            source.close();
+        }
+    });
+
     it('withholds a row made heavy by runs or links rather than by its text', () => {
         const weights = new RowTextWeights(2);
         const runs = Array.from({ length: 32_767 }, () => ({ text: 'r' }));
