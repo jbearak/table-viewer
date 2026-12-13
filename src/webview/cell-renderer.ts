@@ -657,6 +657,7 @@ export function build_merge_anchor_cell(
                 kind: 'rich-text',
                 lines: [line.filter((segment) => segment.text !== '')],
                 font_size_px: font_size,
+                ...(direction(display) === 'rtl' ? { rtl: true as const } : {}),
             },
             copyData: display,
             allowOverlay: false,

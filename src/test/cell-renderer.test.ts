@@ -1037,6 +1037,16 @@ describe('evicted merge anchor paint', () => {
         expect(painted_text(painted, 100)[0].startsWith('DENIED')).toBe(true);
     });
 
+    it('draws a long right-to-left compare label right to left', () => {
+        const hebrew = 'אושר '.repeat(80);
+        const painted = build_merge_anchor_cell(rc(hebrew), true, { diff_base: 'נדחה '.repeat(80) }, 13, colors);
+        if (painted.kind !== GridCellKind.Custom || !is_rich_text_cell(painted)) throw new Error('rich');
+        expect(painted.data.rtl).toBe(true);
+        const latin = build_merge_anchor_cell(rc('x'.repeat(400)), true, { diff_base: 'y' }, 13, colors);
+        if (latin.kind !== GridCellKind.Custom || !is_rich_text_cell(latin)) throw new Error('rich');
+        expect(latin.data.rtl).toBeUndefined();
+    });
+
     it('keeps a long label with no comparison as plain text', () => {
         const text = 'x\n'.repeat(16_000);
         const painted = build_merge_anchor_cell(rc(text), true, { bg: 'red' }, 13, colors);
