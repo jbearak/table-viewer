@@ -9980,8 +9980,8 @@ export function GridShell({
      * Copy writes a cell's display text, and a paste reads it back as typed
      * text: `6/1/23` in a date cell, `50%`, a rounded `3.14` or a formula's
      * result would each replace the value it was copied from, as typing them
-     * would. A cell that shows exactly the pasted text, with no pending edit,
-     * keeps its value. Formula text is a formula decision even when it
+     * would. A cell that shows exactly the pasted text, with no pending
+     * value edit (a pending link alone is not one), keeps its value. Formula text is a formula decision even when it
      * matches (see `formula_gesture`), so it still pastes.
      *
      * Asked only of a verified copy returning to the cell it was copied from
@@ -9991,7 +9991,13 @@ export function GridShell({
     const pasted_copy_of_cell = useCallback(
         (source_row: number, source_column: number, text: string): boolean => {
             const key = cell_key(source_row, source_column);
-            if (store.get(key) !== undefined || saved_edits_ref.current[key] !== undefined) return false;
+            // A link-only entry leaves the value to the loaded cell, which
+            // is what Copy wrote; an edited value is not.
+            const entry = store.get(key);
+            if (
+                (entry !== undefined && dirty_entry_value_dimension_present(entry))
+                || saved_edits_ref.current[key] !== undefined
+            ) return false;
             if (edit_syntax === 'markdown' && xlsx_edit_writes_formula(text, undefined)) return false;
             const cell = get_cell_for_source_ref.current(source_row, source_column);
             return cell != null && copied_cell_text(cell, show_formatting) === text;
