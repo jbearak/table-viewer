@@ -607,8 +607,8 @@ export function transform_read_columns(
 
 /**
  * A sheet's header names, or its header edit texts, costing more than this
- * many units as JSON (`text_units`: a character, or six for one JSON writes
- * as `\uXXXX`) are shortened in the webview's snapshot: every snapshot
+ * many characters as JSON (six for one JSON writes as `\uXXXX`, two for a
+ * quote, a backslash or a short escape) are shortened in the webview's snapshot: every snapshot
  * carries them, and one is posted on each column hide. No real header row
  * comes near it (256 columns of 2,000 characters); a small workbook can
  * reach it by repeating one shared string.
@@ -625,7 +625,9 @@ export function header_texts_units(texts: readonly string[] | undefined): number
     let total = header_units.get(texts);
     if (total === undefined) {
         total = 0;
-        for (const text of texts) total += text_units(text);
+        // Quotes, backslashes and the short escapes cost two characters too.
+        // eslint-disable-next-line no-control-regex
+        for (const text of texts) total += text_units(text) + (text.match(/["\\\b\f\n\r\t]/g)?.length ?? 0);
         header_units.set(texts, total);
     }
     return total;

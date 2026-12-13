@@ -78,6 +78,12 @@ describe('header names in the webview snapshot', () => {
         }
     });
 
+    it('counts a quote or backslash in a header text as the two characters JSON writes', async () => {
+        // 524,288 characters, the limit itself, but nearly twice that in JSON.
+        const { webview } = await opened(Array.from({ length: 256 }, (_, column) => `${column % 2 === 0 ? '"' : '\\'}`.repeat(2_044) + String(column).padStart(4, '0')));
+        expect(webview.columnNamesShortened).toBe(true);
+    });
+
     it('counts header texts at what JSON writes them as', async () => {
         // 256 names of 2,048 control characters: 524,288 characters, but six times that in JSON.
         const { webview } = await opened(Array.from({ length: 256 }, (_, column) => `${'_x0001_'.repeat(2_044)}${String(column).padStart(4, '0')}`));
