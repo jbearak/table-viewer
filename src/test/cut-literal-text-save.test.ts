@@ -104,6 +104,9 @@ vi.mock('../webview/use-row-loader', () => {
             unpin_rows: vi.fn(),
             trim_rows: vi.fn(),
             ensure_rows_loaded: async () => true,
+            repage_count: () => 0,
+            row_bytes: 0,
+            get_row_bytes: () => 0,
             get_row: (display_row: number) => {
                 const row = source_row(display_row);
                 return row === undefined ? undefined : grid_mock.rows[row];

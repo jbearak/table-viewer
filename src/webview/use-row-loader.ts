@@ -28,6 +28,8 @@ export interface UseRowLoader {
     repage_count(): number;
     /** The row weight pages, the cache and copies are sized by; see RowLoader. */
     readonly row_bytes: number;
+    /** {@link row_bytes} as it is now, for code running after an await. */
+    get_row_bytes(): number;
     /** Return completed bulk-load pages to the normal cache cap. */
     trim_rows(): void;
     /**
@@ -163,6 +165,7 @@ export function use_row_loader(
         [loader],
     );
     const repage_count = useCallback(() => loader.repage_count, [loader]);
+    const get_row_bytes = useCallback(() => loader.row_bytes, [loader]);
     const trim_rows = useCallback(() => loader.trim(), [loader]);
     const pin_rows = useCallback(
         (s: number, en: number) => loader.pin_rows(s, en),
@@ -210,6 +213,7 @@ export function use_row_loader(
         ensure_row_intervals,
         ensure_rows_loaded,
         repage_count,
+        get_row_bytes,
         // Read at render: every raise calls on_change, which re-renders.
         row_bytes: loader.row_bytes,
         trim_rows,

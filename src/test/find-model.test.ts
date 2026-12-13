@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
     find_matcher,
     is_find_hotkey,
+    MAX_REPAGE_RETRIES,
     scan_for_match,
     type FindChunk,
     type FindScanInput,
@@ -165,6 +166,75 @@ describe('scan_for_match', () => {
             kind: 'match',
             position: { row: 2, column: 0 },
         });
+    });
+});
+
+describe('scan_for_match across a repage', () => {
+    it('reloads a chunk whose rows were dropped during a yield, and still finds the match', async () => {
+        // Sol's plan-review probe: the pages go between two reads of one chunk.
+        let resident = false;
+        let revision = 0;
+        let loads = 0;
+        const result = await scan_for_match({
+            start: undefined,
+            direction: 1,
+            inclusive: true,
+            row_count: 100,
+            column_count: 300,
+            matches: (text) => text === 'match',
+            plan_chunk: () => ({ start: 0, end: 99 }),
+            load_chunk: async () => {
+                loads += 1;
+                resident = true;
+                return () => {};
+            },
+            paging_revision: () => revision,
+            text_at: ({ row, column }) => {
+                if (!resident) throw new Error('read a dropped row');
+                return row === 70 && column === 0 ? 'match' : '';
+            },
+            is_stale: () => false,
+            yield_to_ui: async () => {
+                if (revision === 0) {
+                    resident = false;
+                    revision += 1;
+                }
+            },
+        });
+        expect(result).toEqual({ kind: 'match', position: { row: 70, column: 0 } });
+        expect(loads).toBe(2);
+    });
+
+    it('plans a chunk again when its load reports the pages shrank', async () => {
+        const { input, loads } = grid([['a'], ['b'], ['x']]);
+        let repaged = false;
+        const load = input.load_chunk;
+        const result = await scan_for_match({
+            ...input,
+            load_chunk: async (chunk) => {
+                if (!repaged) {
+                    repaged = true;
+                    return 'repaged';
+                }
+                return load(chunk);
+            },
+        });
+        expect(result).toEqual({ kind: 'match', position: { row: 2, column: 0 } });
+        expect(loads[0]).toEqual({ start: 0, end: 1 });
+    });
+
+    it('stops rather than spin when the pages keep shrinking', async () => {
+        const { input } = grid([['a'], ['x']]);
+        let calls = 0;
+        const result = await scan_for_match({
+            ...input,
+            load_chunk: async () => {
+                calls += 1;
+                return 'repaged';
+            },
+        });
+        expect(result).toEqual({ kind: 'stopped' });
+        expect(calls).toBe(MAX_REPAGE_RETRIES + 1);
     });
 });
 

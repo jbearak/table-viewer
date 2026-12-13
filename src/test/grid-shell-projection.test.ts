@@ -149,7 +149,10 @@ const grid_mock = vi.hoisted(() => ({
     sampled_row_count: 0,
     ensure_rows: vi.fn(),
     ensure_row_intervals: vi.fn(),
-    ensure_rows_loaded: vi.fn(async (_start?: number, _end?: number) => true),
+    ensure_rows_loaded: vi.fn(async (_start?: number, _end?: number, _on_repage?: 'keep' | 'abandon') => true),
+    // The loader's repage counter and row weight (see RowLoader.on_row_page_size).
+    repage_count: 0,
+    row_bytes: 0,
     trim_rows: vi.fn(),
     // Eviction holds. Recorded rather than simulated: what the loader does with a
     // pin is pinned by use-row-loader.test.ts; what matters here is that GridShell
@@ -267,12 +270,19 @@ vi.mock('../webview/use-row-loader', () => ({
         _rows: number,
         _generation: number,
         enabled: boolean,
+        _columns?: number,
+        estimated_row_bytes = 0,
     ) => {
         grid_mock.loader_enabled.push(enabled);
+        // As the real loader: the sheet's estimate, or the host's raise.
+        const row_bytes = () => Math.max(estimated_row_bytes, grid_mock.row_bytes);
         return {
             ensure_rows: grid_mock.ensure_rows,
             ensure_row_intervals: grid_mock.ensure_row_intervals,
             ensure_rows_loaded: grid_mock.ensure_rows_loaded,
+            repage_count: () => grid_mock.repage_count,
+            row_bytes: row_bytes(),
+            get_row_bytes: row_bytes,
             trim_rows: grid_mock.trim_rows,
             pin_rows: grid_mock.pin_rows,
             unpin_rows: grid_mock.unpin_rows,
@@ -557,6 +567,8 @@ afterEach(() => {
     grid_mock.ensure_row_intervals.mockReset();
     grid_mock.ensure_rows_loaded.mockReset();
     grid_mock.ensure_rows_loaded.mockImplementation(async () => true);
+    grid_mock.repage_count = 0;
+    grid_mock.row_bytes = 0;
     grid_mock.trim_rows.mockReset();
     grid_mock.pin_rows.mockReset();
     grid_mock.pin_rows.mockImplementation(() => Symbol('test-pin'));
@@ -5602,7 +5614,7 @@ describe('GridShell column projection', () => {
         await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
         // The whole-sheet copy loads its full row range before serializing, so an
         // unscrolled/inactive sheet doesn't come back blank.
-        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 1);
+        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 1, 'abandon');
         const load_order = grid_mock.ensure_rows_loaded.mock.invocationCallOrder[0];
         const write_order = write_text.mock.invocationCallOrder[0];
         expect(load_order).toBeLessThan(write_order);
@@ -5617,6 +5629,59 @@ describe('GridShell column projection', () => {
         // Guard the shared afterEach unmount against a second call.
         root = null;
         void GridShell;
+    });
+
+    it('sizes Copy Sheet again when the host finds the rows heavier mid-load', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: write_text },
+        });
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        await render_grid(props({
+            row_count: 10,
+            sheet_meta: { ...props().sheet_meta, rowCount: 10, sourceRowCount: 10, estimatedRowBytes: 1 },
+            grid_actions_ref,
+        }));
+        // The first load learns the rows weigh 10 MiB: 3 fit the copy budget.
+        grid_mock.ensure_rows_loaded.mockImplementationOnce(async () => {
+            grid_mock.repage_count += 1;
+            grid_mock.row_bytes = 10 * 1024 * 1024;
+            return false;
+        });
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual([[0, 9, 'abandon'], [0, 2, 'abandon']]);
+        expect(grid_mock.unpin_rows).toHaveBeenCalledTimes(2);
+        expect((write_text.mock.calls[0][0] as string).split('\n')).toHaveLength(4); // header + 3 rows
+        expect(grid_mock.post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringMatching(/first 3 rows/),
+        });
+    });
+
+    it('gives Copy Sheet up with a warning when the pages keep shrinking', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: write_text },
+        });
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        await render_grid(props({ grid_actions_ref }));
+        grid_mock.ensure_rows_loaded.mockImplementation(async () => {
+            grid_mock.repage_count += 1;
+            return false;
+        });
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledTimes(9);
+        expect(write_text).not.toHaveBeenCalled();
+        expect(grid_mock.post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringMatching(/^Nothing was copied/),
+        });
     });
 
     it('budgets whole-sheet loading by source width when most columns are hidden', async () => {
@@ -5653,7 +5718,7 @@ describe('GridShell column projection', () => {
 
         // Pages contain all 5,972 source columns even though the TSV has one, so
         // loading is capped at floor(1,000,000 / 5,972) = 167 rows.
-        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 166);
+        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 166, 'abandon');
         const copied = write_text.mock.calls[0][0] as string;
         expect(copied.split('\n')).toHaveLength(168); // header + 167 rows
         expect(grid_mock.post_message).toHaveBeenCalledWith({
@@ -8611,11 +8676,26 @@ describe('GridShell row auto-fit', () => {
                     { start: 3, end: 3, height: 62 },
                 ],
             });
-            expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 3);
+            expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 3, 'abandon');
             expect(grid_mock.unpin_rows).toHaveBeenCalled();
             expect(progress.at(0)).toEqual([0, 4]);
             expect(progress.at(-1)).toEqual([4, 4]);
             expect(on_row_fit).not.toHaveBeenCalled();
+        });
+
+        it('plans a chunk again when the host shrinks the pages mid-load', async () => {
+            const grid_actions_ref = actions();
+            await render_fit(rows, { grid_actions_ref });
+            grid_mock.ensure_rows_loaded.mockImplementationOnce(async () => {
+                grid_mock.repage_count += 1;
+                return false;
+            });
+            let outcome: import('../webview/grid-shell').RowFitScanOutcome | undefined;
+            await act(async () => {
+                outcome = await grid_actions_ref.current!.scan_row_fits();
+            });
+            expect(outcome?.kind).toBe('fitted');
+            expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual([[0, 3, 'abandon'], [0, 3, 'abandon']]);
         });
 
         it('answers cancelled at once when cancelled mid-load, and lets the load\'s pins go when it settles', async () => {
@@ -10990,7 +11070,7 @@ describe('GridShell find', () => {
         expect(await find(ref, 'needle')).toMatchObject({ position: { row: 1, column: 1 } });
         expect(grid_mock.scroll_to).toHaveBeenLastCalledWith(1, 1);
         // The page the rows sit on was pinned, loaded, and released.
-        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 2);
+        expect(grid_mock.ensure_rows_loaded).toHaveBeenCalledWith(0, 2, 'abandon');
         expect(grid_mock.unpin_rows).toHaveBeenCalled();
         expect(grid_mock.trim_rows).toHaveBeenCalled();
 
