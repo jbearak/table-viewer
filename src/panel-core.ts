@@ -55,7 +55,7 @@ import {
     type FormulaImpactState,
 } from './formula-divergence-review';
 import { MAX_SHEET_ROWS, MAX_WORKBOOK_FORMULAS } from './spreadsheet-safety';
-import { rendered_cell_weight, row_withheld } from './data-source/row-text-weight';
+import { MAX_ROW_TEXT_BYTES, rendered_cell_weight } from './data-source/row-text-weight';
 import { MAX_PENDING_APPENDED_ROWS } from './pending-changes';
 
 const MAX_CACHED_FORMULA_RESULT_BYTES = 16 * 1024 * 1024;
@@ -2255,7 +2255,7 @@ export class ViewerPanelCore {
                 window = { startRow: start_row, rows: [], sourceRows: [] };
             }
             const weight = this.row_window_weight(window);
-            if (window.rows.length === 1 && row_withheld(window.rows[0], weight.bytes)) {
+            if (window.rows.length === 1 && weight.bytes > MAX_ROW_TEXT_BYTES) {
                 // One row is the smallest page; a row this heavy is not sent.
                 window = { startRow: window.startRow, rows: [], sourceRows: [] };
             } else {

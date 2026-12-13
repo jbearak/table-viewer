@@ -7,7 +7,6 @@
  * small enough to stay within its page budget.
  */
 import type { RenderedCell } from './interface';
-import { MAX_XLSX_CELL_TEXT_CHARACTERS } from '../spreadsheet-safety';
 
 /** Rows in a full grid page (webview/grid-model.ts PAGE_SIZE). */
 export const GRID_PAGE_ROWS = 100;
@@ -15,23 +14,11 @@ export const GRID_PAGE_ROWS = 100;
 /** The bytes one grid page should carry at most (see webview/row-loader.ts). */
 export const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
 
-/** A one-row window heavier than this, holding a cell longer than Excel
- * allows, is not posted: one row is the smallest page. Rows within Excel's
- * limits (256 columns of 32,767 characters, raw and formatted, about
- * 33.5 MiB, more with rich text) are always posted. */
-export const MAX_ROW_TEXT_BYTES = 40 * 1024 * 1024;
-
-/** Whether a cell holds more text than an Excel cell can. */
-export function cell_over_text_limit(cell: RenderedCell | null | undefined): boolean {
-    if (cell === null || cell === undefined) return false;
-    return String(cell.raw ?? '').length > MAX_XLSX_CELL_TEXT_CHARACTERS
-        || cell.formatted.length > MAX_XLSX_CELL_TEXT_CHARACTERS;
-}
-
-/** Whether the grid is sent no cells for a row of this weight and content. */
-export function row_withheld(row: readonly (RenderedCell | null)[], weight: number): boolean {
-    return weight > MAX_ROW_TEXT_BYTES && row.some(cell_over_text_limit);
-}
+/** A one-row window heavier than this is not posted: one row is the
+ * smallest page. Rows within Excel's limits stay well below it: 256 columns
+ * of 32,767 characters, raw and formatted, weigh about 33.5 MiB, about
+ * 50 MiB with a rich-text run each. */
+export const MAX_ROW_TEXT_BYTES = 64 * 1024 * 1024;
 
 /** Object overhead charged per cell and per rich-text run, generous enough
  * to cover what structured cloning adds around nested objects. */
@@ -83,11 +70,8 @@ export function blank_row_weight(columns: number): number {
 export class RowTextWeights {
     private readonly weights: Float64Array;
 
-    private readonly over_limit: Uint8Array;
-
     constructor(row_count: number, blank_row = 0) {
         this.weights = new Float64Array(Math.max(0, row_count)).fill(blank_row);
-        this.over_limit = new Uint8Array(Math.max(0, row_count));
     }
 
     /** The rows the store will hold cells for start from nothing. */
@@ -96,16 +80,14 @@ export class RowTextWeights {
     }
 
     add(row: number, cell: RenderedCell | null): void {
-        if (row < 0 || row >= this.weights.length) return;
-        this.weights[row] += rendered_cell_weight(cell);
-        if (cell_over_text_limit(cell)) this.over_limit[row] = 1;
+        if (row >= 0 && row < this.weights.length) this.weights[row] += rendered_cell_weight(cell);
     }
 
-    /** The rows the grid will be sent no cells for (see row_withheld). */
+    /** The rows the grid will be sent no cells for (see MAX_ROW_TEXT_BYTES). */
     withheld(): number[] {
         const rows: number[] = [];
         for (let row = 0; row < this.weights.length; row++) {
-            if (this.over_limit[row] && this.weights[row] > MAX_ROW_TEXT_BYTES) rows.push(row);
+            if (this.weights[row] > MAX_ROW_TEXT_BYTES) rows.push(row);
         }
         return rows;
     }

@@ -59,7 +59,7 @@ describe('row text weight', () => {
         try {
             expect(source.meta().sheets[0].estimatedRowBytes).toBeGreaterThan(MAX_ROW_TEXT_BYTES);
             expect((source as { warnings?: string[] }).warnings).toContain(
-                'Sheet "S": rows 1, 2 hold more text than Excel allows in a cell and are shown empty.',
+                'Sheet "S": rows 1, 2 hold too much text to show and are shown empty.',
             );
             await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId: 'r', generation: (core as any)._generation } as any);
             const rows = posted.find((m) => m.type === 'rowData');
@@ -83,7 +83,7 @@ describe('row text weight', () => {
         expect(estimate).toBeDefined();
     });
 
-    it('posts a row within Excel\'s cell limits however heavy, and cuts long header names', async () => {
+    it('posts a row within Excel\'s limits, and cuts long header names', async () => {
         const legal = shared(3, 256, 'q'.repeat(32_767));
         const source = await build_source_from_buffer(legal, 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
         const posted: any[] = [];
@@ -97,11 +97,21 @@ describe('row text weight', () => {
         const long = await build_source_from_buffer(shared(3, 2, 'h'.repeat(40_000)), 'repeat.xlsx', { excelHeaderOverrides: { S: 'on' } });
         try {
             const sheet = long.meta().sheets[0];
-            expect(sheet.columnNames?.[0]).toHaveLength(32_767);
-            expect(sheet.columnHeaderEditTexts?.[0]).toHaveLength(32_767);
+            expect(sheet.columnNames?.[0]).toHaveLength(4_096);
+            expect(sheet.columnHeaderEditTexts?.[0]).toHaveLength(4_096);
         } finally {
             long.close();
         }
+    });
+
+    it('withholds a row made heavy by runs or links rather than by its text', () => {
+        const weights = new RowTextWeights(2);
+        const runs = Array.from({ length: 32_767 }, () => ({ text: 'r' }));
+        const cell = { raw: 'r'.repeat(32_767), formatted: '', bold: false, italic: false, richText: { runs } };
+        for (let column = 0; column < 256; column++) weights.add(0, cell);
+        weights.add(1, { raw: 'ok', formatted: 'ok', bold: false, italic: false,
+            hyperlink: { kind: 'external', target: 'h'.repeat(1_000) } });
+        expect(weights.withheld()).toEqual([0]);
     });
 
     it('bounds any page whatever order its rows come in', () => {

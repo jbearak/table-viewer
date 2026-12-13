@@ -47,8 +47,8 @@ export function weighed_sheet_store(sheet: StreamingSheet): {
         estimatedRowBytes: weights.finish(GRID_PAGE_ROWS),
         ...(withheld.length === 0 ? {} : {
             warning: `Sheet "${sheet.name}": ${withheld.length === 1 ? 'row' : 'rows'} ${named}`
-                + `${withheld.length > 3 ? ` and ${withheld.length - 3} more` : ''} hold more text than Excel `
-                + 'allows in a cell and are shown empty.',
+                + `${withheld.length > 3 ? ` and ${withheld.length - 3} more` : ''} hold too much text to show `
+                + 'and are shown empty.',
         }),
     };
 }
