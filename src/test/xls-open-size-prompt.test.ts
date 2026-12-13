@@ -14,6 +14,8 @@ import {
     mulrk_cells,
     number_cell,
     number_format,
+    shared_string_cell,
+    shared_strings,
     xf,
 } from './helpers/biff8-workbook';
 import { fake_viewer_host } from './mocks/host-ports';
@@ -172,6 +174,23 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         ]);
         expect(too_merged).not.toBeInstanceOf(FileSizeLimitExceededError);
         expect((too_merged as Error).message).toMatch(/too many merged ranges/);
+    });
+
+    it('prices each shared string a sheet shows once, for its entry in that sheet\'s text pool', () => {
+        const strings = shared_strings(Array.from({ length: 2000 }, (_unused, i) => `s${i}`));
+        const sheet = (index: (row: number) => number) => ({
+            name: 'Sheet',
+            records: [dimension(2000, 1), ...Array.from({ length: 2000 }, (_unused, row) => shared_string_cell(row, 0, index(row)))],
+        });
+        const one_string = estimate_xls_open_bytes(biff8_workbook([strings], [sheet(() => 0)]));
+        const all_strings = estimate_xls_open_bytes(biff8_workbook([strings], [sheet((row) => row)]));
+        // The files differ only in which strings the cells show.
+        expect(all_strings - one_string).toBe(1999 * 50);
+        // A second sheet showing them pools them again; an index past the
+        // table shows "" and pools nothing.
+        const two_sheets = estimate_xls_open_bytes(biff8_workbook([strings], [sheet((row) => row), sheet((row) => row)]));
+        const one_and_empty = estimate_xls_open_bytes(biff8_workbook([strings], [sheet((row) => row), sheet((row) => 5000 + row)]));
+        expect(two_sheets - one_and_empty).toBe(2000 * 50);
     });
 
     it('does not ask about a 31 MB sheet of repeated numbers at the default limit', () => {

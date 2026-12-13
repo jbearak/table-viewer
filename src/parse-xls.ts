@@ -1523,8 +1523,13 @@ const OPEN_BYTES_PER_DISTINCT_NUMBER = 170;
 const OPEN_BYTES_PER_OTHER_CELL = 20;
 /** Per byte of text, CONTINUE records included: its string, the copy it is decoded from, and its share of the peak. */
 const OPEN_BYTES_PER_TEXT_BYTE = 3;
-/** Per shared string, beyond its text. */
+/** Per shared string, beyond its text: its string's header and its slot in the table. */
 const OPEN_BYTES_PER_STRING = 32;
+/**
+ * Per shared string a sheet's cells show, once per sheet: its entry in the
+ * sheet store's text pool (the pool's slot and its map entry).
+ */
+const OPEN_BYTES_PER_POOLED_STRING = 50;
 
 /** Hashes a sketch keeps before it halves its sampling rate. */
 const DISTINCT_SKETCH_SIZE = 4096;
@@ -1603,13 +1608,18 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
     let bytes = wb.stream_length;
     // The shared strings: each decoded, with the record and its CONTINUE
     // records copied whole while they are, and a string's own overhead.
+    let shared_strings = 0;
     for (let index = 0; index < records.length; index++) {
         if (records.type_at(index) !== RT_SST) continue;
         const payload = records.total_length_at(index);
-        const strings = payload >= 8 ? Math.min(records.uint32_at(index, 4), Math.floor(payload / 3)) : 0;
-        bytes += OPEN_BYTES_PER_TEXT_BYTE * payload + strings * OPEN_BYTES_PER_STRING;
+        shared_strings = payload >= 8 ? Math.min(records.uint32_at(index, 4), Math.floor(payload / 3)) : 0;
+        bytes += OPEN_BYTES_PER_TEXT_BYTE * payload + shared_strings * OPEN_BYTES_PER_STRING;
         break; // only the first SST is read
     }
+    // Which sheet last showed each shared string (its number from 1; at
+    // most 64 sheets), so each is pooled once per sheet that shows it.
+    const shown_on_sheet = new Uint8Array(shared_strings);
+    let sheet_number = 0;
     const populated = new Uint8Array(MAX_XLS_ROWS);
     // The sheet shapes the parse will refuse, checked first so a file that
     // cannot open is refused rather than asked about.
@@ -1617,6 +1627,7 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
     for (const slice of wb.sheets) {
         if (slice.range === null) continue;
         populated.fill(0);
+        sheet_number++;
         let row_count = 0;
         let col_count = 0;
         let merges = 0;
@@ -1664,6 +1675,13 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
             } else {
                 bytes += OPEN_BYTES_PER_OTHER_CELL
                     + (type === RT_LABEL ? OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index) : 0);
+                if (type === RT_LABELSST && length >= 10) {
+                    const shared = records.uint32_at(index, 6);
+                    if (shared < shared_strings && shown_on_sheet[shared] !== sheet_number) {
+                        shown_on_sheet[shared] = sheet_number;
+                        bytes += OPEN_BYTES_PER_POOLED_STRING;
+                    }
+                }
             }
         }
         assert_safe_sheet_shape(shape_budget, row_count, col_count, merges);
