@@ -211,6 +211,54 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         expect(warning).toHaveBeenCalledOnce();
     });
 
+    it('asks again when the file is replaced by one over twice as large while the dialog is open', async () => {
+        const before = dense_mulrk_workbook(400, 255);
+        const replacement = dense_mulrk_workbook(1700, 255);
+        expect(estimate_xls_open_bytes(replacement)).toBeGreaterThan(4 * estimate_xls_open_bytes(before));
+        let bytes = before;
+        let mtime = 1;
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 0.5);
+        vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime }));
+        vscode_mock.__setReadFileImplementation(async () => new Uint8Array(bytes));
+        let confirm!: (choice: 'openAnyway') => void;
+        const dialog = vi.spyOn(fake_viewer_host.ui, 'show_file_size_limit_dialog')
+            .mockImplementationOnce(() => new Promise((resolve) => { confirm = resolve; }))
+            .mockResolvedValue('openAnyway');
+        const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
+        const path = '/tmp/dense-replaced.xls';
+        const controller = attach_viewer(
+            panel as unknown as Parameters<typeof attach_viewer>[0],
+            vscode_mock.Uri.file(path) as unknown as vscode.Uri,
+            with_in_memory_authority_transactions(versioned_state_store().store),
+            profile_for(path, fake_viewer_host.config),
+            fake_viewer_host,
+            { requestClose: () => panel.dispose() },
+        );
+        panel.onDidDispose(() => controller.dispose());
+        const ready = panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(dialog).toHaveBeenCalledOnce());
+        expect(dialog.mock.calls[0][0].actualBytes).toBe(before.byteLength);
+
+        // Replaced after the dialog appeared, before Open Anyway.
+        bytes = replacement;
+        mtime = 2;
+        confirm('openAnyway');
+        await ready;
+        await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([1700]));
+        // The replacement was not what the user admitted, so it asked about it.
+        expect(dialog).toHaveBeenCalledTimes(2);
+        // Its size, over twice the admitted file's, is what asked.
+        expect(dialog.mock.calls[1][0].actualBytes).toBe(replacement.byteLength);
+
+        // What was adopted is admitted: a same-size reload does not ask.
+        bytes = dense_mulrk_workbook(1700, 255, (row, col) => (row + col) % 5);
+        expect(bytes.byteLength).toBe(replacement.byteLength);
+        mtime = 3;
+        await vscode_mock.__getWatchers()[0].__fireChange();
+        await vi.waitFor(() => expect(refresh_row_counts(panel)).toContain(1700));
+        expect(dialog).toHaveBeenCalledTimes(2);
+    });
+
     it('closes without opening when the user cancels', async () => {
         vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
         const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')

@@ -1025,8 +1025,13 @@ interface FileSizeAdmission {
 interface PanelLoadRequest {
     readonly seq: number;
     readonly refreshEvent?: FileRefreshEvent;
-    /** Admission belongs to this logical load, including its stability retries. */
-    bypassFileSizeLimit?: boolean;
+    /**
+     * The sizes the user confirmed with Open Anyway during this load, kept
+     * through its stability retries so a deterministic downstream error does
+     * not reopen the dialog, while a file replaced meanwhile by one more than
+     * twice as large still asks.
+     */
+    admission?: FileSizeAdmission;
 }
 
 interface CsvSaveHostOperation {
@@ -9016,17 +9021,16 @@ export function attach_viewer(
 
     async function build_source(
         {
-            bypassFileSizeLimit = false,
             admission,
-            onOpenEstimate,
             includeCompareOriginal = true,
             load: load_request,
         }: {
-            bypassFileSizeLimit?: boolean;
-            /** The user's earlier Open Anyway, which raises the limits to twice what it admitted. */
+            /**
+             * An Open Anyway, which raises the limits to twice what it
+             * admitted. An admitted size it lacks (an .xls's estimate, when
+             * the file's size was what asked) is not checked.
+             */
             admission?: FileSizeAdmission;
-            /** Told what opening an .xls is estimated to hold. */
-            onOpenEstimate?: (bytes: number) => void;
             includeCompareOriginal?: boolean;
             /**
              * The load this build serves, so a superseded alignment can stop.
@@ -9045,11 +9049,13 @@ export function attach_viewer(
         // Past an admission, only a file more than twice what the user
         // admitted asks again. The dialog still names the configured limit.
         const file_limit = Math.max(limit_bytes, 2 * (admission?.fileBytes ?? 0));
-        const open_limit = Math.max(limit_bytes, 2 * (admission?.openBytes ?? 0));
+        const open_limit = admission !== undefined && admission.openBytes === undefined
+            ? undefined
+            : Math.max(limit_bytes, 2 * (admission?.openBytes ?? 0));
+        // What opening an .xls was estimated to hold, for the candidate's sizes.
+        let open_estimate: number | undefined;
         const assert_admitted_size = (size: number) => {
-            if (!bypassFileSizeLimit && size > file_limit) {
-                throw new FileSizeLimitExceededError(size, limit_bytes);
-            }
+            if (size > file_limit) throw new FileSizeLimitExceededError(size, limit_bytes);
         };
         assert_admitted_size(stat.size);
         const fingerprint = `${stat.mtime}:${stat.size}`;
@@ -9144,8 +9150,8 @@ export function attach_viewer(
                 raw!, file_path, state,
                 {
                     ...(load_all_csv_rows ? { loadAllRows: true } : {}),
-                    ...(bypassFileSizeLimit ? {} : { maxOpenBytes: open_limit }),
-                    ...(onOpenEstimate ? { onOpenEstimate } : {}),
+                    ...(open_limit === undefined ? {} : { maxOpenBytes: open_limit }),
+                    onOpenEstimate: (bytes: number) => { open_estimate = bytes; },
                 },
             );
         } catch (error) {
@@ -9244,7 +9250,7 @@ export function attach_viewer(
             && raw === observed_raw
             ? observe_xlsx_structure(raw)
             : undefined;
-        return new SourceCandidate(adopted, {
+        const candidate = new SourceCandidate(adopted, {
             ...observation,
             ...(xlsx_structure === undefined ? {} : { xlsxStructure: xlsx_structure }),
             ...(comparison_observation
@@ -9254,6 +9260,12 @@ export function attach_viewer(
                 }
                 : {}),
         });
+        candidate_sizes.set(candidate, {
+            // The size checks read both the stat and the bytes read.
+            fileBytes: Math.max(stat.size, observation.byteLength ?? 0),
+            ...(open_estimate === undefined ? {} : { openBytes: open_estimate }),
+        });
+        return candidate;
     }
 
     /**
@@ -9486,6 +9498,16 @@ export function attach_viewer(
      * doubled; a new Open Anyway then replaces it.
      */
     let file_size_admission: FileSizeAdmission | undefined;
+    /** Each built candidate's sizes, which become the admission if one confirmed with Open Anyway is adopted. */
+    const candidate_sizes = new WeakMap<SourceCandidate, FileSizeAdmission>();
+    /** Candidates built under this load's Open Anyway, admitted once adopted. */
+    const admitted_candidates = new WeakSet<SourceCandidate>();
+
+    /** Called as a candidate is adopted: its sizes are admitted if the user confirmed it. */
+    function admit_adopted_candidate(candidate: SourceCandidate): void {
+        if (!admitted_candidates.has(candidate)) return;
+        file_size_admission = candidate_sizes.get(candidate);
+    }
 
     async function build_source_with_file_size_decision(
         request: PanelLoadRequest,
@@ -9497,15 +9519,13 @@ export function attach_viewer(
         | { type: 'stale' }
     > {
         try {
-            return {
-                type: 'candidate',
-                candidate: await build_source({
-                    bypassFileSizeLimit: request.bypassFileSizeLimit,
-                    admission: file_size_admission,
-                    includeCompareOriginal: include_compare_original,
-                    load: request,
-                }),
-            };
+            const candidate = await build_source({
+                admission: request.admission ?? file_size_admission,
+                includeCompareOriginal: include_compare_original,
+                load: request,
+            });
+            if (request.admission !== undefined) admitted_candidates.add(candidate);
+            return { type: 'candidate', candidate };
         } catch (error) {
             if (!(error instanceof FileSizeLimitExceededError)) throw error;
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
@@ -9520,23 +9540,17 @@ export function attach_viewer(
             });
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
             if (choice === 'openAnyway') {
-                // A stability/authority retry is still the same user-directed
-                // open. Carry its admission with the request so a deterministic
-                // downstream error cannot reopen this modal three more times.
-                request.bypassFileSizeLimit = true;
-                const admission: { fileBytes: number; openBytes?: number } = { fileBytes: error.actualBytes };
-                file_size_admission = admission;
-                return {
-                    type: 'candidate',
-                    candidate: await build_source({
-                        bypassFileSizeLimit: true,
-                        // An .xls admitted for its size has its estimate
-                        // taken here, so a reload can compare against it.
-                        onOpenEstimate: (bytes) => { admission.openBytes = bytes; },
-                        includeCompareOriginal: include_compare_original,
-                        load: request,
-                    }),
+                // What the dialog described is admitted, not whatever the
+                // file holds now: the build after it rechecks against twice
+                // these, so a file replaced while the dialog was open by one
+                // more than twice as large asks again. A stability/authority
+                // retry of this load carries the same admission, and the
+                // candidate adopted becomes the panel's admission.
+                request.admission = {
+                    fileBytes: error.actualBytes,
+                    ...(error.estimatedOpenBytes === undefined ? {} : { openBytes: error.estimatedOpenBytes }),
                 };
+                return build_source_with_file_size_decision(request, initial, include_compare_original);
             }
             if (choice === 'configure') {
                 await host.ui.open_setting('maxFileSizeMiB');
@@ -10091,6 +10105,7 @@ export function attach_viewer(
                     session.replace_adoption(adoption, () => {
                         confirm_transfer();
                         source_observation = candidate.observation;
+                        admit_adopted_candidate(candidate);
                         adopted = next;
                     });
                 },
@@ -10817,6 +10832,7 @@ export function attach_viewer(
                     }
                     if (deduplicated.type === 'committed') {
                         source_observation = candidate.observation;
+                        admit_adopted_candidate(candidate);
                         source_authority = deduplicated.receipt.resultingBasis;
                         unadopted_saved_digest = undefined;
                         spend_own_saved(candidate.observation.digest);
@@ -11013,6 +11029,7 @@ export function attach_viewer(
                 );
                 if (deduplicated.type === 'committed' && load_is_current(request.seq)) {
                     source_observation = candidate.observation;
+                    admit_adopted_candidate(candidate);
                     source_authority = deduplicated.receipt.resultingBasis;
                     unadopted_saved_digest = undefined;
                     spend_own_saved(candidate.observation.digest);
