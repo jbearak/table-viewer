@@ -3266,7 +3266,92 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(pasteError).toHaveBeenCalledWith(expect.stringContaining("layout changed"));
     });
 
-    test("a queued paste samples topology after the preceding paste completes", async () => {
+    test("stops whole, rolling back, a paste whose admitted rows add none to the grid", async () => {
+        const rollback = vi.fn();
+        const admit = vi.fn(async () => ({ topologyKey: "topology-1", rollback }));
+        const editSpy = vi.fn(() => true);
+        const pasteError = vi.fn();
+        Object.assign(navigator, {
+            clipboard: { readText: vi.fn(async () => "one\ntwo") },
+        });
+        const ref = React.createRef<DataEditorRef>();
+        render(
+            <DataEditor
+                {...basicProps}
+                ref={ref}
+                rows={3}
+                pasteTopologyKey="topology-1"
+                gridSelection={{
+                    columns: CompactSelection.empty(),
+                    rows: CompactSelection.empty(),
+                    current: { cell: [1, 2], range: { x: 1, y: 2, width: 1, height: 1 }, rangeStack: [] },
+                }}
+                onPaste={true}
+                onPasteRowsNeeded={admit}
+                onCellsEdited={editSpy}
+                onClipboardPasteError={pasteError}
+            />,
+            { wrapper: Context }
+        );
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+
+        // Admitted, but the grid still has 3 rows: the second pasted row has
+        // nowhere to land, so nothing does.
+        await ref.current!.emit("paste");
+        expect(admit).toHaveBeenCalledOnce();
+        expect(rollback).toHaveBeenCalledOnce();
+        expect(editSpy).not.toHaveBeenCalled();
+        expect(pasteError).toHaveBeenCalledWith("The table layout changed while pasting. No cells were changed.");
+    });
+
+    test("rolls back admitted paste rows and says so when the paste throws before it applies", async () => {
+        const rollback = vi.fn();
+        // The row it admits is rendered before the admission answers.
+        let grow = () => {};
+        const admit = vi.fn(async () => {
+            grow();
+            return { topologyKey: "topology-1", rollback };
+        });
+        const failure = new Error("host failed");
+        const editSpy = vi.fn(() => {
+            throw failure;
+        });
+        const pasteError = vi.fn();
+        Object.assign(navigator, {
+            clipboard: { readText: vi.fn(async () => "one\ntwo") },
+        });
+        const ref = React.createRef<DataEditorRef>();
+        const editor = (rows: number) => (
+            <DataEditor
+                {...basicProps}
+                ref={ref}
+                rows={rows}
+                pasteTopologyKey="topology-1"
+                gridSelection={{
+                    columns: CompactSelection.empty(),
+                    rows: CompactSelection.empty(),
+                    current: { cell: [0, 2], range: { x: 0, y: 2, width: 1, height: 1 }, rangeStack: [] },
+                }}
+                onPaste={true}
+                onPasteRowsNeeded={admit}
+                onCellsEdited={editSpy}
+                onClipboardPasteError={pasteError}
+            />
+        );
+        const rendered = render(editor(3), { wrapper: Context });
+        grow = () => act(() => { rendered.rerender(editor(4)); });
+        const canvas = screen.getByTestId("data-grid-canvas");
+        vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
+
+        await expect(ref.current!.emit("paste")).rejects.toBe(failure);
+        expect(admit).toHaveBeenCalledOnce();
+        expect(editSpy).toHaveBeenCalledOnce();
+        expect(rollback).toHaveBeenCalledOnce();
+        expect(pasteError).toHaveBeenCalledWith("The paste could not be applied, so nothing was changed.");
+    });
+
+    test("a queued paste lands where its host follows the selection at its gesture, below the rows the preceding paste appended", async () => {
         vi.useFakeTimers();
         let resolveAdmission!: (value: { topologyKey: unknown; rollback: () => void }) => void;
         const rollback = vi.fn();
@@ -3288,8 +3373,8 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
             columns: CompactSelection.empty(),
             rows: CompactSelection.empty(),
             current: {
-                cell: [0, 2] as Item,
-                range: { x: 0, y: 2, width: 1, height: 1 },
+                cell: [1, 2] as Item,
+                range: { x: 1, y: 2, width: 1, height: 1 },
                 rangeStack: [],
             },
         };
@@ -3310,6 +3395,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 gridSelection={selection}
                 onPaste={true}
                 onPasteRowsNeeded={admit}
+                onPasteTarget={(target) => target}
                 onCellsEdited={editSpy}
                 onClipboardPasteError={pasteError}
             />,
@@ -3331,6 +3417,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 gridSelection={nextSelection}
                 onPaste={true}
                 onPasteRowsNeeded={admit}
+                onPasteTarget={(target) => target}
                 onCellsEdited={editSpy}
                 onClipboardPasteError={pasteError}
             />
@@ -3338,9 +3425,11 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         resolveAdmission({ topologyKey: "topology-2", rollback });
 
         await vi.waitFor(() => expect(editSpy).toHaveBeenCalledTimes(2));
+        // Both pastes were made with [1, 2] selected; the selection that moved
+        // to [1, 0] since, and the row the first paste appended, move neither.
         expect(editSpy.mock.calls[1]?.[0]).toEqual([
-            expect.objectContaining({ location: [1, 0] }),
-            expect.objectContaining({ location: [1, 1] }),
+            expect.objectContaining({ location: [1, 2] }),
+            expect.objectContaining({ location: [1, 3] }),
         ]);
         expect(pasteError).not.toHaveBeenCalled();
         expect(rollback).not.toHaveBeenCalled();
@@ -3722,7 +3811,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         vi.spyOn(document, "activeElement", "get").mockImplementation(() => canvas);
 
         fireEvent.paste(window);
-        await vi.waitFor(() => expect(admit).toHaveBeenCalledWith(1, 'stable-topology'));
+        await vi.waitFor(() => expect(admit).toHaveBeenCalledWith(1, 'stable-topology', expect.anything()));
         rendered.rerender(
             <EventedDataEditor
                 {...basicProps}
@@ -3740,7 +3829,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         await vi.waitFor(() => expect(editSpy).toHaveBeenCalledOnce());
         // Blank-on-blank is a cell no-op. The owner still receives the batch so
         // it can record the admitted structural row as the paste gesture.
-        expect(editSpy).toHaveBeenCalledWith([], "paste");
+        expect(editSpy).toHaveBeenCalledWith([], "paste", expect.anything());
         expect(rollback).not.toHaveBeenCalled();
     });
 
@@ -3875,7 +3964,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 movedFromRowIdentity: { kind: "source", sourceRow: 102 },
                 targetRowIdentity: { kind: "source", sourceRow: 103 },
             }),
-        ], "paste");
+        ], "paste", expect.anything());
 
         fireEvent.paste(window);
         await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(
@@ -3967,7 +4056,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 value: expect.objectContaining({ data: "first\r\nsecond" }),
                 movedFrom: [2, 2],
             }),
-        ]), "paste");
+        ]), "paste", expect.anything());
     });
 
     test("a paste of this grid's own copy says which cell each value came from", async () => {
@@ -4048,7 +4137,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 location: [2, 3],
                 copiedFrom: { cell: { sourceColumn: 2, rowIdentity: { kind: "source", sourceRow: 102 } } },
             }),
-        ], "paste");
+        ], "paste", expect.anything());
 
         // The same HTML from another operation is not this grid's copy.
         await pasteHtml(html.replace(/data-tv-(operation|copy)="[^"]*"/g, 'data-tv-$1="0000000000000000"'));
@@ -4131,7 +4220,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
             location: [1, 3],
             value: expect.objectContaining({ data: "=A2" }),
             copiedFrom: { cell: { sourceColumn: 1, rowIdentity: { kind: "source", sourceRow: 2 } } },
-        })], "paste");
+        })], "paste", expect.anything());
     });
 
     test("a paste of its own copy keeps a bare CR the HTML would lose", async () => {
@@ -4191,7 +4280,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
             location: [1, 3],
             value: expect.objectContaining({ data: "a\rb" }),
-        })], "paste");
+        })], "paste", expect.anything());
     });
 
     test("plain text alone is an external paste, even when it matches a copy", async () => {
@@ -4248,7 +4337,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         await vi.waitFor(() => expect(editSpy).toHaveBeenCalled());
         expect(editSpy).toHaveBeenCalledWith([
             expect.not.objectContaining({ copiedFrom: expect.anything() }),
-        ], "paste");
+        ], "paste", expect.anything());
     });
 
     test("a cut of a plain cell carries its literal mark to the move", async () => {
@@ -4319,7 +4408,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 movedFrom: [1, 2],
                 copiedFrom: { literal: true },
             }),
-        ]), "paste");
+        ]), "paste", expect.anything());
     });
 
     test("a cut of a cell holding a tab still moves", async () => {
@@ -4387,7 +4476,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 value: expect.objectContaining({ data: "a\tb" }),
                 movedFrom: [1, 2],
             }),
-        ]), "paste");
+        ]), "paste", expect.anything());
     });
 
     test("a copy made while the clipboard is read still vouches for itself", async () => {
@@ -4432,7 +4521,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(editSpy).toHaveBeenCalledWith([expect.objectContaining({
             location: [1, 3],
             copiedFrom: { literal: true },
-        })], "paste");
+        })], "paste", expect.anything());
     });
 
     test("a cut's HTML beside other plain text cannot clear the cut's source", async () => {
@@ -4562,7 +4651,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(errorSpy).not.toHaveBeenCalled();
         expect(editSpy).toHaveBeenCalledWith(expect.arrayContaining([
             expect.objectContaining({ location: [1, 4], movedFrom: [1, 2] }),
-        ]), "paste");
+        ]), "paste", expect.anything());
 
         // A new cut, pasted back onto the cell it was cut from.
         editSpy.mockClear();
@@ -4585,7 +4674,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(errorSpy).not.toHaveBeenCalled();
         expect(editSpy).toHaveBeenCalledWith([
             expect.objectContaining({ location: [1, 2], movedFrom: [1, 2] }),
-        ], "paste");
+        ], "paste", expect.anything());
     });
 
     test("a refused row cut leaves the last cut on the clipboard pasteable", async () => {
@@ -4665,7 +4754,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         expect(errorSpy).not.toHaveBeenCalled();
         expect(editSpy).toHaveBeenCalledWith(expect.arrayContaining([
             expect.objectContaining({ location: [1, 3], movedFrom: [1, 2] }),
-        ]), "paste");
+        ]), "paste", expect.anything());
     });
 
     test("refuses a cut after its owner reports a newer source payload", async () => {
@@ -4821,7 +4910,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 value: expect.objectContaining({ data: "" }),
                 movedFrom: [2, 2],
             }),
-        ], "paste");
+        ], "paste", expect.anything());
     });
 
     test("Paste custom cell does not crash", async () => {
@@ -5032,7 +5121,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         vi.useRealTimers();
         await drainEventLoop();
         expect(spy).not.toBeCalled();
-        expect(editSpy).toHaveBeenCalledWith(expect.anything(), "paste");
+        expect(editSpy).toHaveBeenCalledWith(expect.anything(), "paste", expect.anything());
     });
 
     test("Copy/paste with simple getCellsForSelection", async () => {

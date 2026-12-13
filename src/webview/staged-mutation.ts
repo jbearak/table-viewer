@@ -91,7 +91,17 @@ export function commit_staged_transaction(
     // Notification is its own pass, after every store has swapped: a listener
     // woken by the first store would read the others still holding their old
     // state, and a subscriber that saw an edit map move before the history did
-    // would render a menu that disagrees with the cells.
-    for (const mutation of mutations) mutation.notify();
+    // would render a menu that disagrees with the cells. Every store is told
+    // even if an earlier store's notification throws; the first error is
+    // rethrown once all have been, since everything is committed by then.
+    let failed: { readonly error: unknown } | undefined;
+    for (const mutation of mutations) {
+        try {
+            mutation.notify();
+        } catch (error) {
+            failed ??= { error };
+        }
+    }
+    if (failed !== undefined) throw failed.error;
     return changed;
 }

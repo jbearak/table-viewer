@@ -46,7 +46,22 @@ function create_host_bridge(): HostBridge {
     };
 }
 
-export const host_bridge: HostBridge = create_host_bridge();
+const channel = create_host_bridge();
+let warnings_posted = 0;
+export const host_bridge: HostBridge = {
+    postMessage: (msg) => {
+        if ((msg as { type?: unknown } | null)?.type === 'showWarning') warnings_posted += 1;
+        channel.postMessage(msg);
+    },
+};
+
+/**
+ * How many warnings the webview has posted. A caller compares two reads to
+ * tell whether something it ran already told the person why it refused.
+ */
+export function warnings_posted_count(): number {
+    return warnings_posted;
+}
 
 export interface PendingEditDurabilitySnapshot {
     readonly highestProducedSequence: number;

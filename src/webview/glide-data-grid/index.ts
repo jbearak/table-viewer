@@ -26,6 +26,6 @@ export {
 } from "./internal/data-grid/render/data-grid-lib.js";
 export { direction } from "./common/utils.js";
 
-export type { DataEditorRef } from "./data-editor/data-editor.js";
+export type { DataEditorRef, PasteId } from "./data-editor/data-editor.js";
 export { DataEditorAll as DataEditor } from "./data-editor-all.js";
 export type { DataEditorAllProps as DataEditorProps } from "./data-editor-all.js";

@@ -243,6 +243,37 @@ interface CapturedPaste {
     readonly textCopy?: CopyBuffer;
 }
 
+/**
+ * Fork addition: where a paste lands, taken from the selection committed at
+ * its gesture, in the topology and the grid mount it was taken in. A paste can
+ * wait (for the host to grant editing, or behind another paste); a click
+ * meanwhile does not move it, and a grid remounted meanwhile ends it.
+ */
+interface PasteDestination {
+    readonly target: Item | undefined;
+    readonly topologyKey: unknown;
+    readonly mount: number;
+    readonly id: PasteId;
+}
+
+/**
+ * Fork addition: one paste, from its gesture to its end. Each host callback a
+ * paste makes (`onPasteAdmission`, `onPaste`, `onPasteRowsNeeded`,
+ * `onPasteTarget`, and `onCellsEdited` with source "paste") receives it, so a
+ * host keeping state per paste reads that paste's own, never another's.
+ */
+export type PasteId = object;
+
+/** The cell a paste into this selection starts at, in grid coordinates. */
+function pasteTargetOf(gridSelection: GridSelection, rowMarkerOffset: number): Item | undefined {
+    if (gridSelection.current !== undefined) {
+        return [gridSelection.current.range.x, gridSelection.current.range.y];
+    }
+    if (gridSelection.columns.length === 1) return [gridSelection.columns.first() ?? 0, 0];
+    if (gridSelection.rows.length === 1) return [rowMarkerOffset, gridSelection.rows.first() ?? 0];
+    return undefined;
+}
+
 export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "imageWindowLoader"> {
     /** Emitted whenever the user has requested the deletion of the selection.
      * @group Editing
@@ -284,7 +315,9 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      */
     readonly onCellsEdited?: (
         newValues: readonly EditListItem[],
-        source: CellEditSource
+        source: CellEditSource,
+        /** Fork addition: for a paste, the paste's id (see `PasteId`). */
+        pasteId?: PasteId
     ) => boolean | "refused" | "stopped" | void;
     /** Emitted whenever a row append operation is requested. Append location can be set in callback.
      * @group Editing
@@ -731,11 +764,15 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
         target: Item,
         values: readonly (readonly string[])[],
         cutSources?: readonly CutSourceCell[],
+        /** Fork addition: the paste's id (see `PasteId`). */
+        pasteId?: PasteId,
     ) => boolean) | boolean;
     /** Admit enough rows for one rectangular paste before any destination cell changes. */
     readonly onPasteRowsNeeded?: (
         count: number,
         expectedTopologyKey: unknown,
+        /** Fork addition: the paste's id (see `PasteId`). */
+        pasteId?: PasteId,
     ) => Promise<boolean | PasteRowsAdmission>;
     /** Changes whenever numeric paste coordinates acquire a different meaning. */
     readonly pasteTopologyKey?: string | number;
@@ -746,7 +783,22 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * A promise that resolves `false` drops the paste. `pasted` settles once
      * the paste has run, been dropped, or failed.
      */
-    readonly onPasteAdmission?: (pasted: Promise<void>) => Promise<unknown> | undefined;
+    readonly onPasteAdmission?: (
+        pasted: Promise<void>,
+        target?: Item,
+        pasteId?: PasteId,
+    ) => Promise<unknown> | undefined;
+    /**
+     * Fork addition: where a paste's target, taken from the selection at its
+     * gesture (in data columns, as `onPaste` has it), is now. Asked once its
+     * clipboard is read and again once the rows it appends are in, so a host
+     * that names its rows and columns by identity can follow them through a
+     * re-sort, a column shown or hidden, or rows added above. Undefined: the
+     * target is gone, and the paste stops, changing nothing. The answers must
+     * agree, or the paste stops. Without it, the paste stops if the layout
+     * changed at all since its gesture.
+     */
+    readonly onPasteTarget?: (gestureTarget: Item, pasteId?: PasteId) => Item | undefined;
     /**
      * Fork addition: asked before an overlay editor opens on an activatable cell.
      * Returning true means the host took the request and will call
@@ -964,6 +1016,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         onPasteRowsNeeded,
         pasteTopologyKey,
         onPasteAdmission,
+        onPasteTarget,
         onOverlayOpenRequest,
         getRowAccessibilityLabel,
         onClipboardPasteError,
@@ -1414,6 +1467,19 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
     const pendingClipboardOperationIdRef = React.useRef<string | undefined>();
     const pendingCutCellsRef = React.useRef<CutSourceIdentity | undefined>();
     const pasteTopologyKeyRef = React.useRef(pasteTopologyKey);
+    // Fork addition: this mount of the grid, which a paste begun in it must
+    // still be in after each wait (see PasteDestination).
+    const pasteMountRef = React.useRef(0);
+    React.useEffect(() => () => {
+        pasteMountRef.current += 1;
+    }, []);
+    const onPasteTargetRef = React.useRef(onPasteTarget);
+    onPasteTargetRef.current = onPasteTarget;
+    // Fork addition: the paste handler current when the clipboard has been
+    // read, not the one this paste's run began with: the grid it judges for
+    // (its columns, which of them are removed) may have changed while it read.
+    const onPasteRef = React.useRef(onPaste);
+    onPasteRef.current = onPaste;
     React.useLayoutEffect(() => {
         pasteTopologyKeyRef.current = pasteTopologyKey;
     }, [pasteTopologyKey]);
@@ -1435,7 +1501,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
     const mangledRows = showTrailingBlankRow ? rows + 1 : rows;
 
     const mangledOnCellsEdited = React.useCallback<NonNullable<typeof onCellsEdited>>(
-        (items: readonly EditListItem[], source: CellEditSource) => {
+        (items: readonly EditListItem[], source: CellEditSource, pasteId?: PasteId) => {
             const mangledItems =
                 rowMarkerOffset === 0
                     ? items
@@ -1443,7 +1509,10 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                           ...x,
                           location: [x.location[0] - rowMarkerOffset, x.location[1]] as const,
                       }));
-            const r = onCellsEdited?.(mangledItems, source);
+            // Fork addition: a paste's id, to hosts that keep state per paste.
+            const r = pasteId === undefined
+                ? onCellsEdited?.(mangledItems, source)
+                : onCellsEdited?.(mangledItems, source, pasteId);
 
             if (r !== "refused" && r !== "stopped") {
                 pendingCutOperationIdRef.current = undefined;
@@ -3811,7 +3880,8 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         async (
             e?: ClipboardEvent,
             captured?: CapturedPaste,
-            topologyKeyAtStart = pasteTopologyKeyRef.current
+            topologyKeyAtStart = pasteTopologyKeyRef.current,
+            destination?: PasteDestination
         ) => {
             if (!keybindings.paste) return;
             let expectedTopologyKey: unknown = topologyKeyAtStart;
@@ -3820,6 +3890,23 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 "The table layout changed while pasting. No cells were changed."
             );
             if (topologyChanged()) {
+                reportTopologyChange();
+                return;
+            }
+            // Fork addition: a paste begun in a grid that has since been
+            // remounted, after any wait, ends there.
+            const remounted = () => destination !== undefined && pasteMountRef.current !== destination.mount;
+            if (remounted()) {
+                reportTopologyChange();
+                return;
+            }
+            // Fork addition: without a host to follow it, the gesture's target
+            // means what it did only in the topology it was taken in.
+            if (
+                destination !== undefined
+                && onPasteTargetRef.current === undefined
+                && destination.topologyKey !== expectedTopologyKey
+            ) {
                 reportTopologyChange();
                 return;
             }
@@ -3877,21 +3964,21 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 return undefined;
             }
 
-            const selectedColumns = gridSelection.columns;
-            const selectedRows = gridSelection.rows;
             const focused =
                 scrollRef.current?.contains(document.activeElement) === true ||
                 canvasRef.current?.contains(document.activeElement) === true;
 
-            let target: Item | undefined;
-
-            if (gridSelection.current !== undefined) {
-                target = [gridSelection.current.range.x, gridSelection.current.range.y];
-            } else if (selectedColumns.length === 1) {
-                target = [selectedColumns.first() ?? 0, 0];
-            } else if (selectedRows.length === 1) {
-                target = [rowMarkerOffset, selectedRows.first() ?? 0];
-            }
+            // Fork addition: the selection at the gesture, not at this run.
+            let target = destination !== undefined
+                ? destination.target
+                : pasteTargetOf(gridSelection, rowMarkerOffset);
+            // Fork addition: where the host says the gesture's target is now.
+            const followTarget = (gestureTarget: Item): Item | undefined => {
+                const follow = onPasteTargetRef.current;
+                if (follow === undefined) return gestureTarget;
+                const now = follow([gestureTarget[0] - rowMarkerOffset, gestureTarget[1]], destination?.id);
+                return now === undefined ? undefined : [now[0] + rowMarkerOffset, now[1]];
+            };
 
             if (focused && target !== undefined) {
                 let data: CopyBuffer | undefined;
@@ -3952,10 +4039,20 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     return; // I didn't want to read that paste value anyway
                 }
 
-                if (topologyChanged()) {
+                if (topologyChanged() || remounted()) {
                     reportTopologyChange();
                     return;
                 }
+                // Fork addition: the gesture's target, followed to where it is now.
+                if (destination?.target !== undefined) {
+                    const followed = followTarget(destination.target);
+                    if (followed === undefined) {
+                        reportTopologyChange();
+                        return;
+                    }
+                    target = followed;
+                }
+                const onPaste = onPasteRef.current;
 
                 const [targetCol, targetRow] = target;
                 const destinationClipboard = getMangledCellContent(target).clipboardData;
@@ -3997,205 +4094,246 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 // is covered (current-cell selections always sit on anchors).
                 if (mergedCells?.isCovered(targetCol, targetRow) === true && onPaste === undefined) return;
 
-                const editList: EditListItem[] = [];
+                let editList: EditListItem[] = [];
                 let cutPasteComplete = true;
                 let rowAdmission: PasteRowsAdmission | undefined;
-                do {
-                    if (onPaste === undefined) {
-                        const cellData = getMangledCellContent(target);
-                        const rawValue = text ?? data?.map(r => r.map(cb => cb.rawValue).join("\t")).join("\t") ?? "";
-                        const newVal = pasteToCell(cellData, target, rawValue, undefined);
-                        if (newVal !== undefined) {
-                            editList.push(newVal);
+                let result: ReturnType<typeof mangledOnCellsEditedRef.current>;
+                // Fork addition: a paste that throws before its edits are applied
+                // rolls back the rows it admitted and says so, rather than leave
+                // them blank with no warning. The host throws from onCellsEdited
+                // only when it applied nothing.
+                try {
+                    do {
+                        if (onPaste === undefined) {
+                            const cellData = getMangledCellContent(target);
+                            const rawValue = text ?? data?.map(r => r.map(cb => cb.rawValue).join("\t")).join("\t") ?? "";
+                            const newVal = pasteToCell(cellData, target, rawValue, undefined);
+                            if (newVal !== undefined) {
+                                editList.push(newVal);
+                            }
+                            break;
                         }
-                        break;
-                    }
 
-                    if (data === undefined) {
-                        if (text === undefined) return;
-                        data = unquote(text);
-                    }
+                        if (data === undefined) {
+                            if (text === undefined) return;
+                            data = unquote(text);
+                            // Fork addition: the empty record after a final line
+                            // break (as Excel ends every copy) holds no cell, so it
+                            // is no row of the paste: it must not append one. A
+                            // record of blank fields ("a\t\n") still writes them.
+                            while (data.length > 1 && data[data.length - 1].length === 0) {
+                                data = data.slice(0, -1);
+                            }
+                        }
 
-                    if (
-                        onPaste === false ||
-                        (typeof onPaste === "function" &&
-                            onPaste?.(
-                                [target[0] - rowMarkerOffset, target[1]],
-                                data.map(r => r.map(cb => cb.rawValue?.toString() ?? "")),
-                                // Fork addition: the matched cut's source cells.
-                                cutSources,
-                            ) !== true)
-                    ) {
-                        return;
-                    }
+                        if (
+                            onPaste === false ||
+                            (typeof onPaste === "function" &&
+                                onPaste?.(
+                                    [target[0] - rowMarkerOffset, target[1]],
+                                    data.map(r => r.map(cb => cb.rawValue?.toString() ?? "")),
+                                    // Fork addition: the matched cut's source cells.
+                                    cutSources,
+                                    destination?.id,
+                                ) !== true)
+                        ) {
+                            return;
+                        }
 
-                    // Validate the rectangular paste before asking the owner to
-                    // grow the row model. A refused width must be atomic: it
-                    // cannot leave admitted blank rows behind merely because the
-                    // vertical bound was checked first.
-                    const rowsNeeded = targetRow + data.length - rowsRef.current;
-                    if (rowsNeeded > 0) {
-                        if (onPasteRowsNeeded === undefined) return;
-                        const admission = await onPasteRowsNeeded(
-                            rowsNeeded,
-                            expectedTopologyKey,
-                        );
-                        if (admission === false) return;
-                        if (typeof admission === "object") rowAdmission = admission;
-                        if (topologyChanged()) {
+                        // Validate the rectangular paste before asking the owner to
+                        // grow the row model. A refused width must be atomic: it
+                        // cannot leave admitted blank rows behind merely because the
+                        // vertical bound was checked first.
+                        const rowsNeeded = targetRow + data.length - rowsRef.current;
+                        if (rowsNeeded > 0) {
+                            if (onPasteRowsNeeded === undefined) return;
+                            const admission = await onPasteRowsNeeded(
+                                rowsNeeded,
+                                expectedTopologyKey,
+                                destination?.id,
+                            );
+                            if (admission === false) return;
+                            if (typeof admission === "object") rowAdmission = admission;
+                            if (topologyChanged()) {
+                                if (
+                                    rowAdmission !== undefined
+                                    && pasteTopologyKeyRef.current === rowAdmission.topologyKey
+                                ) {
+                                    expectedTopologyKey = rowAdmission.topologyKey;
+                                } else {
+                                    rowAdmission?.rollback();
+                                    reportTopologyChange();
+                                    return;
+                                }
+                            }
+                            // Fork addition: after the wait for its rows, the paste
+                            // is still in this grid, its target still where it was,
+                            // and its rows are all there (rows that replace ones
+                            // marked removed add none to the view); else it stops
+                            // whole rather than land in part.
+                            const followed = destination?.target === undefined
+                                ? target
+                                : followTarget(destination.target);
                             if (
-                                rowAdmission !== undefined
-                                && pasteTopologyKeyRef.current === rowAdmission.topologyKey
+                                remounted()
+                                || followed === undefined
+                                || followed[0] !== targetCol
+                                || followed[1] !== targetRow
+                                || targetRow + data.length > rowsRef.current
                             ) {
-                                expectedTopologyKey = rowAdmission.topologyKey;
-                            } else {
                                 rowAdmission?.rollback();
                                 reportTopologyChange();
                                 return;
                             }
                         }
-                    }
 
-                    for (const [row, dataRow] of data.entries()) {
-                        if (row + targetRow >= rowsRef.current) {
-                            if (cutSources !== undefined) cutPasteComplete = false;
-                            break;
-                        }
-                        for (const [col, dataItem] of dataRow.entries()) {
-                            const index = [col + targetCol, row + targetRow] as const;
-                            const [writeCol, writeRow] = index;
-                            if (writeCol >= mangledCols.length || writeRow >= rowsRef.current) {
+                        for (const [row, dataRow] of data.entries()) {
+                            if (row + targetRow >= rowsRef.current) {
                                 if (cutSources !== undefined) cutPasteComplete = false;
-                                continue;
+                                break;
                             }
-                            // Fork addition: covered merge cells are not
-                            // editable — only the value landing on the
-                            // anchor position writes into a merge.
-                            if (mergedCells?.isCovered(writeCol, writeRow) === true) {
-                                if (cutSources !== undefined) cutPasteComplete = false;
-                                continue;
-                            }
-                            const cellData = getMangledCellContentRef.current(index);
-                            const rawValue = resolveCopyBufferValue(
-                                dataItem,
-                                cellData.clipboardData,
-                                expectedOperation,
-                            );
-                            let newVal = pasteToCell(cellData, index, rawValue, dataItem.formatted);
-                            // Fork addition: renderers report pasting a cell's own
-                            // text as no change, but a cut still moves onto it — onto
-                            // itself, or onto a cell that happens to read the same.
-                            if (
-                                newVal === undefined
-                                && cutSources !== undefined
-                                && !isInnerOnlyCell(cellData)
-                                && isReadWriteCell(cellData)
-                                && cellData.readonly !== true
-                                && getCellRenderer(cellData) !== undefined
-                            ) {
-                                const pasted = typeof rawValue === "object"
-                                    ? rawValue?.join("\n") ?? ""
-                                    : rawValue?.toString() ?? "";
-                                const current = cellData.kind === GridCellKind.Text
-                                    ? cellData.data
-                                    : cellData.kind === GridCellKind.Custom
-                                        ? (cellData.data as { edit_value?: unknown } | undefined)?.edit_value
-                                        : undefined;
-                                if (current === pasted) newVal = { location: index, value: cellData };
-                            }
-                            if (newVal !== undefined) {
-                                const target = cellData.clipboardData;
-                                // A matched cut writes the cells recorded at cut
-                                // time, so their literal mark is already verified;
-                                // the move itself is told by `movedFrom`.
-                                const copiedFrom = cutSources === undefined
-                                    ? verifiedCopyOrigin(
-                                        dataItem,
-                                        target?.source ?? destinationSource,
-                                        expectedOperation,
-                                    )
-                                    : dataItem.copyMark?.literal !== undefined
-                                        ? { literal: dataItem.copyMark.literal }
-                                        : undefined;
-                                editList.push({
-                                    ...newVal,
-                                    ...(copiedFrom === undefined ? {} : { copiedFrom }),
-                                    ...(target?.rowIdentity === undefined ? {} : {
-                                        targetRowIdentity: target.rowIdentity,
-                                        targetSourceColumn: target.location[0],
-                                    }),
-                                    ...(cutSources === undefined ? {} : {
-                                        movedFrom: dataItem.clipboardData!.location,
-                                        ...(dataItem.clipboardData!.rowIdentity === undefined ? {} : {
-                                            movedFromRowIdentity:
-                                                dataItem.clipboardData!.rowIdentity,
+                            for (const [col, dataItem] of dataRow.entries()) {
+                                const index = [col + targetCol, row + targetRow] as const;
+                                const [writeCol, writeRow] = index;
+                                if (writeCol >= mangledCols.length || writeRow >= rowsRef.current) {
+                                    if (cutSources !== undefined) cutPasteComplete = false;
+                                    continue;
+                                }
+                                // Fork addition: covered merge cells are not
+                                // editable — only the value landing on the
+                                // anchor position writes into a merge.
+                                if (mergedCells?.isCovered(writeCol, writeRow) === true) {
+                                    if (cutSources !== undefined) cutPasteComplete = false;
+                                    continue;
+                                }
+                                const cellData = getMangledCellContentRef.current(index);
+                                const rawValue = resolveCopyBufferValue(
+                                    dataItem,
+                                    cellData.clipboardData,
+                                    expectedOperation,
+                                );
+                                let newVal = pasteToCell(cellData, index, rawValue, dataItem.formatted);
+                                // Fork addition: renderers report pasting a cell's own
+                                // text as no change, but a cut still moves onto it — onto
+                                // itself, or onto a cell that happens to read the same.
+                                if (
+                                    newVal === undefined
+                                    && cutSources !== undefined
+                                    && !isInnerOnlyCell(cellData)
+                                    && isReadWriteCell(cellData)
+                                    && cellData.readonly !== true
+                                    && getCellRenderer(cellData) !== undefined
+                                ) {
+                                    const pasted = typeof rawValue === "object"
+                                        ? rawValue?.join("\n") ?? ""
+                                        : rawValue?.toString() ?? "";
+                                    const current = cellData.kind === GridCellKind.Text
+                                        ? cellData.data
+                                        : cellData.kind === GridCellKind.Custom
+                                            ? (cellData.data as { edit_value?: unknown } | undefined)?.edit_value
+                                            : undefined;
+                                    if (current === pasted) newVal = { location: index, value: cellData };
+                                }
+                                if (newVal !== undefined) {
+                                    const target = cellData.clipboardData;
+                                    // A matched cut writes the cells recorded at cut
+                                    // time, so their literal mark is already verified;
+                                    // the move itself is told by `movedFrom`.
+                                    const copiedFrom = cutSources === undefined
+                                        ? verifiedCopyOrigin(
+                                            dataItem,
+                                            target?.source ?? destinationSource,
+                                            expectedOperation,
+                                        )
+                                        : dataItem.copyMark?.literal !== undefined
+                                            ? { literal: dataItem.copyMark.literal }
+                                            : undefined;
+                                    editList.push({
+                                        ...newVal,
+                                        ...(copiedFrom === undefined ? {} : { copiedFrom }),
+                                        ...(target?.rowIdentity === undefined ? {} : {
+                                            targetRowIdentity: target.rowIdentity,
+                                            targetSourceColumn: target.location[0],
                                         }),
-                                    }),
-                                });
-                            } else if (cutSources !== undefined) {
-                                cutPasteComplete = false;
+                                        ...(cutSources === undefined ? {} : {
+                                            movedFrom: dataItem.clipboardData!.location,
+                                            ...(dataItem.clipboardData!.rowIdentity === undefined ? {} : {
+                                                movedFromRowIdentity:
+                                                    dataItem.clipboardData!.rowIdentity,
+                                            }),
+                                        }),
+                                    });
+                                } else if (cutSources !== undefined) {
+                                    cutPasteComplete = false;
+                                }
                             }
                         }
+                        // eslint-disable-next-line no-constant-condition
+                    } while (false);
+
+                    if (cutSources !== undefined && !cutPasteComplete) {
+                        rowAdmission?.rollback();
+                        onClipboardPasteError?.(
+                            "The cut range cannot be moved to every destination cell. No cells were changed."
+                        );
+                        return;
                     }
-                    // eslint-disable-next-line no-constant-condition
-                } while (false);
 
-                if (cutSources !== undefined && !cutPasteComplete) {
-                    rowAdmission?.rollback();
-                    onClipboardPasteError?.(
-                        "The cut range cannot be moved to every destination cell. No cells were changed."
-                    );
-                    return;
-                }
-
-                // A cut is one move gesture. Clear only source cells not covered
-                // by a destination write, and emit the deletions with the paste
-                // so history records one action. Metadata from another sheet or
-                // projection remains a paste and cannot clear this grid.
-                if (cutSources !== undefined && editList.length > 0) {
-                    const identityKey = (
-                        identity: NonNullable<EditListItem["targetRowIdentity"]>,
-                        sourceColumn: number,
-                    ) => identity.kind === "source"
-                        ? `source:${identity.sourceRow}:${sourceColumn}`
-                        : `pending:${identity.pendingRowId}:${sourceColumn}`;
-                    const destinations = new Set(editList.flatMap((item) =>
-                        item.targetRowIdentity === undefined
-                            || item.targetSourceColumn === undefined
-                            ? []
-                            : [identityKey(item.targetRowIdentity, item.targetSourceColumn)]));
-                    const seen = new Set<string>();
-                    const deletions: EditListItem[] = [];
-                    for (const source of cutSources) {
-                        // A covered merge cell is storage-less. Clearing it as
-                        // well as the anchor would manufacture a second edit for
-                        // one logical source value.
-                        if (mergedCells?.isCovered(
-                            source.gridLocation[0] + rowMarkerOffset,
-                            source.gridLocation[1]
-                        ) === true) continue;
-                        const key = identityKey(source.rowIdentity, source.sourceColumn);
-                        if (destinations.has(key) || seen.has(key)) continue;
-                        seen.add(key);
-                        deletions.push({
-                            location: [
+                    // A cut is one move gesture. Clear only source cells not covered
+                    // by a destination write, and emit the deletions with the paste
+                    // so history records one action. Metadata from another sheet or
+                    // projection remains a paste and cannot clear this grid.
+                    if (cutSources !== undefined && editList.length > 0) {
+                        const identityKey = (
+                            identity: NonNullable<EditListItem["targetRowIdentity"]>,
+                            sourceColumn: number,
+                        ) => identity.kind === "source"
+                            ? `source:${identity.sourceRow}:${sourceColumn}`
+                            : `pending:${identity.pendingRowId}:${sourceColumn}`;
+                        const destinations = new Set(editList.flatMap((item) =>
+                            item.targetRowIdentity === undefined
+                                || item.targetSourceColumn === undefined
+                                ? []
+                                : [identityKey(item.targetRowIdentity, item.targetSourceColumn)]));
+                        const seen = new Set<string>();
+                        const deletions: EditListItem[] = [];
+                        for (const source of cutSources) {
+                            // A covered merge cell is storage-less. Clearing it as
+                            // well as the anchor would manufacture a second edit for
+                            // one logical source value.
+                            if (mergedCells?.isCovered(
                                 source.gridLocation[0] + rowMarkerOffset,
-                                source.gridLocation[1],
-                            ],
-                            targetRowIdentity: source.rowIdentity,
-                            targetSourceColumn: source.sourceColumn,
-                            value: {
-                                kind: GridCellKind.Text,
-                                data: "",
-                                displayData: "",
-                                allowOverlay: true,
-                            },
-                        });
+                                source.gridLocation[1]
+                            ) === true) continue;
+                            const key = identityKey(source.rowIdentity, source.sourceColumn);
+                            if (destinations.has(key) || seen.has(key)) continue;
+                            seen.add(key);
+                            deletions.push({
+                                location: [
+                                    source.gridLocation[0] + rowMarkerOffset,
+                                    source.gridLocation[1],
+                                ],
+                                targetRowIdentity: source.rowIdentity,
+                                targetSourceColumn: source.sourceColumn,
+                                value: {
+                                    kind: GridCellKind.Text,
+                                    data: "",
+                                    displayData: "",
+                                    allowOverlay: true,
+                                },
+                            });
+                        }
+                        // Fork addition: joined without spreading into a call, which
+                        // overflows the stack for a cut of some 100,000 cells.
+                        editList = deletions.concat(editList);
                     }
-                    editList.unshift(...deletions);
-                }
 
-                const result = mangledOnCellsEditedRef.current(editList, "paste");
+                    result = mangledOnCellsEditedRef.current(editList, "paste", destination?.id);
+                } catch (error) {
+                    rowAdmission?.rollback();
+                    onClipboardPasteError?.("The paste could not be applied, so nothing was changed.");
+                    throw error;
+                }
                 // Fork addition: stopped by the host, which said why.
                 if (result === "stopped") {
                     rowAdmission?.rollback();
@@ -4225,7 +4363,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
             keybindings.paste,
             mangledCols.length,
             mangledRows,
-            onPaste,
             onPasteRowsNeeded,
             pasteTopologyKey,
             clipboardSource,
@@ -4243,13 +4380,17 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
     const pasteExecutionRef = React.useRef({
         perform: performPasteInternal,
         topologyKey: pasteTopologyKey,
+        target: pasteTargetOf(gridSelection, rowMarkerOffset),
+        rowMarkerOffset,
     });
     React.useLayoutEffect(() => {
         pasteExecutionRef.current = {
             perform: performPasteInternal,
             topologyKey: pasteTopologyKey,
+            target: pasteTargetOf(gridSelection, rowMarkerOffset),
+            rowMarkerOffset,
         };
-    }, [performPasteInternal, pasteTopologyKey]);
+    }, [gridSelection, performPasteInternal, pasteTopologyKey, rowMarkerOffset]);
 
     // A paste can cross asynchronous clipboard reads and host-backed row
     // admission. Serialize the whole gesture so the next paste samples the
@@ -4266,10 +4407,24 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         const pasted = new Promise<void>(resolve => {
             settlePasted = resolve;
         });
+        // Fork addition: where it lands, taken now, as the clipboard is.
+        const gesture = pasteExecutionRef.current;
+        const destination: PasteDestination = {
+            target: gesture.target,
+            topologyKey: gesture.topologyKey,
+            mount: pasteMountRef.current,
+            id: {},
+        };
         const admission =
             scrollRef.current?.contains(document.activeElement) === true ||
             canvasRef.current?.contains(document.activeElement) === true
-                ? onPasteAdmissionRef.current?.(pasted)
+                ? onPasteAdmissionRef.current?.(
+                    pasted,
+                    destination.target === undefined
+                        ? undefined
+                        : [destination.target[0] - gesture.rowMarkerOffset, destination.target[1]],
+                    destination.id,
+                )
                 : undefined;
         let captured: CapturedPaste | undefined;
         if (e?.clipboardData !== null && e?.clipboardData !== undefined) {
@@ -4297,7 +4452,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 // Refused: the grid did not become editable, so there is nothing to paste into.
                 if (granted === false) return;
                 const execution = pasteExecutionRef.current;
-                return execution.perform(e, captured, execution.topologyKey);
+                return execution.perform(e, captured, execution.topologyKey, destination);
             });
         void queued.then(settlePasted, settlePasted);
         pasteTailRef.current = queued;

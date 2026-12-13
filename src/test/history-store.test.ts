@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { WorksheetTarget } from '../types';
 import {
     absent_overlay,
@@ -81,6 +81,40 @@ describe('create_history_store', () => {
 
         staged.notify();
         expect(notifications).toBe(1);
+    });
+
+    it('tells every subscriber of a change though one throws, and reports what it threw', async () => {
+        const store = create_history_store();
+        const failure = new Error('subscriber failed');
+        const told: string[] = [];
+        store.subscribe(() => { told.push('first'); });
+        store.subscribe(() => {
+            told.push('throws');
+            throw failure;
+        });
+        // The Undo menu, say, subscribed after the one that throws.
+        store.subscribe(() => { told.push(`menu:${store.snapshot().undoStack.length}`); });
+        const reported: unknown[] = [];
+        const real_queue = globalThis.queueMicrotask;
+        const queue = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation((callback) => {
+            real_queue(() => {
+                try {
+                    callback();
+                } catch (error) {
+                    reported.push(error);
+                }
+            });
+        });
+        try {
+            const staged = store.stage_record(typed('Typing'));
+            staged.commit();
+            expect(() => staged.notify()).not.toThrow();
+            await vi.waitUntil(() => reported.length > 0);
+        } finally {
+            queue.mockRestore();
+        }
+        expect(told).toEqual(['first', 'throws', 'menu:1']);
+        expect(reported).toEqual([failure]);
     });
 
     it('reports an action that moved nothing as empty and publishes nothing', () => {
@@ -404,6 +438,24 @@ describe('commit_staged_transaction', () => {
             notify: () => { order.push(`notify:${name}`); },
         });
         commit_staged_transaction([participant('edits'), participant('history')]);
+        expect(order).toEqual([
+            'commit:edits', 'commit:history', 'notify:edits', 'notify:history',
+        ]);
+    });
+
+    it('notifies every store though an earlier one throws, then rethrows that error', () => {
+        const order: string[] = [];
+        const failure = new Error('edits listener failed');
+        const participant = (name: string, throws = false): StagedMutation => ({
+            valid: () => true,
+            commit: () => { order.push(`commit:${name}`); return true; },
+            notify: () => {
+                order.push(`notify:${name}`);
+                if (throws) throw failure;
+            },
+        });
+        expect(() => commit_staged_transaction([participant('edits', true), participant('history')]))
+            .toThrow(failure);
         expect(order).toEqual([
             'commit:edits', 'commit:history', 'notify:edits', 'notify:history',
         ]);
