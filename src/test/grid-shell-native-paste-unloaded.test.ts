@@ -2115,3 +2115,40 @@ it('stops a queued paste reaching into a row added by something other than a pas
     expect(view.store.snapshot().size).toBe(0);
     expect([48, 49, 50].map((row) => view.text(1, row))).toEqual(['old48', 'old49', '']);
 });
+
+it('stops, whole, a paste whose destination column was deleted while it waited for the rows it appends', async () => {
+    const view = await mount({
+        rows: 50,
+        columns: 3,
+        hold_append: true,
+        extra_props: {
+            transform_sections: true,
+            structural_support: {
+                rows: { supported: true },
+                columns: { supported: true },
+                basis: { kind: 'delimited', byteLength: 10, digest: 'digest', sourceRowCount: 50, sourceColumnCount: 3 },
+            },
+        } as unknown as Partial<GridShellProps>,
+    });
+    await view.take('copy', 2, 2);
+    const finish = await view.start_paste(49, true, 0);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    await act(async () => {
+        (ctx.props!.onHeaderContextMenu as unknown as (column: number, event: Record<string, unknown>) => void)(1, {
+            preventDefault: vi.fn(),
+            bounds: { x: 140, y: 0, width: 100, height: 36 },
+            localEventX: 10,
+            localEventY: 10,
+        });
+    });
+    await act(async () => fireEvent.click(view.ui.getByRole('menuitem', { name: 'Delete column' })));
+    expect(view.pending.snapshot().columnLayout?.removedSourceColumns).toEqual([1]);
+    view.release_append();
+    await finish();
+    expect({
+        values: [view.text(0, 49), view.text(1, 49)],
+        edits: view.store.snapshot().size,
+        appended: view.pending.snapshot().appendedRows.length,
+        warnings: ctx.warnings,
+    }).toEqual({ values: ['v49', 'v49'], edits: 0, appended: 0, warnings: [NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE] });
+});
