@@ -6423,6 +6423,28 @@ describe('GridShell pending-edit Diff painting', () => {
         expect(document.activeElement).not.toBe(container!.querySelector('.data-editor-stub'));
     });
 
+    it('reveals no loaded row once the host answered rows unavailable, and says why', async () => {
+        const editing_ref = React.createRef<EditingHandle | null>();
+        await render_grid(props({
+            editing_ref,
+            sheet_meta: { ...props().sheet_meta, rowCount: 3, sourceRowCount: 3 },
+        }));
+        const warnings = () => grid_mock.post_message.mock.calls.filter(([message]) =>
+            (message as { type?: string }).type === 'showWarning');
+        // Loaded: revealed without loading anything.
+        await expect(editing_ref.current!.reveal_source_cell(1, 0)).resolves.toBe(true);
+        expect(grid_mock.ensure_rows_loaded).not.toHaveBeenCalled();
+        expect(grid_mock.scroll_to).toHaveBeenCalledWith(0, 1);
+        grid_mock.scroll_to.mockClear();
+        grid_mock.rows_unavailable = true;
+        await expect(editing_ref.current!.reveal_source_cell(2, 0)).resolves.toBe(false);
+        expect(grid_mock.scroll_to).not.toHaveBeenCalled();
+        expect(warnings()).toEqual([[{
+            type: 'showWarning',
+            message: expect.stringMatching(/^The file changed on disk/u),
+        }]]);
+    });
+
     it('loads and reveals a nonresident source row in an identity view', async () => {
         const editing_ref = React.createRef<EditingHandle | null>();
         grid_mock.ensure_rows_loaded.mockImplementation(async (start = 0, end = start) => {

@@ -5712,6 +5712,9 @@ export function GridShell({
         if (is_current?.() === false) return false;
         const column = typeof display_column === 'function' ? display_column() : display_column;
         if (column === undefined) return false;
+        // A row already loaded skips the load above, which says when the
+        // file changed on disk: its row is outdated too, so stop as Go to does.
+        if (report_rows_unavailable()) return false;
         select_active_display_cell([column, display_row]);
         if (restore_focus) focus_grid();
         return true;
@@ -5720,6 +5723,7 @@ export function GridShell({
         ensure_rows_loaded,
         focus_grid,
         pending_projection,
+        report_rows_unavailable,
         select_active_display_cell,
         unloaded_display_row_for_source,
     ]);

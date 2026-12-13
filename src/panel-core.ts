@@ -1427,6 +1427,14 @@ export class ViewerPanelCore {
                     this.column_analysis_cache,
                     this.changed_grid_rows(sheet_index, state),
                 );
+                // Still this preparation's source before asking it anything:
+                // a source adopted meanwhile is not this one's to report.
+                if (
+                    this.disposed
+                    || this.source_epoch !== source_epoch
+                    || this.receiver_epoch !== receiver_epoch
+                    || is_cancelled()
+                ) return undefined;
                 // A kept column analysis, or a read elsewhere since, may predate a file change.
                 this.assert_source_readable();
             } catch (error) {
@@ -1451,12 +1459,6 @@ export class ViewerPanelCore {
                 }
                 throw error;
             }
-            if (
-                this.disposed
-                || this.source_epoch !== source_epoch
-                || this.receiver_epoch !== receiver_epoch
-                || is_cancelled()
-            ) return undefined;
             changes.push({
                 sheetIndex: sheet_index,
                 state: clone_transform(state),

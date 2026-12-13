@@ -208,6 +208,26 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
         }
     });
 
+    it('drops a reconciliation whose source was replaced, without blaming the new source', async () => {
+        const { file, core, changed, sort, dispose } = await setup();
+        const other = path.join(path.dirname(file), `other.${ext}`);
+        fs.writeFileSync(other, write(300_000));
+        const next = await open(other);
+        try {
+            expect(await sort('desc')).toBe('transformInstalled');
+            // Back to no rules: computed at once, then awaited.
+            const reconciling = core.reconcile_transforms([undefined], () => false);
+            // Before it resumes, the core adopts a source whose file changed after it opened.
+            overwrite_in_place(other, write(400_000));
+            expect(core.adopt_source(next).type).not.toBe('refused');
+            await expect(reconciling).resolves.toBe(false);
+            expect(changed).not.toHaveBeenCalled();
+        } finally {
+            dispose();
+            next.close();
+        }
+    });
+
     it('commits no prepared reconciliation once the file changed', async () => {
         const { file, source, core, changed, dispose } = await setup();
         try {
