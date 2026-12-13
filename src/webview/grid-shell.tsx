@@ -12054,6 +12054,8 @@ export function GridShell({
         // resident before edits are overlaid: one known dirty cell must not make an
         // otherwise-unloaded row look complete or suppress the nonresident warning.
         const dirty = store.snapshot();
+        const value_entry = (entry: DirtyEntry | undefined) =>
+            entry !== undefined && dirty_entry_value_dimension_present(entry) ? entry : undefined;
         const live = read_live_edit();
         // Pending Columns copy through virtual indexes past the source width
         // (`copy_column_index`); each row reads them by its identity key.
@@ -12140,7 +12142,9 @@ export function GridShell({
             for (const source_column of selection.source_columns) {
                 if (source_column >= sheet_meta.columnCount) continue;
                 const key = cell_key(source_row, source_column);
-                const entry = dirty.get(key);
+                // A link-only entry leaves the cell's value to the file, as
+                // the grid shows it: its text is the base it was taken from.
+                const entry = value_entry(dirty.get(key));
                 // A pending formula copies as it renders for the current layouts.
                 const displayed_value = live?.kind === 'source' && live.key === key
                     ? live.value
@@ -12196,7 +12200,7 @@ export function GridShell({
             if (source_row === undefined || column >= sheet_meta.columnCount) return 0;
             const key = cell_key(source_row, column);
             if (live?.kind === 'source' && live.key === key) return 0;
-            return kind(copied_literal(row_cells?.[column], dirty.get(key)));
+            return kind(copied_literal(row_cells?.[column], value_entry(dirty.get(key))));
         };
         // A shortened name is not the column's name: copy the cells alone.
         const header_left_out = include_header && sheet_meta.columnNamesShortened === true;

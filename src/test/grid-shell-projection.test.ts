@@ -6604,6 +6604,88 @@ describe('GridShell link-only edits', () => {
         expect(data.lines.flat().map((part) => part.text).join('')).toBe('1,234.50');
     });
 
+    it('guarded Copy reads the reloaded value of a fully loaded cell with a pending link only', async () => {
+        // A link added to a blank cell leaves its value untouched. Another
+        // program then fills the cell and the row reloads: Copy takes the
+        // file's value, as the grid shows it, not the link entry's old blank.
+        const write = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true, value: { writeText: write },
+        });
+        grid_mock.get_row.mockReturnValue([
+            { raw: 'added externally', formatted: 'added externally', bold: false, italic: false },
+            null,
+            null,
+        ]);
+        const store = create_edit_session_store({ session_id: 'copy-reload' }, {
+            '0:0': {
+                value: '', base: '', link: { kind: 'internal', location: 'Sheet1!A2' }, baseLink: null,
+            },
+        });
+        await render_grid(props({
+            editing_session_held: true,
+            csv_editable: true,
+            edit_syntax: 'markdown',
+            edit_session_id: 'copy-reload',
+            edit_session: store,
+        }));
+        expect(store.get('0:0')?.observedBase).toMatchObject({ value: 'added externally' });
+        const native_read = grid_mock.props!.getCellContent as (cell: [number, number]) => unknown;
+        expect(native_read([0, 0])).toMatchObject({ copyData: 'added externally' });
+        const select = grid_mock.props!.onGridSelectionChange as (selection: unknown) => void;
+        await act(async () => select({
+            columns: compact([]),
+            rows: compact([]),
+            current: { cell: [0, 0], range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] },
+        }));
+        const key_down = grid_mock.props!.onKeyDown as (args: Record<string, unknown>) => void;
+        await act(async () => key_down({
+            key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false,
+            rawEvent: { code: 'KeyC', target: document.createElement('canvas') },
+            cancel: vi.fn(), preventDefault: vi.fn(),
+        }));
+        expect(grid_mock.post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+        expect(write).toHaveBeenCalledWith('added externally');
+    });
+
+    it('guarded Copy of a formatted number with a pending link only copies what the grid shows', async () => {
+        const write = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true, value: { writeText: write },
+        });
+        grid_mock.get_row.mockImplementation(() => [
+            { raw: '1234.5', formatted: '1,234.50', bold: false, italic: false },
+            null,
+            null,
+        ] as any);
+        await render_grid(props({
+            show_formatting: true,
+            editing_session_held: true,
+            csv_editable: true,
+            initial_edits: {
+                '0:0': {
+                    value: '1234.5',
+                    base: '1234.5',
+                    link: { kind: 'external', target: 'https://a.test/' },
+                    baseLink: null,
+                },
+            },
+        }));
+        const select = grid_mock.props!.onGridSelectionChange as (selection: unknown) => void;
+        await act(async () => select({
+            columns: compact([]),
+            rows: compact([]),
+            current: { cell: [0, 0], range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] },
+        }));
+        const key_down = grid_mock.props!.onKeyDown as (args: Record<string, unknown>) => void;
+        await act(async () => key_down({
+            key: 'c', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false,
+            rawEvent: { code: 'KeyC', target: document.createElement('canvas') },
+            cancel: vi.fn(), preventDefault: vi.fn(),
+        }));
+        expect(write).toHaveBeenCalledWith('1,234.50');
+    });
+
     it('formats a dirty numeric value immediately and keeps its edit data raw', async () => {
         const loaded = {
             raw: '1234.5',
