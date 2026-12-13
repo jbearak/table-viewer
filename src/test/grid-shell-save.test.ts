@@ -695,7 +695,7 @@ describe('GridShell CSV save', () => {
         // The window is one host round trip. The ack reopens editing.
         await rerender_highlight_in_flight(false);
         expect(grid_mock.props!.getCellContent!([0, 0]).allowOverlay).toBe(true);
-        expect(grid_mock.props!.onPaste).toBe(true);
+        expect(grid_mock.props!.onPaste).toBeTypeOf('function');
         await edit_cell('after ack');
         expect(Object.fromEntries(store.snapshot())).toHaveProperty('0:0');
     });

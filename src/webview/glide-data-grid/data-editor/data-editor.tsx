@@ -75,6 +75,7 @@ import {
     withoutCopyProvenance,
     type ClipboardAction,
     type CopyBuffer,
+    type CutSourceCell,
     type CutSourceIdentity,
 } from "./copy-paste.js";
 import { useRemAdjuster } from "./use-rem-adjuster.js";
@@ -276,12 +277,15 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * and cannot recover it afterwards: paste and fill both cross asynchronous
      * clipboard and cell-loading work, so a marker set before the operation
      * could be overwritten by a second one before this callback arrived.
+     *
+     * Fork addition: `"stopped"` refuses like `"refused"`, but the host has
+     * already said why, so a paste rolls back without its own message.
      * @group Editing
      */
     readonly onCellsEdited?: (
         newValues: readonly EditListItem[],
         source: CellEditSource
-    ) => boolean | "refused" | void;
+    ) => boolean | "refused" | "stopped" | void;
     /** Emitted whenever a row append operation is requested. Append location can be set in callback.
      * @group Editing
      */
@@ -718,9 +722,16 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      *
      * The grid will not attempt to add additional rows if more data is pasted then can fit. In that case it is
      * advisable to simply return false from onPaste and handle the paste manually.
+     *
+     * Fork addition: a paste that moves a matched cut also receives the cut's
+     * source cells, so the host can refuse the move before anything changes.
      * @group Editing
      */
-    readonly onPaste?: ((target: Item, values: readonly (readonly string[])[]) => boolean) | boolean;
+    readonly onPaste?: ((
+        target: Item,
+        values: readonly (readonly string[])[],
+        cutSources?: readonly CutSourceCell[],
+    ) => boolean) | boolean;
     /** Admit enough rows for one rectangular paste before any destination cell changes. */
     readonly onPasteRowsNeeded?: (
         count: number,
@@ -1434,12 +1445,12 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                       }));
             const r = onCellsEdited?.(mangledItems, source);
 
-            if (r !== "refused") {
+            if (r !== "refused" && r !== "stopped") {
                 pendingCutOperationIdRef.current = undefined;
                 pendingCutCellsRef.current = undefined;
             }
 
-            if (r !== true && r !== "refused") {
+            if (r !== true && r !== "refused" && r !== "stopped") {
                 for (const i of mangledItems) onCellEdited?.(i.location, i.value);
             }
 
@@ -3301,7 +3312,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     [{ location: overlay.cell, value: newValue }],
                     "edit"
                 );
-                if (result === "refused") return false;
+                if (result === "refused" || result === "stopped") return false;
                 window.requestAnimationFrame(() => {
                     gridRef.current?.damage([
                         {
@@ -4010,7 +4021,9 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                         (typeof onPaste === "function" &&
                             onPaste?.(
                                 [target[0] - rowMarkerOffset, target[1]],
-                                data.map(r => r.map(cb => cb.rawValue?.toString() ?? ""))
+                                data.map(r => r.map(cb => cb.rawValue?.toString() ?? "")),
+                                // Fork addition: the matched cut's source cells.
+                                cutSources,
                             ) !== true)
                     ) {
                         return;
@@ -4183,6 +4196,11 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
 
                 const result = mangledOnCellsEditedRef.current(editList, "paste");
+                // Fork addition: stopped by the host, which said why.
+                if (result === "stopped") {
+                    rowAdmission?.rollback();
+                    return;
+                }
                 if (result === "refused") {
                     rowAdmission?.rollback();
                     onClipboardPasteError?.(

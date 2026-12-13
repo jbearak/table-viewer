@@ -11229,9 +11229,10 @@ describe('GridShell history capture', () => {
     it('offers paste only while cells are editable and never offers the fill handle', async () => {
         const history = create_history_store();
         await render_grid(capture_props(history));
-        // A bare `true`, not a vetting callback: every refusal paste needs is
-        // already made per cell (see the prop's comment in grid-shell).
-        expect(grid_mock.props!.onPaste).toBe(true);
+        // A vetting callback even without appends: the per-cell refusals
+        // cannot tell a paste that a destination row is not loaded yet, so the
+        // whole rectangle is vetted first (see `loaded_paste_rows`).
+        expect(grid_mock.props!.onPaste).toBeTypeOf('function');
         expect(grid_mock.props!.fillHandle).toBe(false);
 
         await render_grid(capture_props(history, { editing_session_held: false }));
