@@ -69,8 +69,9 @@ export interface HistoryValue {
     readonly runs?: RichText;
     /**
      * How a save stored this content, when a receipt said so: the `baseKind`
-     * a replayed entry carries. Not part of {@link history_values_equal}:
-     * it qualifies what the file held, not what the user saw or did.
+     * a replayed entry carries. On a pending value, how Save will store it
+     * (`valueKind`). Not part of {@link history_values_equal}: it qualifies
+     * what the file holds, not what the user saw.
      */
     readonly kind?: StoredCellKind;
 }
@@ -302,7 +303,7 @@ export function overlay_state_from_dirty_entry(
     entry: HistoryDirtyEntry,
     value_intent: ValueDimensionIntent = 'infer',
 ): PresentCellOverlayState {
-    const value = history_value(entry.value, entry.valueRuns);
+    const value = history_value_with_kind(history_value(entry.value, entry.valueRuns), entry.valueKind);
     const base = history_value_with_kind(
         history_value(entry.base, entry.baseRuns, entry.baseFormula),
         entry.baseKind,
@@ -373,6 +374,7 @@ export function dirty_entry_from_overlay_state(
         state.value.kind === 'present' ? {
             baseFormula: base.formula,
             baseKind: base.kind,
+            valueKind: value.kind === 't' ? 't' : undefined,
             writeValue: state.value.writeValue,
             retainValue: state.value.retainValue,
             formattingKnown: state.value.formattingKnown,
@@ -415,6 +417,7 @@ function value_dimensions_equal(
         && JSON.stringify(left.formulaAnchors ?? null)
             === JSON.stringify(right.formulaAnchors ?? null)
         && history_values_equal(left.value, right.value)
+        && left.value.kind === right.value.kind
         && history_values_equal(left.base, right.base);
 }
 
@@ -639,6 +642,7 @@ function value_metadata_moved(before: CellOverlayState, after: CellOverlayState)
         || left.writeValue !== right.writeValue
         || left.retainValue !== right.retainValue
         || left.formattingKnown !== right.formattingKnown
+        || left.value.kind !== right.value.kind
         || !move_provenance_equal(left.movedFrom, right.movedFrom)
         || left.valueEditOrder !== right.valueEditOrder
         || JSON.stringify(left.formulaReferenceBases ?? [])

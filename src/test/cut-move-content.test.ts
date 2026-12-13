@@ -1,7 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { cut_move_origin, without_move_content, type DirtyEntry } from '../webview/use-editing';
 import { rich_text_from_plain } from '../cell-content';
-import { move_provenance_equal, sanitized_wire_dirty_entry } from '../types';
+import {
+    dirty_entries_equal,
+    is_strict_wire_dirty_entry,
+    move_provenance_equal,
+    sanitized_wire_dirty_entry,
+} from '../types';
+import {
+    dirty_entry_from_overlay_state,
+    overlay_state_from_dirty_entry,
+    overlay_states_equal,
+} from '../webview/history-cell-state-model';
+import {
+    cell_overlay_state_from_wire,
+    wire_overlay_from_cell_overlay_state,
+} from '../webview/history-replay-wire-model';
+import { entry_from_wire_overlay } from '../history-replay-durable-model';
+import { history_replay_proposal_digest, sanitized_wire_cell_overlay_state } from '../history-replay-protocol';
+import { copied_literal } from '../webview/grid-copy-model';
 import { own_pending_row_cells } from '../pending-changes';
 import type { EditableSourceCell } from '../cell-edit-model';
 import { build_source_from_buffer } from '../data-source/from-buffer';
@@ -96,5 +113,38 @@ describe('movedFrom.content persistence', () => {
         expect(sanitized_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: cleared })?.movedFrom).toEqual(cleared);
         expect(own_pending_row_cells({ 0: { value: 'a', movedFrom: cleared } })[0].movedFrom).toEqual(cleared);
         expect(move_provenance_equal(cleared, { row: 1, col: 1, order: 3 })).toBe(false);
+    });
+});
+
+describe('a pasted string\'s text kind (valueKind)', () => {
+    const kept = { value: '1e3', base: '', formattingKnown: true as const, valueKind: 't' as const };
+    const typed = { value: '1e3', base: '', formattingKnown: true as const };
+
+    it('survives the wire and draft validators and counts in equality', () => {
+        expect(is_strict_wire_dirty_entry(kept)).toBe(true);
+        expect(is_strict_wire_dirty_entry({ ...kept, valueKind: 'n' })).toBe(false);
+        expect(sanitized_wire_dirty_entry(kept)?.valueKind).toBe('t');
+        expect(sanitized_wire_dirty_entry({ ...kept, valueKind: 'n' })?.valueKind).toBeUndefined();
+        expect(dirty_entries_equal(kept, typed)).toBe(false);
+    });
+
+    it('survives history, the replay wire and durable history, and counts in their equality', () => {
+        const overlay = overlay_state_from_dirty_entry(kept);
+        expect(dirty_entry_from_overlay_state(overlay).valueKind).toBe('t');
+        expect(overlay_states_equal(overlay, overlay_state_from_dirty_entry(typed))).toBe(false);
+        const wire = sanitized_wire_cell_overlay_state(
+            JSON.parse(JSON.stringify(wire_overlay_from_cell_overlay_state(overlay))),
+        )!;
+        expect(dirty_entry_from_overlay_state(cell_overlay_state_from_wire(wire) as never).valueKind).toBe('t');
+        expect(entry_from_wire_overlay(wire)).toMatchObject({ kind: 'entry', entry: { valueKind: 't' } });
+        const digest = (entry: typeof typed) => history_replay_proposal_digest({
+            cells: [{ ordinal: 0, entry }], highlights: [],
+        } as never);
+        expect(digest(kept)).not.toBe(digest(typed));
+    });
+
+    it('marks a copy of the pasted string a string', () => {
+        expect(copied_literal(undefined, kept)).toBe('string');
+        expect(copied_literal(undefined, typed)).toBe(true);
     });
 });

@@ -145,9 +145,8 @@ export function parse_cell_edit(input: string, syntax: EditSyntax, intent?: Equa
  * `xlsx_edit_writes_formula`), so a copied string `=1+1` stays a string.
  */
 export function literal_cell_edit(text: string, syntax: EditSyntax): ParsedCellEdit {
-    // Number-looking text from a string cell (` 123 `, `00123`) is not yet
-    // kept a string: unstyled runs reduce to the value at save, which the
-    // writer classifies. That needs a save-side marker (`force_text`).
+    // Number-looking text from a string cell (` 123 `, `1e3`) is kept a
+    // string by the entry's `valueKind`, which Save writes as `force_text`.
     return syntax === 'markdown' && is_xlsx_formula_text(text)
         ? { text, rich: rich_text_from_plain(text) }
         : { text };

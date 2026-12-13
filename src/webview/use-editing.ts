@@ -185,7 +185,11 @@ export interface CellValueEdit {
     readonly source_row: number;
     readonly source_col: number;
     readonly value: string;
-    /** `value` is literal text, not editor markup (the app's own copy of a plain cell). */
+    /**
+     * `value` is literal text, not editor markup (the app's own copy of a
+     * plain cell); `'string'` when that cell held a string, which Save then
+     * keeps a string (`valueKind`) when it is a cut.
+     */
     readonly literal?: true | 'string';
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
@@ -527,6 +531,9 @@ function plan_value_write(
             link_dimension?.link, link_dimension?.baseLink,
             {
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
+                // A cut of a string stays the text it was, not the number or
+                // date it reads as, as Save writes it. Any other write drops it.
+                valueKind: edit.literal === 'string' && edit.movedFrom !== undefined && parsed.text !== '' ? 't' : undefined,
                 baseFormula: original.formula,
                 // The base is the entry's own, so is how the file stored it:
                 // without it Save compares text alone, and another program's

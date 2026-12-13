@@ -1682,6 +1682,51 @@ describe('use_editing — hyperlink capture', () => {
         expect(entries.get('0:1')).toMatchObject({ value: 'site', link: null, baseLink: null });
     });
 
+    it('keeps a cut string\'s text kind through undo and redo, and drops it on a retype', async () => {
+        await render_linked();
+        await act(async () => {
+            hook_result!.commit_edits([
+                { source_row: 0, source_col: 0, value: '', editOrder: 2, cutLink: {} },
+                {
+                    source_row: 0, source_col: 1, value: '1e3', literal: 'string', editOrder: 2,
+                    movedFrom: { source_row: 0, source_col: 0 }, cutLink: { link: null },
+                },
+            ]);
+        });
+        const pasted = link_store!.get('0:1');
+        expect(pasted).toMatchObject({ value: '1e3', base: 'plain', valueKind: 't' });
+        expect(is_strict_wire_dirty_entry(pasted)).toBe(true);
+        const payload = collect_save_payload(link_store!.snapshot());
+        if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+        expect(payload.dirtyEdits['0:1']).toMatchObject({ valueKind: 't' });
+        const action = history!.snapshot().undoStack.at(-1)!.action;
+        const entries = new Map(link_store!.snapshot());
+        const replay = (direction: 'undo' | 'redo') => {
+            const plan = plan_history_replay(action, direction, (_, row, column) => {
+                const entry = entries.get(row + ':' + column);
+                return {
+                    overlay: entry === undefined ? { kind: 'absent' } : overlay_state_from_dirty_entry(entry),
+                    persisted: history_value(column === 0 ? 'site' : 'plain'),
+                    persistedHyperlink: column === 0 ? site : null,
+                };
+            });
+            if (plan.kind !== 'plan') throw new Error('could not ' + direction);
+            for (const { key, entry } of plan.writes) {
+                if (entry === undefined) entries.delete(key);
+                else entries.set(key, entry);
+            }
+        };
+        replay('undo');
+        expect(entries.has('0:1')).toBe(false);
+        replay('redo');
+        expect(entries.get('0:1')).toMatchObject({ value: '1e3', valueKind: 't' });
+
+        // The same text typed over it is typed input again: a change history records.
+        await act(async () => { hook_result!.commit_edit(0, 1, '1e3'); });
+        expect(link_store!.get('0:1')?.valueKind).toBeUndefined();
+        expect(history!.snapshot().undoStack).toHaveLength(2);
+    });
+
     it('records a link attached to an unedited cell without touching its value', async () => {
         await render_linked();
         await act(async () => { hook_result!.commit_hyperlink(0, 1, site); });

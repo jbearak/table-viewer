@@ -2218,6 +2218,14 @@ export interface CsvDirtyEntry {
      */
     readonly fileKindUnknown?: true;
     /**
+     * How `.xlsx` Save stores `value`, when the edit itself says: `t`, text,
+     * for the app's own copy or cut of a cell that held a string, so `1e3`,
+     * ` 123 ` or `2024-03-15` stays the text it was rather than being read as
+     * typed input. Absent leaves `value` to that reading. Only a write of the
+     * value sets it, and any other write of the value drops it.
+     */
+    readonly valueKind?: 't';
+    /**
      * Pending whole-cell hyperlink, when the user changed it: a link to write,
      * or `null` to clear. ABSENT means "no link change" — the value dimension
      * alone is dirty and the save leaves the cell's link untouched. A
@@ -2636,6 +2644,7 @@ export interface DirtyEntryOptions {
     readonly baseFormula?: true;
     readonly baseKind?: StoredCellKind;
     readonly fileKindUnknown?: true;
+    readonly valueKind?: 't';
     readonly observedBase?: CsvObservedFileBase;
     readonly writeValue?: true;
     readonly retainValue?: true;
@@ -2670,6 +2679,7 @@ export function make_dirty_entry(
         ...(options.baseFormula === true ? { baseFormula: true as const } : {}),
         ...(options.baseKind !== undefined ? { baseKind: options.baseKind } : {}),
         ...(options.fileKindUnknown === true ? { fileKindUnknown: true as const } : {}),
+        ...(options.valueKind === 't' ? { valueKind: 't' as const } : {}),
         ...(link !== undefined ? { link } : {}),
         ...(baseLink !== undefined ? { baseLink } : {}),
         ...(options.observedBase !== undefined ? { observedBase: options.observedBase } : {}),
@@ -2714,6 +2724,7 @@ export function copy_dirty_entry(
             baseFormula: merged.baseFormula,
             baseKind: merged.baseKind,
             fileKindUnknown: merged.fileKindUnknown,
+            valueKind: merged.valueKind,
             writeValue: merged.writeValue,
             retainValue: merged.retainValue,
             formattingKnown: merged.formattingKnown,
@@ -2919,6 +2930,7 @@ export function sanitized_dirty_entry(entry: {
     readonly baseFormula?: unknown;
     readonly baseKind?: unknown;
     readonly fileKindUnknown?: unknown;
+    readonly valueKind?: unknown;
     readonly link?: unknown;
     readonly baseLink?: unknown;
     readonly observedBase?: unknown;
@@ -3018,6 +3030,7 @@ export function sanitized_dirty_entry(entry: {
                 && is_xlsx_formula_text(entry.base) ? true : undefined,
             baseKind: is_stored_cell_kind(entry.baseKind) ? entry.baseKind : undefined,
             fileKindUnknown: entry.fileKindUnknown === true ? true : undefined,
+            valueKind: entry.valueKind === 't' ? 't' : undefined,
             writeValue: entry.writeValue === true ? true : undefined,
             retainValue: entry.retainValue === true ? true : undefined,
             formattingKnown: entry.formattingKnown === true ? true : undefined,
@@ -3107,6 +3120,7 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
     )) return false;
     if (value.baseKind !== undefined && !is_stored_cell_kind(value.baseKind)) return false;
     if (value.fileKindUnknown !== undefined && value.fileKindUnknown !== true) return false;
+    if (value.valueKind !== undefined && value.valueKind !== 't') return false;
     if (value.formattingKnown !== undefined && value.formattingKnown !== true) return false;
     if (value.movedFrom !== undefined && !is_valid_move_provenance(value.movedFrom)) return false;
     if (value.valueEditOrder !== undefined && !is_valid_value_edit_order(value.valueEditOrder)) {
@@ -3201,6 +3215,7 @@ export function dirty_entries_equal(
         && left.baseFormula === right.baseFormula
         && left.baseKind === right.baseKind
         && left.fileKindUnknown === right.fileKindUnknown
+        && left.valueKind === right.valueKind
         && optional_runs_equal(left.baseRuns, right.baseRuns)
         && optional_links_equal(left.link, right.link)
         && optional_links_equal(left.baseLink, right.baseLink)
@@ -3838,6 +3853,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'baseFormula',
     'baseKind',
     'fileKindUnknown',
+    'valueKind',
     'link',
     'baseLink',
     'observedBase',

@@ -506,7 +506,8 @@ function cached_dirty_presentation(
         ? format_xlsx_edit_preview(dirty.value, number_format, {
             was_boolean: cell.rawType === 'boolean',
             was_iso_date: cell.xlsxIsoDate,
-            force_text: requires_rich,
+            // A copy or cut of a string shows as the text Save keeps.
+            force_text: requires_rich || dirty.valueKind === 't',
             current_date_serial: cell_date_serial(cell),
         })
         : undefined;

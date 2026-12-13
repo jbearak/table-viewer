@@ -187,6 +187,7 @@ async function render_grid(
     rows: RowWindow['rows'],
     column_count: number,
     stores: { edit_session: EditSessionStore; pending_row_store?: PendingRowStore },
+    show_formatting = false,
 ) {
     grid_mock.rows = rows.map((cells) => [...cells]);
     vi.resetModules();
@@ -212,7 +213,7 @@ async function render_grid(
         sheet_index: 0,
         generation: 1,
         source_generation: 1,
-        show_formatting: false,
+        show_formatting,
         edit_activation_id: 1,
         column_projection: {
             visible_to_source: columns,
@@ -525,13 +526,13 @@ function stored(bytes: Uint8Array, ref: string): { t: string | null; s: string |
 }
 
 /** Open `path`, show its first `rows` rows, and hand back the viewer and store. */
-async function open_moves(path: string, rows: number) {
+async function open_moves(path: string, rows: number, show_formatting = false) {
     const bytes = new Uint8Array(readFileSync(path));
     const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
     const source = await build_source_from_buffer(bytes, 'moves.xlsx');
     const loaded = source.read_rows(0, 0, rows).rows;
     const store = create_edit_session_store({ session_id: SESSION });
-    await render_grid(loaded, 3, { edit_session: store });
+    await render_grid(loaded, 3, { edit_session: store }, show_formatting);
     return { bytes, viewer, store, loaded };
 }
 
@@ -607,4 +608,53 @@ describe('a cut keeps the stored type and value of what it moves', () => {
             expect(reopened[1]?.hyperlink).toBeUndefined();
         },
     );
+});
+
+/** Paste `text` into a cell as the data editor reports a paste: from this app's copy when `literal` is given. */
+async function paste_cell(to: [number, number], text: string, literal?: true | 'string', source: 'paste' | 'edit' = 'paste') {
+    const destination = clipboard_data(...to);
+    await act(async () => {
+        expect(grid_mock.props!.onCellsEdited!([{
+            location: destination.gridLocation,
+            value: { kind: 'text', data: text },
+            ...(literal === undefined ? {} : { copiedFrom: { literal } }),
+            targetRowIdentity: destination.rowIdentity,
+            targetSourceColumn: destination.location[0],
+        }], source)).not.toBe('refused');
+    });
+}
+
+/** What the grid paints for a cell: its display text. */
+function painted(col: number, display_row: number): string | undefined {
+    return (grid_mock.props!.getCellContent!([col, display_row]) as { displayData?: string }).displayData;
+}
+
+describe('a cut string stays the string it was, before Save too', () => {
+    it('shows a cut string as its text before Save, Formatting on', async () => {
+        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17, true);
+        await cut_cell([1, 9], [2, 9], copy_text(loaded, 9, 1));
+        expect(painted(2, 9)).toBe('1e3');
+        await cut_cell([1, 10], [2, 10], copy_text(loaded, 10, 1));
+        expect(painted(2, 10)).toBe(' 123 ');
+        await cut_cell([1, 11], [2, 11], copy_text(loaded, 11, 1));
+        expect(painted(2, 11)).toBe('2024-03-15');
+        await save_store(viewer, store);
+        for (const [ref, row, text] of [['C10', 9, '1e3'], ['C11', 10, ' 123 '], ['C12', 11, '2024-03-15']] as const) {
+            await expect_saved_text(viewer.file.bytes, ref, row, 2, text);
+        }
+    });
+
+    it('reads typed or outside text as typed input, as before', async () => {
+        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17, true);
+        // A cut string retyped by hand, and text from another program.
+        await cut_cell([1, 9], [2, 9], copy_text(loaded, 9, 1));
+        await paste_cell([2, 9], '1e3', undefined, 'edit');
+        expect(store.snapshot().get('9:2')?.valueKind).toBeUndefined();
+        expect(painted(2, 9)).toBe('1000');
+        await paste_cell([2, 10], '1e3');
+        await save_store(viewer, store);
+        // The number 1000, spelled as typed.
+        expect(stored(viewer.file.bytes, 'C10')).toMatchObject({ t: 'n', v: '1e3' });
+        expect(stored(viewer.file.bytes, 'C11')).toMatchObject({ t: 'n', v: '1e3' });
+    });
 });

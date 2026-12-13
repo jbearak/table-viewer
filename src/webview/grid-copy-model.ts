@@ -225,16 +225,16 @@ export function copied_text_is_literal(
 
 /**
  * How a copied cell's text pastes: `undefined` as editor text, `true` as its
- * literal text, `"string"` as literal text from a cell that held a string.
- * The `"string"` marker only records that; saving such a paste as text
- * (` 123 ` or `00123` rather than a number) is a follow-up.
+ * literal text, `"string"` as literal text from a cell that held a string,
+ * which Save keeps a string (` 123 ` or `1e3` rather than a number). A
+ * pending value is one when it carries runs or was itself pasted as one.
  */
 export function copied_literal(
     cell: RenderedCell | null | undefined,
-    dirty: { readonly value: string; readonly valueRuns?: RichText } | undefined,
+    dirty: { readonly value: string; readonly valueRuns?: RichText; readonly valueKind?: 't' } | undefined,
 ): true | 'string' | undefined {
     if (!copied_text_is_literal(cell, dirty)) return undefined;
-    if (dirty !== undefined) return dirty.valueRuns !== undefined ? 'string' : true;
+    if (dirty !== undefined) return dirty.valueRuns !== undefined || dirty.valueKind === 't' ? 'string' : true;
     return cell?.rawType === 'string' ? 'string' : true;
 }
 

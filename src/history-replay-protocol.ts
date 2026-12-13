@@ -1053,6 +1053,7 @@ export function history_replay_proposal_digest(
                     ? []
                     : [['kinds', write.entry.baseKind ?? null, write.entry.observedBase?.kind ?? null]]),
                 ...(write.entry.fileKindUnknown === true ? [['kind-unknown']] : []),
+                ...(write.entry.valueKind === undefined ? [] : [['value-kind', write.entry.valueKind]]),
             ],
         ]);
     const highlights = [...request.highlights]

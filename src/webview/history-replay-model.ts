@@ -380,6 +380,7 @@ function value_dimension_matches(
         && JSON.stringify(current.formulaAnchors ?? null)
             === JSON.stringify(recorded.formulaAnchors ?? null)
         && history_values_equal(current.value, recorded.value)
+        && current.value.kind === recorded.value.kind
         && history_values_equal(current.base, recorded.base);
 }
 
