@@ -247,10 +247,36 @@ describe('saved appended rows', () => {
         });
 
         it('keeps a styled blank whose value element is empty', async () => {
-            for (const blank of ['<c r="B3" s="1"><v/></c>', '<c r="B3" s="1"><v></v></c>', '<c r="B3" t="inlineStr"><is/></c>']) {
+            for (const blank of [
+                '<c r="B3" s="1"><v/></c>',
+                '<c r="B3" s="1"><v></v></c>',
+                '<c r="B3" t="inlineStr"><is/></c>',
+                // A comment is no character data.
+                '<c r="B3" s="1"><v><!-- blank --></v></c>',
+                '<c r="B3" t="inlineStr"><is><t><!-- blank --></t></is></c>',
+            ]) {
                 const row = `<c r="A3"><v>42</v></c>${blank}`;
                 expect(await verifies(row, row), row).toBe(true);
             }
+            // A zero is a value, and a stored blank another program fills is a change.
+            expect(await verifies('<c r="A3"><v>0</v></c>', '<c r="A3"><v>0</v></c>')).toBe(true);
+            expect(await verifies(
+                '<c r="A3"><v>42</v></c><c r="B3" s="1"><v><!-- blank --></v></c>',
+                '<c r="A3"><v>42</v></c><c r="B3" s="1"><f t="dataTable" ref="B3" r1="A1"/></c>',
+            )).toBe(false);
+        });
+
+        it('reads an inline string as text when any of its runs holds some', async () => {
+            const row = '<c r="A3" t="inlineStr"><is><r><t></t></r><r><rPr><b/></rPr><t>Bob</t></r></is></c>';
+            const bytes = with_last_row(row);
+            const source = await build_source_from_buffer(bytes, 'book.xlsx');
+            const savedRow = snapshot_of(source, 2, bytes);
+            expect(savedRow.valueKinds).toBe('t');
+            // As an older receipt records it, the text verifies.
+            const { valueKinds: _, ...older_row } = savedRow;
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow: older_row }, bytes)).toBe(true);
+            expect(await verifies(row, row)).toBe(true);
+            expect(await verifies(row, '<c r="A3"><v>42</v></c>')).toBe(false);
         });
 
         it('keeps text the same kind however it is stored', async () => {
