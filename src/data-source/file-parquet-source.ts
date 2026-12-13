@@ -31,8 +31,14 @@ export class FileParquetDataSource extends ParquetReaderSource {
     private constructor(
         reader: ParquetReader,
         private readonly file: SourceFile | null,
+        private readonly options: ParquetSourceOptions,
     ) {
         super(reader);
+    }
+
+    protected override reopen_reader(): ParquetReader | undefined {
+        if (this.file === null) return undefined;
+        return openParquetFile(this.file.descriptor, parquet_reader_options(this.options));
     }
 
     static async open(
@@ -60,7 +66,7 @@ export class FileParquetDataSource extends ParquetReaderSource {
                         reader.variables.filter((variable) => variable.columnKind !== null),
                         'Parquet',
                     );
-                    return new FileParquetDataSource(reader, file);
+                    return new FileParquetDataSource(reader, file, options);
                 } catch (error) {
                     reader.close();
                     throw error;

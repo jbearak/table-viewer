@@ -123,8 +123,12 @@ describe('Parquet block cache and bounded reads', () => {
             expect(window.map((row) => row.map((cell) => cell!.raw)))
                 .toEqual(Array.from({ length: 256 }, (_, i) => expected_raw(later + i)));
             expect(calls.length).toBeGreaterThan(0);
+            // The run's row group averages 200 KB a row: its text is decoded
+            // in windows of 128 rows (PARQUET_WINDOW_BUDGET), the numbers whole.
             for (const call of calls.splice(0)) {
-                expect(call).toMatchObject({ start: later, count: 256 });
+                expect(call.start).toBeGreaterThanOrEqual(later);
+                expect(call.start + call.count).toBeLessThanOrEqual(later + 256);
+                expect(call.count).toBe(call.columns.includes(1) ? 128 : 256);
             }
 
             // A block clear of the run is kept and read once for its windows.
@@ -272,6 +276,90 @@ describe('Parquet block cache and bounded reads', () => {
             expect(calls).toContainEqual({ columns: [word], start: 256, count: 256 });
             expect(calls.filter((call) => call.columns.includes(word))).toHaveLength(1);
             expect(rows[0][word]!.raw).toMatch(/^word \d+ ü$/u);
+        } finally {
+            source.close();
+        }
+    });
+});
+
+describe('Parquet reads the reader runs out of memory for', () => {
+    const stopped = new WeakSet<ParquetReader>();
+    /** Readers that stop, as pqparser's do, on a read of more than `limit` rows or of row `bad`. */
+    function stop_reads(limit: number, bad = -1): void {
+        const fail = (reader: ParquetReader, rows: number, touches_bad: boolean) => {
+            if (stopped.has(reader)) {
+                throw Object.assign(new Error('the reader stopped earlier'), { code: 'DTA_CORRUPT' });
+            }
+            if (rows > limit || touches_bad) {
+                stopped.add(reader);
+                throw Object.assign(
+                    new Error('the Parquet reader stopped on this file (the file needs more memory than it may have here (1 bytes more))'),
+                    { code: 'DTA_TOO_LARGE' },
+                );
+            }
+        };
+        const columns = ParquetReader.prototype.readColumns;
+        vi.spyOn(ParquetReader.prototype, 'readColumns').mockImplementation(function (
+            this: ParquetReader,
+            which: readonly (number | string)[],
+            range?: ReadRange,
+        ) {
+            const start = range?.start ?? 0;
+            const count = range?.count ?? this.info.nobs;
+            fail(this, count, bad >= start && bad < start + count);
+            return columns.call(this, which, range);
+        });
+        const at = ParquetReader.prototype.readRowsAt;
+        vi.spyOn(ParquetReader.prototype, 'readRowsAt').mockImplementation(function (
+            this: ParquetReader,
+            rows: readonly number[],
+            which?: readonly (number | string)[],
+        ) {
+            fail(this, rows.length, rows.includes(bad));
+            return at.call(this, rows, which);
+        });
+    }
+
+    async function text_source(): Promise<ParquetDataSource> {
+        return ParquetDataSource.create(writeParquet({
+            variables: [
+                { name: 'id', type: 'long', values: Array.from({ length: 1000 }, (_, row) => row) },
+                { name: 'text', type: 'string', values: Array.from({ length: 1000 }, (_, row) => `text ${row}`) },
+            ],
+        }));
+    }
+
+    it('reads in smaller parts on a new reader, and keeps reading', async () => {
+        const source = await text_source();
+        try {
+            stop_reads(64);
+            const rows = source.read_rows(0, 0, 300).rows;
+            expect(rows.map((row) => row.map((cell) => cell?.raw)))
+                .toEqual(Array.from({ length: 300 }, (_, row) => [String(row), `text ${row}`]));
+            expect(source.read_rows_indexed(0, Array.from({ length: 200 }, (_, i) => 999 - i)).rows
+                .map((row) => row[1]?.raw))
+                .toEqual(Array.from({ length: 200 }, (_, i) => `text ${999 - i}`));
+            const scan = await source.read_raw_columns_async(0, 0, 1000, [1], () => false);
+            expect(scan.rows.map((row) => row[0]?.raw)).toEqual(Array.from({ length: 1000 }, (_, row) => `text ${row}`));
+            expect(source.row_unreadable(0, 0)).toBe(false);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('shows a row the reader cannot read even alone blank, and fails a raw read of it', async () => {
+        const source = await text_source();
+        try {
+            stop_reads(Number.POSITIVE_INFINITY, 300);
+            const rows = source.read_rows(0, 256, 100).rows;
+            expect(rows[44]).toEqual([null, null]);
+            expect(source.row_unreadable(0, 300)).toBe(true);
+            expect(rows.filter((_, i) => i !== 44).map((row) => row[0]?.raw))
+                .toEqual(Array.from({ length: 100 }, (_, i) => String(256 + i)).filter((_, i) => i !== 44));
+            expect(source.read_rows_indexed(0, [301, 300]).rows.map((row) => row[1]?.raw ?? null))
+                .toEqual(['text 301', null]);
+            await expect(source.read_raw_columns_async(0, 0, 1000, [1], () => false))
+                .rejects.toThrow(/row 301 is too large to read/u);
         } finally {
             source.close();
         }
