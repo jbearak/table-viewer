@@ -5932,9 +5932,19 @@ export function App(): React.JSX.Element {
                     };
                     let locally_retained_sheet_indices: ReadonlySet<number> = new Set();
                     let locally_retained_structural_sheet_indices: ReadonlySet<number> = new Set();
-                    // Stores whose known stored kinds are suspended until this
-                    // refresh's stores have all moved (see below).
-                    const known_kind_resumes: (() => void)[] = [];
+                    // Sheets whose cells this refresh may have moved: their
+                    // stores' known stored kinds are suspended while it lands.
+                    let moved_sheet_indices: readonly number[] = [];
+                    const suspend_known_kinds = (indices: readonly number[]): (() => void)[] =>
+                        indices.flatMap((index) => {
+                            const resume = edit_session_registry_ref.current!.suspend_known_file_sides(index);
+                            return resume === undefined ? [] : [resume];
+                        });
+                    // In a `finally`: a throw while the refresh lands must not
+                    // leave a store suspended.
+                    const resume_known_kinds = (resumes: readonly (() => void)[]): void => {
+                        for (const resume of resumes) resume();
+                    };
                     if (snapshot.presentation === 'initial') {
                         // These requests belong to the document that is leaving.
                         // Resolve every caller before clearing the maps so no
@@ -6067,223 +6077,224 @@ export function App(): React.JSX.Element {
                         // nor carries a kind onto those it brings, through
                         // the merge and the reconciles below: their row:col
                         // may name other cells now.
-                        for (const index of sheets_whose_cells_may_have_moved(
+                        moved_sheet_indices = sheets_whose_cells_may_have_moved(
                             previous_sheets,
                             next_sheets,
                             snapshot.savedBytes === true ? own_save_row_deltas_ref.current : undefined,
-                        )) {
-                            const resume = edit_session_registry_ref.current!.suspend_known_file_sides(index);
-                            if (resume !== undefined) known_kind_resumes.push(resume);
-                        }
-
-                        // Every refresh changes the host authority revision and can
-                        // abort a publication admitted against the preceding one.
-                        // Retry each retained store's complete truth, including an
-                        // explicit null after the last edit was cleared. Returned
-                        // stores are already reattached, so there is only one owner.
-                        //
-                        // A snapshot that already contains the latest publication is
-                        // proof that this particular write crossed the durable boundary.
-                        // Its explicit acknowledgement is queued behind the snapshot, so
-                        // force-publishing here would create a feedback loop: every retry
-                        // commits another snapshot before its own acknowledgement arrives.
-                        // Keep the local store retained until the acknowledgement, but do
-                        // not retry truth the host has just projected back verbatim.
-                        if (edit_session_id) {
-                            for (const { target, store } of
-                                reconciliation.retryPublications) {
-                                if (pending_changes_durability
-                                    .has_unacknowledged_structural_payload(
+                        );
+                        const merge_resumes = suspend_known_kinds(moved_sheet_indices);
+                        try {
+                            // Every refresh changes the host authority revision and can
+                            // abort a publication admitted against the preceding one.
+                            // Retry each retained store's complete truth, including an
+                            // explicit null after the last edit was cleared. Returned
+                            // stores are already reattached, so there is only one owner.
+                            //
+                            // A snapshot that already contains the latest publication is
+                            // proof that this particular write crossed the durable boundary.
+                            // Its explicit acknowledgement is queued behind the snapshot, so
+                            // force-publishing here would create a feedback loop: every retry
+                            // commits another snapshot before its own acknowledgement arrives.
+                            // Keep the local store retained until the acknowledgement, but do
+                            // not retry truth the host has just projected back verbatim.
+                            if (edit_session_id) {
+                                for (const { target, store } of
+                                    reconciliation.retryPublications) {
+                                    if (pending_changes_durability
+                                        .has_unacknowledged_structural_payload(
+                                            edit_session_id,
+                                            target.sheetIndex,
+                                            target.sheetName,
+                                            target.worksheetId,
+                                        )) continue;
+                                    const store_snapshot = store.snapshot();
+                                    const current_edits = store_snapshot.size > 0
+                                        ? Object.fromEntries(store_snapshot)
+                                        : null;
+                                    const authoritative_edits =
+                                        authoritative_refresh_edits_for_target(target);
+                                    if (pending_edit_durability.unacknowledged_payload_matches(
                                         edit_session_id,
+                                        authoritative_edits ?? null,
+                                        current_edits,
                                         target.sheetIndex,
                                         target.sheetName,
                                         target.worksheetId,
                                     )) continue;
-                                const store_snapshot = store.snapshot();
-                                const current_edits = store_snapshot.size > 0
-                                    ? Object.fromEntries(store_snapshot)
-                                    : null;
-                                const authoritative_edits =
-                                    authoritative_refresh_edits_for_target(target);
-                                if (pending_edit_durability.unacknowledged_payload_matches(
-                                    edit_session_id,
-                                    authoritative_edits ?? null,
-                                    current_edits,
-                                    target.sheetIndex,
-                                    target.sheetName,
-                                    target.worksheetId,
-                                )) continue;
-                                pending_edit_durability.publish(
-                                    edit_session_id,
-                                    current_edits,
-                                    target.sheetIndex,
-                                    target.sheetName,
-                                    true,
-                                    target.worksheetId,
-                                );
-                            }
-                            const cell_stores = new Map(
-                                Array.from(
-                                    edit_session_registry_ref.current!
-                                        .publication_entries(next_sheets),
-                                    (entry) => [worksheet_target_key(entry.target), entry.store],
-                                ),
-                            );
-                            for (const { target, store } of
-                                reconciliation.retryStructuralPublications) {
-                                const cells = cell_stores.get(
-                                    worksheet_target_key(target),
-                                )?.snapshot();
-                                const current_cells = Object.fromEntries(
-                                    [...(cells ?? new Map())].map(([key, entry]) => [
-                                        key,
-                                        copy_dirty_entry(entry),
-                                    ]),
-                                );
-                                const current: WorksheetPendingChanges = {
-                                    ...target,
-                                    cells: current_cells,
-                                    ...store.snapshot(),
-                                };
-                                const slot = authoritative_refresh_changes_for_target(target);
-                                const authoritative_cells = Object.fromEntries(
-                                    Object.entries(slot?.cells ?? {}).map(([key, entry]) => [
-                                        key,
-                                        typeof entry === 'string'
-                                            ? { value: entry, base: entry }
-                                            : entry,
-                                    ]),
-                                );
-                                const authoritative: WorksheetPendingChanges = {
-                                    ...target,
-                                    cells: authoritative_cells,
-                                    formatTemplates: slot?.formatTemplates ?? [],
-                                    appendedRows: pending_rows(slot),
-                                    tailRemovals: slot?.tailRemovals ?? [],
-                                    ...(slot?.appendBasis === undefined
-                                        ? {}
-                                        : { appendBasis: slot.appendBasis }),
-                                    conflicts: slot?.conflicts ?? [],
-                                    ...pending_layout_fields(slot),
-                                };
-                                if (pending_changes_durability
-                                    .unacknowledged_structural_payload_matches(
+                                    pending_edit_durability.publish(
                                         edit_session_id,
-                                        authoritative,
-                                        current,
-                                    )) continue;
-                                const published = pending_changes_durability
-                                    .unacknowledged_structural_payload(
-                                        edit_session_id,
+                                        current_edits,
                                         target.sheetIndex,
                                         target.sheetName,
+                                        true,
                                         target.worksheetId,
                                     );
-                                const unchanged = <T,>(now: T, then: T): boolean =>
-                                    JSON.stringify(now) === JSON.stringify(then);
-                                // Publications this renderer superseded before the
-                                // host acknowledged them. The host writes them in
-                                // order, so a refresh can carry one after a newer
-                                // gesture left: that is the host behind, not a
-                                // change the host made, and adopting it would revert
-                                // the newer gesture and republish the old layout,
-                                // which the next echo reverts again.
-                                const superseded = pending_changes_durability
-                                    .superseded_structural_payloads(
-                                        edit_session_id,
-                                        target.sheetIndex,
-                                        target.sheetName,
-                                        target.worksheetId,
+                                }
+                                const cell_stores = new Map(
+                                    Array.from(
+                                        edit_session_registry_ref.current!
+                                            .publication_entries(next_sheets),
+                                        (entry) => [worksheet_target_key(entry.target), entry.store],
+                                    ),
+                                );
+                                for (const { target, store } of
+                                    reconciliation.retryStructuralPublications) {
+                                    const cells = cell_stores.get(
+                                        worksheet_target_key(target),
+                                    )?.snapshot();
+                                    const current_cells = Object.fromEntries(
+                                        [...(cells ?? new Map())].map(([key, entry]) => [
+                                            key,
+                                            copy_dirty_entry(entry),
+                                        ]),
                                     );
-                                // Three-way, per field: keep a local change since the
-                                // latest publication; otherwise take the host's value,
-                                // unless it is an echo of a superseded publication.
-                                const take = <T,>(pick: (changes: WorksheetPendingChanges) => T): T => {
-                                    const now = pick(current);
-                                    const then = pick(published!);
-                                    const host = pick(authoritative);
-                                    if (!unchanged(now, then)) return now;
-                                    if (
-                                        !same_json(host, then)
-                                        && superseded.some((payload) => same_json(pick(payload), host))
-                                    ) return now;
-                                    return host;
-                                };
-                                // A worksheet this refresh removed, renamed or
-                                // renumbered has no seat in the host's state, so
-                                // what the host lacks there is a write it never
-                                // made, not a change to adopt. Keep the store.
-                                const parked = worksheet_target_index(next_sheets, target) === undefined;
-                                const merged_append_basis = published === undefined || parked
-                                    ? undefined
-                                    : take((changes) => changes.appendBasis);
-                                const merged_fields: WorksheetPendingChanges = published === undefined || parked
-                                    ? current
-                                    : {
+                                    const current: WorksheetPendingChanges = {
                                         ...target,
-                                        cells: take((changes) => changes.cells),
-                                        formatTemplates: take((changes) => changes.formatTemplates),
-                                        appendedRows: take(pending_rows),
-                                        tailRemovals: take((changes) => changes.tailRemovals),
-                                        ...(merged_append_basis === undefined
-                                            ? {}
-                                            : { appendBasis: merged_append_basis }),
-                                        conflicts: take((changes) => changes.conflicts),
-                                        ...take(pending_layout_fields),
+                                        cells: current_cells,
+                                        ...store.snapshot(),
                                     };
-                                const cell_store = cell_stores.get(worksheet_target_key(target));
-                                // The host's cells may bring an entry back to a cell
-                                // this store emptied; it keeps the stored kind the
-                                // removed entry knew, as any entry coming back does.
-                                const merged = cell_store === undefined
-                                    ? merged_fields
-                                    : with_known_file_kinds(merged_fields, cell_store);
-                                try {
-                                    assert_pending_changes_encoded_bound(merged);
-                                } catch {
-                                    host_bridge.postMessage({
-                                        type: 'showWarning',
-                                        message: 'Newer pending changes could not be merged because the worksheet reached its size limit.',
-                                    });
-                                    continue;
-                                }
-                                const current_structural = store.snapshot();
-                                const cell_writes: StoreWrite[] = [];
-                                if (cell_store !== undefined) {
-                                    const keys = new Set([
-                                        ...cell_store.snapshot().keys(),
-                                        ...Object.keys(merged.cells),
-                                    ]);
-                                    for (const key of keys) {
-                                        cell_writes.push({ key, entry: merged.cells[key] });
+                                    const slot = authoritative_refresh_changes_for_target(target);
+                                    const authoritative_cells = Object.fromEntries(
+                                        Object.entries(slot?.cells ?? {}).map(([key, entry]) => [
+                                            key,
+                                            typeof entry === 'string'
+                                                ? { value: entry, base: entry }
+                                                : entry,
+                                        ]),
+                                    );
+                                    const authoritative: WorksheetPendingChanges = {
+                                        ...target,
+                                        cells: authoritative_cells,
+                                        formatTemplates: slot?.formatTemplates ?? [],
+                                        appendedRows: pending_rows(slot),
+                                        tailRemovals: slot?.tailRemovals ?? [],
+                                        ...(slot?.appendBasis === undefined
+                                            ? {}
+                                            : { appendBasis: slot.appendBasis }),
+                                        conflicts: slot?.conflicts ?? [],
+                                        ...pending_layout_fields(slot),
+                                    };
+                                    if (pending_changes_durability
+                                        .unacknowledged_structural_payload_matches(
+                                            edit_session_id,
+                                            authoritative,
+                                            current,
+                                        )) continue;
+                                    const published = pending_changes_durability
+                                        .unacknowledged_structural_payload(
+                                            edit_session_id,
+                                            target.sheetIndex,
+                                            target.sheetName,
+                                            target.worksheetId,
+                                        );
+                                    const unchanged = <T,>(now: T, then: T): boolean =>
+                                        JSON.stringify(now) === JSON.stringify(then);
+                                    // Publications this renderer superseded before the
+                                    // host acknowledged them. The host writes them in
+                                    // order, so a refresh can carry one after a newer
+                                    // gesture left: that is the host behind, not a
+                                    // change the host made, and adopting it would revert
+                                    // the newer gesture and republish the old layout,
+                                    // which the next echo reverts again.
+                                    const superseded = pending_changes_durability
+                                        .superseded_structural_payloads(
+                                            edit_session_id,
+                                            target.sheetIndex,
+                                            target.sheetName,
+                                            target.worksheetId,
+                                        );
+                                    // Three-way, per field: keep a local change since the
+                                    // latest publication; otherwise take the host's value,
+                                    // unless it is an echo of a superseded publication.
+                                    const take = <T,>(pick: (changes: WorksheetPendingChanges) => T): T => {
+                                        const now = pick(current);
+                                        const then = pick(published!);
+                                        const host = pick(authoritative);
+                                        if (!unchanged(now, then)) return now;
+                                        if (
+                                            !same_json(host, then)
+                                            && superseded.some((payload) => same_json(pick(payload), host))
+                                        ) return now;
+                                        return host;
+                                    };
+                                    // A worksheet this refresh removed, renamed or
+                                    // renumbered has no seat in the host's state, so
+                                    // what the host lacks there is a write it never
+                                    // made, not a change to adopt. Keep the store.
+                                    const parked = worksheet_target_index(next_sheets, target) === undefined;
+                                    const merged_append_basis = published === undefined || parked
+                                        ? undefined
+                                        : take((changes) => changes.appendBasis);
+                                    const merged_fields: WorksheetPendingChanges = published === undefined || parked
+                                        ? current
+                                        : {
+                                            ...target,
+                                            cells: take((changes) => changes.cells),
+                                            formatTemplates: take((changes) => changes.formatTemplates),
+                                            appendedRows: take(pending_rows),
+                                            tailRemovals: take((changes) => changes.tailRemovals),
+                                            ...(merged_append_basis === undefined
+                                                ? {}
+                                                : { appendBasis: merged_append_basis }),
+                                            conflicts: take((changes) => changes.conflicts),
+                                            ...take(pending_layout_fields),
+                                        };
+                                    const cell_store = cell_stores.get(worksheet_target_key(target));
+                                    // The host's cells may bring an entry back to a cell
+                                    // this store emptied; it keeps the stored kind the
+                                    // removed entry knew, as any entry coming back does.
+                                    const merged = cell_store === undefined
+                                        ? merged_fields
+                                        : with_known_file_kinds(merged_fields, cell_store);
+                                    try {
+                                        assert_pending_changes_encoded_bound(merged);
+                                    } catch {
+                                        host_bridge.postMessage({
+                                            type: 'showWarning',
+                                            message: 'Newer pending changes could not be merged because the worksheet reached its size limit.',
+                                        });
+                                        continue;
                                     }
+                                    const current_structural = store.snapshot();
+                                    const cell_writes: StoreWrite[] = [];
+                                    if (cell_store !== undefined) {
+                                        const keys = new Set([
+                                            ...cell_store.snapshot().keys(),
+                                            ...Object.keys(merged.cells),
+                                        ]);
+                                        for (const key of keys) {
+                                            cell_writes.push({ key, entry: merged.cells[key] });
+                                        }
+                                    }
+                                    const cell_stage = cell_store?.stage_writes(
+                                        edit_session_id,
+                                        cell_writes,
+                                        true,
+                                    );
+                                    const structural_stage = store.stage_replace(
+                                        edit_session_id,
+                                        current_structural,
+                                        merged,
+                                        true,
+                                    );
+                                    if (
+                                        (cell_store !== undefined && cell_stage === undefined)
+                                        || structural_stage === undefined
+                                    ) continue;
+                                    const stages: StagedMutation[] = [structural_stage];
+                                    if (cell_stage !== undefined) stages.unshift(cell_stage);
+                                    if (!commit_staged_transaction(stages)) continue;
+                                    if (unchanged(merged, authoritative)) continue;
+                                    pending_changes_durability.publish(
+                                        edit_session_id,
+                                        merged,
+                                        snapshot.sourceGeneration,
+                                        true,
+                                    );
                                 }
-                                const cell_stage = cell_store?.stage_writes(
-                                    edit_session_id,
-                                    cell_writes,
-                                    true,
-                                );
-                                const structural_stage = store.stage_replace(
-                                    edit_session_id,
-                                    current_structural,
-                                    merged,
-                                    true,
-                                );
-                                if (
-                                    (cell_store !== undefined && cell_stage === undefined)
-                                    || structural_stage === undefined
-                                ) continue;
-                                const stages: StagedMutation[] = [structural_stage];
-                                if (cell_stage !== undefined) stages.unshift(cell_stage);
-                                if (!commit_staged_transaction(stages)) continue;
-                                if (unchanged(merged, authoritative)) continue;
-                                pending_changes_durability.publish(
-                                    edit_session_id,
-                                    merged,
-                                    snapshot.sourceGeneration,
-                                    true,
-                                );
                             }
+                        } finally {
+                            resume_known_kinds(merge_resumes);
                         }
                     }
                     // Where the edit pointer stands after this snapshot. A refresh
@@ -6331,62 +6342,66 @@ export function App(): React.JSX.Element {
                         set_editing_session_held(false);
                     }
                     const refresh_edits = refresh_edits_for_sheet(snapshot_edit_sheet_index);
-                    if (refresh_editing_current_session) {
-                        if (!locally_retained_sheet_indices.has(snapshot_edit_sheet_index)) {
-                            edit_session_registry_ref.current!
-                                .for_sheet(snapshot_edit_sheet_index)
-                                .reconcile(
-                                    { session_id: snapshot_edit_session_id },
-                                    refresh_edits,
-                                );
-                        }
-                        // A refresh carries the complete authoritative workbook
-                        // leaf. Reconcile every store already known to the session,
-                        // plus every newly projected slot, so recovered sibling
-                        // drafts appear and removed slots cannot remain stale.
-                        const refresh_sheet_indices = new Set<number>();
-                        for (const [index] of edit_session_registry_ref.current!.entries()) {
-                            refresh_sheet_indices.add(index);
-                        }
-                        for (const { target, parked } of edit_session_registry_ref.current!
-                            .pending_publication_entries(next_sheets)) {
-                            if (!parked) refresh_sheet_indices.add(target.sheetIndex);
-                        }
-                        refresh_authoritative_state?.pendingEdits?.forEach(
-                            (slot, index) => {
-                                if (slot !== undefined) refresh_sheet_indices.add(index);
-                            },
-                        );
-                        for (const sheet_index of refresh_sheet_indices) {
-                            if (!locally_retained_sheet_indices.has(sheet_index)) {
+                    const reconcile_resumes = suspend_known_kinds(moved_sheet_indices);
+                    try {
+                        if (refresh_editing_current_session) {
+                            if (!locally_retained_sheet_indices.has(snapshot_edit_sheet_index)) {
                                 edit_session_registry_ref.current!
-                                    .for_sheet(sheet_index)
+                                    .for_sheet(snapshot_edit_sheet_index)
                                     .reconcile(
                                         { session_id: snapshot_edit_session_id },
-                                        refresh_edits_for_sheet(sheet_index),
+                                        refresh_edits,
                                     );
                             }
-                            if (!locally_retained_structural_sheet_indices.has(sheet_index)) {
-                                const sheet = next_sheets[sheet_index];
-                                const slot = hydrate_snapshot_structural_changes(
-                                    sheet_index,
-                                    pending_changes_for_sheet(
-                                        refresh_authoritative_state?.pendingEdits,
+                            // A refresh carries the complete authoritative workbook
+                            // leaf. Reconcile every store already known to the session,
+                            // plus every newly projected slot, so recovered sibling
+                            // drafts appear and removed slots cannot remain stale.
+                            const refresh_sheet_indices = new Set<number>();
+                            for (const [index] of edit_session_registry_ref.current!.entries()) {
+                                refresh_sheet_indices.add(index);
+                            }
+                            for (const { target, parked } of edit_session_registry_ref.current!
+                                .pending_publication_entries(next_sheets)) {
+                                if (!parked) refresh_sheet_indices.add(target.sheetIndex);
+                            }
+                            refresh_authoritative_state?.pendingEdits?.forEach(
+                                (slot, index) => {
+                                    if (slot !== undefined) refresh_sheet_indices.add(index);
+                                },
+                            );
+                            for (const sheet_index of refresh_sheet_indices) {
+                                if (!locally_retained_sheet_indices.has(sheet_index)) {
+                                    edit_session_registry_ref.current!
+                                        .for_sheet(sheet_index)
+                                        .reconcile(
+                                            { session_id: snapshot_edit_session_id },
+                                            refresh_edits_for_sheet(sheet_index),
+                                        );
+                                }
+                                if (!locally_retained_structural_sheet_indices.has(sheet_index)) {
+                                    const sheet = next_sheets[sheet_index];
+                                    const slot = hydrate_snapshot_structural_changes(
                                         sheet_index,
-                                        sheet?.name,
-                                        sheet?.worksheetId,
-                                    ),
-                                );
-                                edit_session_registry_ref.current!
-                                    .pending_rows_for_sheet(sheet_index)
-                                    .reconcile(
-                                        { session_id: snapshot_edit_session_id },
-                                        slot,
+                                        pending_changes_for_sheet(
+                                            refresh_authoritative_state?.pendingEdits,
+                                            sheet_index,
+                                            sheet?.name,
+                                            sheet?.worksheetId,
+                                        ),
                                     );
+                                    edit_session_registry_ref.current!
+                                        .pending_rows_for_sheet(sheet_index)
+                                        .reconcile(
+                                            { session_id: snapshot_edit_session_id },
+                                            slot,
+                                        );
+                                }
                             }
                         }
+                    } finally {
+                        resume_known_kinds(reconcile_resumes);
                     }
-                    for (const resume of known_kind_resumes) resume();
                     document_epoch_ref.current += 1;
                     set_grid_focus_restore(
                         grid_focus_intent_survived
