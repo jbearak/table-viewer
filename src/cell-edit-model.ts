@@ -20,6 +20,7 @@
  */
 
 import { get_raw_cell_text } from './cell-display';
+import type { XlsxNumberFormat } from './spreadsheet-format';
 import { xlsx_edit_writes_formula } from './xlsx-cell-value';
 import { is_xlsx_formula_text } from './xlsx-formula';
 import {
@@ -58,6 +59,8 @@ export interface EditableSourceCell {
     readonly richText?: RichText;
     /** The cell's whole-cell link — the base a hyperlink edit is made against. */
     readonly hyperlink?: CellHyperlink;
+    /** The cell's number format, where the row loader gives it (`.xlsx`). */
+    readonly numberFormat?: XlsxNumberFormat;
 }
 
 /** The raw value as the text the editor and the dirty map hold — the same

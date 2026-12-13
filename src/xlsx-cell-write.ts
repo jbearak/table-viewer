@@ -138,6 +138,8 @@ export interface XlsxCellEdit {
          * by the cut, cleared by any later change to the value.
          */
         readonly content?: { readonly row: number; readonly col: number } | null;
+        /** The cut moves its origin's formatting (`CsvDirtyEntry.movedFrom.format`). */
+        readonly format?: true;
         readonly previous?: readonly {
             readonly sourceRow: number;
             readonly sourceCol: number;
@@ -154,6 +156,12 @@ export interface XlsxCellEdit {
      * own style. Set only by the package writer, from `movedFrom.content`.
      */
     readonly carried?: XlsxCarriedCellContent;
+    /**
+     * The style index written in place of the cell's own: a cut's origin's,
+     * or 0 for a source a cut moved its formatting away from. Set only by the
+     * package writer.
+     */
+    readonly moved_style?: number;
 }
 
 /** A cell's value as the file holds it, for a cut to carry. */
@@ -2916,7 +2924,7 @@ function apply_cell_edits_bytes(
                     e.row,
                     e.col,
                     e,
-                    null,
+                    e.moved_style || null,
                     options,
                     false,
                     false,
@@ -2966,7 +2974,7 @@ function apply_cell_edits_bytes(
                     throw grouped_formula_error(e.row, e.col, grouped.kind);
                 }
                 const cell_open_tag = opening_tag_text(xml, cell_span);
-                const xf = existing_style(cell_open_tag);
+                const xf = e.moved_style !== undefined ? e.moved_style || null : existing_style(cell_open_tag);
                 const existing_type = get_attr(cell_open_tag, 't');
                 splices.push({
                     start: cell_span.start,
@@ -2999,7 +3007,7 @@ function apply_cell_edits_bytes(
                         e.row,
                         e.col,
                         e,
-                        null,
+                        e.moved_style || null,
                         options,
                         false,
                         false,

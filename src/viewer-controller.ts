@@ -1547,6 +1547,11 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 order: moved.order,
                 ...(previous === undefined ? {} : { previous }),
                 ...(moved.content === undefined ? {} : { content: moved.content }),
+                // From a source row only: a Pending Row's cells take their
+                // formatting from its template.
+                ...(moved.format === undefined || moved.rowIdentity?.kind === 'pending'
+                    ? {}
+                    : { format: true as const }),
             };
         };
         const templates = new Map(structural.formatTemplates.map(

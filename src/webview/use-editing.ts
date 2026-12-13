@@ -22,6 +22,7 @@ import {
     make_dirty_entry,
     make_observed_file_base,
     type CsvDirtyEntry,
+    type MovedCellFormat,
     type CsvObservedFileBase,
     type KnownFileKind,
     type StoredCellKind,
@@ -205,6 +206,8 @@ export interface CellValueEdit {
         readonly row_identity?: RowIdentity;
         /** Set by the commit from the pre-gesture store: see `PendingCellMoveProvenance.content`. */
         readonly content?: { readonly row: number; readonly col: number } | null;
+        /** The origin's presentation, when the cut moves its formatting: see `CsvDirtyEntry.movedFrom.format`. */
+        readonly format?: MovedCellFormat;
     };
     /** Explicit persisted side for a canonical cell outside display-row space. */
     readonly persistedCell?: EditableSourceCell | null;
@@ -334,6 +337,21 @@ export function without_move_content<M extends { readonly content?: unknown }>(m
     return moved.content === null ? moved : { ...moved, content: null };
 }
 
+/** How a loaded cell presents its value: what a cut of it moves (see `MovedCellFormat`). */
+export function moved_cell_format(cell: EditableSourceCell | null): MovedCellFormat {
+    return {
+        ...(cell?.numberFormat === undefined ? {} : {
+            numberFormat: cell.numberFormat.date1904 === true
+                ? { code: cell.numberFormat.code, date1904: true as const }
+                : { code: cell.numberFormat.code },
+        }),
+        ...(cell?.bold ? { bold: true as const } : {}),
+        ...(cell?.italic ? { italic: true as const } : {}),
+        ...(cell?.underline ? { underline: true as const } : {}),
+        ...(cell?.strikethrough ? { strikethrough: true as const } : {}),
+    };
+}
+
 /**
  * What a cut from a source-row cell moves, read from the stores before the
  * gesture lands (so a block cut moves every cell at once): the saved cell
@@ -341,40 +359,51 @@ export function without_move_content<M extends { readonly content?: unknown }>(m
  * The source itself while its value is the file's; whatever an earlier cut
  * put there while still untouched; nothing once anything else wrote it.
  * A stored string that reads like a formula stays text: explicit plain runs
- * say so to every later step.
+ * say so to every later step. In `.xlsx`, the source's formatting moves too
+ * (`format`): the formatting an earlier cut brought there, else the loaded
+ * cell's own.
  */
 export function cut_move_origin(
     entries: ReadonlyMap<string, DirtyEntry>,
     moved: { readonly source_row: number; readonly source_col: number; readonly row_identity?: RowIdentity },
     get_cell: ((row: number, col: number) => EditableSourceCell | null | undefined) | undefined,
     syntax: EditSyntax,
-): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit } | undefined {
+): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit; format?: MovedCellFormat } | undefined {
     if (moved.row_identity !== undefined && moved.row_identity.kind !== 'source') return undefined;
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
+    const loaded = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
+    const format = source?.movedFrom?.format
+        ?? (loaded === undefined ? undefined : moved_cell_format(loaded));
+    const with_format = <T extends object>(origin: T): T & { format?: MovedCellFormat } =>
+        format === undefined ? origin : { ...origin, format };
     if (source !== undefined && dirty_entry_value_dimension_present(source)) {
         // A pending value moves as the grid holds it, runs included; it is a
         // stored value only while an earlier cut's record says so.
         const content = source.movedFrom?.content ?? null;
-        // A blank pending value moves nothing.
-        if (content === null && source.value === '' && source.valueRuns === undefined) return undefined;
+        // A blank pending value moves nothing but its formatting.
+        if (content === null && source.value === '' && source.valueRuns === undefined) {
+            return format === undefined ? undefined : { content: null, format };
+        }
         // A formula moves as the text the clipboard holds, as any cut does.
         if (xlsx_edit_writes_formula(source.value, source.valueRuns?.runs)) {
-            return content === null ? undefined : { content };
+            return content === null
+                ? format === undefined ? undefined : { content: null, format }
+                : with_format({ content });
         }
-        return {
+        return with_format({
             content,
             parsed: { text: source.value, ...(source.valueRuns === undefined ? {} : { rich: source.valueRuns }) },
-        };
+        });
     }
     const content = { row: moved.source_row, col: moved.source_col };
-    const cell = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
+    const cell = loaded;
     // Only text moves as the grid holds it. A number, date or boolean keeps
     // the clipboard's reading, and the destination's font, as before.
     // The row loader gives every value as text, with its stored kind beside it.
     const kind = cell?.rawType;
     if (cell == null || cell.formula !== undefined
-        || (kind !== undefined ? kind !== 'string' : typeof cell.raw !== 'string')) return { content };
-    return { content, parsed: cell_edit_base(cell) };
+        || (kind !== undefined ? kind !== 'string' : typeof cell.raw !== 'string')) return with_format({ content });
+    return with_format({ content, parsed: cell_edit_base(cell) });
 }
 
 /**
@@ -415,6 +444,7 @@ function plan_value_write(
                 rowIdentity: edit.movedFrom.row_identity,
             }),
             ...(edit.movedFrom.content === undefined ? {} : { content: edit.movedFrom.content }),
+            ...(edit.movedFrom.format === undefined ? {} : { format: edit.movedFrom.format }),
             ...(before_entry?.movedFrom === undefined ? {} : {
                 previous: [
                     ...(before_entry.movedFrom.previous ?? []),

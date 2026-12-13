@@ -8,7 +8,7 @@ import type {
     PackedPendingFormulaCells,
 } from './data-source/interface';
 import type { CompareRowStatus } from './diff-compare/compare-source';
-import type { XlsxCellFormatFields } from './spreadsheet-format';
+import type { XlsxCellFormatFields, XlsxNumberFormat } from './spreadsheet-format';
 import type {
     SnapshotDisposition,
     WorkbookSnapshot,
@@ -2287,6 +2287,14 @@ export interface CsvDirtyEntry {
          * Save writes that stored value, runs, reading and picture included.
          */
         readonly content?: { readonly row: number; readonly col: number } | null;
+        /**
+         * How the cut's origin cell presented its value, taken at the cut.
+         * Present when the cut moves the origin's formatting, as Excel's does:
+         * `.xlsx` Save writes the origin's style on this cell and clears the
+         * source's, and the grid shows the value this way until then. Kept
+         * when the value is written over: the cell keeps that formatting.
+         */
+        readonly format?: MovedCellFormat;
     };
     /** Order of the last explicit value edit to this cell. */
     readonly valueEditOrder?: number;
@@ -2590,11 +2598,52 @@ function is_valid_move_provenance(
             || sanitized_move_row_identity(value.rowIdentity) !== undefined)
         && (value.content === undefined || value.content === null
             || sanitized_move_content(value.content) !== undefined)
+        && (value.format === undefined || sanitized_moved_cell_format(value.format) !== undefined)
         && (
             value.previous === undefined
             || Array.isArray(value.previous)
                 && value.previous.every((move) => sanitized_cell_move_intent(move) !== undefined)
         );
+}
+
+/** The presentation a cut moves with its value (see `CsvDirtyEntry.movedFrom.format`). */
+export interface MovedCellFormat {
+    readonly numberFormat?: XlsxNumberFormat;
+    readonly bold?: true;
+    readonly italic?: true;
+    readonly underline?: true;
+    readonly strikethrough?: true;
+}
+
+const MOVED_FORMAT_FLAGS = ['bold', 'italic', 'underline', 'strikethrough'] as const;
+/** Excel's own limit on a number format code is 255 characters. */
+const MAX_MOVED_NUMBER_FORMAT_LENGTH = 1024;
+
+/** A move's `format`, validated and owned, or undefined. */
+export function sanitized_moved_cell_format(value: unknown): MovedCellFormat | undefined {
+    if (!is_plain_record(value)) return undefined;
+    const out: { -readonly [K in keyof MovedCellFormat]: MovedCellFormat[K] } = {};
+    for (const [key, field] of Object.entries(value)) {
+        if (key === 'numberFormat') {
+            if (!is_plain_record(field) || typeof field.code !== 'string'
+                || field.code.length > MAX_MOVED_NUMBER_FORMAT_LENGTH
+                || (field.date1904 !== undefined && field.date1904 !== true)
+                || Object.keys(field).some((name) => name !== 'code' && name !== 'date1904')) return undefined;
+            out.numberFormat = field.date1904 === true ? { code: field.code, date1904: true } : { code: field.code };
+        } else if ((MOVED_FORMAT_FLAGS as readonly string[]).includes(key) && field === true) {
+            out[key as typeof MOVED_FORMAT_FLAGS[number]] = true;
+        } else {
+            return undefined;
+        }
+    }
+    return out;
+}
+
+function moved_cell_formats_equal(left: MovedCellFormat | undefined, right: MovedCellFormat | undefined): boolean {
+    if (left === undefined || right === undefined) return left === right;
+    return left.numberFormat?.code === right.numberFormat?.code
+        && left.numberFormat?.date1904 === right.numberFormat?.date1904
+        && MOVED_FORMAT_FLAGS.every((flag) => left[flag] === right[flag]);
 }
 
 /** A move's `content` cell, validated, or undefined. */
@@ -2623,7 +2672,8 @@ export function move_provenance_equal(
         || (left?.content === null) !== (right?.content === null)
         || (left?.content === undefined) !== (right?.content === undefined)
         || left?.content?.row !== right?.content?.row
-        || left?.content?.col !== right?.content?.col) return false;
+        || left?.content?.col !== right?.content?.col
+        || !moved_cell_formats_equal(left?.format, right?.format)) return false;
     const left_previous = left?.previous ?? [];
     const right_previous = right?.previous ?? [];
     return left_previous.length === right_previous.length && left_previous.every((move, index) => {
@@ -2993,6 +3043,8 @@ export function sanitized_dirty_entry(entry: {
         && previous_moves.every((move) => move !== undefined)
         && (entry.movedFrom.content === undefined || entry.movedFrom.content === null
             || sanitized_move_content(entry.movedFrom.content) !== undefined)
+        && (entry.movedFrom.format === undefined
+            || sanitized_moved_cell_format(entry.movedFrom.format) !== undefined)
         ? {
             row: entry.movedFrom.row as number,
             col: entry.movedFrom.col as number,
@@ -3005,6 +3057,9 @@ export function sanitized_dirty_entry(entry: {
                 content: entry.movedFrom.content === null
                     ? null
                     : sanitized_move_content(entry.movedFrom.content)!,
+            }),
+            ...(entry.movedFrom.format === undefined ? {} : {
+                format: sanitized_moved_cell_format(entry.movedFrom.format)!,
             }),
         }
         : undefined;

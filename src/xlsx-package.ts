@@ -1991,6 +1991,63 @@ export interface XlsxWorkbookWriteOptions {
 }
 
 /**
+ * The style index each cell takes from the cuts in `edits` that move their
+ * origin's formatting, keyed `row:col`: the style of the saved cell its value
+ * came from, following a cut of a cell an earlier cut filled back to that
+ * cell, or 0 where a later cut took the formatting away.
+ */
+function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]): Map<string, number> {
+    type Step = { readonly row: number; readonly col: number; readonly order: number };
+    const by_cell = new Map(edits.map((edit) => [`${edit.row}:${edit.col}`, edit]));
+    // The cuts that filled a cell, newest last: each takes its source's formatting.
+    const steps_into = (edit: XlsxCellEdit | undefined): Step[] => {
+        const moved = edit?.movedFrom;
+        if (moved?.format !== true) return [];
+        return [
+            ...(moved.previous ?? []).map((step) => ({ row: step.sourceRow, col: step.sourceCol, order: step.order })),
+            { row: moved.row, col: moved.col, order: moved.order ?? 0 },
+        ];
+    };
+    // The latest cut that took each cell's formatting away.
+    const left = new Map<string, number>();
+    for (const edit of edits) {
+        for (const step of steps_into(edit)) {
+            const key = `${step.row}:${step.col}`;
+            left.set(key, Math.max(left.get(key) ?? -1, step.order));
+        }
+    }
+    // Where a cut at `order` from a cell got its formatting: that cell's own,
+    // unless an earlier cut had filled it. Orders fall with every hop.
+    const origin = (from: Step): Step => {
+        let at = from;
+        for (;;) {
+            let earlier: Step | undefined;
+            for (const step of steps_into(by_cell.get(`${at.row}:${at.col}`))) {
+                if (step.order < at.order && (earlier === undefined || step.order >= earlier.order)) earlier = step;
+            }
+            if (earlier === undefined) return at;
+            at = earlier;
+        }
+    };
+    const destinations = new Map<string, Step>();
+    for (const edit of edits) {
+        const moved = edit.movedFrom;
+        if (moved?.format !== true) continue;
+        destinations.set(`${edit.row}:${edit.col}`, origin({ row: moved.row, col: moved.col, order: moved.order ?? 0 }));
+    }
+    const stored = worksheet_cell_value_sources(worksheet_scan_input(content), destinations.values());
+    const styles = new Map<string, number>();
+    for (const edit of edits) {
+        const key = `${edit.row}:${edit.col}`;
+        const from = destinations.get(key);
+        const filled = from === undefined ? -1 : edit.movedFrom!.order ?? 0;
+        if ((left.get(key) ?? -1) > filled) styles.set(key, 0);
+        else if (from !== undefined) styles.set(key, stored.get(`${from.row}:${from.col}`)?.style ?? 0);
+    }
+    return styles;
+}
+
+/**
  * Rewrite several worksheets inside one .xlsx package and serialize it once.
  *
  * Every worksheet replacement is computed before the package is mutated. A bad
@@ -2007,9 +2064,13 @@ export function write_xlsx_workbook_cell_edits(
             || (link_edits?.length ?? 0) > 0
             || (row_changes?.removeRows.length ?? 0) > 0
             || (row_changes?.appendRows.length ?? 0) > 0,
-    ).map((worksheet) => worksheet.edits.some((edit) => edit.carried !== undefined)
-        // Carried content is read from the file below, never taken from a caller.
-        ? { ...worksheet, edits: worksheet.edits.map(({ carried: _carried, ...edit }) => edit) }
+    ).map((worksheet) => worksheet.edits.some((edit) => edit.carried !== undefined || edit.moved_style !== undefined)
+        // Carried content and moved styles are read from the file below, never
+        // taken from a caller.
+        ? {
+            ...worksheet,
+            edits: worksheet.edits.map(({ carried: _carried, moved_style: _moved_style, ...edit }) => edit),
+        }
         : worksheet);
     const structure = options?.structure;
     if (active.length === 0 && structure === undefined) return raw;
@@ -2429,6 +2490,24 @@ export function write_xlsx_workbook_cell_edits(
         if (blank_clears.size) active = active.map(sheet => {
             const clears = blank_clears.get(sheet.sheetIndex);
             return clears ? { ...sheet, edits: [...sheet.edits, ...clears] } : sheet;
+        });
+        // Excel's Cut moves a cell's formatting with its value: the moved cell
+        // takes its origin's style (number format, font, fill, borders) in
+        // place of its own, and the cell it left goes back to the default.
+        active = active.map((sheet) => {
+            if (!moves_by_sheet.has(sheet.sheetIndex)
+                || !sheet.edits.some((edit) => edit.movedFrom?.format === true)) return sheet;
+            const styles = moved_cell_styles(
+                read_worksheet_bytes(sheet.sheetIndex, 'Could not read a worksheet to move a cell\'s style'),
+                sheet.edits,
+            );
+            return styles.size === 0 ? sheet : {
+                ...sheet,
+                edits: sheet.edits.map((edit) => {
+                    const style = styles.get(`${edit.row}:${edit.col}`);
+                    return style === undefined ? edit : { ...edit, moved_style: style };
+                }),
+            };
         });
         // Excel moves a note with its cell. Structural edits are refused on
         // sheets with notes, so these are the moves' own coordinates.

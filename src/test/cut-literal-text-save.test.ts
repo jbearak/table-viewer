@@ -548,9 +548,11 @@ function copy_text(loaded: RowWindow['rows'], row: number, col: number, show_for
     return copied_cell_text(loaded[row][col] as never, show_formatting);
 }
 
-describe('a cut keeps the stored type and value of what it moves', () => {
-    // [row, case]: a number, boolean or date moves as the file stores it, in
-    // the destination's own style, whatever the clipboard text reads as.
+describe('a cut keeps the stored type and value of what it moves, and its formatting', () => {
+    // [row, case]: a number, boolean or date moves as the file stores it,
+    // whatever the clipboard text reads as, and takes its own style along, as
+    // Excel's Cut does: the destination's style is replaced and the source's
+    // goes back to the default.
     it.each([
         [1, 'a percentage'],
         [2, 'sixteen digits'],
@@ -563,34 +565,69 @@ describe('a cut keeps the stored type and value of what it moves', () => {
         [9, 'a number into a text-format cell'],
         // Already kept as the number before: the clipboard text reads as it.
         [14, 'a plain number'],
-    ].flatMap(([row, name]) => [[row, name, false], [row, name, true]] as const))(
+        [18, 'a bold, filled, bordered number into an italic cell'],
+    ].flatMap(([row, name]) => [[row, name, false], [row, name, true]] as [number, string, boolean][]))(
         'row %i: %s, Formatting on: %s', async (row, _case, show_formatting) => {
-        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 17, show_formatting);
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, show_formatting);
         // With Formatting on the clipboard holds what the cell shows: 33.33%, 2024-03-15.
         await cut_cell([1, row - 1], [2, row - 1], copy_text(loaded, row - 1, 1, show_formatting));
         await save_store(viewer, store);
         const before = stored(bytes, `B${row}`)!;
-        const destination = stored(bytes, `C${row}`);
-        expect(stored(viewer.file.bytes, `C${row}`)).toEqual({ t: before.t, s: destination?.s ?? null, v: before.v });
-        expect(stored(viewer.file.bytes, `B${row}`)?.v ?? null).toBeNull();
+        expect(stored(viewer.file.bytes, `C${row}`)).toEqual(before);
+        expect(stored(viewer.file.bytes, `B${row}`)).toMatchObject({ s: null, v: null });
+    });
+
+    it('moves a formula with its formatting', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+        await cut_cell([1, 18], [2, 18], loaded[18][1]!.formula!);
+        await save_store(viewer, store);
+        expect(cell_xml(viewer.file.bytes, 'C19')).toContain('<f>B14*2</f>');
+        expect(stored(viewer.file.bytes, 'C19')?.s).toBe(stored(bytes, 'B19')!.s);
+        expect(stored(viewer.file.bytes, 'B19')?.s ?? null).toBeNull();
     });
 
     it('moves a stored ISO date as the date it is', async () => {
         const { bytes, viewer, store, loaded } = await open_moves(MOVED_ISO, 1);
         await cut_cell([1, 0], [2, 0], copy_text(loaded, 0, 1));
         await save_store(viewer, store);
-        expect(stored(viewer.file.bytes, 'C1')).toEqual({ t: 'd', s: null, v: stored(bytes, 'B1')!.v });
+        expect(stored(viewer.file.bytes, 'C1')).toEqual(stored(bytes, 'B1'));
     });
 
-    it('moves nothing from a styled cell with no value', async () => {
-        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17);
+    it('moves only the formatting of a styled cell with no value', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
         expect(copy_text(loaded, 12, 1)).toBe('');
         await cut_cell([1, 12], [2, 12], '');
-        const payload = collect_save_payload(store.snapshot());
-        if (payload.status === 'ready' && Object.keys(payload.dirtyEdits).length > 0) {
-            await save_store(viewer, store);
-        }
-        expect(stored(viewer.file.bytes, 'C13')?.v ?? null).toBeNull();
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C13')).toEqual({ ...stored(bytes, 'B13')!, v: null });
+        expect(stored(viewer.file.bytes, 'B13')?.s ?? null).toBeNull();
+    });
+
+    // A cut that an earlier cut filled moves the formatting it brought.
+    it('moves the formatting a chain of cuts brought', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+        await cut_cell([1, 0], [2, 0], copy_text(loaded, 0, 1));
+        await cut_cell([2, 0], [2, 13], copy_text(loaded, 0, 1));
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C14')).toEqual(stored(bytes, 'B1'));
+        expect(stored(viewer.file.bytes, 'C1')?.s ?? null).toBeNull();
+        expect(stored(viewer.file.bytes, 'B1')?.s ?? null).toBeNull();
+    });
+
+    it('shows a cut value in the formatting Save gives it', async () => {
+        const { store, loaded } = await open_moves(MOVED_TYPES, 19, true);
+        // The date's own format, not C6's General; C18's 0.000 and italic give way to 0.0 and bold.
+        await cut_cell([1, 5], [2, 5], copy_text(loaded, 5, 1, true));
+        expect(painted(2, 5)).toBe('2024-03-15');
+        await cut_cell([1, 17], [2, 17], copy_text(loaded, 17, 1, true));
+        expect(painted(2, 17)).toBe('7.3');
+        const font = (col: number, row: number) => {
+            const cell = grid_mock.props!.getCellContent!([col, row]) as { themeOverride?: { baseFontStyle?: string } };
+            return cell.themeOverride?.baseFontStyle ?? '';
+        };
+        expect(font(2, 17)).toContain('600');
+        expect(font(2, 17)).not.toContain('italic');
+        expect(store.snapshot().get('17:2')?.movedFrom?.format)
+            .toEqual({ numberFormat: { code: '0.0' }, bold: true });
     });
 
     // A link with no cell of its own shows its display text, which a cut
@@ -598,7 +635,7 @@ describe('a cut keeps the stored type and value of what it moves', () => {
     it.each([[15, 'B15', '1e3'], [16, 'B16:B16', '1e3'], [17, 'B17', '123']])(
         'row %i: the label of a one-cell link %s',
         async (row, _ref, label) => {
-            const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17);
+            const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
             expect(copy_text(loaded, row - 1, 1)).toBe(label);
             await cut_cell([1, row - 1], [2, row - 1], label);
             await save_store(viewer, store);
@@ -633,7 +670,7 @@ function painted(col: number, display_row: number): string | undefined {
 
 describe('a cut string stays the string it was, before Save too', () => {
     it('shows a cut string as its text before Save, Formatting on', async () => {
-        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17, true);
+        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
         await cut_cell([1, 9], [2, 9], copy_text(loaded, 9, 1));
         expect(painted(2, 9)).toBe('1e3');
         await cut_cell([1, 10], [2, 10], copy_text(loaded, 10, 1));
@@ -647,7 +684,7 @@ describe('a cut string stays the string it was, before Save too', () => {
     });
 
     it('reads typed or outside text as typed input, as before', async () => {
-        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 17, true);
+        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
         // A cut string retyped by hand, and text from another program.
         await cut_cell([1, 9], [2, 9], copy_text(loaded, 9, 1));
         await paste_cell([2, 9], '1e3', undefined, 'edit');

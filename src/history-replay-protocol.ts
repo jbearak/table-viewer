@@ -1043,6 +1043,9 @@ export function history_replay_proposal_digest(
                             write.entry.movedFrom.content.col,
                         ],
                     ]),
+                    ...(write.entry.movedFrom.format === undefined ? [] : [
+                        ['format', write.entry.movedFrom.format],
+                    ]),
                 ],
                 write.entry.valueEditOrder ?? null,
                 write.entry.formulaReferenceBases ?? null,

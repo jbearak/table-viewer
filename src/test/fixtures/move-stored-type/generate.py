@@ -2,13 +2,14 @@
 
 Each row names its case in A, holds the source in B, and gives C (blank)
 the destination's own number format. Rows 15-17 have no B cell: their
-one-cell links supply the label the grid shows.
+one-cell links supply the label the grid shows. Row 18's B is bold, filled
+and bordered, its C italic; row 19's B is a formatted formula.
 """
 from datetime import datetime
 from pathlib import Path
 
 import openpyxl
-from openpyxl.styles import PatternFill
+from openpyxl.styles import Border, Font, PatternFill, Side
 from openpyxl.worksheet.hyperlink import Hyperlink
 
 HERE = Path(__file__).parent
@@ -52,6 +53,18 @@ def build():
         anchor = sheet.cell(row, 1)
         anchor.hyperlink = Hyperlink(ref=anchor.coordinate, location='Data!A1', display=display, tooltip='Go')
         anchor.hyperlink.ref = ref
+
+    sheet.cell(18, 1, 'styled')
+    styled = sheet.cell(18, 2, 7.25)
+    styled.number_format = '0.0'
+    styled.font = Font(bold=True)
+    styled.fill = PatternFill('solid', fgColor='FFFF00')
+    styled.border = Border(bottom=Side(style='thin'))
+    sheet.cell(18, 3).font = Font(italic=True)
+    sheet.cell(18, 3).number_format = '0.000'
+    sheet.cell(19, 1, 'formula')
+    sheet.cell(19, 2, '=B14*2').number_format = '0.0'
+    sheet.cell(19, 3).number_format = '0.000'
     book.save(HERE / 'moved-types.xlsx')
 
     iso = openpyxl.Workbook()
