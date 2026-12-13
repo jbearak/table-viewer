@@ -73,22 +73,6 @@ export const PARQUET_PAGE_CACHE_BYTES = 32 * 1024 * 1024;
 
 /** Rows decoded at a time for rendered windows, at most. */
 export const PARQUET_BLOCK_ROWS = 2048;
-
-/** V8 copies shorter substrings; from this length a substring points into
- *  the string it was cut from. */
-const MIN_SHARED_SUBSTRING = 13;
-
-/**
- * `text` as a string of its own, by encoding and decoding it, so it keeps
- * nothing it was cut from. Lossless for well-formed text, which is all a
- * UTF-8 decode produces; anything else is returned as it is rather than
- * have its lone surrogates replaced.
- */
-function own_copy(text: string): string {
-    const checked = text as string & { isWellFormed?: () => boolean };
-    if (checked.isWellFormed?.() === false) return text;
-    return Buffer.from(text, 'utf8').toString('utf8');
-}
 /** What one block's decoded columns may hold, by the footer's bounds. */
 export const PARQUET_BLOCK_BUDGET = 32 * 1024 * 1024;
 /** What one batch of a raw scan may hold, by the footer's bounds. */
@@ -912,13 +896,6 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         column: number,
     ): RenderedCell {
         const raw_cell = this.raw_value(plan, value, row, column);
-        // pqparser decodes a read's text as one string and hands out pieces
-        // of it, so one kept piece keeps the whole read (a few rows of a
-        // heavy column held ~100 MB). A rendered cell can outlive the read in
-        // the panel's row cache, so it keeps a copy of its own text.
-        if (typeof raw_cell.raw === 'string' && raw_cell.raw.length >= MIN_SHARED_SUBSTRING) {
-            raw_cell.raw = own_copy(raw_cell.raw);
-        }
         return rendered_cell(raw_cell, format_cell(plan, labels, raw_cell, value));
     }
 

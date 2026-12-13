@@ -61,6 +61,7 @@ import {
     MEASURED_PAGE_GATE_BYTES,
     page_rows_for_row_bytes,
     rendered_cell_weight,
+    rows_with_own_text,
     TextUnitMemo,
 } from './data-source/row-text-weight';
 import { MAX_PENDING_APPENDED_ROWS } from './pending-changes';
@@ -2366,6 +2367,13 @@ export class ViewerPanelCore {
                 };
                 withheld = true;
                 this.on_row_withheld?.(msg.sheetIndex, window.sourceRows[0]);
+            }
+            if (measure !== undefined && (this.row_bytes_floor.get(msg.sheetIndex) ?? 0) > 0) {
+                // A sheet paged down for heavy rows keeps many small windows
+                // cached, and pqparser's cells are pieces of a whole decoded
+                // read: give the cached cells text of their own. Other sheets'
+                // windows are big enough to leave the cache as they did.
+                window = { ...window, rows: rows_with_own_text(window.rows) };
             }
             const weight = this.row_window_weight(window);
             if (measure !== undefined) {
