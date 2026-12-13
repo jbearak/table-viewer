@@ -1153,6 +1153,9 @@ export const NATIVE_PASTE_UNLOADED_MESSAGE =
 /** A cut's paste whose source rows were evicted since the cut. */
 export const NATIVE_PASTE_CUT_UNLOADED_MESSAGE =
     'Nothing was pasted: some of the cut rows are no longer loaded. Scroll back through them, then paste again.';
+/** A paste whose rows the loader cannot hold resident together, however one scrolls. */
+export const NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE =
+    'Nothing was pasted: it changes more rows than can be loaded at once. Paste a smaller range.';
 /** A paste that would change a row too large to display, whose cells read as a blank stand-in. */
 export const NATIVE_PASTE_WITHHELD_MESSAGE =
     'Nothing was pasted: some of the rows it would change are too large to display.';
@@ -2484,6 +2487,7 @@ export function GridShell({
         get_compare_base,
         sample_loaded_rows,
         get_page_size,
+        get_max_resident_pages,
         is_row_withheld,
         resident_row_ranges,
         present_saved_cells,
@@ -4173,7 +4177,12 @@ export function GridShell({
      * under the head's ticket, however many awaits lie between the event and
      * the call.
      */
-    const paste_tickets_ref = useRef<{ readonly ticket: number | undefined; edited: boolean }[]>([]);
+    const paste_tickets_ref = useRef<{
+        readonly ticket: number | undefined;
+        edited: boolean;
+        /** Row holds `loaded_paste_rows` took for the rows it vetted, released when the paste ends. */
+        pins?: symbol[];
+    }[]>([]);
     const running_paste_ticket = useCallback(
         (): number | undefined => paste_tickets_ref.current[0]?.ticket,
         [],
@@ -4267,12 +4276,13 @@ export function GridShell({
         // Taken now, while the event that carries the person's intent is
         // live: the paste then crosses the session, the clipboard, and the
         // rows it needs added before it reaches the store.
-        const queued = { ticket: take_gesture_ticket(), edited: false };
+        const queued: (typeof paste_tickets_ref.current)[number] = { ticket: take_gesture_ticket(), edited: false };
         paste_tickets_ref.current.push(queued);
         void pasted.then(() => {
             session_requests_ref.current -= 1;
             const at = paste_tickets_ref.current.indexOf(queued);
             if (at >= 0) paste_tickets_ref.current.splice(at, 1);
+            for (const pin of queued.pins ?? []) unpin_rows(pin);
             // Finished with no edit taken for it: its session was refused,
             // its rows or its rectangle were refused, or its edit was (the
             // pending-changes limit, say). It recorded nothing.
@@ -4280,7 +4290,7 @@ export function GridShell({
             notify_session_idle();
         });
         return ensure_edit_session();
-    }, [ensure_edit_session, gesture_unrecorded, notify_session_idle, take_gesture_ticket]);
+    }, [ensure_edit_session, gesture_unrecorded, notify_session_idle, take_gesture_ticket, unpin_rows]);
     const acquire_session_for_drag = useCallback(() => {
         if (drag_holds_session_ref.current) return;
         drag_holds_session_ref.current = true;
@@ -13308,6 +13318,9 @@ export function GridShell({
     // cells. Rows the paste appends are not checked (they do not exist yet),
     // nor are rows whose destination cells are all covered merge cells, which
     // take no write. Pending rows live in the store, so they are loaded.
+    // Admitted, the rows it vetted are pinned until the paste ends: Glide can
+    // await the host for appended rows before it writes, and an eviction in
+    // that wait would drop part of the paste.
     const loaded_paste_rows = useCallback((
         target: Item,
         values: readonly (readonly string[])[],
@@ -13317,36 +13330,44 @@ export function GridShell({
         // disk), so every resident source row is outdated.
         if (report_rows_unavailable()) return false;
         const projection = pending_projection_ref.current;
-        // A source-backed row's state; undefined for a pending or removed row.
-        const row_state = (row: number): 'loaded' | 'unloaded' | 'withheld' | undefined => {
+        const page_size = get_page_size();
+        const max_pages = get_max_resident_pages();
+        // The loader rows (source-display rows) the paste reads or writes.
+        const loader_rows = new Set<number>();
+        const pages = new Set<number>();
+        let unloaded: string | undefined;
+        let withheld = false;
+        // Note a source-backed row the paste depends on; false for a pending
+        // or removed row (the store holds it, or it takes no write).
+        const depend_on = (row: number, unloaded_message: string): boolean => {
             const projected = projection.row_at(row);
-            if (projected !== undefined && projected.kind !== 'source') return undefined;
+            if (projected !== undefined && projected.kind !== 'source') return false;
             const source_display_row = projected?.kind === 'source' ? projected.sourceDisplayRow : row;
+            loader_rows.add(source_display_row);
+            pages.add(Math.floor(source_display_row / page_size));
             // First: a workbook's heavy row is a resident page that stops
             // short of it, which reads as no row but will never load.
-            if (is_row_withheld(source_display_row)) return 'withheld';
-            return get_row_ref.current(source_display_row) === undefined ? 'unloaded' : 'loaded';
+            if (is_row_withheld(source_display_row)) withheld = true;
+            else if (get_row_ref.current(source_display_row) === undefined) unloaded ??= unloaded_message;
+            return true;
         };
+        // More pages than the cache keeps: no scrolling loads them all.
+        const too_many = () => pages.size > max_pages;
         const width = values.reduce((max, row) => Math.max(max, row.length), 0);
         const first_column = Math.max(0, target[0]);
         const end_column = Math.min(display_column_count, target[0] + width);
         const end_row = Math.min(projection.rowCount, target[1] + values.length);
-        let failure: string | undefined;
-        for (let row = Math.max(0, target[1]); row < end_row && failure === undefined; row++) {
-            const state = row_state(row);
-            if (state === undefined) continue;
+        for (let row = Math.max(0, target[1]); row < end_row && !withheld; row++) {
             const covered = merge_index.row_lookup(row);
             let writes = false;
             for (let column = first_column; column < end_column && !writes; column++) {
                 writes = !covered(column);
             }
-            if (!writes) continue;
-            if (state === 'unloaded') failure = NATIVE_PASTE_UNLOADED_MESSAGE;
-            else if (state === 'withheld') failure = NATIVE_PASTE_WITHHELD_MESSAGE;
+            if (writes) depend_on(row, NATIVE_PASTE_UNLOADED_MESSAGE);
         }
         const seen = new Set<string>();
         for (const { rowIdentity, gridLocation } of cut_sources ?? []) {
-            if (failure !== undefined) break;
+            if (withheld) break;
             const key = rowIdentity.kind === 'source'
                 ? `source:${rowIdentity.sourceRow}`
                 : `pending:${rowIdentity.pendingRowId}`;
@@ -13357,19 +13378,41 @@ export function GridShell({
             // row is taken as it. A row the cut no longer finds otherwise is
             // refused, and said, when the move is applied (`on_cells_edited`).
             const row = projection.display_row_for_identity(rowIdentity);
-            const state = row !== undefined
-                ? row_state(row)
-                : rowIdentity.kind === 'source' && row_state(gridLocation[1]) === 'unloaded'
-                    ? 'unloaded'
-                    : undefined;
-            if (state === undefined) continue;
-            if (state === 'unloaded') failure = NATIVE_PASTE_CUT_UNLOADED_MESSAGE;
-            else if (state === 'withheld') failure = NATIVE_PASTE_WITHHELD_MESSAGE;
+            if (row !== undefined) {
+                depend_on(row, NATIVE_PASTE_CUT_UNLOADED_MESSAGE);
+                continue;
+            }
+            if (rowIdentity.kind !== 'source') continue;
+            const at = projection.row_at(gridLocation[1]);
+            const source_display_row = at?.kind === 'source' ? at.sourceDisplayRow : undefined;
+            if (source_display_row !== undefined && get_row_ref.current(source_display_row) === undefined) {
+                depend_on(gridLocation[1], NATIVE_PASTE_CUT_UNLOADED_MESSAGE);
+            }
         }
-        if (failure === undefined) return true;
-        host_bridge.postMessage({ type: 'showWarning', message: failure });
-        return false;
-    }, [display_column_count, is_row_withheld, merge_index, report_rows_unavailable]);
+        const failure = withheld
+            ? NATIVE_PASTE_WITHHELD_MESSAGE
+            : unloaded !== undefined && too_many()
+                ? NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE
+                : unloaded;
+        if (failure !== undefined) {
+            host_bridge.postMessage({ type: 'showWarning', message: failure });
+            return false;
+        }
+        const running = paste_tickets_ref.current[0];
+        if (running !== undefined && loader_rows.size > 0) {
+            const sorted = [...loader_rows].sort((a, b) => a - b);
+            let run_start = sorted[0];
+            for (let i = 1; i <= sorted.length; i++) {
+                if (i < sorted.length && sorted[i] === sorted[i - 1] + 1) continue;
+                (running.pins ??= []).push(pin_rows(run_start, sorted[i - 1]));
+                run_start = sorted[i];
+            }
+        }
+        return true;
+    }, [
+        display_column_count, get_max_resident_pages, get_page_size, is_row_withheld,
+        merge_index, pin_rows, report_rows_unavailable,
+    ]);
     const allow_paste_for_glide = useCallback(
         (
             target: Item,

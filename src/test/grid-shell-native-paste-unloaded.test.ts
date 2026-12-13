@@ -13,9 +13,11 @@ import { create_history_store } from '../webview/history-store';
 import { create_pending_row_store } from '../webview/pending-row-store';
 import { CompactSelection, type DataEditorProps, type GridCell } from '../webview/glide-data-grid';
 import { FILE_CHANGED_WHILE_LOADING_MESSAGE } from '../webview/row-structure-model';
+import type { MergeRange } from '../types';
 import {
     GridShell,
     NATIVE_PASTE_CUT_UNLOADED_MESSAGE,
+    NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE,
     NATIVE_PASTE_UNLOADED_MESSAGE,
     NATIVE_PASTE_WITHHELD_MESSAGE,
     type AppendRowsAdmission,
@@ -119,14 +121,20 @@ async function mount(options: {
     readonly withheld?: ReadonlySet<number>;
     /** Pages the host answers unavailable, as for a file changed on disk. */
     readonly unavailable?: ReadonlySet<number>;
+    /** Pages the host answers with no rows, as a workbook answers a row too heavy to post. */
+    readonly short?: ReadonlySet<number>;
     /** Data rows in the file. */
     readonly rows?: number;
+    readonly merges?: readonly MergeRange[];
+    /** Hold each append admission until `release_append` is called. */
+    readonly hold_append?: boolean;
 } = {}) {
     const total = options.rows ?? ROWS;
     const source = new CsvDataSource(Buffer.from(csv_of(total)), ',', total, { firstRowIsHeader: true });
-    const source_row = (display: number) => options.sorted ? total - 1 - display : display;
+    let source_row = (display: number) => options.sorted ? total - 1 - display : display;
     ctx.answer = (start, count) => {
         if (options.unavailable?.has(start)) return { unavailable: true };
+        if (options.short?.has(start)) return { rows: [], sourceRows: [] };
         const end = Math.min(total, start + count);
         const sourceRows = Array.from({ length: end - start }, (_, i) => source_row(start + i));
         if (options.withheld?.has(start)) {
@@ -139,7 +147,12 @@ async function mount(options: {
     const history = create_history_store();
     const pending = create_pending_row_store({ session_id: 's' });
     let next_row = 0;
-    const on_append_rows = vi.fn(async (count: number): Promise<AppendRowsAdmission> => ({
+    let release_append = () => {};
+    const on_append_rows = vi.fn(async (count: number): Promise<AppendRowsAdmission> => {
+        if (options.hold_append) await new Promise<void>((resolve) => { release_append = resolve; });
+        return admission(count);
+    });
+    const admission = (count: number): AppendRowsAdmission => ({
         rowIds: Array.from({ length: count }, () => `appended-${next_row++}`),
         formatTemplate: { id: 'plain', format: { kind: 'none' } },
         appendBasis: {
@@ -149,7 +162,7 @@ async function mount(options: {
             schemaFingerprint: 'schema',
         },
         settle: vi.fn(),
-    }));
+    });
     const props = {
         sheet_meta: source.meta().sheets[0],
         sheet_index: 0,
@@ -163,7 +176,7 @@ async function mount(options: {
         on_columns_resized: vi.fn(),
         row_heights: {},
         on_row_resize: vi.fn(),
-        merges: [],
+        merges: options.merges ?? [],
         editing_session_held: true,
         csv_editable: true,
         edit_session_id: 's',
@@ -187,18 +200,19 @@ async function mount(options: {
         });
     });
     const clipboard = new Map<string, string>();
-    /** Select the first 60 data cells of the first visible column and copy or cut them. */
-    const take = async (action: 'copy' | 'cut') => {
+    /** Select the first `height` data cells of the first visible column and copy or cut them. */
+    const take = async (action: 'copy' | 'cut', height = 60) => {
         await show(0);
-        await select(0, 0, 60);
+        await select(0, 0, height);
         clipboard.clear();
         fireEvent[action](window, {
             clipboardData: { types: [], setData: (t: string, v: string) => clipboard.set(t, v) },
         });
-        expect(clipboard.get('text/plain')?.split('\n')).toHaveLength(60);
+        expect(clipboard.get('text/plain')?.split('\n')).toHaveLength(height);
     };
     /** Paste the clipboard at data row `row` of the last visible column. */
-    const paste_at = async (row: number, scroll = true) => {
+    /** Start a paste of the clipboard at data row `row` of the last visible column. */
+    const start_paste = async (row: number, scroll = true) => {
         if (scroll) await show(Math.max(0, row - 4));
         await select(1, row, 1);
         ctx.pasted = undefined;
@@ -208,20 +222,38 @@ async function mount(options: {
             });
         });
         expect(ctx.pasted).toBeDefined();
-        // Awaited outside act: a paste that appends rows waits for the grid
-        // to render them, which act would hold until its scope ends.
-        const was_act = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
-        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
-        try {
-            await ctx.pasted;
-        } finally {
-            (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = was_act;
+        const pasted = ctx.pasted!;
+        /** Wait for the paste to end. */
+        return async () => {
+            // Awaited outside act: a paste that appends rows waits for the grid
+            // to render them, which act would hold until its scope ends.
+            const was_act = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+            (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+            try {
+                await pasted;
+            } finally {
+                (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = was_act;
+            }
+            await act(async () => {});
+        };
+    };
+    const paste_at = async (row: number, scroll = true) => (await start_paste(row, scroll))();
+    /** Scroll page by page through display rows [from, to), waiting for each page to land. */
+    const scroll_through = async (from: number, to: number) => {
+        for (let row = from; row < to; row += 100) {
+            await show(row);
+            await vi.waitUntil(() => text(0, row) !== '');
         }
-        await act(async () => {});
     };
     const text = (column: number, row: number) =>
         (grid().getCellContent([column, row]) as GridCell & { displayData?: string }).displayData;
-    return { store, history, pending, on_append_rows, show, select, take, paste_at, text };
+    return {
+        store, history, pending, on_append_rows, show, select, take, start_paste, paste_at,
+        scroll_through, text,
+        release_append: () => release_append(),
+        /** Answer later requests with another source row for each display row. */
+        remap: (next: (display: number) => number) => { source_row = next; },
+    };
 }
 
 /** The values data rows 50-109 of the last visible column show. */
@@ -277,10 +309,7 @@ it('stops a Cut pasted after its own rows were evicted, then moves it once they 
     const view = await mount({ rows: 10_000 });
     await view.take('cut');
     await view.select(1, 9000, 1);
-    for (let page = 10; page < 100; page++) {
-        await view.show(page * 100);
-        await vi.waitUntil(() => view.text(0, page * 100) === `new${page * 100}`);
-    }
+    await view.scroll_through(1000, 10_000);
     await vi.waitUntil(() => view.text(0, 0) !== 'new0');
     await view.paste_at(9000);
     expect(view.store.snapshot().size).toBe(0);
@@ -367,4 +396,83 @@ it('still appends the rows a paste past the last row needs', async () => {
     await view.show(ROWS - 30);
     expect(Array.from({ length: 60 }, (_, i) => view.text(1, ROWS - 30 + i)))
         .toEqual(Array.from({ length: 60 }, (_, i) => `new${i}`));
+});
+
+it('keeps the rows it vetted loaded while it waits for the rows it appends', async () => {
+    const view = await mount({ rows: 10_000, hold_append: true });
+    await view.take('copy');
+    const finish = await view.start_paste(9970);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    // Scrolling away meanwhile would evict rows 9970-9999.
+    await view.scroll_through(1000, 9900);
+    view.release_append();
+    await finish();
+    expect(ctx.warnings).toEqual([]);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(30);
+    await view.show(9966);
+    await vi.waitUntil(() => view.text(0, 9970) === 'new9970');
+    expect(Array.from({ length: 60 }, (_, i) => view.text(1, 9970 + i)))
+        .toEqual(Array.from({ length: 60 }, (_, i) => `new${i}`));
+});
+
+it('pastes over an unloaded row whose destination cells are all covered by a merge', async () => {
+    // Rows 100-109 of the last visible column are covered by a merge anchored at row 99.
+    const view = await mount({ merges: [{ startRow: 99, endRow: 109, startCol: 1, endCol: 1 }] });
+    await view.take('copy');
+    await view.paste_at(50);
+    expect(ctx.warnings).toEqual([]);
+    expect(view.store.snapshot().size).toBe(50);
+});
+
+it('pastes over pending rows in its range, which are never loaded from the file', async () => {
+    const view = await mount();
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    await view.paste_at(ROWS - 30);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(30);
+    // Rows 480-499 are the file's, 500-529 pending, 530-539 appended now.
+    await view.paste_at(ROWS - 20);
+    expect(ctx.warnings).toEqual([]);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(40);
+    await view.show(ROWS - 20);
+    expect(Array.from({ length: 60 }, (_, i) => view.text(1, ROWS - 20 + i)))
+        .toEqual(Array.from({ length: 60 }, (_, i) => `new${i}`));
+});
+
+it('says a workbook row held back for size is too large, not unloaded', async () => {
+    // A workbook answers a heavy row with a page that stops short of it.
+    const view = await mount({ short: new Set([100]) });
+    await view.show(110);
+    await view.take('copy');
+    await view.paste_at(50);
+    expect(view.store.snapshot().size).toBe(0);
+    expect(ctx.warnings).toEqual([NATIVE_PASTE_WITHHELD_MESSAGE]);
+});
+
+it('refuses a Cut whose rows moved and were evicted when the move is applied', async () => {
+    const view = await mount({ rows: 10_000 });
+    await view.take('cut');
+    await view.select(1, 9000, 1);
+    await view.scroll_through(1000, 10_000);
+    await vi.waitUntil(() => view.text(0, 0) !== 'new0');
+    // The host now answers display rows 0-99 with source rows 100-199 and
+    // 100-199 with 0-99: the cut rows sit on a page that is not loaded, and
+    // other rows are loaded where the cut left them.
+    view.remap((display) => display < 100 ? display + 100 : display < 200 ? display - 100 : display);
+    await view.show(0);
+    await vi.waitUntil(() => view.text(0, 0) === 'new100');
+    await view.paste_at(9000);
+    expect(view.store.snapshot().size).toBe(0);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(0);
+    expect(ctx.warnings[0]).toBe('The cut source row no longer exists, so nothing was pasted.');
+});
+
+it('suggests a smaller range when its rows are more than the loader keeps', async () => {
+    const view = await mount({ rows: 12_000 });
+    await view.take('copy', 6000);
+    ctx.warnings = [];
+    // 6,000 rows on 60 pages; the loader keeps 50.
+    await view.paste_at(6000);
+    expect(view.store.snapshot().size).toBe(0);
+    expect(ctx.warnings).toEqual([NATIVE_PASTE_TOO_MANY_ROWS_MESSAGE]);
 });

@@ -921,9 +921,13 @@ export class RowLoader {
         return protect;
     }
 
-    private evict(): void {
+    /**
+     * The pages the cache keeps resident before it evicts, after its cell and
+     * byte caps; outstanding bulk loads and pins may hold more for a while.
+     */
+    get max_resident_pages(): number {
         const page_cells = this.page_size * this.column_count;
-        const effective_max_pages = Math.min(
+        return Math.min(
             this.max_pages,
             Math.max(1, Math.floor(this.max_cached_cells / page_cells)),
             this.row_bytes > 0
@@ -933,6 +937,10 @@ export class RowLoader {
                 ))
                 : this.max_pages,
         );
+    }
+
+    private evict(): void {
+        const effective_max_pages = this.max_resident_pages;
         if (this.pages.size <= effective_max_pages) return;
         const protect = this.protected_pages();
         while (this.pages.size > effective_max_pages) {
