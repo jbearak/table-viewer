@@ -696,7 +696,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
 
     /**
      * After the reader stopped for want of memory: a new reader over the same
-     * file. False when the error is another, or no new reader can be opened.
+     * file. False when the error is another, or no new reader can be opened;
+     * a file changed on disk since it opened throws `SourceFileChangedError`.
      */
     private recover(error: unknown): boolean {
         if (!is_reader_out_of_memory(error)) return false;

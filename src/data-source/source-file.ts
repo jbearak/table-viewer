@@ -18,6 +18,33 @@ function abort_error(format: string): Error {
     return error;
 }
 
+/**
+ * The bytes behind a source's descriptor changed after it opened: written in
+ * place. What the source decoded at open (a footer, a header) no longer
+ * describes them, so nothing more is read; the file is loaded again instead.
+ */
+export class SourceFileChangedError extends Error {
+    constructor(format: string) {
+        super(`The ${format} file changed on disk after it was opened.`);
+        this.name = 'SourceFileChangedError';
+    }
+}
+
+/** Whether `error`, or an error it was raised for, is a {@link SourceFileChangedError}. */
+export function is_source_file_changed(error: unknown): boolean {
+    for (let e = error; e instanceof Error; e = e.cause) {
+        if (e instanceof SourceFileChangedError) return true;
+    }
+    return false;
+}
+
+/**
+ * The same bytes, as far as the file system says: the same file, size and
+ * modification time. The change time is left out on purpose. It also moves
+ * when only the file's metadata does (permissions, owner, or the path
+ * replaced by another file, which unlinks this one), none of which changes
+ * what the descriptor reads; a write moves the modification time.
+ */
 function same_descriptor(left: fs.Stats, right: fs.Stats): boolean {
     return left.dev === right.dev
         && left.ino === right.ino
@@ -33,6 +60,9 @@ function same_descriptor(left: fs.Stats, right: fs.Stats): boolean {
  */
 export class SourceFile {
     private fd: number | null;
+    /** The descriptor's file before anything was read through it. */
+    private readonly opened: fs.Stats;
+    private changed = false;
 
     constructor(
         fd: number,
@@ -40,6 +70,19 @@ export class SourceFile {
         private readonly format: string,
     ) {
         this.fd = fd;
+        this.opened = fs.fstatSync(fd);
+    }
+
+    /**
+     * Throw a {@link SourceFileChangedError} if the descriptor's bytes may no
+     * longer be the ones it opened over, and from then on. A read checks
+     * after it returns: a write before or during it has moved the file's
+     * modification time by then, and one after it did not touch what it read.
+     */
+    assert_unchanged(): void {
+        if (!this.changed && same_descriptor(this.opened, fs.fstatSync(this.descriptor))) return;
+        this.changed = true;
+        throw new SourceFileChangedError(this.format);
     }
 
     get descriptor(): number {

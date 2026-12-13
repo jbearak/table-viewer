@@ -5182,6 +5182,18 @@ export function attach_viewer(
         if (warning !== undefined) host.ui.show_warning(warning);
     }
 
+    /**
+     * A file-backed source found its file written in place before the watcher
+     * reported it (or with no report at all): load the file again rather than
+     * read on with the layout parsed when it opened. Forced, since a file
+     * rewritten with the same bytes is otherwise kept, still over a
+     * descriptor that refuses every read.
+     */
+    function reload_changed_source(changed: DataSource): void {
+        if (disposed || source !== changed) return;
+        void refresh_panel_source(true, 'fileReload');
+    }
+
     function flush_sheet_selections(): void {
         if (
             disposed
@@ -9774,6 +9786,7 @@ export function attach_viewer(
                     durableRowHeights: durable_row_heights,
                     ...(compare_mode ? { onRowWindowServed: start_compare_diff } : {}),
                     onRowWithheld: note_row_withheld,
+                    onSourceChanged: reload_changed_source,
                     onTransformAnswered: note_transform_answered,
                     settleTransforms: true,
                     transformCommit: transform_commit_record,

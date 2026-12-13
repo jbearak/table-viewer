@@ -7,6 +7,8 @@ import { ParquetReader, openParquet, type ReadRange } from 'pqparser';
 import { FileParquetDataSource } from '../data-source/file-parquet-source';
 import { DEFERRED_COMPARISON_IDENTITY, type RawCell, type RenderedCell } from '../data-source/interface';
 import { ParquetDataSource } from '../data-source/parquet-source';
+import { SourceFileChangedError } from '../data-source/source-file';
+import { ViewerPanelCore } from '../panel-core';
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'parquet');
 
@@ -343,6 +345,36 @@ describe('Parquet reads the reader runs out of memory for', () => {
         }
     });
 
+    it.each(['permissions', 'path replaced by a copy'])(
+        'reopens over a file whose %s changed, and reads every row',
+        async (change) => {
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-metadata-'));
+            const file = path.join(directory, 'rows.parquet');
+            fs.writeFileSync(file, writeParquet({
+                variables: [
+                    { name: 'id', type: 'long', values: Array.from({ length: 1000 }, (_, row) => row) },
+                    { name: 'text', type: 'string', values: Array.from({ length: 1000 }, (_, row) => `text ${row}`) },
+                ],
+            }));
+            const source = await FileParquetDataSource.open(file);
+            try {
+                if (change === 'permissions') fs.chmodSync(file, 0o600);
+                else {
+                    fs.copyFileSync(file, `${file}.next`);
+                    fs.renameSync(`${file}.next`, file);
+                }
+                stop_reads(64);
+                const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
+                expect(source.read_rows(0, 400, 300).rows.map((row) => row[1]?.raw))
+                    .toEqual(Array.from({ length: 300 }, (_, i) => `text ${400 + i}`));
+                expect(reopen).toHaveBeenCalled();
+            } finally {
+                source.close();
+                fs.rmSync(directory, { recursive: true, force: true });
+            }
+        },
+    );
+
     it('keeps windows small where ranges were too large, beside a row too large alone', async () => {
         const source = await text_source();
         try {
@@ -391,24 +423,118 @@ describe('Parquet reads the reader runs out of memory for', () => {
     });
 });
 
-describe('Parquet readers opened again', () => {
-    it('opens a new reader only over the file as it was opened', async () => {
-        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-reopen-'));
+describe('Parquet files changed under an open source', () => {
+    let directory: string;
+    afterEach(() => {
+        if (directory !== undefined) fs.rmSync(directory, { recursive: true, force: true });
+    });
+
+    /** Files of the same layout and size for each `revision` (0 or 1): ids from 100000 or 200000. */
+    function revision_bytes(revision: number, rows = 1024): Uint8Array {
+        return writeParquet({
+            variables: [
+                { name: 'id', type: 'long', values: Array.from({ length: rows }, (_, row) => (revision + 1) * 100_000 + row) },
+                { name: 'region', type: 'string', values: Array.from({ length: rows }, () => `zone${revision}`) },
+            ],
+        }, { rowGroupSize: 256 });
+    }
+
+    /** Write `bytes` over `file` in place, as an exporter does, with a later mtime. */
+    function overwrite_in_place(file: string, bytes: Uint8Array): void {
+        const fd = fs.openSync(file, 'r+');
+        try {
+            fs.writeSync(fd, bytes, 0, bytes.length, 0);
+            fs.ftruncateSync(fd, bytes.length);
+        } finally {
+            fs.closeSync(fd);
+        }
+        // Coarse file-system clocks could leave the write's mtime unchanged.
+        const later = new Date(Date.now() + 5_000);
+        fs.utimesSync(file, later, later);
+    }
+
+    async function open_revision(rows = 1024): Promise<{ file: string; source: FileParquetDataSource }> {
+        directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-parquet-revision-'));
         const file = path.join(directory, 'rows.parquet');
-        fs.writeFileSync(file, writeParquet({ variables: [{ name: 'x', values: [1, 2, 3] }] }));
-        const source = await FileParquetDataSource.open(file);
+        fs.writeFileSync(file, revision_bytes(0, rows));
+        expect(revision_bytes(1, rows).length).toBe(revision_bytes(0, rows).length);
+        return { file, source: await FileParquetDataSource.open(file) };
+    }
+
+    it('does not mix a column kept from before a rewrite in place with one read after it', async () => {
+        const { file, source } = await open_revision();
+        try {
+            // The block keeps the ids; the region is read later.
+            expect(source.read_columns(0, 0, 10, [0]).rows.map((row) => row[0]?.raw))
+                .toEqual(Array.from({ length: 10 }, (_, row) => String(100_000 + row)));
+            overwrite_in_place(file, revision_bytes(1));
+            expect(() => source.read_rows(0, 0, 10)).toThrow(SourceFileChangedError);
+            // And keeps refusing: nothing read after the rewrite is served.
+            expect(() => source.read_rows(0, 300, 10)).toThrow(SourceFileChangedError);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('answers rows read after a rewrite with none, uncached, and asks for the file to be reloaded', async () => {
+        const { file, source } = await open_revision(4096);
+        const posted: { type: string; rows?: { raw?: unknown }[][] }[] = [];
+        const changed = vi.fn();
+        const core = new ViewerPanelCore({
+            webview: { postMessage: async (message: unknown) => { posted.push(message as never); return true; } },
+        } as never, source, { onSourceChanged: changed });
+        let seq = 0;
+        let next: FileParquetDataSource | undefined;
+        const request = async (start: number, count: number) => {
+            await core.handle_message({
+                type: 'requestRows', sheetIndex: 0, startRow: start, count,
+                requestId: `r${++seq}`, generation: core.generation,
+            });
+            const data = posted.splice(0).filter((message) => message.type === 'rowData');
+            expect(data).toHaveLength(1);
+            return data[0].rows!.map((row) => row.map((cell) => cell?.raw));
+        };
+        try {
+            expect((await request(0, 10))[0]).toEqual(['100000', 'zone0']);
+            overwrite_in_place(file, revision_bytes(1, 4096));
+            expect(await request(3000, 10)).toEqual([]);
+            expect(await request(3000, 10)).toEqual([]);
+            // Once per source, not per request.
+            expect(changed).toHaveBeenCalledTimes(1);
+            // The reload's source serves the file as it is now.
+            next = await FileParquetDataSource.open(file);
+            expect(core.adopt_source(next).type).not.toBe('refused');
+            source.close();
+            expect((await request(3000, 2))).toEqual([['203000', 'zone1'], ['203001', 'zone1']]);
+            expect((await request(0, 1))).toEqual([['200000', 'zone1']]);
+        } finally {
+            core.dispose();
+            source.close();
+            next?.close();
+        }
+    });
+
+    it('opens a new reader only over the file as it was opened', async () => {
+        const { file, source } = await open_revision();
         const reopen = () => (source as unknown as { reopen_reader(): { close(): void } | undefined }).reopen_reader();
         try {
             const reader = reopen();
             expect(reader).toBeDefined();
             reader!.close();
-            // Rewritten in place: the source is reloaded rather than read on.
+            // Permissions, or the path replaced by a copy, leave these bytes as they were.
+            fs.chmodSync(file, 0o600);
+            fs.copyFileSync(file, `${file}.next`);
+            fs.renameSync(`${file}.next`, file);
+            const same = reopen();
+            expect(same).toBeDefined();
+            same!.close();
+            // Its own bytes rewritten in place: the source is reloaded rather than read on.
             const later = new Date(Date.now() + 5_000);
-            fs.utimesSync(file, later, later);
-            expect(reopen()).toBeUndefined();
+            const fd = (source as unknown as { file: { descriptor: number } }).file.descriptor;
+            fs.futimesSync(fd, later, later);
+            expect(reopen).toThrow(SourceFileChangedError);
         } finally {
             source.close();
-            fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 });

@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { transform_states_equal } from './transform-state-equality';
 import type { DataSource, RawCell, SheetMeta } from './data-source/interface';
+import { is_source_file_changed } from './data-source/source-file';
 import {
     projected_row_for_source,
     read_source_row_indices,
@@ -291,6 +292,8 @@ interface CachedRowWindow {
 /** A row of a sheet paged by measured text was too heavy to post (see
  *  MAX_ROW_TEXT_BYTES); the grid was sent a blank row in its place. */
 type RowWithheld = (sheet_index: number, source_row: number) => void;
+/** A file-backed source found its file changed on disk under it; see `SourceFileChangedError`. */
+type SourceChanged = (source: DataSource) => void;
 
 type TransformOperationToken = number;
 let next_transform_operation_token = 0;
@@ -554,6 +557,9 @@ export class ViewerPanelCore {
     private readonly durable_row_heights?: DurableRowHeightsProvider;
     private readonly on_row_window_served?: RowWindowServed;
     private readonly on_row_withheld?: RowWithheld;
+    private readonly on_source_changed?: SourceChanged;
+    /** The source `on_source_changed` was last called for, so it is called once per source. */
+    private source_change_reported?: DataSource;
     private readonly on_transform_answered?: TransformAnswered;
     private readonly settles_transforms: boolean;
     private readonly transform_commit?: TransformCommitLookup;
@@ -633,6 +639,13 @@ export class ViewerPanelCore {
              */
             onRowWindowServed?: RowWindowServed;
             onRowWithheld?: RowWithheld;
+            /**
+             * A row read found the source's file changed on disk since the
+             * source opened (`SourceFileChangedError`). The caller loads the
+             * file again; until then such reads are answered with no rows,
+             * which are not cached.
+             */
+            onSourceChanged?: SourceChanged;
             onTransformAnswered?: TransformAnswered;
             /**
              * Post `transformSettled` for every `setTransform`. The core settles a
@@ -658,6 +671,7 @@ export class ViewerPanelCore {
         this.durable_row_heights = opts?.durableRowHeights;
         this.on_row_window_served = opts?.onRowWindowServed;
         this.on_row_withheld = opts?.onRowWithheld;
+        this.on_source_changed = opts?.onSourceChanged;
         this.on_transform_answered = opts?.onTransformAnswered;
         this.settles_transforms = opts?.settleTransforms === true;
         this.transform_commit = opts?.transformCommit;
@@ -2345,7 +2359,22 @@ export class ViewerPanelCore {
                     msg.count,
                     this.transform_indices.get(msg.sheetIndex),
                 );
-            } catch {
+            } catch (error) {
+                if (is_source_file_changed(error)) {
+                    // Not a property of the key: the reload this asks for
+                    // answers it, under a new generation.
+                    this.report_source_changed();
+                    await this.post({
+                        type: 'rowData',
+                        sheetIndex: msg.sheetIndex,
+                        startRow: start_row,
+                        rows: [],
+                        sourceRows: [],
+                        requestId: msg.requestId,
+                        generation: this._generation,
+                    }, receiver_epoch);
+                    return;
+                }
                 // A source can throw (e.g. RangeError for an out-of-range
                 // sheetIndex). Answer with an empty window instead of leaving the
                 // webview's request unresolved. The error is deterministic for a
@@ -2424,6 +2453,12 @@ export class ViewerPanelCore {
             startRow: window.startRow,
             sourceRows: window.sourceRows,
         }, receiver_epoch);
+    }
+
+    private report_source_changed(): void {
+        if (this.source_change_reported === this.source) return;
+        this.source_change_reported = this.source;
+        this.on_source_changed?.(this.source);
     }
 
     /** Cache a served window, replacing (and uncharging) any entry under its key. */
@@ -2564,6 +2599,7 @@ export function adopt_source_into_core(
         durableRowHeights?: DurableRowHeightsProvider;
         onRowWindowServed?: RowWindowServed;
         onRowWithheld?: RowWithheld;
+        onSourceChanged?: SourceChanged;
         onTransformAnswered?: TransformAnswered;
         settleTransforms?: boolean;
         transformCommit?: TransformCommitLookup;

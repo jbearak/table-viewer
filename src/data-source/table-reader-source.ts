@@ -646,18 +646,34 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         return this.reading(() => this.open_reader().readColumns(columns, { start, count }));
     }
 
-    /** Run a read of the reader, naming the format in a failure. */
+    /**
+     * Throw if what the reader reads may no longer be the file it opened
+     * over (see `SourceFile.assert_unchanged`). Nothing to check for bytes
+     * held in memory.
+     */
+    protected assert_source_current(): void {}
+
+    /**
+     * Run a read of the reader, naming the format in a failure. A read over
+     * a file changed since the reader opened fails as that change, whether
+     * it threw or not: its values may be the new file's read by the old
+     * file's layout, or mix with values read before.
+     */
     protected reading<T>(read: () => T): T {
+        let result: T;
         try {
-            return read();
+            result = read();
         } catch (error) {
             if (this.reader_handle === undefined) throw error;
+            this.assert_source_current();
             const detail = error instanceof Error ? error.message : String(error);
             const what = (error as Partial<DtaError>).code === 'DTA_CORRUPT'
                 ? this.naming.corrupt
                 : this.naming.failed;
             throw new Error(`${what}: ${detail}`, { cause: error });
         }
+        this.assert_source_current();
+        return result;
     }
 
     /** Canonical raw representation shared by rendered and raw-only reads. */
