@@ -437,10 +437,12 @@ export interface SavedAppendedRowSnapshot {
     /**
      * What each stored cell of an XLSX row is, which its text alone does not
      * say (the number 42 and the text "42" read alike): one letter per
-     * non-empty stored cell, in column order, read back from the saved
-     * workbook. Absent on
-     * CSV/TSV rows and on receipts recorded before it existed; an XLSX row
-     * without it cannot be verified and is never removed.
+     * non-empty cell, in column order, as the saved workbook stores it (see
+     * `stored_cell_kind`). Absent on CSV/TSV rows and on receipts recorded
+     * before it existed. For such an XLSX receipt the kinds are derived only
+     * where every writer version agrees (plain text, a number in a General
+     * cell); any other row is refused as saved by an older version, and never
+     * removed.
      */
     readonly valueKinds?: string;
     readonly viewerRowHeight?: number;
@@ -1133,7 +1135,7 @@ function own_pending_highlights(
 }
 
 /** {@link SavedAppendedRowSnapshot.valueKinds}: the letters `saved-append-row.ts` writes. */
-const SAVED_VALUE_KINDS = /^[tnbdef]*$/u;
+const SAVED_VALUE_KINDS = /^[tnbeifx]*$/u;
 
 function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     if (
@@ -1151,8 +1153,13 @@ function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
         && value.viewerRowHeight > 0
     )) pending_row_error('contain an invalid saved-row height');
     const highlights = own_pending_highlights(value.highlights);
+    const cells = own_pending_cells(value.cells);
+    // One kind per stored cell: the cells the saved-row check compares.
+    if (value.valueKinds !== undefined && (value.valueKinds as string).length !== Object.values(cells)
+        .filter((cell) => cell.value !== '' || cell.valueRuns !== undefined || cell.link != null).length
+    ) pending_row_error('contain invalid saved-row value kinds');
     return Object.freeze({
-        cells: own_pending_cells(value.cells),
+        cells,
         format: own_pending_row_format(value.format),
         ...(value.valueKinds !== undefined ? { valueKinds: value.valueKinds as string } : {}),
         ...(value.viewerRowHeight !== undefined

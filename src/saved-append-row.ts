@@ -5,24 +5,15 @@
 // the rule for what counts as "unchanged" lives here once.
 import { createHash } from 'crypto';
 import { get_raw_cell_text } from './cell-display';
-import {
-    projected_row_for_source,
-    type DataSource,
-    type RenderedCell,
-} from './data-source/interface';
+import { projected_row_for_source, type DataSource } from './data-source/interface';
 import type {
     PendingAppendedRow,
     PendingRowCell,
     PendingRowFormat,
     SavedAppendedRowSnapshot,
 } from './pending-changes';
-import { display_date_to_serial, number_format_is_date, type DateMode } from './spreadsheet-format';
-import {
-    classify_xlsx_cell_value,
-    is_text_number_format,
-    xlsx_edit_writes_formula,
-    xlsx_number_read_back,
-} from './xlsx-cell-value';
+import { display_date_to_serial, number_format_is_date } from './spreadsheet-format';
+import { is_text_number_format, iso_to_serial, xlsx_number_read_back } from './xlsx-cell-value';
 import { xlsx_saved_append_row_reader } from './xlsx-package';
 
 function content_digest(bytes: Uint8Array): string {
@@ -169,38 +160,11 @@ export function persisted_saved_row_snapshot(
     });
 }
 
-/**
- * What a stored cell is, as one letter of
- * {@link SavedAppendedRowSnapshot.valueKinds}: text (shared, inline or rich),
- * number, boolean, date, error, or formula. A formula is a formula whatever
- * its cached result: the viewer's own later saves and Excel's recalculation
- * rewrite or drop caches, and neither changes what the cell is.
- */
-function value_kind(cell: RenderedCell): string {
-    if (cell.formula !== undefined) return 'f';
-    switch (cell.rawType) {
-        case 'number': return 'n';
-        case 'boolean': return 'b';
-        case 'date': return 'd';
-        case 'error': return 'e';
-        case 'string':
-        case 'empty': return 't';
-    }
-    return typeof cell.raw === 'number' ? 'n' : typeof cell.raw === 'boolean' ? 'b' : 't';
-}
-
-/** A worksheet row as a saved-row receipt records and compares it. */
-export interface SavedRowCells {
-    readonly cells: Readonly<Record<string, PendingRowCell>>;
-    /** One {@link value_kind} letter per entry of `cells`, in column order. */
-    readonly valueKinds: string;
-}
-
 export function source_row_cells_for_fingerprint(
     src: DataSource,
     sheet_index: number,
     source_row: number,
-): SavedRowCells {
+): Readonly<Record<string, PendingRowCell>> {
     const projected_row = projected_row_for_source(src, sheet_index, source_row);
     const row = projected_row === undefined
         ? (() => {
@@ -223,7 +187,6 @@ export function source_row_cells_for_fingerprint(
         throw new Error('A saved appended row is no longer available.');
     }
     const cells: Record<string, PendingRowCell> = {};
-    let value_kinds = '';
     for (const [column, cell] of row.entries()) {
         if (cell === null) continue;
         const value = cell.formula ?? get_raw_cell_text(cell.raw);
@@ -233,9 +196,43 @@ export function source_row_cells_for_fingerprint(
             ...(cell.richText === undefined ? {} : { valueRuns: cell.richText }),
             ...(cell.hyperlink == null ? {} : { link: cell.hyperlink }),
         };
-        value_kinds += value_kind(cell);
     }
-    return { cells, valueKinds: value_kinds };
+    return cells;
+}
+
+/**
+ * {@link SavedAppendedRowSnapshot.valueKinds} for `cells` (as
+ * {@link source_row_cells_for_fingerprint} reads them) from the kinds stored
+ * in the package's row: a formula is a formula whatever the reader renders of
+ * it, and an ISO date cell is not a number under a date format. `x` marks a
+ * cell with no stored `<c>` (a link on an empty cell).
+ */
+function stored_value_kinds(
+    cells: Readonly<Record<string, PendingRowCell>>,
+    stored: ReadonlyMap<number, string>,
+): string {
+    return Object.keys(cells).map((column) => stored.get(Number(column)) ?? 'x').join('');
+}
+
+/**
+ * {@link physical_row_format_reader}, plus each row's
+ * {@link SavedAppendedRowSnapshot.valueKinds} from the same read of the
+ * package, for a save receipt. XLSX only.
+ */
+export function physical_row_receipt_reader(
+    source: DataSource,
+    sheet_index: number,
+    source_rows: readonly number[],
+    xlsx_bytes: Uint8Array,
+): {
+    readonly format_at: (index: number) => PendingRowFormat;
+    readonly value_kinds_at: (index: number, cells: Readonly<Record<string, PendingRowCell>>) => string;
+} {
+    const reader = physical_row_reader(source, sheet_index, source_rows, xlsx_bytes);
+    return {
+        format_at: reader.format_at,
+        value_kinds_at: (index, cells) => stored_value_kinds(cells, reader.kinds_at(index)),
+    };
 }
 
 /**
@@ -267,6 +264,7 @@ export function physical_row_format_reader(
 }
 
 const NO_NOTE_ROWS: ReadonlySet<number> = new Set();
+const NO_KINDS: ReadonlyMap<number, string> = new Map();
 
 /**
  * {@link physical_row_format_reader}, plus the worksheet rows that carry a
@@ -280,9 +278,14 @@ function physical_row_reader(
 ): {
     readonly format_at: (index: number) => PendingRowFormat;
     readonly note_rows: () => ReadonlySet<number>;
+    readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
 } {
     if (xlsx_bytes === undefined) {
-        return { format_at: () => ({ kind: 'none' }), note_rows: () => NO_NOTE_ROWS };
+        return {
+            format_at: () => ({ kind: 'none' }),
+            note_rows: () => NO_NOTE_ROWS,
+            kinds_at: () => NO_KINDS,
+        };
     }
     const sheet = source.meta().sheets[sheet_index];
     if (!sheet) throw new Error('A saved appended row lost its worksheet.');
@@ -352,7 +355,7 @@ export function first_unremovable_saved_row(
     if (saved.length === 0) return undefined;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const { format_at, note_rows } = physical_row_reader(
+    const { format_at, note_rows, kinds_at } = physical_row_reader(
         source,
         sheet_index,
         saved.map((entry) => entry.sourceRow),
@@ -364,84 +367,69 @@ export function first_unremovable_saved_row(
         // saved there. Removing the row would leave the note behind, and the
         // next row written at that position would wear it.
         if (note_rows().has(entry.sourceRow)) return { index, reason: 'changed' };
-        const physical = source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow);
+        const cells = source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow);
         if (saved_row_physical_fingerprint({
-            cells: physical.cells,
+            cells,
             format,
         }) !== saved_row_physical_fingerprint(entry.savedRow)) return { index, reason: 'changed' };
         if (xlsx_bytes === undefined) continue;
-        const kinds = entry.savedRow.valueKinds ?? implied_value_kinds(entry.savedRow, physical);
+        const kinds = entry.savedRow.valueKinds ?? older_receipt_value_kinds(entry.savedRow, cells);
         if (kinds === undefined) return { index, reason: 'olderReceipt' };
-        if (typeof kinds === 'string' ? kinds !== physical.valueKinds : !kinds.every(
-            (accepted, cell) => accepted.includes(physical.valueKinds[cell]!),
-        )) return { index, reason: 'changed' };
+        if (kinds !== stored_value_kinds(cells, kinds_at(index))) return { index, reason: 'changed' };
     }
     return undefined;
 }
 
 /**
- * For a receipt recorded before value kinds were: the kinds Save wrote each
- * saved value as, by the writer's own classification under the cell's
- * recorded number format. Each entry lists the letters the cell may read back
- * as (a number under a date format reads back as a date). Undefined when that
- * can't be known:
- * - the receipt lacks the cell's number format (never so for a receipt whose
- *   format still matched the row's);
- * - the cell was moved from another one, and kept the kind it had there;
- * - the versions that could have saved it wrote the value differently. Text
- *   in a Text-formatted column was written as a number before 2026-12-10, a
- *   date typed as the column shows dates as text before 2026-11-14, and a
- *   number with more than 15 digits counting trailing zeros as text before
- *   2026-11-14.
- * The values themselves already matched.
+ * For a receipt recorded before value kinds were, the kinds its values were
+ * saved as, where every version of the writer agrees: text that reads as
+ * nothing else, and a number in a General cell. Undefined for any other
+ * value, which only the version or the gesture that wrote it could tell: a
+ * number-, date-, boolean- or formula-like text (a pasted literal `=1+1` is
+ * text), anything under a date or Text format, a moved cell (it keeps the
+ * kind it had where it came from), or a link.
  */
-function implied_value_kinds(
+function older_receipt_value_kinds(
     saved: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>,
-    physical: SavedRowCells,
-): readonly string[] | undefined {
+    cells: Readonly<Record<string, PendingRowCell>>,
+): string | undefined {
     const number_formats = saved.format.kind === 'xlsx' ? saved.format.cellNumberFormats : undefined;
-    const kinds: string[] = [];
-    for (const column of Object.keys(physical.cells)) {
+    let kinds = '';
+    for (const column of Object.keys(cells)) {
         const cell = saved.cells[column];
-        if (cell === undefined || cell.movedFrom !== undefined) return undefined;
+        if (cell === undefined || cell.movedFrom !== undefined || cell.link != null) return undefined;
+        // Read back, runs come only from a string cell.
         if (cell.valueRuns !== undefined) {
-            kinds.push('t');
-            continue;
-        }
-        if (xlsx_edit_writes_formula(cell.value, undefined)) {
-            kinds.push('f');
+            kinds += 't';
             continue;
         }
         const number_format = number_formats?.[Number(column)];
         if (number_format === undefined) return undefined;
-        const datemode: DateMode = number_format?.date1904 ? 1 : 0;
-        const current = {
-            datemode,
-            is_text_format: is_text_number_format(number_format?.code),
-            is_date_style: (serial: number) => number_format !== null
-                && number_format_is_date(number_format, serial),
-            ...(number_format === null ? {} : {
-                display_date_serial: (text: string) => display_date_to_serial(text, number_format.code, datemode),
-            }),
-        };
-        const { display_date_serial: _, ...before_display_dates } = current;
-        const written = new Set([
-            current,
-            { ...current, is_text_format: false },
-            { ...before_display_dates, is_text_format: false },
-        ].map((context) => {
-            const classified = classify_xlsx_cell_value(cell.value, context);
-            switch (classified.kind) {
-                case 'number': return 'nd';
-                case 'boolean': return 'b';
-                case 'iso-date': return 'd';
-                default: return 't';
-            }
-        }));
-        const long_number = xlsx_number_read_back(cell.value) !== undefined
-            && cell.value.replace(/[eE][+-]?\d+$/u, '').replace(/[^0-9]/gu, '').replace(/^0+/u, '').length > 15;
-        if (written.size !== 1 || long_number) return undefined;
-        kinds.push([...written][0]!);
+        const text = cell.value.trim();
+        const general = number_format === null || number_format.code.toLowerCase() === 'general';
+        if (general && xlsx_number_read_back(text) !== undefined && fits_every_writer(text)) {
+            kinds += 'n';
+            continue;
+        }
+        const datemode = number_format?.date1904 ? 1 : 0;
+        const reads_as_other = text === ''
+            || text.startsWith('=')
+            || /^(true|false)$/iu.test(text)
+            || /^[+-]?\.?\d/u.test(text)
+            || !Number.isNaN(Number(text))
+            || iso_to_serial(text, datemode) !== null
+            || (number_format !== null
+                && display_date_to_serial(text, number_format.code, datemode) !== null);
+        if (reads_as_other) return undefined;
+        kinds += 't';
     }
     return kinds;
+}
+
+/**
+ * Whether every version wrote this number text as a number: before
+ * 2026-11-14 the writer counted trailing zeros among its 15 digits.
+ */
+function fits_every_writer(text: string): boolean {
+    return text.replace(/[eE][+-]?\d+$/u, '').replace(/[^0-9]/gu, '').replace(/^0+/u, '').length <= 15;
 }

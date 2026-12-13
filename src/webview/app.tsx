@@ -3261,7 +3261,7 @@ export function App(): React.JSX.Element {
     const tail_removal_validation_seq_ref = useRef(0);
     const pending_tail_removal_validations_ref = useRef(new Map<string, {
         readonly sourceGeneration: number;
-        readonly resolve: (valid: boolean | 'olderReceipt') => void;
+        readonly resolve: (valid: boolean | 'changed' | 'olderReceipt') => void;
     }>());
     const excel_header_request_seq_ref = useRef(0);
     const excel_header_request_prefix_ref = useRef(
@@ -9506,14 +9506,20 @@ export function App(): React.JSX.Element {
                         // The save planner repeats this against fresh file bytes and
                         // fingerprints; this immediate check keeps an obviously-grown
                         // worksheet from appearing to accept the undo meanwhile.
+                        // Undoing a saved append on a worksheet with a layout
+                        // change is refused: both assume the source rows keep
+                        // their physical place. Discarding the layout change
+                        // lifts it, so the step stays.
+                        if (planned.plans.some((plan) => (
+                            plan.next.tailRemovals.length > 0
+                            && has_live_layout_change(plan.next)
+                        ))) {
+                            refuse_history_press(
+                                "Can't undo appended rows because the worksheet changed after they were saved.",
+                            );
+                            return;
+                        }
                         const suffix_is_safe = planned.plans.every((plan) => {
-                            // Undoing a saved append on a worksheet with a layout
-                            // change is refused: both assume the source rows keep
-                            // their physical place.
-                            if (
-                                plan.next.tailRemovals.length > 0
-                                && has_live_layout_change(plan.next)
-                            ) return false;
                             const sheet_index = worksheet_target_index(sheets, plan.worksheet);
                             if (sheet_index === undefined) return false;
                             const source_row_count = sheets[sheet_index]?.sourceRowCount;
@@ -9524,8 +9530,12 @@ export function App(): React.JSX.Element {
                             );
                         });
                         if (!suffix_is_safe) {
+                            // Rows another program added or removed: the saved
+                            // rows are no longer the worksheet's last, now or later.
+                            history_store_ref.current?.drop(direction, current.entry);
                             refuse_history_press(
-                                "Can't undo appended rows because the worksheet changed after they were saved.",
+                                "Can't undo appended rows because the worksheet changed after they were saved."
+                                    + ' The rows were kept, and history moved past this step.',
                             );
                             return;
                         }
@@ -9557,7 +9567,7 @@ export function App(): React.JSX.Element {
                                 'tail-removal-validation',
                                 ++tail_removal_validation_seq_ref.current,
                             ].join(':');
-                            const valid = await new Promise<boolean | 'olderReceipt'>((resolve) => {
+                            const valid = await new Promise<boolean | 'changed' | 'olderReceipt'>((resolve) => {
                                 pending_tail_removal_validations_ref.current.set(request_id, {
                                     sourceGeneration: source_generation,
                                     resolve,
@@ -9571,11 +9581,22 @@ export function App(): React.JSX.Element {
                                 });
                             });
                             if (history_document_ref.current !== replay_document) return;
-                            if (valid !== true) {
-                                refuse_history_press(valid === 'olderReceipt'
+                            if (valid === 'changed' || valid === 'olderReceipt') {
+                                // The file says these rows can't be removed, now or
+                                // on any later press: keep them and move history past
+                                // this step, so earlier steps can still be undone.
+                                history_store_ref.current?.drop(direction, current.entry);
+                                refuse_history_press((valid === 'olderReceipt'
                                     ? "Can't undo appended rows saved by an older version of Table Viewer: "
                                         + "it didn't record whether their values are numbers or text, so they can't be checked."
-                                    : "Can't undo appended rows because the worksheet changed after they were saved.");
+                                    : "Can't undo appended rows because the worksheet changed after they were saved.")
+                                    + ' The rows were kept, and history moved past this step.');
+                                return;
+                            }
+                            if (!valid) {
+                                refuse_history_press(
+                                    "Can't undo appended rows because the worksheet changed after they were saved.",
+                                );
                                 return;
                             }
                         }
@@ -12611,7 +12632,7 @@ export function App(): React.JSX.Element {
                     && msg.sourceGeneration === source_generation_ref.current;
                 pending.resolve(msg.valid
                     ? current
-                    : current && msg.reason === 'olderReceipt' ? 'olderReceipt' : false);
+                    : current && msg.reason !== undefined ? msg.reason : false);
             } else if (msg.type === 'discardEditSessionResult') {
                 const pending = discard_cleanup_ref.current;
                 if (pending !== undefined && pending.session === msg.editSessionId) {

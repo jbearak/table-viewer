@@ -132,7 +132,7 @@ import {
 } from './structural-editing-capability';
 import {
     persisted_saved_row_snapshot,
-    physical_row_format_reader,
+    physical_row_receipt_reader,
     saved_pending_row_fingerprint,
     saved_row_snapshot_fingerprint,
     first_changed_saved_row,
@@ -12201,7 +12201,7 @@ export function attach_viewer(
     async function validate_tail_removal_replay(
         message: Extract<WebviewMessage, { type: 'validateTailRemovalReplay' }>,
     ): Promise<void> {
-        const reply = (valid: boolean, reason?: 'olderReceipt') => post_to_receiver({
+        const reply = (valid: boolean, reason?: 'changed' | 'olderReceipt') => post_to_receiver({
             type: 'tailRemovalReplayValidated' as const,
             requestId: typeof message.requestId === 'string' ? message.requestId : '',
             sourceGeneration: Number.isSafeInteger(message.sourceGeneration)
@@ -12286,11 +12286,10 @@ export function attach_viewer(
                     checks,
                     file_format.id === 'xlsx' ? raw : undefined,
                 );
-                if (unremovable?.reason === 'olderReceipt') {
-                    await reply(false, 'olderReceipt');
+                if (unremovable !== undefined) {
+                    await reply(false, unremovable.reason);
                     return;
                 }
-                if (unremovable !== undefined) throw new Error('changed');
             }
             await reply(true);
         } catch {
@@ -13570,9 +13569,9 @@ export function attach_viewer(
                         rows.push(assignment.sourceRow);
                         rows_by_sheet.set(assignment.sheetIndex, rows);
                     }
-                    const readers = new Map<number, (index: number) => PendingRowFormat>();
+                    const readers = new Map<number, ReturnType<typeof physical_row_receipt_reader>>();
                     for (const [sheet_index, rows] of rows_by_sheet) {
-                        readers.set(sheet_index, physical_row_format_reader(
+                        readers.set(sheet_index, physical_row_receipt_reader(
                             persisted_source,
                             sheet_index,
                             rows,
@@ -13584,7 +13583,8 @@ export function attach_viewer(
                         // Rows were listed per sheet in this same order.
                         const read_index = read_counts.get(assignment.sheetIndex) ?? 0;
                         read_counts.set(assignment.sheetIndex, read_index + 1);
-                        const physical_format = readers.get(assignment.sheetIndex)!(read_index);
+                        const reader = readers.get(assignment.sheetIndex)!;
+                        const physical_format = reader.format_at(read_index);
                         const inherited_viewer_height = assignment.savedRow?.format.kind === 'xlsx'
                             ? assignment.savedRow.format.viewerRowHeight
                             : undefined;
@@ -13594,7 +13594,7 @@ export function attach_viewer(
                                 ...physical_format,
                                 viewerRowHeight: inherited_viewer_height,
                             });
-                        const physical = source_row_cells_for_fingerprint(
+                        const cells = source_row_cells_for_fingerprint(
                             persisted_source,
                             assignment.sheetIndex,
                             assignment.sourceRow,
@@ -13602,8 +13602,8 @@ export function attach_viewer(
                         const savedRow = persisted_saved_row_snapshot(
                             assignment.savedRow ?? { cells: assignment.savedCells ?? {} },
                             format,
-                            physical.cells,
-                            physical.valueKinds,
+                            cells,
+                            reader.value_kinds_at(read_index, cells),
                         );
                         persisted_append_snapshots.set(assignment.pendingRowId, savedRow);
                         return Object.freeze({

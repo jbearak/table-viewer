@@ -22,6 +22,7 @@
 
 import {
     commit_history_move,
+    drop_history_entry,
     DEFAULT_HISTORY_BOUNDS,
     empty_history_stack,
     record_history_action,
@@ -145,6 +146,11 @@ export interface HistoryStore {
         rows: readonly SavedTailRemovalCommit[],
         bounds?: HistoryBounds,
     ): HistoryRekeyOutcome;
+    /**
+     * Take an entry `peek_history` handed out off its stack without replaying
+     * it (see `drop_history_entry`). Answers whether it was there.
+     */
+    drop(direction: HistoryDirection, entry: HistoryEntry): boolean;
     /**
      * Empty the history. For a different document replacing this one, where any
      * surviving action would be another file's edits waiting to be replayed
@@ -282,6 +288,14 @@ export function create_history_store(
         install_formula_rewrite_save_barrier: () => {
             state = install_structural_save_barrier(state, 'formula-rewrite-save');
             notify();
+        },
+
+        drop: (direction, entry) => {
+            const next = drop_history_entry(state, direction, entry);
+            if (next === state) return false;
+            state = next;
+            notify();
+            return true;
         },
 
         clear: () => {

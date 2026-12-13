@@ -19551,13 +19551,15 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         expect(sent(post_message, 'showWarning')).toBeUndefined();
     });
 
-    it('says why Undo of a row an older version saved is refused', async () => {
+    it('says why Undo of a row an older version saved is refused, keeps the row, and moves past it', async () => {
         const { post_message } = await render_app();
         await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false), {
             capabilities: { csvEditable: true, csvEditingSupported: true },
         }));
         await acquire_editing_session(post_message, 'older-receipt-session');
         const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        // An earlier step, which must stay reachable.
+        record_cell_edit(props.history_store!, 'earlier', 'base');
         const removal = {
             appendHistoryId: 'saved-row-id',
             sourceRow: 0,
@@ -19599,9 +19601,14 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         await vi.waitUntil(() => warnings().length > 0);
         expect(warnings()).toEqual([
             "Can't undo appended rows saved by an older version of Table Viewer: "
-                + "it didn't record whether their values are numbers or text, so they can't be checked.",
+                + "it didn't record whether their values are numbers or text, so they can't be checked."
+                + ' The rows were kept, and history moved past this step.',
         ]);
         expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();
+        // Not stuck: the next Undo reaches the step before it.
+        expect(props.history_store!.snapshot().undoStack.map((entry) => entry.action.label))
+            .toEqual(['Edit cell']);
+        expect(props.history_store!.snapshot().redoStack).toEqual([]);
     });
 
     /** Record one typed edit of A1, the way the grid records a committed cell. */

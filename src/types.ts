@@ -3896,8 +3896,11 @@ export type HostMessage =
         requestId: string;
         sourceGeneration: number;
         valid: boolean;
-        /** Why it isn't: a saved row recorded by an older version can't be checked. */
-        reason?: 'olderReceipt';
+        /**
+         * Why it isn't, when the file says so for good: a saved row `changed`,
+         * or one recorded by an older version can't be checked (`olderReceipt`).
+         */
+        reason?: 'changed' | 'olderReceipt';
     }
     /**
      * A discard's host-side cleanup has settled.

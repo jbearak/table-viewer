@@ -2835,6 +2835,24 @@ function with_stacks(
         : { ...state, undoStack: to, redoStack: from };
 }
 
+/**
+ * Take `entry` off the `direction` stack without replaying it: a saved row
+ * its replay would remove can't be, so the row stays and history moves past
+ * it rather than refusing every later press at the same entry.
+ */
+export function drop_history_entry(
+    state: HistoryStackState,
+    direction: HistoryDirection,
+    entry: HistoryEntry,
+): HistoryStackState {
+    const from = stack_for(state, direction);
+    const kept = from.filter((candidate) => candidate.id !== entry.id);
+    if (kept.length === from.length) return state;
+    // As for a dropped move: a late commit of this entry must not adopt it.
+    COMMITTED_MOVES.set(entry.id, entry.moves + 1);
+    return direction === 'undo' ? { ...state, undoStack: kept } : { ...state, redoStack: kept };
+}
+
 /** What Undo says when it reaches the `formula-rewrite-save` barrier. */
 export const FORMULA_REWRITE_SAVE_BARRIER_MESSAGE =
     "Can't undo past a save that moved cells.";
