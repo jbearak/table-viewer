@@ -1,6 +1,6 @@
 /* eslint-disable sonarjs/no-duplicate-string */
 import { CompactSelection, type GridSelection } from "../index.js";
-import { expandSelection, unquote } from "../data-editor/data-editor-fns.js"; // Adjust the import path to your setup
+import { expandSelection, joinSelectionRanges, unquote } from "../data-editor/data-editor-fns.js"; // Adjust the import path to your setup
 import { vi, expect, describe, it, afterEach } from "vitest";
 
 describe("unquote", () => {
@@ -172,5 +172,36 @@ describe("expandSelection", () => {
         const result = expandSelection(selection, getCellsForSelection, 0, "default", abortController);
         expect(result).toEqual(selection);
         expect(getCellsForSelection).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("joinSelectionRanges", () => {
+    const r = (x: number, y: number, width = 1, height = 1) => ({ x, y, width, height });
+    it("reads one range as itself", () => {
+        expect(joinSelectionRanges([r(1, 2, 3, 4)])).toEqual({
+            rowSpans: [{ y: 2, height: 4 }], columnSpans: [{ x: 1, width: 3 }],
+        });
+    });
+    it("joins ranges that share rows, in column order", () => {
+        expect(joinSelectionRanges([r(3, 0, 1, 2), r(0, 0, 2, 2)])).toEqual({
+            rowSpans: [{ y: 0, height: 2 }], columnSpans: [{ x: 0, width: 2 }, { x: 3, width: 1 }],
+        });
+    });
+    it("joins a grid of blocks on both axes", () => {
+        expect(joinSelectionRanges([r(2, 2), r(0, 0), r(2, 0), r(0, 2)])).toEqual({
+            rowSpans: [{ y: 0, height: 1 }, { y: 2, height: 1 }],
+            columnSpans: [{ x: 0, width: 1 }, { x: 2, width: 1 }],
+        });
+    });
+    it("drops a range inside another", () => {
+        expect(joinSelectionRanges([r(0, 0, 2, 2), r(1, 1)])).toEqual({
+            rowSpans: [{ y: 0, height: 2 }], columnSpans: [{ x: 0, width: 2 }],
+        });
+    });
+    it("refuses a grid with a hole, unaligned ranges, and partial overlaps", () => {
+        expect(joinSelectionRanges([r(0, 0), r(2, 0), r(0, 2)])).toBeUndefined();
+        expect(joinSelectionRanges([r(0, 0, 1, 2), r(1, 0)])).toBeUndefined();
+        expect(joinSelectionRanges([r(0, 0, 1, 2), r(0, 1, 1, 2)])).toBeUndefined();
+        expect(joinSelectionRanges([r(0, 0, 2, 1), r(1, 0, 2, 1)])).toBeUndefined();
     });
 });

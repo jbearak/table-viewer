@@ -1825,6 +1825,30 @@ describe('GridShell paste of the text Copy wrote', () => {
         expect(edit_session!.get('0:0')).toMatchObject({ value: '1.23', base: '1.2345' });
     });
 
+    it('leaves a cell with only a pending link alone when the paste is its own copy', async () => {
+        // Copy of a link-only cell writes the loaded display text, so its
+        // paste back puts back the value the cell holds, not the rounded 1.23.
+        grid_mock.text_for_source_row = () => ['1.2345', '', ''];
+        grid_mock.formatted_for_source_cell = (_row, column) => (column === 0 ? '1.23' : undefined);
+        const link_only: CsvDirtyEntry = {
+            value: '1.2345',
+            base: '1.2345',
+            link: { kind: 'external', target: 'https://a.test/' },
+            baseLink: null,
+        };
+        const { edit_session } = await render_grid(undefined, {
+            edit_syntax: 'markdown',
+            show_formatting: true,
+            initial_edits: { '0:0': link_only },
+        });
+        await paste('1.23');
+        expect(edit_session!.get('0:0')).toMatchObject({ value: '1.2345', base: '1.2345' });
+        expect(edit_session!.get('0:0')?.link).toEqual({ kind: 'external', target: 'https://a.test/' });
+        // Text that is not its copy is still a new value.
+        await paste('1.23', null);
+        expect(edit_session!.get('0:0')).toMatchObject({ value: '1.23', base: '1.2345' });
+    });
+
     it('writes a copy of another cell that shows the same text', async () => {
         const { edit_session } = await render_date_cell();
         await paste('6/1/23', { cell: { sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 1 } } });
