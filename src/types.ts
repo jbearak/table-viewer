@@ -2381,6 +2381,8 @@ export interface CellMoveIntent {
     readonly order: number;
     readonly sourceRowIdentity?: RowIdentity;
     readonly destinationRowIdentity?: RowIdentity;
+    /** That cut moved its source's formatting (see `movedFrom.format`). */
+    readonly format?: true;
 }
 
 interface DirtyMoveIndex {
@@ -2567,7 +2569,8 @@ function sanitized_cell_move_intent(value: unknown): CellMoveIntent | undefined 
         || (value.sourceRowIdentity !== undefined
             && sanitized_move_row_identity(value.sourceRowIdentity) === undefined)
         || (value.destinationRowIdentity !== undefined
-            && sanitized_move_row_identity(value.destinationRowIdentity) === undefined)) return undefined;
+            && sanitized_move_row_identity(value.destinationRowIdentity) === undefined)
+        || (value.format !== undefined && value.format !== true)) return undefined;
     return {
         sourceRow: value.sourceRow as number,
         sourceCol: value.sourceCol as number,
@@ -2580,6 +2583,7 @@ function sanitized_cell_move_intent(value: unknown): CellMoveIntent | undefined 
         ...(value.destinationRowIdentity === undefined ? {} : {
             destinationRowIdentity: sanitized_move_row_identity(value.destinationRowIdentity)!,
         }),
+        ...(value.format === true ? { format: true as const } : {}),
     };
 }
 
@@ -2684,7 +2688,8 @@ export function move_provenance_equal(
             && JSON.stringify(move.sourceRowIdentity)
                 === JSON.stringify(other.sourceRowIdentity)
             && JSON.stringify(move.destinationRowIdentity)
-                === JSON.stringify(other.destinationRowIdentity);
+                === JSON.stringify(other.destinationRowIdentity)
+            && move.format === other.format;
     });
 }
 

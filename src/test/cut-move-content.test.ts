@@ -192,3 +192,15 @@ describe('a cut\'s moved formatting (movedFrom.format)', () => {
         expect(digest(moved)).not.toBe(digest(unformatted));
     });
 });
+
+describe('an earlier cut\'s own format flag (movedFrom.previous[].format)', () => {
+    const step = { sourceRow: 1, sourceCol: 1, destinationRow: 2, destinationCol: 2, order: 1 };
+    const moved = (format?: true) => ({ row: 3, col: 3, order: 2, format: {}, previous: [{ ...step, ...(format ? { format } : {}) }] });
+
+    it('survives the wire validator and counts in move equality', () => {
+        expect(sanitized_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: moved(true) })?.movedFrom?.previous?.[0]?.format).toBe(true);
+        expect(sanitized_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: moved() })?.movedFrom?.previous?.[0]?.format).toBeUndefined();
+        expect(is_strict_wire_dirty_entry({ value: 'a', base: 'b', movedFrom: { ...moved(), previous: [{ ...step, format: 1 }] } })).toBe(false);
+        expect(move_provenance_equal(moved(true), moved())).toBe(false);
+    });
+});

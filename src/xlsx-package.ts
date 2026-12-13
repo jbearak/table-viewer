@@ -2046,12 +2046,15 @@ function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]):
     type Step = { readonly row: number; readonly col: number; readonly order: number };
     const by_cell = new Map(edits.map((edit) => [`${edit.row}:${edit.col}`, edit]));
     // The cuts that filled a cell, newest last: each takes its source's formatting.
+    // Each cut says for itself whether it moved formatting: a draft cut from
+    // before cuts did keeps its source's style.
     const steps_into = (edit: XlsxCellEdit | undefined): Step[] => {
         const moved = edit?.movedFrom;
-        if (moved?.format !== true) return [];
+        if (moved === undefined) return [];
         return [
-            ...(moved.previous ?? []).map((step) => ({ row: step.sourceRow, col: step.sourceCol, order: step.order })),
-            { row: moved.row, col: moved.col, order: moved.order ?? 0 },
+            ...(moved.previous ?? []).filter((step) => step.format === true)
+                .map((step) => ({ row: step.sourceRow, col: step.sourceCol, order: step.order })),
+            ...(moved.format === true ? [{ row: moved.row, col: moved.col, order: moved.order ?? 0 }] : []),
         ];
     };
     // The latest cut that took each cell's formatting away.

@@ -1539,6 +1539,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     destinationRow,
                     destinationCol: step.destinationCol,
                     order: step.order,
+                    ...(step.format === true && step.sourceRowIdentity?.kind !== 'pending' ? { format: true as const } : {}),
                 };
             });
             return {

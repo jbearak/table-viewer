@@ -630,6 +630,29 @@ describe('a cut keeps the stored type and value of what it moves, and its format
             .toEqual({ numberFormat: { code: '0.0' }, bold: true });
     });
 
+    // A draft cut from before cuts moved formatting keeps its source's style
+    // when a newer cut lands on its destination: only the newer cut moves any.
+    it('leaves an older draft cut\'s source style alone when a new cut lands on its destination', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
+        await cut_cell([1, 0], [2, 0], copy_text(loaded, 0, 1, true));
+        const previous = store.get('0:2')!;
+        const { format: _format, ...legacy_move } = previous.movedFrom!;
+        await act(async () => {
+            store.install({ session_id: SESSION }, {
+                ...Object.fromEntries(store.snapshot()),
+                '0:2': { ...previous, movedFrom: legacy_move },
+            });
+        });
+        expect(store.get('0:2')?.movedFrom?.format).toBeUndefined();
+        await cut_cell([1, 17], [2, 0], copy_text(loaded, 17, 1, true));
+        expect(store.get('0:2')?.movedFrom?.previous?.[0]?.format).toBeUndefined();
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'B1')).toMatchObject({ s: stored(bytes, 'B1')?.s, v: null });
+        // The new cut still moves its own source's style and clears it.
+        expect(stored(viewer.file.bytes, 'C1')).toEqual(stored(bytes, 'B18'));
+        expect(stored(viewer.file.bytes, 'B18')?.s ?? null).toBeNull();
+    });
+
     // A link with no cell of its own shows its display text, which a cut
     // moves as that text with the link, not as the number it reads as.
     it.each([[15, 'B15', '1e3'], [16, 'B16:B16', '1e3'], [17, 'B17', '123']])(

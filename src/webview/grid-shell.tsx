@@ -483,10 +483,14 @@ function format_move_source_orders(
     const latest = new Map<string, number>();
     for (const [, entry] of entries) {
         const moved = entry.movedFrom;
-        if (moved?.format === undefined || moved.rowIdentity?.kind === 'pending') continue;
+        if (moved === undefined) continue;
+        // Each cut says for itself whether it moved formatting.
         for (const [key, order] of [
-            [`${moved.row}:${moved.col}`, moved.order] as const,
-            ...(moved.previous ?? []).map((step) => [`${step.sourceRow}:${step.sourceCol}`, step.order] as const),
+            ...(moved.format === undefined || moved.rowIdentity?.kind === 'pending'
+                ? []
+                : [[`${moved.row}:${moved.col}`, moved.order] as const]),
+            ...(moved.previous ?? []).filter((step) => step.format === true && step.sourceRowIdentity?.kind !== 'pending')
+                .map((step) => [`${step.sourceRow}:${step.sourceCol}`, step.order] as const),
         ]) {
             if (order > (latest.get(key) ?? -1)) latest.set(key, order);
         }

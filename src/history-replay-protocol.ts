@@ -1034,6 +1034,8 @@ export function history_replay_proposal_digest(
                         move.order,
                         move.sourceRowIdentity ?? null,
                         move.destinationRowIdentity ?? null,
+                        // Appended only when present, as `content` below.
+                        ...(move.format === true ? ['format'] : []),
                     ]),
                     // Appended only when present, so entries without it
                     // keep the digest they had before it existed.

@@ -461,6 +461,9 @@ function plan_value_write(
                             kind: 'source' as const,
                             sourceRow: edit.source_row,
                         },
+                        // Whether that cut moved its source's formatting: a
+                        // draft cut from before it could does not.
+                        ...(before_entry.movedFrom.format === undefined ? {} : { format: true as const }),
                     },
                 ],
             }),

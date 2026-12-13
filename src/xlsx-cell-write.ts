@@ -146,6 +146,8 @@ export interface XlsxCellEdit {
             readonly destinationRow: number;
             readonly destinationCol: number;
             readonly order: number;
+            /** That earlier cut moved its source's formatting too. */
+            readonly format?: true;
         }[];
     };
     readonly valueEditOrder?: number;
