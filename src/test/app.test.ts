@@ -24092,6 +24092,7 @@ describe('known stored kinds at App boundaries', () => {
             lifecycle: { revision: 1, state: 'succeeded', operation },
             receipt: { appendedRows: [], removedSourceRows: [], ...receipt },
         });
+        return operation;
     }
 
     it.each([
@@ -24131,19 +24132,87 @@ describe('known stored kinds at App boundaries', () => {
         ['control: forgets it when a column came too', true, 6, 3, false],
     ])('own append Save, then its refresh: %s', async (_name, saved_bytes, rows, columns, kept) => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
-        await save_with({
+        const operation = await save_with({
             appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 5, savedFingerprint: 'x' }],
         });
         await dispatch_host_message(refresh_snapshot_message(
             { ...meta, sheets: [{ ...meta.sheets[0], rowCount: rows, sourceRowCount: rows, columnCount: columns }] },
             {
                 reason: 'fileReload',
-                ...(saved_bytes ? { savedBytes: true as const } : {}),
+                ...(saved_bytes ? { savedRequest: operation.saveRequestId } : {}),
                 capabilities: { ...capabilities, csvEditSessionId: SESSION },
                 state: { pendingEdits: [] },
             },
         ));
         expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+    });
+
+    it('spends the own Save receipt on its refresh: a later one with the same row change is not explained', async () => {
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        const operation = await save_with({
+            appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 5, savedFingerprint: 'x' }],
+        });
+        const refresh = (rows: number, generation: number) => refresh_snapshot_message(
+            { ...meta, sheets: [{ ...meta.sheets[0], rowCount: rows, sourceRowCount: rows }] },
+            {
+                generation,
+                sourceGeneration: generation,
+                reason: 'fileReload',
+                savedRequest: operation.saveRequestId,
+                capabilities: { ...capabilities, csvEditSessionId: SESSION },
+                state: { pendingEdits: [] },
+            },
+        );
+        await dispatch_host_message(refresh(6, 2));
+        expect(store().known_file_side('3:1')).toEqual({ value: '42', kind: 'n' });
+        // Another row arrives (another panel's Save, say) with the same label:
+        // no receipt is held for it any more.
+        await dispatch_host_message(refresh(7, 3));
+        expect(store().known_file_side('3:1')).toBeUndefined();
+    });
+
+    it('holds no own Save receipt after a structural Save', async () => {
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        const operation = await save_with({
+            appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 5, savedFingerprint: 'x' }],
+        });
+        // A structural receipt follows before any refresh: whatever ordinary
+        // receipt was held, no row change is now that Save's alone.
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 2, state: 'succeeded', operation },
+            receipt: {
+                appendedRows: [],
+                removedSourceRows: [],
+                structure: [{
+                    sheetIndex: 0,
+                    sheetName: 'Sheet1',
+                    rowRuns: [{ from: 0, count: 5, to: 0 }],
+                    removedRows: [],
+                    columnMap: [0, 1],
+                    insertedRows: [],
+                    insertedColumns: [],
+                }],
+            },
+        });
+        // Remembered again after the structural Save forgot everything.
+        await act(async () => {
+            const stamp = store().identity()?.session_id;
+            store().commit(stamp, '2:1', RECEIPT_ENTRY);
+            store().remove(stamp, '2:1');
+        });
+        expect(store().known_file_side('2:1')).toEqual({ value: '42', kind: 'n' });
+        await dispatch_host_message(refresh_snapshot_message(
+            { ...meta, sheets: [{ ...meta.sheets[0], rowCount: 6, sourceRowCount: 6 }] },
+            {
+                reason: 'fileReload',
+                savedRequest: operation.saveRequestId,
+                capabilities: { ...capabilities, csvEditSessionId: SESSION },
+                state: { pendingEdits: [] },
+            },
+        ));
+        expect(store().known_file_side('2:1')).toBeUndefined();
     });
 
     it('gives an entry a merge of the host\'s newer pending changes brings back the remembered kind', async () => {

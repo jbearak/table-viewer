@@ -338,7 +338,7 @@ function worksheet_shape_key(sheet: { readonly name: string; readonly worksheetI
 
 /**
  * Per worksheet, how many source rows this window's Save added: rows its
- * receipt appended less rows it removed. With `WorkbookSnapshot.savedBytes`
+ * receipt appended less rows it removed. With `WorkbookSnapshot.savedRequest`
  * this is the whole of a refresh's row change on that sheet that the Save
  * explains (see `sheets_whose_cells_may_have_moved`).
  */
@@ -360,12 +360,37 @@ export function receipt_row_deltas(
     return deltas;
 }
 
+/** This window's last ordinary Save, held for the refresh that shows its bytes. */
+export interface OwnSaveReceipt {
+    readonly saveRequestId: string;
+    /** The source generation the window held when the receipt arrived. */
+    readonly sourceGeneration: number;
+    readonly deltas: ReadonlyMap<string, number>;
+}
+
+/**
+ * The own-Save row changes a delivery may be explained by, and what to hold
+ * for the next one. Only the first delivery of a new source after the
+ * receipt answers it: with the receipt's deltas when the host says the
+ * source is exactly that Save's bytes (`savedRequest` names it), with none
+ * otherwise (another panel's Save, another program, absorbed bytes); the
+ * receipt is spent either way. A delivery of the same source keeps it.
+ */
+export function own_save_deltas_for_refresh(
+    held: OwnSaveReceipt | undefined,
+    snapshot: { readonly sourceGeneration: number; readonly savedRequest?: string },
+): { readonly deltas?: ReadonlyMap<string, number>; readonly held?: OwnSaveReceipt } {
+    if (held === undefined) return {};
+    if (snapshot.sourceGeneration === held.sourceGeneration) return { held };
+    return snapshot.savedRequest === held.saveRequestId ? { deltas: held.deltas } : {};
+}
+
 /**
  * The worksheets (indices into `next`) whose source cells a refresh may have
  * moved: a changed column count, or a changed row count that this window's
  * own Save does not exactly explain. `own_save` is that Save's
  * `receipt_row_deltas`, given only when the refresh shows exactly the bytes
- * the Save wrote (`WorkbookSnapshot.savedBytes`); its appended and removed
+ * the Save wrote (`own_save_deltas_for_refresh`); its appended and removed
  * rows are at the tail, so every other row:col still names the same cell.
  * Anything else may have inserted or deleted rows anywhere. A worksheet new
  * to the refresh counts as moved.

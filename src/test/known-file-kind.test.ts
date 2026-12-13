@@ -15,6 +15,7 @@ import {
     type HostMessage,
 } from '../types';
 import { ZipPackage } from '../zip-package';
+import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
 import { use_editing } from '../webview/use-editing';
@@ -23,8 +24,10 @@ import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
     forget_known_file_sides_of_reshaped_sheets,
+    own_save_deltas_for_refresh,
     receipt_row_deltas,
     type EditSessionRegistry,
+    type OwnSaveReceipt,
     type WorksheetSourceShape,
 } from '../webview/edit-session-registry';
 import { run_discard_transaction } from '../webview/discard-transaction-model';
@@ -83,7 +86,7 @@ function latest_snapshot(panel: Panel) {
         identity: unknown;
         sourceGeneration: number;
         reason: string;
-        savedBytes?: true;
+        savedRequest?: string;
         meta: { sheets: WorksheetSourceShape[] };
     } }).snapshot;
 }
@@ -92,10 +95,12 @@ describe('a cell\'s known stored kind across a removed entry', () => {
     let file_path: string;
     let case_index = 0;
     let bytes: Uint8Array;
+    let authority: ReturnType<typeof with_in_memory_authority_transactions>;
 
     beforeEach(() => {
         vscode_mock.__reset();
         file_path = `/tmp/known-file-kind-${process.pid}-${++case_index}.xlsx`;
+        authority = with_in_memory_authority_transactions(versioned_state_store({}).store);
         bytes = fs.readFileSync(path.join(FIXTURES, 'basic.xlsx'));
         vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime: 1 }));
         vscode_mock.__setReadFileImplementation(async () => bytes);
@@ -111,13 +116,18 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         const controller = attach_viewer(
             panel as unknown as Parameters<typeof attach_viewer>[0],
             vscode_mock.Uri.file(file_path) as unknown as vscode.Uri,
-            with_in_memory_authority_transactions(versioned_state_store({}).store),
+            // One per file, shared by its panels, as the extension holds it.
+            authority,
             profile_for(file_path),
-            fake_viewer_host,
+            {
+                ...fake_viewer_host,
+                xlsxWorkbookWriter: { write: async (request) => run_xlsx_workbook_write_job(request) },
+            },
+            { structuralEditingEnabled: true },
         );
         panel.onDidDispose(() => controller.dispose());
         onTestFinished(() => panel.dispose());
-        await panel.__receive({ type: 'ready' });
+        await panel.__receive({ type: 'ready', structuralLayout: 1 });
         await wait_for_observable(() => panel.__messages.some((message) => typed(message) === 'workbookSnapshot'));
         await panel.__receive({ type: 'snapshotApplied', identity: latest_snapshot(panel).identity, disposition: 'applied' });
         return panel;
@@ -215,24 +225,34 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         }
     }
 
-    /**
-     * App's shape rule on the refresh after this window's own Save: a sheet
-     * whose row change the Save's receipt exactly explains, on exactly the
-     * Save's bytes (`savedBytes`), keeps its known kinds.
-     */
-    function own_save_refresh(
-        registry: EditSessionRegistry,
+    /** What App holds from this window's own Save receipt (`own_save_receipt_ref`). */
+    function own_receipt(
         opened: ReturnType<typeof latest_snapshot>,
         receipt: Awaited<ReturnType<typeof save_appended_row>>,
-    ): ReturnType<typeof latest_snapshot> {
+        save_request_id: string,
+    ): OwnSaveReceipt {
+        return {
+            saveRequestId: save_request_id,
+            sourceGeneration: opened.sourceGeneration,
+            deltas: receipt_row_deltas(opened.meta.sheets, receipt),
+        };
+    }
+
+    /**
+     * App's shape rule on a refresh: a sheet whose row change the held own
+     * Save receipt exactly explains, on a delivery the host says is that
+     * Save's bytes (`savedRequest`), keeps its known kinds. Returns what App
+     * holds afterwards.
+     */
+    function deliver_refresh(
+        registry: EditSessionRegistry,
+        before: ReturnType<typeof latest_snapshot>,
+        held: OwnSaveReceipt | undefined,
+    ): OwnSaveReceipt | undefined {
         const refreshed = latest_snapshot(panel_of(registry));
-        forget_known_file_sides_of_reshaped_sheets(
-            registry,
-            opened.meta.sheets,
-            refreshed.meta.sheets,
-            refreshed.savedBytes === true ? receipt_row_deltas(opened.meta.sheets, receipt) : undefined,
-        );
-        return refreshed;
+        const own = own_save_deltas_for_refresh(held, refreshed);
+        forget_known_file_sides_of_reshaped_sheets(registry, before.meta.sheets, refreshed.meta.sheets, own.deltas);
+        return own.held;
     }
     const panels = new WeakMap<EditSessionRegistry, Panel>();
     const panel_of = (registry: EditSessionRegistry): Panel => panels.get(registry)!;
@@ -308,7 +328,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             if (previous.receipt) {
                 forget_known_file_sides_of_receipt_rows(previous.session.registry, opened.meta.sheets, receipt);
             }
-            own_save_refresh(previous.session.registry, opened, receipt);
+            deliver_refresh(previous.session.registry, opened, own_receipt(opened, receipt, `${prefix}-save-append`));
         }
         await before_undo?.(panel);
 
@@ -737,10 +757,11 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== opened.sourceGeneration);
             cell.saved();
             forget_known_file_sides_of_receipt_rows(cell.registry, opened.meta.sheets, receipt);
-            const refreshed = own_save_refresh(cell.registry, opened, receipt);
-            // The host's real labels: a reload, of exactly the Save's bytes.
+            expect(deliver_refresh(cell.registry, opened, own_receipt(opened, receipt, 'below-save-append'))).toBeUndefined();
+            const refreshed = latest_snapshot(cell.panel);
+            // The host's real labels: a reload, of exactly this Save's bytes.
             expect(refreshed.reason).toBe('fileReload');
-            expect(refreshed.savedBytes).toBe(true);
+            expect(refreshed.savedRequest).toBe('below-save-append');
             expect(refreshed.meta.sheets[0].sourceRowCount).toBe(opened.meta.sheets[0].sourceRowCount + 1);
             expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
             await rewrite_sheet(cell.panel, TEXT_42, NUMBER_42, cell.registry);
@@ -754,6 +775,93 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             });
             const sheet = Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8');
             expect(sheet).toContain(NUMBER_42);
+        });
+    });
+    describe('another panel\'s Save after this window\'s own (Sol r3 S1)', () => {
+        it('is not taken for this window\'s Save, so a displaced kind is forgotten', async () => {
+            // A4 acknowledged as text "42", then reverted; A3 also holds text "42".
+            const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
+            await acknowledge_text_kind(cell);
+            await cell.type('81');
+            await cell.type('42');
+            await rewrite_sheet(cell.panel, '<c r="A3" t="s"><v>5</v></c>', TEXT_42.replace('A4', 'A3'), cell.registry);
+            await cell.reload();
+            // This window appends a row and saves it: its own refresh.
+            const before_own = latest_snapshot(cell.panel);
+            const own = await save_appended_row(cell.panel, '7', 'own-save', cell.session);
+            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== before_own.sourceGeneration);
+            cell.saved();
+            forget_known_file_sides_of_receipt_rows(cell.registry, before_own.meta.sheets, own);
+            const receipt = own_receipt(before_own, own, 'own-save-save-append');
+            let held = deliver_refresh(cell.registry, before_own, receipt);
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+
+            // Another panel of the file inserts a row below row 2 and saves:
+            // one more row, as this window's Save had, but A4 is now A3's cell.
+            const sibling = await open_ready();
+            const session = await edit_session(sibling, 'sibling');
+            const before = sibling.__messages.length;
+            const before_sibling = latest_snapshot(cell.panel);
+            const sourceGeneration = latest_snapshot(sibling).sourceGeneration;
+            await sibling.__receive({
+                type: 'requestStructuralInsert', requestId: 'insert', worksheet: people,
+                editSessionId: session, sourceGeneration, axis: 'rows',
+                anchor: { row: { kind: 'source', sourceRow: 1 } }, side: 'after', count: 1,
+            });
+            const admitted = reply(sibling, before, 'structuralInsertResult')!;
+            expect(admitted?.granted, admitted?.reason).toBe(true);
+            await sibling.__receive({ type: 'settleRowAdmission', requestId: 'insert', editSessionId: session, accepted: true });
+            const row_id = admitted.rowIds![0];
+            const structuralChanges = {
+                ...people,
+                cells: {},
+                appendedRows: [{
+                    id: row_id, origin: 'insert', cells: { 0: { value: 'new' } },
+                    formatTemplateId: admitted.formatTemplate!.id, createdOrder: 1,
+                }],
+                formatTemplates: [admitted.formatTemplate!],
+                appendBasis: admitted.appendBasis!,
+                structuralBasis: admitted.structuralBasis!,
+                rowLayout: {
+                    runs: [
+                        { kind: 'source', start: 1, count: 1 },
+                        { kind: 'pending', ids: [row_id] },
+                        { kind: 'source', start: 2, count: 3 },
+                    ],
+                    removedSourceRows: [],
+                    discardedPendingRows: [],
+                },
+                tailRemovals: [],
+                conflicts: [],
+            };
+            const before_publication = sibling.__messages.length;
+            await sibling.__receive({
+                type: 'pendingChangesChanged', editSessionId: session, sequence: 1, sourceGeneration, changes: structuralChanges,
+            });
+            await wait_for_observable(() => !!reply(sibling, before_publication, 'pendingChangesAcknowledged'));
+            await sibling.__receive({ type: 'snapshotApplied', identity: latest_snapshot(sibling).identity, disposition: 'applied' });
+            const result = await save(sibling, session, 'sibling-insert', { structuralChanges });
+            expect(result.success, JSON.stringify(result)).toBe(true);
+            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== before_sibling.sourceGeneration);
+            const incoming = latest_snapshot(cell.panel);
+            // The host does not call another panel's Save this window's.
+            expect(incoming.savedRequest).toBeUndefined();
+            expect(incoming.meta.sheets[0].sourceRowCount - before_sibling.meta.sheets[0].sourceRowCount).toBe(1);
+            const sheet = Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8');
+            expect(sheet).toContain(TEXT_42);
+            expect(sheet).toContain(TEXT_42.replace('A4', 'A5'));
+            // Nor would an earlier receipt still held explain it.
+            expect(own_save_deltas_for_refresh(receipt, incoming).deltas).toBeUndefined();
+            held = deliver_refresh(cell.registry, before_sibling, held);
+            expect(cell.store.known_file_side('3:0')).toBeUndefined();
+
+            // Undo of the revert brings 81 back over the receipt's number:
+            // the text now at A4 is a change, and Save says so.
+            await cell.reload();
+            await cell.replay('undo');
+            expect(cell.store.get('3:0')!.observedBase).toBeUndefined();
+            const next_save = await cell.save('after-sibling-insert');
+            expect(next_save).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: ['3:0'] } });
         });
     });
 });

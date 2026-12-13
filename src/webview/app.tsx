@@ -254,9 +254,11 @@ import {
 import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
+    own_save_deltas_for_refresh,
     receipt_row_deltas,
     sheets_whose_cells_may_have_moved,
     type EditSessionRegistry,
+    type OwnSaveReceipt,
 } from './edit-session-registry';
 import { with_known_file_kinds, type DirtyEntry, type StoreWrite } from './edit-session-store';
 import {
@@ -3398,8 +3400,8 @@ export function App(): React.JSX.Element {
         INITIAL_CSV_SAVE_PROJECTION,
     );
     const processed_save_receipts_ref = useRef(new Set<string>());
-    /** The last Save receipt's `receipt_row_deltas`, for its refresh (`savedBytes`). */
-    const own_save_row_deltas_ref = useRef<ReadonlyMap<string, number> | undefined>(undefined);
+    /** This window's last ordinary Save receipt, for its refresh (`own_save_deltas_for_refresh`). */
+    const own_save_receipt_ref = useRef<OwnSaveReceipt | undefined>(undefined);
     const meta_ref = useRef<WorkbookMeta | null>(null);
     /** The highest Save revision whose refresh ended without adopting a file. */
     const saved_refresh_ended_revision_ref = useRef(0);
@@ -4893,6 +4895,8 @@ export function App(): React.JSX.Element {
             // rekeying history, and neither its inserted nor its appended rows
             // feed cross-save undo (design "History" and "Receipt").
             history_store_ref.current!.install_structural_save_barrier();
+            // No row change of this Save is an ordinary one's.
+            own_save_receipt_ref.current = undefined;
             // Renumbered rows or columns: known stored kinds are keyed by them.
             edit_session_registry_ref.current!.forget_known_file_sides();
             // Selection by identity: a cursor on a Pending Row lands on the
@@ -5021,7 +5025,11 @@ export function App(): React.JSX.Element {
         });
         // Before history takes the receipt's kinds for those rows.
         forget_known_file_sides_of_receipt_rows(edit_session_registry_ref.current!, sheets, receipt);
-        own_save_row_deltas_ref.current = receipt_row_deltas(sheets, receipt);
+        own_save_receipt_ref.current = {
+            saveRequestId: operation.saveRequestId,
+            sourceGeneration: source_generation_ref.current,
+            deltas: receipt_row_deltas(sheets, receipt),
+        };
         history_store_ref.current!.rekey_saved_rows(saved_history_rows);
         const committed_removals = receipt.removedSourceRows.flatMap((removed) => {
             const sheet_index = worksheet_target_index(sheets, removed);
@@ -5935,6 +5943,11 @@ export function App(): React.JSX.Element {
                     // Sheets whose cells this refresh may have moved: their
                     // stores' known stored kinds are suspended while it lands.
                     let moved_sheet_indices: readonly number[] = [];
+                    // Spent by the first delivery of a new source, whoever wrote it.
+                    const own_save = snapshot.presentation === 'initial'
+                        ? {}
+                        : own_save_deltas_for_refresh(own_save_receipt_ref.current, snapshot);
+                    own_save_receipt_ref.current = own_save.held;
                     const suspend_known_kinds = (indices: readonly number[]): (() => void)[] =>
                         indices.flatMap((index) => {
                             const resume = edit_session_registry_ref.current!.suspend_known_file_sides(index);
@@ -6080,7 +6093,7 @@ export function App(): React.JSX.Element {
                         moved_sheet_indices = sheets_whose_cells_may_have_moved(
                             previous_sheets,
                             next_sheets,
-                            snapshot.savedBytes === true ? own_save_row_deltas_ref.current : undefined,
+                            own_save.deltas,
                         );
                         const merge_resumes = suspend_known_kinds(moved_sheet_indices);
                         try {

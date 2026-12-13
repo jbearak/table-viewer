@@ -3,6 +3,7 @@ import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
     forget_known_file_sides_of_reshaped_sheets,
+    own_save_deltas_for_refresh,
     receipt_row_deltas,
     sheets_whose_cells_may_have_moved,
 } from '../webview/edit-session-registry';
@@ -1365,5 +1366,18 @@ describe('which sheets a refresh may have moved', () => {
         store.install({ session_id: 'session' }, { '5:0': kind });
         store.remove('session', '5:0');
         expect(store.known_file_side('5:0')).toEqual({ value: '42', kind: 'n' });
+    });
+});
+
+describe('own_save_deltas_for_refresh', () => {
+    const held = { saveRequestId: 'save-1', sourceGeneration: 4, deltas: new Map([['id:p', 1]]) };
+
+    it('answers the first new-source delivery only, and only with its own Save named', () => {
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 4, savedRequest: 'save-1' })).toEqual({ held });
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 5, savedRequest: 'save-1' })).toEqual({ deltas: held.deltas });
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 5 })).toEqual({});
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 5, savedRequest: 'save-0' })).toEqual({});
+        // Spent: a later delivery naming the same Save has nothing to match.
+        expect(own_save_deltas_for_refresh(undefined, { sourceGeneration: 6, savedRequest: 'save-1' })).toEqual({});
     });
 });
