@@ -28,16 +28,17 @@ function read_tail(fd: number): { tail: Uint8Array; size: number } {
  * source hashes the same descriptor when it opens.
  */
 export class FileParquetDataSource extends ParquetReaderSource {
-    /** The descriptor's file as it was opened, to reopen the reader only over the same bytes. */
-    private readonly opened: fs.Stats | undefined;
-
+    /**
+     * @param opened The descriptor's file before the footer was read, so a
+     *   reader is opened again only over the same bytes.
+     */
     private constructor(
         reader: ParquetReader,
         private readonly file: SourceFile | null,
         private readonly options: ParquetSourceOptions,
+        private readonly opened: fs.Stats | undefined,
     ) {
         super(reader);
-        this.opened = file === null ? undefined : fs.fstatSync(file.descriptor);
     }
 
     protected override reopen_reader(): ParquetReader | undefined {
@@ -68,6 +69,7 @@ export class FileParquetDataSource extends ParquetReaderSource {
     ): Promise<ObservedFileParquetSource> {
         try {
             return await open_file_source(file_path, 'Parquet', include_digest, is_cancelled, (file) => {
+                const opened = fs.fstatSync(file.descriptor);
                 const { tail, size } = read_tail(file.descriptor);
                 assert_parquet_footer_length(tail, size);
                 const reader = openParquetFile(file.descriptor, parquet_reader_options(options));
@@ -78,7 +80,7 @@ export class FileParquetDataSource extends ParquetReaderSource {
                         reader.variables.filter((variable) => variable.columnKind !== null),
                         'Parquet',
                     );
-                    return new FileParquetDataSource(reader, file, options);
+                    return new FileParquetDataSource(reader, file, options, opened);
                 } catch (error) {
                     reader.close();
                     throw error;

@@ -343,6 +343,25 @@ describe('Parquet reads the reader runs out of memory for', () => {
         }
     });
 
+    it('keeps windows small where ranges were too large, beside a row too large alone', async () => {
+        const source = await text_source();
+        try {
+            stop_reads(64, 300);
+            const window_rows_at = (row: number) =>
+                (source as unknown as { window_rows_at(row: number): number }).window_rows_at(row);
+            expect(source.read_rows(0, 256, 100).rows[44]).toEqual([null, null]);
+            expect(window_rows_at(300)).toBeLessThanOrEqual(64);
+            const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
+            (source as unknown as { forget_windows(): void }).forget_windows();
+            expect(source.read_rows(0, 299, 3).rows.map((row) => row[0]?.raw ?? null)).toEqual(['299', null, '301']);
+            expect(source.read_rows(0, 400, 100).rows.map((row) => row[1]?.raw))
+                .toEqual(Array.from({ length: 100 }, (_, i) => `text ${400 + i}`));
+            expect(reopen).not.toHaveBeenCalled();
+        } finally {
+            source.close();
+        }
+    });
+
     it('shows a row the reader cannot read even alone blank, and fails a raw read of it', async () => {
         const source = await text_source();
         try {
