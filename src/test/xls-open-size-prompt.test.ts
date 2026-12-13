@@ -119,6 +119,38 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         expect(one).toBeLessThan(200 * (170 + 205) * 1.1 + sheet(1).byteLength);
     });
 
+    it('counts numbers a file chose to collide under an unsalted hash as distinct', () => {
+        // 50,000 distinct numbers whose low words cancel the sketch's hash as
+        // it was before it was salted, so that every one hashed alike.
+        const mix32 = (value: number) => {
+            let h = value;
+            h ^= h >>> 16;
+            h = Math.imul(h, 0x85EBCA6B);
+            h ^= h >>> 13;
+            h = Math.imul(h, 0xC2B2AE35);
+            h ^= h >>> 16;
+            return h >>> 0;
+        };
+        const numbers = (gamed: boolean) => {
+            const f64 = new Float64Array(1);
+            const u32 = new Uint32Array(f64.buffer);
+            const records = [dimension(200, 250)];
+            for (let i = 0; i < 50_000; i++) {
+                u32[1] = 0x3FF00000 + i;
+                // No XF records, so every cell's format key is -1.
+                u32[0] = gamed ? (0x1234567 ^ mix32(u32[1] ^ mix32(-1 ^ 0x9E3779B9))) >>> 0 : mix32(i * 7919 + 1);
+                records.push(number_cell(Math.floor(i / 250), i % 250, f64[0]));
+            }
+            return biff8_workbook([], [{ name: 'Sheet1', records }]);
+        };
+        const honest = estimate_xls_open_bytes(numbers(false));
+        const gamed = estimate_xls_open_bytes(numbers(true));
+        // 50,000 distinct numbers at 170 bytes and more each.
+        expect(honest).toBeGreaterThan(50_000 * 170);
+        expect(gamed).toBeGreaterThan(honest * 0.9);
+        expect(gamed).toBeLessThan(honest * 1.1);
+    });
+
     it('does not ask about a 31 MB sheet of repeated numbers at the default limit', () => {
         // 5.1 M cells of 20,254 values: it opens in about 0.5 s at +250 MB.
         const sheet = dense_mulrk_workbook(20_000, 255, (r, c) => (r + c) % 100_000);

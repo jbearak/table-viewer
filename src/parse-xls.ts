@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { read_compound_file_stream } from './ole-compound-file';
 import { MergeIndex } from './webview/merge-index';
 import {
@@ -1538,6 +1539,13 @@ function mix32(value: number): number {
     return h >>> 0;
 }
 
+/**
+ * Mixed into every sketch hash, and different in every process: unkeyed, the
+ * hash is public, so a file could choose numbers that all hash alike and be
+ * counted as one distinct number.
+ */
+const SKETCH_SALT = randomBytes(4).readUInt32LE(0);
+
 const sketch_f64 = new Float64Array(1);
 const sketch_u32 = new Uint32Array(sketch_f64.buffer);
 
@@ -1560,7 +1568,7 @@ class DistinctNumberSketch {
 
     add(value: number, xf_index: number, format_key: number): void {
         sketch_f64[0] = value;
-        const hash = mix32(sketch_u32[0] ^ mix32(sketch_u32[1] ^ mix32(format_key ^ 0x9E3779B9)));
+        const hash = mix32(sketch_u32[0] ^ mix32(sketch_u32[1] ^ mix32(format_key ^ SKETCH_SALT)));
         if (this.level > 0 && hash >>> (32 - this.level) !== 0) return;
         if (this.kept.has(hash)) return;
         const length = this.text_length(value, xf_index);
