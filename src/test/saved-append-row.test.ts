@@ -246,6 +246,13 @@ describe('saved appended rows', () => {
             }
         });
 
+        it('keeps a styled blank whose value element is empty', async () => {
+            for (const blank of ['<c r="B3" s="1"><v/></c>', '<c r="B3" s="1"><v></v></c>', '<c r="B3" t="inlineStr"><is/></c>']) {
+                const row = `<c r="A3"><v>42</v></c>${blank}`;
+                expect(await verifies(row, row), row).toBe(true);
+            }
+        });
+
         it('keeps text the same kind however it is stored', async () => {
             expect(await verifies(
                 '<c r="A3" t="s"><v>5</v></c>',
