@@ -92,9 +92,16 @@ export class FileSizeLimitExceededError extends Error {
     constructor(
         readonly actualBytes: number,
         readonly limitBytes: number,
+        /**
+         * What opening the file would hold in memory, when that and not the
+         * file's size is past the limit (an .xls of dense cells).
+         */
+        readonly estimatedOpenBytes?: number,
     ) {
         super(
-            `File size exceeds the configured ${format_mebibytes(limitBytes)} MiB threshold.`
+            estimatedOpenBytes === undefined
+                ? `File size exceeds the configured ${format_mebibytes(limitBytes)} MiB threshold.`
+                : `Opening the file may take more memory than the configured ${format_mebibytes(limitBytes)} MiB threshold.`
         );
         this.name = 'FileSizeLimitExceededError';
     }
@@ -234,9 +241,14 @@ export function assert_safe_xlsx_formula_xml_bytes(byte_length: number): void {
     }
 }
 
+/** The configured file-size limit (`maxFileSizeMiB`) in bytes. */
+export function file_size_limit_bytes(max_mib: number): number {
+    return max_mib * MEBIBYTE;
+}
+
 export function assert_safe_file_size(size: number, max_mib?: number): void {
     const limit = max_mib !== undefined
-        ? max_mib * MEBIBYTE
+        ? file_size_limit_bytes(max_mib)
         : MAX_WORKBOOK_FILE_BYTES;
     if (size > limit) {
         throw new FileSizeLimitExceededError(size, limit);

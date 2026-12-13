@@ -252,6 +252,69 @@ export interface JoinedSelectionRanges {
 }
 
 export function joinSelectionRanges(ranges: readonly Rectangle[]): JoinedSelectionRanges | undefined {
+    const whole = (value: number) => Number.isSafeInteger(value);
+    // Every coordinate, size and end a safe integer: x + width can round to
+    // one when width is not (2 ** 52 + 0.25).
+    if (!ranges.every(r => whole(r.x) && whole(r.y) && whole(r.width) && whole(r.height)
+        && r.width > 0 && r.height > 0 && whole(r.x + r.width) && whole(r.y + r.height))) {
+        return joinSelectionRangesPairwise(ranges);
+    }
+    // In a defined result the kept ranges are disjoint blocks, and every
+    // other range lies inside one. So the blocks' spans on each axis are the
+    // spans no other contains, and they must be disjoint; each block must then
+    // be filled exactly by some range. Sorting makes this n log n, where
+    // comparing every pair cost 15 s for 50,000 ranges.
+    const rows = outermostSpans(ranges, range => range.y, range => range.height);
+    const columns = outermostSpans(ranges, range => range.x, range => range.width);
+    if (rows === undefined || columns === undefined || rows.length * columns.length > ranges.length) {
+        return undefined;
+    }
+    const indexOf = (spans: readonly Span[]) => new Map(spans.map((span, index) => [`${span.start}:${span.size}`, index]));
+    const rowIndex = indexOf(rows);
+    const columnIndex = indexOf(columns);
+    const filled = new Uint8Array(rows.length * columns.length);
+    let blocks = 0;
+    for (const range of ranges) {
+        const row = rowIndex.get(`${range.y}:${range.height}`);
+        const column = columnIndex.get(`${range.x}:${range.width}`);
+        if (row === undefined || column === undefined || filled[row * columns.length + column] === 1) continue;
+        filled[row * columns.length + column] = 1;
+        blocks++;
+    }
+    if (blocks !== filled.length) return undefined;
+    return {
+        rowSpans: rows.map(({ start, size }) => ({ y: start, height: size })),
+        columnSpans: columns.map(({ start, size }) => ({ x: start, width: size })),
+    };
+}
+
+interface Span {
+    readonly start: number;
+    readonly size: number;
+}
+
+/** The spans on one axis that no other span contains, in order, or undefined when two of them overlap. */
+function outermostSpans(
+    ranges: readonly Rectangle[],
+    start: (range: Rectangle) => number,
+    size: (range: Rectangle) => number,
+): Span[] | undefined {
+    const spans = ranges.map(range => ({ start: start(range), size: size(range) }))
+        .sort((left, right) => left.start - right.start || right.size - left.size);
+    const outermost: Span[] = [];
+    let reach = Number.NEGATIVE_INFINITY;
+    for (const span of spans) {
+        const end = span.start + span.size;
+        if (end <= reach) continue;
+        if (span.start < reach) return undefined;
+        outermost.push(span);
+        reach = end;
+    }
+    return outermost;
+}
+
+/** The same join by comparing every pair of ranges, for ranges the sorted join does not take. */
+function joinSelectionRangesPairwise(ranges: readonly Rectangle[]): JoinedSelectionRanges | undefined {
     const contains = (outer: Rectangle, inner: Rectangle) =>
         inner.x >= outer.x
         && inner.y >= outer.y

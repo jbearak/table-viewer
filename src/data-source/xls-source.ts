@@ -16,6 +16,16 @@ import { weighed_sheet_store } from './weighed-store';
 import type { ColumnWindow, DataSource, IndexedRows, RowWindow, WorkbookMeta } from './interface';
 import type { MergeRange } from '../types';
 
+export interface XlsOpenOptions {
+    /**
+     * Refuse with a FileSizeLimitExceededError, before any sheet is read, when
+     * opening would hold more than this many bytes. Unset, nothing is checked.
+     */
+    readonly maxOpenBytes?: number;
+    /** Told the estimate, which is then taken even with no limit to check. */
+    readonly onOpenEstimate?: (bytes: number) => void;
+}
+
 interface SheetEntry {
     name: string;
     rowCount: number;
@@ -37,12 +47,12 @@ export class XlsDataSource implements DataSource {
      * format via one `await Source.create(...)` without branching on construction
      * style. parse_xls is synchronous; this just wraps the constructor.
      */
-    static async create(buf: Buffer): Promise<XlsDataSource> {
-        return new XlsDataSource(buf);
+    static async create(buf: Buffer, options: XlsOpenOptions = {}): Promise<XlsDataSource> {
+        return new XlsDataSource(buf, options);
     }
 
-    constructor(buf: Buffer) {
-        const parsed = parse_xls_streaming(buf);
+    constructor(buf: Buffer, options: XlsOpenOptions = {}) {
+        const parsed = parse_xls_streaming(buf, options);
         const has_formatting = parsed.hasFormatting;
         const sheet_warnings: string[] = [];
         this.sheets = parsed.sheets.map((s) => {

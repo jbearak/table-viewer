@@ -150,7 +150,7 @@ function cell_at(working: WorkingSet, r: number, c: number): CellData | null {
     return working.cells.get(key) ?? { raw: null, formatted: '', bold: false, italic: false };
 }
 
-const BLANK_CELL: CellData = Object.freeze({ raw: null, formatted: '', bold: false, italic: false });
+export const BLANK_CELL: CellData = Object.freeze({ raw: null, formatted: '', bold: false, italic: false });
 
 /**
  * Fill `sink` (sized row_count x col_count) directly from the working set,
@@ -173,7 +173,7 @@ function fill_store(working: WorkingSet, sink: CellSink): void {
 }
 
 /** The store form of a parsed cell (`raw === null -> ''`, else `String(raw)`). */
-function render_cell(cell: CellData): RenderedCell {
+export function render_cell(cell: CellData): RenderedCell {
     const rendered: RenderedCell = {
         raw: cell.raw === null ? '' : String(cell.raw),
         formatted: cell.formatted,
@@ -330,7 +330,7 @@ export function densify(working: WorkingSet): (CellData | null)[][] {
     return rows;
 }
 
-function cell_has_formatting(cell: CellData): boolean {
+export function cell_has_formatting(cell: CellData): boolean {
     // A retained recipe can affect the next edit even when the current
     // scalar happens to render identically (for example, `1` under `0`).
     if (cell.numberFormat) return true;

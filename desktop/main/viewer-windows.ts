@@ -25,6 +25,7 @@ import {
 import type { AuthorityFileStateStore } from '../../src/state';
 import {
     file_size_limit_dialog_detail,
+    file_size_limit_dialog_message,
     type ViewerHost,
 } from '../../src/host-ports';
 import { canonical_file_key } from '../../src/resource-identity';
@@ -1603,7 +1604,7 @@ export class ViewerWindowManager {
                 show_file_size_limit_dialog: async (details) => {
                     const { response } = await message_box({
                         type: 'warning',
-                        message: 'This file exceeds the configured file-size threshold.',
+                        message: file_size_limit_dialog_message(details),
                         detail: file_size_limit_dialog_detail(details),
                         buttons: ['Open Anyway', 'Change Limit', 'Cancel'],
                         defaultId: 0,
