@@ -10,6 +10,7 @@ import {
 import { worksheet_identity_key } from '../types';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES, type PendingStructuralChanges } from '../pending-changes';
 import { with_pending_column_widths } from '../webview/column-structure-model';
+import { commit_staged_transaction } from '../webview/staged-mutation';
 
 // Stands in for App's session id ref: one mutable authoritative value the
 // registry reads through the injected getter, exactly as production does.
@@ -1290,6 +1291,46 @@ describe('edit session registry: known stored kinds across reshaping', () => {
         }));
         expect(store.known_file_side('3:0')).toBeUndefined();
         expect(store.known_file_side('5:1')).toBeUndefined();
+    });
+
+    it('keeps them when a Pending Column is only resized or its layout rebuilt, not when columns move', () => {
+        const registry = create_edit_session_registry(() => 'session');
+        const store = registry.for_sheet(0);
+        const pending = registry.pending_rows_for_sheet(0);
+        const column = (id: string, createdOrder: number) => ({ id, header: '', cells: {}, format: { kind: 'none' as const }, createdOrder });
+        expect(pending.install({ session_id: 'session' }, {
+            columnLayout: {
+                columns: [
+                    { kind: 'source', sourceColumn: 0 },
+                    { kind: 'pending', pendingColumnId: 'a' },
+                    { kind: 'pending', pendingColumnId: 'b' },
+                ],
+                removedSourceColumns: [],
+                discardedPendingColumns: [],
+            },
+            pendingColumns: [column('a', 1), column('b', 2)],
+        })).toBe(true);
+        store.install({ session_id: 'session' }, { '3:0': receipt_entry });
+        store.remove('session', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        const replace = (next: (before: PendingStructuralChanges) => PendingStructuralChanges) => {
+            const before = pending.snapshot();
+            expect(commit_staged_transaction([pending.stage_replace('session', before, next(before))!])).toBe(true);
+        };
+
+        // A width, on new objects with the same coordinates.
+        replace((before) => ({
+            ...before,
+            columnLayout: structuredClone(before.columnLayout),
+            rowLayout: before.rowLayout === undefined ? undefined : structuredClone(before.rowLayout),
+            pendingColumns: before.pendingColumns!.map((entry) => ({ ...entry, viewerWidth: 120 })),
+        }));
+        expect(pending.snapshot().pendingColumns![0]!.viewerWidth).toBe(120);
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+
+        // The same Pending Columns in another order.
+        replace((before) => ({ ...before, pendingColumns: [...before.pendingColumns!].reverse() }));
+        expect(store.known_file_side('3:0')).toBeUndefined();
     });
 
     it('forgets one sheet\'s rows, one sheet, or every sheet', () => {

@@ -323,6 +323,27 @@ function only_pending_view_differs(
     return without_view(before) === without_view(after);
 }
 
+/**
+ * Whether two snapshots place rows or columns differently: a changed row or
+ * column layout, or Pending Columns added, removed or reordered. Compared by
+ * content, since a store rebuilds these objects for changes that move nothing
+ * (a Pending Column's width).
+ */
+export function pending_layout_differs(
+    before: PendingStructuralChanges,
+    after: PendingStructuralChanges,
+): boolean {
+    const differs = <T>(left: T | undefined, right: T | undefined): boolean =>
+        left !== right && JSON.stringify(left ?? null) !== JSON.stringify(right ?? null);
+    if (differs(before.rowLayout, after.rowLayout) || differs(before.columnLayout, after.columnLayout)) {
+        return true;
+    }
+    if (before.pendingColumns === after.pendingColumns) return false;
+    const prior = before.pendingColumns ?? [];
+    const next = after.pendingColumns ?? [];
+    return prior.length !== next.length || prior.some((column, index) => column.id !== next[index]!.id);
+}
+
 /** The shape of one worksheet's source, as a workbook snapshot reports it. */
 export interface WorksheetSourceShape {
     readonly name: string;
@@ -1083,11 +1104,7 @@ export function create_edit_session_registry(
             last_snapshot = store.snapshot();
             // Inserted, deleted or moved rows or columns reshape the sheet a
             // known stored kind's row:col key describes.
-            if (
-                previous_snapshot.rowLayout !== last_snapshot.rowLayout
-                || previous_snapshot.columnLayout !== last_snapshot.columnLayout
-                || previous_snapshot.pendingColumns !== last_snapshot.pendingColumns
-            ) {
+            if (pending_layout_differs(previous_snapshot, last_snapshot)) {
                 for (const [sheetIndex, candidate] of pending_stores) {
                     if (candidate === store) stores.get(sheetIndex)?.forget_known_file_sides();
                 }
