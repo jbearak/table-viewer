@@ -376,6 +376,15 @@ describe('Parquet cells', () => {
         }
     });
 
+    it.each([
+        ['Europe/Paris', '1900-01-01T00:09:21.000+00:09:21'],
+        ['America/St_Johns', '1899-12-31T20:29:08.000-03:30:52'],
+        ['America/New_York', '1899-12-31T19:00:00.000-05:00'],
+    ])('keeps the exact historical offset for %s', (timeZone, expected) => {
+        expect(temporal_text(Date.UTC(1900, 0, 1), { type: 'timestamp', unit: 'ms', timeZone }))
+            .toBe(`${expected}[${timeZone}]`);
+    });
+
     it('shows a zone this runtime does not know as UTC with the zone name', () => {
         expect(temporal_text(1_709_301_600_123_456, { type: 'timestamp', unit: 'us', timeZone: 'Mars/Olympus_Mons' }))
             .toBe('2024-03-01T14:00:00.123456[Mars/Olympus_Mons]');

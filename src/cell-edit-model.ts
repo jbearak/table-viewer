@@ -6,16 +6,13 @@
  *   - 'plain'    — the raw cell text verbatim (CSV/TSV; unchanged behavior).
  *   - 'markdown' — Excel. The editor shows the cell's *effective rich content*
  *     (its runs, or the raw text under the whole-cell font style) serialized by
- *     rich-text-markdown.ts, with literal `\ * ~ < >` backslash-escaped. This
- *     applies to every text cell of the sheet, styled or not, so the syntax is
- *     uniform: what you see in the field is always markup.
+ *     rich-text-markdown.ts. An editor opened on literal = text remembers
+ *     that fact separately from the markup until the user starts over.
  *
  * Markdown never becomes the stored value (see cell-content.ts): a commit
  * parses back to normalized runs, and the dirty entry stores the plain-text
- * projection plus the runs when they carry styles. Equality is semantic —
- * pending-changes.ts's editable_values_equal over normalized runs — so a
- * formatting-only change is a real edit, and retyping a cell's own markup
- * (however spelled) reverts cleanly.
+ * projection plus the runs when they carry styles or distinguish literal
+ * text from a formula. Retyping a cell's own markup reverts cleanly.
  *
  * Isomorphic on purpose (no DOM/VS Code/Glide imports): the webview derives
  * editor text and conflict bases from loaded cells, the host derives the same
@@ -23,6 +20,7 @@
  */
 
 import { get_raw_cell_text } from './cell-display';
+import { xlsx_edit_writes_formula } from './xlsx-cell-value';
 import { is_xlsx_formula_text } from './xlsx-formula';
 import {
     normalize_text_style,
@@ -89,30 +87,54 @@ export function cell_effective_rich_text(cell: EditableSourceCell): RichText {
  *  its edit base displays as, or retyping the field's own content would not
  *  read as a revert. */
 export function cell_edit_text(cell: EditableSourceCell, syntax: EditSyntax): string {
-    return edit_display_text(cell_edit_base(cell), syntax);
+    return edit_display_text(cell_edit_base(cell, syntax), syntax);
 }
 
 /**
  * A committed edit, parsed. `text` is the plain projection — what the save
  * writes for an unstyled value and what every string-typed layer (durable
  * state, base validation, CSV) continues to see. `rich` is present only when
- * the parsed runs carry styles, so plain edits keep their exact legacy shape.
+ * the parsed runs carry styles or mark a formula-looking string as literal.
+ * As in the XLSX writer, a formula has no runs, even on a styled cell.
  */
 export interface ParsedCellEdit {
+    /** Set only when the source identified a persisted formula. */
+    readonly formula?: true;
     readonly text: string;
     readonly rich?: RichText;
 }
 
-export function parse_cell_edit(input: string, syntax: EditSyntax): ParsedCellEdit {
+// A literal =... string needs runs even if every character is unstyled.
+function text_edit(text: string, rich: RichText, literal: boolean): ParsedCellEdit {
+    return rich_text_has_styles(rich) || (literal && is_xlsx_formula_text(text)) ? { text, rich } : { text };
+}
+
+/** Only an editor opened on a literal starting with = needs this distinction.
+ * Clearing it or replacing all its content starts a fresh entry, even
+ * when the new formula has the same spelling as the old text. */
+export type EqualsIntent = 'literal' | 'retyped';
+
+export function literal_equals_intent(
+    cell: EditableSourceCell | null | undefined,
+    pending?: { readonly value: string; readonly valueRuns?: RichText },
+): 'literal' | undefined {
+    if (pending !== undefined) {
+        return pending.value.startsWith('=') && !xlsx_edit_writes_formula(pending.value, pending.valueRuns?.runs)
+            ? 'literal' : undefined;
+    }
+    return cell?.formula === undefined && typeof cell?.raw === 'string' && cell.raw.startsWith('=')
+        ? 'literal' : undefined;
+}
+
+export function parse_cell_edit(input: string, syntax: EditSyntax, intent?: EqualsIntent): ParsedCellEdit {
     if (syntax === 'plain') return { text: input };
     // XLSX uses the markdown edit syntax for rich text, but a leading `=` is a
     // formula and its operators are not markdown. In particular, `E5*F5` must
     // not acquire italic runs or lose either asterisk before it reaches the
     // formula writer.
-    if (is_xlsx_formula_text(input)) return { text: input };
+    if (intent !== 'literal' && is_xlsx_formula_text(input)) return { text: input };
     const rich = markdown_to_rich_text(input);
-    const text = rich_text_plain_text(rich);
-    return rich_text_has_styles(rich) ? { text, rich } : { text };
+    return text_edit(rich_text_plain_text(rich), rich, intent === 'literal');
 }
 
 /**
@@ -136,9 +158,10 @@ export function parse_committed_edit(
     input: string,
     syntax: EditSyntax,
     literal: boolean | 'string' = false,
+    intent?: EqualsIntent,
 ): ParsedCellEdit {
     return literal === false
-        ? parse_cell_edit(input, syntax)
+        ? parse_cell_edit(input, syntax, intent)
         : literal_cell_edit(input, syntax);
 }
 
@@ -150,7 +173,11 @@ export function edit_value(edit: ParsedCellEdit): EditableCellValue {
 /** Semantic equality of two edit-space values (normalized-run comparison; a
  *  formatting-only difference is a difference). */
 export function cell_edits_equal(left: ParsedCellEdit, right: ParsedCellEdit): boolean {
-    return editable_values_equal(edit_value(left), edit_value(right));
+    // Plain runs normally compare equal to bare text. For =... they are
+    // the difference between a literal string and a formula.
+    return xlsx_edit_writes_formula(left.text, left.rich?.runs)
+        === xlsx_edit_writes_formula(right.text, right.rich?.runs)
+        && editable_values_equal(edit_value(left), edit_value(right));
 }
 
 /**
@@ -167,30 +194,30 @@ export function committed_value_runs(
     base: ParsedCellEdit,
 ): RichText | undefined {
     if (parsed.rich) return parsed.rich;
-    if (base.rich && parsed.text !== '') return rich_text_from_plain(parsed.text);
+    // A formula keeps the cell font. Adding even plain runs would turn it into text.
+    if (is_xlsx_formula_text(parsed.text)) return undefined;
+    if (base.rich && rich_text_has_styles(base.rich) && parsed.text !== '') {
+        return rich_text_from_plain(parsed.text);
+    }
     return undefined;
 }
 
 /**
  * The conflict base of a loaded cell, in edit space: the plain raw text plus
- * the effective runs when they carry styles. Symmetric with ParsedCellEdit so
+ * the effective runs for styling or literal = text. Symmetric with ParsedCellEdit so
  * base-vs-current comparisons go through {@link cell_edits_equal}.
  */
-export function cell_edit_base(cell: EditableSourceCell): ParsedCellEdit {
-    if (cell.formula !== undefined) return { text: cell.formula };
-    const rich = cell_effective_rich_text(cell);
-    return rich_text_has_styles(rich)
-        ? { text: raw_text(cell), rich }
-        : { text: raw_text(cell) };
+export function cell_edit_base(cell: EditableSourceCell, syntax: EditSyntax = 'markdown'): ParsedCellEdit {
+    if (syntax === 'plain') return { text: raw_text(cell) };
+    if (cell.formula !== undefined) return { text: cell.formula, formula: true };
+    return text_edit(raw_text(cell), cell_effective_rich_text(cell), true);
 }
 
 /** Re-derive the editor/display text of a stored edit (a dirty entry's value
  *  or base) — markdown when the sheet edits as markdown, verbatim otherwise. */
 export function edit_display_text(edit: ParsedCellEdit, syntax: EditSyntax): string {
     if (syntax === 'plain') return edit.text;
-    if (edit.rich === undefined && is_xlsx_formula_text(edit.text)) {
-        return edit.text;
-    }
+    if (xlsx_edit_writes_formula(edit.text, edit.rich?.runs)) return edit.text;
     return rich_text_to_markdown(edit.rich ?? rich_text_from_plain(edit.text));
 }
 

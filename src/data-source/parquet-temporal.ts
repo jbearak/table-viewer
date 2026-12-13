@@ -106,9 +106,10 @@ function zone_offset_seconds(format: Intl.DateTimeFormat, seconds: number): numb
 
 function offset_text(offset_seconds: number): string {
     const sign = offset_seconds < 0 ? '-' : '+';
-    const minutes = Math.round(Math.abs(offset_seconds) / 60);
-    const hours = Math.floor(minutes / 60);
-    return `${sign}${String(hours).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+    const seconds = Math.abs(offset_seconds);
+    const parts = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60];
+    if (seconds % 60 !== 0) parts.push(seconds % 60);
+    return sign + parts.map((part) => String(part).padStart(2, '0')).join(':');
 }
 
 /** A date: `2024-03-01`; the count itself outside a Date's range. */

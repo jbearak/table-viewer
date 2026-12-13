@@ -29,13 +29,13 @@
 
 import {
     hyperlinks_equal,
-    rich_text_equal,
-    rich_text_from_plain,
     type CellHyperlink,
     type RichText,
 } from './cell-content';
 import { parse_cell_key } from './cell-key';
+import { is_xlsx_formula_text } from './xlsx-formula';
 import {
+    base_runs_match,
     dirty_entry_base_formatting_unknown,
     dirty_entry_observed_base,
     make_observed_file_base,
@@ -86,22 +86,6 @@ export function base_validation_save_rejection(
             return exhaustive;
         }
     }
-}
-
-/** Formatting halves of a base comparison, texts already known equal. An
- *  absent side means "plain", so a plain-vs-plain cell is equal without
- *  materializing runs, and a one-sided absence compares against explicit
- *  plain runs of the shared text rather than failing on mere sparseness. */
-function base_formatting_equal(
-    left: RichText | undefined,
-    right: RichText | undefined,
-    text: string,
-): boolean {
-    if (left === undefined && right === undefined) return true;
-    return rich_text_equal(
-        left ?? rich_text_from_plain(text),
-        right ?? rich_text_from_plain(text),
-    );
 }
 
 export function validate_dirty_bases(
@@ -169,7 +153,7 @@ export function validate_dirty_bases(
                 entry.observedBase !== undefined
                 || !dirty_entry_base_formatting_unknown(entry)
             )
-            && !base_formatting_equal(expected.runs, current_rich, current)
+            && !base_runs_match(expected.runs, current_rich, current, expected.formula)
         )) changed = true;
         // A link change validates its own base independently: the link the
         // edit was made against must still be the cell's link. Fail closed on
@@ -199,6 +183,7 @@ export function validate_dirty_bases(
             current,
             current_rich,
             entry.link !== undefined ? current_link : undefined,
+            read_rich && !current_rich && is_xlsx_formula_text(current) ? true : undefined,
         );
     }
 

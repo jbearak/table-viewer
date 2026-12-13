@@ -63,6 +63,7 @@
  * pinning the whole revision would be invalidated by its own focus change.
  */
 
+import { is_xlsx_formula_text } from './xlsx-formula';
 import { is_plain_record } from './plain-record';
 import { is_matching_rich_text, type CellHyperlink, type RichText } from './cell-content';
 import {
@@ -112,6 +113,7 @@ export const HISTORY_REPLAY_TERMINAL_RETENTION_MS = 5 * 60_000;
  * proves it.
  */
 export interface WireHistoryValue {
+    readonly formula?: true;
     readonly text: string;
     readonly runs?: RichText;
 }
@@ -496,6 +498,10 @@ function is_source_index(value: unknown): value is number {
 
 function sanitized_wire_history_value(value: unknown): WireHistoryValue | undefined {
     if (!is_plain_record(value) || typeof value.text !== 'string') return undefined;
+    if (value.formula !== undefined) {
+        if (value.formula !== true || value.runs !== undefined || !is_xlsx_formula_text(value.text)) return undefined;
+        return Object.freeze({ text: value.text, formula: true as const });
+    }
     if (value.runs === undefined) return Object.freeze({ text: value.text });
     // Runs must describe the text they accompany, the same smuggling boundary
     // `sanitized_dirty_entry` enforces — but rejected rather than dropped: a
@@ -986,6 +992,7 @@ export function history_replay_proposal_digest(
                 write.entry.base,
                 write.entry.valueRuns ?? null,
                 write.entry.baseRuns ?? null,
+                write.entry.baseFormula ?? null,
                 // Presence-tagged, not `?? null`: for the link dimensions ABSENT
                 // and `null` are different instructions — "leave the cell's link
                 // alone" versus "clear it" (see `CsvDirtyEntry`) — so collapsing
@@ -999,6 +1006,7 @@ export function history_replay_proposal_digest(
                     'observed',
                     write.entry.observedBase.value,
                     write.entry.observedBase.runs ?? null,
+                    write.entry.observedBase.formula ?? null,
                     'link' in write.entry.observedBase
                         ? ['set', write.entry.observedBase.link]
                         : ['absent'],

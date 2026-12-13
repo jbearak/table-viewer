@@ -14,10 +14,12 @@ import type {
     WorkbookSnapshot,
     WorkbookSnapshotIdentity,
 } from './viewer-snapshot';
+import { is_xlsx_formula_text } from './xlsx-formula';
 import {
     hyperlinks_equal,
     is_matching_rich_text,
     rich_text_equal,
+    rich_text_from_plain,
     type CellHyperlink,
     type RichCellFields,
     type RichText,
@@ -2101,6 +2103,9 @@ export interface CsvDirtyEntry {
     readonly valueRuns?: RichText;
     /** Styled runs of `base`, when the cell's effective content did. */
     readonly baseRuns?: RichText;
+    /** A known formula base. Older drafts omitted runs for both formulas
+     * and plain literal = strings. New literals always carry runs. */
+    readonly baseFormula?: true;
     /**
      * Pending whole-cell hyperlink, when the user changed it: a link to write,
      * or `null` to clear. ABSENT means "no link change" — the value dimension
@@ -2180,6 +2185,7 @@ export interface CsvDirtyEntry {
 
 /** The latest persisted side of a cell carrying a pending edit. */
 export interface CsvObservedFileBase {
+    readonly formula?: true;
     readonly value: string;
     readonly runs?: RichText;
     readonly link?: CellHyperlink | null;
@@ -2461,6 +2467,7 @@ export function move_provenance_equal(
 export type CsvDirtyMap = Readonly<Record<string, CsvDirtyEntry>>;
 
 export interface DirtyEntryOptions {
+    readonly baseFormula?: true;
     readonly observedBase?: CsvObservedFileBase;
     readonly writeValue?: true;
     readonly retainValue?: true;
@@ -2492,6 +2499,7 @@ export function make_dirty_entry(
         base,
         ...(valueRuns !== undefined ? { valueRuns } : {}),
         ...(baseRuns !== undefined ? { baseRuns } : {}),
+        ...(options.baseFormula === true ? { baseFormula: true as const } : {}),
         ...(link !== undefined ? { link } : {}),
         ...(baseLink !== undefined ? { baseLink } : {}),
         ...(options.observedBase !== undefined ? { observedBase: options.observedBase } : {}),
@@ -2533,6 +2541,7 @@ export function copy_dirty_entry(
         merged.baseLink,
         {
             observedBase: merged.observedBase,
+            baseFormula: merged.baseFormula,
             writeValue: merged.writeValue,
             retainValue: merged.retainValue,
             formattingKnown: merged.formattingKnown,
@@ -2549,8 +2558,10 @@ export function make_observed_file_base(
     value: string,
     runs?: RichText,
     link?: CellHyperlink | null,
+    formula?: true,
 ): CsvObservedFileBase {
     return {
+        ...(formula ? { formula } : {}),
         value,
         ...(runs !== undefined ? { runs } : {}),
         ...(link !== undefined ? { link } : {}),
@@ -2563,7 +2574,35 @@ export function dirty_entry_observed_base(entry: CsvDirtyEntry): CsvObservedFile
         entry.base,
         entry.baseRuns,
         entry.link !== undefined ? entry.baseLink ?? null : undefined,
+        entry.baseFormula,
     );
+}
+
+/**
+ * Compare bases with matching text. Old drafts omitted runs for both plain
+ * = strings and formulas, even with formattingKnown. New bases record
+ * either explicit literal runs or the formula flag.
+ */
+export function base_runs_match(
+    expected: RichText | undefined,
+    actual: RichText | undefined,
+    text: string,
+    expected_formula?: true,
+): boolean {
+    if (expected_formula) return actual === undefined;
+    if (expected === undefined && actual === undefined) return true;
+    if (expected !== undefined && actual === undefined && is_xlsx_formula_text(text)) return false;
+    return rich_text_equal(
+        expected ?? rich_text_from_plain(text),
+        actual ?? rich_text_from_plain(text),
+    );
+}
+
+// A legacy plain = base can adopt the runs that now mark literal text.
+// A real formatting change (e.g. newly bold) must still be reported.
+export function can_adopt_literal_base(entry: CsvDirtyEntry, runs: RichText | undefined): boolean {
+    return !entry.baseFormula && entry.baseRuns === undefined && runs !== undefined && is_xlsx_formula_text(entry.base)
+        && base_runs_match(undefined, runs, entry.base);
 }
 
 /** Adopt a newly read file side using the dirty store's canonical shape. */
@@ -2577,14 +2616,16 @@ export function dirty_entry_with_observed_file_base(
         observed.value,
         observed.runs,
         entry.link !== undefined ? observed.link : undefined,
+        observed.formula,
     );
     const original = make_observed_file_base(
         entry.base,
-        dirty_entry_base_formatting_unknown(entry)
-            && observed.value === entry.base
+        observed.value === entry.base && (dirty_entry_base_formatting_unknown(entry)
+            || can_adopt_literal_base(entry, observed.runs))
             ? observed.runs
             : entry.baseRuns,
         entry.link !== undefined ? entry.baseLink ?? null : undefined,
+        entry.baseFormula ?? (entry.baseRuns === undefined ? observed.formula : undefined),
     );
     return copy_dirty_entry(entry, {
         observedBase: observed_file_bases_equal(owned_observed, original)
@@ -2611,6 +2652,7 @@ export function sanitized_dirty_entry(entry: {
     readonly base: string;
     readonly valueRuns?: unknown;
     readonly baseRuns?: unknown;
+    readonly baseFormula?: unknown;
     readonly link?: unknown;
     readonly baseLink?: unknown;
     readonly observedBase?: unknown;
@@ -2652,6 +2694,8 @@ export function sanitized_dirty_entry(entry: {
             keep_link
                 ? entry.observedBase.link as CellHyperlink | null
                 : undefined,
+            entry.observedBase.formula === true && entry.observedBase.runs === undefined
+                && is_xlsx_formula_text(entry.observedBase.value) ? true : undefined,
         )
         : undefined;
     const previous_moves = is_plain_record(entry.movedFrom) && Array.isArray(entry.movedFrom.previous)
@@ -2703,6 +2747,8 @@ export function sanitized_dirty_entry(entry: {
         keep_link ? entry.baseLink as CellHyperlink | null : undefined,
         {
             observedBase: observed,
+            baseFormula: entry.baseFormula === true && entry.baseRuns === undefined
+                && is_xlsx_formula_text(entry.base) ? true : undefined,
             writeValue: entry.writeValue === true ? true : undefined,
             retainValue: entry.retainValue === true ? true : undefined,
             formattingKnown: entry.formattingKnown === true ? true : undefined,
@@ -2742,6 +2788,7 @@ export function sanitized_wire_dirty_entry(entry: unknown): CsvDirtyEntry | unde
         readonly base: string;
         readonly valueRuns?: unknown;
         readonly baseRuns?: unknown;
+        readonly baseFormula?: unknown;
         readonly link?: unknown;
         readonly baseLink?: unknown;
         readonly observedBase?: unknown;
@@ -2785,6 +2832,9 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
     ) return false;
     if (value.writeValue !== undefined && value.writeValue !== true) return false;
     if (value.retainValue !== undefined && value.retainValue !== true) return false;
+    if (value.baseFormula !== undefined && (
+        value.baseFormula !== true || value.baseRuns !== undefined || !is_xlsx_formula_text(value.base)
+    )) return false;
     if (value.formattingKnown !== undefined && value.formattingKnown !== true) return false;
     if (value.movedFrom !== undefined && !is_valid_move_provenance(value.movedFrom)) return false;
     if (value.valueEditOrder !== undefined && !is_valid_value_edit_order(value.valueEditOrder)) {
@@ -2811,6 +2861,10 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
             value.observedBase.runs !== undefined
             && !is_matching_rich_text(value.observedBase.runs, value.observedBase.value)
         )
+        || (value.observedBase.formula !== undefined && (
+            value.observedBase.formula !== true || value.observedBase.runs !== undefined
+            || !is_xlsx_formula_text(value.observedBase.value)
+        ))
         || has_link !== (value.observedBase.link !== undefined)
     ) return false;
     return value.observedBase.link === undefined
@@ -2871,6 +2925,7 @@ export function dirty_entries_equal(
     return left.value === right.value
         && left.base === right.base
         && optional_runs_equal(left.valueRuns, right.valueRuns)
+        && left.baseFormula === right.baseFormula
         && optional_runs_equal(left.baseRuns, right.baseRuns)
         && optional_links_equal(left.link, right.link)
         && optional_links_equal(left.baseLink, right.baseLink)
@@ -2892,6 +2947,7 @@ export function observed_file_bases_equal(
 ): boolean {
     if (left === undefined || right === undefined) return left === right;
     return left.value === right.value
+        && left.formula === right.formula
         && optional_runs_equal(left.runs, right.runs)
         && optional_links_equal(left.link, right.link);
 }
@@ -2919,6 +2975,7 @@ export function dirty_entry_value_dimension_present(entry: CsvDirtyEntry): boole
 export function dirty_entry_base_formatting_unknown(entry: CsvDirtyEntry): boolean {
     return dirty_entry_value_dimension_present(entry)
         && entry.baseRuns === undefined
+        && !entry.baseFormula
         && entry.formattingKnown !== true;
 }
 
@@ -3095,6 +3152,9 @@ export function is_wire_csv_save_rejection(
             || !is_plain_record(observed)
         ) return false;
         if (typeof observed.value !== 'string') return false;
+        if (observed.formula !== undefined && (
+            observed.formula !== true || observed.runs !== undefined || !is_xlsx_formula_text(observed.value)
+        )) return false;
         if (
             observed.runs !== undefined
             && !is_matching_rich_text(observed.runs, observed.value)
@@ -3498,6 +3558,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'base',
     'valueRuns',
     'baseRuns',
+    'baseFormula',
     'link',
     'baseLink',
     'observedBase',

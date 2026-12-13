@@ -1,6 +1,6 @@
 import { get_raw_cell_text } from '../cell-display';
 import { rich_text_has_styles, type RichText } from '../cell-content';
-import { cell_edit_base } from '../cell-edit-model';
+import { cell_edit_base, literal_equals_intent } from '../cell-edit-model';
 import type { RenderedCell } from '../data-source/interface';
 import type { DisplayRowInterval } from '../types';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
@@ -120,15 +120,14 @@ export function copied_cell_text(cell: RenderedCell, show_formatting: boolean): 
 }
 
 /**
- * Whether the text Copy writes for a cell is its literal value: a plain string
- * with no formula and no formatting, pending or loaded. A paste of it must
- * not read asterisks or underscores in it as Markdown. Formatting is what the
- * editor treats as rich (see cell_edit_base): runs, or a whole-cell style.
+ * Plain cells paste verbatim. A literal starting with = also needs that
+ * treatment when styled, since Copy carries text without the Markdown.
  */
 export function copied_text_is_literal(
     cell: RenderedCell | null | undefined,
     dirty: { readonly value: string; readonly valueRuns?: RichText } | undefined,
 ): boolean {
+    if (literal_equals_intent(cell, dirty)) return true;
     if (dirty !== undefined) {
         // Explicit unstyled runs are how a literal string is kept (see
         // literal_cell_edit), so they are literal too.

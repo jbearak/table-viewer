@@ -438,6 +438,7 @@ describe('editing formulas against a layout', () => {
         expect(store.get('1:2')).toEqual({
             value: '=SUM(A2:A4)',
             base: '=SUM(A2:A6)',
+            baseFormula: true,
             formattingKnown: true,
             formulaReferenceBases: BASES,
         });

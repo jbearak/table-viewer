@@ -87,6 +87,7 @@ export function clear_saved_dirty_entries(
             next.set(key, copy_dirty_entry(entry, {
                 base: value,
                 baseRuns: undefined,
+                baseFormula: undefined,
                 observedBase: undefined,
             }));
         }
@@ -713,6 +714,7 @@ export function create_edit_session_store(
                         next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, {
                             base: cur.value,
                             baseRuns: cur.runs,
+                            baseFormula: cur.formula,
                             // A legacy scalar recorded only text. When that
                             // text already equals the resident rich cell, the
                             // draft did not express a formatting change; copy

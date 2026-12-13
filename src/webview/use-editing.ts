@@ -8,6 +8,8 @@ import {
     type StoreWrite,
 } from './edit-session-store';
 import {
+    base_runs_match,
+    can_adopt_literal_base,
     copy_dirty_entry,
     dirty_entry_base_formatting_unknown,
     dirty_entry_observed_base,
@@ -38,18 +40,18 @@ import type { HistoryStore } from './history-store';
 import type { AnchorFormulaResult, FormulaAnchors } from '../formula-anchors';
 import { unanchored_formula_text } from '../formula-anchor-layout';
 import type { PendingFormulaReferenceBasis } from '../pending-changes';
-import { hyperlinks_equal, rich_text_from_plain, type CellHyperlink } from '../cell-content';
-import { is_xlsx_formula_text } from '../xlsx-formula';
+import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
 import {
     cell_edit_base,
     cell_edits_equal,
     committed_value_runs,
-    dirty_value_edit_text,
+    literal_equals_intent,
     edit_display_text,
     parse_cell_edit,
     parse_committed_edit,
     type EditableSourceCell,
     type EditSyntax,
+    type EqualsIntent,
     type ParsedCellEdit,
 } from '../cell-edit-model';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
@@ -82,6 +84,7 @@ export interface EditingCell {
     source_row: number;
     source_col: number;
     value: string;
+    equalsIntent?: EqualsIntent;
 }
 
 /**
@@ -184,6 +187,7 @@ export interface CellValueEdit {
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
+    readonly equalsIntent?: EqualsIntent;
     readonly editOrder?: number;
     /** During a cut, replace the destination's pending link edit with the
      * source's. An empty object drops the edit, null moves an explicit clear. */
@@ -264,6 +268,7 @@ function with_current_file_side(
         current.text,
         current.rich,
         entry.link !== undefined ? current_link : undefined,
+        current.formula,
     ));
 }
 
@@ -315,13 +320,7 @@ export function cut_move_origin(
     const kind = cell?.rawType;
     if (cell == null || cell.formula !== undefined
         || (kind !== undefined ? kind !== 'string' : typeof cell.raw !== 'string')) return { content };
-    const base = cell_edit_base(cell);
-    return {
-        content,
-        parsed: base.rich === undefined && is_xlsx_formula_text(base.text)
-            ? { text: base.text, rich: rich_text_from_plain(base.text) }
-            : base,
-    };
+    return { content, parsed: cell_edit_base(cell) };
 }
 
 /**
@@ -334,33 +333,23 @@ export function cut_move_origin(
  */
 function plan_value_write(
     before_entry: DirtyEntry | undefined,
-    input: string | ParsedCellEdit,
+    parsed: ParsedCellEdit,
     persisted: ParsedCellEdit,
     persisted_link: CellHyperlink | null,
     persisted_formatting_known: boolean,
-    syntax: EditSyntax,
-    edit?: Pick<CellValueEdit, 'source_row' | 'source_col' | 'editOrder' | 'movedFrom' | 'literal' | 'cutLink'>,
+    edit: CellValueEdit,
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
-    /**
-     * What the persisted cell holds; undefined when unknown. Only `formula`
-     * decides anything yet: `string` and `other` matter once a copied string
-     * can be saved as text (the follow-up write-as-text flag).
-     */
-    persisted_kind?: 'formula' | 'string' | 'other',
 ): PlannedOverlayWrite {
-    const parsed = typeof input === 'string'
-        ? parse_committed_edit(input, syntax, edit?.literal ?? false)
-        : input;
     // A pending link change is its own dimension: a text revert must not
     // discard it, and a text commit must carry it forward.
-    const link_dimension = edit?.cutLink !== undefined
+    const link_dimension = edit.cutLink !== undefined
         ? edit.cutLink.link === undefined ? undefined : { link: edit.cutLink.link, baseLink: persisted_link }
         : before_entry?.link !== undefined
         ? { link: before_entry.link, baseLink: before_entry.baseLink ?? null }
         : undefined;
-    let moved_from = edit?.movedFrom === undefined
+    let moved_from = edit.movedFrom === undefined
         ? before_entry?.movedFrom
         : edit.editOrder === undefined
             ? before_entry?.movedFrom === undefined ? undefined : without_move_content(before_entry.movedFrom)
@@ -400,12 +389,12 @@ function plan_value_write(
     // stored value, even one whose text matches: the grid's text can't show
     // everything the stored value holds (a phonetic reading, superscript).
     // An editor closed unchanged never gets here.
-    if (edit?.movedFrom === undefined && moved_from !== undefined) moved_from = without_move_content(moved_from);
+    if (edit.movedFrom === undefined && moved_from !== undefined) moved_from = without_move_content(moved_from);
     // A new ordinary edit replaces formula-order metadata. Keep the old order
     // only when the commit leaves the pending value itself unchanged; otherwise
     // a formula followed by a plain-text revert can survive as a phantom edit
     // solely because its old order is still present.
-    const value_edit_order = edit?.editOrder
+    const value_edit_order = edit.editOrder
         ?? (
             same_as_pending_value || before_entry?.movedFrom !== undefined
                 ? before_entry?.valueEditOrder
@@ -415,14 +404,7 @@ function plan_value_write(
     // Semantic comparison: retyping a bold cell's own `**markup**`, however
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    // A formula and a string of the same text are different values: a
-    // literal `=1+1` (the app's own copy of a string) over the formula `=1+1`
-    // still writes. Typed or other pasted text keeps the text comparison.
-    const kind_changed = syntax === 'markdown'
-        && edit?.literal !== undefined
-        && persisted_kind === 'formula'
-        && !xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs);
-    if (!kind_changed && cell_edits_equal(parsed, persisted_view)) {
+    if (cell_edits_equal(parsed, persisted_view)) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
@@ -432,12 +414,13 @@ function plan_value_write(
         // ambiguous `{value: A, base: A, link}` shape.
         // A cut keeps its own value's kind: a stored `=1+1` string arriving on
         // a cell showing the same text is still text.
-        const kept = edit?.movedFrom !== undefined && moved_from?.content !== undefined ? parsed : persisted;
+        const kept = edit.movedFrom !== undefined && moved_from?.content !== undefined ? parsed : persisted;
         return planned(with_current_file_side(
             make_dirty_entry(
                 kept.text, persisted.text, kept.rich, persisted.rich,
                 link_dimension?.link, link_dimension?.baseLink,
                 {
+                    baseFormula: persisted.formula,
                     formattingKnown: persisted_formatting_known
                         && (moved_from !== undefined || value_edit_order !== undefined)
                         ? true
@@ -459,16 +442,19 @@ function plan_value_write(
     // the new value. Unchanged resident styling then stays the original side,
     // while markup removed by this commit is still a pending formatting edit.
     const historical_base_formatting_known = before_entry !== undefined
-        && (before_entry.baseRuns !== undefined
+        && (before_entry.baseFormula === true
+            || before_entry.baseRuns !== undefined
             || before_entry.formattingKnown === true);
     const can_enrich_legacy_base = before_entry !== undefined
-        && !historical_base_formatting_known
+        && (!historical_base_formatting_known || can_adopt_literal_base(before_entry, persisted.rich))
         && persisted.text === before_entry.base
         && persisted_formatting_known;
     const original = before_entry === undefined
         ? persisted
         : {
             text: before_entry.base,
+            formula: before_entry.baseFormula ?? (before_entry.baseRuns === undefined
+                && before_entry.base === persisted.text ? persisted.formula : undefined),
             rich: can_enrich_legacy_base ? persisted.rich : before_entry.baseRuns,
         };
     const formatting_known = (before_entry !== undefined
@@ -487,6 +473,7 @@ function plan_value_write(
             link_dimension?.link, link_dimension?.baseLink,
             {
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
+                baseFormula: original.formula,
                 formattingKnown: formatting_known,
                 movedFrom: moved_from,
                 valueEditOrder: value_edit_order,
@@ -585,6 +572,7 @@ function plan_hyperlink_write(
             base.rich,
             next,
             base_link,
+            { baseFormula: base.formula },
         ),
         'link-only',
     );
@@ -666,7 +654,7 @@ export function use_editing(
                 };
             }
             const cell = get_cell?.(source_row, source_col);
-            const base = cell != null && (cell.raw ?? '') === text
+            const base = cell != null && (cell.formula ?? cell.raw ?? '') === text
                 ? cell_edit_base(cell)
                 : { text };
             // `get_cell === undefined` is a consumer that supplies no rich
@@ -677,7 +665,7 @@ export function use_editing(
                 base,
                 history: resident
                     ? {
-                        value: history_value(base.text, base.rich),
+                        value: history_value(base.text, base.rich, base.formula),
                         hyperlink: cell?.hyperlink ?? null,
                     }
                     : undefined,
@@ -700,6 +688,8 @@ export function use_editing(
         return make_observed_file_base(
             persisted.history.value.text,
             persisted.history.value.runs,
+            undefined,
+            persisted.history.value.formula,
         );
     }, [read_persisted_cell]);
 
@@ -711,29 +701,19 @@ export function use_editing(
         (source_row: number, source_col: number) => {
             const key = `${source_row}:${source_col}`;
             const dirty_entry = dirty_cells.get(key);
-            if (dirty_entry !== undefined) {
-                // A dirty markdown cell re-opens showing its stored runs as
-                // markup, so what the user last committed is what they resume
-                // editing — spelled canonically, which the revert rule accepts.
-                const value = dirty_value_edit_text(dirty_entry, syntax);
-                set_editing_cell({
-                    source_row,
-                    source_col,
-                    value: options?.formula_edit_text?.(
-                        source_row,
-                        source_col,
-                        value,
-                        dirty_entry.valueEditOrder ?? 0,
-                    ) ?? value,
-                });
-                return;
-            }
-            const value = edit_display_text(edit_base_at(source_row, source_col), syntax);
+            const base = dirty_entry === undefined ? edit_base_at(source_row, source_col)
+                : { text: dirty_entry.value, rich: dirty_entry.valueRuns };
+            const value = edit_display_text(base, syntax);
+            const intent = syntax === 'markdown'
+                ? literal_equals_intent(undefined, { value: base.text, valueRuns: base.rich })
+                : undefined;
             set_editing_cell({
                 source_row,
                 source_col,
+                ...(intent === undefined ? {} : { equalsIntent: intent }),
                 value: options?.formula_edit_text?.(
                     source_row, source_col, value,
+                    dirty_entry === undefined ? undefined : dirty_entry.valueEditOrder ?? 0,
                 ) ?? value,
             });
         },
@@ -792,11 +772,11 @@ export function use_editing(
                 if ('persistedCell' in edit) {
                     const base = materialized === null || materialized === undefined
                         ? { text: '' }
-                        : cell_edit_base(materialized);
+                        : cell_edit_base(materialized, syntax);
                     persisted = {
                         base,
                         history: {
-                            value: history_value(base.text, base.rich),
+                            value: history_value(base.text, base.rich, base.formula),
                             hyperlink: materialized?.hyperlink ?? null,
                         },
                     };
@@ -874,7 +854,7 @@ export function use_editing(
             commit_staged_transaction(mutations);
             return 'committed';
         },
-        [active_store, capture, gestures_admitted, read_persisted_cell, session_id],
+        [active_store, capture, gestures_admitted, read_persisted_cell, session_id, syntax],
     );
 
     /**
@@ -922,16 +902,22 @@ export function use_editing(
             const pending_entries = active_store.snapshot();
             let gesture_order = edits.find((edit) => edit.editOrder !== undefined)?.editOrder;
             const next_edit_order = options?.next_value_edit_order;
+            const committed = (edit: CellValueEdit) => edit.parsed
+                ?? parse_committed_edit(edit.value, syntax, edit.literal, edit.equalsIntent);
+            // Both 'literal' and 'retyped' started on literal text. Only the
+            // committed side can become a formula after starting over.
+            const opened_edit = (edit: CellValueEdit) => edit.openedValue === undefined ? undefined
+                : parse_cell_edit(edit.openedValue, syntax, edit.equalsIntent ? 'literal' : undefined);
             // Anchor every formula the gesture writes before any of it lands: a
             // formula that cannot be anchored refuses the whole gesture.
             const anchors_by_edit = new Map<CellValueEdit, FormulaAnchors>();
             const anchor = syntax === 'markdown' ? options?.anchor_formula : undefined;
             if (anchor !== undefined) {
                 for (const edit of edits) {
-                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
+                    const parsed = committed(edit);
                     if (!xlsx_edit_writes_formula(parsed.text, parsed.rich?.runs)) continue;
-                    if (edit.openedValue !== undefined
-                        && cell_edits_equal(parsed, parse_cell_edit(edit.openedValue, syntax))) continue;
+                    const opened = opened_edit(edit);
+                    if (opened && cell_edits_equal(parsed, opened)) continue;
                     const anchored = anchor(parsed.text);
                     if (anchored.kind === 'refused') {
                         options?.on_formula_refused?.(anchored.reason);
@@ -950,7 +936,7 @@ export function use_editing(
                 label,
                 additional_history_changes,
                 (edit, before_entry, _before_overlay, persisted) => {
-                    const parsed = edit.parsed ?? parse_committed_edit(edit.value, syntax, edit.literal ?? false);
+                    const parsed = committed(edit);
                     const formula_anchors = anchors_by_edit.get(edit);
                     const persisted_cell = 'persistedCell' in edit
                         ? edit.persistedCell
@@ -959,9 +945,7 @@ export function use_editing(
                         persisted.base,
                         persisted_cell?.formula !== undefined,
                     );
-                    const explicitly_opened = edit.openedValue === undefined
-                        ? undefined
-                        : parse_cell_edit(edit.openedValue, syntax);
+                    const explicitly_opened = opened_edit(edit);
                     // Overlay finishes are reported even when their text never
                     // changed. This remains a no-op when pending moves made the
                     // effective formula shown by the editor differ from disk.
@@ -1005,7 +989,7 @@ export function use_editing(
                     }
                     return plan_value_write(
                         before_entry,
-                        ordered_edit.parsed ?? ordered_edit.value,
+                        parsed,
                         persisted.base,
                         persisted.history !== undefined
                             ? persisted.history.hyperlink
@@ -1014,20 +998,10 @@ export function use_editing(
                                 ordered_edit.source_col,
                             )?.hyperlink ?? null,
                         persisted.history !== undefined,
-                        syntax,
                         ordered_edit,
                         formula_reference_bases_for(parsed, formula_anchors),
                         formula_anchors,
                         persisted_view,
-                        persisted_cell == null
-                            ? undefined
-                            : persisted_cell.formula !== undefined
-                                ? 'formula'
-                                : persisted_cell.rawType === 'string'
-                                    ? 'string'
-                                    : persisted_cell.rawType === undefined || persisted_cell.rawType === 'empty'
-                                        ? undefined
-                                        : 'other',
                     );
                 },
                 additional_mutations,
@@ -1112,6 +1086,7 @@ export function use_editing(
                 source_col,
                 value: new_value,
                 openedValue: editing_cell.value,
+                equalsIntent: editing_cell.equalsIntent,
             }]);
         },
         [editing_cell, commit_edits],
@@ -1130,11 +1105,13 @@ export function use_editing(
             opened_value?: string,
             additional_history_changes: readonly HistoryChange[] = [],
             additional_mutations: readonly StagedMutation[] = [],
+            equalsIntent?: EqualsIntent,
         ): boolean => {
             const committed = commit_edits([{
                 source_row,
                 source_col,
                 value: new_value,
+                equalsIntent,
                 ...(opened_value === undefined ? {} : { openedValue: opened_value }),
             }], 'Edit cell', additional_history_changes, additional_mutations);
             if (committed) {
@@ -1242,10 +1219,7 @@ export function use_editing(
                 entry.observedBase !== undefined
                 || !dirty_entry_base_formatting_unknown(entry)
             )
-                && !cell_edits_equal(
-                    persisted.base,
-                    { text: expected.value, rich: expected.runs },
-                );
+                && !text_changed && !base_runs_match(expected.runs, persisted.base.rich, expected.value, expected.formula);
             const text_or_format_changed = text_changed || formatting_changed;
             const current_link = entry.link !== undefined
                 ? persisted.history.hyperlink
@@ -1257,6 +1231,7 @@ export function use_editing(
                 persisted.base.text,
                 persisted.base.rich,
                 current_link,
+                persisted.base.formula,
             ));
         }
         active_store.observe_file_bases(session_id, observations);

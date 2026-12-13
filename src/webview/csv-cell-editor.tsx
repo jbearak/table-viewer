@@ -7,6 +7,7 @@ import {
     type EditorCommitNavigation,
     type EditorKeyEvent,
     type EditorPlatform,
+    type EditorRetypeHistory,
     type HeldKeysTarget,
 } from './csv-cell-editor-model';
 import { count_lines, editor_cell_text, has_line_break } from './line-breaks';
@@ -36,6 +37,7 @@ export interface CsvCellEditorProps {
      * had been typed into it.
      */
     heldKeys?: readonly EditorKeyEvent[];
+    retypeHistory?: EditorRetypeHistory;
 }
 
 // The caret keys of an input differ by platform: Chromium leaves the caret
@@ -51,14 +53,15 @@ const PLATFORM: EditorPlatform = typeof navigator === 'undefined' ? 'linux'
  * its own caret rules through the document's selection, which follows the
  * focused input.
  */
-function input_target(el: HTMLInputElement | HTMLTextAreaElement): HeldKeysTarget {
+function input_target(el: HTMLInputElement | HTMLTextAreaElement, history?: EditorRetypeHistory): HeldKeysTarget {
     return {
         read: () => ({
             text: el.value,
             start: el.selectionStart ?? el.value.length,
             end: el.selectionEnd ?? el.value.length,
         }),
-        write: ({ text, start, end }) => {
+        write: ({ text, start, end }, typed) => {
+            if (typed || el.value !== text) history?.reset(text, fully_selected(el));
             if (el.value !== text) {
                 el.value = text;
                 // A line per line, as the render after each key typed gives
@@ -75,6 +78,10 @@ function input_target(el: HTMLInputElement | HTMLTextAreaElement): HeldKeysTarge
         overflows: () => el.scrollHeight > el.clientHeight,
         holds_line_breaks: el instanceof HTMLTextAreaElement,
     };
+}
+
+function fully_selected(el: HTMLInputElement | HTMLTextAreaElement): boolean {
+    return el.selectionStart === 0 && el.selectionEnd === el.value.length;
 }
 
 function cell_text(cell: GridCell): string {
@@ -112,6 +119,7 @@ export function CsvCellEditor({
     initialValue,
     commitRef,
     heldKeys,
+    retypeHistory,
 }: CsvCellEditorProps): React.JSX.Element {
     // Glide rewrites built-in Text cells with the type-to-edit seed before it
     // opens the overlay, but Custom cells are passed through unchanged. Rich
@@ -157,13 +165,14 @@ export function CsvCellEditor({
         if (held === null) return;
         // Apply the keys typed before the editor could open to the input
         // itself, so the browser's own caret rules apply as they would have.
-        const target = input_target(el);
+        const target = input_target(el, retypeHistory);
         const applied = apply_held_keys(target, held, PLATFORM);
         if (applied < held.length) {
             // A line break, which only a textarea holds: switch, as Shift+Enter
             // does, and apply the rest there.
             const { start, end } = target.read();
             const { value: next, cursor } = insert_newline(el.value, start, end);
+            retypeHistory?.reset(next, fully_selected(el));
             held_ref.current = held.slice(applied + 1);
             cursor_pos_ref.current = cursor;
             set_text(next);
@@ -226,6 +235,7 @@ export function CsvCellEditor({
                 const start = el.selectionStart ?? el.value.length;
                 const end = el.selectionEnd ?? start;
                 const { value: next, cursor } = insert_newline(el.value, start, end);
+                retypeHistory?.reset(next, fully_selected(el));
                 cursor_pos_ref.current = cursor;
                 set_text(next);
                 set_is_multiline(true);
@@ -241,6 +251,27 @@ export function CsvCellEditor({
         }
     };
 
+    // Only beforeinput still has the selection the browser is replacing.
+    // Use the native event since React synthesizes beforeinput from key events.
+    const replacing_all = useRef(false);
+    useLayoutEffect(() => {
+        const el = input_ref.current;
+        if (!el || !retypeHistory) return;
+        const before_input = () => { replacing_all.current = fully_selected(el); };
+        el.addEventListener('beforeinput', before_input);
+        return () => el.removeEventListener('beforeinput', before_input);
+    }, [is_multiline, retypeHistory]);
+
+    const handle_input = (e: React.FormEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+        if (!retypeHistory) return;
+        const previous = retypeHistory.retyped;
+        const next = e.currentTarget.value;
+        retypeHistory.input(next, replacing_all.current, (e.nativeEvent as InputEvent).inputType);
+        replacing_all.current = false;
+        // Replacing all with identical text changes intent without a React change event.
+        if (next === text && previous !== retypeHistory.retyped) onChange(with_text(value, cell_text_of(next)));
+    };
+
     const handle_change = (
         e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
     ) => {
@@ -252,6 +283,7 @@ export function CsvCellEditor({
         className: 'cell-editor-input',
         onKeyDown: handle_key_down,
         onChange: handle_change,
+        onInput: handle_input,
         value: text,
     };
 

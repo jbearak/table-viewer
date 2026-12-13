@@ -7,6 +7,7 @@ import {
     cell_whole_style,
     edit_display_text,
     literal_cell_edit,
+    literal_equals_intent,
     parse_cell_edit,
     parse_committed_edit,
 } from '../cell-edit-model';
@@ -47,10 +48,21 @@ describe('cell_edit_text', () => {
         expect(cell_edit_text({ raw: '2*3' }, 'markdown')).toBe('2\\*3');
     });
 
+    it.each(['=', '=1+2', '=2*3*4', '\\=x', '\\\\=x'])('shows the literal prefix of %j verbatim', (raw) => {
+        const opened = cell_edit_text({ raw }, 'markdown');
+        expect(opened).toBe(raw.replaceAll('*', '\\*'));
+        const parsed = parse_cell_edit(opened, 'markdown', literal_equals_intent({ raw }));
+        expect(parsed).toEqual(cell_edit_base({ raw }));
+        expect(parsed.text).toBe(raw);
+        expect(edit_display_text(parsed, 'markdown')).toBe(opened);
+        expect(cell_edit_text({ raw }, 'plain')).toBe(raw);
+        expect(parse_cell_edit(raw, 'plain')).toEqual({ text: raw });
+    });
+
     it('uses a formula as the edit text and conflict base', () => {
         const cell = { raw: '58.5', formula: '=E5*F5' };
         expect(cell_edit_text(cell, 'markdown')).toBe('=E5*F5');
-        expect(cell_edit_base(cell)).toEqual({ text: '=E5*F5' });
+        expect(cell_edit_base(cell)).toEqual({ text: '=E5*F5', formula: true });
         expect(parse_cell_edit('=E5*F5', 'markdown')).toEqual({ text: '=E5*F5' });
     });
 });

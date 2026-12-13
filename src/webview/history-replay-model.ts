@@ -317,6 +317,7 @@ function entry_with_persisted_side(
         state.persisted.text,
         state.persisted.runs,
         entry.link !== undefined ? state.persistedHyperlink : undefined,
+        state.persisted.formula,
     ));
 }
 

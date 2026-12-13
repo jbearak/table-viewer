@@ -145,6 +145,7 @@ export function entry_from_wire_overlay(
         link.kind === 'present' ? link.value : undefined,
         link.kind === 'present' ? link.base : undefined,
         dimension.kind === 'present' ? {
+            baseFormula: base.formula,
             writeValue: dimension.writeValue,
             retainValue: dimension.retainValue,
             formattingKnown: dimension.formattingKnown,
@@ -152,7 +153,7 @@ export function entry_from_wire_overlay(
             valueEditOrder: dimension.valueEditOrder,
             formulaReferenceBases: dimension.formulaReferenceBases,
             formulaAnchors: dimension.formulaAnchors,
-        } : {},
+        } : { baseFormula: base.formula },
     );
     return { kind: 'entry', entry };
 }
@@ -179,7 +180,7 @@ export function stored_entry(
         persisted.runs,
         undefined,
         undefined,
-        { formattingKnown: true },
+        { formattingKnown: true, baseFormula: persisted.formula },
     );
 }
 
@@ -205,6 +206,7 @@ function entry_with_persisted_side(
         expectation.persisted.text,
         expectation.persisted.runs,
         entry.link !== undefined ? expectation.persistedHyperlink : undefined,
+        expectation.persisted.formula,
     ));
 }
 

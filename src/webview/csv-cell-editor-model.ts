@@ -130,8 +130,7 @@ export function apply_editor_key(
         const next = caret_stops(state.text).find((stop) => stop > state.end);
         return next === undefined ? state : replace_selection({ ...state, end: next }, '', state.start);
     }
-    const code = e.key.codePointAt(0) ?? 0;
-    if (Array.from(e.key).length === 1 && code >= 0x20 && code !== 0x7f) {
+    if (is_typed_character(e.key)) {
         return replace_selection(state, e.key, state.start + e.key.length);
     }
     if (e.shiftKey || e.altKey) return state;
@@ -157,6 +156,55 @@ export function apply_editor_key(
             return multiline ? state : caret(state, state.text.length);
         default:
             return state;
+    }
+}
+
+/**
+ * The browser owns text undo. Match its result in the direction it travelled
+ * because a single undo can cover several input events. Equal spellings on
+ * opposite sides of a select-all replacement can have different meanings.
+ * Only an editor opened on literal = text needs to retain this history.
+ */
+export class EditorRetypeHistory {
+    private readonly states: { text: string; retyped: boolean }[] = [];
+    private index = -1;
+
+    constructor(public retyped: boolean) {}
+
+    start(text: string): void {
+        this.states.length = 0;
+        this.index = -1;
+        // A fresh cell has no literal intent that undo could restore.
+        if (!this.retyped) this.record(text);
+    }
+
+    // Held keys and manual newline insertion set the DOM value directly.
+    // The browser starts a new undo stack at the resulting text.
+    reset(text: string, replaced: boolean): void {
+        this.retyped ||= replaced || text === '';
+        if (this.index >= 0) this.start(text);
+    }
+
+    private record(text: string): void {
+        this.states.push({ text, retyped: this.retyped });
+        this.index = this.states.length - 1;
+    }
+
+    input(text: string, replaced: boolean, input_type: string): void {
+        if (this.index < 0) return;
+        if (input_type === 'historyUndo' || input_type === 'historyRedo') {
+            const step = input_type === 'historyUndo' ? -1 : 1;
+            for (let i = this.index + step; i >= 0 && i < this.states.length; i += step) {
+                if (this.states[i].text !== text) continue;
+                this.index = i;
+                this.retyped = this.states[i].retyped;
+                return;
+            }
+            return;
+        }
+        this.retyped ||= replaced || text === '';
+        this.states.length = this.index + 1;
+        this.record(text);
     }
 }
 
@@ -281,7 +329,8 @@ export function browser_caret_key(
  */
 export interface HeldKeysTarget {
     read(): EditorText;
-    write(state: EditorText): void;
+    /** A typed character may replace a selection with the very same text. */
+    write(state: EditorText, typed?: boolean): void;
     /** Apply moves as `Selection.modify` would; text alone cannot. */
     select(moves: readonly SelectionMove[]): void;
     /** Whether the text overflows its box (see `BrowserCaretKey.fits_only`). */
@@ -308,7 +357,7 @@ export function apply_held_keys(
         if (browser === undefined) {
             const next = apply_editor_key(state, key, platform === 'windows');
             if (next.text !== state.text || next.start !== state.start || next.end !== state.end) {
-                target.write(next);
+                target.write(next, is_typed_character(key.key));
             }
             continue;
         }
