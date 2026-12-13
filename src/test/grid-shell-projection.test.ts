@@ -5724,6 +5724,37 @@ describe('GridShell column projection', () => {
         });
     });
 
+    it('loads a Parquet or .dta Copy Sheet a few pages at a time and stops at the copy budget', async () => {
+        const write_text = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: write_text } });
+        const grid_actions_ref = React.createRef<
+            import('../webview/grid-shell').GridActionsHandle | null
+        >() as React.MutableRefObject<import('../webview/grid-shell').GridActionsHandle | null>;
+        // Rows of 5 MB that share one value, so the row weight stays tiny and
+        // the row cap allows all 3,000 (Sol's probe: 300 MB loaded and pinned).
+        const long = 'k'.repeat(5_000_000);
+        grid_mock.get_row.mockImplementation(((_row?: number) => [
+            { raw: long, formatted: long, bold: false, italic: false },
+            null,
+            null,
+        ]) as any);
+        grid_mock.page_size = 1;
+        await render_grid(props({
+            row_count: 3000,
+            sheet_meta: { ...props().sheet_meta, rowCount: 3000, sourceRowCount: 3000, estimatedRowBytes: 8, pagedByMeasuredText: true },
+            grid_actions_ref,
+        }));
+        await act(async () => { await grid_actions_ref.current!.copy_sheet(); });
+        // Four one-row pages at a time; the sixth row reaches 32 MiB.
+        expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual([[0, 3, 'abandon'], [4, 7, 'abandon']]);
+        expect(grid_mock.unpin_rows).toHaveBeenCalledTimes(2);
+        expect((write_text.mock.calls[0][0] as string).split('\n')).toHaveLength(7); // header + 6 rows
+        expect(grid_mock.post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringMatching(/first 6 rows/),
+        });
+    });
+
     it('gives Copy Sheet up with a warning when the pages keep shrinking', async () => {
         const write_text = vi.fn(async (_text: string) => {});
         Object.defineProperty(navigator, 'clipboard', {

@@ -146,6 +146,7 @@ import {
     DEFAULT_MAX_COPY_SOURCE_BYTES,
     display_row_indices,
     max_copy_rows_for_columns,
+    utf8_length,
 } from './grid-copy-model';
 import {
     resolve_nav,
@@ -431,6 +432,8 @@ const AUTO_FIT_SAMPLE_ROWS = 2000;
 /** Find loads at most this many loader pages per chunk; the loader's own page
  *  caps (64 Ki cells, 8 MiB) keep eight pages inside its cache budget. */
 const FIND_CHUNK_PAGES = 8;
+/** Pages a Parquet or .dta Copy Sheet loads before it weighs what they copy. */
+const COPY_SHEET_CHUNK_PAGES = 4;
 /** Bounds one chunk's planning walk across rows that need no page. */
 const FIND_CHUNK_MAX_ROWS = 100_000;
 /** Glide exposes its ref before the internal scroller is always ready. Retry a
@@ -12368,6 +12371,22 @@ export function GridShell({
     // a sheet that was just switched to, whose pages are still in flight — load
     // the full range (bounded by the copy cap) before serializing, so the copy
     // doesn't come back blank with a "scroll to load" warning it can't act on.
+    /**
+     * The UTF-8 bytes Copy Sheet writes for a display row of a sheet paged by
+     * measured text, newline included: its loaded cells as a copy shows them.
+     * A read-only sheet has no edits or Pending Rows to lay over them.
+     */
+    const copied_line_bytes = useCallback((display_row: number): number => {
+        const projected = pending_projection.row_at(display_row);
+        if (projected !== undefined && projected.kind !== 'source') return 1;
+        const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
+        let bytes = 1;
+        for (const column of copy_columns) {
+            const cell = cells?.[column];
+            bytes += 1 + (cell == null ? 0 : utf8_length(copied_cell_text(cell, show_formatting)));
+        }
+        return bytes;
+    }, [copy_columns, get_row, pending_projection, show_formatting]);
     const copy_sheet = useCallback(async () => {
         if (row_count === 0 || display_column_count === 0) return;
         // A page carries every source column even when most are hidden, so the
@@ -12386,25 +12405,49 @@ export function GridShell({
             const page_size = get_page_size();
             const copy_row_limit = row_limit();
             const copy_row_count = Math.min(row_count, copy_row_limit);
-            // The source-display rows behind the copied display rows: after a move
-            // they are not the numeric prefix, and can lie far apart.
-            const source_intervals = pending_projection.source_display_intervals([{
-                start: 0,
-                end: copy_row_count - 1,
-            }]);
             // Keep an operation-owned hold through synchronous serialization. Two
             // concurrent copies can have their load waiters settle together; without
             // separate pins, the first copy's trim could evict the second's rows.
-            const residency_pins = source_intervals.map((interval) => pin_rows(interval.start, interval.end));
+            const residency_pins: symbol[] = [];
+            // The source-display rows behind display rows [start, end]: after a
+            // move they are not the numeric prefix, and can lie far apart.
+            // Resolves false when the load was cleared (a sheet switch or
+            // reload) or its pages shrank.
+            const load = async (start: number, end: number): Promise<boolean> => {
+                const intervals = pending_projection.source_display_intervals([{ start, end }]);
+                residency_pins.push(...intervals.map((interval) => pin_rows(interval.start, interval.end)));
+                return (await Promise.all(intervals.map((interval) =>
+                    ensure_rows_loaded(interval.start, interval.end, 'abandon')))).every(Boolean);
+            };
             let repaged = false;
             try {
-                // The range was sized by the row weight above: when the host
-                // finds the rows heavier mid-load, it is sized again.
-                const loaded = (await Promise.all(source_intervals.map((interval) =>
-                    ensure_rows_loaded(interval.start, interval.end, 'abandon')))).every(Boolean);
+                let rows_to_copy: number | undefined = copy_row_count;
+                if (sheet_meta.pagedByMeasuredText) {
+                    // A Parquet or .dta row weight can lag its text (rows that
+                    // share one long value fit every page), so the rows are
+                    // loaded a few pages at a time and loading stops once what
+                    // they copy reaches the copy budget.
+                    rows_to_copy = undefined;
+                    let bytes = 0;
+                    const chunk_rows = Math.max(1, page_size * COPY_SHEET_CHUNK_PAGES);
+                    for (let start = 0; start < copy_row_count && rows_to_copy === undefined; start += chunk_rows) {
+                        const end = Math.min(copy_row_count, start + chunk_rows) - 1;
+                        if (!await load(start, end)) break;
+                        for (let row = start; row <= end; row++) {
+                            bytes += copied_line_bytes(row);
+                            if (bytes > DEFAULT_MAX_COPY_SOURCE_BYTES) {
+                                rows_to_copy = Math.max(1, row);
+                                break;
+                            }
+                        }
+                        if (end === copy_row_count - 1) rows_to_copy ??= copy_row_count;
+                    }
+                } else if (!await load(0, copy_row_count - 1)) {
+                    rows_to_copy = undefined;
+                }
                 // A sheet switch or reload cleared the cache mid-load: abandon the
                 // copy rather than overwrite the clipboard with a now-empty grid.
-                if (!loaded) {
+                if (rows_to_copy === undefined) {
                     repaged = repage_count() !== revision;
                 } else {
                     // A raise that kept the page size leaves these rows
@@ -12414,7 +12457,7 @@ export function GridShell({
                         y: 0,
                         width: display_column_count,
                         height: row_count,
-                    }, true, Math.min(copy_row_limit, row_limit()));
+                    }, true, Math.min(rows_to_copy, row_limit()));
                 }
             } finally {
                 // The TSV is materialized synchronously before the clipboard promise
@@ -12434,6 +12477,7 @@ export function GridShell({
             }
         }
     }, [
+        copied_line_bytes,
         copy_rect,
         display_column_count,
         ensure_rows_loaded,
@@ -12444,6 +12488,7 @@ export function GridShell({
         repage_count,
         row_count,
         sheet_meta.columnCount,
+        sheet_meta.pagedByMeasuredText,
         trim_rows,
         unpin_rows,
     ]);
