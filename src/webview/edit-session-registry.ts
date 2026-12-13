@@ -416,13 +416,17 @@ export function own_save_deltas_for_refresh(
  * the Save wrote (`own_save_deltas_for_refresh`); its appended and removed
  * rows are at the tail, so every other row:col still names the same cell.
  * Anything else may have inserted or deleted rows anywhere. A worksheet new
- * to the refresh counts as moved.
+ * to the refresh counts as moved, and so does every worksheet when the
+ * refresh may hold another panel's Save (`WorkbookSnapshot.foreignSave`):
+ * its row inserts and deletes can leave a sheet's shape as it was.
  */
 export function sheets_whose_cells_may_have_moved(
     previous: readonly WorksheetSourceShape[],
     next: readonly WorksheetSourceShape[],
     own_save?: ReadonlyMap<string, number>,
+    foreign_save = false,
 ): number[] {
+    if (foreign_save) return next.map((_sheet, index) => index);
     const moved: number[] = [];
     next.forEach((sheet, index) => {
         const key = worksheet_shape_key(sheet);
@@ -446,13 +450,19 @@ export function sheets_whose_cells_may_have_moved(
  * another's entry: Save checks an observed kind ahead of the base's, so it
  * could pass a real change. App suspends those stores for the whole refresh
  * instead (`suspend_known_file_sides`); this is the same decision, once.
+ * Another panel's Save forgets every store's, parked ones' too.
  */
 export function forget_known_file_sides_of_reshaped_sheets(
     registry: Pick<EditSessionRegistry, 'forget_known_file_sides'>,
     previous: readonly WorksheetSourceShape[],
     next: readonly WorksheetSourceShape[],
     own_save?: ReadonlyMap<string, number>,
+    foreign_save = false,
 ): void {
+    if (foreign_save) {
+        registry.forget_known_file_sides();
+        return;
+    }
     for (const index of sheets_whose_cells_may_have_moved(previous, next, own_save)) {
         registry.forget_known_file_sides(index);
     }

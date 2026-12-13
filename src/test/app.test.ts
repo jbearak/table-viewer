@@ -24415,6 +24415,20 @@ describe('known stored kinds at App boundaries', () => {
         expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
     });
 
+    it.each([
+        ['forgets it on a refresh that may hold another panel\'s Save, though no sheet changed shape', true, false],
+        ['control: keeps it on a same-shape refresh with no other panel\'s Save', false, true],
+    ])('%s (Sol r26 S1)', async (_name, foreign_save, kept) => {
+        const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
+        await dispatch_host_message(refresh_snapshot_message(meta, {
+            reason: 'fileReload',
+            ...(foreign_save ? { foreignSave: true } : {}),
+            capabilities: { ...capabilities, csvEditSessionId: SESSION },
+            state: { pendingEdits: [] },
+        }));
+        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+    });
+
     it('spends the own Save receipt on its refresh: a later one with the same row change is not explained', async () => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
         const operation = await save_with({

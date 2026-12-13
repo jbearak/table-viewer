@@ -87,6 +87,7 @@ function latest_snapshot(panel: Panel) {
         sourceGeneration: number;
         reason: string;
         savedRequest?: string;
+        foreignSave?: true;
         meta: { sheets: WorksheetSourceShape[] };
     } }).snapshot;
 }
@@ -221,7 +222,10 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         await vscode_mock.__getActiveWatchers()[0].__fireChange();
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before.sourceGeneration);
         if (registry !== undefined) {
-            forget_known_file_sides_of_reshaped_sheets(registry, before.meta.sheets, latest_snapshot(panel).meta.sheets);
+            const after = latest_snapshot(panel);
+            forget_known_file_sides_of_reshaped_sheets(
+                registry, before.meta.sheets, after.meta.sheets, undefined, after.foreignSave === true,
+            );
         }
     }
 
@@ -251,7 +255,9 @@ describe('a cell\'s known stored kind across a removed entry', () => {
     ): OwnSaveReceipt | undefined {
         const refreshed = latest_snapshot(panel_of(registry));
         const own = own_save_deltas_for_refresh(held, refreshed);
-        forget_known_file_sides_of_reshaped_sheets(registry, before.meta.sheets, refreshed.meta.sheets, own.deltas);
+        forget_known_file_sides_of_reshaped_sheets(
+            registry, before.meta.sheets, refreshed.meta.sheets, own.deltas, refreshed.foreignSave === true,
+        );
         return own.held;
     }
     const panels = new WeakMap<EditSessionRegistry, Panel>();
@@ -268,7 +274,10 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         await vscode_mock.__getActiveWatchers()[0].__fireChange();
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before.sourceGeneration);
         if (registry !== undefined) {
-            forget_known_file_sides_of_reshaped_sheets(registry, before.meta.sheets, latest_snapshot(panel).meta.sheets);
+            const after = latest_snapshot(panel);
+            forget_known_file_sides_of_reshaped_sheets(
+                registry, before.meta.sheets, after.meta.sheets, undefined, after.foreignSave === true,
+            );
         }
     }
 
@@ -862,6 +871,113 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             expect(cell.store.get('3:0')!.observedBase).toBeUndefined();
             const next_save = await cell.save('after-sibling-insert');
             expect(next_save).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: ['3:0'] } });
+        });
+    });
+
+    describe('another panel\'s Save that leaves the row count as it was (Sol r26 S1)', () => {
+        it('forgets every remembered kind, so Undo + Save conflicts instead of writing over the moved cell', async () => {
+            // A4 acknowledged as text "42", then reverted; A3 also holds text "42".
+            const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
+            await acknowledge_text_kind(cell);
+            await cell.type('81');
+            await cell.type('42');
+            await rewrite_sheet(cell.panel, '<c r="A3" t="s"><v>5</v></c>', TEXT_42.replace('A4', 'A3'), cell.registry);
+            await cell.reload();
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+            // This window's own Save is not another panel's.
+            const before_own = latest_snapshot(cell.panel);
+            const own = await save_appended_row(cell.panel, '7', 'own-save', cell.session);
+            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== before_own.sourceGeneration);
+            cell.saved();
+            expect(latest_snapshot(cell.panel).foreignSave).toBeUndefined();
+            forget_known_file_sides_of_receipt_rows(cell.registry, before_own.meta.sheets, own);
+            deliver_refresh(cell.registry, before_own, own_receipt(before_own, own, 'own-save-save-append'));
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+
+            // Another panel inserts a row below row 2 and deletes the last
+            // row: A4 is now A3's cell, and the row count is unchanged.
+            const sibling = await open_ready();
+            const session = await edit_session(sibling, 'sibling');
+            const before = sibling.__messages.length;
+            const before_sibling = latest_snapshot(cell.panel);
+            const sourceGeneration = latest_snapshot(sibling).sourceGeneration;
+            await sibling.__receive({
+                type: 'requestStructuralInsert', requestId: 'insert', worksheet: people,
+                editSessionId: session, sourceGeneration, axis: 'rows',
+                anchor: { row: { kind: 'source', sourceRow: 1 } }, side: 'after', count: 1,
+            });
+            const admitted = reply(sibling, before, 'structuralInsertResult')!;
+            expect(admitted?.granted, admitted?.reason).toBe(true);
+            await sibling.__receive({ type: 'settleRowAdmission', requestId: 'insert', editSessionId: session, accepted: true });
+            const row_id = admitted.rowIds![0];
+            const structuralChanges = {
+                ...people,
+                cells: {},
+                appendedRows: [{
+                    id: row_id, origin: 'insert', cells: { 0: { value: 'new' } },
+                    formatTemplateId: admitted.formatTemplate!.id, createdOrder: 1,
+                }],
+                formatTemplates: [admitted.formatTemplate!],
+                appendBasis: admitted.appendBasis!,
+                structuralBasis: admitted.structuralBasis!,
+                rowLayout: {
+                    runs: [
+                        { kind: 'source', start: 1, count: 1 },
+                        { kind: 'pending', ids: [row_id] },
+                        { kind: 'source', start: 2, count: 3 },
+                    ],
+                    removedSourceRows: [{ start: 4, count: 1 }],
+                    discardedPendingRows: [],
+                },
+                tailRemovals: [],
+                conflicts: [],
+            };
+            const before_publication = sibling.__messages.length;
+            await sibling.__receive({
+                type: 'pendingChangesChanged', editSessionId: session, sequence: 1, sourceGeneration, changes: structuralChanges,
+            });
+            await wait_for_observable(() => !!reply(sibling, before_publication, 'pendingChangesAcknowledged'));
+            await sibling.__receive({ type: 'snapshotApplied', identity: latest_snapshot(sibling).identity, disposition: 'applied' });
+            const result = await save(sibling, session, 'sibling-insert', { structuralChanges });
+            expect(result.success, JSON.stringify(result)).toBe(true);
+            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== before_sibling.sourceGeneration);
+            const incoming = latest_snapshot(cell.panel);
+            expect(incoming.savedRequest).toBeUndefined();
+            expect(incoming.foreignSave).toBe(true);
+            expect(incoming.meta.sheets[0].sourceRowCount).toBe(before_sibling.meta.sheets[0].sourceRowCount);
+            const moved = Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8');
+            expect(moved).toContain(TEXT_42);
+            expect(moved).toContain(TEXT_42.replace('A4', 'A5'));
+            deliver_refresh(cell.registry, before_sibling, undefined);
+            expect(cell.store.known_file_side('3:0')).toBeUndefined();
+
+            await cell.reload();
+            await cell.replay('undo');
+            expect(cell.store.get('3:0')!.observedBase).toBeUndefined();
+            const next_save = await cell.save('after-sibling-insert');
+            expect(next_save).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: ['3:0'] } });
+            expect(Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8')).toContain(TEXT_42);
+
+            // Applied, the marker is spent: the next delivery does not repeat it.
+            await edit_session(cell.panel, 'after-foreign');
+            await wait_for_observable(() => latest_snapshot(cell.panel).identity.deliveryId > incoming.identity.deliveryId);
+            expect(latest_snapshot(cell.panel).foreignSave).toBeUndefined();
+        });
+
+        it('marks another panel\'s ordinary Save too, and this window\'s own never', async () => {
+            const panel = await open_ready();
+            const sibling = await open_ready();
+            const opened = latest_snapshot(panel);
+            await save_appended_row(panel, '1', 'mine');
+            await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened.sourceGeneration);
+            expect(latest_snapshot(panel).foreignSave).toBeUndefined();
+            await wait_for_observable(() => latest_snapshot(sibling).sourceGeneration !== opened.sourceGeneration);
+            expect(latest_snapshot(sibling).foreignSave).toBe(true);
+            const before = latest_snapshot(panel);
+            await save_appended_row(sibling, '2', 'theirs');
+            await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before.sourceGeneration);
+            expect(latest_snapshot(panel).savedRequest).toBeUndefined();
+            expect(latest_snapshot(panel).foreignSave).toBe(true);
         });
     });
 

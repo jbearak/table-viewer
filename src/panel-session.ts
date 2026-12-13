@@ -46,6 +46,14 @@ interface PanelAdoptionCommon {
     readonly reason: WorkbookSnapshotReason;
     /** See `WorkbookSnapshot.savedRequest`. */
     readonly savedRequest?: string;
+    /** See `WorkbookSnapshot.foreignSave`. */
+    readonly foreignSave?: true;
+    /**
+     * The file's Save revision (`FileCoordinatorAttachment.save_revision`)
+     * read before this adoption's bytes were: every Save written by then is
+     * in them. Omitted when the adoption read no bytes.
+     */
+    readonly bytesSaveRevision?: number;
     readonly project: () => PanelAdoptionProjection;
 }
 
@@ -120,11 +128,11 @@ interface CapturedAdoption {
     /** Latest panel-projected durable state used only for future deliveries. */
     stateSnapshot: Readonly<FileStateSnapshot>;
     /**
-     * The renderer applied a delivery carrying `material.savedRequest`: later
-     * deliveries of this adoption leave it out. A delivery it rejected as
-     * stale spends nothing.
+     * The renderer applied a delivery carrying `material.savedRequest` or
+     * `material.foreignSave`: later deliveries of this adoption leave them
+     * out. A delivery it rejected as stale spends nothing.
      */
-    savedRequestApplied: boolean;
+    markersApplied: boolean;
 }
 
 interface IssuedDelivery {
@@ -169,6 +177,8 @@ function capture_adoption(adoption: PanelAdoption): CapturedAdoptionMaterial {
         warnings: adoption.warnings,
         reason: adoption.reason,
         ...(adoption.savedRequest === undefined ? {} : { savedRequest: adoption.savedRequest }),
+        ...(adoption.foreignSave === true ? { foreignSave: true as const } : {}),
+        ...(adoption.bytesSaveRevision === undefined ? {} : { bytesSaveRevision: adoption.bytesSaveRevision }),
         projection: adoption.project(),
     } as const;
     if (adoption.source === 'commitReceipt') {
@@ -360,7 +370,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
                 material,
                 projection: material.projection,
                 stateSnapshot: captured_state_snapshot(material),
-                savedRequestApplied: false,
+                markersApplied: false,
             };
         onAccepted?.();
         if (
@@ -674,9 +684,10 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
             core: live_material.core,
             presentation,
             reason,
-            ...(material.savedRequest === undefined || adoption.savedRequestApplied
+            ...(material.savedRequest === undefined || adoption.markersApplied
                 ? {}
                 : { savedRequest: material.savedRequest }),
+            ...(material.foreignSave !== true || adoption.markersApplied ? {} : { foreignSave: true as const }),
             configuration: adoption.projection.configuration,
             capabilities: adoption.projection.capabilities,
             diagnostics: live_material.diagnostics,
@@ -713,7 +724,9 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
     }
 
     private delivery_applied(issued: IssuedDelivery): void {
-        if (issued.snapshot.savedRequest !== undefined) issued.adoption.savedRequestApplied = true;
+        if (issued.snapshot.savedRequest !== undefined || issued.snapshot.foreignSave === true) {
+            issued.adoption.markersApplied = true;
+        }
         this.on_delivery_applied?.(issued.adoption.adoption, issued.snapshot);
     }
 

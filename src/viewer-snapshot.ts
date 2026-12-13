@@ -316,6 +316,14 @@ export interface WorkbookSnapshot {
      * anyone else's.
      */
     readonly savedRequest?: string;
+    /**
+     * This delivery's source may hold a Save another panel of the file wrote
+     * since the last delivery the renderer applied: rows and columns may
+     * have moved under every source-keyed fact the renderer keeps, whatever
+     * each sheet's shape says. Repeated on later deliveries until the
+     * renderer applies one carrying it.
+     */
+    readonly foreignSave?: true;
     readonly meta: WorkbookMeta;
     /**
      * Which durable pending-edit cells the host's installed view of each sheet does
@@ -453,6 +461,8 @@ interface BuildWorkbookSnapshotCommonInput<Meta extends WorkbookMeta> {
     readonly reason: WorkbookSnapshotReason;
     /** See `WorkbookSnapshot.savedRequest`. */
     readonly savedRequest?: string;
+    /** See `WorkbookSnapshot.foreignSave`. */
+    readonly foreignSave?: true;
     readonly configuration: WorkbookSnapshotConfiguration;
     readonly capabilities: WorkbookSnapshotCapabilities;
     readonly diagnostics: WorkbookSnapshotDiagnostics;
@@ -517,6 +527,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
         presentation: input.presentation,
         reason: input.reason,
         ...(input.savedRequest === undefined ? {} : { savedRequest: input.savedRequest }),
+        ...(input.foreignSave === true ? { foreignSave: true as const } : {}),
         meta: snapshot_meta(input.core.meta),
         hiddenEditedCellKeys: input.core.hiddenEditedCellKeys,
         mappingGenerations: input.core.mappingGenerations,

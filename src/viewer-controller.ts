@@ -3482,6 +3482,25 @@ export function attach_viewer(
     const own_save_claim = (digest: string | undefined): string | undefined =>
         own_saved !== undefined && own_saved.digest === digest ? own_saved.saveRequestId : undefined;
     /**
+     * The file's Save revisions (`FileCoordinatorAttachment.save_revision`)
+     * this panel's own Saves made, past `applied_save_revision`.
+     */
+    const own_save_revisions = new Set<number>();
+    /** Every Save up to this revision is in bytes the renderer has applied. */
+    let applied_save_revision = file_coordinator.save_revision();
+    /**
+     * Whether another panel's Save may have reached the file since the bytes
+     * the renderer last applied, as of `through` (read after the candidate's
+     * bytes were: a Save whose write began before then counts).
+     */
+    const foreign_save_since_applied = (through: number): boolean => {
+        let own = 0;
+        for (const revision of own_save_revisions) {
+            if (revision > applied_save_revision && revision <= through) own += 1;
+        }
+        return through - applied_save_revision > own;
+    };
+    /**
      * The Save's bytes became the source without a claim (a deduplicated or
      * unlabelled adoption): no later delivery is that Save's refresh. Other
      * bytes leave it, as its own refresh may still be coming.
@@ -5274,9 +5293,15 @@ export function attach_viewer(
         onNeedsResyncSource: () => { void refresh_panel_source(true); },
         // Once applied, this panel's Save has had its refresh: a later
         // delivery of the same bytes is no longer it.
-        onDeliveryApplied: (_adoption, snapshot) => {
+        onDeliveryApplied: (adoption, snapshot) => {
             if (snapshot.savedRequest !== undefined && own_saved?.saveRequestId === snapshot.savedRequest) {
                 own_saved = undefined;
+            }
+            if (adoption.bytesSaveRevision !== undefined && adoption.bytesSaveRevision > applied_save_revision) {
+                applied_save_revision = adoption.bytesSaveRevision;
+                for (const revision of own_save_revisions) {
+                    if (revision <= applied_save_revision) own_save_revisions.delete(revision);
+                }
             }
         },
         onCurrentAdoptionAcknowledged: (adoption) => {
@@ -9792,6 +9817,8 @@ export function attach_viewer(
         refresh_event?: FileRefreshEvent,
         /** This panel's Save whose exact bytes the candidate is (`WorkbookSnapshot.savedRequest`). */
         saved_request?: string,
+        /** `save_revision` read before the candidate's bytes were (`PanelAdoption.bytesSaveRevision`). */
+        bytes_save_revision?: number,
     ): DataSource | undefined {
         // A durable commit can finish after a newer panel-local load starts. Keep
         // ownership with the candidate unless this exact load is still current at
@@ -9904,6 +9931,12 @@ export function attach_viewer(
                         warnings: Object.freeze([...(next.warnings ?? [])]),
                         reason,
                         ...(saved_request === undefined ? {} : { savedRequest: saved_request }),
+                        // Read now, after the candidate's bytes: a Save
+                        // whose write began before they were read counts.
+                        ...(foreign_save_since_applied(file_coordinator.save_revision())
+                            ? { foreignSave: true as const }
+                            : {}),
+                        ...(bytes_save_revision === undefined ? {} : { bytesSaveRevision: bytes_save_revision }),
                         project: () => ({
                             configuration: {
                                 defaultTabOrientation: host.config.default_tab_orientation(),
@@ -10727,6 +10760,7 @@ export function attach_viewer(
             let file_failure = false;
             try {
                 const expected_authority = file_coordinator.authority().authorityRevision;
+                const bytes_save_revision = file_coordinator.save_revision();
                 on_build_state?.(false);
                 const build = await build_source_with_file_size_decision(
                     request,
@@ -10821,6 +10855,7 @@ export function attach_viewer(
                             editing_supported ? await read_file_state() : undefined,
                             request.refreshEvent,
                             saved_request,
+                            bytes_save_revision,
                         );
                         if (!load_is_current(request.seq, request.refreshEvent)) {
                             return inactive_refresh_result();
@@ -10904,6 +10939,7 @@ export function attach_viewer(
         let candidate: SourceCandidate | undefined;
         try {
             const expected_authority = file_coordinator.authority().authorityRevision;
+            const bytes_save_revision = file_coordinator.save_revision();
             const build = await build_source_with_file_size_decision(
                 request,
                 initial,
@@ -11023,6 +11059,7 @@ export function attach_viewer(
                 // A recovery of this panel's Save's bytes, after the renderer
                 // refused their first delivery as stale, is still that Save's.
                 own_save_claim(candidate.observation.digest),
+                bytes_save_revision,
             );
             if (!adopted) return false;
             unadopted_saved_digest = undefined;
@@ -13916,9 +13953,13 @@ export function attach_viewer(
             // Once this call starts, release/discard/disposal cannot transfer the
             // edit epoch until durable completion and cleanup ownership transfer.
             write_attempted = true;
+            // Around the write, so another panel reading the file while it
+            // changes sees the revision move (`foreign_save_since_applied`).
+            own_save_revisions.add(file_coordinator.bump_save_revision());
             try {
                 await host.fs.write_file(uri, saved_bytes);
             } catch (error) {
+                own_save_revisions.add(file_coordinator.bump_save_revision());
                 // The write may have landed before it failed. If the file now
                 // has the saved bytes, recovery applied the intent here: the
                 // rekey is committed and the intent cleared. Record that, so the
@@ -13933,6 +13974,7 @@ export function attach_viewer(
                 }
                 throw error;
             }
+            own_save_revisions.add(file_coordinator.bump_save_revision());
             write_completed = true;
 
             // The watcher is reserved across this write and CAS so the state

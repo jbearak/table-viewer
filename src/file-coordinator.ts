@@ -315,6 +315,8 @@ interface FileCoordinatorEntry {
     pendingRefresh?: PendingRefreshBatch;
     pendingRefreshFlushes: number;
     readonly warnedKeys: Set<string>;
+    /** See `FileCoordinatorAttachment.save_revision`. */
+    saveRevision: number;
 }
 
 /** Shared, because a no-op gesture is the common case and every one of them
@@ -514,6 +516,7 @@ function entry_for(
             refreshReservations: 0,
             pendingRefreshFlushes: 0,
             warnedKeys: new Set(),
+            saveRevision: 0,
         };
         entries.set(identity.key, entry);
     }
@@ -786,6 +789,15 @@ export interface FileCoordinatorAttachment {
         factory: FileRefreshWatcherFactory,
     ): FileRefreshSubscription;
     mark_warning_seen(key: string): boolean;
+    /**
+     * How many times any panel of this file in this process has started or
+     * ended writing a Save (`bump_save_revision`). A panel reads it before
+     * and after reading the file, to tell whether bytes it adopts may hold
+     * a Save another panel wrote.
+     */
+    save_revision(): number;
+    /** Count a Save's write starting, or ending however it ended; returns the new revision. */
+    bump_save_revision(): number;
     dispose(): void;
 }
 
@@ -1597,6 +1609,13 @@ export function acquire_file_coordinator(
             if (entry.warnedKeys.has(key)) return false;
             entry.warnedKeys.add(key);
             return true;
+        },
+
+        save_revision: () => entry.saveRevision,
+
+        bump_save_revision: () => {
+            entry.saveRevision += 1;
+            return entry.saveRevision;
         },
 
         dispose() {
