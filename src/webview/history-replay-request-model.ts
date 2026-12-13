@@ -53,6 +53,7 @@ import {
     dirty_entry_with_observed_file_base,
     make_observed_file_base,
     type CsvDirtyEntry,
+    type CsvObservedFileBase,
     type WorksheetTarget,
 } from '../types';
 
@@ -97,6 +98,16 @@ export interface ReplayRequestSources {
         source_row: number,
         source_column: number,
     ) => CellOverlayState | undefined;
+    /**
+     * For a cell with no entry, the file side its last removed entry knew a
+     * stored kind for (`EditSessionStore.known_file_side`), which an entry the
+     * replay brings back takes. Omitted, a replay restores text alone.
+     */
+    readonly read_known_file_side?: (
+        worksheet: WorksheetTarget,
+        source_row: number,
+        source_column: number,
+    ) => CsvObservedFileBase | undefined;
     /** A worksheet's complete structural overlay, for mixed replay transactions. */
     readonly read_structural?: (
         worksheet: WorksheetTarget,

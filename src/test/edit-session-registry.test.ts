@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { create_edit_session_registry } from '../webview/edit-session-registry';
+import {
+    create_edit_session_registry,
+    forget_known_file_sides_of_receipt_rows,
+    forget_known_file_sides_of_reshaped_sheets,
+    own_save_deltas_for_refresh,
+    receipt_row_deltas,
+    sheets_whose_cells_may_have_moved,
+} from '../webview/edit-session-registry';
 import { worksheet_identity_key } from '../types';
 import { EMPTY_PENDING_STRUCTURAL_CHANGES, type PendingStructuralChanges } from '../pending-changes';
 import { with_pending_column_widths } from '../webview/column-structure-model';
@@ -1247,5 +1254,130 @@ describe('sheetId renumbered by another writer', () => {
         }]);
         expect(registry.for_sheet(0)).not.toBe(sales);
         expect(registry.for_sheet(1)).not.toBe(sales);
+    });
+});
+
+describe('edit session registry: known stored kinds across reshaping', () => {
+    const receipt_entry = { value: '', base: '42', baseKind: 'n' as const };
+    function remembering() {
+        const registry = create_edit_session_registry(() => 'session');
+        const store = registry.for_sheet(0);
+        store.install({ session_id: 'session' }, { '3:0': receipt_entry, '5:1': receipt_entry });
+        store.remove('session', '3:0');
+        store.remove('session', '5:1');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        return { registry, store };
+    }
+
+    it('forgets them when the sheet\'s pending row or column layout changes, not for a width', () => {
+        const { registry, store } = remembering();
+        const pending = registry.pending_rows_for_sheet(0);
+        const replace = (next: (before: PendingStructuralChanges) => PendingStructuralChanges) => {
+            const before = pending.snapshot();
+            const staged = pending.stage_replace('session', before, next(before))!;
+            staged.commit();
+            staged.notify();
+        };
+        replace((before) => ({ ...before, conflicts: [] }));
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        replace((before) => ({
+            ...before,
+            rowLayout: {
+                runs: [{ kind: 'source', start: 0, count: 6 }],
+                removedSourceRows: [{ start: 1, count: 1 }],
+                discardedPendingRows: [],
+            },
+        }));
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        expect(store.known_file_side('5:1')).toBeUndefined();
+    });
+
+    it('forgets one sheet\'s rows, one sheet, or every sheet', () => {
+        const { registry, store } = remembering();
+        registry.forget_known_file_sides(0, new Set([3]));
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        registry.forget_known_file_sides(1);
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        registry.forget_known_file_sides();
+        expect(store.known_file_side('5:1')).toBeUndefined();
+    });
+
+    it('forgets them for a sheet whose source changed shape, matched by identity', () => {
+        const { registry, store } = remembering();
+        const sheet = { name: 'People', worksheetId: 'p', sourceRowCount: 6, columnCount: 2 };
+        forget_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, name: 'Renamed' }]);
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        forget_known_file_sides_of_reshaped_sheets(registry, [sheet], [{ ...sheet, sourceRowCount: 5 }]);
+        expect(store.known_file_side('3:0')).toBeUndefined();
+    });
+
+    it('forgets the rows a Save receipt appended or removed', () => {
+        const { registry, store } = remembering();
+        forget_known_file_sides_of_receipt_rows(registry, [{ name: 'People' }], {
+            appendedRows: [{ sheetIndex: 0, sheetName: 'People', pendingRowId: 'r', sourceRow: 3, savedFingerprint: 'x' }],
+            removedSourceRows: [],
+        });
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        forget_known_file_sides_of_receipt_rows(registry, [{ name: 'People' }], {
+            appendedRows: [],
+            removedSourceRows: [{ sheetIndex: 0, sheetName: 'People', sourceRows: [5] }],
+        });
+        expect(store.known_file_side('5:1')).toBeUndefined();
+    });
+});
+
+describe('which sheets a refresh may have moved', () => {
+    const people = { name: 'People', worksheetId: 'p', sourceRowCount: 6, columnCount: 2 };
+
+    it('exempts exactly this window\'s own Save on its own bytes, and nothing else', () => {
+        const own = receipt_row_deltas([people], {
+            appendedRows: [
+                { sheetIndex: 0, sheetName: 'People', worksheetId: 'p', pendingRowId: 'a', sourceRow: 6, savedFingerprint: 'x' },
+                { sheetIndex: 0, sheetName: 'People', worksheetId: 'p', pendingRowId: 'b', sourceRow: 7, savedFingerprint: 'x' },
+            ],
+            removedSourceRows: [{ sheetIndex: 0, sheetName: 'People', worksheetId: 'p', sourceRows: [5] }],
+        });
+        expect(own.get('id:p')).toBe(1);
+        const grown = { ...people, sourceRowCount: 7 };
+        expect(sheets_whose_cells_may_have_moved([people], [grown], own)).toEqual([]);
+        expect(sheets_whose_cells_may_have_moved([people], [grown])).toEqual([0]);
+        expect(sheets_whose_cells_may_have_moved([people], [{ ...people, sourceRowCount: 8 }], own)).toEqual([0]);
+        expect(sheets_whose_cells_may_have_moved([people], [{ ...grown, columnCount: 3 }], own)).toEqual([0]);
+        expect(sheets_whose_cells_may_have_moved([people], [people])).toEqual([]);
+        expect(sheets_whose_cells_may_have_moved([people], [{ ...people, worksheetId: 'q' }])).toEqual([0]);
+    });
+
+    it('suspends a store: nothing remembered or carried until resume, which forgets again', () => {
+        const registry = create_edit_session_registry(() => 'session');
+        const store = registry.for_sheet(0);
+        const kind = { value: '', base: '42', baseKind: 'n' as const };
+        store.install({ session_id: 'session' }, { '3:0': kind, '4:0': kind });
+        store.remove('session', '3:0');
+        const resume = registry.suspend_known_file_sides(0)!;
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        store.reconcile({ session_id: 'session' }, { '3:0': { value: '81', base: '42' } });
+        expect(store.get('3:0')!.baseKind).toBeUndefined();
+        resume();
+        expect(store.known_file_side('4:0')).toBeUndefined();
+        expect(registry.suspend_known_file_sides(1)).toBeUndefined();
+        store.remove('session', '3:0');
+        store.install({ session_id: 'session' }, { '5:0': kind });
+        store.remove('session', '5:0');
+        expect(store.known_file_side('5:0')).toEqual({ value: '42', kind: 'n' });
+    });
+});
+
+describe('own_save_deltas_for_refresh', () => {
+    const held = { saveRequestId: 'save-1', sourceGeneration: 4, deltas: new Map([['id:p', 1]]) };
+
+    it('answers the first new-source delivery only, and only with its own Save named', () => {
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 4, savedRequest: 'save-1' })).toEqual({ held });
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 5, savedRequest: 'save-1' })).toEqual({ deltas: held.deltas });
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 5 })).toEqual({});
+        expect(own_save_deltas_for_refresh(held, { sourceGeneration: 5, savedRequest: 'save-0' })).toEqual({});
+        // Spent: a later delivery naming the same Save has nothing to match.
+        expect(own_save_deltas_for_refresh(undefined, { sourceGeneration: 6, savedRequest: 'save-1' })).toEqual({});
     });
 });

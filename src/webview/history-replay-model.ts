@@ -43,9 +43,11 @@ import {
 } from './history-stack-model';
 import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
 import {
+    dirty_entry_with_known_file_kind,
     dirty_entry_with_observed_file_base,
     make_observed_file_base,
     move_provenance_equal,
+    type CsvObservedFileBase,
     type WorksheetTarget,
 } from '../types';
 
@@ -62,6 +64,13 @@ export interface CellReplayState {
     readonly persisted: HistoryValue;
     /** Current persisted link; prepared host reads always provide it. */
     readonly persistedHyperlink?: CellHyperlink | null;
+    /**
+     * For a cell with no entry: the file side, with its stored kind, that the
+     * entry last removed from it knew (`EditSessionStore.known_file_side`).
+     * History records text, so an entry a replay brings back takes the kind
+     * from here while the file still shows that text.
+     */
+    readonly knownFileSide?: CsvObservedFileBase;
 }
 
 /**
@@ -281,6 +290,9 @@ function plan_cell_replay(
     if (result === undefined) return refuse('base-pending');
     let entry = result.kind === 'absent' ? undefined : dirty_entry_from_overlay_state(result);
     if (entry !== undefined) entry = entry_with_persisted_side(entry, state);
+    if (entry !== undefined && entry.base_pending !== true && current.kind === 'absent') {
+        entry = dirty_entry_with_known_file_kind(entry, state.knownFileSide);
+    }
     return {
         kind: 'planned',
         result: {

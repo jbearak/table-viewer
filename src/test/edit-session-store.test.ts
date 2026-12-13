@@ -1133,3 +1133,72 @@ describe('edit session store', () => {
         });
     });
 });
+
+describe('edit session store: a removed entry\'s known stored kind', () => {
+    const acknowledged = {
+        value: '81', base: '42', baseKind: 'n' as const, observedBase: { value: '42', kind: 't' as const },
+    };
+
+    it('keeps the file side a removed entry knew a kind for, until the cell has an entry again', () => {
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': acknowledged, '4:0': { value: 'x', base: 'y' } });
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        const removal = store.stage_writes('s', [{ key: '3:0', entry: undefined }, { key: '4:0', entry: undefined }])!;
+        removal.commit();
+        // The acknowledged observation, not the receipt's base kind; an entry
+        // with no kind leaves nothing.
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+        expect(store.known_file_side('4:0')).toBeUndefined();
+        store.commit('s', '3:0', { value: '90', base: '42' });
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toBeUndefined();
+    });
+
+    it('keeps the base kind when the entry observed nothing newer, through remove, clear and discard', () => {
+        const receipt = { value: '', base: '42', baseKind: 'n' as const };
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': receipt, '5:1': receipt });
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 'n' });
+        store.clear('s');
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+        store.commit('s', '5:1', receipt);
+        store.stage_clear('s')!.commit();
+        expect(store.known_file_side('5:1')).toEqual({ value: '42', kind: 'n' });
+    });
+});
+
+describe('edit session store: known stored kinds against the host\'s map', () => {
+    const acknowledged = {
+        value: '', base: '42', baseKind: 'n' as const, observedBase: { value: '42', kind: 't' as const },
+    };
+
+    it('remembers an entry a same-session refresh removed', () => {
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': acknowledged });
+        store.reconcile({ session_id: 's' }, {});
+        expect(store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+    });
+
+    it('gives an entry the host brings back the remembered kind, and keeps a kind the host\'s older copy lacks', () => {
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': { value: '', base: '42', baseKind: 'n' as const } });
+        store.remove('s', '3:0');
+        store.reconcile({ session_id: 's' }, { '3:0': { value: '81', base: '42' } });
+        expect(store.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+        // The host has not seen that kind yet: its copy comes back without it.
+        store.reconcile({ session_id: 's' }, { '3:0': { value: '81', base: '42' } });
+        expect(store.get('3:0')).toMatchObject({ value: '81', base: '42', baseKind: 'n' });
+        // A different entry from the host is taken as it is.
+        store.reconcile({ session_id: 's' }, { '3:0': { value: '90', base: '42' } });
+        expect(store.get('3:0')!.baseKind).toBeUndefined();
+    });
+
+    it('forgets the keys a Save wrote, and only those', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '', base: '42', baseKind: 'n' as const },
+            '4:0': { value: '', base: '42', baseKind: 'n' as const },
+        });
+        store.clear('s');
+        store.forget_known_file_sides_at(['3:0']);
+        expect(store.known_file_side('3:0')).toBeUndefined();
+        expect(store.known_file_side('4:0')).toEqual({ value: '42', kind: 'n' });
+    });
+});

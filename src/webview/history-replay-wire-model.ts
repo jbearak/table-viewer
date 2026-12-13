@@ -26,7 +26,7 @@ import {
     type WireCellOverlayState,
     type WireHistoryValue,
 } from '../history-replay-protocol';
-import type { WorksheetTarget } from '../types';
+import type { CsvObservedFileBase, WorksheetTarget } from '../types';
 import {
     absent_overlay,
     combined_overlay,
@@ -167,15 +167,25 @@ export function cell_overlay_state_from_wire(
  */
 export function read_state_from_prepared_replay(
     prepared: HistoryReplayPrepared,
+    read_known_file_side?: (
+        worksheet: WorksheetTarget,
+        source_row: number,
+        source_column: number,
+    ) => CsvObservedFileBase | undefined,
 ): ReadCellState {
     const by_address = new Map<string, CellReplayState>();
     for (const cell of prepared.cells) {
+        const overlay = cell_overlay_state_from_wire(cell.overlay);
+        const known = overlay.kind === 'absent'
+            ? read_known_file_side?.(cell.worksheet, cell.sourceRow, cell.sourceColumn)
+            : undefined;
         by_address.set(
             replay_cell_address(cell.worksheet, cell.sourceRow, cell.sourceColumn),
             {
-                overlay: cell_overlay_state_from_wire(cell.overlay),
+                overlay,
                 persisted: history_value_from_wire(cell.persisted),
                 persistedHyperlink: cell.persistedHyperlink,
+                ...(known === undefined ? {} : { knownFileSide: known }),
             },
         );
     }

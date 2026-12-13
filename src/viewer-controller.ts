@@ -3470,6 +3470,20 @@ export function attach_viewer(
      * refresh that reads those same bytes is still the save, not a reload.
      */
     let unadopted_saved_digest: string | undefined;
+    /**
+     * This panel's own last Save, until a refresh adopts exactly its bytes:
+     * the coordinator sends every panel of the file the `postSave` digest,
+     * and only the panel that wrote it may say so (`WorkbookSnapshot.savedRequest`).
+     */
+    let own_saved: { readonly digest: string; readonly saveRequestId: string } | undefined;
+    /**
+     * The Save's bytes became the source without a claim (a deduplicated or
+     * unlabelled adoption): no later delivery is that Save's refresh. Other
+     * bytes leave it, as its own refresh may still be coming.
+     */
+    const spend_own_saved = (adopted_digest: string | undefined): void => {
+        if (own_saved !== undefined && own_saved.digest === adopted_digest) own_saved = undefined;
+    };
     // The renderer may keep a Save's cells on screen until its refresh adopts
     // the file; this tells it when that refresh ends any other way.
     const refresh_end_notice = create_refresh_end_notice({
@@ -9764,6 +9778,8 @@ export function attach_viewer(
         reason: 'ready' | 'fileReload' | 'recovery' | 'save' = 'fileReload',
         projected_state?: FileStateSnapshot,
         refresh_event?: FileRefreshEvent,
+        /** This panel's Save whose exact bytes the candidate is (`WorkbookSnapshot.savedRequest`). */
+        saved_request?: string,
     ): DataSource | undefined {
         // A durable commit can finish after a newer panel-local load starts. Keep
         // ownership with the candidate unless this exact load is still current at
@@ -9875,6 +9891,7 @@ export function attach_viewer(
                         diagnostics: material.diagnostics,
                         warnings: Object.freeze([...(next.warnings ?? [])]),
                         reason,
+                        ...(saved_request === undefined ? {} : { savedRequest: saved_request }),
                         project: () => ({
                             configuration: {
                                 defaultTabOrientation: host.config.default_tab_orientation(),
@@ -10743,6 +10760,7 @@ export function attach_viewer(
                         source_observation = candidate.observation;
                         source_authority = deduplicated.receipt.resultingBasis;
                         unadopted_saved_digest = undefined;
+                        spend_own_saved(candidate.observation.digest);
                         update_session_state_material(
                             deduplicated.receipt.stateSnapshot,
                             true,
@@ -10776,8 +10794,12 @@ export function attach_viewer(
                         const saved_digest = request.refreshEvent?.reason === 'postSave'
                             ? request.refreshEvent.savedDigest
                             : unadopted_saved_digest;
-                        const adoption_reason = saved_digest !== undefined
-                            && saved_digest === candidate.observation.digest
+                        const saved_bytes = saved_digest !== undefined
+                            && saved_digest === candidate.observation.digest;
+                        const saved_request = saved_bytes && own_saved?.digest === saved_digest
+                            ? own_saved.saveRequestId
+                            : undefined;
+                        const adoption_reason = saved_bytes
                             && source_row_projections_match(source, candidate.borrow())
                             ? 'save'
                             : reason;
@@ -10788,12 +10810,18 @@ export function attach_viewer(
                             adoption_reason,
                             editing_supported ? await read_file_state() : undefined,
                             request.refreshEvent,
+                            saved_request,
                         );
                         if (!load_is_current(request.seq, request.refreshEvent)) {
                             return inactive_refresh_result();
                         }
                         if (adopted) {
                             unadopted_saved_digest = undefined;
+                            // Once: a later delivery of the same bytes is no
+                            // longer this Save's refresh.
+                            if (saved_request !== undefined && own_saved?.saveRequestId === saved_request) {
+                                own_saved = undefined;
+                            }
                             if (comparison_fallback_error) {
                                 warn_compare_unavailable(comparison_fallback_error);
                             }
@@ -10928,6 +10956,7 @@ export function attach_viewer(
                     source_observation = candidate.observation;
                     source_authority = deduplicated.receipt.resultingBasis;
                     unadopted_saved_digest = undefined;
+                    spend_own_saved(candidate.observation.digest);
                     update_session_state_material(deduplicated.receipt.stateSnapshot, true);
                     if (!include_compare_original) {
                         warn_compare_unavailable(unstable_comparison_error());
@@ -10988,6 +11017,7 @@ export function attach_viewer(
             );
             if (!adopted) return false;
             unadopted_saved_digest = undefined;
+            spend_own_saved(candidate.observation.digest);
             if (!include_compare_original) {
                 warn_compare_unavailable(unstable_comparison_error());
             }
@@ -14183,6 +14213,7 @@ export function attach_viewer(
         notify_edit_state();
 
         refresh_end_notice.save_requested(succeeded_lifecycle.revision);
+        own_saved = { digest: saved_digest, saveRequestId: identity.saveRequestId };
         void refresh_subscription.request('postSave', saved_digest).catch((error) => {
             if (disposed) return;
             log_sanitized_failure('Post-save refresh request failed (file was written)', error);

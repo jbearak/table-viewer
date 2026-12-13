@@ -306,6 +306,16 @@ export interface WorkbookSnapshot {
     readonly sourceGeneration: number;
     readonly presentation: 'initial' | 'refresh';
     readonly reason: WorkbookSnapshotReason;
+    /**
+     * The `saveRequestId` of this panel's own Save when this delivery's source
+     * is byte for byte what that Save wrote: nothing another program or panel
+     * wrote was absorbed with it. Set by the panel that issued the Save only,
+     * on the first delivery of those bytes. Unlike `reason: 'save'`, it holds
+     * when the Save changed the row count (an appended row), so the renderer
+     * can tell that Save's reshaping, which its receipt describes, from
+     * anyone else's.
+     */
+    readonly savedRequest?: string;
     readonly meta: WorkbookMeta;
     /**
      * Which durable pending-edit cells the host's installed view of each sheet does
@@ -441,6 +451,8 @@ interface BuildWorkbookSnapshotCommonInput<Meta extends WorkbookMeta> {
     readonly core: WorkbookSnapshotCoreMaterial<Meta>;
     readonly presentation: WorkbookSnapshot['presentation'];
     readonly reason: WorkbookSnapshotReason;
+    /** See `WorkbookSnapshot.savedRequest`. */
+    readonly savedRequest?: string;
     readonly configuration: WorkbookSnapshotConfiguration;
     readonly capabilities: WorkbookSnapshotCapabilities;
     readonly diagnostics: WorkbookSnapshotDiagnostics;
@@ -504,6 +516,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
         sourceGeneration: input.core.sourceGeneration,
         presentation: input.presentation,
         reason: input.reason,
+        ...(input.savedRequest === undefined ? {} : { savedRequest: input.savedRequest }),
         meta: snapshot_meta(input.core.meta),
         hiddenEditedCellKeys: input.core.hiddenEditedCellKeys,
         mappingGenerations: input.core.mappingGenerations,

@@ -44,6 +44,8 @@ interface PanelAdoptionCommon {
     readonly diagnostics: WorkbookSnapshotDiagnostics;
     readonly warnings?: readonly string[];
     readonly reason: WorkbookSnapshotReason;
+    /** See `WorkbookSnapshot.savedRequest`. */
+    readonly savedRequest?: string;
     readonly project: () => PanelAdoptionProjection;
 }
 
@@ -158,6 +160,7 @@ function capture_adoption(adoption: PanelAdoption): CapturedAdoptionMaterial {
         diagnostics: adoption.diagnostics,
         warnings: adoption.warnings,
         reason: adoption.reason,
+        ...(adoption.savedRequest === undefined ? {} : { savedRequest: adoption.savedRequest }),
         projection: adoption.project(),
     } as const;
     if (adoption.source === 'commitReceipt') {
@@ -658,6 +661,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
             core: live_material.core,
             presentation,
             reason,
+            ...(material.savedRequest === undefined ? {} : { savedRequest: material.savedRequest }),
             configuration: adoption.projection.configuration,
             capabilities: adoption.projection.capabilities,
             diagnostics: live_material.diagnostics,
