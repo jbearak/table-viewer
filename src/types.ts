@@ -2296,6 +2296,26 @@ export function is_stored_cell_kind(value: unknown): value is StoredCellKind {
         || value === 'e' || value === 'i' || value === 'n';
 }
 
+const STORED_CELL_KIND_NAMES: Readonly<Record<StoredCellKind, string>> = {
+    f: 'formula', t: 'text', b: 'true/false', e: 'error', i: 'date', n: 'number',
+};
+
+/**
+ * A conflict notice's line for a cell whose stored type changed in the file
+ * (`type changed (number → text)`), or undefined when it did not or either
+ * side's type is unknown. A change of type alone leaves the text the same, so
+ * without it the notice would show two identical values.
+ */
+export function stored_kind_change_detail(
+    entry: Pick<CsvDirtyEntry, 'baseKind'>,
+    observed: Pick<CsvObservedFileBase, 'kind'> | undefined,
+): string | undefined {
+    const before = entry.baseKind;
+    const after = observed?.kind;
+    if (before === undefined || after === undefined || before === after) return undefined;
+    return `Type changed in the file (${STORED_CELL_KIND_NAMES[before]} → ${STORED_CELL_KIND_NAMES[after]}).`;
+}
+
 /** The latest persisted side of a cell carrying a pending edit. */
 export interface CsvObservedFileBase {
     readonly formula?: true;

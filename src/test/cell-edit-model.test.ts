@@ -17,6 +17,7 @@ import {
     dirty_entry_with_observed_file_base,
     is_strict_wire_dirty_entry,
     is_wire_csv_save_rejection,
+    stored_kind_change_detail,
     sanitized_dirty_entry,
     sanitized_wire_dirty_entry,
     sanitized_wire_save_maps,
@@ -238,6 +239,14 @@ describe('stored kinds on dirty entries', () => {
         expect(is_strict_wire_dirty_entry({
             value: '', base: '42', observedBase: { value: '42', kind: 'q' },
         })).toBe(false);
+    });
+
+    it('names a type change for the conflict notice', () => {
+        expect(stored_kind_change_detail({ baseKind: 'n' }, { kind: 't' }))
+            .toBe('Type changed in the file (number → text).');
+        expect(stored_kind_change_detail({ baseKind: 'n' }, { kind: 'n' })).toBeUndefined();
+        expect(stored_kind_change_detail({}, { kind: 't' })).toBeUndefined();
+        expect(stored_kind_change_detail({ baseKind: 'n' }, undefined)).toBeUndefined();
     });
 
     it('marks a kind-only file change, and only one both sides know', () => {

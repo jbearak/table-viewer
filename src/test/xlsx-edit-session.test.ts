@@ -8501,6 +8501,7 @@ describe('xlsx edit sessions', () => {
             await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== opened);
             const people = { sheetIndex: 0, sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
             const sheet_part = '/xl/worksheets/sheet1.xml';
+            const saved = bytes;
             const zip = ZipPackage.open(bytes);
             const xml = Buffer.from(zip.read(sheet_part)!).toString('utf8');
             const start = xml.lastIndexOf('<row ');
@@ -8575,7 +8576,7 @@ describe('xlsx edit sessions', () => {
                 const sheet = Buffer.from(ZipPackage.open(bytes).read(sheet_part)!).toString('utf8');
                 return sheet.slice(sheet.lastIndexOf('<row '), sheet.indexOf('</sheetData>'));
             };
-            return { entry, save, tail };
+            return { entry, save, tail, saved };
         }
 
         it('keeps a value another program re-stored as text with the same digits', async () => {
@@ -8606,6 +8607,21 @@ describe('xlsx edit sessions', () => {
             const confirmed = await save('undo-typing-confirmed', adopted as never);
             expect(confirmed.success).toBe(true);
             expect(tail()).not.toContain('<is><t>42</t></is>');
+        });
+
+        it('reads the stored kind from the bytes Save verified, not an earlier read', async () => {
+            const { entry, save, tail, saved } = await undo_saved_typing(
+                (row) => row.replace('><v>42</v></c>', ' t="inlineStr"><is><t>42</t></is></c>'),
+            );
+            // The disk shows the number for one read, then the text this
+            // session adopted again: a kind read separate from the verified
+            // one would see the number and let Save overwrite the text.
+            const adopted = bytes;
+            let reads = 0;
+            vscode_mock.__setReadFileImplementation(async () => (++reads === 1 ? saved : adopted));
+            const result = await save('undo-typing-flicker', entry);
+            expect(result.success).toBe(false);
+            expect(tail()).toContain('<is><t>42</t></is>');
         });
 
         it('still saves the Undo when another program only re-stored the same number', async () => {

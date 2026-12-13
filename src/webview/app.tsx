@@ -65,6 +65,7 @@ import {
     type PendingChangesSaveReceipt,
     type StructuralSaveUnresolvedNotice,
     receipt_has_structure,
+    stored_kind_change_detail,
     structure_row_mapper,
     type CsvSaveLifecycle,
     type CsvSaveOperation,
@@ -15914,6 +15915,11 @@ export function App(): React.JSX.Element {
                                                 <span>Current file value</span>
                                                 <code>{review_value(observed.value)}</code>
                                             </div>
+                                            {stored_kind_change_detail(entry, observed) !== undefined && (
+                                                <div className="external-change-detail">
+                                                    {stored_kind_change_detail(entry, observed)}
+                                                </div>
+                                            )}
                                             {formatting_changed && (
                                                 <div className="external-change-detail">
                                                     {original_formatting_is_known

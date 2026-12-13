@@ -21,6 +21,7 @@ import {
     type SavedAppendedRowSnapshot,
     type StructuralBasis,
     pending_rows,
+    saved_row_cell_is_stored,
     RESTORED_FORMAT_TEMPLATE_PREFIX,
 } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
@@ -1195,15 +1196,19 @@ function rekey_saved_row_provenance(
 
 /**
  * Each saved cell's stored kind, by column, from the receipt's `valueKinds`:
- * one letter per cell of `cells`, in key order (`saved-append-row.ts`'s
- * `stored_value_kinds`). `x` (a link on an empty cell) records none, and a
- * receipt without kinds, or one whose kinds do not line up, records nothing.
+ * one letter per stored cell of `cells` (`saved_row_cell_is_stored`), in key
+ * order (`saved-append-row.ts`'s `stored_value_kinds`). `x` (a link on an
+ * empty cell) records none, and a receipt without kinds, or one whose kinds
+ * do not line up, records nothing.
  */
 function saved_row_cell_kinds(
     saved: SavedHistoryRowAssignment['savedRow'],
 ): ReadonlyMap<number, StoredCellKind> {
     const kinds = new Map<number, StoredCellKind>();
-    const columns = Object.keys(saved.cells);
+    // The receipt validator's own pairing: one letter per stored cell. On
+    // any mismatch no cell gets a kind rather than a shifted one.
+    const columns = Object.keys(saved.cells)
+        .filter((column) => saved_row_cell_is_stored(saved.cells[column]));
     if (saved.valueKinds === undefined || saved.valueKinds.length !== columns.length) return kinds;
     columns.forEach((column, index) => {
         const kind = saved.valueKinds![index];

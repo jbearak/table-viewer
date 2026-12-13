@@ -289,6 +289,20 @@ describe('replay_cell_matches', () => {
         )).toBe(true);
     });
 
+    it('matches an entry carrying a kind-only conflict the renderer adopted', () => {
+        // The host's Save saw the number 42 re-stored as the text "42". The
+        // prepared persisted side carries no kind, so it must not erase it.
+        const adopted = make_dirty_entry('', '42', undefined, undefined, undefined, undefined, {
+            baseKind: 'n',
+            formattingKnown: true,
+            observedBase: { value: '42', kind: 't' },
+        });
+        const overlay = value_overlay({ text: '' }, { text: '42', kind: 'n' }, false, undefined, undefined, true);
+        expect(replay_cell_matches(cells({ '3:4': adopted }), expectation(overlay, { text: '42' }))).toBe(true);
+        // A text change since is still a change.
+        expect(replay_cell_matches(cells({ '3:4': adopted }), expectation(overlay, { text: '73' }))).toBe(false);
+    });
+
     it('refuses a present overlay when the cell holds nothing', () => {
         expect(replay_cell_matches(
             cells({}),

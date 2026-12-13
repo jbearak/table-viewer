@@ -451,6 +451,16 @@ export interface SavedAppendedRowSnapshot {
     readonly highlights?: Readonly<Record<string, CellHighlightColor>>;
 }
 
+/**
+ * Whether a saved row's cell is one {@link SavedAppendedRowSnapshot.valueKinds}
+ * has a letter for: it holds text, runs or a link. A blank cell (one a
+ * removed link left behind, say) has none, so kinds pair with the cells
+ * this keeps, in key order.
+ */
+export function saved_row_cell_is_stored(cell: PendingRowCell): boolean {
+    return cell.value !== '' || cell.valueRuns !== undefined || cell.link != null;
+}
+
 /** Undo-only removal of a saved append that still resolves as a safe suffix. */
 export interface PendingTailRemoval {
     readonly appendHistoryId: string;
@@ -1164,7 +1174,7 @@ function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     const cells = own_pending_cells(value.cells);
     // One kind per stored cell: the cells the saved-row check compares.
     if (value.valueKinds !== undefined && (value.valueKinds as string).length !== Object.values(cells)
-        .filter((cell) => cell.value !== '' || cell.valueRuns !== undefined || cell.link != null).length
+        .filter(saved_row_cell_is_stored).length
     ) pending_row_error('contain invalid saved-row value kinds');
     return Object.freeze({
         cells,
