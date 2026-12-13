@@ -129,6 +129,7 @@ const grid_mock = vi.hoisted(() => ({
     get_bounds: vi.fn((): { x: number; y: number; width: number; height: number } | undefined => ({
         x: 30, y: 10, width: 100, height: 36,
     })),
+    real_loader: undefined as typeof import('../webview/use-row-loader').use_row_loader | undefined,
     loader_enabled: [] as boolean[],
     loader_version: 0,
     // Git compare sidecar state, keyed by display row (status) and
@@ -273,6 +274,9 @@ vi.mock('../webview/use-row-loader', () => ({
         _columns?: number,
         estimated_row_bytes = 0,
     ) => {
+        if (grid_mock.real_loader) {
+            return grid_mock.real_loader(_sheet, _rows, _generation, enabled, _columns, estimated_row_bytes);
+        }
         grid_mock.loader_enabled.push(enabled);
         // As the real loader: the sheet's estimate, or the host's raise.
         const row_bytes = () => Math.max(estimated_row_bytes, grid_mock.row_bytes);
@@ -520,13 +524,17 @@ async function open_tracking_overlay(
     };
 }
 
-async function render_grid(initial: GridShellProps) {
+async function render_grid(initial: GridShellProps, real_loader = false) {
     vi.resetModules();
     vi.stubGlobal('acquireVsCodeApi', () => ({
         postMessage: grid_mock.post_message,
         getState: vi.fn(),
         setState: vi.fn(),
     }));
+    if (real_loader) {
+        const actual = await vi.importActual<typeof import('../webview/use-row-loader')>('../webview/use-row-loader');
+        grid_mock.real_loader = actual.use_row_loader;
+    }
     const { GridShell } = await import('../webview/grid-shell');
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -544,6 +552,7 @@ afterEach(() => {
     container = null;
     document.body.innerHTML = '';
     grid_mock.props = null;
+    grid_mock.real_loader = undefined;
     // Back to identity: a leaked permutation would silently change which source
     // row every later test's edits land on.
     grid_mock.source_row_for_display = null;
@@ -14399,6 +14408,49 @@ describe('GridShell merge anchors above the view', () => {
         await act(async () => on_visible_region_changed({ x: 0, y: 1_000, width: columns, height: 40 }));
         return grid_mock.ensure_row_intervals.mock.calls.at(-1)![0] as { start: number; end: number }[];
     };
+
+    it('paints the ninth heavy merge after eviction without exposing its formula to selection reads', async () => {
+        const indices = Array.from({ length: 10 }, (_, i) => i);
+        const requests: number[] = [];
+        grid_mock.post_message.mockImplementation((msg) => {
+            if (msg.type !== 'requestRows') return;
+            requests.push(msg.startRow);
+            const row = indices.map((column) => ({
+                raw: `label ${msg.startRow},${column}`, formatted: 'formatted', formula: '=1',
+                bold: false, italic: false,
+            }));
+            queueMicrotask(() => window.dispatchEvent(new MessageEvent('message', {
+                data: { ...msg, type: 'rowData', rows: [row], sourceRows: [msg.startRow] },
+            })));
+        });
+        await render_grid(props({
+            row_count: 200,
+            sheet_meta: {
+                ...props().sheet_meta, rowCount: 200, sourceRowCount: 200, columnCount: 10,
+                columnNames: indices.map(String), estimatedRowBytes: 10 * 1024 * 1024,
+            },
+            column_projection: { visible_to_source: indices, source_to_visible: indices, hidden_count: 0 },
+            // The first merge is partly visible horizontally and paints the smallest area.
+            merges: [
+                { startRow: 50, endRow: 101, startCol: 0, endCol: 1 },
+                ...indices.slice(2).map((col) => ({
+                    startRow: 50 + col, endRow: 199, startCol: col, endCol: col,
+                })),
+            ],
+        }), true);
+        const show = grid_mock.props!.onVisibleRegionChanged as (range: object) => void;
+        await act(async () => show({ x: 1, y: 100, width: 9, height: 5 }));
+        const read = grid_mock.props!.getCellContent as (cell: [number, number], paint?: boolean) => unknown;
+        expect(read([0, 50], true)).toMatchObject({ displayData: 'label 50,0', allowOverlay: false });
+        expect(read([0, 50], true)).not.toHaveProperty('clipboardData');
+        expect(read([0, 50])).toMatchObject({ displayData: '' });
+        expect(read([1, 50], true)).toMatchObject({ displayData: '' });
+        for (const col of indices.slice(2)) {
+            expect(read([col, 50 + col], true)).toMatchObject({ displayData: `label ${50 + col},${col}` });
+        }
+        await act(async () => show({ x: 1, y: 100, width: 9, height: 5 }));
+        expect(requests.filter((start) => start === 50)).toHaveLength(1);
+    });
 
     it('keeps every anchor resident with the view on an ordinary sheet', async () => {
         const intervals = await anchored();

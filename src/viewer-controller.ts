@@ -5114,6 +5114,7 @@ export function attach_viewer(
                 msg.sheetIndex,
                 projected_rows as number[],
                 is_cancelled,
+                msg.mergeAnchor,
             );
         } catch (error) {
             if (is_cancelled() || is_abort_error(error)) return;
@@ -5145,7 +5146,7 @@ export function attach_viewer(
         msg: Extract<WebviewMessage, { type: 'requestRows' }>,
         window: { startRow: number; sourceRows: number[] },
         receiver_epoch: number,
-    ): void {
+    ): void | Promise<void> {
         let sidecar!: Promise<void>;
         sidecar = post_compare_diff(msg, window, receiver_epoch)
             .catch((error) => {
@@ -5164,6 +5165,7 @@ export function attach_viewer(
             })
             .finally(() => { compare_diff_sidecars.delete(sidecar); });
         compare_diff_sidecars.add(sidecar);
+        if (msg.mergeAnchor) return sidecar;
     }
 
     /** Names the rows a Parquet or .dta sheet showed blank (see
@@ -17410,8 +17412,17 @@ export function attach_viewer(
                     msg.type === 'visibleRowChanged'
                     && !session.acknowledged_current()
                 ) return;
-                if (profile.on_message && await profile.on_message(msg)) return;
-                await core?.handle_message(msg);
+                // A tagged read keeps its webview slot through Compare, even
+                // if the sheet changes or the request returns no rows.
+                const epoch = session.current_receiver_epoch;
+                try {
+                    if (profile.on_message && await profile.on_message(msg)) return;
+                    await core?.handle_message(msg);
+                } finally {
+                    if (msg.type === 'requestRows' && msg.mergeAnchor) {
+                        await post_to_receiver({ type: 'mergeAnchorComplete', requestId: msg.requestId }, epoch);
+                    }
+                }
         }
     };
     try {

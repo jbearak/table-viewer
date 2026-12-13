@@ -135,6 +135,39 @@ describe('use_row_loader', () => {
         expect(hook_result!.get_display_row_for_source(1)).toBe(1);
     });
 
+    it('repumps only the mounted view when a prior generation finishes its merge reads', async () => {
+        const { use_row_loader, postMessage } = await load_hook();
+        function Harness({ generation }: { generation: number }) {
+            hook_result = use_row_loader(0, 1_000, generation);
+            return null;
+        }
+        container = document.createElement('div');
+        root = createRoot(container);
+        const show = async (generation: number) => {
+            await act(async () => root!.render(React.createElement(Harness, { key: generation, generation })));
+            hook_result!.ensure_row_intervals([{ start: 500, end: 501 }], [
+                { row: 1, column: 0 }, { row: 101, column: 1 }, { row: 201, column: 2 },
+            ]);
+            const request = postMessage.mock.calls.at(-1)![0];
+            await act(async () => {
+                window.dispatchEvent(new MessageEvent('message', {
+                    data: row_data(500, generation, request.requestId),
+                }));
+            });
+        };
+        const tagged = () => postMessage.mock.calls.map(([msg]) => msg).filter(msg => msg.mergeAnchor);
+        await show(1);
+        expect(tagged()).toHaveLength(2);
+        await show(2);
+        expect(tagged()).toHaveLength(2);
+        await act(async () => {
+            window.dispatchEvent(new MessageEvent('message', {
+                data: { type: 'mergeAnchorComplete', requestId: tagged()[0].requestId },
+            }));
+        });
+        expect(tagged().map(msg => msg.generation)).toEqual([1, 1, 2]);
+    });
+
     it('settles a pending bulk load to false when the hook unmounts', async () => {
         const { use_row_loader } = await load_hook();
 

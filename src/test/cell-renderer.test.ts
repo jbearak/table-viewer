@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { GridCellKind } from '../webview/glide-data-grid';
 import {
     build_grid_cell,
+    build_merge_anchor_cell,
     font_style,
     formula_result_matches_persisted,
     rich_cell_display_data,
@@ -947,5 +948,30 @@ describe('build_grid_cell — diff overlay (Diff toggle)', () => {
             data: { lines: unknown[] };
         };
         expect(plain_again.data.lines).toEqual(plain.data.lines);
+    });
+});
+
+describe('evicted merge anchor paint', () => {
+    const colors = { added: 'green', deleted: 'red' };
+    it('does not retain a resident rich layout or share layouts between sparse paints', () => {
+        const rich = { ...rc('a'), underline: true };
+        const paint = () => build_merge_anchor_cell(rich, true, undefined, 13, colors);
+        const resident = build_grid_cell(0, [rich], true, undefined, 13, true, false, colors);
+        const first = paint();
+        const second = paint();
+        if (first.kind !== GridCellKind.Custom || second.kind !== GridCellKind.Custom
+            || resident.kind !== GridCellKind.Custom) throw new Error('Expected rich cells');
+        expect(first.data).not.toBe(resident.data);
+        expect(first.data).not.toBe(second.data);
+    });
+
+    it('shows both sides of long compare labels without wrapping or rich layout', () => {
+        const text = 'x\n'.repeat(16_000);
+        const painted = build_merge_anchor_cell(rc(text), true, { diff_base: 'old', bg: 'red' }, 13, colors);
+        expect(painted).toMatchObject({
+            kind: GridCellKind.Text, displayData: 'old → ' + 'x '.repeat(16_000),
+            themeOverride: { bgCell: 'red' }, allowOverlay: false, readonly: true,
+        });
+        expect(painted).not.toHaveProperty('allowWrapping');
     });
 });

@@ -86,7 +86,7 @@ export function drawCells(
     cellYOffset: number,
     rows: number,
     getRowHeight: (row: number) => number,
-    getCellContent: (cell: Item) => InnerGridCell,
+    getCellContent: (cell: Item, forceStrict?: boolean, mergePaint?: boolean) => InnerGridCell,
     getGroupDetails: GroupDetailsCallback,
     getRowThemeOverride: GetRowThemeCallback | undefined,
     disabledRows: CompactSelection,
@@ -333,7 +333,9 @@ export function drawCells(
                     const rowSelected = selection.rows.hasIndex(drawRow);
                     const rowDisabled = disabledRows.hasIndex(drawRow);
 
-                    const cell: InnerGridCell = drawRow < rows ? getCellContent(cellIndex) : loadingCell;
+                    // Only this draw may use an evicted anchor's paint sample.
+                    const cell: InnerGridCell = drawRow >= rows ? loadingCell
+                        : mergeRange === undefined ? getCellContent(cellIndex) : getCellContent(cellIndex, false, true);
 
                     if (mergeRange === undefined && cell.span !== undefined) {
                         const [startCol, endCol] = cell.span;
