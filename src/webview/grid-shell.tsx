@@ -13188,41 +13188,33 @@ export function GridShell({
             const start = range.y;
             const end = range.y + range.height - 1;
             const source_end = Math.min(end, pending_projection.sourceRowCount - 1);
-            if (start <= source_end) {
-                const intervals = pending_projection.source_display_intervals([{
-                    start,
-                    end: source_end,
-                }]);
-                // Moved rows can put far-apart source rows on screen together:
-                // load their intervals, not the span between them.
-                if (intervals.length > 0) ensure_row_intervals(intervals);
-            }
+            // Moved rows can put far-apart source rows on screen together:
+            // load their intervals, not the span between them.
+            const visible = start <= source_end
+                ? pending_projection.source_display_intervals([{ start, end: source_end }])
+                : [];
             // A merged block can be visible while its anchor row sits above the
             // viewport; the grid paints the block from the anchor's content, so
-            // that row's page must be resident too. ensure_rows_loaded requests
-            // without moving the loader's viewport (which tracks what Glide
-            // actually shows). Fire-and-forget: the version bump on landing
-            // repaints the block. One call per distinct anchor row, and only
-            // for merges actually on screen horizontally, so a scroll event
-            // costs one pass over the (capped) merge list and no redundant
-            // loader waiters.
+            // that row is part of what the loader keeps resident for the view,
+            // even when pages are a single row. One interval per distinct
+            // anchor row, and only for merges actually on screen horizontally,
+            // so a scroll event costs one pass over the (capped) merge list.
             let anchor_rows: Set<number> | undefined;
             for (const m of vertical_merged_ranges) {
                 if (m.y >= start || m.y + m.height <= start) continue;
                 if (m.x >= range.x + range.width || m.x + m.width <= range.x) continue;
                 (anchor_rows ??= new Set()).add(m.y);
             }
+            const anchors: { start: number; end: number }[] = [];
             if (anchor_rows) {
                 for (const row of anchor_rows) {
                     const projected = pending_projection.row_at(row);
                     if (projected?.kind === 'source') {
-                        void ensure_rows_loaded(
-                            projected.sourceDisplayRow,
-                            projected.sourceDisplayRow,
-                        );
+                        anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow });
                     }
                 }
             }
+            if (visible.length > 0 || anchors.length > 0) ensure_row_intervals([...visible, ...anchors]);
             const restored_preview = preview_mode && restore_pending_preview_row();
             // While a retained target is waiting for Glide readiness, its remount
             // callback commonly reports row 0. Keep that bootstrap viewport local;

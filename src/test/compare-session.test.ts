@@ -311,6 +311,16 @@ describe('CompareDataSource', () => {
         expect(window.rows[2][0]?.raw).toBe('c');
     });
 
+    it('sizes pages for the side with the heavier rows', () => {
+        const meta = (original: number | undefined, modified: number | undefined) => new CompareDataSource(
+            new FixtureSource([{ name: 'Sheet1', rows: [['a']], estimatedRowBytes: modified }]),
+            new FixtureSource([{ name: 'Sheet1', rows: [['a']], estimatedRowBytes: original }]),
+        ).meta().sheets[0].estimatedRowBytes;
+        expect(meta(4_000_000, undefined)).toBe(4_000_000);
+        expect(meta(1_000, 2_000)).toBe(2_000);
+        expect(meta(undefined, undefined)).toBeUndefined();
+    });
+
     it('leaves the modified meta untouched when it is already the larger side', () => {
         const source = compare([['a']], [['a'], ['b']]);
         expect(source.meta().sheets[0].rowCount).toBe(2);

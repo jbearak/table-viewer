@@ -1,0 +1,103 @@
+import { describe, expect, it } from 'vitest';
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
+import { build_source_from_buffer } from '../data-source/from-buffer';
+import { MAX_ROW_TEXT_BYTES, RowTextWeights, rendered_cell_weight } from '../data-source/row-text-weight';
+import { ViewerPanelCore } from '../panel-core';
+import { RowLoader } from '../webview/row-loader';
+
+function letters(column: number): string {
+    let text = '';
+    for (let n = column + 1; n > 0; n = Math.floor((n - 1) / 26)) text = String.fromCharCode(65 + ((n - 1) % 26)) + text;
+    return text;
+}
+
+/** `rows` x `columns` cells all pointing at one shared string. */
+function shared(rows: number, columns: number, text: string): Uint8Array {
+    let body = '<sheetData>';
+    for (let r = 1; r <= rows; r++) {
+        body += `<row r="${r}">`;
+        for (let c = 0; c < columns; c++) body += `<c r="${letters(c)}${r}" t="s"><v>0</v></c>`;
+        body += '</row>';
+    }
+    return build_fixture_xlsx({ sheets: [{ name: 'S', body: `${body}</sheetData>` }], sharedStrings: [text] });
+}
+
+async function page_size(bytes: Uint8Array): Promise<{ estimate: number | undefined; page: number }> {
+    const source = await build_source_from_buffer(bytes, 'repeat.xlsx');
+    try {
+        const sheet = source.meta().sheets[0];
+        const loader = new RowLoader(() => {}, () => {});
+        loader.configure(0, sheet.rowCount, 1, true, sheet.columnCount, sheet.estimatedRowBytes);
+        return { estimate: sheet.estimatedRowBytes, page: loader.effective_page_size };
+    } finally {
+        source.close();
+    }
+}
+
+describe('row text weight', () => {
+    it('leaves ordinary sheets paged as before', async () => {
+        expect(await page_size(shared(300, 20, 'a short label'))).toEqual({ estimate: undefined, page: 100 });
+    });
+
+    it('sizes pages so repeated long shared strings stay within a page budget', async () => {
+        const long = 'x'.repeat(32_767);
+        // Six rows of ten such cells fit 8 MiB, seven do not.
+        expect((await page_size(shared(200, 10, long))).page).toBe(6);
+        // One row of fifty does: one row per page.
+        expect((await page_size(shared(200, 50, long))).page).toBe(1);
+        // Heavier than a page on its own: the estimate is the row itself.
+        const wide = await page_size(shared(20, 256, long));
+        expect(wide.page).toBe(1);
+        expect(wide.estimate).toBe(256 * rendered_cell_weight({ raw: long, formatted: long, bold: false, italic: false }));
+    });
+
+    it('opens a row too heavy to show, and never posts it', async () => {
+        const bytes = shared(2, 256, 'y'.repeat(100_000));
+        const source = await build_source_from_buffer(bytes, 'repeat.xlsx');
+        const posted: any[] = [];
+        const core = new ViewerPanelCore({ webview: { postMessage: async (m: unknown) => { posted.push(m); return true; } } } as any, source);
+        try {
+            expect(source.meta().sheets[0].estimatedRowBytes).toBeGreaterThan(MAX_ROW_TEXT_BYTES);
+            await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId: 'r', generation: (core as any)._generation } as any);
+            const rows = posted.find((m) => m.type === 'rowData');
+            expect(rows).toMatchObject({ startRow: 0, rows: [], sourceRows: [] });
+        } finally {
+            source.close();
+        }
+    });
+
+    it('counts a sparse sheet\'s blank rows as the blank cells the grid is sent', async () => {
+        let body = '<sheetData>';
+        for (const r of [1, 50, 99]) {
+            body += `<row r="${r}">`;
+            for (let c = 0; c < 256; c++) body += `<c r="${letters(c)}${r}" t="s"><v>0</v></c>`;
+            body += '</row>';
+        }
+        body += '<row r="300"><c r="A300"><v>1</v></c></row></sheetData>';
+        const bytes = build_fixture_xlsx({ sheets: [{ name: 'S', body }], sharedStrings: ['x'.repeat(2_340)] });
+        const { estimate } = await page_size(bytes);
+        // Three text rows alone fit a page; with 97 blank rows of 256 cells they do not.
+        expect(estimate).toBeDefined();
+    });
+
+    it('bounds any page whatever order its rows come in', () => {
+        const weights = new RowTextWeights(1000);
+        const cell = { raw: 'z'.repeat(1_000_000), formatted: '', bold: false, italic: false };
+        // Thirty heavy rows scattered among light ones.
+        for (let row = 0; row < 1000; row += 33) weights.add(row, cell);
+        const estimate = weights.finish(100)!;
+        const page = Math.floor(8 * 1024 * 1024 / estimate);
+        expect(page * rendered_cell_weight(cell)).toBeLessThanOrEqual(8 * 1024 * 1024);
+        expect((page + 1) * rendered_cell_weight(cell)).toBeGreaterThan(8 * 1024 * 1024);
+    });
+
+    it('counts rich text runs, formulas and links', () => {
+        const plain = rendered_cell_weight({ raw: 'ab', formatted: 'ab', bold: false, italic: false });
+        expect(rendered_cell_weight({
+            raw: 'ab', formatted: 'ab', bold: false, italic: false, formula: '=A1',
+            richText: { runs: [{ text: 'a' }, { text: 'b' }] },
+            hyperlink: { kind: 'external', target: 'https://x', tooltip: 'tip' },
+        })).toBe(plain + 2 * 3 + 2 * 64 + 2 * 2 + 2 * (9 + 3));
+        expect(rendered_cell_weight(null)).toBe(8);
+    });
+});

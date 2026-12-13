@@ -2,6 +2,7 @@ import type { RenderedCell } from '../data-source/interface';
 import type { HostMessage, WebviewMessage } from '../types';
 import type { CompareRowStatus } from '../diff-compare/compare-source';
 import { PAGE_SIZE, get_needed_page_starts } from './grid-model';
+import { MAX_SOURCE_BYTES_PER_PAGE } from '../data-source/row-text-weight';
 
 type PostFn = (msg: WebviewMessage) => void;
 type RowDataMsg = Extract<HostMessage, { type: 'rowData' }>;
@@ -49,7 +50,6 @@ export type SavedCellPatches = ReadonlyMap<number, ReadonlyMap<number, SavedCell
 let next_loader_id = 0;
 const MAX_CELLS_PER_PAGE = 64 * 1024;
 const DEFAULT_MAX_CACHED_CELLS = 1_000_000;
-const MAX_SOURCE_BYTES_PER_PAGE = 8 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_SOURCE_BYTES = 64 * 1024 * 1024;
 /** Keep bulk operations from synchronously flooding the extension host. */
 export const MAX_PENDING_PAGE_REQUESTS = 16;

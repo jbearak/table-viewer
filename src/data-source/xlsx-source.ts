@@ -27,6 +27,7 @@ import { create_xlsx_append_style_dependency_fingerprinter } from '../xlsx-packa
 import { MergeIndex } from '../webview/merge-index';
 import type { RenderedCell } from './interface';
 import { SparseRowStoreBuilder, type SheetStore } from './sparse-row-store';
+import { weighed_sheet_store } from './weighed-store';
 
 interface SheetEntry {
     hyperlinkRanges?: SheetMeta['hyperlinkRanges'];
@@ -34,6 +35,7 @@ interface SheetEntry {
     worksheetId?: string;
     rowCount: number;
     columnCount: number;
+    estimatedRowBytes?: number;
     merges: MergeRange[];
     hasFormatting: boolean;
     formulaDependencies?: PackedFormulaDependencies;
@@ -73,6 +75,7 @@ export class XlsxDataSource implements DataSource {
                 rowCount: s.rowCount,
                 sourceRowCount: s.rowCount,
                 columnCount: s.columnCount,
+                ...(s.estimatedRowBytes === undefined ? {} : { estimatedRowBytes: s.estimatedRowBytes }),
                 merges: s.merges,
                 ...(s.hyperlinkRanges?.length ? { hyperlinkRanges: s.hyperlinkRanges } : {}),
                 hasFormatting: s.hasFormatting,
@@ -102,21 +105,13 @@ export class XlsxDataSource implements DataSource {
             // intermediate (CellData|null)[][] is ever allocated. The fill seam
             // applies the same null/blank + raw-normalization rules this loop
             // used to apply inline, and stores only the rows that hold cells.
-            let store: SheetStore;
-            if (s.fill_present) {
-                const sparse = new SparseRowStoreBuilder(s.rowCount, s.columnCount);
-                s.fill_present(sparse);
-                store = sparse.build(s.merges);
-            } else {
-                const dense = new ColumnarStore.Builder(s.rowCount, s.columnCount);
-                s.fill(dense);
-                store = dense.build();
-            }
+            const { store, estimatedRowBytes } = weighed_sheet_store(s);
             return {
                 name: s.name,
                 worksheetId: s.worksheetId,
                 rowCount: s.rowCount,
                 columnCount: s.columnCount,
+                ...(estimatedRowBytes === undefined ? {} : { estimatedRowBytes }),
                 merges: s.merges,
                 ...(s.hyperlinkRanges?.length ? { hyperlinkRanges: s.hyperlinkRanges } : {}),
                 // workbook-level flag; parse_xlsx exposes no per-sheet formatting granularity
