@@ -2218,6 +2218,7 @@ export function write_xlsx_workbook_cell_edits(
                 });
             }
         }
+        const blank_clears = new Map<number, XlsxCellEdit[]>();
         const destinations_by_operation = new Set(moves.map((move) =>
             `${move.order ?? 0}:${move.sheetIndex}:${move.destinationRow}:${move.destinationColumn}`));
         for (const move of moves) {
@@ -2235,11 +2236,9 @@ export function write_xlsx_workbook_cell_edits(
             if (!destination_in_operation && !source_rewritten_after_move && source_edit === undefined
                 && blank_sources.has(source_key)) {
                 const cleared = { row: move.sourceRow, col: move.sourceColumn, value: '' };
-                const sheet = active.find((entry) => entry.sheetIndex === move.sheetIndex);
-                active = sheet === undefined
-                    ? [...active, { sheetIndex: move.sheetIndex, edits: [cleared] }]
-                        .sort((left, right) => left.sheetIndex - right.sheetIndex)
-                    : active.map((entry) => entry === sheet ? { ...entry, edits: [...entry.edits, cleared] } : entry);
+                const clears = blank_clears.get(move.sheetIndex);
+                if (clears) clears.push(cleared);
+                else blank_clears.set(move.sheetIndex, [cleared]);
                 edits_by_address.set(source_key, cleared);
                 continue;
             }
@@ -2249,6 +2248,11 @@ export function write_xlsx_workbook_cell_edits(
                 throw new Error('A move source was not cleared');
             }
         }
+        // Each move has a destination edit on the same active sheet.
+        if (blank_clears.size) active = active.map(sheet => {
+            const clears = blank_clears.get(sheet.sheetIndex);
+            return clears ? { ...sheet, edits: [...sheet.edits, ...clears] } : sheet;
+        });
         // Excel moves a note with its cell. Structural edits are refused on
         // sheets with notes, so these are the moves' own coordinates.
         const notes = note_move_reader(zip, parts);

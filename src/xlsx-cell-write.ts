@@ -1362,7 +1362,9 @@ function scan_worksheet_structure(xml: Uint8Array): WorksheetStructure {
         }
         if (
             inside_sheet_data
-            && (local_name === 'row' || local_name === 'c' || local_name === 'f')
+            // A foreign f is metadata. Only a SpreadsheetML formula can mix dialects.
+            && (local_name === 'row' || local_name === 'c'
+                || (local_name === 'f' && is_spreadsheetml_namespace(namespace)))
             && (
                 namespace !== worksheet_namespace
                 || declarations.unreadable_default_namespace
@@ -1713,13 +1715,16 @@ export function worksheet_cell_value_sources(
     if (!sheet_data || wanted.size === 0) return found;
     const text = (start: number, end: number): string =>
         Buffer.from(xml.subarray(start, end)).toString('utf8');
-    const cells: Array<{ row: number; col: number; cell: Span }> = [];
+    const cells: Array<{ row: number; col: number; cell: Span; owner: Span }> = [];
     const rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         capture_cell: (row, col) => wanted.has(`${row}:${col}`),
-        on_cell: (row, col, cell) => { cells.push({ row, col, cell }); },
+        on_cell: (row, col, cell, owner) => { cells.push({ row, col, cell, owner }); },
     });
     const inherited = sheet_scope_bindings(xml, sheet_data);
-    for (const { row, col, cell } of cells) {
+    // Read formulas and values as Open does, so a vendor `<f>` beside a
+    // plain value describes the same cell here.
+    const read_formula = cell_formula_reader(xml, sheet_data);
+    for (const { row, col, cell, owner } of cells) {
         const open = opening_tag_text(xml, cell);
         const bindings = new Map<string, string>(inherited);
         for (const span of rows.get(row) ?? []) {
@@ -1731,7 +1736,9 @@ export function worksheet_cell_value_sources(
         const own = new Map<string, string>();
         carried_attributes(open, own, false);
         for (const key of [...own.keys()]) if (key.startsWith('xmlns')) own.delete(key);
-        const v = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+        const read = read_formula(cell, owner);
+        const v = read && !read.formula ? read.value ?? null
+            : find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
         const is = find_first_element(xml, 'is', cell.inner_start, cell.inner_end);
         found.set(`${row}:${col}`, {
             inline: is === null ? null : text(is.inner_start, is.inner_end),
@@ -1743,7 +1750,7 @@ export function worksheet_cell_value_sources(
             vm: get_attr(open, 'vm'),
             cm: get_attr(open, 'cm'),
             ph: get_attr(open, 'ph'),
-            formula: find_first_element(xml, 'f', cell.inner_start, cell.inner_end) !== null,
+            formula: read?.formula !== undefined,
             attributes: [...own.values()].map((attribute) => ` ${attribute}`).join(''),
             bindings,
             inner: text(cell.inner_start, cell.inner_end),
@@ -1801,8 +1808,7 @@ function extend_formula_namespace_state(
         ?? (implicit_root && !span_qname(xml, element, '').includes(':')
             ? SPREADSHEETML_NS
             : undefined);
-    // The path has at most five scopes, from worksheet through v. Only
-    // store declarations made here, even on sheets with many prefixes.
+    // Store only local declarations, even on sheets with many prefixes.
     if (parent && default_namespace === parent.default_namespace && !declarations.bindings.length) return parent;
     const bindings = new Map<string, string>();
     for (const binding of declarations.bindings) {
@@ -1841,12 +1847,16 @@ function unique_cache(
     return values.length === 1 ? values[0].element : undefined;
 }
 
-/** Resolve the same direct SpreadsheetML cache on open and on Save. */
-export function group_cache_reader(xml: Uint8Array, sheet_data: Span) {
+/** Resolve the same formula and direct SpreadsheetML cache on open and on Save.
+ * A cell that holds an `<f>` gets an answer even when that `<f>` is not its
+ * formula, so its value is still read from its own `<v>`. */
+export function cell_formula_reader(xml: Uint8Array, sheet_data: Span) {
     let sheet_namespace: FormulaNamespaceState | undefined;
     let row_namespace: FormulaNamespaceState | undefined;
     let row_start = -1;
     return (cell: Span, row: Span) => {
+        // Keep the cheap negative lookup for the common literal cell.
+        if (!find_first_element(xml, 'f', cell.inner_start, cell.inner_end)) return undefined;
         if (!sheet_namespace) {
             const root = find_first_element_by_local_name(xml, 'worksheet');
             if (!root) return undefined;
@@ -1858,7 +1868,14 @@ export function group_cache_reader(xml: Uint8Array, sheet_data: Span) {
             row_start = row.start;
         }
         const scope = extend_formula_namespace_state(xml, cell, row_namespace);
-        return unique_cache(xml, direct_child_elements(xml, cell), scope);
+        const children = direct_child_elements(xml, cell);
+        const formula = spreadsheet_children(xml, children, scope, 'f')[0]?.element
+            ?? cell_elements(xml, cell, scope)?.wrapped;
+        return {
+            formula,
+            cache: unique_cache(xml, children, scope),
+            value: spreadsheet_children(xml, children, scope, 'v')[0]?.element,
+        };
     };
 }
 
@@ -1968,8 +1985,8 @@ interface FormulaCacheRewrite {
 /**
  * The grouped ranges that a cell of `<sheetData>` owns: a cell at the range's
  * anchor has a formula of the same kind and the same range. That formula is
- * the cell's own SpreadsheetML `<f>` child when it has one; otherwise any
- * live `<f>` inside the cell counts, as it always has.
+ * the cell's own SpreadsheetML `<f>` child, or a formula read through a
+ * markup-compatibility wrapper when there is no direct formula.
  *
  * Clearing a range's caches empties every cell in it, and an array's
  * followers look exactly like plain values. A `<f t="array" ref>` found
@@ -2029,30 +2046,20 @@ function owned_grouped_ranges(
             const cell_namespace = extend_formula_namespace_state(xml, cell, owner_namespace);
             // The cell's own SpreadsheetML `<f>` child, when it has one, is
             // its formula, whatever else the cell holds.
-            const children = element_children(xml, cell);
+            const elements = cell_elements(xml, cell, cell_namespace);
             // Children whose tags don't pair leave the cell's formula unknown,
             // so it confirms nothing (its followers keep their caches).
-            if (children === undefined) return;
+            if (!elements) return;
+            const { children, wrapped } = elements;
+            const formula = spreadsheet_children(xml, children, cell_namespace, 'f')[0]?.element ?? wrapped;
+            if (!formula) return;
             const cell_type = get_tag_attr(xml, cell.start, cell.inner_start, 't');
             const cm = get_tag_attr(xml, cell.start, cell.inner_start, 'cm');
             const value = group_cache_value(xml, unique_cache(xml, children, cell_namespace), cell_type, true);
-            const confirm = (start: number, end: number) => {
-                const kind = get_tag_attr(xml, start, end, 't');
-                if (owns_cached_followers(kind, cm, cell_type, value)) {
-                    own(row, col, kind, get_tag_attr(xml, start, end, 'ref'));
-                }
-            };
-            const own_formula = spreadsheet_children(xml, children, cell_namespace, 'f')[0];
-            if (own_formula !== undefined) {
-                const { start, inner_start } = own_formula.element;
-                confirm(start, inner_start);
-                return;
-            }
-            // Otherwise (a formula inside a wrapper markup compatibility
-            // reads through, say) any live `<f>` in the cell, as before.
-            const ignorable = ignorable_ranges(xml, cell.inner_start, cell.inner_end);
-            for (const tag of live_tags(xml, 'f', cell.inner_start, cell.inner_end, ignorable)) {
-                confirm(tag.start, tag.end);
+            const { start, inner_start } = formula;
+            const kind = get_tag_attr(xml, start, inner_start, 't');
+            if (owns_cached_followers(kind, cm, cell_type, value)) {
+                own(row, col, kind, get_tag_attr(xml, start, inner_start, 'ref'));
             }
         },
     });
@@ -2064,12 +2071,27 @@ function owned_grouped_ranges(
  * of the same name never ends its parent early. Undefined when the tags
  * don't pair.
  */
-function element_children(xml: Uint8Array, parent: Span): QualifiedElementSpan[] | undefined {
-    if (parent.inner_start >= parent.inner_end) return [];
+const MAX_CELL_WRAPPER_DEPTH = 32;
+
+function cell_elements(xml: Uint8Array, parent: Span, scope: FormulaNamespaceState) {
     const ranges = ignorable_ranges(xml, parent.inner_start, parent.inner_end);
     const children: QualifiedElementSpan[] = [];
-    const stack: string[] = [];
-    let child: { name: string; start: number; inner_start: number } | undefined;
+    let wrapped: Span | undefined;
+    // Preserve read-through of vendor wrappers declared ignorable by the
+    // cell, including nested mc:ProcessContent wrappers. Never descend into
+    // ordinary cell children such as extLst to look for a formula.
+    const ignorable = new Set(get_tag_attr(xml, parent.start, parent.inner_start, 'mc:Ignorable')?.split(/\s+/));
+    type Frame = {
+        name: string; element: Span; scope?: FormulaNamespaceState; alternate?: boolean; formula?: boolean;
+        /** Read-through wrappers from the cell down to this element. */
+        depth: number;
+    };
+    const stack: Frame[] = [];
+    const finish = (frame: Frame, inner_end: number, end: number) => {
+        const element = { ...frame.element, inner_end, end };
+        if (!stack.length) children.push({ name: frame.name, element });
+        else if (frame.formula) wrapped ??= element;
+    };
     let position = parent.inner_start;
     while (position < parent.inner_end) {
         const at = indexOf_live(xml, '<', position, ranges, parent.inner_end);
@@ -2083,11 +2105,9 @@ function element_children(xml: Uint8Array, parent: Span): QualifiedElementSpan[]
             const tag_end = find_tag_end(xml, at + 2, parent.inner_end);
             if (tag_end === -1) return undefined;
             const name = utf8_text(xml, at + 2, tag_end).trim();
-            if (stack.pop() !== name) return undefined;
-            if (stack.length === 0 && child !== undefined) {
-                children.push({ name: child.name, element: { start: child.start, inner_start: child.inner_start, inner_end: at, end: tag_end + 1 } });
-                child = undefined;
-            }
+            const frame = stack.pop();
+            if (frame?.name !== name) return undefined;
+            finish(frame, at, tag_end + 1);
             position = tag_end + 1;
             continue;
         }
@@ -2097,16 +2117,33 @@ function element_children(xml: Uint8Array, parent: Span): QualifiedElementSpan[]
         if (tag_end === -1) return undefined;
         const name = utf8_text(xml, at + 1, name_end);
         position = tag_end + 1;
-        if (is_self_closing(xml, at, tag_end)) {
-            if (stack.length === 0) {
-                children.push({ name, element: { start: at, inner_start: tag_end + 1, inner_end: tag_end + 1, end: tag_end + 1 } });
+        const outer = stack.at(-1);
+        const frame: Frame = {
+            name, element: { start: at, inner_start: position, inner_end: position, end: position }, depth: outer?.depth ?? 0,
+        };
+        const inherited = outer ? outer.scope : scope;
+        // Each wrapper lengthens the namespace scope chain every lookup
+        // walks. Excel nests a few at most; deeper content stays unread.
+        if (inherited && !wrapped && frame.depth < MAX_CELL_WRAPPER_DEPTH) {
+            const local = name.slice(name.lastIndexOf(':') + 1);
+            const own = extend_formula_namespace_state(xml, frame.element, inherited);
+            const ns = element_namespace_from_state(frame, own);
+            if (outer?.alternate) {
+                if (ns === MARKUP_COMPATIBILITY_NS && (local === 'Choice' || local === 'Fallback')) frame.scope = own;
+            } else if (ns === MARKUP_COMPATIBILITY_NS && local === 'AlternateContent') {
+                frame.scope = own;
+                frame.alternate = true;
+            } else if (is_spreadsheetml_namespace(ns)) {
+                frame.formula = local === 'f';
+            } else if (ns && local !== 'extLst' && local !== 'f' && ignorable.has(name.split(':')[0])) {
+                frame.scope = own;
             }
-            continue;
         }
-        if (stack.length === 0) child = { name, start: at, inner_start: tag_end + 1 };
-        stack.push(name);
+        if (frame.scope) frame.depth += 1;
+        if (is_self_closing(xml, at, tag_end)) finish(frame, position, position);
+        else stack.push(frame);
     }
-    return stack.length === 0 ? children : undefined;
+    return stack.length === 0 ? { children, wrapped } : undefined;
 }
 
 /** Two-pass cache rewrite: one output buffer and O(group index + update map) heap. */
@@ -2261,18 +2298,14 @@ function worksheet_formula_state(
     const pending = replacements?.length
         ? new Map(replacements.map(edit => [edit.row * 16_384 + edit.col, edit]))
         : undefined;
-    const read_cache = group_cache_reader(xml, sheet_data);
+    const read_formula = cell_formula_reader(xml, sheet_data);
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         on_cell: (row, col, cell, owner) => {
             const edit = pending?.get(row * 16_384 + col);
             if (edit && (!edit.preserve_formula_group || !is_xlsx_formula_edit(edit))) return;
-            const formula = find_first_element(
-                xml,
-                'f',
-                cell.inner_start,
-                cell.inner_end,
-            );
-            if (!formula) return;
+            const found = read_formula(cell, owner);
+            if (!found?.formula) return;
+            const { formula, cache } = found;
             assert_safe_formula_cells(formula_budget, 1);
             assert_safe_xlsx_formula_xml_bytes(formula.inner_end - formula.inner_start);
             const text = edit ? edit.value.slice(1) : xml_character_data(xml, formula.inner_start, formula.inner_end);
@@ -2283,7 +2316,7 @@ function worksheet_formula_state(
             const reference = attr('ref');
             const cm = get_tag_attr(xml, cell.start, cell.inner_start, 'cm');
             const cell_type = get_tag_attr(xml, cell.start, cell.inner_start, 't');
-            const cached = group_cache_value(xml, read_cache(cell, owner), cell_type, type === 'array');
+            const cached = group_cache_value(xml, cache, cell_type, type === 'array');
             const defer = cached === undefined && type === 'shared' && reference === null;
             if (!defer) collect_group(formulaCache, sheet_index, row, col, type, reference, text, cm,
                 cell_type, cached, attr, groups);
@@ -3039,22 +3072,22 @@ function apply_cell_edits_bytes(
         }
     }
 
-    // New rows are likewise inserted in ascending row order — and sorted for the
-    // same reason: several new rows before the same existing row share an offset.
-    new_rows.sort((a, b) => a.row - b.row);
-    for (const nr of new_rows) {
-        let at = inner_end;
-        let best: number | undefined;
-        for (const [r, spans] of rows) {
-            if (r <= nr.row) continue;
-            // Earliest element claiming a higher row: with duplicates, a later one
-            // would leave the new row after cells that belong ahead of it.
-            for (const span of spans) {
-                if (best === undefined || span.start < best) best = span.start;
+    // scan_rows adds each row number at its first physical occurrence.
+    // Even with duplicate or unordered rows, this is the earliest span
+    // claiming a higher number for every pending insertion below it.
+    if (new_rows.length) {
+        new_rows.sort((a, b) => a.row - b.row);
+        let next = 0;
+        const insert_before = (row: number, at: number) => {
+            while (next < new_rows.length && new_rows[next].row < row) {
+                splices.push({ start: at, end: at, text: new_rows[next++].text });
             }
+        };
+        for (const [row, spans] of rows) {
+            insert_before(row, spans[0].start);
+            if (next === new_rows.length) break;
         }
-        if (best !== undefined) at = best;
-        splices.push({ start: at, end: at, text: nr.text });
+        insert_before(Infinity, inner_end);
     }
 
     return apply_utf8_splices(xml, splices);

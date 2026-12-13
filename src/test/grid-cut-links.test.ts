@@ -21,6 +21,29 @@ describe('links moved in the grid', () => {
         expect(visible_link(undefined, null, link)).toBeUndefined();
     });
 
+    it('indexes ranged links for capture and replay and respects the source link offset', () => {
+        const n = 1000;
+        let reads = 0;
+        const ranges = Array.from({ length: n }, (_, row) => ({
+            get firstRow() { reads++; return row; }, lastRow: row, firstColumn: 0, lastColumn: 2,
+            link: { kind: 'internal' as const, location: `S!A${row + 1}` },
+        }));
+        ranges.push({ ...ranges[0], firstRow: 1, lastRow: n / 2, link: { kind: 'internal', location: 'S!Z1' } });
+        const sources = Array.from({ length: n }, (_, i) => ({ row: n - 1 - i, col: 1 }));
+        const moves = sources.map(({ row }) => ({ ...first, sourceRow: row, sourceColumn: 1, destinationRow: row }));
+        const read = (row: number) => ({ hyperlink: link, hyperlinkRangeOffset: row === 2 ? n + 1 : 0 });
+        const store = {};
+        capture_cut_links(store, 1, sources, new Map(), n, read, ranges);
+        const captured = replay_grid_links(store, moves, 0, n, () => undefined);
+        const replayed = replay_grid_links({}, moves, 0, n, read, ranges);
+        expect(captured).toEqual(replayed);
+        expect(replayed.get('0:0')).toEqual(ranges[0].link);
+        expect(replayed.get('1:0')).toEqual(ranges[n].link);
+        expect(replayed.get('2:0')).toEqual(link);
+        expect(replayed.get('501:0')).toEqual(ranges[501].link);
+        expect(reads).toBeLessThan(100 * n);
+    });
+
     it('distinguishes a new row replacing a removed one from an unloaded source in an older draft', () => {
         const store = {};
         expect(replay_grid_links(store, [next], 0, 1, () => ({ hyperlink: link })).get('2:0')).toBeNull();

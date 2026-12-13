@@ -94,7 +94,7 @@ import {
     worksheet_scan_input,
     xml_character_data,
 } from './ooxml-worksheet-scan';
-import { group_cache_reader, worksheet_sheet_data_element } from './xlsx-cell-write';
+import { cell_formula_reader, worksheet_sheet_data_element } from './xlsx-cell-write';
 import {
     namespaced_relationship_id,
     opening_attributes,
@@ -870,15 +870,11 @@ function parse_worksheet_core(
         // scanner below already resolves those elements by local name, so the
         // cheap string gate is enough to decide whether to run the master pass.
         if (has_shared_value) has_shared_formula = true;
+        const read_formula = cell_formula_reader(xml, sheet_data);
         if (has_shared_formula) {
             scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-                on_cell: (row, col, cell_span) => {
-                    const formula = find_first_element(
-                        xml,
-                        'f',
-                        cell_span.inner_start,
-                        cell_span.inner_end,
-                    );
+                on_cell: (row, col, cell_span, owner) => {
+                    const formula = read_formula(cell_span, owner)?.formula;
                     if (!formula) return;
                     const type = get_tag_attr(xml, formula.start, formula.inner_start, 't');
                     const reference = get_tag_attr(xml, formula.start, formula.inner_start, 'ref');
@@ -918,7 +914,6 @@ function parse_worksheet_core(
             charge_shared_formula_expansion(budget, expansion);
         }
         const live_cell_starts: number[] = [];
-        const read_cache = group_cache_reader(xml, sheet_data);
         const physical_rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
             on_cell: (row, col, cell_span, owner) => {
                 live_cell_starts.push(cell_span.start);
@@ -942,13 +937,9 @@ function parse_worksheet_core(
                 let formula_is_data_table = false;
                 let formula_result_pending = false;
 
-                const formula = find_first_element(
-                    xml,
-                    'f',
-                    cell_span.inner_start,
-                    cell_span.inner_end,
-                );
-                const value = formula ? read_cache(cell_span, owner)
+                const found = read_formula(cell_span, owner);
+                const formula = found?.formula;
+                const value = found ? (formula ? found.cache : found.value)
                     : find_first_element(xml, 'v', cell_span.inner_start, cell_span.inner_end) ?? undefined;
                 const v_bytes = value ? xml.subarray(value.inner_start, value.inner_end) : null;
                 const type = formula ? get_tag_attr(xml, formula.start, formula.inner_start, 't') : null;

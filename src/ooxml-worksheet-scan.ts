@@ -1,5 +1,5 @@
 import { decode_xml } from './ooxml-xml';
-import { MAX_SHEET_MERGES } from './spreadsheet-safety';
+import { MAX_SHEET_HYPERLINKS, MAX_SHEET_MERGES } from './spreadsheet-safety';
 
 const LESS_THAN = 0x3c;
 const GREATER_THAN = 0x3e;
@@ -690,7 +690,7 @@ export function direct_child_elements(
  */
 export const WORKSHEET_CHILD_LIMITS: ReadonlyMap<string, number> = new Map([
     ['col', 16_384],
-    ['hyperlink', 65_530],
+    ['hyperlink', MAX_SHEET_HYPERLINKS],
     ['mergeCell', MAX_SHEET_MERGES],
 ]);
 

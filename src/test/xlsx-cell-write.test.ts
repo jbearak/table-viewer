@@ -1913,6 +1913,27 @@ describe('apply_cell_edits', () => {
         )).toContain('inlineStr');
     });
 
+    it('fills row gaps without rescanning the worksheet for each insertion', () => {
+        const n = 512;
+        const xml = doc(Array.from({ length: n }, (_, i) => `<row r="${2 * i + 2}"/>`).join(''));
+        const edits = Array.from({ length: n }, (_, i) => ({ row: 2 * i, col: 0, value: '1' })).reverse();
+        const original = Map.prototype[Symbol.iterator];
+        let entries = 0;
+        Map.prototype[Symbol.iterator] = function () {
+            entries += this.size;
+            return original.call(this);
+        };
+        let out: string;
+        try {
+            out = apply_cell_edits(xml, edits, OPTS);
+        } finally {
+            Map.prototype[Symbol.iterator] = original;
+        }
+        expect(entries).toBeLessThan(n * 20);
+        expect([...out.matchAll(/<row r="(\d+)"/g)].map(match => +match[1]))
+            .toEqual(Array.from({ length: 2 * n }, (_, i) => i + 1));
+    });
+
     it('orders several new rows by row, whatever order they were edited in', () => {
         const out = apply_cell_edits(
             doc('<row r="1"><c r="A1"><v>1</v></c></row>'),
@@ -3453,6 +3474,31 @@ describe('write_xlsx_cell_edits', () => {
         const { data } = await parse_xlsx(out);
         expect(data.sheets[0].rows[1][3]).toMatchObject({ raw: '=1+1' });
         expect(data.sheets[0].rows[1][3]?.formula).toBeUndefined();
+    });
+
+    it('clears a cut of styled blanks without copying the edit list per source', () => {
+        const n = 512;
+        const rows = Array.from({ length: n }, (_, i) => i + 1);
+        const body = '<sheetData>' + rows.map(r =>
+            `<row r="${r}"><c r="A${r}" s="1"/><c r="B${r}"><v>1</v></c></row>`).join('') + '</sheetData>';
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'S', body }] });
+        const edits = rows.map((_, row) => ({ row, col: 1, value: '', movedFrom: { row, col: 0, order: 1 } }));
+        const original = Array.prototype[Symbol.iterator];
+        let entries = 0;
+        Array.prototype[Symbol.iterator] = function () {
+            if (this[0] === edits[0]) entries += this.length;
+            return original.call(this);
+        };
+        let out: Uint8Array;
+        try {
+            out = write_xlsx_workbook_cell_edits(raw, [{ sheetIndex: 0, edits }]);
+        } finally {
+            Array.prototype[Symbol.iterator] = original;
+        }
+        expect(entries).toBeLessThan(40 * n);
+        expect(edits).toHaveLength(n);
+        const xml = part(out, '/xl/worksheets/sheet1.xml')!.toString();
+        expect(xml.match(/<c r="A\d+" s="1"\/><c r="B\d+"\/>/g)).toHaveLength(n);
     });
 
     it('allows a blank source cell to participate in an otherwise coherent move', () => {

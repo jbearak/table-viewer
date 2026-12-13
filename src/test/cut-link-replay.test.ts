@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { tail_link_roots } from '../webview/formula-grid-impact';
 import {
+    LinkReplayLimitError,
     replay_cell_links,
     replay_rectangle_links,
     subtract_cell,
@@ -224,4 +226,33 @@ it('probes only one column path for cuts in a gap between tall links', () => {
         expect(replay_rectangle_links(links, moves, undefined, stats).touched).toBe(false);
         expect(stats.visits).toBe(2 * n * 15);
     }
+});
+
+it('bounds overlapping link visits in the preview, never on Save', () => {
+    const link = { kind: 'internal' as const, location: 'S!B1' };
+    const ranges = Array.from({ length: 1200 }, () => ({ ...area('A1:A1000'), link }));
+    const moves = Array.from({ length: 1000 }, (_, row) => ({
+        sheetIndex: 0, sourceRow: row, destinationRow: row, sourceColumn: 0, destinationColumn: 5,
+    }));
+    const elements = ranges.map(box => ({ rects: [box] }));
+    // Save finishes: every stacked link leaves column A, the last one moves.
+    const saved = replay_rectangle_links(elements, moves);
+    expect(saved.links.filter(l => !l.placed).every(l => l.rects.length === 0)).toBe(true);
+    expect(saved.links.filter(l => l.placed)).toHaveLength(1000);
+    expect(saved.links.filter(l => l.placed).every(l => l.origin === 1199)).toBe(true);
+    // Consecutive holes emit no fragments, so only the visit bound stops the preview.
+    const stats = { visits: 0 };
+    expect(() => replay_rectangle_links(elements, moves, undefined, stats, true))
+        .toThrow(LinkReplayLimitError);
+    expect(stats.visits).toBeGreaterThan(1_000_000);
+    expect(stats.visits).toBeLessThan(1_050_000);
+    // The bounded sheet loses only its own remnants.
+    const sheets = [{ hyperlinkRanges: ranges }, { hyperlinkRanges: [{ ...area('A1:B1'), link }] }];
+    const other = { sheetIndex: 1, sourceRow: 0, sourceColumn: 1, destinationRow: 0, destinationColumn: 5 };
+    expect(tail_link_roots(sheets, [], [...moves, other])).toEqual([
+        { sheetIndex: 1, row: 0, column: 0 },
+        { sheetIndex: 1, row: 0, column: 5 },
+    ]);
+    // Scattered cuts reach the worksheet link limit before the visit limit.
+    expect(tail_link_roots(sheets, [], moves.filter((_, i) => i < 120 && i % 2 === 1))).toEqual([]);
 });
