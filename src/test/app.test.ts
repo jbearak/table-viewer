@@ -24374,21 +24374,25 @@ describe('known stored kinds at App boundaries', () => {
                 insertedRows: [],
                 insertedColumns: [],
             }],
-        }, false],
+        // Distrusted, not forgotten: history's kind may name another cell.
+        }, 'unknown'],
+        // The receipt gave the row new content, whose kinds history takes.
         ['a Save that appended a row at that row', {
             appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 3, savedFingerprint: 'x' }],
-        }, false],
+        }, 'forgotten'],
         ['a Save that removed that row', {
             removedSourceRows: [{ sheetIndex: 0, sheetName: 'Sheet1', sourceRows: [3] }],
-        }, false],
-        ['control: a Save of another cell', {}, true],
+        }, 'forgotten'],
+        ['control: a Save of another cell', {}, 'kept'],
         ['control: a Save that appended another row', {
             appendedRows: [{ sheetIndex: 0, sheetName: 'Sheet1', pendingRowId: 'row', sourceRow: 4, savedFingerprint: 'x' }],
-        }, true],
-    ])('forgets a remembered kind after %s', async (_name, receipt, kept) => {
+        }, 'kept'],
+    ])('a remembered kind after %s', async (_name, receipt, outcome) => {
         await remembering({ '0:0': { value: 'edited', base: 'a' } });
         await save_with(receipt);
-        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+        expect(store().known_file_side('3:1')).toEqual(
+            outcome === 'kept' ? { value: '42', kind: 'n' } : outcome === 'unknown' ? { unknown: true } : undefined,
+        );
     });
 
     it.each([
@@ -24412,7 +24416,7 @@ describe('known stored kinds at App boundaries', () => {
                 state: { pendingEdits: [] },
             },
         ));
-        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : { unknown: true });
     });
 
     it.each([
@@ -24426,7 +24430,7 @@ describe('known stored kinds at App boundaries', () => {
             capabilities: { ...capabilities, csvEditSessionId: SESSION },
             state: { pendingEdits: [] },
         }));
-        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : { unknown: true });
     });
 
     it('spends the own Save receipt on its refresh: a later one with the same row change is not explained', async () => {
@@ -24450,7 +24454,7 @@ describe('known stored kinds at App boundaries', () => {
         // Another row arrives (another panel's Save, say) with the same label:
         // no receipt is held for it any more.
         await dispatch_host_message(refresh(7, 3));
-        expect(store().known_file_side('3:1')).toBeUndefined();
+        expect(store().known_file_side('3:1')).toEqual({ unknown: true });
     });
 
     it('holds no own Save receipt after a structural Save', async () => {
@@ -24494,7 +24498,7 @@ describe('known stored kinds at App boundaries', () => {
                 state: { pendingEdits: [] },
             },
         ));
-        expect(store().known_file_side('2:1')).toBeUndefined();
+        expect(store().known_file_side('2:1')).toEqual({ unknown: true });
     });
 
     it('gives an entry a merge of the host\'s newer pending changes brings back the remembered kind', async () => {
@@ -24579,14 +24583,14 @@ describe('known stored kinds at App boundaries', () => {
             },
         }, true);
         await save_with({});
-        expect(store().known_file_side('3:1')).toBeUndefined();
+        expect(store().known_file_side('3:1')).toEqual({ unknown: true });
     });
 
     it.each([
         ['more rows', { sourceRowCount: 6, rowCount: 6 }, false],
         ['another column', { columnCount: 3 }, false],
         ['control: the same shape', {}, true],
-    ])('forgets a remembered kind when a refresh brings %s', async (_name, shape, kept) => {
+    ])('distrusts a remembered kind when a refresh brings %s', async (_name, shape, kept) => {
         const { meta, capabilities } = await remembering({ '0:0': { value: 'edited', base: 'a' } });
         const next = { ...meta, sheets: [{ ...meta.sheets[0], ...shape }] };
         await dispatch_host_message(refresh_snapshot_message(next, {
@@ -24597,7 +24601,7 @@ describe('known stored kinds at App boundaries', () => {
                 formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
             }] },
         }));
-        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : undefined);
+        expect(store().known_file_side('3:1')).toEqual(kept ? { value: '42', kind: 'n' } : { unknown: true });
     });
 
     it('gives an entry the host brings back to the cell the remembered kind', async () => {
@@ -24701,7 +24705,7 @@ describe('known stored kinds at App boundaries', () => {
                 displayFocus: null,
             },
         });
-        expect(store().known_file_side('2:1')).toEqual(shifted ? undefined : { value: '42', kind: 't' });
+        expect(store().known_file_side('2:1')).toEqual(shifted ? { unknown: true } : { value: '42', kind: 't' });
         // Redo brings the entry back knowing the acknowledged text kind, or,
         // after the shift, only the kind history recorded (the receipt's
         // number): text "42" in the row now there is then a change Save

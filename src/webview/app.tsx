@@ -4833,7 +4833,7 @@ export function App(): React.JSX.Element {
             ) {
                 history_store_ref.current!.install_formula_rewrite_save_barrier();
                 // Cells moved: a known stored kind may name another cell now.
-                edit_session_registry_ref.current!.forget_known_file_sides();
+                edit_session_registry_ref.current!.distrust_known_file_sides();
             }
         };
         if (incoming.state === 'active') {
@@ -4927,7 +4927,7 @@ export function App(): React.JSX.Element {
             // No row change of this Save is an ordinary one's.
             own_save_receipt_ref.current = undefined;
             // Renumbered rows or columns: known stored kinds are keyed by them.
-            edit_session_registry_ref.current!.forget_known_file_sides();
+            edit_session_registry_ref.current!.distrust_known_file_sides();
             // Selection by identity: a cursor on a Pending Row lands on the
             // row it became, and a cursor on a source cell on the saved
             // coordinate the receipt maps it to.
@@ -6121,7 +6121,7 @@ export function App(): React.JSX.Element {
                         // may name other cells now. Another panel's Save may
                         // have moved any sheet's, parked sheets' too.
                         const foreign_save = snapshot.foreignSave === true;
-                        if (foreign_save) edit_session_registry_ref.current!.forget_known_file_sides();
+                        if (foreign_save) edit_session_registry_ref.current!.distrust_known_file_sides();
                         moved_sheet_indices = sheets_whose_cells_may_have_moved(
                             previous_sheets,
                             next_sheets,

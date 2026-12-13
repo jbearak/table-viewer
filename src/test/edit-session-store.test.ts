@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { create_edit_session_store } from '../webview/edit-session-store';
 import { create_edit_session_registry } from '../webview/edit-session-registry';
-import { dirty_entry_observed_base, dirty_entry_with_known_file_kind } from '../types';
+import {
+    dirty_entries_equal,
+    dirty_entry_observed_base,
+    dirty_entry_with_known_file_kind,
+    is_strict_wire_dirty_entry,
+    sanitized_wire_dirty_entry,
+} from '../types';
 import { collect_save_payload } from '../webview/csv-save-model';
 
 // Models the paged cache: a row absent from `rows` is a page that is NOT
@@ -1273,5 +1279,58 @@ describe('edit session store: the memory of known stored kinds is bounded', () =
         remember(first, '6:0');
         remember(first, '7:0');
         expect(first.known_file_side_count()).toBe(3);
+    });
+});
+
+describe('edit session store: a kind no longer trusted (r26)', () => {
+    const acknowledged = {
+        value: '81', base: '42', baseKind: 'n' as const, observedBase: { value: '42', kind: 't' as const },
+    };
+
+    it('turns remembered kinds into the sentinel, which every entry written there takes', () => {
+        const store = create_edit_session_store({ session_id: 's' }, { '3:0': acknowledged, '4:0': { value: 'x', base: 'y' } });
+        store.remove('s', '3:0');
+        store.remove('s', '4:0');
+        store.distrust_known_file_sides();
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        // Only cells a kind was known for.
+        expect(store.known_file_side('4:0')).toBeUndefined();
+        // Whatever path writes it, and whatever kind it derived for itself.
+        store.commit('s', '3:0', { value: '90', base: '42', baseKind: 'n', observedBase: { value: '42', kind: 'n' } });
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        // An entry written over it keeps it; removed, the cell is still unknown.
+        store.stage_writes('s', [{ key: '3:0', entry: { value: '91', base: '42', baseKind: 'n' } }])!.commit();
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        store.remove('s', '3:0');
+        expect(store.known_file_side('3:0')).toEqual({ unknown: true });
+        store.commit('s', '4:0', { value: 'z', base: 'y' });
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
+    });
+
+    it('settles only on the host\'s read of the file side with its kind', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: '81', base: '42', baseKind: 'n', fileKindUnknown: true },
+        });
+        // The renderer's own observation derives a kind from the base.
+        store.observe_file_bases('s', new Map([['3:0', { value: '42', kind: 'n' as const }]]));
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        // The host's read without a kind settles nothing.
+        store.observe_file_bases('s', new Map([['3:0', { value: '42' }]]), { read_by_host: true });
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
+        store.observe_file_bases('s', new Map([['3:0', { value: '42', kind: 't' as const }]]), { read_by_host: true });
+        expect(store.get('3:0')).toMatchObject({ observedBase: { value: '42', kind: 't' } });
+        expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
+    });
+
+    it('survives the wire and the durable guard', () => {
+        const entry = { value: '81', base: '42', baseKind: 'n' as const, fileKindUnknown: true as const };
+        expect(sanitized_wire_dirty_entry(entry)).toMatchObject({ fileKindUnknown: true });
+        expect(is_strict_wire_dirty_entry(entry)).toBe(true);
+        expect(is_strict_wire_dirty_entry({ ...entry, fileKindUnknown: false })).toBe(false);
+        expect(dirty_entries_equal(entry, { ...entry, fileKindUnknown: undefined } as never)).toBe(false);
+        const store = create_edit_session_store({ session_id: 's' }, {});
+        store.install({ session_id: 's' }, { '3:0': entry });
+        expect(store.get('3:0')!.fileKindUnknown).toBe(true);
     });
 });

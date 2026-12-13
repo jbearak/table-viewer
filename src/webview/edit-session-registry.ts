@@ -169,6 +169,12 @@ export interface EditSessionRegistry {
      */
     forget_known_file_sides(sheet_index?: number, rows?: ReadonlySet<number>): void;
     /**
+     * `EditSessionStore.distrust_known_file_sides` on one worksheet's store,
+     * or on every live and parked store, without creating one. For changes
+     * that may have moved rows or columns under the remembered kinds.
+     */
+    distrust_known_file_sides(sheet_index?: number): void;
+    /**
      * `EditSessionStore.suspend_known_file_sides` on one worksheet's live
      * store, without creating one; `undefined` when it has none.
      */
@@ -444,27 +450,29 @@ export function sheets_whose_cells_may_have_moved(
 }
 
 /**
- * Forget the known stored kinds (`EditSessionStore.known_file_side`) of each
- * worksheet `sheets_whose_cells_may_have_moved` names. Its row:col keys may
- * name other cells now, and a kind remembered for one cell must not land on
- * another's entry: Save checks an observed kind ahead of the base's, so it
- * could pass a real change. App suspends those stores for the whole refresh
- * instead (`suspend_known_file_sides`); this is the same decision, once.
- * Another panel's Save forgets every store's, parked ones' too.
+ * Distrust the known stored kinds (`EditSessionStore.known_file_side`) of
+ * each worksheet `sheets_whose_cells_may_have_moved` names. Its row:col keys
+ * may name other cells now: a kind remembered for one cell must not land on
+ * another's entry (Save checks an observed kind ahead of the base's, so it
+ * could pass a real change), and forgetting it would let history's kind
+ * pass unchecked; unknown makes Save show the file side. App suspends those
+ * stores for the whole refresh instead (`suspend_known_file_sides`); this is
+ * the same decision, once. Another panel's Save distrusts every store's,
+ * parked ones' too.
  */
-export function forget_known_file_sides_of_reshaped_sheets(
-    registry: Pick<EditSessionRegistry, 'forget_known_file_sides'>,
+export function distrust_known_file_sides_of_reshaped_sheets(
+    registry: Pick<EditSessionRegistry, 'distrust_known_file_sides'>,
     previous: readonly WorksheetSourceShape[],
     next: readonly WorksheetSourceShape[],
     own_save?: ReadonlyMap<string, number>,
     foreign_save = false,
 ): void {
     if (foreign_save) {
-        registry.forget_known_file_sides();
+        registry.distrust_known_file_sides();
         return;
     }
     for (const index of sheets_whose_cells_may_have_moved(previous, next, own_save)) {
-        registry.forget_known_file_sides(index);
+        registry.distrust_known_file_sides(index);
     }
 }
 
@@ -1129,7 +1137,7 @@ export function create_edit_session_registry(
             // known stored kind's row:col key describes.
             if (pending_layout_differs(previous_snapshot, last_snapshot)) {
                 for (const [sheetIndex, candidate] of pending_stores) {
-                    if (candidate === store) stores.get(sheetIndex)?.forget_known_file_sides();
+                    if (candidate === store) stores.get(sheetIndex)?.distrust_known_file_sides();
                 }
             }
             if (change.kind === 'reset' && only_pending_view_differs(previous_snapshot, last_snapshot)) {
@@ -1249,6 +1257,13 @@ export function create_edit_session_registry(
             }
             for (const store of stores.values()) store.forget_known_file_sides();
             for (const { store } of parked.values()) store.forget_known_file_sides();
+        },
+        distrust_known_file_sides: (sheet_index) => {
+            if (sheet_index !== undefined) {
+                stores.get(sheet_index)?.distrust_known_file_sides();
+                return;
+            }
+            for (const store of live_stores()) store.distrust_known_file_sides();
         },
         for_sheet: (sheet_index) => {
             const existing = stores.get(sheet_index);

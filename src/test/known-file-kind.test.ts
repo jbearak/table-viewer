@@ -23,7 +23,7 @@ import type { EditSessionStore } from '../webview/edit-session-store';
 import {
     create_edit_session_registry,
     forget_known_file_sides_of_receipt_rows,
-    forget_known_file_sides_of_reshaped_sheets,
+    distrust_known_file_sides_of_reshaped_sheets,
     own_save_deltas_for_refresh,
     receipt_row_deltas,
     type EditSessionRegistry,
@@ -223,7 +223,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before.sourceGeneration);
         if (registry !== undefined) {
             const after = latest_snapshot(panel);
-            forget_known_file_sides_of_reshaped_sheets(
+            distrust_known_file_sides_of_reshaped_sheets(
                 registry, before.meta.sheets, after.meta.sheets, undefined, after.foreignSave === true,
             );
         }
@@ -255,7 +255,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
     ): OwnSaveReceipt | undefined {
         const refreshed = latest_snapshot(panel_of(registry));
         const own = own_save_deltas_for_refresh(held, refreshed);
-        forget_known_file_sides_of_reshaped_sheets(
+        distrust_known_file_sides_of_reshaped_sheets(
             registry, before.meta.sheets, refreshed.meta.sheets, own.deltas, refreshed.foreignSave === true,
         );
         return own.held;
@@ -275,7 +275,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before.sourceGeneration);
         if (registry !== undefined) {
             const after = latest_snapshot(panel);
-            forget_known_file_sides_of_reshaped_sheets(
+            distrust_known_file_sides_of_reshaped_sheets(
                 registry, before.meta.sheets, after.meta.sheets, undefined, after.foreignSave === true,
             );
         }
@@ -692,7 +692,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
                 // cell it was remembered for.
                 await rewrite_last_row(cell.panel, (row) => '<row r="4"><c r="A4" t="inlineStr"><is><t>42</t></is></c></row>'
                     + row.replace('<row r="4"', '<row r="5"').replace(/ r="([A-Z]+)4"/g, ' r="$15"'), cell.registry);
-                expect(cell.store.known_file_side('3:0')).toBeUndefined();
+                expect(cell.store.known_file_side('3:0')).toEqual({ unknown: true });
             } else {
                 await rewrite_a4(cell.panel, TEXT_42, NUMBER_42, cell.registry);
                 await rewrite_a4(cell.panel, NUMBER_42, TEXT_42, cell.registry);
@@ -733,7 +733,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             await vscode_mock.__getActiveWatchers()[0].__fireChange();
             await wait_for_observable(() => latest_snapshot(old.panel).sourceGeneration !== before.sourceGeneration);
             if (reshape) {
-                forget_known_file_sides_of_reshaped_sheets(old.registry, before.meta.sheets, latest_snapshot(old.panel).meta.sheets);
+                distrust_known_file_sides_of_reshaped_sheets(old.registry, before.meta.sheets, latest_snapshot(old.panel).meta.sheets);
             }
             // ...a new row is appended at A4 with the number 42 and saved,
             // another program stores it as text, and the typing is undone.
@@ -862,20 +862,20 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             // Nor would an earlier receipt still held explain it.
             expect(own_save_deltas_for_refresh(receipt, incoming).deltas).toBeUndefined();
             held = deliver_refresh(cell.registry, before_sibling, held);
-            expect(cell.store.known_file_side('3:0')).toBeUndefined();
+            expect(cell.store.known_file_side('3:0')).toEqual({ unknown: true });
 
             // Undo of the revert brings 81 back over the receipt's number:
             // the text now at A4 is a change, and Save says so.
             await cell.reload();
             await cell.replay('undo');
-            expect(cell.store.get('3:0')!.observedBase).toBeUndefined();
+            expect(cell.store.get('3:0')).toMatchObject({ fileKindUnknown: true });
             const next_save = await cell.save('after-sibling-insert');
             expect(next_save).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: ['3:0'] } });
         });
     });
 
     describe('another panel\'s Save that leaves the row count as it was (Sol r26 S1)', () => {
-        it('forgets every remembered kind, so Undo + Save conflicts instead of writing over the moved cell', async () => {
+        it('distrusts every remembered kind, so Undo + Save conflicts instead of writing over the moved cell', async () => {
             // A4 acknowledged as text "42", then reverted; A3 also holds text "42".
             const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
             await acknowledge_text_kind(cell);
@@ -949,14 +949,26 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             expect(moved).toContain(TEXT_42);
             expect(moved).toContain(TEXT_42.replace('A4', 'A5'));
             deliver_refresh(cell.registry, before_sibling, undefined);
-            expect(cell.store.known_file_side('3:0')).toBeUndefined();
+            expect(cell.store.known_file_side('3:0')).toEqual({ unknown: true });
 
             await cell.reload();
             await cell.replay('undo');
-            expect(cell.store.get('3:0')!.observedBase).toBeUndefined();
+            expect(cell.store.get('3:0')).toMatchObject({ fileKindUnknown: true });
+            await cell.publish();
             const next_save = await cell.save('after-sibling-insert');
-            expect(next_save).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: ['3:0'] } });
+            expect(next_save).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', keys: ['3:0'], observedBases: { '3:0': { value: '42', kind: 't' } } },
+            });
             expect(Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8')).toContain(TEXT_42);
+            // Shown the file side, the person goes on: the host's read settles
+            // the kind, and the next Save writes what they confirmed.
+            const observed = (next_save as unknown as { rejection: { observedBases: Record<string, CsvObservedFileBase> } })
+                .rejection.observedBases['3:0'];
+            cell.store.observe_file_bases(cell.session, new Map([['3:0', observed]]), { read_by_host: true });
+            expect(cell.store.get('3:0')!.fileKindUnknown).toBeUndefined();
+            await cell.publish();
+            expect((await cell.save('after-acknowledging')).success).toBe(true);
 
             // Applied, the marker is spent: the next delivery does not repeat it.
             await edit_session(cell.panel, 'after-foreign');

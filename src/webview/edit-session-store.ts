@@ -19,8 +19,10 @@ import {
     dirty_entry_value_dimension_present,
     dirty_entry_with_known_file_kind,
     dirty_entry_with_observed_file_base,
+    is_unknown_file_kind,
     known_file_kind,
     sanitized_wire_dirty_entry,
+    UNKNOWN_FILE_KIND,
     type CsvDirtyEntry,
     type CsvDirtyMap,
     type CsvObservedFileBase,
@@ -180,8 +182,12 @@ export interface EditSessionStore {
      * removed by a revert, a discard or a replay. The entry that comes back
      * for the cell (a retype, an Undo or Redo) is rebuilt from text and takes
      * the kind from here (`dirty_entry_with_known_file_kind`), so Save still
-     * sees another program change it. Kept until the cell has an entry again,
-     * within the workbook's `KnownFileSideBudget`.
+     * sees another program change it. Kept until the cell has an entry again.
+     *
+     * `UnknownFileKind` where a kind was known but can no longer be trusted
+     * (`distrust_known_file_sides`), and for a cell whose current entry
+     * carries `fileKindUnknown`: an entry that comes back there takes the
+     * sentinel, so Save shows the file side before writing.
      */
     known_file_side(key: string): KnownFileKind | undefined;
     /** How many `known_file_side`s this store holds. */
@@ -189,14 +195,21 @@ export interface EditSessionStore {
     /** Forget the oldest `known_file_side`; false when there is none. */
     forget_oldest_known_file_side(): boolean;
     /**
-     * Forget every `known_file_side`, or those in `rows`. For a change that
-     * renumbers or reshapes the worksheet's rows or columns, or gives a row
-     * new content (a saved appended row): a side is keyed by source row and
-     * column, and one left at a key that now names another cell must not
-     * land on that cell's entry. Save checks an observed kind ahead of the
-     * base's, so it could pass a real change or refuse an unchanged file.
+     * Forget every `known_file_side`, or those in `rows`, for rows whose new
+     * content the caller knows the kinds of (a Save receipt's appended or
+     * removed rows): the receipt's kinds reach history separately.
      */
     forget_known_file_sides(rows?: ReadonlySet<number>): void;
+    /**
+     * Turn every `known_file_side` into `UnknownFileKind`. For a change that
+     * renumbers or reshapes the worksheet's rows or columns, or may have
+     * (another panel's Save, a refresh this window cannot explain): a side is
+     * keyed by source row and column, and the cell there may be another one
+     * now. Forgetting would let history's kind come back unchecked, and a
+     * kind kept could land on the wrong cell; unknown makes Save show the
+     * file side instead.
+     */
+    distrust_known_file_sides(): void;
     /**
      * `entry`, about to be stored at `key` from the host's state, keeping the
      * stored kind this store knows there: the cell's `known_file_side` when
@@ -206,10 +219,10 @@ export interface EditSessionStore {
      */
     entry_keeping_known_kind<E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry;
     /**
-     * For a refresh that may have moved this sheet's cells: forget every
-     * `known_file_side`, and until the returned resume, remember nothing and
-     * carry no kind over (a removed or arriving entry's row:col may name
-     * another cell now). Resume forgets again whatever is left.
+     * For a refresh that may have moved this sheet's cells:
+     * `distrust_known_file_sides`, and until the returned resume, remember a
+     * removed entry's kind as unknown and carry no kind over onto an entry
+     * (a removed or arriving entry's row:col may name another cell now).
      */
     suspend_known_file_sides(): () => void;
     /** Forget the `known_file_side` of each key: cells a Save just wrote. */
@@ -274,10 +287,16 @@ export interface EditSessionStore {
      */
     retain(session_id: string | undefined, keep: (key: string, entry: DirtyEntry) => boolean): void;
     clear_saved(session_id: string | undefined, saved: Readonly<Record<string, string>>): void;
-    /** Record the latest file side without replacing the edit's history base. */
+    /**
+     * Record the latest file side without replacing the edit's history base.
+     * `read_by_host`: the sides are the host's read of the file (a Save
+     * conflict's), so one that carries a kind settles `fileKindUnknown`; the
+     * renderer's own observations derive kinds from the entry and never do.
+     */
     observe_file_bases(
         session_id: string | undefined,
         bases: ReadonlyMap<string, CsvObservedFileBase>,
+        options?: { readonly read_by_host?: true },
     ): void;
     /** Capture true bases for base_pending entries whose page became resident.
      *  Notifies only when something changed. */
@@ -532,14 +551,20 @@ export function create_edit_session_store(
         forget_known(oldest.value);
         return true;
     };
+    const distrust_all_known = (): void => {
+        for (const key of known_file_sides.keys()) known_file_sides.set(key, UNKNOWN_FILE_KIND);
+    };
     // While a refresh may have moved this sheet's cells (`suspend_known_file_sides`),
-    // nothing is remembered and no kind carries over.
+    // a removed entry's kind is remembered as unknown and no kind carries over.
     let suspended = 0;
     const remember_removed = (key: string, removed: DirtyEntry | undefined): void => {
-        if (suspended > 0 || removed === undefined || removed.base_pending) return;
+        if (removed === undefined || removed.base_pending) return;
         const side = dirty_entry_observed_base(removed);
-        if (side.kind === undefined) return;
+        if (side.kind === undefined && removed.fileKindUnknown !== true) return;
         // Text and kind are all a consumer reads (`dirty_entry_with_known_file_kind`).
+        const known = removed.fileKindUnknown === true || suspended > 0 || side.kind === undefined
+            ? UNKNOWN_FILE_KIND
+            : known_file_kind(side.value, side.kind);
         forget_known(key);
         if (budget.used >= budget.limit) {
             budget.used = budget.recount();
@@ -547,9 +572,22 @@ export function create_edit_session_store(
                 // Each pass forgets one.
             }
         }
-        known_file_sides.set(key, known_file_kind(side.value, side.kind));
+        known_file_sides.set(key, known);
         budget.used += 1;
     };
+    const known_file_side = (key: string): KnownFileKind | undefined => {
+        const current = state.entries.get(key);
+        if (current !== undefined) return current.fileKindUnknown === true ? UNKNOWN_FILE_KIND : undefined;
+        return known_file_sides.get(key);
+    };
+    // Every write that puts an entry on a cell whose kind is not trusted
+    // (`known_file_side` is unknown) gives it the sentinel, whichever path
+    // built it: only the host's read settles it (`observe_file_bases`).
+    const keeping_distrust = <E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry =>
+        (entry as DirtyEntry).base_pending === true || entry.fileKindUnknown === true
+            || !is_unknown_file_kind(known_file_side(key))
+            ? entry
+            : copy_dirty_entry(entry, { fileKindUnknown: true });
     // A host map (install, reconcile) keeps the kinds this store knows. An
     // entry it brings to a cell with none takes the cell's known kind, as
     // any entry that comes back does; and one that is this store's entry
@@ -557,12 +595,18 @@ export function create_edit_session_store(
     // before this store published it) keeps that kind. Before ranking, so a
     // rebuilt entry is the one ranked.
     const entry_keeping_known_kind = <E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry => {
-        if (suspended > 0 || (entry as DirtyEntry).base_pending === true) return entry;
+        if ((entry as DirtyEntry).base_pending === true) return entry;
         const current = state.entries.get(key);
-        const known = current === undefined
-            ? known_file_sides.get(key)
-            : current.base_pending ? undefined : dirty_entry_observed_base(current);
-        if (known?.kind === undefined) return entry;
+        let known: KnownFileKind | CsvObservedFileBase | undefined;
+        if (current === undefined || current.fileKindUnknown === true) {
+            // Distrusted while suspended, so no kind of a moved cell carries.
+            known = known_file_side(key);
+        } else if (suspended > 0 || current.base_pending) {
+            return entry;
+        } else {
+            known = dirty_entry_observed_base(current);
+        }
+        if (known === undefined || (!is_unknown_file_kind(known) && known.kind === undefined)) return entry;
         const kept = dirty_entry_with_known_file_kind(entry, known);
         if (kept === entry) return entry;
         if (current !== undefined && !dirty_entries_equal(kept, current)) return entry;
@@ -669,7 +713,7 @@ export function create_edit_session_store(
             set.add(key);
             // `copy_dirty_entry` rebuilds only the wire fields, so the flag is
             // carried across explicitly.
-            const copied = copy_dirty_entry(entry);
+            const copied = copy_dirty_entry(keeping_distrust(key, entry));
             entries.set(key, preserve_order_from(
                 entry.base_pending ? { ...copied, base_pending: true } : copied,
                 entries.get(key),
@@ -727,19 +771,19 @@ export function create_edit_session_store(
         insertion_order: (key: string) => dirty_entry_insertion_order(state.entries.get(key)),
         size: () => state.entries.size,
         has_pending_base: () => state.pending_base,
-        known_file_side: (key) => (suspended > 0 || state.entries.has(key) ? undefined : known_file_sides.get(key)),
+        known_file_side,
         known_file_side_count: () => known_file_sides.size,
         forget_oldest_known_file_side: forget_oldest_known,
+        distrust_known_file_sides: distrust_all_known,
         entry_keeping_known_kind,
         suspend_known_file_sides: () => {
-            forget_all_known();
+            distrust_all_known();
             suspended += 1;
             let resumed = false;
             return () => {
                 if (resumed) return;
                 resumed = true;
                 suspended -= 1;
-                forget_all_known();
             };
         },
         forget_known_file_sides_at: (keys) => {
@@ -807,7 +851,7 @@ export function create_edit_session_store(
         commit: (session_id, key, entry) => {
             if (!owns(session_id)) return;
             const previous = formula_input(state.entries.get(key));
-            const copied = preserve_entry_order(key, copy_dirty_entry(entry));
+            const copied = preserve_entry_order(key, copy_dirty_entry(keeping_distrust(key, entry)));
             const value = formula_input(copied);
             const next = new Map(state.entries);
             next.set(key, copied);
@@ -866,15 +910,18 @@ export function create_edit_session_store(
             }
             set_entries_recomputed(next);
         },
-        observe_file_bases: (session_id, bases) => {
+        observe_file_bases: (session_id, bases, options) => {
             if (!owns(session_id) || bases.size === 0) return;
             const next = new Map(state.entries);
             for (const [key, observed] of bases) {
                 const entry = next.get(key);
                 if (!entry || entry.base_pending) continue;
+                const adopted = dirty_entry_with_observed_file_base(entry, observed);
                 next.set(key, preserve_entry_order(
                     key,
-                    dirty_entry_with_observed_file_base(entry, observed),
+                    options?.read_by_host === true && observed.kind !== undefined && adopted.fileKindUnknown === true
+                        ? copy_dirty_entry(adopted, { fileKindUnknown: undefined })
+                        : adopted,
                 ));
             }
             // The pending value did not move, so formula inputs are unchanged.
