@@ -1,4 +1,4 @@
-import { row_xml_digest_reader } from './xlsx-row-digest';
+import { row_xml_digest_reader, type RowXmlDigestReader } from './xlsx-row-digest';
 import { createHash } from 'node:crypto';
 import { output_walk_budget } from './formula-output-readers';
 import { group_context } from './xlsx-formula-groups';
@@ -1284,6 +1284,8 @@ export function xlsx_saved_append_row_reader(
     /** Each stored cell's {@link stored_cell_kind}, by column, for the request's row; empty cells left out. */
     readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
     readonly digest_at: (index: number) => string | null;
+    /** {@link RowXmlDigestReader.first_form} for the request's row. */
+    readonly first_form_digest_at: (index: number) => string | null | 'unverifiable';
 } {
     if (!Number.isSafeInteger(sheet_index) || sheet_index < 0) {
         throw new Error('Invalid worksheet append format request');
@@ -1322,7 +1324,10 @@ export function xlsx_saved_append_row_reader(
     });
     if (requests.length === 0) {
         const invalid = (): never => { throw new Error('Invalid worksheet append format request'); };
-        return { format_at: invalid, note_rows: invalid, kinds_at: invalid, digest_at: invalid };
+        return {
+            format_at: invalid, note_rows: invalid, kinds_at: invalid, digest_at: invalid,
+            first_form_digest_at: invalid,
+        };
     }
 
     let zip: ZipPackage;
@@ -1562,22 +1567,26 @@ export function xlsx_saved_append_row_reader(
     };
     let note_rows: ReadonlySet<number> | undefined;
     let row_digest: ReturnType<typeof row_xml_digest_reader> | undefined;
+    const read_digest = <F extends 'current' | 'first_form'>(index: number, form: F) => {
+        const row = template_rows[index];
+        if (row == null) return null;
+        const owners = rows.get(row);
+        if (owners?.length !== 1) return null;
+        row_digest ??= row_xml_digest_reader(
+            xml,
+            sheet_data,
+            shared_indices,
+            () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
+            // Checked: a part that doesn't parse throws, and leaves a row
+            // with a range link on it unverifiable rather than linkless.
+            () => note_relationships(zip, part.path),
+        );
+        return row_digest[form](xml.subarray(owners[0].start, owners[0].end), row) as ReturnType<RowXmlDigestReader[F]>;
+    };
     return {
         format_at,
-        digest_at: (index) => {
-            const row = template_rows[index];
-            if (row == null) return null;
-            const owners = rows.get(row);
-            if (owners?.length !== 1) return null;
-            row_digest ??= row_xml_digest_reader(
-                xml,
-                sheet_data,
-                shared_indices,
-                () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
-                () => read_part_bytes(zip, `/${rels_path_for_part(part.path)}`),
-            );
-            return row_digest(xml.subarray(owners[0].start, owners[0].end), row);
-        },
+        digest_at: (index) => read_digest(index, 'current'),
+        first_form_digest_at: (index) => read_digest(index, 'first_form'),
         note_rows: () => note_rows ??= worksheet_note_rows(zip, part.path),
         kinds_at: (index) => {
             const row = template_rows[index];

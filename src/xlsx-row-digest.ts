@@ -4,7 +4,7 @@ import { is_spreadsheetml, qname_prefix, SPREADSHEETML_NS } from './ooxml-spread
 import {
     find_tag_end, index_of_bytes, is_self_closing, opening_tag_text, utf8_text, xml_character_data, type Span,
 } from './ooxml-worksheet-scan';
-import { parse_relationships } from './ooxml-relationships';
+import type { OoxmlRelationship } from './ooxml-relationships';
 import { decode_xstring, get_attr, namespace_declarations, xml_attributes } from './ooxml-xml';
 import { parse_cell_ref } from './parse-xlsx';
 import { root_open_tag } from './xlsx-cell-write';
@@ -153,23 +153,16 @@ function decimal(text: string): unknown {
 }
 
 /**
- * {@link decimal}'s key written back as plain digits, so `18.0` and `18`
- * read alike while `18` stays `18`, as the writer prints a height. Text
- * that is no plain decimal, or whose exponent would need a long run of
- * zeros, is kept as written.
+ * A row height as the writer would print it (`String(Number(...))`), when
+ * that is exactly the same decimal: `18.0` reads as `18`. The writer's own
+ * spelling, and anything that doesn't round-trip exactly, stays as written.
  */
-function plain_decimal(text: string): string {
-    const key = decimal(text.trim());
-    if (!Array.isArray(key)) return text;
-    if (key.length === 1) return '0';
-    const [negative, digits, exponent] = key as [boolean, string, number];
-    if (Math.abs(exponent) > 30) return text;
-    const sign = negative ? '-' : '';
-    if (exponent >= 0) return sign + digits + '0'.repeat(exponent);
-    const point = digits.length + exponent;
-    return point > 0
-        ? `${sign}${digits.slice(0, point)}.${digits.slice(point)}`
-        : `${sign}0.${'0'.repeat(-point)}${digits}`;
+function height_spelling(text: string): string {
+    const number = Number(text);
+    if (!Number.isFinite(number)) return text;
+    const written = String(number);
+    if (written === text) return text;
+    return JSON.stringify(decimal(written)) === JSON.stringify(decimal(text)) ? written : text;
 }
 
 function is_element(element: Element | string, ns: string, name: string): element is Element {
@@ -268,26 +261,26 @@ function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<numbe
 // carry, so only its label is added here: in the reader it can also
 // supply text for an absent cell. A range spelling (`ref="A4:A4"`) is no
 // cell's link, so everything it holds is added: label, destination and
-// tooltip. Undefined `destination`: its relationship could not be read.
+// tooltip. Undefined `key`: its relationship could not be read.
 type LinkLabel = {
     column: number;
     singleton: boolean;
     key: unknown[] | undefined;
 };
 
+/** The worksheet's relationships, read the checked way: throws when they can't be. */
+export type WorksheetRelationshipsReader = () => ReadonlyMap<string, OoxmlRelationship>;
+
 function link_labels(
     sheet: Uint8Array,
-    read_rels: () => Uint8Array | null,
+    read_rels: WorksheetRelationshipsReader,
 ): Map<number, LinkLabel[]> {
     const labels = new Map<number, LinkLabel[]>();
     if (index_of_bytes(sheet, 'hyperlink') === -1) return labels;
-    let rels: ReturnType<typeof parse_relationships> | null | undefined;
+    let rels: ReadonlyMap<string, OoxmlRelationship> | null | undefined;
     const relationship = (id: string): unknown[] | undefined => {
         try {
-            if (rels === undefined) {
-                const bytes = read_rels();
-                rels = bytes === null ? new Map() : parse_relationships(utf8_text(bytes));
-            }
+            rels ??= read_rels();
         } catch {
             rels = null;
         }
@@ -312,19 +305,38 @@ function link_labels(
     return labels;
 }
 
+/**
+ * Marks a digest of the current form. A receipt digest without it was
+ * recorded by the first form (#479), which saw neither a range-spelled
+ * one-cell link nor equal spellings of a row height or flag.
+ */
+export const ROW_DIGEST_PREFIX = '2:';
+
+export interface RowXmlDigestReader {
+    /** The digest a receipt records now, with {@link ROW_DIGEST_PREFIX}. Null: unreadable. */
+    readonly current: (xml: Uint8Array, source_row: number) => string | null;
+    /**
+     * The digest the first form recorded for the row as it is now, for a
+     * receipt that form wrote. `unverifiable` when the row carries a
+     * range-spelled one-cell link: that form never saw one, so it can't
+     * tell one Save appended into from one added after.
+     */
+    readonly first_form: (xml: Uint8Array, source_row: number) => string | null | 'unverifiable';
+}
+
 /** One reader per worksheet. Only a row using shared strings needs their part. */
 export function row_xml_digest_reader(
     sheet: Uint8Array,
     data: Span,
     wanted: ReadonlySet<number>,
     read_shared: () => Uint8Array | null,
-    read_rels: () => Uint8Array | null,
-): (xml: Uint8Array, source_row: number) => string | null {
+    read_rels: WorksheetRelationshipsReader,
+): RowXmlDigestReader {
     let labels: ReturnType<typeof link_labels>;
     try {
         labels = link_labels(sheet, read_rels);
     } catch {
-        return () => null;
+        return { current: () => null, first_form: () => null };
     }
     const worksheet = root_open_tag(sheet, data.start);
     const sheet_data = opening_tag_text(sheet, data);
@@ -339,24 +351,27 @@ export function row_xml_digest_reader(
             // Only rows whose cells need a missing item are unverifiable.
         }
     }
-    return (xml, source_row) => {
+    const read = (xml: Uint8Array, source_row: number, first_form: boolean): string | null | 'unverifiable' => {
         try {
             const tree = shallow_tree(xml, MAX_DEPTH + 1, { keep: (_, __, depth) => check_depth(depth) });
             if (!tree) return null;
             const row = read_element(xml, tree, scope, preserve);
             if (!is_spreadsheetml(row.ns) || row.name !== 'row') return null;
-            const attrs = row.attrs.filter(([ns, name, value]) => {
+            let attrs = row.attrs.filter(([ns, name, value]) => {
                 if (ns) return !(ns === AC_NS && name === 'dyDescent');
                 if (name === 'spans' || (name === 'outlineLevel' && value === '0')) return false;
                 return !(ROW_FLAGS.has(name) && (value === 'false' || value === '0'));
-            }).map(([ns, name, value]): Attribute => {
-                // Spellings the format reader takes as the same value, in
-                // the form the writer emits, so its receipts keep verifying.
-                if (ns) return [ns, name, value];
-                if (ROW_FLAGS.has(name) && value === 'true') return [ns, name, '1'];
-                if (name === 'ht') return [ns, name, plain_decimal(value)];
-                return [ns, name, value];
             });
+            if (!first_form) {
+                // Spellings the format reader takes as the same value, in
+                // the form the writer emits.
+                attrs = attrs.map(([ns, name, value]): Attribute => {
+                    if (ns) return [ns, name, value];
+                    if (ROW_FLAGS.has(name) && value === 'true') return [ns, name, '1'];
+                    if (name === 'ht') return [ns, name, height_spelling(value)];
+                    return [ns, name, value];
+                });
+            }
             const default_style = (attr(row, 's') ?? '0') === '0';
             const content = [];
             for (const child of row.content) {
@@ -365,13 +380,14 @@ export function row_xml_digest_reader(
             }
             const links = labels.get(source_row);
             if (!links) return digest([row.ns, attrs, content]);
+            if (first_form && links.some(({ singleton }) => !singleton)) return 'unverifiable';
+            if (links.some(({ key }) => key === undefined)) return null;
             const present = new Set<number>();
             for (const child of row.content) {
                 if (!is_element(child, row.ns, 'c')) continue;
                 const address = parse_link_ref(attr(child, 'r')?.toUpperCase() ?? '');
                 if (address?.firstRow === source_row) present.add(address.firstColumn);
             }
-            if (links.some(({ key }) => key === undefined)) return null;
             const displays = links.map(({ column, singleton, key }) =>
                 [column, ...key!.slice(0, 1), singleton, singleton && present.has(column), ...key!.slice(1)]);
             return digest([row.ns, attrs, content, displays]);
@@ -379,5 +395,12 @@ export function row_xml_digest_reader(
             // Keep Save available, but never authorize removal from a partial read.
             return null;
         }
+    };
+    return {
+        current: (xml, source_row) => {
+            const value = read(xml, source_row, false);
+            return value === null || value === 'unverifiable' ? null : ROW_DIGEST_PREFIX + value;
+        },
+        first_form: (xml, source_row) => read(xml, source_row, true),
     };
 }

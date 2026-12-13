@@ -1147,7 +1147,8 @@ function own_saved_appended_row(value: unknown): SavedAppendedRowSnapshot {
     const format = own_pending_row_format(value.format);
     const digest = value.rowXmlDigest;
     if (digest !== undefined && (format.kind !== 'xlsx'
-        || (digest !== null && (typeof digest !== 'string' || !/^[a-f0-9]{64}$/u.test(digest)))
+        // Bare: the first form (#479). `2:`: the current one (ROW_DIGEST_PREFIX).
+        || (digest !== null && (typeof digest !== 'string' || !/^(?:2:)?[a-f0-9]{64}$/u.test(digest)))
     )) pending_row_error('contain an invalid saved-row digest');
     if (value.valueKinds !== undefined && !(
         typeof value.valueKinds === 'string'

@@ -20,6 +20,7 @@ import {
     xlsx_number_read_back,
 } from './xlsx-cell-value';
 import { xlsx_saved_append_row_reader } from './xlsx-package';
+import { ROW_DIGEST_PREFIX } from './xlsx-row-digest';
 
 function content_digest(bytes: Uint8Array): string {
     return createHash('sha256').update(bytes).digest('hex');
@@ -300,6 +301,7 @@ function physical_row_reader(
     readonly format_at: (index: number) => PendingRowFormat;
     readonly note_rows: () => ReadonlySet<number>;
     readonly digest_at: (index: number) => string | null;
+    readonly first_form_digest_at: (index: number) => string | null | 'unverifiable';
     readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
 } {
     if (xlsx_bytes === undefined) {
@@ -308,6 +310,7 @@ function physical_row_reader(
             note_rows: () => NO_NOTE_ROWS,
             kinds_at: () => NO_KINDS,
             digest_at: () => null,
+            first_form_digest_at: () => null,
         };
     }
     const sheet = source.meta().sheets[sheet_index];
@@ -375,7 +378,7 @@ export function first_unremovable_saved_row(
     if (saved.length === 0) return undefined;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const { format_at, note_rows, kinds_at, digest_at } = physical_row_reader(
+    const { format_at, note_rows, kinds_at, digest_at, first_form_digest_at } = physical_row_reader(
         source,
         sheet_index,
         saved.map((entry) => entry.sourceRow),
@@ -393,7 +396,15 @@ export function first_unremovable_saved_row(
             // The XML owns values, types and runs. Projecting these again can
             // lose e.g. text under a different SpreadsheetML prefix. Links
             // and the definitions behind style indexes live outside the row.
-            if (digest === null || digest !== digest_at(index)) return { index, reason: 'changed' };
+            if (digest === null) return { index, reason: 'changed' };
+            if (digest.startsWith(ROW_DIGEST_PREFIX)) {
+                if (digest !== digest_at(index)) return { index, reason: 'changed' };
+            } else {
+                // Recorded by the first form, which compares the row as it did.
+                const first_form = first_form_digest_at(index);
+                if (first_form === 'unverifiable') return { index, reason: 'olderReceipt' };
+                if (digest !== first_form) return { index, reason: 'changed' };
+            }
             const valueKinds = stored_value_kinds(cells, kinds_at(index));
             if (row_dependencies({ cells, format, valueKinds }) !== row_dependencies(entry.savedRow)) {
                 return { index, reason: 'changed' };
