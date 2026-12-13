@@ -112,6 +112,59 @@ describe('fit_column_width', () => {
     it('normalizes a custom maximum below the minimum', () => {
         expect(fit_column_width([cell('wide')], fake_measure, 40, 16, 20)).toBe(40);
     });
+
+    describe('a line far wider than the column can be', () => {
+        // Canvas measureText shapes every character it is given: 2,000
+        // sampled rows of 30,000 characters took 274-735 ms per column in
+        // Electron's Chromium. Past the widest the column can be, the rest of
+        // a line cannot change its width.
+        function counting(measure: (c: MeasurableCell) => number = fake_measure) {
+            const measured: string[] = [];
+            return {
+                measured,
+                measure: (c: MeasurableCell) => {
+                    measured.push(c.text);
+                    return measure(c);
+                },
+            };
+        }
+        const longest = (texts: readonly string[]) => Math.max(...texts.map((text) => text.length));
+
+        it('measures only a start of each long line, and fits the column to its maximum', () => {
+            const { measured, measure } = counting();
+            const cells = Array.from({ length: 2000 }, () => cell('x'.repeat(30_000)));
+            expect(fit_column_width(cells, measure)).toBe(MAX_AUTO_FIT_COLUMN_WIDTH_PX);
+            expect(longest(measured)).toBeLessThanOrEqual(256);
+        });
+
+        it('measures only a start of a long rich run', () => {
+            const { measured, measure } = counting();
+            const rich: MeasurableCell = {
+                ...cell('a' + 'x'.repeat(30_000)),
+                runs: [{ text: 'a', style: { bold: true } }, { text: 'x'.repeat(30_000) }],
+            };
+            expect(fit_column_width([rich], measure)).toBe(MAX_AUTO_FIT_COLUMN_WIDTH_PX);
+            expect(longest(measured)).toBeLessThanOrEqual(256);
+        });
+
+        it('still measures all of a long line whose start is narrow', () => {
+            // Zero-width characters first: no start of it reaches the maximum.
+            const narrow = (c: MeasurableCell) => c.text.replace(/\u200b/g, '').length * 10;
+            const { measured, measure } = counting(narrow);
+            const text = '\u200b'.repeat(29_990) + 'abcdefghij';
+            expect(fit_column_width([cell(text)], measure)).toBe(100 + COLUMN_PADDING);
+            expect(measured.at(-1)).toBe(text);
+        });
+
+        it('never cuts a character in two when it measures a start', () => {
+            const { measured, measure } = counting();
+            // One leading 'a' puts a pair's first half at the 256th code unit.
+            fit_column_width([cell('a' + '\u{1F600}'.repeat(20_000))], measure);
+            const ends_in_high_surrogate = (text: string) => /[\ud800-\udbff]$/.test(text);
+            expect(longest(measured)).toBeLessThanOrEqual(257);
+            expect(measured.filter(ends_in_high_surrogate)).toEqual([]);
+        });
+    });
 });
 
 describe('fit_column_widths', () => {
