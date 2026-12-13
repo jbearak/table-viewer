@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { writeDta, writeParquet } from 'dta-parser-1.1';
 import { FileDtaDataSource } from '../data-source/file-dta-source';
 import { FileParquetDataSource } from '../data-source/file-parquet-source';
+import { SourceFileChangedError } from '../data-source/source-file';
 import { ViewerPanelCore } from '../panel-core';
 import { transform_schema_for_sheet, type HostMessage } from '../types';
 
@@ -102,6 +103,20 @@ describe.each(formats)('a $ext file changed on disk, asked for again from the ho
         };
         return { file, source, core, posted, changed, rows, histogram, sort, dispose };
     }
+
+    it('serves no window the source kept, to a caller that reads it directly', async () => {
+        const { file, source, dispose } = await setup();
+        try {
+            expect(source.read_columns(0, 20, 5, [0]).rows[0][0]?.raw).toBe('100020');
+            expect(source.read_rows(0, 0, 4).rows[0][0]?.raw).toBe('100000');
+            overwrite_in_place(file, write(200_000));
+            expect(() => source.read_columns(0, 20, 5, [0])).toThrow(SourceFileChangedError);
+            expect(() => source.read_rows(0, 0, 4)).toThrow(SourceFileChangedError);
+            expect(source.file_changed()).toBe(true);
+        } finally {
+            dispose();
+        }
+    });
 
     it('answers a kept row window unavailable, and asks for the reload, with no other read first', async () => {
         const { file, core, changed, rows, dispose } = await setup();

@@ -525,13 +525,24 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
     }
 
     protected open_reader(): R {
+        const reader = this.held_reader();
+        // Every read starts here, including one a kept window or block would
+        // answer, which no read's own check would catch: the file is looked
+        // at now (one fstat), and a source whose file changed answers nothing
+        // from then on.
+        if (this.file_changed()) throw new SourceFileChangedError(this.naming.format);
+        return reader;
+    }
+
+    /**
+     * The reader, for a read `open_reader` already started (it runs per
+     * column of a read), or for a check that compares the file itself:
+     * checks only the latch.
+     */
+    protected held_reader(): R {
         if (this.reader_handle === undefined) {
             throw new Error(`${this.naming.format} source is closed`);
         }
-        // Every read starts here, including one a kept window or block would
-        // answer: a source whose file changed answers nothing from then on.
-        // The latch only (this runs per column of a read): callers that may
-        // answer without reading check the file itself (`file_changed`).
         if (this.file_change_found()) throw new SourceFileChangedError(this.naming.format);
         return this.reader_handle;
     }
@@ -558,7 +569,7 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
 
     protected labels_of(column: number): ValueLabels | undefined {
         const name = this.variables[column].valueLabels;
-        return name ? this.open_reader().valueLabels(name) : undefined;
+        return name ? this.held_reader().valueLabels(name) : undefined;
     }
 
     /** Rows read between yields by `read_raw_columns_indexed_async`. */
@@ -861,9 +872,9 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
             throw this.abort_error();
         }
         if (is_cancelled()) throw this.abort_error();
-        // A read in flight when another one found the file changed publishes
-        // nothing: what it read before may be the old file, and what it reads
-        // next would not be.
+        // A read in flight when the file changed, found by another read or
+        // by this check (one fstat), publishes nothing: what it read before
+        // may be the old file, and what it reads next would not be.
         if (this.file_changed()) throw new SourceFileChangedError(this.naming.format);
     }
 

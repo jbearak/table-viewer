@@ -95,11 +95,18 @@ export class SourceFile {
      * Whether the file changed, looking at it now (one fstat), latched as
      * `assert_unchanged` latches. For an answer that reads nothing (a kept
      * window, histogram or analysis), which no read's own check would catch.
-     * A closed descriptor reports only the latch.
+     * A closed descriptor reports only the latch. A file that cannot be
+     * looked at (its volume gone) counts as changed: it is loaded again.
      */
     check_changed(): boolean {
         if (this._changed || this.fd === null) return this._changed;
-        if (!same_revision(this.opened, fs.fstatSync(this.fd))) this._changed = true;
+        let current: fs.Stats | undefined;
+        try {
+            current = fs.fstatSync(this.fd);
+        } catch {
+            current = undefined;
+        }
+        if (current === undefined || !same_revision(this.opened, current)) this._changed = true;
         return this._changed;
     }
 
