@@ -30,6 +30,7 @@ import * as vscode_mock from './mocks/vscode';
 import { fake_viewer_host } from './mocks/host-ports';
 import { sheet_cells } from './pending-edits-helper';
 import { saved_row_snapshot_fingerprint } from '../saved-append-row';
+import { ROW_DIGEST_PREFIX } from '../xlsx-row-digest';
 import { create_pending_row_store } from '../webview/pending-row-store';
 import { pending_change_notices } from '../webview/pending-change-notices';
 import { tail_removals_after_cancellation } from '../webview/pending-row-history';
@@ -8343,6 +8344,33 @@ describe('xlsx edit sessions', () => {
         return { panel, assignment, removal, validate, sheet_part };
     }
 
+    describe('a saved appended row under a row of custom height', () => {
+        beforeEach(() => {
+            const zip = ZipPackage.open(bytes);
+            const part = '/xl/worksheets/sheet1.xml';
+            zip.replace(part, Buffer.from(Buffer.from(zip.read(part)!).toString('utf8')
+                .replace('<row r="3"', '<row r="3" ht="18" customHeight="1"'), 'utf8'));
+            bytes = zip.write();
+        });
+
+        it.each([
+            ['the height respelled', 'r="4" ht="18"', 'r="4" ht="18.0"'],
+            ['the custom-height flag respelled', 'customHeight="1"', 'customHeight="true"'],
+        ] as const)('still validates Undo with %s', async (_change, original, replacement) => {
+            const { validate } = await rewrite_saved_row('CO2', 0, original, replacement);
+            expect(await validate('respelled')).toMatchObject({ valid: true });
+        });
+
+        it('refuses Undo after another program changes the height', async () => {
+            const { assignment, validate } = await rewrite_saved_row('CO2', 0, 'r="4" ht="18"', 'r="4" ht="19"');
+            expect(await validate('taller')).toMatchObject({
+                valid: false,
+                reason: 'changed',
+                tailRemovalId: assignment.pendingRowId,
+            });
+        });
+    });
+
     it('still validates Undo after a prefix-only rewrite of an inline string', async () => {
         const { validate } = await rewrite_saved_row(
             'CO2', 0, '<t xml:space="preserve">CO2</t>',
@@ -8360,6 +8388,12 @@ describe('xlsx edit sessions', () => {
         ['array formula', '=SUM(B2:B3*C2:C3)', 0, '<f>SUM(', '<f t="array" ref="A4">SUM('],
         ['date serial', '2023-06-01T00:00:00.000Z', 3, '<v>45078</v>', '<v>45078.00000001</v>'],
         ['hidden row', 'CO2', 0, '<row r="4"', '<row r="4" hidden="1"'],
+        // A one-cell rectangle is not a cell link to the reader, but Save
+        // drops it with the row all the same.
+        ['one-cell range link', 'CO2', 0, '</sheetData>',
+            '</sheetData><hyperlinks><hyperlink ref="A4:A4" location="People!A1"/></hyperlinks>'],
+        ['one-cell range link with a tooltip', 'CO2', 0, '</sheetData>',
+            '</sheetData><hyperlinks><hyperlink ref="A4:A4" location="People!A1" tooltip="New target"/></hyperlinks>'],
     ] as const)('keeps a saved appended row changed by another program (%s)', async (
         _change, value, column, original, replacement,
     ) => {
@@ -8562,6 +8596,91 @@ describe('xlsx edit sessions', () => {
             rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
         });
         expect(long.unchanged).toBe(true);
+    });
+
+    it('checks a saved row by a receipt #479 recorded, and keeps it when that receipt cannot tell', async () => {
+        // #479's receipts hold a bare digest of the row as it compared it.
+        // Such a receipt never saw a range-spelled one-cell link: a Save
+        // that appended into one and a link added after leave the same bytes.
+        const people = { sheetName: 'People', worksheetId: worksheet_identity_key('1', 'People') };
+        const remove_with_first_form_receipt = async (prefix: string, rewrite?: (xml: string) => string) => {
+            const saving = await open_ready_xlsx(file_path, versioned_state_store({}));
+            const assignment = await save_appended_row(saving, prefix, 'CO2');
+            controller_of(saving).dispose();
+            await controller_of(saving).drain();
+            const digest = assignment.savedRow!.rowXmlDigest!;
+            expect(digest.startsWith(ROW_DIGEST_PREFIX)).toBe(true);
+            // This row has no height, flag or link either form reads apart,
+            // so #479 recorded the same hash without the mark.
+            const savedRow = { ...assignment.savedRow!, rowXmlDigest: digest.slice(ROW_DIGEST_PREFIX.length) };
+            const removal = {
+                appendHistoryId: assignment.pendingRowId,
+                sourceRow: assignment.sourceRow,
+                savedFingerprint: saved_row_snapshot_fingerprint(savedRow),
+                savedRow,
+            };
+            if (rewrite !== undefined) {
+                const zip = ZipPackage.open(bytes);
+                const xml = Buffer.from(zip.read('/xl/worksheets/sheet1.xml')!).toString('utf8');
+                zip.replace('/xl/worksheets/sheet1.xml', Buffer.from(rewrite(xml), 'utf8'));
+                bytes = zip.write();
+            }
+            const panel = await open_ready_xlsx(file_path, versioned_state_store({
+                pendingEdits: [{
+                    ...people, cells: {}, formatTemplates: [], appendedRows: [], tailRemovals: [removal],
+                }],
+            }));
+            const before = new Uint8Array(bytes);
+            const session = await request_edit_session_when_available(panel, `${prefix}-remove-edit`);
+            await panel.__receive({
+                type: 'saveCsv',
+                operation: workbook_request(session, `${prefix}-remove`, save_worksheet({
+                    edits: {},
+                    dirtyEdits: {},
+                    structuralChanges: {
+                        formatTemplates: [], appendedRows: [], tailRemovals: [removal], conflicts: [],
+                    },
+                })),
+            });
+            await wait_for_observable(() => save_results(panel).some(
+                (result) => result.lifecycle?.operation?.saveRequestId === `${prefix}-remove`
+                    || (result.lifecycle as { correlation?: { saveRequestId?: string } }).correlation
+                        ?.saveRequestId === `${prefix}-remove`,
+            ));
+            const result = save_results(panel).at(-1)!;
+            controller_of(panel).dispose();
+            await controller_of(panel).drain();
+            return { result, unchanged: Buffer.from(bytes).equals(before) };
+        };
+
+        const untouched = await remove_with_first_form_receipt('first-form');
+        expect(untouched.result).toMatchObject({ success: true });
+        expect(untouched.unchanged).toBe(false);
+
+        const linked = await remove_with_first_form_receipt('first-form-linked', (xml) => xml.replace(
+            '</sheetData>',
+            '</sheetData><hyperlinks><hyperlink ref="A4:A4" location="People!A1"/></hyperlinks>',
+        ));
+        expect(linked.result).toMatchObject({
+            success: false,
+            rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
+        });
+        expect(linked.unchanged).toBe(true);
+    });
+
+    it('refuses to remove a saved row with a range link when the worksheet relationships do not parse', async () => {
+        const { panel, validate } = await rewrite_saved_row(
+            'CO2', 0, '</sheetData>',
+            '</sheetData><hyperlinks><hyperlink ref="A4:A4" r:id="rId9"/></hyperlinks>',
+        );
+        // The receipt saw no link; and now nothing can say where this one goes.
+        const zip = ZipPackage.open(bytes);
+        zip.add('/xl/worksheets/_rels/sheet1.xml.rels', Buffer.from('<broken/>'));
+        const before_change = latest_snapshot(panel).sourceGeneration;
+        bytes = zip.write();
+        await vscode_mock.__getActiveWatchers()[0].__fireChange();
+        await wait_for_observable(() => latest_snapshot(panel).sourceGeneration !== before_change);
+        expect(await validate('broken-rels')).toMatchObject({ valid: false });
     });
 
     it('keeps saved-row authority while its worksheet is temporarily absent', async () => {

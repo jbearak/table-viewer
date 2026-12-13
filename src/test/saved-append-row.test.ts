@@ -366,7 +366,7 @@ describe('saved appended rows', () => {
             const reader = physical_row_receipt_reader(source, 0, [2], bytes);
             const stringify = vi.spyOn(JSON, 'stringify');
             try {
-                expect(reader.digest_at(0)).toMatch(/^[a-f0-9]{64}$/u);
+                expect(reader.digest_at(0)).toMatch(/^2:[a-f0-9]{64}$/u);
                 // Repeating all matching prefixes in every field makes this
                 // row over half a million characters long during hashing.
                 const sizes = stringify.mock.results.map((result) => result.value?.length ?? 0);
@@ -444,7 +444,7 @@ describe('saved appended rows', () => {
                     ' ht="20" customHeight="1" s="1" customFormat="1" thickTop="1" thickBot="1" ph="1"');
                 const source = await build_source_from_buffer(bytes, 'book.xlsx');
                 const savedRow = snapshot_of(source, 2, bytes);
-                expect(savedRow.rowXmlDigest, cells).toMatch(/^[a-f0-9]{64}$/u);
+                expect(savedRow.rowXmlDigest, cells).toMatch(/^2:[a-f0-9]{64}$/u);
                 expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, bytes), cells).toBe(true);
             }
         });
@@ -698,7 +698,7 @@ describe('saved appended rows', () => {
             const savedRow = snapshot_of(source, 2, basic);
             const stored = own_saved_appended_row_snapshot(JSON.parse(JSON.stringify(savedRow)));
             expect(stored.valueKinds).toBe('tnbn');
-            expect(stored.rowXmlDigest).toMatch(/^[a-f0-9]{64}$/u);
+            expect(stored.rowXmlDigest).toMatch(/^2:[a-f0-9]{64}$/u);
             expect(saved_row_snapshot_fingerprint(stored)).toBe(saved_row_snapshot_fingerprint(savedRow));
             // A receipt whose kinds were stripped no longer matches its fingerprint.
             const { valueKinds: _, ...stripped } = savedRow;
