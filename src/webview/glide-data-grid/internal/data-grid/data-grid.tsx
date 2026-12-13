@@ -115,7 +115,7 @@ export interface DataGridProps {
 
     readonly eventTargetRef: React.MutableRefObject<HTMLDivElement | null> | undefined;
 
-    readonly getCellContent: (cell: Item, forceStrict?: boolean) => InnerGridCell;
+    readonly getCellContent: (cell: Item, forceStrict?: boolean, mergePaint?: boolean) => InnerGridCell;
     /**
      * Provides additional details about groups to extend group functionality.
      * @group Data

@@ -933,6 +933,7 @@ export class CompareDataSource implements DataSource {
         sheet_index: number,
         rows: readonly number[],
         is_cancelled: () => boolean = () => false,
+        drain_on_cancel = false,
     ): Promise<CompareDiffWindow | undefined> {
         if (this.closed || is_cancelled()) throw compare_abort_error();
         if (this.deleted_original_index(sheet_index) !== undefined) {
@@ -1029,6 +1030,9 @@ export class CompareDataSource implements DataSource {
             return window;
         } finally {
             operation.waiters.delete(waiter);
+            // An overflow merge request owns a scarce slot until both source
+            // reads finish, even if cancellation settled its waiter first.
+            if (drain_on_cancel) await operation.promise!.catch(() => {});
         }
     }
 

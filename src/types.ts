@@ -3915,6 +3915,7 @@ export type HostMessage =
     | { type: 'workbookSnapshot'; snapshot: WorkbookSnapshot }
     // `withheld`: the one row is a blank stand-in for a row of a Parquet or
     // .dta sheet too heavy to post (MAX_ROW_TEXT_BYTES); Find and Copy say so.
+    | { type: 'mergeAnchorComplete'; requestId: string }
     | { type: 'rowData'; sheetIndex: number; startRow: number; rows: (RenderedCell | null)[][]; sourceRows: number[]; withheld?: true; requestId: string; generation: number }
     // Sent instead of (or ahead of) `rowData` for a sheet the host pages by
     // measured text (SheetMeta.pagedByMeasuredText): rows of this sheet weigh at
@@ -4228,7 +4229,7 @@ export type WebviewMessage =
      *  and a stale or duplicate ending cannot clear a newer resolve. */
     | { type: 'resolveLfsObject'; requestId: string }
     | { type: 'snapshotApplied'; identity: WorkbookSnapshotIdentity; disposition: SnapshotDisposition }
-    | { type: 'requestRows'; sheetIndex: number; startRow: number; count: number; requestId: string; generation: number }
+    | { type: 'requestRows'; mergeAnchor?: true; sheetIndex: number; startRow: number; count: number; requestId: string; generation: number }
     | {
         type: 'requestSourceDisplayRows';
         requestId: string;

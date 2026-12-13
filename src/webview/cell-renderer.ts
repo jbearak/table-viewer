@@ -597,3 +597,31 @@ export function build_grid_cell(
     }
     return text_cell(c ?? EMPTY_CELL, show_formatting, effective_overlay, font_size_px, soft_wrap);
 }
+
+/** A visible merge whose heavy page was evicted. Never cache rich layouts
+ * against the retained sample or let a long diff expand into thousands of
+ * wrapped lines per column. The full page keeps its normal renderer. */
+export function build_merge_anchor_cell(
+    cell: RenderedCell | null,
+    formatting: boolean,
+    overlay: CellEditOverlay | undefined,
+    font_size: number,
+    colors: DiffColors,
+): GridCell {
+    const paint = { ...overlay, editable: false, refused: true };
+    const display = displayed_text(cell, formatting, paint);
+    const base = paint.diff_base;
+    const runs = paint.dirty_rich?.runs ?? cell?.richText?.runs;
+    if (display.length + (base?.length ?? 0) + (runs?.length ?? 0) > 256) {
+        const text = base === undefined ? display : base + DIFF_ARROW + display;
+        return {
+            kind: GridCellKind.Text,
+            data: display,
+            displayData: text.replace(/\r\n?|\n/g, ' '),
+            allowOverlay: false,
+            readonly: true,
+            ...(paint.bg ? { themeOverride: { bgCell: paint.bg } } : {}),
+        };
+    }
+    return build_grid_cell(0, [{ ...(cell ?? EMPTY_CELL) }], formatting, paint, font_size, true, false, colors);
+}

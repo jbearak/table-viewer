@@ -160,6 +160,7 @@ import { move_active_cell } from './selection';
 import { MergeIndex } from './merge-index';
 import {
     build_grid_cell,
+    build_merge_anchor_cell,
     cell_allows_wrapping,
     displayed_text,
     formula_result_matches_persisted,
@@ -2429,6 +2430,7 @@ export function GridShell({
 
     const {
         ensure_row_intervals,
+        get_merge_anchor,
         ensure_rows_loaded,
         repage_count,
         row_bytes,
@@ -9502,7 +9504,7 @@ export function GridShell({
     );
 
     const get_cell_content = useCallback(
-        (cell: Item): GridCell => {
+        (cell: Item, merge_paint = false): GridCell => {
             const [display_column, row] = cell;
             const source_column = source_column_for_display(display_column);
             if (source_column === undefined) {
@@ -9646,10 +9648,15 @@ export function GridShell({
             const source_display_row = projected_row?.kind === 'source'
                 ? projected_row.sourceDisplayRow
                 : row;
-            const source_row = projected_row?.kind === 'source'
+            const loaded_row = get_row(source_display_row);
+            // Glide also calls this reader for clipboard and editing. Only
+            // the merge draw loop may see an evicted anchor's paint sample.
+            const anchor = merge_paint && !loaded_row
+                ? get_merge_anchor(source_display_row, source_column) : undefined;
+            const source_row = anchor?.source_row ?? (projected_row?.kind === 'source'
                 ? projected_row.identity?.sourceRow
                     ?? get_source_row(source_display_row)
-                : get_source_row(source_display_row);
+                : get_source_row(source_display_row));
             const key = source_row === undefined
                 ? undefined
                 : cell_key(source_row, source_column);
@@ -9676,8 +9683,7 @@ export function GridShell({
             const layout_moved = !layout_removal && (column_state === 'moved' || (
                 projected_row?.kind === 'source'
                 && pending_projection.row_state(row) === 'moved'));
-            const loaded_row = get_row(source_display_row);
-            const loaded_cell = loaded_row?.[source_column];
+            const loaded_cell = anchor ? anchor.cell : loaded_row?.[source_column];
             // A formula that cannot render for the current layouts cannot be
             // edited; it shows `??` with the reason instead.
             const formula_unrenderable = source_row !== undefined
@@ -9686,7 +9692,7 @@ export function GridShell({
             // pending row layout knows its source row without its cells, as the
             // natural order does not. A row merely not loaded yet stays as it was.
             const row_withheld = source_row !== undefined && is_row_withheld(source_display_row);
-            const editable = cells_accept_edits && source_row !== undefined && !row_withheld
+            const editable = !anchor && cells_accept_edits && source_row !== undefined && !row_withheld
                 && !pending_removal && !layout_removal && !formula_unrenderable;
             const value_overlay = source_row === undefined || key === undefined
                 ? undefined
@@ -9749,10 +9755,11 @@ export function GridShell({
             // row itself (see CompareDataSource.read_rows), struck through by
             // the `compare_deleted` overlay flag.
             const compare_status = git_compare
-                ? get_compare_status(source_display_row)
+                ? anchor?.status ?? get_compare_status(source_display_row)
                 : undefined;
             const compare_base = git_compare
-                ? get_compare_base(source_display_row, source_column, show_formatting)
+                ? (show_formatting ? anchor?.base?.formatted : anchor?.base?.raw)
+                    ?? get_compare_base(source_display_row, source_column, show_formatting)
                 : undefined;
             const compare_bg = compare_status !== undefined
                 ? compare_row_bgs[compare_status]
@@ -9805,6 +9812,9 @@ export function GridShell({
                         : highlight_bg ?? compare_bg
                             ?? (layout_moved ? compare_row_bgs.moved : undefined)),
                 };
+            }
+            if (anchor) {
+                return build_merge_anchor_cell(anchor.cell, show_formatting, overlay, font_size_px, diff_colors);
             }
             const grid_cell = build_grid_cell(
                 source_column,
@@ -9868,6 +9878,7 @@ export function GridShell({
             cell_hyperlink,
             moved_links,
             get_row,
+            get_merge_anchor,
             is_row_withheld,
             show_formatting,
             version,
@@ -13340,27 +13351,30 @@ export function GridShell({
             // anchor row, and only for merges actually on screen horizontally,
             // so a scroll event costs one pass over the (capped) merge list.
             // Each anchor row with the merged area on screen it paints.
-            let anchor_rows: Map<number, number> | undefined;
+            const anchor_rows = new Map<number, { area: number; columns: number[] }>();
             for (const m of vertical_merged_ranges) {
                 if (m.y >= start || m.y + m.height <= start) continue;
                 if (m.x >= range.x + range.width || m.x + m.width <= range.x) continue;
                 const area = (Math.min(m.y + m.height - 1, end) - start + 1)
                     * (Math.min(m.x + m.width, range.x + range.width) - Math.max(m.x, range.x));
-                anchor_rows ??= new Map();
-                anchor_rows.set(m.y, (anchor_rows.get(m.y) ?? 0) + area);
+                const entry = anchor_rows.get(m.y) ?? { area: 0, columns: [] };
+                entry.area += area;
+                entry.columns.push(m.x);
+                anchor_rows.set(m.y, entry);
             }
             // Anchors in the loader's row space, with the merged area each paints.
-            const anchors: { start: number; end: number; area: number }[] = [];
-            for (const [row, area] of anchor_rows ?? []) {
+            const anchors: { start: number; end: number; area: number; columns: number[] }[] = [];
+            for (const [row, { area, columns }] of anchor_rows) {
                 const projected = pending_projection.row_at(row);
                 if (projected?.kind === 'source') {
-                    anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow, area });
+                    anchors.push({ start: projected.sourceDisplayRow, end: projected.sourceDisplayRow, area, columns });
                 }
             }
             // Where row weight shrank the pages, each page an anchor needs
             // beyond the view's own holds heavy rows resident: keep the pages of
             // the largest merged areas only. Anchors on the view's pages, or
             // sharing a kept page, cost nothing more. Ordinary sheets keep every anchor.
+            const overflow: { row: number; column: number }[] = [];
             let kept = anchors;
             if (heavy_rows && anchors.length > MAX_HEAVY_VIEW_ANCHORS) {
                 const page_size = Math.max(1, get_page_size());
@@ -13381,12 +13395,17 @@ export function GridShell({
                     .map(([page]) => page));
                 kept = anchors.filter((anchor) => {
                     const page = page_of(anchor.start);
-                    return view_pages.has(page) || kept_pages.has(page);
+                    if (view_pages.has(page) || kept_pages.has(page)) return true;
+                    for (const column of anchor.columns) overflow.push({ row: anchor.start, column });
+                    return false;
                 });
+                overflow.sort((a, b) => page_areas.get(page_of(b.row))! - page_areas.get(page_of(a.row))!);
             }
             // The view's own rows first: the loader requests in this order.
             if (visible.length > 0 || kept.length > 0) {
-                ensure_row_intervals([...visible, ...kept.map(({ start, end }) => ({ start, end }))]);
+                const intervals = [...visible, ...kept.map(({ start, end }) => ({ start, end }))];
+                if (overflow.length) ensure_row_intervals(intervals, overflow);
+                else ensure_row_intervals(intervals);
             }
         },
         [ensure_row_intervals, get_page_size, heavy_rows, pending_projection, vertical_merged_ranges],

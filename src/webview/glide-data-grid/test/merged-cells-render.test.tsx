@@ -85,9 +85,14 @@ describe("mergedRanges rendering", () => {
 
     test("renders a merge whose anchor is above the viewport", () => {
         vi.useFakeTimers();
+        const paints: Item[] = [];
         render(
             <DataEditor
                 {...basicProps}
+                getCellContent={(cell, mergePaint) => {
+                    if (mergePaint) paints.push(cell);
+                    return getCellContent(cell);
+                }}
                 // 40-row-tall merge; scrolling into its middle leaves the
                 // anchor far above the visible region.
                 mergedRanges={[{ x: 0, y: 0, width: 2, height: 40 }]}
@@ -107,6 +112,8 @@ describe("mergedRanges rendering", () => {
         }
 
         expect(document.body.contains(canvas)).toBe(true);
+        expect(paints.length).toBeGreaterThan(0);
+        expect(paints.every(([col, row]) => col === 0 && row === 0)).toBe(true);
     });
 
     // Fork test: a tall merge's rectangle is the same whether its rows'

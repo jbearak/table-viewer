@@ -167,6 +167,32 @@ describe('compare mode controller', () => {
         expect(posted(panel, 'rowData').length).toBeGreaterThan(0);
     });
 
+    it('completes a merge request after its compare sidecar, including stale and empty requests', async () => {
+        const { panel } = open_compare_controller();
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(posted(panel, 'workbookSnapshot')).toHaveLength(1));
+        const { generation } = posted(panel, 'workbookSnapshot')[0].snapshot as { generation: number };
+        const request = {
+            type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1,
+            requestId: 'anchor', mergeAnchor: true, generation,
+        } as const;
+        const gate = deferred<Awaited<ReturnType<CompareDataSource['diff_rows']>>>();
+        const compare = vi.spyOn(CompareDataSource.prototype, 'diff_rows').mockReturnValueOnce(gate.promise);
+        const pending = panel.__receive(request);
+        await vi.waitFor(() => expect(compare).toHaveBeenCalled());
+        expect(posted(panel, 'mergeAnchorComplete')).toHaveLength(0);
+        gate.resolve({ startRow: 0, rowStatus: ['same'], changedCells: [] });
+        await pending;
+        expect((panel.__messages as Posted[]).filter(msg => msg.requestId === request.requestId)
+            .map(msg => msg.type)).toEqual(['rowData', 'compareDiff', 'mergeAnchorComplete']);
+        await panel.__receive({ ...request, generation: generation - 1, requestId: 'old' });
+        await panel.__receive({ ...request, startRow: 500, requestId: 'empty' });
+        compare.mockRejectedValueOnce(abort_error());
+        await panel.__receive({ ...request, requestId: 'failed' });
+        expect(posted(panel, 'mergeAnchorComplete').map(msg => msg.requestId))
+            .toEqual(['anchor', 'old', 'empty', 'failed']);
+    });
+
     it('settles the row request while its compare sidecar is still pending', async () => {
         const { controller, panel } = open_compare_controller();
         await panel.__receive({ type: 'ready' });
@@ -214,6 +240,7 @@ describe('compare mode controller', () => {
         );
         expect(row_data_index).toBeGreaterThanOrEqual(0);
         expect(diff_index).toBeGreaterThan(row_data_index);
+        expect(posted(panel, 'mergeAnchorComplete')).toHaveLength(0);
     });
 
     it('contains unexpected failures after visible-page comparison completes', async () => {

@@ -1211,6 +1211,28 @@ describe('CompareDataSource', () => {
         });
     });
 
+    it('holds a merge anchor slot until both cancelled source reads drain', async () => {
+        const left = deferred<RawColumnWindow>();
+        const right = deferred<RawColumnWindow>();
+        const original = new AsyncRawSource([[cell('a')]], () => left.promise);
+        const modified = new AsyncRawSource([[cell('b')]], () => right.promise);
+        const source = new CompareDataSource(modified, original);
+        let cancelled = false;
+        let drained = false;
+        const anchor = source.diff_rows(0, [0], () => cancelled, true)
+            .finally(() => { drained = true; });
+        const rejection = expect(anchor).rejects.toMatchObject({ name: 'AbortError' });
+        const ordinary = source.diff_rows(0, [0], () => cancelled);
+        await vi.waitFor(() => expect(modified.rawReads).toHaveLength(1));
+        cancelled = true;
+        expect(original.rawReads[0].isCancelled()).toBe(true);
+        left.reject(abort_error());
+        await expect(ordinary).rejects.toMatchObject({ name: 'AbortError' });
+        expect(drained).toBe(false);
+        right.reject(abort_error());
+        await rejection;
+    });
+
     it('does not attach a fresh waiter to work already committed to cancellation', async () => {
         const original_gates = [deferred<RawColumnWindow>(), deferred<RawColumnWindow>()];
         const modified_gates = [deferred<RawColumnWindow>(), deferred<RawColumnWindow>()];

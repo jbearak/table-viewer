@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef } from 'react';
 import type { RenderedCell } from '../data-source/interface';
 import type { HostMessage } from '../types';
+import { AnchorRequests } from './merge-anchor-cache';
 import { host_bridge } from './host-bridge';
 import {
     RowLoader,
@@ -12,10 +13,18 @@ import {
 
 export { RowLoader };
 
+// One receiver can mount many grids. A completion belongs to the posted
+// request even if its sheet has since unmounted or changed generation.
+const anchor_requests = new AnchorRequests();
+window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
+    if (event.data?.type === 'mergeAnchorComplete') anchor_requests.complete(event.data.requestId);
+});
+
 export interface UseRowLoader {
     ensure_rows(start_row: number, end_row: number): void;
     /** The visible range as several source-display intervals; see RowLoader. */
-    ensure_row_intervals(intervals: readonly { readonly start: number; readonly end: number }[]): void;
+    ensure_row_intervals: RowLoader['ensure_row_intervals'];
+    get_merge_anchor: RowLoader['get_merge_anchor'];
     /**
      * Load every page covering the range. Resolves `true` once all are resident,
      * or `false` if the cache is cleared mid-load (sheet switch/reload) so the
@@ -106,9 +115,11 @@ export function use_row_loader(
     const [version, bump] = useReducer((n: number) => n + 1, 0);
     const ref = useRef<RowLoader | null>(null);
     if (ref.current === null) {
-        ref.current = new RowLoader((m) => host_bridge.postMessage(m), bump);
+        ref.current = new RowLoader((m) => host_bridge.postMessage(m), bump,
+            undefined, undefined, undefined, anchor_requests);
     }
     const loader = ref.current;
+    useLayoutEffect(() => loader.subscribe_anchor_requests(), [loader]);
 
     // A layout effect, ahead of the caller's: a grid that mounts with a request
     // waiting for it (a Go to cell on another sheet) asks for rows in its own
@@ -155,9 +166,10 @@ export function use_row_loader(
     useEffect(() => () => loader.clear(), [loader]);
 
     const ensure_rows = useCallback((s: number, en: number) => loader.ensure_rows(s, en), [loader]);
-    const ensure_row_intervals = useCallback(
-        (intervals: readonly { readonly start: number; readonly end: number }[]) =>
-            loader.ensure_row_intervals(intervals),
+    const get_merge_anchor = useCallback((row: number, column: number) =>
+        loader.get_merge_anchor(row, column), [loader]);
+    const ensure_row_intervals = useCallback<RowLoader['ensure_row_intervals']>(
+        (intervals, anchors) => loader.ensure_row_intervals(intervals, anchors),
         [loader],
     );
     const ensure_rows_loaded = useCallback(
@@ -211,6 +223,7 @@ export function use_row_loader(
     return {
         ensure_rows,
         ensure_row_intervals,
+        get_merge_anchor,
         ensure_rows_loaded,
         repage_count,
         get_row_bytes,

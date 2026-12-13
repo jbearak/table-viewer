@@ -597,7 +597,7 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * @param cell The location of the cell being requested.
      * @returns A valid GridCell to be rendered by the Grid.
      */
-    readonly getCellContent: (cell: Item) => GridCell;
+    readonly getCellContent: (cell: Item, mergePaint?: boolean) => GridCell;
     /**
      * Determines if row selection requires a modifier key to enable multi-selection or not. In auto mode it adapts to
      * touch or mouse environments automatically, in multi-mode it always acts as if the multi key (Ctrl) is pressed.
@@ -1504,7 +1504,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         mangledColsRef.current = mangledCols;
     }, [mangledCols]);
     const getMangledCellContent = React.useCallback(
-        ([col, row]: Item, forceStrict: boolean = false): InnerGridCell => {
+        ([col, row]: Item, forceStrict: boolean = false, mergePaint = false): InnerGridCell => {
             const isTrailing = showTrailingBlankRow && row === mangledRows - 1;
             const isRowMarkerCol = col === 0 && hasRowMarkers;
             if (isRowMarkerCol) {
@@ -1576,7 +1576,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                         return loadingCell;
                     }
                 }
-                let result = getCellContent([outerCol, row]);
+                let result = mergePaint ? getCellContent([outerCol, row], true) : getCellContent([outerCol, row]);
                 if (rowMarkerOffset !== 0 && result.span !== undefined) {
                     result = {
                         ...result, // FIXME: Mutate

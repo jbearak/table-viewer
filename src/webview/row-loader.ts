@@ -1,3 +1,4 @@
+import { AnchorRequests, MergeAnchorCache, type MergeAnchor } from './merge-anchor-cache';
 import type { RenderedCell } from '../data-source/interface';
 import type { HostMessage, WebviewMessage } from '../types';
 import type { CompareRowStatus } from '../diff-compare/compare-source';
@@ -121,6 +122,7 @@ export class RowLoader {
      * (see {@link unindex_page}).
      */
     private readonly source_to_page = new Map<number, { start: number; offset: number }>();
+    private readonly anchors = new MergeAnchorCache();
     private readonly pending = new Map<number, string>();
     private readonly loader_id = ++next_loader_id;
     private _generation = 1;
@@ -178,6 +180,7 @@ export class RowLoader {
         private readonly max_pages = 50,
         private readonly max_cached_cells = DEFAULT_MAX_CACHED_CELLS,
         private readonly max_cached_source_bytes = DEFAULT_MAX_CACHED_SOURCE_BYTES,
+        private readonly anchor_requests = new AnchorRequests(),
     ) {}
 
     get generation(): number {
@@ -257,6 +260,7 @@ export class RowLoader {
             !same_rows
             || next_page_size !== this.page_size
             || next_meta_row_bytes !== this.meta_row_bytes;
+        const resized = this.row_count !== row_count;
         this.sheet_index = sheet_index;
         this.row_count = row_count;
         this._generation = generation;
@@ -267,9 +271,11 @@ export class RowLoader {
         this.page_size = next_page_size;
         if (source_changed) {
             this.clear();
+        } else if (resized) {
+            this.anchors.reset(this.page_size, this.row_count);
         }
-        if (source_changed && this.viewport_set && enabled) {
-            this.ensure_row_intervals(this.viewport);
+        if ((source_changed || resized) && this.viewport_set && enabled) {
+            this.pump_requests();
         }
     }
 
@@ -283,11 +289,36 @@ export class RowLoader {
      * form several intervals: only their pages are requested and protected,
      * not the rows between them.
      */
-    ensure_row_intervals(intervals: readonly { readonly start: number; readonly end: number }[]): void {
+    ensure_row_intervals(
+        intervals: readonly { readonly start: number; readonly end: number }[],
+        anchors: readonly MergeAnchor[] = [],
+    ): void {
+        this.anchors.set_view(anchors, this.page_size, this.row_count);
         this.viewport = intervals.map(({ start, end }) => ({ start, end }));
         this.viewport_set = true;
         if (!this.enabled || this.row_count <= 0) return;
         this.pump_requests();
+    }
+
+    subscribe_anchor_requests(): () => void {
+        return this.anchor_requests.subscribe(id => {
+            // A failed row post still completes. Retire its pending claim so
+            // a normal waiter can fetch it, without looping on the same view.
+            for (const [start, pending] of this.pending) {
+                if (pending !== id) continue;
+                this.pending.delete(start);
+                this.anchors.abandon(start);
+                break;
+            }
+            this.pump_requests();
+        });
+    }
+
+    get_merge_anchor(row: number, column: number) {
+        const sample = this.anchors.get(row, column, this.page_size);
+        if (!sample) return undefined;
+        const patch = this.saved_cells?.get(sample.source_row)?.get(column);
+        return patch ? { ...sample, cell: patch(sample.cell) } : sample;
     }
 
     /** Whether every page covering the inclusive range is already resident. */
@@ -313,17 +344,24 @@ export class RowLoader {
             }
             if (this.pending.has(start)) continue;
             if (this.pending.size >= MAX_PENDING_PAGE_REQUESTS) return;
-            const request_id = `${this.loader_id}:${this.sheet_index}:${start}:${++this.req_seq}`;
-            this.pending.set(start, request_id);
-            this.post({
-                type: 'requestRows',
-                sheetIndex: this.sheet_index,
-                startRow: start,
-                count: this.page_size,
-                requestId: request_id,
-                generation: this._generation,
-            });
+            this.request_page(start, false);
         }
+    }
+
+    private request_page(start: number, anchor: boolean): boolean {
+        const request_id = `${this.loader_id}:${this.sheet_index}:${start}:${++this.req_seq}`;
+        if (anchor && !this.anchor_requests.reserve(request_id)) return false;
+        this.pending.set(start, request_id);
+        this.post({
+            type: 'requestRows',
+            sheetIndex: this.sheet_index,
+            startRow: start,
+            count: this.page_size,
+            requestId: request_id,
+            generation: this._generation,
+            ...(anchor ? { mergeAnchor: true as const } : {}),
+        });
+        return true;
     }
 
     /** Fill available request slots, prioritizing the visible range over copies. */
@@ -335,6 +373,14 @@ export class RowLoader {
         for (const waiter of this.load_waiters) {
             if (this.pending.size >= MAX_PENDING_PAGE_REQUESTS) return;
             this.request_missing_pages(waiter.start, waiter.end);
+        }
+        // Only post extra pages once the protected view is complete. Do not
+        // mark demand pending while another sheet still owns the two slots.
+        for (const start of this.anchors.missing_pages()) {
+            if (this.pending.size >= MAX_PENDING_PAGE_REQUESTS) return;
+            if (start >= this.row_count || this.pages.has(start) || this.pending.has(start)) continue;
+            if (this.viewport.some(v => !this.range_resident(v.start, v.end))) return;
+            if (!this.request_page(start, true)) return;
         }
     }
 
@@ -440,8 +486,16 @@ export class RowLoader {
             request_id: msg.requestId,
             ...(msg.withheld === true ? { withheld: true as const } : {}),
         };
-        if (this.saved_cells !== undefined) this.patch_page(page, this.saved_cells);
         this.pending.delete(start);
+        // An overflow request can become a normal load while in flight.
+        // Otherwise take just the wanted cells without disturbing the LRU.
+        if (this.anchor_requests.has(msg.requestId) && !this.protected_pages().has(start)) {
+            this.capture_anchors(start, page);
+            if (this.anchors.needs(start)) this.on_change();
+            this.pump_requests();
+            return true;
+        }
+        if (this.saved_cells !== undefined) this.patch_page(page, this.saved_cells);
         // Retract-before-insert. A page replaced in place must give up the claims
         // its replacement no longer covers (a shorter or renamed redelivery),
         // otherwise the stale entries outlive the rows they named.
@@ -498,6 +552,7 @@ export class RowLoader {
     }
 
     private repage(): void {
+        this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
         this.source_to_page.clear();
         this.pending.clear();
@@ -512,19 +567,21 @@ export class RowLoader {
      * window. It attaches to the resident page whose `requestId` it echoes, so
      * it can never describe rows other than the ones that delivery carried —
      * and it shares that page's whole lifecycle (LRU, clear, replacement) for
-     * free. Returns false (and ignores) when no such page is resident.
+     * free. An evicted page can still have a visible merge anchor.
      */
     on_compare_diff(msg: CompareDiffMsg): boolean {
         if (msg.generation !== this._generation) return false;
         if (msg.sheetIndex !== this.sheet_index) return false;
         const page = this.pages.get(msg.startRow);
-        if (page === undefined || page.request_id !== msg.requestId) return false;
+        if (page ? page.request_id !== msg.requestId
+            : !this.anchors.accepts_compare(msg.startRow, msg.requestId)) return false;
+        const length = page?.rows.length ?? this.page_size;
         if (!Array.isArray(msg.rowStatus) || !Array.isArray(msg.changedCells)) return false;
         const records: (
             { status?: CompareRowDiff['status']; bases?: Map<number, CompareCellBase> } | undefined
         )[] =
-            new Array<undefined>(page.rows.length);
-        for (let offset = 0; offset < msg.rowStatus.length && offset < page.rows.length; offset++) {
+            new Array<undefined>(length);
+        for (let offset = 0; offset < msg.rowStatus.length && offset < length; offset++) {
             const status = msg.rowStatus[offset];
             // 'same' carries no band, so it is retained as absent rather than
             // stored. Anything else is dropped: an unknown status from a newer
@@ -535,7 +592,7 @@ export class RowLoader {
         }
         for (const cell of msg.changedCells) {
             const offset = cell.row - msg.startRow;
-            if (!Number.isSafeInteger(offset) || offset < 0 || offset >= page.rows.length) continue;
+            if (!Number.isSafeInteger(offset) || offset < 0 || offset >= length) continue;
             if (!Number.isSafeInteger(cell.col) || cell.col < 0) continue;
             if (typeof cell.base !== 'string') continue;
             const formatted = typeof cell.formattedBase === 'string'
@@ -547,7 +604,8 @@ export class RowLoader {
                 formatted,
             });
         }
-        page.compare_rows = records;
+        if (page) page.compare_rows = records;
+        else this.anchors.compare(msg.startRow, msg.requestId, records);
         this.on_change();
         return true;
     }
@@ -745,6 +803,7 @@ export class RowLoader {
 
     clear(): void {
         this.saved_cells = undefined;
+        this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();
         this.source_to_page.clear();
         this.pending.clear();
@@ -795,19 +854,15 @@ export class RowLoader {
         this.pages.set(start, page);
     }
 
-    private evict(): void {
-        const page_cells = this.page_size * this.column_count;
-        const effective_max_pages = Math.min(
-            this.max_pages,
-            Math.max(1, Math.floor(this.max_cached_cells / page_cells)),
-            this.row_bytes > 0
-                ? Math.max(1, Math.floor(
-                    this.max_cached_source_bytes
-                    / (this.page_size * this.row_bytes),
-                ))
-                : this.max_pages,
-        );
-        if (this.pages.size <= effective_max_pages) return;
+    private capture_anchors(start: number, page: CachedPage): void {
+        if (!this.anchors.needs(start)) return;
+        this.anchors.capture(start, page.request_id, page.withheld ? [] : page.source_rows, (offset, column) => {
+            const originals = this.saved_originals.get(page)?.get(offset);
+            return originals?.has(column) ? originals.get(column)! : page.rows[offset][column] ?? null;
+        }, page.compare_rows);
+    }
+
+    private protected_pages(): Set<number> {
         const protect = new Set(this.viewport.flatMap((interval) =>
             get_needed_page_starts(interval.start, interval.end, this.page_size)));
         // Each outstanding bulk copy load may hold far more than the cap
@@ -831,11 +886,29 @@ export class RowLoader {
                 protect.add(start);
             }
         }
+        return protect;
+    }
+
+    private evict(): void {
+        const page_cells = this.page_size * this.column_count;
+        const effective_max_pages = Math.min(
+            this.max_pages,
+            Math.max(1, Math.floor(this.max_cached_cells / page_cells)),
+            this.row_bytes > 0
+                ? Math.max(1, Math.floor(
+                    this.max_cached_source_bytes
+                    / (this.page_size * this.row_bytes),
+                ))
+                : this.max_pages,
+        );
+        if (this.pages.size <= effective_max_pages) return;
+        const protect = this.protected_pages();
         while (this.pages.size > effective_max_pages) {
             let removed = false;
             for (const key of this.pages.keys()) {
                 if (protect.has(key)) continue;
                 const page = this.pages.get(key)!;
+                this.capture_anchors(key, page);
                 this.pages.delete(key);
                 this.unindex_page(key, page);
                 removed = true;
