@@ -159,7 +159,7 @@ export function apply_worksheet_edits(request: WorksheetEditRequest): WorksheetE
         || (request.row_changes?.appendRows.length ?? 0) > 0;
     const hyperlink_edits = request.hyperlink_edits ?? [];
     const cleared_displays = hyperlink_edits.length > 0
-        ? cleared_display_texts(request.worksheet_xml, hyperlink_edits)
+        ? cleared_display_texts(request.worksheet_xml, request.relationships_xml, hyperlink_edits)
         : [];
     const present = cleared_displays.length > 0
         ? cells_present(request.worksheet_xml, cleared_displays)

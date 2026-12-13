@@ -99,6 +99,7 @@ import {
     namespaced_relationship_id,
     opening_attributes,
     scan_worksheet_hyperlinks,
+    scanned_link_target,
     parse_link_ref,
 } from './xlsx-hyperlink-write';
 import type { WorksheetHyperlinkRange } from './data-source/interface';
@@ -1182,25 +1183,8 @@ function parse_worksheet_core(
             const ref = scanned_link.ref;
             const cell_ref = parse_cell_ref(ref);
             const range = cell_ref ? null : parse_link_ref(ref);
-            const tooltip = scanned_link.tooltip ?? undefined;
-            let hyperlink: CellHyperlink;
-            const r_id = scanned_link.r_id;
-            if (r_id !== null) {
-                const rel = sheet_rels.get(r_id);
-                // Untrusted input: only follow actual hyperlink relationships
-                // (an r:id could point at an image/OLE rel), and only external
-                // ones — a package-internal hyperlink target is malformed.
-                if (!rel || !rel.external || !rel.type.endsWith('/hyperlink')) continue;
-                // The optional location attribute is a fragment within the
-                // external target (e.g. a bookmark); append it Excel-style.
-                const location = scanned_link.location;
-                const target = location ? `${rel.target}#${location}` : rel.target;
-                hyperlink = { kind: 'external', target, ...(tooltip !== undefined ? { tooltip } : {}) };
-            } else {
-                const location = scanned_link.location;
-                if (!location) continue;
-                hyperlink = { kind: 'internal', location, ...(tooltip !== undefined ? { tooltip } : {}) };
-            }
+            const hyperlink = scanned_link_target(scanned_link, sheet_rels);
+            if (hyperlink === null) continue;
             // Range links before this one in XML order: a later range over the
             // same cell takes precedence (see cut-links.ts).
             const range_offset = hyperlinkRanges.length;

@@ -38,6 +38,7 @@ import {
 import {
     parse_relationships,
     scan_relationships_document,
+    type OoxmlRelationship,
     STRICT_PACKAGE_RELATIONSHIPS_NS,
     TRANSITIONAL_PACKAGE_RELATIONSHIPS_NS,
 } from './ooxml-relationships';
@@ -249,6 +250,31 @@ export interface ScannedWorksheetHyperlink {
     readonly display: string | null;
     readonly location: string | null;
     readonly tooltip: string | null;
+}
+
+/**
+ * The link the reader shows for a scanned element, or null when it shows
+ * none: an `r:id` must name an external hyperlink relationship (it could
+ * point at an image or OLE part, and a package-internal hyperlink target is
+ * malformed), and an element without one needs a `location`. The reader
+ * (parse-xlsx.ts) and the writer's choice of which element supplies a
+ * cell's text share this, so the two can't disagree about it.
+ */
+export function scanned_link_target(
+    link: ScannedWorksheetHyperlink,
+    rels: ReadonlyMap<string, OoxmlRelationship>,
+): CellHyperlink | null {
+    const tooltip = link.tooltip === null ? {} : { tooltip: link.tooltip };
+    if (link.r_id !== null) {
+        const rel = rels.get(link.r_id);
+        if (!rel || !rel.external || !rel.type.endsWith('/hyperlink')) return null;
+        // The optional location is a fragment within the external target
+        // (e.g. a bookmark); append it Excel-style.
+        const target = link.location ? `${rel.target}#${link.location}` : rel.target;
+        return { kind: 'external', target, ...tooltip };
+    }
+    if (!link.location) return null;
+    return { kind: 'internal', location: link.location, ...tooltip };
 }
 
 interface HyperlinkSection {
@@ -547,6 +573,7 @@ export interface ClearedDisplay {
  */
 export function cleared_display_texts(
     source: Uint8Array | string,
+    rels_xml: string | null,
     edits: readonly XlsxHyperlinkEdit[],
 ): ClearedDisplay[] {
     const sheet_xml = typeof source === 'string' ? Buffer.from(source, 'utf8') : source;
@@ -560,24 +587,38 @@ export function cleared_display_texts(
     // section scan below.
     if (!any_clear) return [];
     const out: ClearedDisplay[] = [];
-    // FIRST element per ref wins, because that is the one whose text the reader
-    // shows: parse-xlsx synthesizes the cell from the first `<hyperlink>` it
-    // meets for a coordinate and a later duplicate only overwrites the cell's
-    // `.hyperlink`, never its text. Taking the last instead changed a cell
-    // reading `first` into `second` on a clear, and invented `second` outright
-    // when the first element carried no display at all. Nothing forbids two
-    // elements naming one ref, so this is not a hypothetical shape.
-    const seen = new Set<string>();
-    for (const link of scan_worksheet_hyperlinks(sheet_xml)) {
-        const ref = link_edit_ref(link.ref);
-        if (seen.has(ref)) continue;
-        seen.add(ref);
+    const rels = rels_xml === null ? new Map<string, OoxmlRelationship>() : parse_relationships(rels_xml);
+    for (const [ref, text] of shown_displays(scan_worksheet_hyperlinks(sheet_xml), rels)) {
         const edit = by_ref.get(ref);
-        if (!edit || edit.link !== null) continue;
-        if (link.display === null || link.display === '') continue;
-        out.push({ row: edit.row, col: edit.col, text: link.display });
+        if (!edit || edit.link !== null || text === null) continue;
+        out.push({ row: edit.row, col: edit.col, text });
     }
     return out;
+}
+
+/**
+ * Each cell's text from its links, by cell ref: the `display` of the FIRST
+ * element the reader shows there, null when that one has none.
+ *
+ * parse-xlsx synthesizes the cell from the first link it accepts for a
+ * coordinate, and a later one only overwrites the cell's `.hyperlink`, never
+ * its text. Taking the last instead changed a cell reading `first` into
+ * `second`, and invented `second` outright when the first element carried no
+ * display at all. An element the reader skips (no location and no hyperlink
+ * relationship) supplies nothing. Nothing forbids two elements naming one
+ * cell, as `B4` and `B4:B4` or as duplicates, so this is not hypothetical.
+ */
+function shown_displays(
+    links: readonly ScannedWorksheetHyperlink[],
+    rels: ReadonlyMap<string, OoxmlRelationship>,
+): Map<string, string | null> {
+    const shown = new Map<string, string | null>();
+    for (const link of links) {
+        const ref = link_edit_ref(link.ref);
+        if (shown.has(ref) || scanned_link_target(link, rels) === null) continue;
+        shown.set(ref, link.display === null || link.display === '' ? null : link.display);
+    }
+    return shown;
 }
 
 /**
@@ -706,8 +747,8 @@ export function apply_hyperlink_edits(
     const kept: string[] = [];
     const kept_r_ids = new Set<string>();
     const displaced_r_ids = new Set<string>();
-    /** `display` of the element an edit replaces, so it survives the rebuild. */
-    const displaced_display = new Map<string, string>();
+    /** The text the replaced links gave their cell, so it survives the rebuild. */
+    const displaced_display = shown_displays(current.filter((link) => by_ref.has(link_edit_ref(link.ref))), rels);
     /** Internal `location` of the element an edit replaces, for `keepLocation`. */
     const displaced_location = new Map<string, string>();
     for (const link of current) {
@@ -716,9 +757,6 @@ export function apply_hyperlink_edits(
             if (link.r_id) displaced_r_ids.add(link.r_id);
             else if (link.location !== null && link.location !== '') {
                 displaced_location.set(ref, link.location);
-            }
-            if (link.display !== null && link.display !== '') {
-                displaced_display.set(ref, link.display);
             }
         } else {
             kept.push(link.element);
@@ -730,7 +768,7 @@ export function apply_hyperlink_edits(
     const new_rel_elements: string[] = [];
     for (const [ref, edit] of by_ref) {
         if (edit.link === null) continue;
-        const previous_display = displaced_display.get(ref);
+        const previous_display = displaced_display.get(ref) ?? undefined;
         const display = previous_display !== undefined
             ? ` display="${encode_xml_attr(previous_display)}"` : '';
         if (edit.link.kind === 'internal') {

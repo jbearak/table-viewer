@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import { CompactSelection } from '../webview/glide-data-grid';
 import { ZipPackage } from '../zip-package';
+import { write_xlsx_workbook_cell_edits } from '../xlsx-package';
+import { replay_grid_links } from '../webview/cut-links';
 
 // A hyperlink whose ref is a one-cell range (`B4:B4`) is the same one cell
 // Excel reads `B4` as. When the sheet has no `<c r="B4">`, the link's
@@ -142,19 +144,114 @@ describe('the grid shows and copies a one-cell range link\'s label', () => {
             rows: CompactSelection.empty(),
             current: { cell: [1, 3], range: { x: 1, y: 3, width: 1, height: 1 }, rangeStack: [] },
         }));
-        // Poll for the loaded row rather than trusting one tick.
-        const shown = () => {
+        // The text the grid paints for the cell: its rich-text lines, not the
+        // copy text. Poll for the loaded row rather than trusting one tick.
+        const painted = () => {
             const content = ctx.props!.getCellContent([1, 3]);
-            return content.displayData ?? content.copyData ?? content.data?.text;
+            return content.kind === 'custom' && content.data?.kind === 'rich-text'
+                ? content.data.lines.map((line: { text: string }[]) => line.map((run) => run.text).join('')).join('\n')
+                : undefined;
         };
-        for (let attempt = 0; attempt < 50 && shown() !== LABEL; attempt += 1) {
+        for (let attempt = 0; attempt < 50 && painted() !== LABEL; attempt += 1) {
             await act(async () => { await Promise.resolve(); });
         }
-        expect(shown()).toBe(LABEL);
+        expect(painted()).toBe(LABEL);
+        expect(ctx.props!.getCellContent([1, 3]).data.hyperlink)
+            .toEqual({ kind: 'internal', location: 'Inventory!A1', tooltip: 'Inventory' });
 
         const copied = new Map<string, string>();
         fireEvent.copy(window, { clipboardData: { types: [], setData: (type: string, value: string) => copied.set(type, value) } });
         expect(copied.get('text/plain')?.split('\t')[0]).toBe(LABEL);
         expect(ctx.warnings).toEqual([]);
+    });
+});
+
+describe('Save of a cell whose links are spelled more than one way', () => {
+    const SHEET = '/xl/worksheets/sheet1.xml';
+    const link = (ref: string, display?: string, location = 'Inventory!A1') =>
+        `<hyperlink ref="${ref}"${location === '' ? '' : ` location="${location}"`}`
+        + `${display === undefined ? '' : ` display="${display}"`}/>`;
+    const book = (links: string, b4 = ''): Uint8Array => {
+        const zip = ZipPackage.open(fs.readFileSync(path.join(__dirname, 'fixtures', 'basic.xlsx')));
+        const xml = Buffer.from(zip.read(SHEET)!).toString('utf8');
+        const row = b4 === '' ? '' : `<row r="4">${b4}</row>`;
+        zip.replace(SHEET, Buffer.from(xml.replace(
+            '</sheetData>', `${row}</sheetData><hyperlinks>${links}</hyperlinks>`,
+        ), 'utf8'));
+        return zip.write();
+    };
+    const elements = (bytes: Uint8Array) =>
+        Buffer.from(ZipPackage.open(bytes).read(SHEET)!).toString('utf8').match(/<hyperlink [^>]*\/>/g) ?? [];
+    const cell_at = async (bytes: Uint8Array, column = 1) =>
+        (await XlsxDataSource.create(bytes)).read_rows(0, 3, 1).rows[0]?.[column];
+    const link_edit = (bytes: Uint8Array, next: { kind: 'internal'; location: string } | null) =>
+        write_xlsx_workbook_cell_edits(bytes, [{ sheetIndex: 0, edits: [], link_edits: [{ row: 3, col: 1, link: next }] }]);
+    const people = { kind: 'internal' as const, location: 'People!A1' };
+
+    it.each([
+        ['B4 then B4:B4', link('B4', 'first') + link('B4:B4', 'second', 'Inventory!A2'), 'first'],
+        ['B4:B4 then B4', link('B4:B4', 'first') + link('B4', 'second', 'Inventory!A2'), 'first'],
+        ['a first link with no display', link('B4') + link('B4:B4', 'second', 'Inventory!A2'), ''],
+        ['a first element the reader skips', link('B4:B4', 'hidden', '') + link('B4', 'visible'), 'visible'],
+    ])('replacing the link keeps the text the cell shows, with %s', async (_name, links, shown) => {
+        const before = book(links);
+        expect((await cell_at(before))?.formatted).toBe(shown);
+        const after = link_edit(before, people);
+        expect(elements(after)).toEqual([
+            `<hyperlink ref="B4" location="People!A1"${shown === '' ? '' : ` display="${shown}"`}/>`,
+        ]);
+        expect(await cell_at(after)).toMatchObject({ formatted: shown, hyperlink: people });
+    });
+
+    it.each([
+        ['B4 then B4:B4', link('B4', 'first') + link('B4:B4', 'second'), 'first'],
+        ['B4:B4 then B4', link('B4:B4', 'first') + link('B4', 'second'), 'first'],
+        ['a first element the reader skips', link('B4:B4', 'hidden', '') + link('B4', 'visible'), 'visible'],
+    ])('removing the link keeps the text the cell showed, with %s', async (_name, links, shown) => {
+        const before = book(links);
+        expect((await cell_at(before))?.formatted).toBe(shown);
+        const after = link_edit(before, null);
+        expect(elements(after)).toEqual([]);
+        const cell = await cell_at(after);
+        expect(cell?.formatted).toBe(shown);
+        expect(cell?.hyperlink).toBeUndefined();
+    });
+
+    it.each(['B4', 'B4:B4'])('a link spelled %s over a stored value shows the value and the link', async (ref) => {
+        const bytes = book(link(ref, LABEL), '<c r="B4"><v>7</v></c>');
+        expect(await cell_at(bytes)).toMatchObject({
+            formatted: '7', hyperlink: { kind: 'internal', location: 'Inventory!A1' },
+        });
+    });
+
+    it.each(['B4', 'B4:B4'])('a Cut moves a link spelled %s with its label', async (ref) => {
+        const after = write_xlsx_workbook_cell_edits(book(link(ref, LABEL)), [{
+            sheetIndex: 0,
+            edits: [
+                { row: 3, col: 1, value: '', valueEditOrder: 1 },
+                { row: 3, col: 3, value: LABEL, valueEditOrder: 1, movedFrom: { row: 3, col: 1, order: 1 } },
+            ],
+        }]);
+        expect(elements(after)).toEqual([`<hyperlink ref="D4" location="Inventory!A1" display="${LABEL}"/>`]);
+        expect(await cell_at(after, 3)).toMatchObject({
+            raw: LABEL, hyperlink: { kind: 'internal', location: 'Inventory!A1' },
+        });
+        const source = await cell_at(after, 1);
+        expect(source?.raw ?? '').toBe('');
+        expect(source?.hyperlink).toBeUndefined();
+    });
+
+    // Known gap, as for `B4` (pre-existing): the grid opens the cell's own
+    // link while Cut and Save treat a later multi-cell range over the cell as
+    // the one that applies, so a Cut moves a link the grid never showed.
+    it.fails.each(['B4', 'B4:B4'])('the grid shows the link a Cut moves when %s precedes B4:C4', async (ref) => {
+        const bytes = book(link(ref, LABEL) + link('B4:C4', 'Wide', 'Inventory!A2'));
+        const source = await XlsxDataSource.create(bytes);
+        const read = (row: number, column: number) => source.read_rows(0, row, 1).rows[0]?.[column];
+        const moved = replay_grid_links(
+            {}, [{ sheetIndex: 0, sourceRow: 3, sourceColumn: 1, destinationRow: 3, destinationColumn: 3 }],
+            0, source.meta().sheets[0].rowCount, read, source.meta().sheets[0].hyperlinkRanges,
+        );
+        expect(moved.get('3:3')).toEqual(read(3, 1)?.hyperlink);
     });
 });

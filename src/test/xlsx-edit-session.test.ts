@@ -8979,6 +8979,20 @@ describe('xlsx edit sessions', () => {
             rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
         });
         expect(linked.unchanged).toBe(true);
+
+        // The reader now shows a label-only one-cell range as the cell's text
+        // and link. That form still can't tell, so the row is kept the same
+        // way. (The row kept above holds row 4, so this one was appended at 5.)
+        const labelled = await remove_with_first_form_receipt('first-form-labelled', (xml) => xml.replace(
+            /<hyperlinks>.*<\/hyperlinks>/,
+            '<hyperlinks><hyperlink ref="A4:A4" location="People!A1"/>'
+                + '<hyperlink ref="B5:B5" location="People!A1" display="Label"/></hyperlinks>',
+        ));
+        expect(labelled.result).toMatchObject({
+            success: false,
+            rejection: { reason: 'structuralConflict', structuralReason: 'savedRowUnverifiable' },
+        });
+        expect(labelled.unchanged).toBe(true);
     });
 
     describe('a one-cell link just below the data', () => {
