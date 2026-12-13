@@ -1349,6 +1349,23 @@ describe('edit session store: a kind no longer trusted (r26)', () => {
         expect(store.get('3:0')).toMatchObject({ value: '91', fileKindUnknown: true });
     });
 
+    it('marks existing entries that record a kind only when asked to', () => {
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '1:0': { value: '81', base: '42', baseKind: 'n' },
+            '2:0': { value: '81', base: '42', observedBase: { value: '42', kind: 't' } },
+            '3:0': { value: 'x', base: 'y' },
+            '4:0': '90',
+        });
+        store.distrust_known_file_sides();
+        expect(store.get('1:0')!.fileKindUnknown).toBeUndefined();
+        store.distrust_known_file_sides({ entries: true });
+        expect(store.get('1:0')!.fileKindUnknown).toBe(true);
+        expect(store.get('2:0')!.fileKindUnknown).toBe(true);
+        // No kind recorded, nothing to distrust; a pending base records none.
+        expect(store.get('3:0')!.fileKindUnknown).toBeUndefined();
+        expect(store.get('4:0')!.fileKindUnknown).toBeUndefined();
+    });
+
     it('survives the wire and the durable guard', () => {
         const entry = { value: '81', base: '42', baseKind: 'n' as const, fileKindUnknown: true as const };
         expect(sanitized_wire_dirty_entry(entry)).toMatchObject({ fileKindUnknown: true });

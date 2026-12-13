@@ -717,6 +717,27 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             }
         });
     });
+    describe('an entry still pending when another program moves rows under it (r26)', () => {
+        it('takes the sentinel, so Save conflicts instead of writing over the cell now at its row:col', async () => {
+            // The Undo leaves an entry at A4 knowing the receipt's number 42.
+            const cell = await undo_saved_typing();
+            expect(cell.store.get('3:0')).toMatchObject({ base: '42', baseKind: 'n' });
+            // Another program inserts a row 4 holding the number 42: the
+            // entry's row:col now names that cell, which matches text and kind.
+            await rewrite_last_row(cell.panel, (row) => '<row r="4"><c r="A4"><v>42</v></c></row>'
+                + row.replace('<row r="4"', '<row r="5"').replace(/ r="([A-Z]+)4"/g, ' r="$15"'), cell.registry);
+            expect(cell.store.get('3:0')).toMatchObject({ base: '42', baseKind: 'n', fileKindUnknown: true });
+            await cell.reload();
+            await cell.publish();
+            const result = await cell.save('after-insert-above');
+            expect(result).toMatchObject({
+                success: false,
+                rejection: { reason: 'baseMismatch', keys: ['3:0'], observedBases: { '3:0': { value: '42', kind: 'n' } } },
+            });
+            expect(Buffer.from(ZipPackage.open(bytes).read(SHEET_PART)!).toString('utf8')).toContain('<c r="A4"><v>42</v></c>');
+        });
+    });
+
     describe('a known kind at a row a later receipt reuses (Sol r1 S1)', () => {
         it.each([
             ['every App rule', true, true],
@@ -875,7 +896,70 @@ describe('a cell\'s known stored kind across a removed entry', () => {
         });
     });
 
+    /**
+     * Another panel of the file inserts a row below row 2 and deletes the
+     * last source row (`last`, a body row), and saves: every row between
+     * moves down one, and the row count is unchanged.
+     */
+    async function sibling_moves_rows_down(cell: Session, last: number) {
+        const sibling = await open_ready();
+        const session = await edit_session(sibling, 'sibling');
+        const before = sibling.__messages.length;
+        const before_sibling = latest_snapshot(cell.panel);
+        const sourceGeneration = latest_snapshot(sibling).sourceGeneration;
+        await sibling.__receive({
+            type: 'requestStructuralInsert', requestId: 'insert', worksheet: people,
+            editSessionId: session, sourceGeneration, axis: 'rows',
+            anchor: { row: { kind: 'source', sourceRow: 1 } }, side: 'after', count: 1,
+        });
+        const admitted = reply(sibling, before, 'structuralInsertResult')!;
+        expect(admitted?.granted, admitted?.reason).toBe(true);
+        await sibling.__receive({ type: 'settleRowAdmission', requestId: 'insert', editSessionId: session, accepted: true });
+        const row_id = admitted.rowIds![0];
+        const structuralChanges = {
+            ...people,
+            cells: {},
+            appendedRows: [{
+                id: row_id, origin: 'insert', cells: { 0: { value: 'new' } },
+                formatTemplateId: admitted.formatTemplate!.id, createdOrder: 1,
+            }],
+            formatTemplates: [admitted.formatTemplate!],
+            appendBasis: admitted.appendBasis!,
+            structuralBasis: admitted.structuralBasis!,
+            rowLayout: {
+                runs: [
+                    { kind: 'source', start: 1, count: 1 },
+                    { kind: 'pending', ids: [row_id] },
+                    { kind: 'source', start: 2, count: last - 1 },
+                ],
+                removedSourceRows: [{ start: last, count: 1 }],
+                discardedPendingRows: [],
+            },
+            tailRemovals: [],
+            conflicts: [],
+        };
+        const before_publication = sibling.__messages.length;
+        await sibling.__receive({
+            type: 'pendingChangesChanged', editSessionId: session, sequence: 1, sourceGeneration, changes: structuralChanges,
+        });
+        await wait_for_observable(() => !!reply(sibling, before_publication, 'pendingChangesAcknowledged'));
+        await sibling.__receive({ type: 'snapshotApplied', identity: latest_snapshot(sibling).identity, disposition: 'applied' });
+        const result = await save(sibling, session, 'sibling-insert', { structuralChanges });
+        expect(result.success, JSON.stringify(result)).toBe(true);
+        await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== before_sibling.sourceGeneration);
+        return { before_sibling, incoming: latest_snapshot(cell.panel) };
+    }
+
     describe('another panel\'s Save that leaves the row count as it was (Sol r26 S1)', () => {
+        it('cannot happen while this window holds pending entries: the other panel gets no edit session', async () => {
+            const cell = await undo_saved_typing();
+            expect(cell.store.size()).toBe(1);
+            const sibling = await open_ready();
+            const before = sibling.__messages.length;
+            await sibling.__receive({ type: 'requestEditSession', requestId: 'sibling-blocked', sheetIndex: 0 });
+            expect(reply(sibling, before, 'editSessionResult')?.granted).toBe(false);
+        });
+
         it('distrusts every remembered kind, so Undo + Save conflicts instead of writing over the moved cell', async () => {
             // A4 acknowledged as text "42", then reverted; A3 also holds text "42".
             const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
@@ -897,52 +981,7 @@ describe('a cell\'s known stored kind across a removed entry', () => {
 
             // Another panel inserts a row below row 2 and deletes the last
             // row: A4 is now A3's cell, and the row count is unchanged.
-            const sibling = await open_ready();
-            const session = await edit_session(sibling, 'sibling');
-            const before = sibling.__messages.length;
-            const before_sibling = latest_snapshot(cell.panel);
-            const sourceGeneration = latest_snapshot(sibling).sourceGeneration;
-            await sibling.__receive({
-                type: 'requestStructuralInsert', requestId: 'insert', worksheet: people,
-                editSessionId: session, sourceGeneration, axis: 'rows',
-                anchor: { row: { kind: 'source', sourceRow: 1 } }, side: 'after', count: 1,
-            });
-            const admitted = reply(sibling, before, 'structuralInsertResult')!;
-            expect(admitted?.granted, admitted?.reason).toBe(true);
-            await sibling.__receive({ type: 'settleRowAdmission', requestId: 'insert', editSessionId: session, accepted: true });
-            const row_id = admitted.rowIds![0];
-            const structuralChanges = {
-                ...people,
-                cells: {},
-                appendedRows: [{
-                    id: row_id, origin: 'insert', cells: { 0: { value: 'new' } },
-                    formatTemplateId: admitted.formatTemplate!.id, createdOrder: 1,
-                }],
-                formatTemplates: [admitted.formatTemplate!],
-                appendBasis: admitted.appendBasis!,
-                structuralBasis: admitted.structuralBasis!,
-                rowLayout: {
-                    runs: [
-                        { kind: 'source', start: 1, count: 1 },
-                        { kind: 'pending', ids: [row_id] },
-                        { kind: 'source', start: 2, count: 3 },
-                    ],
-                    removedSourceRows: [{ start: 4, count: 1 }],
-                    discardedPendingRows: [],
-                },
-                tailRemovals: [],
-                conflicts: [],
-            };
-            const before_publication = sibling.__messages.length;
-            await sibling.__receive({
-                type: 'pendingChangesChanged', editSessionId: session, sequence: 1, sourceGeneration, changes: structuralChanges,
-            });
-            await wait_for_observable(() => !!reply(sibling, before_publication, 'pendingChangesAcknowledged'));
-            await sibling.__receive({ type: 'snapshotApplied', identity: latest_snapshot(sibling).identity, disposition: 'applied' });
-            const result = await save(sibling, session, 'sibling-insert', { structuralChanges });
-            expect(result.success, JSON.stringify(result)).toBe(true);
-            await wait_for_observable(() => latest_snapshot(cell.panel).sourceGeneration !== before_sibling.sourceGeneration);
-            const incoming = latest_snapshot(cell.panel);
+            const { before_sibling, incoming } = await sibling_moves_rows_down(cell, 4);
             expect(incoming.savedRequest).toBeUndefined();
             expect(incoming.foreignSave).toBe(true);
             expect(incoming.meta.sheets[0].sourceRowCount).toBe(before_sibling.meta.sheets[0].sourceRowCount);

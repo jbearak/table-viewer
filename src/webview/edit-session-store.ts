@@ -215,8 +215,14 @@ export interface EditSessionStore {
      * now. Forgetting would let history's kind come back unchecked, and a
      * kind kept could land on the wrong cell; unknown makes Save show the
      * file side instead.
+     *
+     * `entries`: the file itself may have changed under the sheet (another
+     * panel's Save, this window's structural Save or cut, a refresh it cannot
+     * explain), so the kinds the current entries record may be another
+     * cell's too: each entry that records one takes `fileKindUnknown`. Not
+     * for a pending layout change, which moves nothing in the file.
      */
-    distrust_known_file_sides(): void;
+    distrust_known_file_sides(options?: { readonly entries?: true }): void;
     /**
      * `entry`, about to be stored at `key` from the host's state, keeping the
      * stored kind this store knows there: the cell's `known_file_side` when
@@ -227,7 +233,7 @@ export interface EditSessionStore {
     entry_keeping_known_kind<E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry;
     /**
      * For a refresh that may have moved this sheet's cells:
-     * `distrust_known_file_sides`, and until the returned resume, remember a
+     * `distrust_known_file_sides` with its entries, and until the returned resume, remember a
      * removed entry's kind as unknown and carry no kind over onto an entry
      * (a removed or arriving entry's row:col may name another cell now).
      */
@@ -559,8 +565,23 @@ export function create_edit_session_store(
         forget_all_known();
         return true;
     };
-    const distrust_all_known = (): void => {
+    // The sentinel on `entry`, keeping its pending-base flag.
+    const with_sentinel = (entry: CsvDirtyEntry): DirtyEntry => {
+        const marked = copy_dirty_entry(entry, { fileKindUnknown: true });
+        return (entry as DirtyEntry).base_pending === true ? { ...marked, base_pending: true } : marked;
+    };
+    const distrust_all_known = (options?: { readonly entries?: true }): void => {
         for (const key of known_file_sides.keys()) known_file_sides.set(key, UNKNOWN_FILE_KIND);
+        if (options?.entries !== true) return;
+        let next: Map<string, DirtyEntry> | undefined;
+        for (const [key, entry] of state.entries) {
+            if (entry.fileKindUnknown === true) continue;
+            if (entry.baseKind === undefined && entry.observedBase?.kind === undefined) continue;
+            next ??= new Map(state.entries);
+            next.set(key, preserve_entry_order(key, with_sentinel(entry)));
+        }
+        // The pending values did not move, so formula inputs are unchanged.
+        if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
     };
     // While a refresh may have moved this sheet's cells (`suspend_known_file_sides`),
     // a removed entry's kind is remembered as unknown and no kind carries over.
@@ -597,11 +618,11 @@ export function create_edit_session_store(
     // Every write that puts an entry on a cell whose kind is not trusted
     // (`known_file_side` is unknown) gives it the sentinel, whichever path
     // built it: only the host's read settles it (`observe_file_bases`).
-    const keeping_distrust = <E extends CsvDirtyEntry>(key: string, entry: E): E | CsvDirtyEntry =>
+    const keeping_distrust = <E extends CsvDirtyEntry>(key: string, entry: E): E | DirtyEntry =>
         (entry as DirtyEntry).base_pending === true || entry.fileKindUnknown === true
             || !is_unknown_file_kind(known_file_side(key))
             ? entry
-            : copy_dirty_entry(entry, { fileKindUnknown: true });
+            : with_sentinel(entry);
     // A host map (install, reconcile) keeps the kinds this store knows. An
     // entry it brings to a cell with none takes the cell's known kind, as
     // any entry that comes back does; and one that is this store's entry
@@ -791,10 +812,10 @@ export function create_edit_session_store(
         known_file_side_count: () => known_file_sides.size,
         in_unknown_kind_mode: () => unknown_kind_mode,
         enter_unknown_kind_mode,
-        distrust_known_file_sides: distrust_all_known,
+        distrust_known_file_sides: (options) => distrust_all_known(options),
         entry_keeping_known_kind,
         suspend_known_file_sides: () => {
-            distrust_all_known();
+            distrust_all_known({ entries: true });
             suspended += 1;
             let resumed = false;
             return () => {
@@ -905,7 +926,7 @@ export function create_edit_session_store(
             if (!owns(session_id)) return;
             const next = normalize(entries, false);
             if (!next) return;
-            // Not a way around the sentinel (never added to a base_pending entry).
+            // Not a way around the sentinel.
             for (const [key, entry] of next.entries) {
                 const kept = keeping_distrust(key, entry);
                 if (kept !== entry) next.entries.set(key, kept);

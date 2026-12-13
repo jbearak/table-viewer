@@ -1396,7 +1396,7 @@ describe('which sheets a refresh may have moved', () => {
         expect(sheets_whose_cells_may_have_moved([people], [{ ...people, worksheetId: 'q' }])).toEqual([0]);
     });
 
-    it('suspends a store: kinds distrusted, removals remembered as unknown, none carried until resume', () => {
+    it('suspends a store: kinds and entries distrusted, removals remembered as unknown, none carried until resume', () => {
         const registry = create_edit_session_registry(() => 'session');
         const store = registry.for_sheet(0);
         const kind = { value: '', base: '42', baseKind: 'n' as const };
@@ -1409,8 +1409,11 @@ describe('which sheets a refresh may have moved', () => {
         expect(store.get('3:0')!.fileKindUnknown).toBe(true);
         // Removed while the refresh may have moved it: its kind is not trusted.
         expect(store.known_file_side('6:0')).toEqual({ unknown: true });
+        // An entry it held records a kind that may be another cell's now,
+        // and the host's copy of it does not undo that.
+        expect(store.get('4:0')!.fileKindUnknown).toBe(true);
         resume();
-        expect(store.known_file_side('4:0')).toBeUndefined();
+        expect(store.known_file_side('4:0')).toEqual({ unknown: true });
         expect(registry.suspend_known_file_sides(1)).toBeUndefined();
         store.remove('session', '3:0');
         store.install({ session_id: 'session' }, { '5:0': kind });

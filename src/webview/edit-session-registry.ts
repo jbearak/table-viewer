@@ -173,7 +173,7 @@ export interface EditSessionRegistry {
      * or on every live and parked store, without creating one. For changes
      * that may have moved rows or columns under the remembered kinds.
      */
-    distrust_known_file_sides(sheet_index?: number): void;
+    distrust_known_file_sides(sheet_index?: number, options?: { readonly entries?: true }): void;
     /**
      * `EditSessionStore.suspend_known_file_sides` on one worksheet's live
      * store, without creating one; `undefined` when it has none.
@@ -468,11 +468,11 @@ export function distrust_known_file_sides_of_reshaped_sheets(
     foreign_save = false,
 ): void {
     if (foreign_save) {
-        registry.distrust_known_file_sides();
+        registry.distrust_known_file_sides(undefined, { entries: true });
         return;
     }
     for (const index of sheets_whose_cells_may_have_moved(previous, next, own_save)) {
-        registry.distrust_known_file_sides(index);
+        registry.distrust_known_file_sides(index, { entries: true });
     }
 }
 
@@ -1266,12 +1266,12 @@ export function create_edit_session_registry(
             for (const store of stores.values()) store.forget_known_file_sides();
             for (const { store } of parked.values()) store.forget_known_file_sides();
         },
-        distrust_known_file_sides: (sheet_index) => {
+        distrust_known_file_sides: (sheet_index, options) => {
             if (sheet_index !== undefined) {
-                stores.get(sheet_index)?.distrust_known_file_sides();
+                stores.get(sheet_index)?.distrust_known_file_sides(options);
                 return;
             }
-            for (const store of live_stores()) store.distrust_known_file_sides();
+            for (const store of live_stores()) store.distrust_known_file_sides(options);
         },
         for_sheet: (sheet_index) => {
             const existing = stores.get(sheet_index);
