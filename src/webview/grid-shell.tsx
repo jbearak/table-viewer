@@ -7860,20 +7860,16 @@ export function GridShell({
      */
     const commit_source_row = useCallback((row: number): number | undefined => {
         const projected = pending_projection.row_at(row);
-        // A pending row layout names a source row whose cells may never have
-        // reached the grid (withheld for its weight); an edit needs them, as
-        // in the natural order, where an unloaded row resolves to nothing.
         const resident = projected?.kind === 'source'
-            ? get_row(projected.sourceDisplayRow) === undefined
-                ? undefined
-                : projected.identity?.sourceRow ?? get_source_row(projected.sourceDisplayRow)
+            ? projected.identity?.sourceRow
+                ?? get_source_row(projected.sourceDisplayRow)
             : get_source_row(row);
         if (resident !== undefined) return resident;
         const captured = open_overlay_row_ref.current;
         return captured !== null && captured.display_cell[1] === row
             ? captured.source_row
             : undefined;
-    }, [get_row, get_source_row, pending_projection]);
+    }, [get_source_row, pending_projection]);
 
     // The session ending (or a save taking the grid read-only) makes provide_editor
     // stop supplying an editor, which unmounts it and runs the cleanup below — but

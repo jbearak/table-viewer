@@ -14171,7 +14171,7 @@ describe('GridShell merge anchors above the view', () => {
 });
 
 describe('GridShell rows that never loaded', () => {
-    it('offers no editor, cut or edit on a source row a pending row layout places but the grid never got', async () => {
+    it('offers no editor or cut provenance on a source row a pending row layout places but the grid never got', async () => {
         const resident = (raw: string) => [
             { raw, formatted: raw, bold: false, italic: false },
             { raw: 'b', formatted: 'b', bold: false, italic: false },
@@ -14207,14 +14207,42 @@ describe('GridShell rows that never loaded', () => {
         // Display row 2 reads the row the grid never got.
         expect(painted(2).allowOverlay).toBe(false);
         expect(painted(2).clipboardData).toBeUndefined();
+    });
+
+    it('lands a paste that spans unloaded rows on a sheet with a pending row layout', async () => {
+        // Only the first row is loaded; the layout still names the others.
+        grid_mock.get_row.mockImplementation(((row: number) => row >= 1 ? undefined : [
+            { raw: 'a', formatted: 'a', bold: false, italic: false },
+        ]) as never);
+        const pending = create_pending_row_store({ session_id: 'unloaded' });
+        expect(pending.install({ session_id: 'unloaded' }, {
+            ...EMPTY_PENDING_STRUCTURAL_CHANGES,
+            formatTemplates: [{ id: 'plain', format: { kind: 'none' } }],
+            appendedRows: [{ id: 'new', origin: 'insert', cells: { 0: { value: 'inserted' } }, formatTemplateId: 'plain', createdOrder: 1 }],
+            rowLayout: { runs: [{ kind: 'pending', ids: ['new'] }, { kind: 'source', start: 0, count: 3 }], removedSourceRows: [], discardedPendingRows: [] },
+        })).toBe(true);
+        const edits = create_edit_session_store({ session_id: 'unloaded' });
+        await render_grid(props({
+            sheet_meta: { ...props().sheet_meta, rowCount: 3, sourceRowCount: 3 },
+            row_count: 4,
+            editing_session_held: true,
+            csv_editable: true,
+            edit_session_id: 'unloaded',
+            edit_session: edits,
+            pending_row_store: pending,
+            history_store: create_history_store(),
+        }));
         const on_cells_edited = grid_mock.props!.onCellsEdited as (
             items: readonly { location: [number, number]; value: { kind: string; data: string } }[],
             source: string,
         ) => unknown;
         await act(async () => {
-            on_cells_edited([{ location: [0, 2], value: { kind: 'text', data: 'changed' } }], 'paste');
-            on_cells_edited([{ location: [0, 2], value: { kind: 'text', data: 'changed' } }], 'edit');
+            on_cells_edited([2, 3].map((row) => ({
+                location: [0, row] as [number, number],
+                value: { kind: 'text', data: `pasted ${row}` },
+            })), 'paste');
         });
-        expect(edits.snapshot().size).toBe(0);
+        expect([...edits.snapshot().values()].map((entry) => entry.value).sort())
+            .toEqual(["pasted 2", "pasted 3"]);
     });
 });
