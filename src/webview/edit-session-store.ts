@@ -494,8 +494,8 @@ export const KNOWN_FILE_SIDE_LIMIT = 100_000;
 
 /**
  * The `known_file_side`s one workbook's stores may keep between them. Past
- * `limit` nothing is forgotten silently: the requesting sheet, then others
- * as needed, the largest first, enter `in_unknown_kind_mode`.
+ * `limit` nothing is forgotten silently: the sheet keeping the most enters
+ * `in_unknown_kind_mode` (then the next, while still past it).
  */
 export interface KnownFileSideBudget {
     readonly limit: number;
@@ -503,8 +503,8 @@ export interface KnownFileSideBudget {
     used: number;
     /** The exact count across the stores still live. */
     recount(): number;
-    /** Put a live store other than `store` that keeps sides into unknown mode; false when none does. */
-    overflow_elsewhere(store: EditSessionStore): boolean;
+    /** Put the live store keeping the most sides into unknown mode; false when none keeps any. */
+    overflow_largest(): boolean;
 }
 
 export function create_edit_session_store(
@@ -542,7 +542,7 @@ export function create_edit_session_store(
         limit: KNOWN_FILE_SIDE_LIMIT,
         used: 0,
         recount: () => known_file_sides.size,
-        overflow_elsewhere: () => false,
+        overflow_largest: () => known_file_sides.size > 0 && enter_unknown_kind_mode(),
     };
     // See `in_unknown_kind_mode`.
     let unknown_kind_mode = false;
@@ -576,15 +576,15 @@ export function create_edit_session_store(
         forget_known(key);
         if (budget.used >= budget.limit) {
             budget.used = budget.recount();
-            if (budget.used >= budget.limit) {
-                // Past the workbook's limit: this sheet's cells with no entry
-                // all read as unknown from here, rather than a kind forgotten.
-                enter_unknown_kind_mode();
-                while (budget.used >= budget.limit && budget.overflow_elsewhere(store)) {
-                    // Each pass empties one other sheet's memory.
-                }
-                return;
+            // Past the workbook's limit: a sheet's cells with no entry all
+            // read as unknown from here, rather than a kind forgotten.
+            while (budget.used >= budget.limit && budget.overflow_largest()) {
+                // Each pass empties one sheet's memory.
             }
+            // With nothing kept anywhere to free, this sheet is the one.
+            if (budget.used >= budget.limit) enter_unknown_kind_mode();
+            // This sheet may have been the largest.
+            if (unknown_kind_mode) return;
         }
         known_file_sides.set(key, known);
         budget.used += 1;

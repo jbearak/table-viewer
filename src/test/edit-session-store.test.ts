@@ -1250,7 +1250,7 @@ describe('edit session store: the memory of known stored kinds is bounded', () =
         expect(retained).toBeLessThan(rows * 80);
     });
 
-    it('past the workbook\'s limit puts a sheet in unknown mode instead of forgetting a kind (Sol r26 S4)', () => {
+    it('past the workbook\'s limit puts the sheet keeping the most in unknown mode instead of forgetting a kind', () => {
         const registry = create_edit_session_registry(() => 's', 3);
         const first = registry.for_sheet(0);
         const second = registry.for_sheet(1);
@@ -1261,38 +1261,34 @@ describe('edit session store: the memory of known stored kinds is bounded', () =
         remember(first, '1:0');
         remember(first, '2:0');
         remember(second, '1:0');
-        expect([first.known_file_side_count(), second.known_file_side_count()]).toEqual([2, 1]);
-        second.commit('s', '8:0', { value: 'kept', base: 'k' });
-        // Full: the requesting sheet keeps nothing, and every cell of it with
-        // no entry reads as unknown, the one it remembered and any other.
+        first.commit('s', '8:0', { value: 'kept', base: 'k' });
+        // Full: the sheet keeping the most keeps nothing, and every cell of it
+        // with no entry reads as unknown, those it remembered and any other.
         remember(second, '2:0');
-        expect(second.in_unknown_kind_mode()).toBe(true);
-        expect(second.known_file_side_count()).toBe(0);
-        expect(second.known_file_side('1:0')).toEqual({ unknown: true });
-        expect(second.known_file_side('2:0')).toEqual({ unknown: true });
-        expect(second.known_file_side('9:9')).toEqual({ unknown: true });
-        // An entry it already had is as it was; one written there takes the sentinel.
-        expect(second.get('8:0')!.fileKindUnknown).toBeUndefined();
-        second.commit('s', '9:9', { value: 'typed', base: 'old' });
-        expect(second.get('9:9')!.fileKindUnknown).toBe(true);
-        // The other sheet keeps its kinds.
-        expect(first.in_unknown_kind_mode()).toBe(false);
-        expect(first.known_file_side('1:0')).toMatchObject({ kind: 'n' });
-        // When the requester held too little, others follow, the largest first.
-        const third = registry.for_sheet(2);
-        remember(third, '1:0');
-        expect(first.known_file_side_count() + third.known_file_side_count()).toBe(3);
-        const fourth = registry.for_sheet(3);
-        remember(fourth, '1:0');
-        expect(fourth.in_unknown_kind_mode()).toBe(true);
         expect(first.in_unknown_kind_mode()).toBe(true);
-        expect(third.in_unknown_kind_mode()).toBe(false);
-        expect(third.known_file_side('1:0')).toMatchObject({ kind: 'n' });
+        expect(first.known_file_side_count()).toBe(0);
+        expect(first.known_file_side('1:0')).toEqual({ unknown: true });
+        expect(first.known_file_side('9:9')).toEqual({ unknown: true });
+        // An entry it already had is as it was; one written there takes the sentinel.
+        expect(first.get('8:0')!.fileKindUnknown).toBeUndefined();
+        first.commit('s', '9:9', { value: 'typed', base: 'old' });
+        expect(first.get('9:9')!.fileKindUnknown).toBe(true);
+        // The requesting sheet keeps its kinds, the new one too.
+        expect(second.in_unknown_kind_mode()).toBe(false);
+        expect(second.known_file_side('1:0')).toMatchObject({ kind: 'n' });
+        expect(second.known_file_side('2:0')).toMatchObject({ kind: 'n' });
+        // The requester itself when it keeps the most.
+        remember(second, '3:0');
+        expect(second.in_unknown_kind_mode()).toBe(false);
+        remember(second, '4:0');
+        expect(second.in_unknown_kind_mode()).toBe(true);
+        expect(second.known_file_side('3:0')).toEqual({ unknown: true });
+        expect(second.known_file_side('4:0')).toEqual({ unknown: true });
         // Forgetting does not leave the mode; a new document's stores start without it.
         registry.forget_known_file_sides();
-        expect(second.known_file_side('1:0')).toEqual({ unknown: true });
+        expect(first.known_file_side('1:0')).toEqual({ unknown: true });
         registry.replace_document();
-        expect(registry.for_sheet(1).in_unknown_kind_mode()).toBe(false);
+        expect(registry.for_sheet(0).in_unknown_kind_mode()).toBe(false);
     });
 });
 

@@ -1022,15 +1022,15 @@ describe('a cell\'s known stored kind across a removed entry', () => {
     });
 
     describe('past the workbook\'s memory of kinds (r26 overflow)', () => {
-        /** Fill another sheet's memory to the workbook's limit, so the next kind A4 leaves overflows it. */
+        /**
+         * Kinds remembered on A4's sheet after A4's, past the workbook's
+         * limit. Forgetting the oldest would drop A4's.
+         */
         const fill = (cell: Session) => {
-            const other = cell.registry.for_sheet(1);
-            other.install({ session_id: cell.session }, {});
             for (let row = 0; row < KNOWN_FILE_SIDE_LIMIT; row += 1) {
-                other.commit(cell.session, `${row}:0`, { value: 'x', base: '1', baseKind: 'n' });
-                other.remove(cell.session, `${row}:0`);
+                cell.store.commit(cell.session, `${1000 + row}:5`, { value: 'x', base: '1', baseKind: 'n' });
+                cell.store.remove(cell.session, `${1000 + row}:5`);
             }
-            return other;
         };
 
         it.each([
@@ -1040,11 +1040,11 @@ describe('a cell\'s known stored kind across a removed entry', () => {
             const cell = await undo_saved_typing((panel) => rewrite_a4(panel, NUMBER_42, TEXT_42));
             await acknowledge_text_kind(cell);
             await cell.type('81');
-            const other = fill(cell);
             await cell.type('42');
-            // Nothing forgotten silently: both sheets read every free cell as unknown.
+            expect(cell.store.known_file_side('3:0')).toEqual({ value: '42', kind: 't' });
+            fill(cell);
+            // Nothing forgotten silently: the sheet reads every free cell as unknown.
             expect(cell.store.in_unknown_kind_mode()).toBe(true);
-            expect(other.in_unknown_kind_mode()).toBe(true);
             expect(cell.store.known_file_side('3:0')).toEqual({ unknown: true });
             // Another program stores the receipt's number again: history's
             // kind would now pass, and text alone would too.
