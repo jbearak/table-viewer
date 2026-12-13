@@ -6,7 +6,15 @@ import { FileSizeLimitExceededError } from '../spreadsheet-safety';
 import type { HostMessage } from '../types';
 import { with_in_memory_authority_transactions } from '../state-authority';
 import { versioned_state_store } from './helpers/versioned-state-store';
-import { biff8_workbook, dense_mulrk_workbook, dimension, number_cell } from './helpers/biff8-workbook';
+import {
+    biff8_workbook,
+    dense_mulrk_workbook,
+    dimension,
+    mulrk_cells,
+    number_cell,
+    number_format,
+    xf,
+} from './helpers/biff8-workbook';
 import { fake_viewer_host } from './mocks/host-ports';
 import * as vscode_mock from './mocks/vscode';
 
@@ -83,6 +91,32 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         // 102,000 distinct numbers at 170 bytes, counted by a sketch to a few percent.
         expect(distinct).toBeGreaterThan(102_000 * 170 * 0.9);
         expect(distinct).toBeLessThan(102_000 * 170 * 1.1);
+    });
+
+    it('prices a number once per number format it is shown in, at its formatted length', () => {
+        // 200 rows of one number each, shown in 64 columns of 64 custom
+        // formats, each adding 200 literal characters: 12,800 distinct texts.
+        const sheet = (formats: number) => {
+            const globals = Array.from({ length: 64 }, (_unused, col) => [
+                number_format(164 + col, `0"${String(col).padStart(3, '0')}${'a'.repeat(197)}"`),
+                xf(0, 164 + (col % formats)),
+            ]).flat();
+            const records = [dimension(200, 64)];
+            for (let row = 0; row < 200; row++) {
+                const record = mulrk_cells(row, 0, Array(64).fill(row));
+                for (let col = 0; col < 64; col++) record.writeUInt16LE(col, 8 + 6 * col);
+                records.push(record);
+            }
+            return biff8_workbook(globals, [{ name: 'Sheet1', records }]);
+        };
+        const cells = 200 * 64 * (12 + 17);
+        const many = estimate_xls_open_bytes(sheet(64)) - cells;
+        const one = estimate_xls_open_bytes(sheet(1)) - cells;
+        // 12,800 texts of about 202 characters, each at 170 bytes plus its length.
+        expect(many).toBeGreaterThan(12_800 * (170 + 200) * 0.9);
+        expect(many).toBeLessThan(12_800 * (170 + 205) * 1.1 + sheet(64).byteLength);
+        // Under one format, the 200 numbers are 200 texts.
+        expect(one).toBeLessThan(200 * (170 + 205) * 1.1 + sheet(1).byteLength);
     });
 
     it('does not ask about a 31 MB sheet of repeated numbers at the default limit', () => {

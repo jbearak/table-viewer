@@ -1512,8 +1512,9 @@ function open_workbook(
  * What opening an .xls holds in memory at its peak, fitted to five dense
  * sheets (5-17 M cells, 20 thousand to 6 M distinct numbers): per column of
  * each row that holds a cell, the sheet store's slot; per numeric cell, its
- * packed record and passing text; per distinct number, its text kept in the
- * store's pool; per other cell, its packed record and its text.
+ * packed record and passing text; per distinct (number, number format)
+ * pair, its text kept in the store's pool, plus the text's length; per other
+ * cell, its packed record and its text.
  */
 const OPEN_BYTES_PER_SLOT = 12;
 const OPEN_BYTES_PER_NUMBER = 17;
@@ -1541,29 +1542,44 @@ const sketch_f64 = new Float64Array(1);
 const sketch_u32 = new Uint32Array(sketch_f64.buffer);
 
 /**
- * About how many distinct numbers a sheet holds, in bounded memory: the
- * hashes of a sample of the values, the sample halved whenever it passes
- * {@link DISTINCT_SKETCH_SIZE} (adaptive sampling), so the count is within a
- * few percent at any size.
+ * About how many distinct (number, number format) pairs a sheet holds, and
+ * how long their formatted text is, in bounded memory: the hashes of a
+ * sample of the pairs with each one's text length, the sample halved
+ * whenever it passes {@link DISTINCT_SKETCH_SIZE} (adaptive sampling), so the
+ * count is within a few percent at any size. A pair's text is formatted only
+ * when the pair is sampled. The store pools a cell's formatted text, so one
+ * number under 128 formats is 128 texts.
  */
 class DistinctNumberSketch {
     private level = 0;
-    private readonly kept = new Set<number>();
+    /** Sampled pair hash -> its formatted text's length. */
+    private readonly kept = new Map<number, number>();
+    private kept_text = 0;
 
-    add(value: number): void {
+    constructor(private readonly text_length: (value: number, xf_index: number) => number) {}
+
+    add(value: number, xf_index: number, format_key: number): void {
         sketch_f64[0] = value;
-        const hash = mix32(sketch_u32[0] ^ mix32(sketch_u32[1] ^ 0x9E3779B9));
+        const hash = mix32(sketch_u32[0] ^ mix32(sketch_u32[1] ^ mix32(format_key ^ 0x9E3779B9)));
         if (this.level > 0 && hash >>> (32 - this.level) !== 0) return;
-        this.kept.add(hash);
+        if (this.kept.has(hash)) return;
+        const length = this.text_length(value, xf_index);
+        this.kept.set(hash, length);
+        this.kept_text += length;
         if (this.kept.size <= DISTINCT_SKETCH_SIZE) return;
         this.level++;
-        for (const kept of this.kept) {
-            if (kept >>> (32 - this.level) !== 0) this.kept.delete(kept);
+        for (const [kept, kept_length] of this.kept) {
+            if (kept >>> (32 - this.level) === 0) continue;
+            this.kept.delete(kept);
+            this.kept_text -= kept_length;
         }
     }
 
-    estimate(): number {
-        return this.kept.size * 2 ** this.level;
+    /** The estimated pairs, at most `numbers`, each at its share of the pool and its text. */
+    bytes(numbers: number): number {
+        if (this.kept.size === 0) return 0;
+        const pairs = Math.min(numbers, this.kept.size * 2 ** this.level);
+        return pairs * (OPEN_BYTES_PER_DISTINCT_NUMBER + this.kept_text / this.kept.size);
     }
 }
 
@@ -1575,7 +1591,7 @@ class DistinctNumberSketch {
  * cells.
  */
 function estimated_open_bytes(wb: WorkbookLayout): number {
-    const { records } = wb;
+    const { records, xfs, format_map, datemode } = wb;
     let bytes = wb.stream_length;
     // The shared strings: each decoded, with the record and its CONTINUE
     // records copied whole while they are, and a string's own overhead.
@@ -1594,7 +1610,11 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
         let col_count = 0;
         let numbers = 0;
         // A store's text pool is per sheet, so distinct numbers are too.
-        const distinct = new DistinctNumberSketch();
+        const distinct = new DistinctNumberSketch((value, xf_index) =>
+            format_value(value, xf_index, xfs, format_map, datemode).length);
+        // A cell's text depends on its value and its XF's number format.
+        const add = (value: number, xf_index: number) =>
+            distinct.add(value, xf_index, xfs[xf_index]?.format_index ?? -1);
         for (let index = slice.range.start; index < slice.range.end; index++) {
             const type = records.type_at(index);
             const length = records.length_at(index);
@@ -1612,23 +1632,22 @@ function estimated_open_bytes(wb: WorkbookLayout): number {
             populated[records.uint16_at(index, 0)] = 1;
             if (type === RT_MULRK) {
                 for (let at = 4; at + 6 <= length - 2; at += 6) {
-                    distinct.add(decode_rk(records.int32_at(index, at + 2)));
+                    add(decode_rk(records.int32_at(index, at + 2)), records.uint16_at(index, at));
                     numbers++;
                 }
             } else if (type === RT_RK && length >= 10) {
-                distinct.add(decode_rk(records.int32_at(index, 6)));
+                add(decode_rk(records.int32_at(index, 6)), records.uint16_at(index, 4));
                 numbers++;
             } else if ((type === RT_NUMBER || type === RT_FORMULA) && length >= 14
                 && !(type === RT_FORMULA && records.uint16_at(index, 12) === 0xFFFF)) {
-                distinct.add(records.double_at(index, 6));
+                add(records.double_at(index, 6), records.uint16_at(index, 4));
                 numbers++;
             } else {
                 bytes += OPEN_BYTES_PER_OTHER_CELL
                     + (type === RT_LABEL ? OPEN_BYTES_PER_TEXT_BYTE * records.total_length_at(index) : 0);
             }
         }
-        bytes += numbers * OPEN_BYTES_PER_NUMBER
-            + Math.min(numbers, distinct.estimate()) * OPEN_BYTES_PER_DISTINCT_NUMBER;
+        bytes += numbers * OPEN_BYTES_PER_NUMBER + distinct.bytes(numbers);
         let rows = 0;
         for (let row = 0; row < Math.min(row_count, MAX_XLS_ROWS); row++) rows += populated[row];
         bytes += rows * col_count * OPEN_BYTES_PER_SLOT;
