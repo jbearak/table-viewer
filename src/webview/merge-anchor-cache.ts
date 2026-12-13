@@ -88,14 +88,16 @@ function set_compare(sample: AnchorSample, column: number, diff?: CompareRowDiff
 export class MergeAnchorCache {
     private pages = new Map<number, AnchorSlot[]>();
     private wanted: readonly MergeAnchor[] = [];
+    private readonly failed = new Set<number>();
 
     set_view(anchors: readonly MergeAnchor[], page_size: number, row_count: number): void {
         // All these disjoint merges cross the same row at the top of the view.
         if (!anchors.length && !this.wanted.length) return;
-        this.wanted = anchors.filter(({ row }) => Number.isInteger(row) && row >= 0 && row < row_count)
-            .slice(0, MAX_SHEET_COLUMNS);
+        this.failed.clear();
+        this.wanted = anchors.slice(0, MAX_SHEET_COLUMNS);
         const next = new Map<number, AnchorSlot[]>();
         for (const { row, column } of this.wanted) {
+            if (!Number.isInteger(row) || row < 0 || row >= row_count) continue;
             const start = Math.floor(row / page_size) * page_size;
             let slots = next.get(start);
             if (!slots) next.set(start, slots = []);
@@ -111,12 +113,13 @@ export class MergeAnchorCache {
     }
 
     abandon(start: number): void {
-        for (const slot of this.pages.get(start) ?? []) slot.sample ??= null;
+        // A missing reply is retryable on the next view, unlike an empty row.
+        if (this.pages.has(start)) this.failed.add(start);
     }
 
     *missing_pages(): Iterable<number> {
         for (const [start, slots] of this.pages) {
-            if (slots.some(slot => slot.sample === undefined)) yield start;
+            if (!this.failed.has(start) && slots.some(slot => slot.sample === undefined)) yield start;
         }
     }
 

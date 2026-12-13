@@ -140,6 +140,33 @@ describe('visible merge anchors past the protected page limit', () => {
         expect(requests).toHaveLength(1);
     });
 
+    it('retries a missing reply on the next scroll, but keeps a real empty reply', () => {
+        const budget = new AnchorRequests();
+        const { loader, requests, answer } = setup(budget);
+        const demand = [...anchors, { row: 101, column: 0 }];
+        loader.ensure_row_intervals(view, demand);
+        answer(requests[0]);
+        budget.complete(requests[1].requestId);
+        answer(requests[2], []);
+        budget.complete(requests[2].requestId);
+        expect(requests).toHaveLength(3);
+        loader.ensure_row_intervals([{ start: 501, end: 503 }], demand);
+        expect(requests.map(r => r.startRow)).toEqual([500, 0, 100, 0]);
+        answer(requests[3], [[], [cell('retry')]]);
+        expect(loader.get_merge_anchor(1, 0)?.cell?.raw).toBe('retry');
+    });
+
+    it('regroups the same demand after a temporary shrink and a subsequent growth', () => {
+        const { loader, requests, answer } = setup();
+        loader.configure(0, 250, 1);
+        loader.ensure_row_intervals([{ start: 0, end: 1 }], [{ row: 199, column: 0 }]);
+        loader.configure(0, 150, 2);
+        answer(requests[1]);
+        expect(requests.map(r => r.startRow)).toEqual([0, 0]);
+        loader.configure(0, 250, 2);
+        expect(requests[2]).toMatchObject({ startRow: 100, mergeAnchor: true, generation: 2 });
+    });
+
     it('holds two slots across sheet and generation changes without blocking a real viewport', () => {
         const budget = new AnchorRequests();
         const many = [1, 101, 201].map(row => ({ row, column: 0 }));
