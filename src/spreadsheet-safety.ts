@@ -101,7 +101,7 @@ export class FileSizeLimitExceededError extends Error {
         super(
             estimatedOpenBytes === undefined
                 ? `File size exceeds the configured ${format_mebibytes(limitBytes)} MiB threshold.`
-                : `Opening the file takes more memory than the configured ${format_mebibytes(limitBytes)} MiB threshold.`
+                : `Opening the file may take more memory than the configured ${format_mebibytes(limitBytes)} MiB threshold.`
         );
         this.name = 'FileSizeLimitExceededError';
     }

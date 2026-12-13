@@ -9509,7 +9509,7 @@ export function attach_viewer(
                 // reload is settled now, as a failed reload settles it.
                 settle_header_on_failure(error.estimatedOpenBytes === undefined
                     ? 'The file is larger than the file size limit, so Table Viewer did not reload it.'
-                    : 'Opening the file takes more memory than the file size limit, so Table Viewer did not reload it.');
+                    : 'Opening the file may take more memory than the file size limit, so Table Viewer did not reload it.');
             }
             return { type: 'stopped' };
         }

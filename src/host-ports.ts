@@ -138,7 +138,7 @@ export function file_size_limit_dialog_detail(
     const mib = (bytes: number) => String(Math.round(bytes / 1024 / 1024 * 10) / 10);
     const size = estimatedOpenBytes === undefined
         ? `The file is ${mib(actualBytes)} MiB.`
-        : `The file is ${mib(actualBytes)} MiB, but opening it takes about ${mib(estimatedOpenBytes)} MiB of memory.`;
+        : `The file is ${mib(actualBytes)} MiB, but opening it may take up to about ${mib(estimatedOpenBytes)} MiB of memory.`;
     return `${size} Table Viewer is configured to ask before opening files larger than ${mib(limitBytes)} MiB. Opening it may use significant memory or take some time, depending on your computer and the file.`;
 }
 
