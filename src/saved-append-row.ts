@@ -27,7 +27,7 @@ function content_digest(bytes: Uint8Array): string {
 
 function canonical_saved_row_physical_cells(
     cells: Readonly<Record<string, PendingRowCell>>,
-): readonly unknown[] {
+) {
     return Object.entries(cells)
         .map(([column, cell]) => [Number(column), cell] as const)
         .filter(([, cell]) => cell.value !== '' || cell.valueRuns !== undefined || cell.link != null)
@@ -36,7 +36,7 @@ function canonical_saved_row_physical_cells(
             value: cell.value,
             ...(cell.valueRuns === undefined ? {} : { valueRuns: cell.valueRuns }),
             ...(cell.link == null ? {} : { link: cell.link }),
-        }]);
+        }] as const);
 }
 
 function canonical_saved_row_format(
@@ -79,8 +79,11 @@ function canonical_saved_row_format(
     };
 }
 
-function row_dependencies(cells: SavedAppendedRowSnapshot['cells'], format: PendingRowFormat): string {
-    const links = Object.entries(cells).flatMap(([column, cell]) => cell.link == null ? [] : [[column, cell.link]]);
+function row_dependencies({ cells, format, valueKinds }: SavedRowEntry['savedRow']): string {
+    // On a link-only cell the text comes from the first applicable link.
+    // Its label can change even when the destination and stored labels agree.
+    const links = canonical_saved_row_physical_cells(cells).flatMap(([column, cell], index) =>
+        cell.link == null ? [] : [[column, cell.link, valueKinds?.[index] === 'x' ? cell.value : null]]);
     const effective = format.kind === 'xlsx' && !format.rowStyleIndex
         ? { ...format, cellStyleIndexes: format.cellStyleIndexes.map((style) => style === 0 ? null : style) }
         : format;
@@ -390,9 +393,11 @@ export function first_unremovable_saved_row(
             // The XML owns values, types and runs. Projecting these again can
             // lose e.g. text under a different SpreadsheetML prefix. Links
             // and the definitions behind style indexes live outside the row.
-            if (digest === null || digest !== digest_at(index)
-                || row_dependencies(cells, format) !== row_dependencies(entry.savedRow.cells, entry.savedRow.format)
-            ) return { index, reason: 'changed' };
+            if (digest === null || digest !== digest_at(index)) return { index, reason: 'changed' };
+            const valueKinds = stored_value_kinds(cells, kinds_at(index));
+            if (row_dependencies({ cells, format, valueKinds }) !== row_dependencies(entry.savedRow)) {
+                return { index, reason: 'changed' };
+            }
             continue;
         }
         if (saved_row_physical_fingerprint({

@@ -347,7 +347,7 @@ describe('saved appended rows', () => {
             expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
         });
 
-        it.each(['kind="[t:name]"/>', 'kind="/p:x/t:name"/>', '>@t:name</p:data>'])(
+        it.each(['kind="[t:name]"/>', 'kind="/p:x/t:name"/>', '>@t:name</p:data>', 'select="/root[1e1-t:item=7]"/>'])(
             'resolves prefixes inside punctuation in opaque extension data (%s)', async (payload) => {
                 const cell = extension(`<p:data xmlns:p="urn:p" xmlns:t="urn:one" ${payload}`);
                 expect(await verifies(cell, cell.replace('urn:one', 'urn:two'))).toBe(false);
@@ -481,6 +481,29 @@ describe('saved appended rows', () => {
             const after = linked('', ' display="Approved by Maria"');
             const source = await build_source_from_buffer(after, 'book.xlsx');
             expect(source_row_cells_for_fingerprint(source, 0, 2)[1].value).toBe('Approved by Maria');
+            expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
+        });
+
+        it.each([
+            ['<hyperlink ref=" B03 " location="People!A1" display="Approved"/>', 'Original'],
+            ['<hyperlink ref="B03" location="People!A1"/>', ''],
+        ])('keeps a row when the visible label changes after %s', async (first, original) => {
+            const linked = (links: string) => {
+                const zip = ZipPackage.open(with_last_row('<c r="A3"><v>42</v></c>'));
+                const xml = Buffer.from(zip.read(SHEET)!).toString();
+                zip.replace(SHEET, enc.encode(xml.replace('</sheetData>', '</sheetData><hyperlinks>'
+                    + links + '<hyperlink ref="B3" location="People!A1" display="Original"/></hyperlinks>')));
+                return zip.write();
+            };
+            const approved = '<hyperlink ref="B03" location="People!A1" display="Approved"/>';
+            // A range cannot supply cell text. An earlier, unlabelled
+            // singleton can also hide another label at the same coordinate.
+            const before = linked(first + (original === '' ? approved : ''));
+            const savedRow = snapshot_of(await build_source_from_buffer(before, 'book.xlsx'), 2, before);
+            expect(savedRow.cells[1].value).toBe(original);
+            const after = linked(approved);
+            const source = await build_source_from_buffer(after, 'book.xlsx');
+            expect(source_row_cells_for_fingerprint(source, 0, 2)[1].value).toBe('Approved');
             expect(saved_row_unchanged(source, 0, { sourceRow: 2, savedRow }, after)).toBe(false);
         });
 

@@ -5,6 +5,7 @@ import {
     find_tag_end, index_of_bytes, is_self_closing, opening_tag_text, utf8_text, xml_character_data, type Span,
 } from './ooxml-worksheet-scan';
 import { decode_xstring, get_attr, namespace_declarations, xml_attributes } from './ooxml-xml';
+import { parse_cell_ref } from './parse-xlsx';
 import { root_open_tag } from './xlsx-cell-write';
 import { parse_link_ref, scan_worksheet_hyperlinks } from './xlsx-hyperlink-write';
 
@@ -17,7 +18,6 @@ interface Element {
     attrs: Attribute[];
     content: (Element | string)[];
 }
-type Scope = (prefix: string, optional?: boolean) => string;
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
 const MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
 const XSI_NS = 'http://www.w3.org/2001/XMLSchema-instance';
@@ -30,67 +30,77 @@ function digest(value: unknown): string {
     return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-function document_scope(prefix: string, optional = false): string {
-    if (prefix === 'xml') return XML_NS;
-    if (prefix === '') return SPREADSHEETML_NS;
-    if (optional) return '';
-    throw new Error('Unknown namespace prefix');
-}
+// Opaque values may contain names in another language. In particular the
+// minus in an XPath such as 1e1-t:item is legal inside an XML name. Look
+// for declared prefixes in the literal value instead of tokenizing it.
+class Scope {
+    private readonly bindings: Map<string, string | null>;
+    private readonly many_bindings?: string;
 
-function scope_at(tag: string, parent: Scope): Scope {
-    const bindings = namespace_declarations(tag);
-    // Repeating a very long namespace URI on every descendant can dwarf the
-    // original part. Represent each nonstandard URI once, at its declaration.
-    for (const [prefix, uri] of bindings) {
-        if (uri && !KNOWN_NAMESPACES.has(uri) && !is_spreadsheetml(uri)) {
-            bindings.set(prefix, digest(uri));
+    constructor(tag: string, private readonly parent?: Scope) {
+        this.bindings = namespace_declarations(tag);
+        for (const [prefix, uri] of this.bindings) {
+            // Don't repeat a long URI on every descendant.
+            if (uri && !KNOWN_NAMESPACES.has(uri) && !is_spreadsheetml(uri)) {
+                this.bindings.set(prefix, digest(uri));
+            }
         }
+        // Bound the number of substring searches per ancestor. For very
+        // large scopes conservatively include all bindings, hashed once.
+        if (this.bindings.size > 64) this.many_bindings = digest([...this.bindings].sort(by_prefix));
     }
-    return bindings.size === 0 ? parent : (prefix, optional) => bindings.get(prefix) ?? parent(prefix, optional);
+
+    resolve(prefix: string): string {
+        const uri = this.bindings.get(prefix);
+        if (uri != null) return uri;
+        if (this.parent) return this.parent.resolve(prefix);
+        if (prefix === 'xml') return XML_NS;
+        if (prefix === '') return SPREADSHEETML_NS;
+        throw new Error('Unknown namespace prefix');
+    }
+
+    opaque(value: string): string {
+        const used = new Map<string, string>();
+        const large: string[] = [];
+        for (let scope: Scope | undefined = this; scope; scope = scope.parent) {
+            if (scope.many_bindings) {
+                large.push(scope.many_bindings);
+                continue;
+            }
+            for (const prefix of scope.bindings.keys()) {
+                if (prefix && value.includes(prefix) && !used.has(prefix)) used.set(prefix, this.resolve(prefix));
+            }
+        }
+        return JSON.stringify([value, this.resolve(''), [...used].sort(by_prefix), large]);
+    }
 }
 
-// XML 1.0 NameStartChar and NameChar, excluding the colon that separates
-// a namespace prefix from a local name. XML allows more than JS identifiers.
-const NAME_START = 'A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF'
-    + '\u200C-\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}';
-const XML_NAMES = new RegExp(`[${NAME_START}][${NAME_START}.0-9\u00B7\u0300-\u036F\u203F-\u2040-]*`, 'gu');
-
-// A vocabulary we don't know may use qualified names as data. Keep the
-// literal value and the bindings of possible prefixes, including inherited
-// ones. Only a known QName such as xsi:type can shed its prefix spelling.
-function extension_value(value: string, scope: Scope): string {
-    const bindings = new Map<string, string>();
-    // Expressions may use bare prefixes or delimit names with punctuation
-    // (e.g. [t:name] or /p:x/t:name). Keep every word that has a binding.
-    for (const [word] of value.matchAll(XML_NAMES)) {
-        const uri = scope(word, true);
-        if (uri) bindings.set(word, uri);
-    }
-    return JSON.stringify([value, scope(''), [...bindings]]);
+function by_prefix([left]: [string, unknown], [right]: [string, unknown]): number {
+    return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function read_element(xml: Uint8Array, node: Node, parent: Scope, preserve_space: boolean): Element {
     const tag = utf8_text(xml, node.start, node.tag_end + 1);
-    const scope = scope_at(tag, parent);
-    const ns = scope(qname_prefix(tag.slice(1).split(/[\s/>]/u, 1)[0]));
+    const scope = new Scope(tag, parent);
+    const ns = scope.resolve(qname_prefix(tag.slice(1).split(/[\s/>]/u, 1)[0]));
     const attrs: Attribute[] = [];
     for (const [key, value] of xml_attributes(tag)) {
         if (key === 'xmlns' || key.startsWith('xmlns:')) continue;
         const prefix = qname_prefix(key);
-        const uri = prefix ? scope(prefix) : '';
+        const uri = prefix ? scope.resolve(prefix) : '';
         const local = prefix ? key.slice(prefix.length + 1) : key;
         if (uri === XML_NS && local === 'space') preserve_space = value === 'preserve';
         if ((uri === MC_NS && (local === 'Ignorable' || local === 'MustUnderstand'))
             || (ns === MC_NS && node.local === 'Choice' && !uri && local === 'Requires')) {
-            const namespaces = value.trim().split(/\s+/u).map((name) => scope(name));
+            const namespaces = value.trim().split(/\s+/u).map((name) => scope.resolve(name));
             attrs.push([uri, local, JSON.stringify(namespaces)]);
         } else if (uri === XSI_NS && local === 'type') {
             // Unlike ordinary text, this attribute names a type in scope.
             const type = value.trim();
-            attrs.push([uri, local, JSON.stringify([scope(qname_prefix(type)), type.slice(type.indexOf(':') + 1)])]);
+            attrs.push([uri, local, JSON.stringify([scope.resolve(qname_prefix(type)), type.slice(type.indexOf(':') + 1)])]);
         } else {
             const opaque = (!is_spreadsheetml(ns) && !uri) || (uri && uri !== XML_NS && uri !== AC_NS);
-            attrs.push([uri, local, opaque ? extension_value(value, scope) : value]);
+            attrs.push([uri, local, opaque ? scope.opaque(value) : value]);
         }
     }
     attrs.sort(([a, b], [c, d]) => a < c ? -1 : a > c ? 1 : b < d ? -1 : b > d ? 1 : 0);
@@ -101,7 +111,7 @@ function read_element(xml: Uint8Array, node: Node, parent: Scope, preserve_space
         if (end <= position) return;
         const text = xml_character_data(xml, position, end);
         if (text === '' || (ignore_indent && /^[ \t\n\r]+$/u.test(text))) return;
-        content.push(!is_spreadsheetml(ns) ? extension_value(text, scope)
+        content.push(!is_spreadsheetml(ns) ? scope.opaque(text)
             : node.local === 't' ? decode_xstring(text) : text);
     };
     for (const child of node.children) {
@@ -201,7 +211,7 @@ function check_depth(depth: number): boolean {
 function shared_digests(xml: Uint8Array, wanted: ReadonlySet<number>): Map<number, string> {
     const hashes = new Map<number, string>();
     const root_tag = root_open_tag(xml, xml.length);
-    const scope = scope_at(root_tag, document_scope);
+    const scope = new Scope(root_tag);
     const preserve = get_attr(root_tag, 'xml:space') === 'preserve';
     let index = -1;
     let root: Node | undefined;
@@ -231,12 +241,14 @@ function link_labels(sheet: Uint8Array): Map<number, [number, string][]> {
     const labels = new Map<number, [number, string][]>();
     if (index_of_bytes(sheet, 'hyperlink') === -1) return labels;
     for (const { ref, display } of scan_worksheet_hyperlinks(sheet)) {
-        if (display === null || ref.includes(':')) continue;
-        const address = parse_link_ref(ref);
+        // Match the reader exactly. Its range parser also accepts padded
+        // whitespace, but only a singleton can supply the cell's text.
+        if (display === null) continue;
+        const address = parse_cell_ref(ref);
         if (!address) continue;
-        const list = labels.get(address.firstRow) ?? [];
-        list.push([address.firstColumn, display]);
-        labels.set(address.firstRow, list);
+        const list = labels.get(address.row) ?? [];
+        list.push([address.col, display]);
+        labels.set(address.row, list);
     }
     return labels;
 }
@@ -257,7 +269,7 @@ export function row_xml_digest_reader(
     const worksheet = root_open_tag(sheet, data.start);
     const sheet_data = opening_tag_text(sheet, data);
     const preserve = (get_attr(sheet_data, 'xml:space') ?? get_attr(worksheet, 'xml:space')) === 'preserve';
-    const scope = scope_at(sheet_data, scope_at(worksheet, document_scope));
+    const scope = new Scope(sheet_data, new Scope(worksheet));
     let shared = new Map<number, string>();
     if (wanted.size) {
         try {
