@@ -23,6 +23,7 @@ import {
     make_observed_file_base,
     type CsvDirtyEntry,
     type CsvObservedFileBase,
+    type KnownFileKind,
     type StoredCellKind,
     type WorksheetTarget,
 } from '../types';
@@ -265,7 +266,7 @@ function planned(entry: DirtyEntry, intent: ValueDimensionIntent): PlannedOverla
  */
 function with_known_file_kind(
     write: PlannedOverlayWrite,
-    known: CsvObservedFileBase | undefined,
+    known: KnownFileKind | CsvObservedFileBase | undefined,
 ): PlannedOverlayWrite {
     if (write.entry === undefined || write.entry.base_pending === true) return write;
     const entry = dirty_entry_with_known_file_kind(write.entry, known);

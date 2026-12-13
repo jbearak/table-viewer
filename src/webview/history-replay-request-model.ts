@@ -54,6 +54,7 @@ import {
     make_observed_file_base,
     type CsvDirtyEntry,
     type CsvObservedFileBase,
+    type KnownFileKind,
     type WorksheetTarget,
 } from '../types';
 
@@ -107,7 +108,7 @@ export interface ReplayRequestSources {
         worksheet: WorksheetTarget,
         source_row: number,
         source_column: number,
-    ) => CsvObservedFileBase | undefined;
+    ) => KnownFileKind | undefined;
     /** A worksheet's complete structural overlay, for mixed replay transactions. */
     readonly read_structural?: (
         worksheet: WorksheetTarget,

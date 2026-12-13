@@ -2786,6 +2786,40 @@ export function dirty_entry_with_observed_file_base(
 }
 
 /**
+ * A cell's file side as remembered once its entry is gone
+ * (`EditSessionStore.known_file_side`): its stored kind, and its text, which
+ * is all that decides whether the kind still applies. Text longer than
+ * `KNOWN_FILE_TEXT_LIMIT` is kept as a SHA-256 digest truncated to 128 bits,
+ * so the memory stays small; a different text matching it would take a
+ * collision of that digest.
+ */
+export type KnownFileKind =
+    | { readonly value: string; readonly kind: StoredCellKind }
+    | { readonly valueDigest: string; readonly kind: StoredCellKind };
+
+/** Longest text `KnownFileKind` keeps verbatim. */
+export const KNOWN_FILE_TEXT_LIMIT = 32;
+
+function known_file_text_digest(text: string): string {
+    return sha256_hex(text).slice(0, 32);
+}
+
+export function known_file_kind(value: string, kind: StoredCellKind): KnownFileKind {
+    return value.length <= KNOWN_FILE_TEXT_LIMIT
+        ? { value, kind }
+        : { valueDigest: known_file_text_digest(value), kind };
+}
+
+/** Whether `text` is the text `known` was remembered with. */
+export function known_file_kind_matches(
+    known: KnownFileKind | CsvObservedFileBase,
+    text: string,
+): boolean {
+    if ('value' in known) return known.value === text;
+    return text.length > KNOWN_FILE_TEXT_LIMIT && known_file_text_digest(text) === known.valueDigest;
+}
+
+/**
  * `entry` with the stored kind its cell's file side was last known to have.
  *
  * `known` is the file side a removed entry of the same cell knew a kind for
@@ -2798,11 +2832,11 @@ export function dirty_entry_with_observed_file_base(
  */
 export function dirty_entry_with_known_file_kind(
     entry: CsvDirtyEntry,
-    known: CsvObservedFileBase | undefined,
+    known: KnownFileKind | CsvObservedFileBase | undefined,
 ): CsvDirtyEntry {
     if (known?.kind === undefined || entry.observedBase?.kind !== undefined) return entry;
     const side = dirty_entry_observed_base(entry);
-    if (side.value !== known.value || side.kind === known.kind) return entry;
+    if (side.kind === known.kind || !known_file_kind_matches(known, side.value)) return entry;
     return dirty_entry_with_observed_file_base(entry, { ...side, kind: known.kind });
 }
 

@@ -48,6 +48,7 @@ import {
     make_observed_file_base,
     move_provenance_equal,
     type CsvObservedFileBase,
+    type KnownFileKind,
     type WorksheetTarget,
 } from '../types';
 
@@ -70,7 +71,7 @@ export interface CellReplayState {
      * History records text, so an entry a replay brings back takes the kind
      * from here while the file still shows that text.
      */
-    readonly knownFileSide?: CsvObservedFileBase;
+    readonly knownFileSide?: KnownFileKind;
 }
 
 /**

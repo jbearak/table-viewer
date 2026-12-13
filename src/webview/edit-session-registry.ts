@@ -49,10 +49,12 @@ import {
 } from '../types';
 import {
     create_edit_session_store,
+    KNOWN_FILE_SIDE_LIMIT,
     type DirtyEntry,
     type EditSessionFormulaChange,
     type EditSessionFormulaInput,
     type EditSessionStore,
+    type KnownFileSideBudget,
 } from './edit-session-store';
 import type { StagedMutation } from './staged-mutation';
 import { collect_save_payload } from './csv-save-model';
@@ -482,12 +484,23 @@ export function forget_known_file_sides_of_receipt_rows(
 
 export function create_edit_session_registry(
     current_session_id: () => string | undefined,
+    /** How many known stored kinds the workbook keeps (`KnownFileSideBudget`). */
+    known_file_side_limit = KNOWN_FILE_SIDE_LIMIT,
 ): EditSessionRegistry {
     let stores = new Map<number, EditSessionStore>();
     const parked = new Map<EditSessionStore, {
         target: WorksheetTarget;
         store: EditSessionStore;
     }>();
+    // One budget for every live and parked store of the workbook.
+    const live_stores = (): EditSessionStore[] => [...stores.values(), ...parked.keys()];
+    const known_file_side_budget: KnownFileSideBudget = {
+        limit: known_file_side_limit,
+        used: 0,
+        recount: () => live_stores().reduce((count, store) => count + store.known_file_side_count(), 0),
+        evict_elsewhere: (requester) => live_stores().some((store) =>
+            store !== requester && store.forget_oldest_known_file_side()),
+    };
     let pending_stores = new Map<number, PendingRowStore>();
     const pending_parked = new Map<PendingRowStore, {
         target: WorksheetTarget;
@@ -1232,7 +1245,7 @@ export function create_edit_session_registry(
             if (existing) return existing;
             const created = create_edit_session_store({
                 session_id: current_session_id(),
-            });
+            }, undefined, known_file_side_budget);
             stores.set(sheet_index, created);
             source_move_contributions.set(created, new Map());
             source_move_orders.set(created, new Map());

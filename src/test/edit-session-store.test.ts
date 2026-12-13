@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { create_edit_session_store } from '../webview/edit-session-store';
+import { create_edit_session_registry } from '../webview/edit-session-registry';
+import { dirty_entry_observed_base, dirty_entry_with_known_file_kind } from '../types';
 import { collect_save_payload } from '../webview/csv-save-model';
 
 // Models the paged cache: a row absent from `rows` is a page that is NOT
@@ -1200,5 +1202,76 @@ describe('edit session store: known stored kinds against the host\'s map', () =>
         store.forget_known_file_sides_at(['3:0']);
         expect(store.known_file_side('3:0')).toBeUndefined();
         expect(store.known_file_side('4:0')).toEqual({ value: '42', kind: 'n' });
+    });
+});
+
+describe('edit session store: the memory of known stored kinds is bounded', () => {
+    it('keeps long text as a digest that matches only that text (Sol r26 S4)', () => {
+        const long = `${'a'.repeat(40)}1`;
+        const store = create_edit_session_store({ session_id: 's' }, {
+            '3:0': { value: 'x', base: long, baseKind: 'n' },
+        });
+        store.remove('s', '3:0');
+        const known = store.known_file_side('3:0')!;
+        expect(known).not.toHaveProperty('value');
+        expect(known).toMatchObject({ kind: 'n' });
+        expect(JSON.stringify(known).length).toBeLessThan(80);
+        // The same text takes the kind back; another of the same length does not.
+        const kind_of = (base: string) => dirty_entry_observed_base(
+            dirty_entry_with_known_file_kind({ value: 'y', base }, known),
+        ).kind;
+        expect(kind_of(long)).toBe('n');
+        expect(kind_of(`${'a'.repeat(40)}2`)).toBeUndefined();
+    });
+
+    it('does not retain removed entries\' base text (Sol r26 S4)', () => {
+        const registry = create_edit_session_registry(() => 's');
+        const cells = registry.for_sheet(0);
+        const rows = 512;
+        const size = 32766;
+        for (let row = 0; row < rows; row += 1) {
+            const base = `${row}:`.padEnd(size, 'a');
+            cells.commit('s', `${row}:0`, { value: 'pending', base, baseKind: 't' });
+            cells.remove('s', `${row}:0`);
+        }
+        expect(cells.size()).toBe(0);
+        let retained = 0;
+        for (let row = 0; row < rows; row += 1) {
+            const known = cells.known_file_side(`${row}:0`);
+            expect(known?.kind).toBe('t');
+            retained += JSON.stringify(known).length;
+        }
+        expect(retained).toBeLessThan(rows * 80);
+    });
+
+    it('keeps at most the workbook\'s limit, forgetting the oldest across its sheets', () => {
+        const registry = create_edit_session_registry(() => 's', 3);
+        const first = registry.for_sheet(0);
+        const second = registry.for_sheet(1);
+        const remember = (store: typeof first, key: string) => {
+            store.commit('s', key, { value: 'x', base: '42', baseKind: 'n' });
+            store.remove('s', key);
+        };
+        remember(first, '1:0');
+        remember(first, '2:0');
+        remember(second, '1:0');
+        expect([first.known_file_side_count(), second.known_file_side_count()]).toEqual([2, 1]);
+        // The requesting sheet's oldest goes first.
+        remember(second, '2:0');
+        expect(first.known_file_side('1:0')).toMatchObject({ kind: 'n' });
+        expect(second.known_file_side('1:0')).toBeUndefined();
+        expect(second.known_file_side('2:0')).toMatchObject({ kind: 'n' });
+        // A sheet with none of its own takes room from another.
+        const third = registry.for_sheet(2);
+        remember(third, '1:0');
+        expect(first.known_file_side_count() + second.known_file_side_count() + third.known_file_side_count()).toBe(3);
+        expect(first.known_file_side('1:0')).toBeUndefined();
+        expect(third.known_file_side('1:0')).toMatchObject({ kind: 'n' });
+        // Forgetting gives the room back.
+        registry.forget_known_file_sides();
+        remember(first, '5:0');
+        remember(first, '6:0');
+        remember(first, '7:0');
+        expect(first.known_file_side_count()).toBe(3);
     });
 });

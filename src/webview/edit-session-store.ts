@@ -19,11 +19,12 @@ import {
     dirty_entry_value_dimension_present,
     dirty_entry_with_known_file_kind,
     dirty_entry_with_observed_file_base,
-    make_observed_file_base,
+    known_file_kind,
     sanitized_wire_dirty_entry,
     type CsvDirtyEntry,
     type CsvDirtyMap,
     type CsvObservedFileBase,
+    type KnownFileKind,
 } from '../types';
 import {
     rich_text_equal,
@@ -179,9 +180,14 @@ export interface EditSessionStore {
      * removed by a revert, a discard or a replay. The entry that comes back
      * for the cell (a retype, an Undo or Redo) is rebuilt from text and takes
      * the kind from here (`dirty_entry_with_known_file_kind`), so Save still
-     * sees another program change it. Kept until the cell has an entry again.
+     * sees another program change it. Kept until the cell has an entry again,
+     * within the workbook's `KnownFileSideBudget`.
      */
-    known_file_side(key: string): CsvObservedFileBase | undefined;
+    known_file_side(key: string): KnownFileKind | undefined;
+    /** How many `known_file_side`s this store holds. */
+    known_file_side_count(): number;
+    /** Forget the oldest `known_file_side`; false when there is none. */
+    forget_oldest_known_file_side(): boolean;
     /**
      * Forget every `known_file_side`, or those in `rows`. For a change that
      * renumbers or reshapes the worksheet's rows or columns, or gives a row
@@ -457,9 +463,29 @@ export function with_known_file_kinds<T extends { readonly cells: CsvDirtyMap }>
     return cells === undefined ? changes : { ...changes, cells };
 }
 
+/** About how many `known_file_side`s one workbook keeps. */
+export const KNOWN_FILE_SIDE_LIMIT = 100_000;
+
+/**
+ * The `known_file_side`s one workbook's stores may keep between them. Past
+ * `limit` the oldest are forgotten, the requesting store's first: a forgotten
+ * kind leaves its cell's entry to compare text and its own base kind, as
+ * before the kind was remembered.
+ */
+export interface KnownFileSideBudget {
+    readonly limit: number;
+    /** Kept across the stores; may still count stores dropped since. */
+    used: number;
+    /** The exact count across the stores still live. */
+    recount(): number;
+    /** Forget the oldest side of a live store other than `store`; false when none has one. */
+    evict_elsewhere(store: EditSessionStore): boolean;
+}
+
 export function create_edit_session_store(
     identity?: EditSessionIdentity,
     edits?: unknown,
+    shared_budget?: KnownFileSideBudget,
 ): EditSessionStore {
     let stamp: EditSessionIdentity | null = identity ?? null;
     let state = normalize(edits) ?? { entries: new Map<string, DirtyEntry>(), pending_base: false };
@@ -484,8 +510,28 @@ export function create_edit_session_store(
     const preserve_entry_order = (key: string, entry: DirtyEntry): DirtyEntry =>
         preserve_order_from(entry, state.entries.get(key));
     reset_entry_orders(state.entries);
-    // See `known_file_side`. Few: only an entry that knew a kind leaves one.
-    const known_file_sides = new Map<string, CsvObservedFileBase>();
+    // See `known_file_side`. Only an entry that knew a kind leaves one, and
+    // long text is kept as a digest (`known_file_kind`). Oldest first.
+    const known_file_sides = new Map<string, KnownFileKind>();
+    const budget: KnownFileSideBudget = shared_budget ?? {
+        limit: KNOWN_FILE_SIDE_LIMIT,
+        used: 0,
+        recount: () => known_file_sides.size,
+        evict_elsewhere: () => false,
+    };
+    const forget_known = (key: string): void => {
+        if (known_file_sides.delete(key)) budget.used -= 1;
+    };
+    const forget_all_known = (): void => {
+        budget.used -= known_file_sides.size;
+        known_file_sides.clear();
+    };
+    const forget_oldest_known = (): boolean => {
+        const oldest = known_file_sides.keys().next();
+        if (oldest.done === true) return false;
+        forget_known(oldest.value);
+        return true;
+    };
     // While a refresh may have moved this sheet's cells (`suspend_known_file_sides`),
     // nothing is remembered and no kind carries over.
     let suspended = 0;
@@ -494,7 +540,15 @@ export function create_edit_session_store(
         const side = dirty_entry_observed_base(removed);
         if (side.kind === undefined) return;
         // Text and kind are all a consumer reads (`dirty_entry_with_known_file_kind`).
-        known_file_sides.set(key, make_observed_file_base(side.value, undefined, undefined, undefined, side.kind));
+        forget_known(key);
+        if (budget.used >= budget.limit) {
+            budget.used = budget.recount();
+            while (budget.used >= budget.limit && (forget_oldest_known() || budget.evict_elsewhere(store))) {
+                // Each pass forgets one.
+            }
+        }
+        known_file_sides.set(key, known_file_kind(side.value, side.kind));
+        budget.used += 1;
     };
     // A host map (install, reconcile) keeps the kinds this store knows. An
     // entry it brings to a cell with none takes the cell's known kind, as
@@ -525,7 +579,7 @@ export function create_edit_session_store(
     // just those.
     const forget_present = (entries: ReadonlyMap<string, DirtyEntry>): void => {
         for (const key of [...known_file_sides.keys()]) {
-            if (entries.has(key)) known_file_sides.delete(key);
+            if (entries.has(key)) forget_known(key);
         }
     };
     let write_validator: {
@@ -662,7 +716,7 @@ export function create_edit_session_store(
         set_entries(entries, pending_base, false, formula_change);
     };
 
-    return {
+    const store: EditSessionStore = {
         snapshot: () => state.entries,
         subscribe: (listener: (change: EditSessionFormulaChange) => void) => {
             listeners.add(listener);
@@ -674,28 +728,30 @@ export function create_edit_session_store(
         size: () => state.entries.size,
         has_pending_base: () => state.pending_base,
         known_file_side: (key) => (suspended > 0 || state.entries.has(key) ? undefined : known_file_sides.get(key)),
+        known_file_side_count: () => known_file_sides.size,
+        forget_oldest_known_file_side: forget_oldest_known,
         entry_keeping_known_kind,
         suspend_known_file_sides: () => {
-            known_file_sides.clear();
+            forget_all_known();
             suspended += 1;
             let resumed = false;
             return () => {
                 if (resumed) return;
                 resumed = true;
                 suspended -= 1;
-                known_file_sides.clear();
+                forget_all_known();
             };
         },
         forget_known_file_sides_at: (keys) => {
-            for (const key of keys) known_file_sides.delete(key);
+            for (const key of keys) forget_known(key);
         },
         forget_known_file_sides: (rows) => {
             if (rows === undefined) {
-                known_file_sides.clear();
+                forget_all_known();
                 return;
             }
             for (const key of [...known_file_sides.keys()]) {
-                if (rows.has(Number(key.slice(0, key.indexOf(':'))))) known_file_sides.delete(key);
+                if (rows.has(Number(key.slice(0, key.indexOf(':'))))) forget_known(key);
             }
         },
         set_write_validator: (validator, on_refused) => {
@@ -755,7 +811,7 @@ export function create_edit_session_store(
             const value = formula_input(copied);
             const next = new Map(state.entries);
             next.set(key, copied);
-            known_file_sides.delete(key);
+            forget_known(key);
             set_entries(next, state.pending_base, false, formula_inputs_equal(previous, value)
                 ? { kind: 'none', key }
                 : { kind: 'entry', key, previous, value });
@@ -847,7 +903,7 @@ export function create_edit_session_store(
                         if (!next.entries.has(key)) remember_removed(key, state.entries.get(key));
                     }
                     state = { entries: next.entries, pending_base: next.pending_base };
-                    for (const key of next.set) known_file_sides.delete(key);
+                    for (const key of next.set) forget_known(key);
                     return true;
                 },
                 () => notify(),
@@ -908,4 +964,5 @@ export function create_edit_session_store(
             set_entries(next, still_pending);
         },
     };
+    return store;
 }
