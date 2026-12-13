@@ -9,9 +9,14 @@ import {
     type WorkbookBudget,
 } from './spreadsheet-safety';
 import {
+    BLANK_CELL,
+    cell_has_formatting,
     densify,
     make_streaming_sheet,
+    render_cell,
     working_has_formatting,
+    type CellSink,
+    type SparseCellSink,
     type WorkingSet,
     type StreamingSheet,
     type StreamingWorkbook,
@@ -109,6 +114,10 @@ export interface ScanResult {
  * bounds the scan's work more than its memory.
  */
 export const MAX_XLS_RECORDS = 65_536 * 256;
+
+/** Rows and columns a cell record can name: both are 16-bit. */
+const MAX_XLS_ROWS = 65_536;
+const MAX_XLS_COLUMNS = 65_536;
 
 /** Record types whose CONTINUE records restart a string, so stay chunked. */
 const CHUNKED_TYPES: ReadonlySet<number> = new Set([0x00FC /* SST */, RT_LABEL, RT_STRING]);
@@ -763,28 +772,294 @@ interface SheetWorking extends WorkingSet {
     merges: MergeRange[];
 }
 
+const CELL_NUMBER = 1;
+const CELL_SST = 2;
+const CELL_TEXT = 3;
+const CELL_BOOLEAN = 4;
+const CELL_ERROR = 5;
+const CELL_BLANK = 6;
+const CELL_EMPTY_TEXT = 7;
+
+const ERROR_CODES: Readonly<Record<number, string>> = {
+    0x00: '#NULL!', 0x07: '#DIV/0!', 0x0F: '#VALUE!',
+    0x17: '#REF!', 0x1D: '#NAME?', 0x24: '#NUM!', 0x2A: '#N/A',
+};
+
+/** The workbook tables a cell's value and style are read through. */
+interface XlsCellContext {
+    sst: string[];
+    xfs: XfEntry[];
+    fonts: FontEntry[];
+    format_map: Map<number, string>;
+    datemode: DateMode;
+}
+
 /**
- * Scan a sheet's BIFF records into the sparse working set (cells + merge cover +
- * dims + normalized merges). This is the single place that materializes the
- * sparse representation; both the densifying `parse_sheet_records` and the
- * direct-to-store streaming path consume it, so they cannot diverge.
+ * A sheet's cell records, in record order, packed into typed arrays: a row, a
+ * column, a kind, an XF and a value (a number, a boolean, an error code, or the
+ * index of a string) per record, about 15 bytes each. A {@link CellData} is
+ * made only when a cell is read, and dropped after, so a dense sheet of
+ * numbers costs its typed arrays, not a keyed object per cell.
+ *
+ * A cell written twice keeps both records; the later one wins, as when the
+ * records were set into a map one by one.
+ */
+class XlsCellTable {
+    length = 0;
+    private rows = new Uint16Array(1024);
+    private cols = new Uint16Array(1024);
+    private kinds = new Uint8Array(1024);
+    private xf_indexes = new Uint16Array(1024);
+    private values = new Float64Array(1024);
+    /** LABEL and formula STRING text, which the shared strings do not hold. */
+    private readonly texts: string[] = [];
+
+    constructor(private readonly context: XlsCellContext) {}
+
+    add(row: number, col: number, kind: number, xf_index: number, value: number): void {
+        if (this.length === this.rows.length) this.grow();
+        const at = this.length++;
+        this.rows[at] = row;
+        this.cols[at] = col;
+        this.kinds[at] = kind;
+        this.xf_indexes[at] = xf_index;
+        this.values[at] = value;
+    }
+
+    add_text(row: number, col: number, xf_index: number, text: string): void {
+        this.add(row, col, CELL_TEXT, xf_index, this.texts.length);
+        this.texts.push(text);
+    }
+
+    row(at: number): number { return this.rows[at]; }
+    col(at: number): number { return this.cols[at]; }
+
+    /** The record's cell, as the parser used to build it per record. */
+    cell(at: number): CellData {
+        const { sst, xfs, fonts, format_map, datemode } = this.context;
+        const xf_index = this.xf_indexes[at];
+        const value = this.values[at];
+        const style = get_style(xf_index, xfs, fonts);
+        switch (this.kinds[at]) {
+            case CELL_NUMBER: {
+                const formatted = format_value(value, xf_index, xfs, format_map, datemode);
+                const raw = get_raw_numeric_cell_value(value, xf_index, xfs, format_map, datemode);
+                return {
+                    raw, formatted,
+                    rawType: typeof raw === 'string' ? 'date' : undefined,
+                    bold: style.bold, italic: style.italic,
+                };
+            }
+            case CELL_SST: {
+                const text = value < sst.length ? sst[value] : '';
+                return { raw: text, formatted: text, bold: style.bold, italic: style.italic };
+            }
+            case CELL_TEXT: {
+                const text = this.texts[value];
+                return { raw: text, formatted: text, bold: style.bold, italic: style.italic };
+            }
+            case CELL_BOOLEAN:
+                return {
+                    raw: value === 1,
+                    formatted: value === 1 ? 'TRUE' : 'FALSE',
+                    bold: style.bold, italic: style.italic,
+                };
+            case CELL_ERROR: {
+                const formatted = ERROR_CODES[value] ?? `#ERR(${value})`;
+                return { raw: formatted, formatted, bold: style.bold, italic: style.italic };
+            }
+            case CELL_EMPTY_TEXT:
+                return { raw: '', formatted: '', bold: style.bold, italic: style.italic };
+            default:
+                return { raw: null, formatted: '', bold: style.bold, italic: style.italic };
+        }
+    }
+
+    private grow(): void {
+        const size = this.rows.length * 2;
+        const grown = <T extends Uint8Array | Uint16Array | Float64Array>(old: T, made: T): T => {
+            made.set(old);
+            return made;
+        };
+        this.rows = grown(this.rows, new Uint16Array(size));
+        this.cols = grown(this.cols, new Uint16Array(size));
+        this.kinds = grown(this.kinds, new Uint8Array(size));
+        this.xf_indexes = grown(this.xf_indexes, new Uint16Array(size));
+        this.values = grown(this.values, new Float64Array(size));
+    }
+}
+
+/** One parsed .xls worksheet: its packed cells, merges and dimensions. */
+interface PackedSheetWorking {
+    table: XlsCellTable;
+    merged_cells: MergeIndex;
+    merges: MergeRange[];
+    row_count: number;
+    col_count: number;
+}
+
+/**
+ * The records of `table` grouped by row, in record order within a row, for
+ * rows below `row_count` (and columns below `col_count`): row r's records are
+ * `order[row_start[r]] .. order[row_start[r + 1] - 1]`.
+ */
+function records_by_row(
+    table: XlsCellTable,
+    row_count: number,
+    col_count: number,
+): { row_start: Int32Array; order: Int32Array } {
+    const inside = (at: number) => table.row(at) < row_count && table.col(at) < col_count;
+    const row_start = new Int32Array(row_count + 1);
+    for (let at = 0; at < table.length; at++) if (inside(at)) row_start[table.row(at) + 1]++;
+    for (let r = 0; r < row_count; r++) row_start[r + 1] += row_start[r];
+    const next = row_start.slice(0, row_count);
+    const order = new Int32Array(row_start[row_count]);
+    for (let at = 0; at < table.length; at++) if (inside(at)) order[next[table.row(at)]++] = at;
+    return { row_start, order };
+}
+
+/**
+ * Marks, among one row's records `order[from] .. order[to - 1]`, each that a
+ * later record of the same cell replaces: `last[col]` is left holding the
+ * position of the record that wins each column.
+ */
+function last_record_per_column(
+    table: XlsCellTable,
+    order: Int32Array,
+    from: number,
+    to: number,
+    last: Int32Array,
+): void {
+    for (let at = from; at < to; at++) last[table.col(order[at])] = at;
+}
+
+/** The Map working set the densifying parser and `fill` read. */
+function packed_to_working(packed: PackedSheetWorking): SheetWorking {
+    const cells = new Map<string, CellData>();
+    const { table } = packed;
+    for (let at = 0; at < table.length; at++) {
+        cells.set(`${table.row(at)}:${table.col(at)}`, table.cell(at));
+    }
+    return {
+        cells,
+        merged_cells: packed.merged_cells,
+        merges: packed.merges,
+        row_count: packed.row_count,
+        col_count: packed.col_count,
+    };
+}
+
+/**
+ * `working_has_formatting` for packed sheets: whether any cell's last record,
+ * where no merge covers it, carries formatting. Like the map version, it
+ * counts cells outside the declared extent.
+ */
+function packed_has_formatting(sheets: readonly PackedSheetWorking[]): boolean {
+    const last = new Int32Array(MAX_XLS_COLUMNS);
+    for (const { table, merged_cells } of sheets) {
+        const { row_start, order } = records_by_row(table, MAX_XLS_ROWS, MAX_XLS_COLUMNS);
+        for (let r = 0; r < MAX_XLS_ROWS; r++) {
+            const from = row_start[r];
+            const to = row_start[r + 1];
+            if (from === to) continue;
+            last_record_per_column(table, order, from, to, last);
+            let covered: ((col: number) => boolean) | undefined;
+            for (let at = from; at < to; at++) {
+                const col = table.col(order[at]);
+                if (last[col] !== at) continue;
+                if (!cell_has_formatting(table.cell(order[at]))) continue;
+                covered ??= merged_cells.row_lookup(r);
+                if (!covered(col)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * `fill_present` for a packed sheet: each populated row's cells (the last
+ * record of each), then the blank or covered remainder of the row, one `set`
+ * per cell, exactly as the map working set fills.
+ */
+function fill_present_packed(packed: PackedSheetWorking, sink: SparseCellSink): void {
+    const { table, row_count, col_count, merged_cells } = packed;
+    const { row_start, order } = records_by_row(table, row_count, col_count);
+    // A row is populated when it holds a cell no merge covers.
+    const populated_rows: number[] = [];
+    for (let r = 0; r < row_count; r++) {
+        if (row_start[r] === row_start[r + 1]) continue;
+        const covered = merged_cells.row_lookup(r);
+        for (let at = row_start[r]; at < row_start[r + 1]; at++) {
+            if (covered(table.col(order[at]))) continue;
+            populated_rows.push(r);
+            break;
+        }
+    }
+    const populated = Int32Array.from(populated_rows);
+    sink.rows(populated);
+    const last = new Int32Array(col_count);
+    const written = new Uint8Array(col_count);
+    for (const r of populated) {
+        written.fill(0);
+        const from = row_start[r];
+        const to = row_start[r + 1];
+        last_record_per_column(table, order, from, to, last);
+        const covered = merged_cells.row_lookup(r);
+        for (let at = from; at < to; at++) {
+            const col = table.col(order[at]);
+            if (last[col] !== at || covered(col)) continue;
+            sink.set(r, col, render_cell(table.cell(order[at])));
+            written[col] = 1;
+        }
+        for (let c = 0; c < col_count; c++) {
+            if (written[c] === 1) continue;
+            sink.set(r, c, covered(c) ? null : render_cell(BLANK_CELL));
+        }
+    }
+}
+
+/** The streaming seam for a packed sheet; its working set is released once filled. */
+function make_packed_streaming_sheet(name: string, packed: PackedSheetWorking): StreamingSheet {
+    let pending: PackedSheetWorking | null = packed;
+    const take = (): PackedSheetWorking => {
+        if (!pending) throw new Error('StreamingSheet.fill called after its working-set was released');
+        const taken = pending;
+        pending = null;
+        return taken;
+    };
+    return {
+        name,
+        rowCount: packed.row_count,
+        columnCount: packed.col_count,
+        merges: packed.merges,
+        fill(sink: CellSink): void {
+            const taken = take();
+            make_streaming_sheet(name, packed_to_working(taken), taken.merges).fill(sink);
+        },
+        fill_present(sink: SparseCellSink): void {
+            fill_present_packed(take(), sink);
+        },
+    };
+}
+
+/**
+ * Scan a sheet's BIFF records into the packed working set (cells + merge cover +
+ * dims + normalized merges). This is the single place that reads a sheet's
+ * records; both the densifying `parse_sheet_records` and the direct-to-store
+ * streaming path consume it, so they cannot diverge.
  */
 function parse_sheet_working(
     records: Iterable<BiffRecord>,
-    sst: string[],
-    xfs: XfEntry[],
-    fonts: FontEntry[],
-    format_map: Map<number, string>,
-    datemode: DateMode,
+    context: XlsCellContext,
     budget: WorkbookBudget,
-): SheetWorking {
+): PackedSheetWorking {
     let row_count = 0;
     let col_count = 0;
-    const cells = new Map<string, CellData>();
+    const cells = new XlsCellTable(context);
     const merges: MergeRange[] = [];
-    // Track last FORMULA cell so a following STRING record can fill its value
-    let pending_formula_key: string | null = null;
-    let pending_formula_style: { bold: boolean; italic: boolean } = { bold: false, italic: false };
+    // The last FORMULA cell with a string result, which a following STRING
+    // record fills.
+    let pending_formula: { row: number; col: number; xf_index: number } | null = null;
 
     for (const rec of records) {
         switch (rec.type) {
@@ -805,16 +1080,8 @@ function parse_sheet_working(
                     warn_malformed_record('Skipping truncated LABELSST record');
                     break;
                 }
-                const row = buf.readUInt16LE(0);
-                const col = buf.readUInt16LE(2);
-                const xf_index = buf.readUInt16LE(4);
-                const sst_index = buf.readUInt32LE(6);
-                const value = sst_index < sst.length ? sst[sst_index] : '';
-                const style = get_style(xf_index, xfs, fonts);
-                cells.set(`${row}:${col}`, {
-                    raw: value, formatted: value,
-                    bold: style.bold, italic: style.italic,
-                });
+                cells.add(buf.readUInt16LE(0), buf.readUInt16LE(2), CELL_SST, buf.readUInt16LE(4),
+                    buf.readUInt32LE(6));
                 break;
             }
 
@@ -824,18 +1091,8 @@ function parse_sheet_working(
                     warn_malformed_record('Skipping truncated NUMBER record');
                     break;
                 }
-                const row = buf.readUInt16LE(0);
-                const col = buf.readUInt16LE(2);
-                const xf_index = buf.readUInt16LE(4);
-                const value = buf.readDoubleLE(6);
-                const style = get_style(xf_index, xfs, fonts);
-                const formatted = format_value(value, xf_index, xfs, format_map, datemode);
-                const raw = get_raw_numeric_cell_value(value, xf_index, xfs, format_map, datemode);
-                cells.set(`${row}:${col}`, {
-                    raw, formatted,
-                    rawType: typeof raw === 'string' ? 'date' : undefined,
-                    bold: style.bold, italic: style.italic,
-                });
+                cells.add(buf.readUInt16LE(0), buf.readUInt16LE(2), CELL_NUMBER, buf.readUInt16LE(4),
+                    buf.readDoubleLE(6));
                 break;
             }
 
@@ -845,18 +1102,8 @@ function parse_sheet_working(
                     warn_malformed_record('Skipping truncated RK record');
                     break;
                 }
-                const row = buf.readUInt16LE(0);
-                const col = buf.readUInt16LE(2);
-                const xf_index = buf.readUInt16LE(4);
-                const value = decode_rk(buf.readInt32LE(6));
-                const style = get_style(xf_index, xfs, fonts);
-                const formatted = format_value(value, xf_index, xfs, format_map, datemode);
-                const raw = get_raw_numeric_cell_value(value, xf_index, xfs, format_map, datemode);
-                cells.set(`${row}:${col}`, {
-                    raw, formatted,
-                    rawType: typeof raw === 'string' ? 'date' : undefined,
-                    bold: style.bold, italic: style.italic,
-                });
+                cells.add(buf.readUInt16LE(0), buf.readUInt16LE(2), CELL_NUMBER, buf.readUInt16LE(4),
+                    decode_rk(buf.readInt32LE(6)));
                 break;
             }
 
@@ -868,17 +1115,7 @@ function parse_sheet_working(
                 const last_col = buf.readUInt16LE(buf.length - 2);
                 let pos = 4;
                 for (let c = first_col; c <= last_col && pos + 6 <= buf.length - 2; c++) {
-                    const xf_index = buf.readUInt16LE(pos);
-                    const rk_val = buf.readInt32LE(pos + 2);
-                    const value = decode_rk(rk_val);
-                    const style = get_style(xf_index, xfs, fonts);
-                    const formatted = format_value(value, xf_index, xfs, format_map, datemode);
-                    const raw = get_raw_numeric_cell_value(value, xf_index, xfs, format_map, datemode);
-                    cells.set(`${row}:${c}`, {
-                        raw, formatted,
-                        rawType: typeof raw === 'string' ? 'date' : undefined,
-                        bold: style.bold, italic: style.italic,
-                    });
+                    cells.add(row, c, CELL_NUMBER, buf.readUInt16LE(pos), decode_rk(buf.readInt32LE(pos + 2)));
                     pos += 6;
                 }
                 break;
@@ -890,26 +1127,9 @@ function parse_sheet_working(
                     warn_malformed_record('Skipping truncated BOOLERR record');
                     break;
                 }
-                const row = buf.readUInt16LE(0);
-                const col = buf.readUInt16LE(2);
-                const xf_index = buf.readUInt16LE(4);
-                const val = buf[6];
                 const is_error = buf[7] === 1;
-                const style = get_style(xf_index, xfs, fonts);
-                if (is_error) {
-                    const error_codes: Record<number, string> = {
-                        0x00: '#NULL!', 0x07: '#DIV/0!', 0x0F: '#VALUE!',
-                        0x17: '#REF!', 0x1D: '#NAME?', 0x24: '#NUM!', 0x2A: '#N/A',
-                    };
-                    const formatted = error_codes[val] ?? `#ERR(${val})`;
-                    cells.set(`${row}:${col}`, { raw: formatted, formatted, bold: style.bold, italic: style.italic });
-                } else {
-                    cells.set(`${row}:${col}`, {
-                        raw: val === 1,
-                        formatted: val === 1 ? 'TRUE' : 'FALSE',
-                        bold: style.bold, italic: style.italic,
-                    });
-                }
+                cells.add(buf.readUInt16LE(0), buf.readUInt16LE(2), is_error ? CELL_ERROR : CELL_BOOLEAN,
+                    buf.readUInt16LE(4), buf[6]);
                 break;
             }
 
@@ -919,14 +1139,7 @@ function parse_sheet_working(
                     warn_malformed_record('Skipping truncated BLANK record');
                     break;
                 }
-                const row = buf.readUInt16LE(0);
-                const col = buf.readUInt16LE(2);
-                const xf_index = buf.readUInt16LE(4);
-                const style = get_style(xf_index, xfs, fonts);
-                cells.set(`${row}:${col}`, {
-                    raw: null, formatted: '',
-                    bold: style.bold, italic: style.italic,
-                });
+                cells.add(buf.readUInt16LE(0), buf.readUInt16LE(2), CELL_BLANK, buf.readUInt16LE(4), 0);
                 break;
             }
 
@@ -936,16 +1149,9 @@ function parse_sheet_working(
                     warn_malformed_record('Skipping truncated LABEL record');
                     break;
                 }
-                const row = buf.readUInt16LE(0);
-                const col = buf.readUInt16LE(2);
-                const xf_index = buf.readUInt16LE(4);
                 const char_count = buf.readUInt16LE(6);
                 const result = read_biff8_string_chunked(rec, 8, char_count);
-                const style = get_style(xf_index, xfs, fonts);
-                cells.set(`${row}:${col}`, {
-                    raw: result.value, formatted: result.value,
-                    bold: style.bold, italic: style.italic,
-                });
+                cells.add_text(buf.readUInt16LE(0), buf.readUInt16LE(2), buf.readUInt16LE(4), result.value);
                 break;
             }
 
@@ -956,70 +1162,39 @@ function parse_sheet_working(
                 const row = buf.readUInt16LE(0);
                 const col = buf.readUInt16LE(2);
                 const xf_index = buf.readUInt16LE(4);
-                const style = get_style(xf_index, xfs, fonts);
-                const key = `${row}:${col}`;
 
-                // Bytes 12-13 of the result (offset 6+6=12, 6+7=13) indicate the type:
-                // If byte 6+6 (offset 12) == 0xFF and byte 6+7 (offset 13) == 0xFF,
-                // the result is NOT a number — check byte 6 for the type.
-                // Actually in BIFF8: result is at offset 6, 8 bytes.
-                // If bytes 12-13 (last 2 of the 8-byte result) == 0xFFFF, it's a special value.
+                // The result is the 8 bytes at offset 6. When its last two
+                // bytes (offset 12-13) are 0xFFFF it is not a number, and
+                // byte 6 says what it is.
                 const result_high = buf.readUInt16LE(12);
                 if (result_high === 0xFFFF) {
                     const result_type = buf[6];
                     if (result_type === 0) {
                         // String result — the actual string comes in a following STRING record
-                        pending_formula_key = key;
-                        pending_formula_style = style;
+                        pending_formula = { row, col, xf_index };
                     } else if (result_type === 1) {
-                        // Boolean
-                        const bool_val = buf[8] === 1;
-                        cells.set(key, {
-                            raw: bool_val,
-                            formatted: bool_val ? 'TRUE' : 'FALSE',
-                            bold: style.bold, italic: style.italic,
-                        });
+                        cells.add(row, col, CELL_BOOLEAN, xf_index, buf[8] === 1 ? 1 : 0);
                     } else if (result_type === 2) {
-                        // Error
-                        const error_codes: Record<number, string> = {
-                            0x00: '#NULL!', 0x07: '#DIV/0!', 0x0F: '#VALUE!',
-                            0x17: '#REF!', 0x1D: '#NAME?', 0x24: '#NUM!', 0x2A: '#N/A',
-                        };
-                        const err_val = buf[8];
-                        const formatted = error_codes[err_val] ?? `#ERR(${err_val})`;
-                        cells.set(key, { raw: formatted, formatted, bold: style.bold, italic: style.italic });
+                        cells.add(row, col, CELL_ERROR, xf_index, buf[8]);
                     } else if (result_type === 3) {
-                        // Empty string
-                        cells.set(key, { raw: '', formatted: '', bold: style.bold, italic: style.italic });
+                        cells.add(row, col, CELL_EMPTY_TEXT, xf_index, 0);
                     }
                 } else {
                     // Numeric result — read as IEEE 754 double
-                    const value = buf.readDoubleLE(6);
-                    const formatted = format_value(value, xf_index, xfs, format_map, datemode);
-                    const raw = get_raw_numeric_cell_value(value, xf_index, xfs, format_map, datemode);
-                    cells.set(key, {
-                        raw,
-                        formatted,
-                        rawType: typeof raw === 'string' ? 'date' : undefined,
-                        bold: style.bold,
-                        italic: style.italic,
-                    });
+                    cells.add(row, col, CELL_NUMBER, xf_index, buf.readDoubleLE(6));
                 }
                 break;
             }
 
             case RT_STRING: {
                 // STRING record follows a FORMULA when the cached result is a string
-                if (!pending_formula_key) break;
+                if (!pending_formula) break;
                 const buf = rec.data;
                 if (buf.length < 2) break;
                 const char_count = buf.readUInt16LE(0);
                 const result = read_biff8_string_chunked(rec, 2, char_count);
-                cells.set(pending_formula_key, {
-                    raw: result.value, formatted: result.value,
-                    bold: pending_formula_style.bold, italic: pending_formula_style.italic,
-                });
-                pending_formula_key = null;
+                cells.add_text(pending_formula.row, pending_formula.col, pending_formula.xf_index, result.value);
+                pending_formula = null;
                 break;
             }
 
@@ -1079,7 +1254,7 @@ function parse_sheet_working(
     const merged_cells = new MergeIndex(disjoint_merges);
 
     return {
-        cells,
+        table: cells,
         merged_cells,
         merges: disjoint_merges,
         row_count,
@@ -1123,7 +1298,9 @@ export function parse_sheet_records(
     datemode: DateMode,
     budget: WorkbookBudget,
 ): SheetData {
-    const working = parse_sheet_working(records, sst, xfs, fonts, format_map, datemode, budget);
+    const working = packed_to_working(
+        parse_sheet_working(records, { sst, xfs, fonts, format_map, datemode }, budget),
+    );
     return {
         name: '',
         rows: densify(working),
@@ -1303,10 +1480,9 @@ export function parse_xls(buffer: Buffer): ParseResult {
             sheets.push({ name: slice.name, rows: [], merges: [], columnCount: 0, rowCount: 0 });
             continue;
         }
-        const working = parse_sheet_working(
-            wb.records.range(slice.range.start, slice.range.end),
-            wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget,
-        );
+        const working = packed_to_working(parse_sheet_working(
+            wb.records.range(slice.range.start, slice.range.end), wb, wb.budget,
+        ));
         workings.push(working);
         sheets.push({
             name: slice.name,
@@ -1332,7 +1508,7 @@ export function parse_xls_streaming(buffer: Buffer): StreamingWorkbook {
     const wb = open_workbook(buffer);
 
     const sheets: StreamingSheet[] = [];
-    const workings: SheetWorking[] = [];
+    const workings: PackedSheetWorking[] = [];
 
     for (const slice of wb.sheets) {
         if (slice.range === null) {
@@ -1340,12 +1516,11 @@ export function parse_xls_streaming(buffer: Buffer): StreamingWorkbook {
             continue;
         }
         const working = parse_sheet_working(
-            wb.records.range(slice.range.start, slice.range.end),
-            wb.sst, wb.xfs, wb.fonts, wb.format_map, wb.datemode, wb.budget,
+            wb.records.range(slice.range.start, slice.range.end), wb, wb.budget,
         );
         workings.push(working);
-        sheets.push(make_streaming_sheet(slice.name, working, working.merges));
+        sheets.push(make_packed_streaming_sheet(slice.name, working));
     }
 
-    return { sheets, hasFormatting: working_has_formatting(workings), warnings: wb.warnings };
+    return { sheets, hasFormatting: packed_has_formatting(workings), warnings: wb.warnings };
 }

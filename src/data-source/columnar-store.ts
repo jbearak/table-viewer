@@ -170,8 +170,10 @@ export class ColumnarStore {
                 return;
             }
             // raw === null normalised to '' — consistent with interface's null = empty cell semantics
-            this.rawIdx[i] = this.intern(cell.raw ?? '');
-            this.fmtIdx[i] = this.intern(cell.formatted);
+            const raw = cell.raw ?? '';
+            this.rawIdx[i] = this.intern(raw);
+            // Most cells show their raw text; one pool lookup serves both.
+            this.fmtIdx[i] = cell.formatted === raw ? this.rawIdx[i] : this.intern(cell.formatted);
             let flags = (cell.bold ? BOLD : 0)
                 | (cell.italic ? ITALIC : 0)
                 | (cell.underline ? UNDERLINE : 0)
