@@ -79,6 +79,14 @@ function canonical_saved_row_format(
     };
 }
 
+function row_dependencies(cells: SavedAppendedRowSnapshot['cells'], format: PendingRowFormat): string {
+    const links = Object.entries(cells).flatMap(([column, cell]) => cell.link == null ? [] : [[column, cell.link]]);
+    const effective = format.kind === 'xlsx' && !format.rowStyleIndex
+        ? { ...format, cellStyleIndexes: format.cellStyleIndexes.map((style) => style === 0 ? null : style) }
+        : format;
+    return JSON.stringify([links, canonical_saved_row_format(effective, false)]);
+}
+
 function saved_row_physical_fingerprint(
     row: Pick<SavedAppendedRowSnapshot, 'cells' | 'format'>,
 ): string {
@@ -101,6 +109,7 @@ export function saved_row_snapshot_fingerprint(
         cells,
         format: canonical_saved_row_format(row.format),
         ...(row.valueKinds === undefined ? {} : { valueKinds: row.valueKinds }),
+        ...(row.rowXmlDigest === undefined ? {} : { rowXmlDigest: row.rowXmlDigest }),
         ...(row.viewerRowHeight === undefined ? {} : {
             viewerRowHeight: row.viewerRowHeight,
         }),
@@ -130,6 +139,7 @@ export function persisted_saved_row_snapshot(
     format: PendingRowFormat,
     physical_cells: Readonly<Record<string, PendingRowCell>>,
     value_kinds?: string,
+    row_xml_digest?: string | null,
 ): SavedAppendedRowSnapshot {
     const cells: Record<string, PendingRowCell> = {};
     const columns = new Set([
@@ -158,6 +168,7 @@ export function persisted_saved_row_snapshot(
         cells: Object.freeze(cells),
         format,
         ...(value_kinds === undefined ? {} : { valueKinds: value_kinds }),
+        ...(row_xml_digest === undefined ? {} : { rowXmlDigest: row_xml_digest }),
         ...(viewer_row_height === undefined ? {} : {
             viewerRowHeight: viewer_row_height,
         }),
@@ -231,11 +242,13 @@ export function physical_row_receipt_reader(
     xlsx_bytes: Uint8Array,
 ): {
     readonly format_at: (index: number) => PendingRowFormat;
+    readonly digest_at: (index: number) => string | null;
     readonly value_kinds_at: (index: number, cells: Readonly<Record<string, PendingRowCell>>) => string;
 } {
     const reader = physical_row_reader(source, sheet_index, source_rows, xlsx_bytes);
     return {
         format_at: reader.format_at,
+        digest_at: reader.digest_at,
         value_kinds_at: (index, cells) => stored_value_kinds(cells, reader.kinds_at(index)),
     };
 }
@@ -283,6 +296,7 @@ function physical_row_reader(
 ): {
     readonly format_at: (index: number) => PendingRowFormat;
     readonly note_rows: () => ReadonlySet<number>;
+    readonly digest_at: (index: number) => string | null;
     readonly kinds_at: (index: number) => ReadonlyMap<number, string>;
 } {
     if (xlsx_bytes === undefined) {
@@ -290,6 +304,7 @@ function physical_row_reader(
             format_at: () => ({ kind: 'none' }),
             note_rows: () => NO_NOTE_ROWS,
             kinds_at: () => NO_KINDS,
+            digest_at: () => null,
         };
     }
     const sheet = source.meta().sheets[sheet_index];
@@ -319,10 +334,7 @@ function physical_row_reader(
 export function saved_row_unchanged(
     source: DataSource,
     sheet_index: number,
-    saved: {
-        readonly sourceRow: number;
-        readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format' | 'valueKinds'>;
-    },
+    saved: SavedRowEntry,
     xlsx_bytes: Uint8Array | undefined,
 ): boolean {
     return first_changed_saved_row(source, sheet_index, [saved], xlsx_bytes) === -1;
@@ -330,7 +342,7 @@ export function saved_row_unchanged(
 
 type SavedRowEntry = {
     readonly sourceRow: number;
-    readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format' | 'valueKinds'>;
+    readonly savedRow: Pick<SavedAppendedRowSnapshot, 'cells' | 'format' | 'valueKinds' | 'rowXmlDigest'>;
 };
 
 /**
@@ -360,7 +372,7 @@ export function first_unremovable_saved_row(
     if (saved.length === 0) return undefined;
     // Format first, as every caller did before this was shared: when both
     // reads fail, the package error is the one reported.
-    const { format_at, note_rows, kinds_at } = physical_row_reader(
+    const { format_at, note_rows, kinds_at, digest_at } = physical_row_reader(
         source,
         sheet_index,
         saved.map((entry) => entry.sourceRow),
@@ -373,6 +385,16 @@ export function first_unremovable_saved_row(
         // next row written at that position would wear it.
         if (note_rows().has(entry.sourceRow)) return { index, reason: 'changed' };
         const cells = source_row_cells_for_fingerprint(source, sheet_index, entry.sourceRow);
+        const digest = entry.savedRow.rowXmlDigest;
+        if (xlsx_bytes !== undefined && digest !== undefined) {
+            // The XML owns values, types and runs. Projecting these again can
+            // lose e.g. text under a different SpreadsheetML prefix. Links
+            // and the definitions behind style indexes live outside the row.
+            if (digest === null || digest !== digest_at(index)
+                || row_dependencies(cells, format) !== row_dependencies(entry.savedRow.cells, entry.savedRow.format)
+            ) return { index, reason: 'changed' };
+            continue;
+        }
         if (saved_row_physical_fingerprint({
             cells,
             format,
