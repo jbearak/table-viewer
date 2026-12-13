@@ -159,6 +159,73 @@ export interface ReplayedRectangleLink {
     readonly changed: boolean;
 }
 
+const COLUMN_BASE = 16_384;
+
+function column_nodes(box: LinkRectangle, visit: (node: number) => void) {
+    let left = COLUMN_BASE + box.firstColumn, right = COLUMN_BASE + box.lastColumn + 1;
+    while (left < right) {
+        if (left & 1) visit(left++);
+        if (right & 1) visit(--right);
+        left >>>= 1;
+        right >>>= 1;
+    }
+}
+
+/** Last worksheet range covering each cut source. The grid needs just
+ * the highest index, even if thousands of links overlap. Keep a max heap
+ * per column node and discard expired ranges when they reach the top. */
+export function last_covering_ranges(
+    ranges: readonly LinkRectangle[],
+    cells: { row: number; col: number }[],
+): Map<string, number> {
+    const result = new Map<string, number>();
+    if (!ranges.length || !cells.length) return result;
+    const starts = ranges.map((_, i) => i).sort((a, b) => ranges[a].firstRow - ranges[b].firstRow);
+    const active = new Map<number, number[]>();
+    let start = 0;
+    for (const { row, col } of cells.sort((a, b) => a.row - b.row)) {
+        while (start < starts.length && ranges[starts[start]].firstRow <= row) {
+            const index = starts[start++];
+            if (ranges[index].lastRow < row) continue;
+            column_nodes(ranges[index], node => {
+                const heap = active.get(node);
+                if (!heap) {
+                    active.set(node, [index]);
+                    return;
+                }
+                let i = heap.length;
+                while (i && heap[(i - 1) >> 1] < index) {
+                    heap[i] = heap[(i - 1) >> 1];
+                    i = (i - 1) >> 1;
+                }
+                heap[i] = index;
+            });
+        }
+        if (col >= COLUMN_BASE) continue;
+        let last = -1;
+        for (let node = COLUMN_BASE + col; node > 0; node >>>= 1) {
+            const heap = active.get(node);
+            if (!heap) continue;
+            while (heap.length && ranges[heap[0]].lastRow < row) {
+                const tail = heap.pop()!;
+                if (!heap.length) break;
+                let i = 0;
+                while (2 * i + 1 < heap.length) {
+                    let child = 2 * i + 1;
+                    if (heap[child + 1] > heap[child]) child++;
+                    if (heap[child] <= tail) break;
+                    heap[i] = heap[child];
+                    i = child;
+                }
+                heap[i] = tail;
+            }
+            if (heap.length) last = Math.max(last, heap[0]);
+        }
+        if (last >= 0) result.set(cell_key(row, col), last);
+    }
+    return result;
+}
+
 /** Sweep in row order. Each active link occupies disjoint nodes of a
  * segment tree over Excel's columns. A point lookup walks just the 15
  * ancestors of its leaf, even in a gap between thousands of tall links. */
@@ -166,7 +233,6 @@ function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?:
     const starts = entries.sort((a, b) => a.box.firstRow - b.box.firstRow);
     const ends = entries.slice().sort((a, b) => a.box.lastRow - b.box.lastRow);
     let start = 0, end = 0;
-    const base = 16_384;
     const active = new Map<number, Set<T>>();
     const update = (range: T, add: boolean) => {
         const change = (node: number) => {
@@ -175,13 +241,7 @@ function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?:
             else if (set) set.add(range);
             else active.set(node, new Set([range]));
         };
-        let left = base + range.box.firstColumn, right = base + range.box.lastColumn + 1;
-        while (left < right) {
-            if (left & 1) change(left++);
-            if (right & 1) change(--right);
-            left >>>= 1;
-            right >>>= 1;
-        }
+        column_nodes(range.box, change);
     };
     return function* (row: number, column: number): Generator<T> {
         while (start < starts.length && starts[start].box.firstRow <= row) {
@@ -189,7 +249,7 @@ function covering_ranges<T extends { box: LinkRectangle }>(entries: T[], stats?:
             if (range.box.lastRow >= row) update(range, true);
         }
         while (end < ends.length && ends[end].box.lastRow < row) update(ends[end++], false);
-        for (let node = base + column; node > 0; node >>>= 1) {
+        for (let node = COLUMN_BASE + column; node > 0; node >>>= 1) {
             if (stats) stats.visits++;
             const set = active.get(node);
             if (set) yield* set;

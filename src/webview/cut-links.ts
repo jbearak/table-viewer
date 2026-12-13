@@ -1,23 +1,29 @@
 import { cell_key } from '../cell-key';
 import type { CellHyperlink, RichCellFields } from '../cell-content';
 import type { SheetMeta } from '../data-source/interface';
-import { covers, replay_cell_links } from '../cut-link-replay';
+import { last_covering_ranges, replay_cell_links } from '../cut-link-replay';
 import type { XlsxFormulaCellMove } from '../xlsx-formula';
 
 export type CutLink = CellHyperlink | null | 'unknown';
 type ReadCell = (row: number, column: number) => Pick<RichCellFields, 'hyperlink' | 'hyperlinkRangeOffset'> | null | undefined;
 
-function loaded_link(read: ReadCell, row: number, column: number, ranges: SheetMeta['hyperlinkRanges'] = []): CutLink {
-    const cell = read(row, column);
-    if (cell === undefined) return 'unknown';
-    // Save moves the last element covering the source. Only later ranges
-    // can supersede the cell's own link.
-    const offset = cell?.hyperlinkRangeOffset ?? 0;
-    for (let i = ranges.length - 1; i >= offset; i--) {
-        const range = ranges[i];
-        if (covers(range, row, column)) return range.link;
-    }
-    return cell?.hyperlink ?? null;
+function loaded_links(
+    read: ReadCell, retained_rows: number, ranges: SheetMeta['hyperlinkRanges'],
+    sources: () => { row: number; col: number }[],
+) {
+    // Captured or already replayed sources need no worksheet lookup.
+    let covering: Map<string, number> | undefined;
+    return (row: number, col: number): CutLink => {
+        if (row >= retained_rows) return null;
+        const cell = read(row, col);
+        if (cell === undefined) return 'unknown';
+        if (ranges?.length) {
+            covering ??= last_covering_ranges(ranges, sources());
+            const index = covering.get(cell_key(row, col));
+            if (index !== undefined && index >= (cell?.hyperlinkRangeOffset ?? 0)) return ranges[index].link;
+        }
+        return cell?.hyperlink ?? null;
+    };
 }
 
 // The edit store survives sheet switches. Keep these display hints out of drafts
@@ -34,10 +40,11 @@ export function capture_cut_links(
     ranges?: SheetMeta['hyperlinkRanges'],
 ): void {
     const links = new Map<string, CutLink>();
+    const loaded = loaded_links(read, retained_rows, ranges, () => [...sources]);
     for (const { row, col } of sources) {
         const key = cell_key(row, col);
         const prior = replayed.get(key);
-        const link = prior !== undefined ? prior : row >= retained_rows ? null : loaded_link(read, row, col, ranges);
+        const link = prior !== undefined ? prior : loaded(row, col);
         // Leave an unloaded source uncaptured so a later page can supply it.
         if (link !== 'unknown') links.set(key, link);
     }
@@ -56,13 +63,12 @@ export function replay_grid_links(
     ranges?: SheetMeta['hyperlinkRanges'],
 ): ReadonlyMap<string, CutLink> {
     const gestures = captures.get(store);
-    return replay_cell_links<CellHyperlink>(
-        moves.filter((move) => move.sheetIndex === sheet).map((move) => ({
-            ...move,
-            link: gestures?.get(move.order ?? 0)?.get(cell_key(move.sourceRow, move.sourceColumn)),
-        })),
-        (row, column) => row >= retained_rows ? null : loaded_link(read, row, column, ranges),
-    );
+    const local = moves.filter(move => move.sheetIndex === sheet).map(move => ({
+        ...move,
+        link: gestures?.get(move.order ?? 0)?.get(cell_key(move.sourceRow, move.sourceColumn)),
+    }));
+    return replay_cell_links<CellHyperlink>(local, loaded_links(read, retained_rows, ranges, () =>
+        local.map(move => ({ row: move.sourceRow, col: move.sourceColumn }))));
 }
 
 export function visible_link(
