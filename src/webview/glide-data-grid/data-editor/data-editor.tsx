@@ -75,6 +75,7 @@ import {
     withoutCopyProvenance,
     type ClipboardAction,
     type CopyBuffer,
+    type CutSourceCell,
     type CutSourceIdentity,
 } from "./copy-paste.js";
 import { useRemAdjuster } from "./use-rem-adjuster.js";
@@ -718,9 +719,16 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      *
      * The grid will not attempt to add additional rows if more data is pasted then can fit. In that case it is
      * advisable to simply return false from onPaste and handle the paste manually.
+     *
+     * Fork addition: a paste that moves a matched cut also receives the cut's
+     * source cells, so the host can refuse the move before anything changes.
      * @group Editing
      */
-    readonly onPaste?: ((target: Item, values: readonly (readonly string[])[]) => boolean) | boolean;
+    readonly onPaste?: ((
+        target: Item,
+        values: readonly (readonly string[])[],
+        cutSources?: readonly CutSourceCell[],
+    ) => boolean) | boolean;
     /** Admit enough rows for one rectangular paste before any destination cell changes. */
     readonly onPasteRowsNeeded?: (
         count: number,
@@ -4010,7 +4018,9 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                         (typeof onPaste === "function" &&
                             onPaste?.(
                                 [target[0] - rowMarkerOffset, target[1]],
-                                data.map(r => r.map(cb => cb.rawValue?.toString() ?? ""))
+                                data.map(r => r.map(cb => cb.rawValue?.toString() ?? "")),
+                                // Fork addition: the matched cut's source cells.
+                                cutSources,
                             ) !== true)
                     ) {
                         return;

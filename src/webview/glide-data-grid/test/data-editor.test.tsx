@@ -3107,7 +3107,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
         const pasteSpy = vi.fn((_target: any, _values: any) => true);
         vi.useFakeTimers();
         render(
-            <EventedDataEditor {...basicProps} onGridSelectionChange={spy} onPaste={(...args) => pasteSpy(...args)} />,
+            <EventedDataEditor {...basicProps} onGridSelectionChange={spy} onPaste={(target, values) => pasteSpy(target, values)} />,
             {
                 wrapper: Context,
             }
@@ -5044,7 +5044,7 @@ a new line char ""more quotes"" plus a tab  ."	https://google.com`)
                 {...basicProps}
                 getCellsForSelection={true}
                 onGridSelectionChange={spy}
-                onPaste={(...args) => pasteSpy(...args)}
+                onPaste={(target, values) => pasteSpy(target, values)}
             />,
             {
                 wrapper: Context,

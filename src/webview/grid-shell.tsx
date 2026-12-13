@@ -1147,6 +1147,23 @@ export function multiple_selections_message(action: 'copy' | 'cut'): string {
 export const NATIVE_CUT_WITHHELD_MESSAGE =
     'Nothing was cut: some of the selected rows are too large to display.';
 
+/** A paste over rows not loaded yet, refused before any cell or row changes. */
+export const NATIVE_PASTE_UNLOADED_MESSAGE =
+    'Nothing was pasted: some destination rows are not loaded yet. Scroll through them, then paste again.';
+/** A cut's paste whose source rows were evicted since the cut. */
+export const NATIVE_PASTE_CUT_UNLOADED_MESSAGE =
+    'Nothing was pasted: some of the cut rows are no longer loaded. Scroll back through them, then paste again.';
+/** A paste that would change a row too large to display, whose cells read as a blank stand-in. */
+export const NATIVE_PASTE_WITHHELD_MESSAGE =
+    'Nothing was pasted: some of the rows it would change are too large to display.';
+
+/** What GridShell reads of a cut source cell Glide hands `onPaste`. */
+interface PasteCutSource {
+    readonly rowIdentity: RowIdentity;
+    /** Where the cell was when it was cut, in display rows. */
+    readonly gridLocation: readonly [number, number];
+}
+
 /** Build the row-owned history transition represented by two store snapshots. */
 export function pending_row_history_changes(
     worksheet: WorksheetTarget,
@@ -13283,11 +13300,89 @@ export function GridShell({
         },
         [on_cells_edited, run_with_ticket],
     );
+    // Glide writes nothing to a cell of an unloaded row (it has no source
+    // identity, so it reads as refused), and only a cut counts that missing
+    // write as an incomplete paste. So the whole rectangle is admitted here,
+    // before Glide appends a row or writes a cell: every existing destination
+    // row it covers, and every row a cut moves from, must be loaded with its
+    // cells. Rows the paste appends are not checked (they do not exist yet),
+    // nor are rows whose destination cells are all covered merge cells, which
+    // take no write. Pending rows live in the store, so they are loaded.
+    const loaded_paste_rows = useCallback((
+        target: Item,
+        values: readonly (readonly string[])[],
+        cut_sources: readonly PasteCutSource[] | undefined,
+    ): boolean => {
+        // First: the host answered rows unavailable (the file changed on
+        // disk), so every resident source row is outdated.
+        if (report_rows_unavailable()) return false;
+        const projection = pending_projection_ref.current;
+        // A source-backed row's state; undefined for a pending or removed row.
+        const row_state = (row: number): 'loaded' | 'unloaded' | 'withheld' | undefined => {
+            const projected = projection.row_at(row);
+            if (projected !== undefined && projected.kind !== 'source') return undefined;
+            const source_display_row = projected?.kind === 'source' ? projected.sourceDisplayRow : row;
+            // First: a workbook's heavy row is a resident page that stops
+            // short of it, which reads as no row but will never load.
+            if (is_row_withheld(source_display_row)) return 'withheld';
+            return get_row_ref.current(source_display_row) === undefined ? 'unloaded' : 'loaded';
+        };
+        const width = values.reduce((max, row) => Math.max(max, row.length), 0);
+        const first_column = Math.max(0, target[0]);
+        const end_column = Math.min(display_column_count, target[0] + width);
+        const end_row = Math.min(projection.rowCount, target[1] + values.length);
+        let failure: string | undefined;
+        for (let row = Math.max(0, target[1]); row < end_row && failure === undefined; row++) {
+            const state = row_state(row);
+            if (state === undefined) continue;
+            const covered = merge_index.row_lookup(row);
+            let writes = false;
+            for (let column = first_column; column < end_column && !writes; column++) {
+                writes = !covered(column);
+            }
+            if (!writes) continue;
+            if (state === 'unloaded') failure = NATIVE_PASTE_UNLOADED_MESSAGE;
+            else if (state === 'withheld') failure = NATIVE_PASTE_WITHHELD_MESSAGE;
+        }
+        const seen = new Set<string>();
+        for (const { rowIdentity, gridLocation } of cut_sources ?? []) {
+            if (failure !== undefined) break;
+            const key = rowIdentity.kind === 'source'
+                ? `source:${rowIdentity.sourceRow}`
+                : `pending:${rowIdentity.pendingRowId}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            // A source row is found by identity only while it is resident, so
+            // an evicted one is not found: where the cut left it, an unloaded
+            // row is taken as it. A row the cut no longer finds otherwise is
+            // refused, and said, when the move is applied (`on_cells_edited`).
+            const row = projection.display_row_for_identity(rowIdentity);
+            const state = row !== undefined
+                ? row_state(row)
+                : rowIdentity.kind === 'source' && row_state(gridLocation[1]) === 'unloaded'
+                    ? 'unloaded'
+                    : undefined;
+            if (state === undefined) continue;
+            if (state === 'unloaded') failure = NATIVE_PASTE_CUT_UNLOADED_MESSAGE;
+            else if (state === 'withheld') failure = NATIVE_PASTE_WITHHELD_MESSAGE;
+        }
+        if (failure === undefined) return true;
+        host_bridge.postMessage({ type: 'showWarning', message: failure });
+        return false;
+    }, [display_column_count, is_row_withheld, merge_index, report_rows_unavailable]);
     const allow_paste_for_glide = useCallback(
-        (target: Item, values: readonly (readonly string[])[]): boolean => (
-            run_with_ticket(running_paste_ticket(), () => allow_rectangular_paste(target, values))
+        (
+            target: Item,
+            values: readonly (readonly string[])[],
+            cut_sources?: readonly PasteCutSource[],
+        ): boolean => (
+            run_with_ticket(running_paste_ticket(), () => (
+                // Without appends, a paste wider than the columns is clipped, as before.
+                (on_append_rows === undefined || allow_rectangular_paste(target, values))
+                && loaded_paste_rows(target, values, cut_sources)
+            ))
         ),
-        [allow_rectangular_paste, run_with_ticket, running_paste_ticket],
+        [allow_rectangular_paste, loaded_paste_rows, on_append_rows, run_with_ticket, running_paste_ticket],
     );
 
     // Controlled keyboard nav. Tab/Shift+Tab use row-major wrapping and
@@ -14473,9 +14568,7 @@ export function GridShell({
                 onItemHovered={on_item_hovered}
                 onMouseMove={on_mouse_move}
                 onCellsEdited={on_cells_edited_for_glide}
-                onPaste={editable_cells
-                    ? on_append_rows === undefined ? true : allow_paste_for_glide
-                    : false}
+                onPaste={editable_cells ? allow_paste_for_glide : false}
                 // A paste before a session exists waits here for one, and is
                 // then assembled against the grid that holds it. Passed with
                 // a session too: the hook is where a paste takes its ticket,
