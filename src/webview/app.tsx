@@ -877,8 +877,12 @@ export const SAVE_AFTER_PASTE_BLOCKED_MESSAGE =
 /** The same, when no table came back to take it after the paste's grid went away. */
 export const SAVE_AFTER_PASTE_NO_GRID_MESSAGE =
     "Your Save didn't run because the table was not shown again after the paste. Press Save again.";
-/** How long a Save deferred behind a paste waits for a grid to mount before it says it did not run. */
-const SAVE_AFTER_PASTE_GRID_WAIT_MS = 10_000;
+/**
+ * How long a Save deferred behind a paste waits for a grid to mount, or for
+ * an Undo, Redo or view change pressed before it to resolve, before it runs
+ * anyway or says it did not.
+ */
+const SAVE_AFTER_PASTE_WAIT_MS = 10_000;
 /** How long a header change waits for the host to acknowledge the session's publications. */
 const HEADER_ACK_WAIT_MS = 15_000;
 /** After this long without a result, the person is told to reload. */
@@ -12467,13 +12471,21 @@ export function App(): React.JSX.Element {
     // the ordinary Save, by whichever grid is mounted then: one that replaced
     // the paste's grid (a refresh mid-wait) or, if none is mounted yet, the
     // next one.
-    const save_after_paste_ref = useRef<{
+    type SaveAfterPaste = {
         readonly ticket: number;
         readonly document: number;
         readonly session: string | undefined;
-    } | null>(null);
-    const save_after_paste_timer_ref = useRef<number | undefined>(undefined);
-    const run_save_after_paste = useCallback(() => {
+        /** Its bound on waiting, armed the first time it has to wait. */
+        timer?: number;
+    };
+    const save_after_paste_ref = useRef<SaveAfterPaste | null>(null);
+    /** Let `save` go (it ran, or will not), with its timer. */
+    const settle_save_after_paste = useCallback((save: SaveAfterPaste) => {
+        window.clearTimeout(save.timer);
+        save.timer = undefined;
+        if (save_after_paste_ref.current === save) save_after_paste_ref.current = null;
+    }, []);
+    const run_save_after_paste = useCallback((waited = false) => {
         const save = save_after_paste_ref.current;
         if (save === null) return;
         // Another document replaced this one before the paste ended (whether
@@ -12481,7 +12493,7 @@ export function App(): React.JSX.Element {
         // state, not from what was asked to be saved, and this Save is not
         // the person's for them.
         if (history_document_ref.current !== save.document) {
-            save_after_paste_ref.current = null;
+            settle_save_after_paste(save);
             host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_REPLACED_MESSAGE });
             return;
         }
@@ -12490,31 +12502,39 @@ export function App(): React.JSX.Element {
         // saved, and what was is gone with its session. Said, as every Save
         // that does not run is.
         if (csv_edit_session_id_ref.current !== save.session) {
-            save_after_paste_ref.current = null;
+            settle_save_after_paste(save);
             host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_SESSION_ENDED_MESSAGE });
             return;
         }
-        // No grid is mounted: it waits for the next, but not for ever. (A
-        // window that must be reopened mounts none, and says so below.)
-        if (editing_ref.current === null && !reopen_required_ref.current) {
-            if (save_after_paste_timer_ref.current === undefined) {
-                save_after_paste_timer_ref.current = window.setTimeout(() => {
-                    save_after_paste_timer_ref.current = undefined;
-                    if (save_after_paste_ref.current !== save || editing_ref.current !== null) return;
-                    save_after_paste_ref.current = null;
+        // It waits, in the order the person pressed things, for: a grid to
+        // take it (none is mounted: a window that must be reopened mounts
+        // none, and says so below); and a press of Undo or Redo made before
+        // it, or a replay, sort or view change still being applied, to
+        // resolve. A render follows each of those, and runs this again. Not
+        // for ever: past the bound it runs, or says it could not.
+        const no_grid = editing_ref.current === null && !reopen_required_ref.current;
+        const history_busy = !reopen_required_ref.current
+            && !header_fence_ref.current
+            && !with_gesture_ticket(save.ticket, () => edit_gestures_admitted());
+        if (!waited && (no_grid || history_busy)) {
+            save.timer ??= window.setTimeout(() => {
+                save.timer = undefined;
+                if (save_after_paste_ref.current !== save) return;
+                if (editing_ref.current === null && !reopen_required_ref.current) {
+                    settle_save_after_paste(save);
                     host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_NO_GRID_MESSAGE });
-                }, SAVE_AFTER_PASTE_GRID_WAIT_MS);
-            }
+                    return;
+                }
+                run_save_after_paste_ref.current(true);
+            }, SAVE_AFTER_PASTE_WAIT_MS);
             return;
         }
-        window.clearTimeout(save_after_paste_timer_ref.current);
-        save_after_paste_timer_ref.current = undefined;
-        save_after_paste_ref.current = null;
+        settle_save_after_paste(save);
         // The ordinary Save, as the toolbar's (`request_save_or_remain_dirty`),
         // under the ticket the press took. Every way it does not start is
         // said: the fences say why themselves; anything else (a replay or a
-        // view change still being applied) is said here, since the person
-        // pressed Save a while ago and has moved on.
+        // view change still being applied past the bound) is said here, since
+        // the person pressed Save a while ago and has moved on.
         let started = false;
         let said = false;
         with_gesture_ticket(save.ticket, () => {
@@ -12532,18 +12552,30 @@ export function App(): React.JSX.Element {
         if (!started && !said && edit_session_registry_ref.current!.has_dirty_entries()) {
             host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_BLOCKED_MESSAGE });
         }
-    }, [say_history, warn_save_waits_for_header, with_gesture_ticket]);
+    }, [
+        edit_gestures_admitted,
+        say_history,
+        settle_save_after_paste,
+        warn_save_waits_for_header,
+        with_gesture_ticket,
+    ]);
+    const run_save_after_paste_ref = useRef(run_save_after_paste);
+    run_save_after_paste_ref.current = run_save_after_paste;
     const defer_save_for_paste = useCallback(() => {
-        const save = {
+        const save: SaveAfterPaste = {
             ticket: gesture_ticket(),
             document: history_document_ref.current,
             session: csv_edit_session_id_ref.current,
         };
         return () => {
+            // One Save waits at a time: a newer one (a later session's)
+            // replaces the older, whose bound goes with it.
+            const older = save_after_paste_ref.current;
+            if (older !== null && older !== save) settle_save_after_paste(older);
             save_after_paste_ref.current = save;
             run_save_after_paste();
         };
-    }, [gesture_ticket, run_save_after_paste]);
+    }, [gesture_ticket, run_save_after_paste, settle_save_after_paste]);
     useEffect(() => {
         // After the grid's own effects: a grid mounted now has its handle set.
         run_save_after_paste();

@@ -608,15 +608,27 @@ it('runs a deferred Save before a press of Undo made after it, and refuses a Sav
             history_press_held: () => held,
             on_history_hold_gesture,
             gestures_admitted: () => !held || (ambient !== undefined && ambient < epoch),
+            // The paste runs under the ticket its event took, as App's do.
+            gesture_ticket: () => epoch,
+            with_gesture_ticket: ((ticket: number, run: () => unknown) => {
+                const outer = ambient;
+                ambient = ticket;
+                try {
+                    return run();
+                } finally {
+                    ambient = outer;
+                }
+            }) as GridShellProps['with_gesture_ticket'],
             // App's runner: the ordinary Save, under the ticket taken when it was asked for.
             on_save_deferred_for_paste: () => {
                 const ticket = epoch;
                 return () => editing_ref_runs.push(() => {
+                    const outer = ambient;
                     ambient = ticket;
                     try {
                         (ctx_editing() as { request_save(): boolean }).request_save();
                     } finally {
-                        ambient = undefined;
+                        ambient = outer;
                     }
                 });
             },
@@ -631,11 +643,23 @@ it('runs a deferred Save before a press of Undo made after it, and refuses a Sav
     // Then Undo, held behind the paste.
     epoch += 1;
     held = true;
+    let saved: { edits: number; appended: number; undo: number } | undefined;
+    view.on_save_request.mockImplementation(() => {
+        saved = {
+            edits: view.store.snapshot().size,
+            appended: view.pending.snapshot().appendedRows.length,
+            undo: view.history.snapshot().undoStack.length,
+        };
+        return undefined;
+    });
     view.release_append();
     await finish();
+    // The paste, made before the press, landed whole.
+    expect(ctx.warnings).toEqual([]);
     await vi.waitUntil(() => editing_ref_runs.length > 0);
     act(() => { editing_ref_runs[0]!(); });
     expect(view.on_save_request).toHaveBeenCalledTimes(1);
+    expect(saved).toEqual({ edits: 30, appended: 30, undo: 1 });
     expect(on_history_hold_gesture).not.toHaveBeenCalled();
     // A Save asked for now, after the press, waits for it, and says so.
     act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });

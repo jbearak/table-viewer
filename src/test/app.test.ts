@@ -10184,6 +10184,51 @@ describe('editing session save and release', () => {
         });
     });
 
+    it('gives a Save deferred after a dropped one its own bound on waiting for a grid', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        const { post_message } = await render_app();
+        const capabilities = (session: string) => ({
+            csvEditable: true,
+            csvEditingSupported: true,
+            csvEditSessionId: session,
+        });
+        await dispatch_host_message(initial_snapshot_message(make_meta(['People'], false), {
+            capabilities: capabilities('session-a'),
+        }));
+        const props = grid_shell_mock.latest_props!;
+        const editing_ref = props.editing_ref as { current: unknown };
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            // The first waits for a grid, then its session ends and it is dropped.
+            const first = (props.on_save_deferred_for_paste as () => () => void)();
+            editing_ref.current = null;
+            await act(async () => { first(); });
+            await dispatch_host_message(refresh_snapshot_message(make_meta(['People'], false), {
+                capabilities: capabilities('session-b'),
+            }));
+            const app = await import('../webview/app');
+            expect(post_message).toHaveBeenCalledWith({
+                type: 'showWarning',
+                message: app.SAVE_AFTER_PASTE_SESSION_ENDED_MESSAGE,
+            });
+            // The next, in the new session, also finds no grid: it says so in time.
+            const second = (grid_shell_mock.latest_props!.on_save_deferred_for_paste as () => () => void)();
+            editing_ref.current = null;
+            (grid_shell_mock.latest_props!.editing_ref as { current: unknown }).current = null;
+            post_message.mockClear();
+            grid_shell_mock.request_save.mockClear();
+            await act(async () => { second(); });
+            await act(async () => { vi.advanceTimersByTime(10_000); });
+            expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
+            expect(post_message).toHaveBeenCalledWith({
+                type: 'showWarning',
+                message: app.SAVE_AFTER_PASTE_NO_GRID_MESSAGE,
+            });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('does not run a Save deferred behind a paste in an edit session begun after its own ended', async () => {
         grid_shell_mock.request_save.mockReturnValue(true);
         const { post_message } = await render_app();
@@ -23038,6 +23083,31 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
                 expect(warnings(post_message)).toEqual([
                     'Undo did not run because the change made before it was not applied.',
                 ]);
+            });
+
+            it('runs a Save deferred behind a paste, pressed after a held Undo, once that Undo resolves, and says the Undo did not run', async () => {
+                grid_shell_mock.request_save.mockReturnValue(true);
+                const { post_message } = await render_app();
+                await two_steps(post_message);
+                // The paste, made before the press.
+                const paste_ticket = props().gesture_ticket!();
+                await undo_via_menu();
+                await undo_via_menu();
+                expect(props().history_press_held?.()).toBe(true);
+                // Save, pressed after the held press, deferred behind the paste.
+                const asked = props().on_save_deferred_for_paste!();
+                grid_shell_mock.request_save.mockClear();
+                await act(async () => { asked(); });
+                // It waits for the press made before it.
+                expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
+                // The paste ended without recording: the held Undo is dropped, and said.
+                await act(async () => { props().on_gesture_unrecorded?.(paste_ticket); });
+                await complete_replay(post_message);
+                await vi.waitUntil(() => grid_shell_mock.request_save.mock.calls.length > 0);
+                expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+                expect(warnings(post_message)).toContain(
+                    'Undo did not run because the change made before it was not applied.',
+                );
             });
 
             it('drops a held press when the grid does not install rows the host admitted for a gesture made before it', async () => {
