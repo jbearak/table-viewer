@@ -131,6 +131,9 @@ async function mount(options: {
     readonly hold_append?: boolean;
     /** App's runner for a Save deferred behind a paste; by default the grid's own Save, as App's reaches it. */
     readonly on_save_after_paste?: () => void;
+    /** Show `append_in_flight` while App adds rows, as App does for a held append. */
+    readonly show_append_in_flight?: boolean;
+    readonly extra_props?: Partial<GridShellProps>;
 } = {}) {
     const total = options.rows ?? ROWS;
     const source = new CsvDataSource(Buffer.from(csv_of(total)), ',', total, { firstRowIsHeader: true });
@@ -155,7 +158,13 @@ async function mount(options: {
     const on_save_request = vi.fn((): unknown => undefined);
     const editing_ref: { current: { request_save(): boolean } | null } = { current: null };
     const on_append_rows = vi.fn(async (count: number): Promise<AppendRowsAdmission> => {
+        if (options.show_append_in_flight) {
+            act(() => { ui.rerender(React.createElement(GridShell, { ...props, append_in_flight: true })); });
+        }
         if (options.hold_append) await new Promise<void>((resolve) => { held_appends.push(resolve); });
+        if (options.show_append_in_flight) {
+            act(() => { ui.rerender(React.createElement(GridShell, props)); });
+        }
         return admission(count);
     });
     const admission = (count: number): AppendRowsAdmission => ({
@@ -192,7 +201,9 @@ async function mount(options: {
         on_append_rows,
         on_save_request,
         editing_ref,
-        on_save_after_paste: options.on_save_after_paste ?? (() => { editing_ref.current?.request_save(); }),
+        on_save_deferred_for_paste: () => options.on_save_after_paste
+            ?? (() => { editing_ref.current?.request_save(); }),
+        ...options.extra_props,
     } as unknown as GridShellProps;
     const ui = render(React.createElement(GridShell, props));
     const canvas = ui.getByTestId('data-grid-canvas');
@@ -259,6 +270,7 @@ async function mount(options: {
     return {
         store, history, pending, on_append_rows, on_save_request, show, select, take, start_paste, paste_at,
         unmount: () => ui.unmount(),
+        editing: () => editing_ref.current,
         scroll_through, text,
         release_append: () => held_appends.shift()?.(),
         /** Answer later requests with another source row for each display row. */
@@ -561,6 +573,71 @@ it('runs a Save asked for while two pastes are queued after both, losing neither
     expect(view.on_save_request).toHaveBeenCalledTimes(1);
     expect(saved).toEqual({ undo: 2 });
     expect(ctx.warnings).toEqual([]);
+});
+
+it('takes Cmd+S while App adds the rows the paste appends, though the cells are not editable then', async () => {
+    const view = await mount({ hold_append: true, show_append_in_flight: true });
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    let prevented = false;
+    act(() => { prevented = !fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(prevented).toBe(true);
+    view.release_append();
+    await finish();
+    await vi.waitUntil(() => view.on_save_request.mock.calls.length > 0);
+    expect(view.on_save_request).toHaveBeenCalledTimes(1);
+    expect(view.pending.snapshot().appendedRows).toHaveLength(30);
+});
+
+it('runs a deferred Save before a press of Undo made after it, and refuses a Save made after the press', async () => {
+    // App's rule, reduced: a press takes the next epoch and is held; a
+    // gesture is admitted while it is held only under a ticket from before it.
+    let epoch = 3;
+    let held = false;
+    let ambient: number | undefined;
+    const on_history_hold_gesture = vi.fn();
+    const editing_ref_runs: (() => void)[] = [];
+    const view = await mount({
+        hold_append: true,
+        extra_props: {
+            history_press_held: () => held,
+            on_history_hold_gesture,
+            gestures_admitted: () => !held || (ambient !== undefined && ambient < epoch),
+            // App's runner: the ordinary Save, under the ticket taken when it was asked for.
+            on_save_deferred_for_paste: () => {
+                const ticket = epoch;
+                return () => editing_ref_runs.push(() => {
+                    ambient = ticket;
+                    try {
+                        (ctx_editing() as { request_save(): boolean }).request_save();
+                    } finally {
+                        ambient = undefined;
+                    }
+                });
+            },
+        },
+    });
+    const ctx_editing = () => view.editing();
+    await view.show(ROWS - 16);
+    await view.take('copy');
+    const finish = await view.start_paste(ROWS - 30);
+    await vi.waitUntil(() => view.on_append_rows.mock.calls.length === 1);
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    // Then Undo, held behind the paste.
+    epoch += 1;
+    held = true;
+    view.release_append();
+    await finish();
+    await vi.waitUntil(() => editing_ref_runs.length > 0);
+    act(() => { editing_ref_runs[0]!(); });
+    expect(view.on_save_request).toHaveBeenCalledTimes(1);
+    expect(on_history_hold_gesture).not.toHaveBeenCalled();
+    // A Save asked for now, after the press, waits for it, and says so.
+    act(() => { fireEvent.keyDown(window, { key: 's', metaKey: true }); });
+    expect(view.on_save_request).toHaveBeenCalledTimes(1);
+    expect(on_history_hold_gesture).toHaveBeenCalledTimes(1);
 });
 
 it('still saves, with the edit that stopped it, a Save asked for while a paste waited', async () => {

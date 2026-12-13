@@ -10023,10 +10023,23 @@ describe('editing session save and release', () => {
                 },
             })
         );
-        grid_shell_mock.request_save.mockClear();
-        const run = grid_shell_mock.latest_props!.on_save_after_paste as () => void;
+        const props = grid_shell_mock.latest_props!;
+        const gesture_ticket = props.gesture_ticket as () => number;
+        // Taken when the Save was asked for; a press of Undo then moves the count.
+        const asked_at = gesture_ticket();
+        const run = (props.on_save_deferred_for_paste as () => () => void)();
+        await dispatch_host_message({ type: 'editCommand', command: 'undo' });
+        expect(gesture_ticket()).toBeGreaterThan(asked_at);
+        let ran_under: number | undefined;
+        grid_shell_mock.request_save.mockReset();
+        grid_shell_mock.request_save.mockImplementation(() => {
+            ran_under = (grid_shell_mock.latest_props!.gesture_ticket as () => number)();
+            return true;
+        });
         await act(async () => { run(); });
         expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+        // As the gesture it was when asked for, made before the press.
+        expect(ran_under).toBe(asked_at);
         // Taken: a grid mounted later does not run it again.
         await click_sheet_tab('Inventory');
         expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
@@ -10048,12 +10061,46 @@ describe('editing session save and release', () => {
         const props = grid_shell_mock.latest_props!;
         // The paste's grid is gone and the next has not mounted.
         (props.editing_ref as { current: unknown }).current = null;
-        await act(async () => { (props.on_save_after_paste as () => void)(); });
+        const run = (props.on_save_deferred_for_paste as () => () => void)();
+        await act(async () => { run(); });
         expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
         await click_sheet_tab('Inventory');
         expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
         await click_sheet_tab('People');
         expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not run a Save deferred behind a paste on a document that replaced its own, and says so', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        const { post_message } = await render_app();
+        const capabilities = {
+            csvEditable: true,
+            csvEditingSupported: true,
+            csvEditSessionId: 'outgoing-session',
+        };
+        await dispatch_host_message(
+            initial_snapshot_message(make_meta(['People'], false), { capabilities })
+        );
+        const asked = (grid_shell_mock.latest_props!.on_save_deferred_for_paste as () => () => void)();
+        // A refresh of the same document: the Save still runs.
+        await dispatch_host_message(refresh_snapshot_message(make_meta(['People'], false), { capabilities }));
+        grid_shell_mock.request_save.mockClear();
+        await act(async () => { asked(); });
+        expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+        const replaced = (grid_shell_mock.latest_props!.on_save_deferred_for_paste as () => () => void)();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['Incoming'], false), {
+            generation: 3,
+            sourceGeneration: 3,
+            capabilities: { ...capabilities, csvEditSessionId: 'incoming-session' },
+        }));
+        grid_shell_mock.request_save.mockClear();
+        post_message.mockClear();
+        await act(async () => { replaced(); });
+        expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
+        expect(post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: (await import('../webview/app')).SAVE_AFTER_PASTE_REPLACED_MESSAGE,
+        });
     });
 
     it('keeps the workbook session when a dirty sibling blocks save preflight', async () => {

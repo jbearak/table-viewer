@@ -854,6 +854,13 @@ interface ExcelHeaderQueue {
 const HIDE_RESOLUTION_BOUND_MS = 5_000;
 /** What a hide with no answer in that time says: the structure gestures' wait message, by design. */
 const HIDE_RESOLUTION_TIMEOUT_MESSAGE = STRUCTURE_BUSY_MESSAGE;
+/**
+ * A Save asked for while a paste waited for its rows, when another document
+ * (the file reopened or reloaded from its state) replaced the window before
+ * the paste ended.
+ */
+export const SAVE_AFTER_PASTE_REPLACED_MESSAGE =
+    'The Save asked for during a paste did not run: the file was reloaded before the paste finished. Save again to save it as it is now.';
 /** How long a header change waits for the host to acknowledge the session's publications. */
 const HEADER_ACK_WAIT_MS = 15_000;
 /** After this long without a result, the person is told to reload. */
@@ -1238,6 +1245,9 @@ export function App(): React.JSX.Element {
     // so the row loader remounts clean; a new file can otherwise collide with the
     // previous one's generation (both start at 1) and surface stale cached pages.
     const [load_epoch, set_load_epoch] = useState(0);
+    // Counts documents: a new one replaces every store (an initial snapshot).
+    // Bumped where it arrives, before the render that mounts its grid.
+    const loaded_document_ref = useRef(0);
     // Most generation changes replace the grid because transforms and external
     // reloads can change row identity under selection and open UI. A successful
     // save over a natural view only replaces the backing pages, so keep that
@@ -6893,6 +6903,7 @@ export function App(): React.JSX.Element {
                     let correction_required = false;
                     if (snapshot.presentation === 'initial') {
                         note_grid_replaced();
+                        loaded_document_ref.current += 1;
                         set_load_epoch((n) => n + 1);
                         const normalized = initial_normalized_state!;
                         const base = normalize_complete_per_file_state(
@@ -12435,21 +12446,36 @@ export function App(): React.JSX.Element {
     }, [request_save_or_remain_dirty]);
 
     // A Save asked for while a paste waited for the rows it appends, which
-    // the grid deferred until the paste ended. Run through the ordinary Save,
-    // by whichever grid is mounted when it does: one that replaced the
-    // paste's grid (a refresh mid-wait) or, if none is mounted yet, the next.
-    const save_after_paste_ref = useRef(false);
+    // the grid runs once the pastes queued by then have ended. It keeps its
+    // place among the person's gestures (the ticket it took when asked for:
+    // a press of Undo or Redo made after it waits for it, as for an edit made
+    // before the press), and the document it was asked for. It runs through
+    // the ordinary Save, by whichever grid is mounted then: one that replaced
+    // the paste's grid (a refresh mid-wait) or, if none is mounted yet, the
+    // next one.
+    const save_after_paste_ref = useRef<{ readonly ticket: number; readonly document: number } | null>(null);
     const run_save_after_paste = useCallback(() => {
-        if (!save_after_paste_ref.current) return;
-        // A window that must be reopened mounts no grid: say so now.
+        const save = save_after_paste_ref.current;
+        if (save === null) return;
+        // A window that must be reopened mounts no grid: it says so now.
         if (editing_ref.current === null && !reopen_required_ref.current) return;
-        save_after_paste_ref.current = false;
-        request_save_or_remain_dirty();
-    }, [request_save_or_remain_dirty]);
-    const handle_save_after_paste = useCallback(() => {
-        save_after_paste_ref.current = true;
-        run_save_after_paste();
-    }, [run_save_after_paste]);
+        save_after_paste_ref.current = null;
+        // Another document replaced this one before the paste ended: its
+        // stores came from the file and its state, not from what was asked
+        // to be saved, and this Save is not the person's for them.
+        if (loaded_document_ref.current !== save.document) {
+            host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_REPLACED_MESSAGE });
+            return;
+        }
+        with_gesture_ticket(save.ticket, () => request_save_or_remain_dirty());
+    }, [request_save_or_remain_dirty, with_gesture_ticket]);
+    const defer_save_for_paste = useCallback(() => {
+        const save = { ticket: gesture_ticket(), document: loaded_document_ref.current };
+        return () => {
+            save_after_paste_ref.current = save;
+            run_save_after_paste();
+        };
+    }, [gesture_ticket, run_save_after_paste]);
     useEffect(() => {
         // After the grid's own effects: a grid mounted now has its handle set.
         run_save_after_paste();
@@ -15479,7 +15505,7 @@ export function App(): React.JSX.Element {
                     : undefined
             }
             on_edit_session_idle={handle_grid_idle}
-            on_save_after_paste={handle_save_after_paste}
+            on_save_deferred_for_paste={defer_save_for_paste}
             diff_mode={diff_mode}
             git_compare={git_compare !== undefined}
             compare_changed_column_names={

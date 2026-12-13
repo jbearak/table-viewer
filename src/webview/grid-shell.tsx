@@ -1835,11 +1835,13 @@ export interface GridShellProps {
      */
     on_edit_session_idle?: () => void;
     /**
-     * Runs a Save asked for while a paste waited for the rows it appends, once
-     * that paste has ended, through App's Save (which reaches whichever grid
-     * is mounted then, or the next one to mount).
+     * Takes a Save asked for while a paste waits for the rows it appends, and
+     * returns what runs it once the pastes queued by then have ended. App
+     * notes the Save's place among the person's gestures and the document it
+     * was asked for, and runs it through its ordinary Save, which reaches
+     * whichever grid is mounted then, or the next one to mount.
      */
-    on_save_after_paste?: () => void;
+    on_save_deferred_for_paste?: () => () => void;
     /** Diff toolbar toggle: dirty cells paint before/after instead of just the
      *  new value. App-owned so it survives Edit off/on within the session. */
     diff_mode?: boolean;
@@ -2155,7 +2157,7 @@ export function GridShell({
     editing_session_held = false,
     on_request_edit_session,
     on_edit_session_idle,
-    on_save_after_paste,
+    on_save_deferred_for_paste,
     diff_mode = false,
     git_compare = false,
     compare_changed_column_names,
@@ -4052,7 +4054,7 @@ export function GridShell({
     const edit_session_id_ref = useRef(edit_session_id);
     const on_request_edit_session_ref = useRef(on_request_edit_session);
     const on_edit_session_idle_ref = useRef(on_edit_session_idle);
-    const on_save_after_paste_ref = useRef(on_save_after_paste);
+    const on_save_deferred_for_paste_ref = useRef(on_save_deferred_for_paste);
     /**
      * Settled by the commit that makes this grid editable. The grant itself is
      * App state, so the promise App returns resolves before React has rendered
@@ -4079,7 +4081,7 @@ export function GridShell({
         edit_session_id_ref.current = edit_session_id;
         on_request_edit_session_ref.current = on_request_edit_session;
         on_edit_session_idle_ref.current = on_edit_session_idle;
-        on_save_after_paste_ref.current = on_save_after_paste;
+        on_save_deferred_for_paste_ref.current = on_save_deferred_for_paste;
         if (editable_cells) {
             const committed = editable_commit_ref.current;
             editable_commit_ref.current = null;
@@ -4101,7 +4103,7 @@ export function GridShell({
         edit_session_id,
         on_edit_session_idle,
         on_request_edit_session,
-        on_save_after_paste,
+        on_save_deferred_for_paste,
     ]);
     // Declared above, with the dialogs that read them.
     useLayoutEffect(() => {
@@ -4214,7 +4216,7 @@ export function GridShell({
      * A Save asked for while an admitted paste waited for the rows it
      * appends: run once that paste ends (`admit_paste`), not refused.
      */
-    const save_after_paste_ref = useRef(false);
+    const save_after_paste_ref = useRef<(() => void) | null>(null);
     const running_paste_ticket = useCallback(
         (): number | undefined => paste_tickets_ref.current[0]?.ticket,
         [],
@@ -4323,9 +4325,10 @@ export function GridShell({
             // that it has landed or stopped (`request_save`), unless pastes
             // made before it are still queued behind this one: it runs after
             // the last of them, as the person asked for them in that order.
-            if (save_after_paste_ref.current && paste_tickets_ref.current.length === 0) {
-                save_after_paste_ref.current = false;
-                on_save_after_paste_ref.current?.();
+            const save = save_after_paste_ref.current;
+            if (save !== null && paste_tickets_ref.current.length === 0) {
+                save_after_paste_ref.current = null;
+                save();
             }
             notify_session_idle();
         });
@@ -8391,16 +8394,22 @@ export function GridShell({
         // The Save is taken, and runs once the paste has landed or stopped
         // (`admit_paste`); presses meanwhile ask for that one Save.
         if (paste_tickets_ref.current[0]?.admitted !== undefined) {
-            save_after_paste_ref.current = true;
+            save_after_paste_ref.current ??= on_save_deferred_for_paste_ref.current?.() ?? null;
             return true;
         }
         // A press of Undo or Redo is waiting. The Save was asked for after it:
         // it would fold the open editor into an edit the press would then
         // undo, and move the saved boundary under a press made on the other
-        // side of it. Refused, as the gate below refuses it, but said: a hold
-        // can last seconds, and a Save must not vanish. Nothing is folded.
-        if (refused_for_history_press()) return false;
-        if (gestures_admitted !== undefined && !gestures_admitted()) return false;
+        // side of it. Refused, as the gate refuses it, but said: a hold can
+        // last seconds, and a Save must not vanish. Nothing is folded. A Save
+        // made before the press (one a paste deferred, run under the ticket
+        // it took then) is admitted by `gestures_admitted`, as an edit is.
+        if (gestures_admitted === undefined) {
+            if (refused_for_history_press()) return false;
+        } else if (!gestures_admitted()) {
+            refused_for_history_press();
+            return false;
+        }
         // The hyperlink editor owns its draft state. Fold a valid draft into the
         // shared store before App snapshots every worksheet; an invalid draft
         // remains visible and blocks the save instead of being silently lost.
@@ -8687,23 +8696,28 @@ export function GridShell({
     // reopened) App says why nothing is saved; nothing is started from here,
     // even if the pause has just ended and this render has not caught up. A
     // press in that one tick is taken and says nothing; the next one saves.
+    // While App adds the rows a paste appends (`append_in_flight`), the cells
+    // are not editable, but the press is still a Save: `request_save` takes it
+    // and runs it once the paste ends.
     useEffect(() => {
-        if (!editable_cells && !edits_held_by_pause) return;
+        if (!editable_cells && !edits_held_by_pause && !append_in_flight) return;
         const handler = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
+                const paste_waits = paste_tickets_ref.current[0]?.admitted !== undefined;
+                if (!editable_cells && !edits_held_by_pause && !paste_waits) return;
                 e.preventDefault();
                 // A held key asks once: its repeats would stack refusals.
                 if (e.repeat) return;
                 // A Save asked for during an Auto-fit Rows scan ends the scan,
                 // as one from the toolbar does: what it measured may not hold.
                 row_fit_scan_ref.current?.cancel();
-                if (editable_cells) request_save();
+                if (editable_cells || paste_waits) request_save();
                 else on_save_paused?.();
             }
         };
         window.addEventListener('keydown', handler);
         return () => window.removeEventListener('keydown', handler);
-    }, [editable_cells, edits_held_by_pause, on_save_paused, request_save]);
+    }, [append_in_flight, editable_cells, edits_held_by_pause, on_save_paused, request_save]);
 
     const guarded_clear_dirty = useCallback(() => {
         if (edit_admission_is_fenced() || save_in_flight_ref.current) return;
