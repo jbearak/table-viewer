@@ -860,13 +860,25 @@ const HIDE_RESOLUTION_TIMEOUT_MESSAGE = STRUCTURE_BUSY_MESSAGE;
  * the paste ended.
  */
 export const SAVE_AFTER_PASTE_REPLACED_MESSAGE =
-    'The Save asked for during a paste did not run: the file was reloaded before the paste finished. Save again to save it as it is now.';
+    "Your Save didn't run because the file was reloaded before the paste finished. Press Save again.";
 /**
  * A Save asked for while a paste waited for its rows, when the edit session
  * it was asked for ended (a Discard, say) before the paste ended.
  */
 export const SAVE_AFTER_PASTE_SESSION_ENDED_MESSAGE =
-    'The Save asked for during a paste did not run: the edits it was for were discarded before the paste finished. Save again to save the edits made since.';
+    "Your Save didn't run because the edits it was for were discarded before the paste finished. Press Save again.";
+/**
+ * A Save asked for while a paste waited for its rows, which could not start
+ * once the paste ended: a replay of Undo or Redo, or a view change, was still
+ * being applied.
+ */
+export const SAVE_AFTER_PASTE_BLOCKED_MESSAGE =
+    "Your Save didn't run because another change was still being applied when the paste finished. Press Save again.";
+/** The same, when no table came back to take it after the paste's grid went away. */
+export const SAVE_AFTER_PASTE_NO_GRID_MESSAGE =
+    "Your Save didn't run because the table was not shown again after the paste. Press Save again.";
+/** How long a Save deferred behind a paste waits for a grid to mount before it says it did not run. */
+const SAVE_AFTER_PASTE_GRID_WAIT_MS = 10_000;
 /** How long a header change waits for the host to acknowledge the session's publications. */
 const HEADER_ACK_WAIT_MS = 15_000;
 /** After this long without a result, the person is told to reload. */
@@ -12460,6 +12472,7 @@ export function App(): React.JSX.Element {
         readonly document: number;
         readonly session: string | undefined;
     } | null>(null);
+    const save_after_paste_timer_ref = useRef<number | undefined>(undefined);
     const run_save_after_paste = useCallback(() => {
         const save = save_after_paste_ref.current;
         if (save === null) return;
@@ -12481,11 +12494,45 @@ export function App(): React.JSX.Element {
             host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_SESSION_ENDED_MESSAGE });
             return;
         }
-        // A window that must be reopened mounts no grid: it says so now.
-        if (editing_ref.current === null && !reopen_required_ref.current) return;
+        // No grid is mounted: it waits for the next, but not for ever. (A
+        // window that must be reopened mounts none, and says so below.)
+        if (editing_ref.current === null && !reopen_required_ref.current) {
+            if (save_after_paste_timer_ref.current === undefined) {
+                save_after_paste_timer_ref.current = window.setTimeout(() => {
+                    save_after_paste_timer_ref.current = undefined;
+                    if (save_after_paste_ref.current !== save || editing_ref.current !== null) return;
+                    save_after_paste_ref.current = null;
+                    host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_NO_GRID_MESSAGE });
+                }, SAVE_AFTER_PASTE_GRID_WAIT_MS);
+            }
+            return;
+        }
+        window.clearTimeout(save_after_paste_timer_ref.current);
+        save_after_paste_timer_ref.current = undefined;
         save_after_paste_ref.current = null;
-        with_gesture_ticket(save.ticket, () => request_save_or_remain_dirty());
-    }, [request_save_or_remain_dirty, with_gesture_ticket]);
+        // The ordinary Save, as the toolbar's (`request_save_or_remain_dirty`),
+        // under the ticket the press took. Every way it does not start is
+        // said: the fences say why themselves; anything else (a replay or a
+        // view change still being applied) is said here, since the person
+        // pressed Save a while ago and has moved on.
+        let started = false;
+        let said = false;
+        with_gesture_ticket(save.ticket, () => {
+            grid_actions_ref.current?.cancel_row_fit_scan();
+            if (reopen_required_ref.current) {
+                say_history(REOPEN_REQUIRED_SAVE_MESSAGE);
+                said = true;
+            } else if (header_fence_ref.current) {
+                warn_save_waits_for_header();
+                said = true;
+            } else {
+                started = editing_ref.current?.request_save() ?? false;
+            }
+        });
+        if (!started && !said && edit_session_registry_ref.current!.has_dirty_entries()) {
+            host_bridge.postMessage({ type: 'showWarning', message: SAVE_AFTER_PASTE_BLOCKED_MESSAGE });
+        }
+    }, [say_history, warn_save_waits_for_header, with_gesture_ticket]);
     const defer_save_for_paste = useCallback(() => {
         const save = {
             ticket: gesture_ticket(),

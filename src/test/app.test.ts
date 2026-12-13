@@ -108,6 +108,9 @@ const grid_shell_mock = vi.hoisted(() => ({
     emit_pending_edits_on_mount: false,
     write_on_session_change: false,
     listen_for_save_result: false,
+    // A refused `request_save` asks App for no operation, as the real grid's
+    // gates return before `on_save_request`.
+    refused_save_asks_nothing: false,
 }));
 
 // A discard transaction that can be made to abandon on demand. `abandoned` is the
@@ -263,6 +266,7 @@ vi.mock('../webview/grid-shell', () => ({
             props.editing_ref.current = {
                 request_save: () => {
                     const result = grid_shell_mock.request_save();
+                    if (!result && grid_shell_mock.refused_save_asks_nothing) return result;
                     if (!props.save_operation) props.on_save_request?.();
                     return result;
                 },
@@ -1346,6 +1350,7 @@ function cleanup() {
     grid_shell_mock.emit_pending_edits_on_mount = false;
     grid_shell_mock.write_on_session_change = false;
     grid_shell_mock.listen_for_save_result = false;
+    grid_shell_mock.refused_save_asks_nothing = false;
     vi.useRealTimers();
     vi.unstubAllGlobals();
 }
@@ -10124,6 +10129,58 @@ describe('editing session save and release', () => {
         expect(post_message).toHaveBeenCalledWith({
             type: 'showWarning',
             message: (await import('../webview/app')).SAVE_AFTER_PASTE_REPLACED_MESSAGE,
+        });
+    });
+
+    it('says a Save deferred behind a paste did not start when the paste ended, and the next press saves', async () => {
+        grid_shell_mock.is_dirty = true;
+        grid_shell_mock.refused_save_asks_nothing = true;
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['People'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true, csvEditSessionId: 'restored-session' },
+        }));
+        seed_mounted_store();
+        const asked = (grid_shell_mock.latest_props!.on_save_deferred_for_paste as () => () => void)();
+        // A replay of Undo is still being applied when the paste ends: the
+        // grid's Save gate does not admit it.
+        grid_shell_mock.request_save.mockReset();
+        grid_shell_mock.request_save.mockReturnValue(false);
+        post_message.mockClear();
+        await act(async () => { asked(); });
+        expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(1);
+        const app = await import('../webview/app');
+        expect(post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: app.SAVE_AFTER_PASTE_BLOCKED_MESSAGE,
+        });
+        grid_shell_mock.request_save.mockReturnValue(true);
+        await click_button('Save');
+        expect(grid_shell_mock.request_save).toHaveBeenCalledTimes(2);
+    });
+
+    it('says a Save deferred behind a paste did not run when no grid came back to take it', async () => {
+        grid_shell_mock.request_save.mockReturnValue(true);
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['People'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true, csvEditSessionId: 'restored-session' },
+        }));
+        const props = grid_shell_mock.latest_props!;
+        const asked = (props.on_save_deferred_for_paste as () => () => void)();
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            (props.editing_ref as { current: unknown }).current = null;
+            grid_shell_mock.request_save.mockClear();
+            post_message.mockClear();
+            await act(async () => { asked(); });
+            expect(post_message).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+            await act(async () => { vi.advanceTimersByTime(10_000); });
+        } finally {
+            vi.useRealTimers();
+        }
+        expect(grid_shell_mock.request_save).not.toHaveBeenCalled();
+        expect(post_message).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: (await import('../webview/app')).SAVE_AFTER_PASTE_NO_GRID_MESSAGE,
         });
     });
 
