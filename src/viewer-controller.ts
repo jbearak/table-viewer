@@ -1022,6 +1022,23 @@ interface FileSizeAdmission {
     readonly openBytes?: number;
 }
 
+/**
+ * The limits a load checks: the configured one, raised to twice what an Open
+ * Anyway admitted. An admission without an estimate (an .xls asked about for
+ * its size) leaves the estimate unchecked.
+ */
+function admitted_limits(
+    limit_bytes: number,
+    admission: FileSizeAdmission | undefined,
+): { file_limit: number; open_limit: number | undefined } {
+    return {
+        file_limit: Math.max(limit_bytes, 2 * (admission?.fileBytes ?? 0)),
+        open_limit: admission !== undefined && admission.openBytes === undefined
+            ? undefined
+            : Math.max(limit_bytes, 2 * (admission?.openBytes ?? 0)),
+    };
+}
+
 interface PanelLoadRequest {
     readonly seq: number;
     readonly refreshEvent?: FileRefreshEvent;
@@ -9048,10 +9065,7 @@ export function attach_viewer(
         const limit_bytes = file_size_limit_bytes(max_mib);
         // Past an admission, only a file more than twice what the user
         // admitted asks again. The dialog still names the configured limit.
-        const file_limit = Math.max(limit_bytes, 2 * (admission?.fileBytes ?? 0));
-        const open_limit = admission !== undefined && admission.openBytes === undefined
-            ? undefined
-            : Math.max(limit_bytes, 2 * (admission?.openBytes ?? 0));
+        const { file_limit, open_limit } = admitted_limits(limit_bytes, admission);
         // What opening an .xls was estimated to hold, for the candidate's sizes.
         let open_estimate: number | undefined;
         const assert_admitted_size = (size: number) => {
@@ -9141,8 +9155,12 @@ export function attach_viewer(
         const receiver_epoch = session.current_receiver_epoch;
         // The original side builds concurrently with the modified parse; both
         // are independent reads of already-committed bytes.
+        // Why the original could not be built, said only once the modified
+        // side has built: an attempt whose modified side asks about its size,
+        // or fails, is discarded, and its original's failure with it.
+        let original_failure: { readonly error: unknown } | undefined;
         const original_promise = includeCompareOriginal
-            ? build_compare_original(state)
+            ? build_compare_original(state, admission, (error) => { original_failure = { error }; })
             : Promise.resolve(undefined);
         let modified: DataSource;
         try {
@@ -9161,6 +9179,7 @@ export function attach_viewer(
             throw error;
         }
         const original = await original_promise;
+        if (original_failure !== undefined) warn_compare_unavailable(original_failure.error);
         let adopted = modified;
         let comparison_observation: Readonly<PhysicalSourceObservation> | undefined;
         if (original) {
@@ -9278,6 +9297,10 @@ export function attach_viewer(
      */
     async function build_compare_original(
         state: PerFileState,
+        /** The modified side's Open Anyway, which the original shares. */
+        admission: FileSizeAdmission | undefined,
+        /** Told why the original could not be built, which degrades to a plain open. */
+        on_failure: (error: unknown) => void,
     ): Promise<{
         readonly source: DataSource;
         readonly observation: Readonly<PhysicalSourceObservation>;
@@ -9288,9 +9311,13 @@ export function attach_viewer(
             // Stat before reading so an oversized original degrades without
             // pulling its full bytes into memory first.
             const stat = await host.fs.stat(compare_original_uri);
-            assert_safe_file_size(stat.size, max_mib);
+            const { file_limit, open_limit } = admitted_limits(file_size_limit_bytes(max_mib), admission);
+            const assert_admitted_size = (size: number) => {
+                if (size > file_limit) throw new FileSizeLimitExceededError(size, file_size_limit_bytes(max_mib));
+            };
+            assert_admitted_size(stat.size);
             const read_raw = await host.fs.read_file(compare_original_uri);
-            assert_safe_file_size(read_raw.byteLength, max_mib);
+            assert_admitted_size(read_raw.byteLength);
             const original_path = compare_original_uri.fsPath;
             // The pointer case is not an edge case on this side: a `git:` read
             // returns the *committed* blob, and for an LFS-tracked file that
@@ -9338,10 +9365,11 @@ export function attach_viewer(
                     original_path,
                     state,
                     // Past the limit in memory, as past it in size, the
-                    // original degrades to a plain open.
+                    // original degrades to a plain open, unless the user
+                    // admitted the file with Open Anyway.
                     {
                         ...(load_all_csv_rows ? { loadAllRows: true } : {}),
-                        maxOpenBytes: file_size_limit_bytes(max_mib),
+                        ...(open_limit === undefined ? {} : { maxOpenBytes: open_limit }),
                     },
                 ),
                 observation: {
@@ -9357,7 +9385,7 @@ export function attach_viewer(
                 },
             };
         } catch (error) {
-            warn_compare_unavailable(error);
+            on_failure(error);
             return undefined;
         }
     }

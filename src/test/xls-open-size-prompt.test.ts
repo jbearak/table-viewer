@@ -314,6 +314,42 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         expect(dialog).toHaveBeenCalledTimes(2);
     });
 
+    it('compares against an original the Open Anyway covers instead of degrading', async () => {
+        // Both sides pass a 1 MiB limit in memory; the original is a little smaller.
+        const modified = DENSE;
+        const original = dense_mulrk_workbook(380, 255, (r, c) => (r + c + 1) % 7);
+        const side = (resource: unknown) => (String((resource as { fsPath?: string }).fsPath ?? resource)
+            .includes('original') ? original : modified);
+        vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
+        vscode_mock.__setStatImplementation(async (resource) => ({ size: side(resource).byteLength, mtime: 1 }));
+        vscode_mock.__setReadFileImplementation(async (resource) => new Uint8Array(side(resource)));
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+            .mockResolvedValue('Open Anyway' as never);
+        const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
+        const path = '/tmp/compare-modified.xls';
+        const controller = attach_viewer(
+            panel as unknown as Parameters<typeof attach_viewer>[0],
+            vscode_mock.Uri.file(path) as unknown as vscode.Uri,
+            with_in_memory_authority_transactions(versioned_state_store().store),
+            profile_for(path, fake_viewer_host.config),
+            fake_viewer_host,
+            {
+                requestClose: () => panel.dispose(),
+                compare: { originalUri: vscode_mock.Uri.file('/tmp/compare-original.xls') as unknown as vscode.Uri },
+            },
+        );
+        panel.onDidDispose(() => controller.dispose());
+        await panel.__receive({ type: 'ready' });
+        await vi.waitFor(() => expect(initial_row_counts(panel)).toEqual([400]));
+
+        // One prompt, for the modified side; no "Table compare is unavailable".
+        expect(warning).toHaveBeenCalledOnce();
+        const snapshot = (panel.__messages as HostMessage[]).find((message) =>
+            message.type === 'workbookSnapshot' && message.snapshot.presentation === 'initial');
+        expect(snapshot?.type === 'workbookSnapshot' && snapshot.snapshot.configuration.gitCompare)
+            .toMatchObject({ pairings: [{ status: 'matched' }] });
+    });
+
     it('closes without opening when the user cancels', async () => {
         vscode_mock.__setConfigurationValue('tableViewer.maxFileSizeMiB', 1);
         const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
