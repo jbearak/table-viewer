@@ -1601,6 +1601,8 @@ const OPEN_BYTES_PER_SLOT = 12;
 const OPEN_BYTES_PER_NUMBER = 17;
 const OPEN_BYTES_PER_DISTINCT_NUMBER = 170;
 const OPEN_BYTES_PER_OTHER_CELL = 20;
+/** Per record the scan keeps: its type, offset, length and CONTINUE count. */
+const OPEN_BYTES_PER_RECORD = 16;
 /** Per byte of text, CONTINUE records included: its string, the copy it is decoded from, and its share of the peak. */
 const OPEN_BYTES_PER_TEXT_BYTE = 3;
 /** Per shared string, beyond its text: its string's header and its slot in the table. */
@@ -1688,7 +1690,8 @@ class DistinctNumberSketch {
  */
 function estimated_open_bytes(wb: WorkbookLayout): number {
     const { records, xfs, format_map, datemode } = wb;
-    let bytes = wb.stream_length;
+    // The stream, and the table of its records the scan kept.
+    let bytes = wb.stream_length + records.length * OPEN_BYTES_PER_RECORD;
     // The shared strings: each decoded, with the record and its CONTINUE
     // records copied whole while they are, and a string's own overhead.
     let shared_strings = 0;

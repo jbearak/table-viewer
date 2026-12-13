@@ -8,6 +8,7 @@ import { with_in_memory_authority_transactions } from '../state-authority';
 import { versioned_state_store } from './helpers/versioned-state-store';
 import {
     biff8_workbook,
+    biff_record,
     blank_cell,
     dense_mulrk_workbook,
     dimension,
@@ -205,6 +206,14 @@ describe('an .xls whose cells pass the file-size limit in memory', () => {
         expect(estimate_xls_open_bytes(sheet((row) => label_cell(row, 0, '')))
             - estimate_xls_open_bytes(sheet((row) => blank_cell(row, 0))))
             .toBe(2000 * (3 + 3 * 9 + 100));
+    });
+
+    it('prices each record the scan keeps, as an empty BLANK costs no cell', () => {
+        const blanks = (count: number) => biff8_workbook([], [{ name: 'Sheet1', records: [
+            dimension(1, 1), number_cell(0, 0, 1), ...Array.from({ length: count }, () => biff_record(0x0201, Buffer.alloc(0))),
+        ] }]);
+        // Each: its 4 bytes in the stream, and 16 in the record table.
+        expect(estimate_xls_open_bytes(blanks(5000)) - estimate_xls_open_bytes(blanks(0))).toBe(5000 * (4 + 16));
     });
 
     it('does not ask about a 31 MB sheet of repeated numbers at the default limit', () => {
