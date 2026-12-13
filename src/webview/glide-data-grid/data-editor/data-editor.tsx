@@ -4440,20 +4440,28 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
                 pendingCutCellsRef.current = undefined;
                 if (joined !== undefined) {
-                    // Synchronous when the cells are at hand, so the write
-                    // lands while the event's clipboard is writable.
+                    // The cells when they are at hand, so the write lands while
+                    // the event's clipboard is writable; else a function that
+                    // loads them, from a thunk or any thenable. Never
+                    // `instanceof Promise`, which misses another realm's.
                     const read = (r: Rectangle) => {
-                        const thunk = getCellsForSelection(r, abortControllerRef.current.signal);
-                        return typeof thunk === "object"
-                            ? blankCoveredCells(thunk, r.x, r.y)
-                            : thunk().then(cells => blankCoveredCells(cells, r.x, r.y));
+                        const result: unknown = getCellsForSelection(r, abortControllerRef.current.signal);
+                        if (typeof result === "function") {
+                            const thunk = result as () => PromiseLike<readonly (readonly GridCell[])[]>;
+                            return async () => blankCoveredCells(await thunk(), r.x, r.y);
+                        }
+                        if (typeof (result as { then?: unknown } | null)?.then === "function") {
+                            const pending = result as PromiseLike<readonly (readonly GridCell[])[]>;
+                            return async () => blankCoveredCells(await pending, r.x, r.y);
+                        }
+                        return blankCoveredCells(result as readonly (readonly GridCell[])[], r.x, r.y);
                     };
                     const { rowSpans, columnSpans } = joined;
                     let cells: readonly (readonly GridCell[])[];
                     if (rowSpans.length === 1 && columnSpans.length === 1) {
                         // One range copies the fetched cells as they are.
                         const block = read({ ...rowSpans[0], ...columnSpans[0] });
-                        cells = block instanceof Promise ? await block : block;
+                        cells = typeof block === "function" ? await block() : block;
                     } else {
                         // Each row span's blocks, left to right, then the
                         // next row span below them.
@@ -4462,7 +4470,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                             const parts: (readonly (readonly GridCell[])[])[] = [];
                             for (const columnSpan of columnSpans) {
                                 const block = read({ ...rowSpan, ...columnSpan });
-                                parts.push(block instanceof Promise ? await block : block);
+                                parts.push(typeof block === "function" ? await block() : block);
                             }
                             if (parts.length === 1) {
                                 for (const rowCells of parts[0]) joinedRows.push(rowCells);

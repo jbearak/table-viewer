@@ -24,7 +24,10 @@ afterEach(() => {
 const columns = [{ title: "A", width: 140 }, { title: "B", width: 140 }, { title: "C", width: 140 }];
 const values = [["Alpha", "Bravo", "Xray"], ["Charlie", "Delta", "Yankee"], ["Echo", "Foxtrot", "Zulu"]];
 
-function setup(current: NonNullable<GridSelection["current"]>) {
+function setup(
+    current: NonNullable<GridSelection["current"]>,
+    getCellsForSelection: React.ComponentProps<typeof DataEditor>["getCellsForSelection"] = true,
+) {
     const onCopyRows = vi.fn();
     const onBeforeCut = vi.fn();
     const onMultipleSelectionsRefused = vi.fn();
@@ -38,7 +41,7 @@ function setup(current: NonNullable<GridSelection["current"]>) {
         return React.createElement(DataEditor, {
             columns,
             rows: values.length,
-            getCellsForSelection: true,
+            getCellsForSelection,
             getCellContent: ([column, row]) => ({
                 kind: GridCellKind.Text,
                 data: values[row][column],
@@ -181,6 +184,30 @@ it("native copy of ranges that leave a hole in the grid copies nothing and says 
     expect([...written]).toEqual([]);
     expect(grid.onMultipleSelectionsRefused).toHaveBeenCalledWith("copy");
 });
+
+it.each(["thunk", "direct"] as const)(
+    "native copy of a joined selection waits for a %s thenable that is not this realm's Promise",
+    async (shape) => {
+        const textCell = (column: number, row: number) => ({
+            kind: GridCellKind.Text as const,
+            data: values[row][column],
+            displayData: values[row][column],
+            allowOverlay: false,
+        });
+        // A thenable from another realm: not an instance of this realm's Promise.
+        const thenable = (r: Rectangle) => ({
+            then(resolve: (cells: ReturnType<typeof textCell>[][]) => void) {
+                resolve(Array.from({ length: r.height }, (_, row) =>
+                    Array.from({ length: r.width }, (_, column) => textCell(r.x + column, r.y + row))));
+            },
+        });
+        const provider = ((r: Rectangle) => shape === "thunk" ? () => thenable(r) : thenable(r)) as never;
+        const right = { x: 2, y: 0, width: 1, height: 2 };
+        const grid = setup(cell(right, [{ x: 0, y: 0, width: 1, height: 2 }]), provider);
+        const { written } = grid.clipboard("copy");
+        await vi.waitFor(() => expect(written.get("text/plain")).toBe("Alpha\tXray\nCharlie\tYankee"));
+    },
+);
 
 describe("pasting a joined copy back", () => {
     // Six columns by four rows; each cell reads "column,row".
