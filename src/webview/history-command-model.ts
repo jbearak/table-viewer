@@ -6,7 +6,6 @@
  * would fire on every key repeat.
  */
 
-import { STORED_CELLS_OMITTED_BARRIER_MESSAGE } from '../stored-cell-receipt';
 import type { HistoryDirection } from './history-cell-state-model';
 import type { ReplayRefusalReason } from './history-replay-request-model';
 import type { HeaderWait } from './history-header-rebase';
@@ -80,7 +79,6 @@ export function history_refusal_warning(
         case 'blocked':
             if (barrier_reason === 'structural-save') return STRUCTURAL_SAVE_BARRIER_MESSAGE;
             if (barrier_reason === 'formula-rewrite-save') return FORMULA_REWRITE_SAVE_BARRIER_MESSAGE;
-            if (barrier_reason === 'stored-cells-omitted') return STORED_CELLS_OMITTED_BARRIER_MESSAGE;
             // Named where it can be: the user's question is which gesture cost
             // them their history, and the barrier is the only thing that knows.
             return barrier_label === undefined

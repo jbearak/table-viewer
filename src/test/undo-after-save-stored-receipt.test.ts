@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cell_edit_base, type EditableSourceCell } from '../cell-edit-model';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
-import { own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
+import { MAX_STORED_CELL_RECEIPT_CELLS, own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
 import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, type CsvDirtyEntry, type CsvObservedFileBase, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
 import { saved_history_cells } from '../webview/csv-save-lifecycle';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
@@ -94,8 +94,9 @@ async function open_cell(fixture: Fixture) {
     }).snapshot.identity.sourceBasis.physicalRevision;
 
     /** Save `cells`, and rebase history onto what the Save wrote, receipt and all. */
-    const save = async (cells: Record<string, CsvDirtyEntry>) => {
-        const result = await viewer.save([{ sheetIndex: 0, cells }]);
+    type SaveOptions = Parameters<OpenXlsx['save']>[1];
+    const save = async (cells: Record<string, CsvDirtyEntry>, options?: SaveOptions) => {
+        const result = await viewer.save([{ sheetIndex: 0, cells }], options);
         if (!result.success) return result;
         for (const [cell, entry] of Object.entries(cells)) {
             if (dirty_entry_writes_value(entry)) {
@@ -139,7 +140,7 @@ async function open_cell(fixture: Fixture) {
     };
 
     /** Type `text` into A1, as one recorded gesture, and Save it. */
-    const edit_and_save = async (text: string, column = 0) => {
+    const edit_and_save = async (text: string, column = 0, options?: SaveOptions) => {
         const edit_key = cell_key(0, column);
         const base = file.get(edit_key)!;
         const typed = make_dirty_entry(text, base.text, undefined, base.runs, undefined, undefined, {
@@ -157,7 +158,7 @@ async function open_cell(fixture: Fixture) {
         });
         history.stage_record({ label: 'Edit cell', changes: [{ kind: 'cell', delta: delta! }] }).commit();
         const opened = physical_revision();
-        expect(await save({ [edit_key]: typed })).toMatchObject({ success: true });
+        expect(await save({ [edit_key]: typed }, options)).toMatchObject({ success: true });
         await settle(opened);
     };
 
@@ -605,14 +606,20 @@ describe('Undo after Save restores the stored cell exactly, across other changes
             .toEqual([[0, 0]]);
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1"><v>9007199254740993</v></c>');
     }, 60_000);
-    it('says the receipt was left out when the cells asked for are not a valid list', async () => {
+    it.each([
+        ['past the receipt\'s bounds', () => Array.from({ length: MAX_STORED_CELL_RECEIPT_CELLS + 1 }, (_, row) => `${row}:0`)],
+        ['not a valid list', () => ['not a key']],
+    ])('leaves the receipt out when the cells asked for are %s, and Undo still works by text', async (_name, keys) => {
         const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
         viewer = cell.viewer;
-        const typed = make_dirty_entry('abc', cell.shown.text, undefined, undefined, undefined, undefined, { formattingKnown: true });
-        const result = await cell.viewer.save([{ sheetIndex: 0, cells: { [cell.key]: typed } }], {
-            storedCellKeys: [{ sheetIndex: 0, keys: ['not a key'] }],
-        });
-        expect(result).toMatchObject({ success: true, storedCellsOmitted: true });
-        expect(result).not.toHaveProperty('storedCells');
+        await cell.edit_and_save('abc', 0, { storedCellKeys: [{ sheetIndex: 0, keys: keys() }] });
+        // No receipt: history is rebased by the text the grid showed, as
+        // without receipts, and Undo writes that text.
+        const undone = cell.replay('undo');
+        expect(undone[cell.key]).toMatchObject({ value: cell.shown.text, base: 'abc' });
+        expect(undone[cell.key]!.storedValue).toBeUndefined();
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1'))
+            .toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">9007199254740992</t></is></c>');
     }, 60_000);
 });

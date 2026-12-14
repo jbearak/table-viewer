@@ -805,7 +805,6 @@ describe('create_history_store, body starts', () => {
             .toEqual([
                 'install_structural_save_barrier',
                 'install_formula_rewrite_save_barrier',
-                'install_stored_cells_omitted_barrier',
             ]);
     });
 

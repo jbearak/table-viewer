@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 
-import { STORED_CELLS_OMITTED_BARRIER_MESSAGE } from '../stored-cell-receipt';
 import { readFileSync } from 'node:fs';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import React, { act } from 'react';
@@ -20296,7 +20295,7 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
      * its receipt of the cell it wrote, before or after the lifecycle reached
      * this window another way.
      */
-    async function save_over_stored_number(order: 'result-first' | 'lifecycle-first') {
+    async function save_over_stored_number(order: 'result-first' | 'lifecycle-first' | 'result-without-receipt') {
         const { post_message } = await render_app();
         const meta = make_meta(['Sheet1'], false);
         await dispatch_host_message(initial_snapshot_message(meta, {
@@ -20333,16 +20332,18 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
             type: 'saveResult',
             success: true,
             lifecycle: succeeded,
-            storedCells: [{
-                sheetIndex: 0,
-                sheetName: 'Sheet1',
-                cells: [{
-                    sourceRow: 0,
-                    sourceColumn: 0,
-                    before: { v: '9007199254740993' },
-                    after: { t: 'inlineStr', is: [{ n: 't', a: [['xml:space', 'preserve']], c: ['abc'] }] },
+            ...(order === 'result-without-receipt' ? {} : {
+                storedCells: [{
+                    sheetIndex: 0,
+                    sheetName: 'Sheet1',
+                    cells: [{
+                        sourceRow: 0,
+                        sourceColumn: 0,
+                        before: { v: '9007199254740993' },
+                        after: { t: 'inlineStr', is: [{ n: 't', a: [['xml:space', 'preserve']], c: ['abc'] }] },
+                    }],
                 }],
-            }],
+            }),
         });
         expect(props.edit_session!.size()).toBe(0);
         post_message.mockClear();
@@ -20393,11 +20394,41 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         expect(sent(post_message, 'showWarning')).toBeUndefined();
     });
 
-    it('stops Undo at a saved .xlsx edit whose receipt arrived after the Save ended another way', async () => {
-        const { post_message } = await save_over_stored_number('lifecycle-first');
-        await vi.waitUntil(() => sent(post_message, 'showWarning') !== undefined);
-        expect(sent(post_message, 'showWarning').message).toBe(STORED_CELLS_OMITTED_BARRIER_MESSAGE);
-        expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();
+    it.each([
+        ['arrived after the Save ended another way', 'lifecycle-first'],
+        ['was left out', 'result-without-receipt'],
+    ] as const)('undoes a saved .xlsx edit by its text, as without receipts, when the receipt %s', async (_name, order) => {
+        const { post_message, meta, shown } = await save_over_stored_number(order);
+        await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
+        await grant_replay_session(meta, 'undo-session');
+        await vi.waitUntil(() => sent(post_message, 'prepareHistoryReplay') !== undefined);
+        const prepare = sent(post_message, 'prepareHistoryReplay');
+        await dispatch_host_message({
+            type: 'historyReplayPrepared',
+            prepared: {
+                requestId: prepare.request.requestId,
+                replayId: prepare.request.replayId,
+                leaseId: 'lease-1',
+                focusSheetIndex: 0,
+                focus: prepare.request.focus,
+                cells: [{
+                    ordinal: 0,
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    resolvedSheetIndex: 0,
+                    sourceRow: 0,
+                    sourceColumn: 0,
+                    overlay: { kind: 'absent' },
+                    persisted: { text: 'abc' },
+                    persistedHyperlink: null,
+                }],
+            },
+        });
+        const commit = sent(post_message, 'commitHistoryReplay');
+        expect(commit?.request.cells).toEqual([
+            { ordinal: 0, entry: expect.objectContaining({ value: shown, base: 'abc' }) },
+        ]);
+        expect(commit.request.cells[0].entry.storedValue).toBeUndefined();
+        expect(sent(post_message, 'showWarning')).toBeUndefined();
     });
 
     /**

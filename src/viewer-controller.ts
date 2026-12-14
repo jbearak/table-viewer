@@ -1201,12 +1201,6 @@ function group_cell_keys_by_source_row(
  * A row the projection hides is left unobserved, so validation sees `undefined`
  * and rejects rather than writing against a base nobody checked.
  */
-interface StoredCellReceiptOutcome {
-    readonly cells?: readonly WorksheetStoredCellWrites[];
-    /** The receipt was past its bounds (or unreadable) and was left out. */
-    readonly omitted?: true;
-}
-
 /**
  * The cells a Save's receipt reports, per worksheet: those the renderer asked
  * for, and every restore the Save writes, whose cell before the write the
@@ -1230,31 +1224,31 @@ function receipt_cell_keys(
 /**
  * The receipt of the cells a Save wrote, per worksheet, from what its write
  * reported (`SavePlan.produce`). Past the receipt's bounds, or when the
- * write reported nothing for a worksheet it wrote cells in, the receipt is
- * left out and says so: the renderer then stops Undo at this Save rather than
- * put back text in place of what the file stored.
+ * write reported nothing for a worksheet it wrote cells in, it is left out
+ * (undefined): the renderer then rebases history by text, as without
+ * receipts, so Undo still works and writes the text the grid showed.
  */
 function stored_cell_receipt(
     worksheets: readonly CsvSaveWorksheetOperation[],
     targets: readonly WorksheetTarget[],
     written: ReadonlyMap<number, readonly StoredCellWrite[]>,
-): StoredCellReceiptOutcome {
+): readonly WorksheetStoredCellWrites[] | undefined {
     const receipt: WorksheetStoredCellWrites[] = [];
     let count = 0;
     let bytes = 0;
     for (const [index, worksheet] of worksheets.entries()) {
         const cells = written.get(worksheet.sheetIndex);
         if (cells === undefined) {
-            if (Object.keys(worksheet.edits).length > 0) return { omitted: true };
+            if (Object.keys(worksheet.edits).length > 0) return undefined;
             continue;
         }
         if (cells.length === 0) continue;
         count += cells.length;
         for (const cell of cells) bytes += stored_cell_write_bytes(cell);
-        if (!stored_cell_receipt_fits(count, bytes)) return { omitted: true };
+        if (!stored_cell_receipt_fits(count, bytes)) return undefined;
         receipt.push({ ...(targets[index] ?? { sheetIndex: worksheet.sheetIndex }), cells });
     }
-    return receipt.length === 0 ? {} : { cells: receipt };
+    return receipt.length === 0 ? undefined : receipt;
 }
 
 /**
@@ -13768,7 +13762,8 @@ export function attach_viewer(
     async function handle_save(input: unknown, stored_cell_keys?: unknown): Promise<void> {
         // The written cells the renderer's history refers to. Absent (an
         // older caller), the receipt reports every written cell; past the
-        // receipt's bounds, or invalid, it reports none and says so.
+        // receipt's bounds, or invalid, it reports none, and the renderer
+        // rebases history by text.
         const requested_stored_cells = stored_cell_keys === undefined
             ? undefined
             : own_stored_cell_keys(stored_cell_keys) ?? 'beyond-bounds' as const;
@@ -14073,7 +14068,7 @@ export function attach_viewer(
         let saved_digest!: string;
         let save_receipt = plan.receipt;
         /** What each written cell stored before and after this Save (`stored-cell-receipt.ts`). */
-        let stored_cell_writes: StoredCellReceiptOutcome = {};
+        let stored_cell_writes: readonly WorksheetStoredCellWrites[] | undefined;
         const persisted_append_snapshots = new Map<
             string,
             SavedAppendedRowSnapshot
@@ -14253,8 +14248,6 @@ export function attach_viewer(
             }
             if (captures_stored_cells) {
                 stored_cell_writes = stored_cell_receipt(identity.worksheets, durable_targets, written_cells);
-            } else if (requested_stored_cells === 'beyond-bounds') {
-                stored_cell_writes = { omitted: true };
             }
             if (
                 save_receipt !== undefined
@@ -14765,8 +14758,7 @@ export function attach_viewer(
             success: true,
             lifecycle: succeeded_lifecycle,
             ...(save_receipt === undefined ? {} : { receipt: save_receipt }),
-            ...(stored_cell_writes.cells === undefined ? {} : { storedCells: stored_cell_writes.cells }),
-            ...(stored_cell_writes.omitted === true ? { storedCellsOmitted: true as const } : {}),
+            ...(stored_cell_writes === undefined ? {} : { storedCells: stored_cell_writes }),
         });
         notify_edit_state();
         const moved_as_values = plan.cells_as_values?.counts?.moved ?? 0;

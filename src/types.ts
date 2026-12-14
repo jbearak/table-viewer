@@ -4267,8 +4267,6 @@ export type HostMessage =
          * (`stored-cell-receipt.ts`), for Undo across the Save to put back.
          */
         storedCells?: readonly WorksheetStoredCellWrites[];
-        /** The Save wrote too many cells to report them: Undo stops at it. */
-        storedCellsOmitted?: true;
     }
     // `sheetIndex` mirrors the request's: optional, defaulting to the only sheet
     // a single-sheet source has. Every host answer echoes back the sheet it was

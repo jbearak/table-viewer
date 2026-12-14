@@ -3460,7 +3460,6 @@ export function App(): React.JSX.Element {
         readonly editSessionId: string;
         readonly saveRequestId: string;
         readonly cells: readonly WorksheetStoredCellWrites[] | undefined;
-        readonly omitted: boolean;
     } | undefined>(undefined);
     /** This window's last ordinary Save receipt, for its refresh (`own_save_deltas_for_refresh`). */
     const own_save_receipt_ref = useRef<OwnSaveReceipt | undefined>(undefined);
@@ -4887,18 +4886,10 @@ export function App(): React.JSX.Element {
             // Without that, undo finds no overlay where it recorded one and
             // refuses.
             history_store_ref.current!.rebase_saved_cells(saved_cells);
-            // An .xlsx Save whose receipt of the cells it wrote is missing (too
-            // large, unreadable, or never heard: its result reached this window
-            // after the lifecycle did): Undo would put back text where the file
-            // stored numbers, errors or strings with runs, so it stops here.
-            // Only an .xlsx edits with markup syntax.
-            if (
-                disposition === 'tombstone'
-                && edit_syntax_ref.current === 'markdown'
-                && (stored_receipt === undefined ? saved_cells.some((cell) => cell.value !== undefined) : stored_receipt.omitted)
-            ) {
-                history_store_ref.current!.install_stored_cells_omitted_barrier();
-            }
+            // Without a receipt for a cell (one left out past its bounds, or a
+            // result that reached this window after the lifecycle did), its
+            // history is rebased by text, as before receipts: Undo still works,
+            // and writes the text the grid showed.
             // An .xlsx save that moved cells retargeted formulas across the
             // workbook, so any recorded formula may be text from before it:
             // Undo and Redo stop at this save, as after a structural one.
@@ -13060,13 +13051,12 @@ export function App(): React.JSX.Element {
             } else if (msg.type === 'saveResult') {
                 if (msg.lifecycle.state === 'succeeded') {
                     // Checked here, on arrival; one that fails the check is
-                    // treated as too large to keep.
+                    // treated as absent, and history rebases by text.
                     const cells = msg.storedCells === undefined ? undefined : own_saved_stored_cells(msg.storedCells);
                     saved_stored_cells_ref.current = {
                         editSessionId: msg.lifecycle.operation.editSessionId,
                         saveRequestId: msg.lifecycle.operation.saveRequestId,
                         cells,
-                        omitted: msg.storedCellsOmitted === true || (msg.storedCells !== undefined && cells === undefined),
                     };
                 }
                 const proposed_operation = save_projection_ref.current.operation;

@@ -362,11 +362,9 @@ export interface HistoryBarrier {
      * source coordinate in the workbook may name different content.
      * `formula-rewrite-save`: a save moved cells, and the writer retargeted
      * formulas across the workbook that recorded actions still hold as they
-     * were written before it. `stored-cells-omitted`: a save wrote more cells
-     * than its receipt could report, so history could not learn how the file
-     * stored what it wrote over, and Undo would put back text in its place.
+     * were written before it.
      */
-    readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save' | 'stored-cells-omitted';
+    readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save';
     /**
      * The gesture that forced it, for the message. Truncated to
      * `MAX_BARRIER_LABEL_LENGTH`: a label can be built from data, and retaining an
@@ -2970,7 +2968,7 @@ export const STRUCTURAL_SAVE_BARRIER_MESSAGE =
  */
 export function install_structural_save_barrier(
     state: HistoryStackState,
-    reason: 'structural-save' | 'formula-rewrite-save' | 'stored-cells-omitted' = 'structural-save',
+    reason: 'structural-save' | 'formula-rewrite-save' = 'structural-save',
 ): HistoryStackState {
     return {
         undoStack: [],
