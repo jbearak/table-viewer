@@ -36,6 +36,7 @@ import { is_plain_record } from '../plain-record';
 import { cell_edits_equal, type EditSyntax } from '../cell-edit-model';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import { parse_cell_key } from '../cell-key';
+import type { StoredCellWrite } from '../stored-cell';
 import { history_value } from './history-cell-state-model';
 import type { SavedHistoryCell } from './history-stack-model';
 
@@ -468,6 +469,8 @@ export function saved_history_cells(
     target: WorksheetTarget,
     retained: SheetPendingEditCells | undefined,
     syntax: EditSyntax = 'plain',
+    /** The Save's receipt of the cells it wrote in this worksheet, by cell key (`stored-cell-receipt.ts`). */
+    stored?: ReadonlyMap<string, StoredCellWrite>,
 ): SavedHistoryCell[] {
     if (!is_plain_record(worksheet.dirtyEdits)) return [];
     const cells: SavedHistoryCell[] = [];
@@ -478,10 +481,19 @@ export function saved_history_cells(
         const wrote_value = Object.prototype.hasOwnProperty.call(worksheet.edits, key);
         if (!wrote_value && owned.link === undefined) continue;
         const formula = syntax === 'markdown' && xlsx_edit_writes_formula(owned.value, owned.valueRuns?.runs);
+        // A link-only write can rewrite the stored cell too (a link's display
+        // text on an empty cell): a restore expecting the cell from before it
+        // follows it, though nothing restores to what it left.
+        const write = stored?.get(key);
         cells.push({
             worksheet: target,
             ...coordinates,
             ...(wrote_value ? { value: history_value(owned.value, owned.valueRuns, formula ? true : undefined) } : {}),
+            // What the file stored before, which showed as the text the Save
+            // validated against, and what the Save left there.
+            ...(write?.before && write.after
+                ? { stored: { text: dirty_entry_observed_base(owned).value, before: write.before, after: write.after } }
+                : {}),
             ...(owned.link === undefined
                 ? {}
                 : { hyperlink: { value: owned.link, base: owned.baseLink ?? null } }),

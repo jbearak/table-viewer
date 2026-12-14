@@ -10,6 +10,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
+import { own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
 import { make_dirty_entry, type CsvDirtyEntry, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
 import { saved_history_cells } from '../webview/csv-save-lifecycle';
 import {
@@ -77,14 +78,20 @@ describe('Undo after Save over a stored number or error, then Save', () => {
 
         // Save it, and rebase history onto the file the Save wrote.
         const save = async (cells: Record<string, CsvDirtyEntry>) => {
-            expect(await viewer.save([{ sheetIndex: 0, cells }])).toMatchObject({ success: true });
+            const result = await viewer.save([{ sheetIndex: 0, cells }]);
+            expect(result).toMatchObject({ success: true });
             for (const [cell, entry] of Object.entries(cells)) file.set(cell, entry.value);
             const operation: CsvSaveWorksheetOperation = {
                 ...SHEET,
                 edits: Object.fromEntries(Object.entries(cells).map(([cell, entry]) => [cell, entry.value])),
                 dirtyEdits: cells,
             };
-            history.rebase_saved_cells(saved_history_cells(operation, SHEET, undefined));
+            // With the Save's receipt of the cells it wrote, as the webview hands it on.
+            const stored = stored_cell_writes_for(
+                own_saved_stored_cells((result as { storedCells?: unknown }).storedCells),
+                SHEET,
+            );
+            history.rebase_saved_cells(saved_history_cells(operation, SHEET, undefined, 'plain', stored));
         };
         await save({ [key]: typed });
         expect(saved_cell(viewer.file.bytes, 'A1')).toMatch(/abc/);

@@ -1,3 +1,5 @@
+import { stored_cell_xml } from './xlsx-stored-cell';
+import type { StoredCell } from './stored-cell';
 import {
     decode_xml,
     get_attr,
@@ -164,6 +166,14 @@ export interface XlsxCellEdit {
      * package writer.
      */
     readonly moved_style?: number;
+    /**
+     * The stored cell to write here exactly, in place of `value`: a Save
+     * receipt's record of what the cell held before a Save wrote over it,
+     * put back by Undo or Redo (`CsvDirtyEntry.storedValue`). Validated by
+     * the host; written with its own type, `<v>`, style and string runs.
+     * A formula keeps its cached result unless the save calculated a new one.
+     */
+    readonly stored?: StoredCell;
 }
 
 /** A cell's value as the file holds it, for a cut to carry. */
@@ -339,6 +349,13 @@ function build_cell_xml(
     const ref = `${col_index_to_letter(col)}${row + 1}`;
     const q = (name: string): string => `${namespace_prefix}${name}`;
     const style_attr = xf_index !== null && xf_index !== 0 ? ` s="${xf_index}"` : '';
+    if (edit.stored !== undefined) {
+        const stored = edit.stored.f !== undefined && formula_result !== undefined && formula_result !== edit.stored.v
+            // A result this save calculated is newer than the one recorded.
+            ? { ...edit.stored, t: undefined, v: formula_result }
+            : edit.stored;
+        return stored_cell_xml(ref, stored, namespace_prefix);
+    }
     if (is_xlsx_formula_edit(edit)) {
         assert_safe_xlsx_formula_text(value);
         assert_formula_delimiters_balanced(value, ref);
@@ -1586,6 +1603,8 @@ export function worksheet_content_cells(
 export interface WorksheetCellValueSource {
     /** The `<c>` element's qualified name, as written. */
     readonly name: string;
+    /** The `<c>` element's opening tag, as written. */
+    readonly open: string;
     /** The cell's `t`, or null. */
     readonly type: string | null;
     /** The cell's `s` style index, or null. */
@@ -1754,6 +1773,7 @@ export function worksheet_cell_value_sources(
             inline: is === null ? null : text(is.inner_start, is.inner_end),
             value_text: v === null ? null : decode_xml(text(v.inner_start, v.inner_end)),
             name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
+            open,
             type: get_attr(open, 't'),
             // Read as the writer reads it when it keeps the cell's style.
             style: existing_style(open),

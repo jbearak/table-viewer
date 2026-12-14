@@ -1,3 +1,5 @@
+import { parse_stored_cell, parse_string_item } from './xlsx-stored-cell';
+import { own_stored_cell, stored_xml_equal, type StoredCell, type StoredXmlContent } from './stored-cell';
 import { row_xml_digest_reader, type RowXmlDigestReader } from './xlsx-row-digest';
 import { createHash } from 'node:crypto';
 import { output_walk_budget } from './formula-output-readers';
@@ -1325,6 +1327,71 @@ export function xlsx_stored_cell_kinds(
 }
 
 /**
+ * The children of each of `items` (0-based shared string indices) as stored
+ * string content (`stored-cell.ts`), read as `shared_string_texts` reads the
+ * table; an item that can't be described exactly maps to undefined.
+ */
+function shared_string_items(
+    zip: ZipPackage,
+    items: ReadonlySet<number>,
+): Map<number, readonly StoredXmlContent[] | undefined> {
+    const found = new Map<number, readonly StoredXmlContent[] | undefined>();
+    if (items.size === 0) return found;
+    const xml = read_part_text(zip, '/xl/sharedStrings.xml');
+    if (xml === null) return found;
+    let index = 0;
+    iter_elements(xml, 'si', (_open, inner) => {
+        if (items.has(index)) found.set(index, parse_string_item(inner, ''));
+        index += 1;
+    });
+    return found;
+}
+
+/**
+ * Each requested cell of one worksheet of `raw` exactly as stored, by
+ * `row:col` key: a {@link StoredCell}, `null` where no `<c>` exists, or
+ * undefined for a cell the stored shape can't describe exactly (see
+ * `xlsx-stored-cell.ts`). One scan of the worksheet and, when a cell is a
+ * shared string, one of the shared string table.
+ */
+export function xlsx_stored_cells(
+    raw: Uint8Array,
+    sheet_index: number,
+    keys: Iterable<readonly [number, number]>,
+): Map<string, StoredCell | null | undefined> {
+    const coordinates: { row: number; col: number }[] = [];
+    for (const [row, col] of keys) coordinates.push({ row, col });
+    const cells = new Map<string, StoredCell | null | undefined>();
+    if (coordinates.length === 0) return cells;
+    let zip: ZipPackage;
+    try {
+        zip = ZipPackage.open(raw);
+    } catch {
+        throw new Error('Not a valid .xlsx file');
+    }
+    const part = worksheet_part_entries_from_package(zip)[sheet_index];
+    if (!part) throw new Error('Could not locate a worksheet');
+    const content = read_part_bytes(zip, `/${part.path}`);
+    if (!content) throw new Error('Could not read a worksheet');
+    const sources = worksheet_cell_value_sources(worksheet_scan_input(content), coordinates);
+    const wanted_items = new Set<number>();
+    for (const source of sources.values()) {
+        if (source.type === 's' && source.value_text !== null && /^\s*\d{1,10}\s*$/.test(source.value_text)) {
+            wanted_items.add(Number(source.value_text));
+        }
+    }
+    const items = shared_string_items(zip, wanted_items);
+    for (const { row, col } of coordinates) {
+        const key = `${row}:${col}`;
+        const source = sources.get(key);
+        cells.set(key, source === undefined
+            ? null
+            : parse_stored_cell(source.open, source.name, source.inner, (index) => items.get(index)));
+    }
+    return cells;
+}
+
+/**
  * Whether the first `name` element in `[from, to)` (or, with `every`, any of
  * them: each run of an inline string has its own `<t>`) holds character data.
  * `<v/>`, `<v></v>` and `<v><!-- blank --></v>` hold none. Whitespace does
@@ -2184,6 +2251,7 @@ export function write_xlsx_workbook_cell_edits(
     }
 
     const parts = worksheet_part_entries_from_package(zip);
+    active = restored_cells_for_package(zip, active);
     const worksheet_bytes = new Map<number, Uint8Array>();
     const read_worksheet_bytes = (sheet_index: number, error: string): Uint8Array => {
         const cached = worksheet_bytes.get(sheet_index);
@@ -3305,6 +3373,46 @@ export function write_xlsx_workbook_cell_edits(
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
     return zip.write();
+}
+
+/**
+ * The worksheets' restored cells (`XlsxCellEdit.stored`) checked against this
+ * package: each must name a style the workbook has. A shared string is
+ * written as its index again only while the table still holds the item the
+ * receipt read there; otherwise as the same content inline, which keeps its
+ * text and runs without touching the table.
+ */
+function restored_cells_for_package(
+    zip: ZipPackage,
+    worksheets: readonly XlsxWorksheetCellEdits[],
+): XlsxWorksheetCellEdits[] {
+    const restored = worksheets.flatMap((worksheet) => worksheet.edits.flatMap((edit) =>
+        edit.stored === undefined ? [] : [edit.stored]));
+    if (restored.length === 0) return [...worksheets];
+    for (const stored of restored) {
+        if (own_stored_cell(stored) === undefined) throw new Error('A restored cell is not a stored cell this version can write.');
+    }
+    if (restored.some((stored) => stored.s !== undefined && stored.s !== 0)) {
+        const styles = read_part_text(zip, '/xl/styles.xml');
+        const count = styles === null ? 1 : parse_styles(styles).xfs.length;
+        if (restored.some((stored) => (stored.s ?? 0) >= Math.max(count, 1))) {
+            throw new Error('A restored cell names a cell style the workbook does not have.');
+        }
+    }
+    const wanted = new Set<number>();
+    for (const stored of restored) if (stored.t === 's' && stored.v !== undefined) wanted.add(Number(stored.v));
+    const items = shared_string_items(zip, wanted);
+    return worksheets.map((worksheet) => !worksheet.edits.some((edit) => edit.stored?.t === 's') ? worksheet : {
+        ...worksheet,
+        edits: worksheet.edits.map((edit) => {
+            const stored = edit.stored;
+            if (stored?.t !== 's' || stored.v === undefined) return edit;
+            const item = items.get(Number(stored.v));
+            if (item !== undefined && stored_xml_equal(item, stored.si)) return edit;
+            const { si, v: _index, ...rest } = stored;
+            return { ...edit, stored: { ...rest, t: 'inlineStr' as const, is: si } };
+        }),
+    });
 }
 
 /** A table's display name from its opening `<table>` tag, or ''. */

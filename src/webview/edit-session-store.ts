@@ -1003,7 +1003,19 @@ export function create_edit_session_store(
             for (const [key, observed] of bases) {
                 const entry = next.get(key);
                 if (!entry || entry.base_pending) continue;
-                const adopted = preserve_entry_order(key, dirty_entry_with_observed_file_base(entry, observed));
+                let adopted = preserve_entry_order(key, dirty_entry_with_observed_file_base(entry, observed));
+                // A restore the host refused because the file no longer
+                // stores what the Save left (`CsvDirtyEntry.storedValue`):
+                // the person now sees the file side. Once they acknowledge it,
+                // as for a kind not trusted, the next Save writes the restore
+                // over whatever the file stores.
+                const restore = adopted.storedValue;
+                if (options?.read_by_host === true && observed.kind !== undefined && restore?.over !== undefined) {
+                    adopted = preserve_entry_order(key, copy_dirty_entry(adopted, {
+                        storedValue: { value: restore.value, cell: restore.cell },
+                        fileKindUnknown: true,
+                    }));
+                }
                 next.set(key, adopted);
                 if (options?.read_by_host === true && observed.kind !== undefined && adopted.fileKindUnknown === true) {
                     reported_now.set(key, adopted);

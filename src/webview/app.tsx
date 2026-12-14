@@ -1,4 +1,5 @@
 import { spill_formula, table_owner } from '../xlsx-formula-cache';
+import { own_saved_stored_cells, stored_cell_writes_for, type WorksheetStoredCellWrites } from '../stored-cell-receipt';
 import { cell_key, parse_cell_key } from '../cell-key';
 import { perf_mark } from './perf-marks';
 import { transform_states_equal } from '../transform-state-equality';
@@ -3438,6 +3439,18 @@ export function App(): React.JSX.Element {
         INITIAL_CSV_SAVE_PROJECTION,
     );
     const processed_save_receipts_ref = useRef(new Set<string>());
+    /**
+     * The overwritten-cell receipt of the Save whose result just arrived
+     * (`stored-cell-receipt.ts`), for its tombstone to rebase history with.
+     * The host posts it in `saveResult`, ahead of any snapshot carrying the
+     * same terminal lifecycle, so it is here when the tombstone runs.
+     */
+    const saved_stored_cells_ref = useRef<{
+        readonly editSessionId: string;
+        readonly saveRequestId: string;
+        readonly cells: readonly WorksheetStoredCellWrites[] | undefined;
+        readonly omitted: boolean;
+    } | undefined>(undefined);
     /** This window's last ordinary Save receipt, for its refresh (`own_save_deltas_for_refresh`). */
     const own_save_receipt_ref = useRef<OwnSaveReceipt | undefined>(undefined);
     const meta_ref = useRef<WorkbookMeta | null>(null);
@@ -4792,6 +4805,12 @@ export function App(): React.JSX.Element {
                 resolved.push([sheet_index, worksheet]);
             }
             const saved_cells: SavedHistoryCell[] = [];
+            const stored_receipt = disposition === 'tombstone'
+                && saved_stored_cells_ref.current?.editSessionId === operation.editSessionId
+                && saved_stored_cells_ref.current.saveRequestId === operation.saveRequestId
+                ? saved_stored_cells_ref.current
+                : undefined;
+            if (stored_receipt !== undefined) saved_stored_cells_ref.current = undefined;
             for (const [sheet_index, worksheet] of resolved) {
                 const entries = edit_session_registry_ref.current!
                     .for_sheet(sheet_index).snapshot();
@@ -4818,7 +4837,9 @@ export function App(): React.JSX.Element {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated, edit_syntax_ref.current)) saved_cells.push(cell);
+                    }, hydrated, edit_syntax_ref.current, stored_cell_writes_for(stored_receipt?.cells, worksheet))) {
+                        saved_cells.push(cell);
+                    }
                 }
                 if (disposition === 'tombstone' && worksheet.structuralChanges) {
                     const structural_store = edit_session_registry_ref.current!
@@ -4840,6 +4861,12 @@ export function App(): React.JSX.Element {
             // Without that, undo finds no overlay where it recorded one and
             // refuses.
             history_store_ref.current!.rebase_saved_cells(saved_cells);
+            // A Save that wrote more cells than its receipt could carry: Undo
+            // would put back text where the file stored numbers, errors or
+            // strings with runs, so it stops at this Save instead.
+            if (stored_receipt?.omitted === true) {
+                history_store_ref.current!.install_stored_cells_omitted_barrier();
+            }
             // An .xlsx save that moved cells retargeted formulas across the
             // workbook, so any recorded formula may be text from before it:
             // Undo and Redo stop at this save, as after a structural one.
@@ -12999,6 +13026,17 @@ export function App(): React.JSX.Element {
             } else if (msg.type === 'toolbarAnnouncement') {
                 set_excel_header_status(msg.message);
             } else if (msg.type === 'saveResult') {
+                if (msg.lifecycle.state === 'succeeded') {
+                    // Checked here, on arrival; one that fails the check is
+                    // treated as too large to keep.
+                    const cells = msg.storedCells === undefined ? undefined : own_saved_stored_cells(msg.storedCells);
+                    saved_stored_cells_ref.current = {
+                        editSessionId: msg.lifecycle.operation.editSessionId,
+                        saveRequestId: msg.lifecycle.operation.saveRequestId,
+                        cells,
+                        omitted: msg.storedCellsOmitted === true || (msg.storedCells !== undefined && cells === undefined),
+                    };
+                }
                 const proposed_operation = save_projection_ref.current.operation;
                 const transition = apply_save_lifecycle(msg.lifecycle);
                 // Lifecycle revision is the ordering authority for the whole result,

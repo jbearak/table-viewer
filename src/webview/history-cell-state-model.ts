@@ -41,6 +41,7 @@ import {
     type RichTextRun,
 } from '../cell-content';
 import { cell_edits_equal } from '../cell-edit-model';
+import { stored_cells_equal, type StoredCell, type StoredCellRestore } from '../stored-cell';
 import type { PendingFormulaReferenceBasis, RowIdentity } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
 import {
@@ -74,6 +75,13 @@ export interface HistoryValue {
      * what the file holds, not what the user saw.
      */
     readonly kind?: StoredCellKind;
+    /**
+     * The stored cell this content puts back when a replay brings it back:
+     * what the file stored before a Save wrote over it, from that Save's
+     * receipt (`CsvDirtyEntry.storedValue`). Not part of
+     * {@link history_values_equal} either.
+     */
+    readonly restore?: StoredCellRestore;
 }
 
 /**
@@ -89,6 +97,12 @@ export function value_kinds_equal(left: HistoryValue, right: HistoryValue): bool
 /** `value` qualified by the kind a save stored it as, when known. */
 export function history_value_with_kind(value: HistoryValue, kind: StoredCellKind | undefined): HistoryValue {
     return kind === undefined ? value : { ...value, kind };
+}
+
+/** `value` with the stored cell it puts back, when it is that restore's text. */
+export function history_value_with_restore(value: HistoryValue, restore: StoredCellRestore | undefined): HistoryValue {
+    if (restore === undefined || restore.value !== value.text) return value;
+    return { ...value, restore };
 }
 
 export function history_value(text: string, runs?: RichText, formula?: true): HistoryValue {
@@ -313,7 +327,10 @@ export function overlay_state_from_dirty_entry(
     entry: HistoryDirtyEntry,
     value_intent: ValueDimensionIntent = 'infer',
 ): PresentCellOverlayState {
-    const value = history_value_with_kind(history_value(entry.value, entry.valueRuns), entry.valueKind);
+    const value = history_value_with_restore(
+        history_value_with_kind(history_value(entry.value, entry.valueRuns), entry.valueKind),
+        entry.storedValue,
+    );
     const base = history_value_with_kind(
         history_value(entry.base, entry.baseRuns, entry.baseFormula),
         entry.baseKind,
@@ -385,6 +402,7 @@ export function dirty_entry_from_overlay_state(
             baseFormula: base.formula,
             baseKind: base.kind,
             valueKind: value.kind === 't' ? 't' : undefined,
+            storedValue: value.restore,
             writeValue: state.value.writeValue,
             retainValue: state.value.retainValue,
             formattingKnown: state.value.formattingKnown,
@@ -754,6 +772,45 @@ export interface SavedCellContent {
         readonly value: CellHyperlink | null;
         readonly base: CellHyperlink | null;
     };
+    /**
+     * From the Save's receipt: the stored cell the file held before the Save,
+     * which showed as `text`, and the one the Save left there
+     * (`stored-cell.ts`).
+     */
+    readonly stored?: {
+        readonly text: string;
+        readonly before: StoredCell;
+        readonly after: StoredCell;
+    };
+}
+
+/**
+ * `value`, as a recorded side showed it, with the stored cell a replay of it
+ * puts back once `saved` is written.
+ *
+ * A side whose value was out of the overlay showed the file as it was before
+ * this Save: with the receipt, it restores the stored cell the Save found
+ * there, while the file still holds the one the Save left. A side that
+ * already restores a stored cell from an earlier Save follows this one when
+ * this Save wrote over exactly the cell that restore expects, so a chain of
+ * Saves on one cell still puts back the first cell. Anything else is left as
+ * it is: a restore expecting another cell is a conflict when it is saved.
+ */
+function value_restored_over_saved(
+    state: CellOverlayState,
+    value: HistoryValue,
+    saved: SavedCellContent,
+): HistoryValue {
+    const stored = saved.stored;
+    if (stored === undefined) return value;
+    if (!value_in_overlay(state)) {
+        // Only a value the Save wrote over has an earlier stored cell to restore.
+        if (saved.value === undefined || value.restore !== undefined || value.text !== stored.text) return value;
+        return history_value_with_restore(value, { value: value.text, cell: stored.before, over: stored.after });
+    }
+    const restore = value.restore;
+    if (restore?.over === undefined || !stored_cells_equal(restore.over, stored.before)) return value;
+    return { ...value, restore: { ...restore, over: stored.after } };
 }
 
 /**
@@ -788,8 +845,8 @@ export function rebase_saved_cell_delta(
     const after = delta.afterOverlay;
     if (!overlay_is_plain_content(before) || !overlay_is_plain_content(after)) return delta;
 
-    const before_value = recorded_value_content(delta, 'undo');
-    const after_value = recorded_value_content(delta, 'redo');
+    const before_value = value_restored_over_saved(before, recorded_value_content(delta, 'undo'), saved);
+    const after_value = value_restored_over_saved(after, recorded_value_content(delta, 'redo'), saved);
     const before_link = recorded_link_content(delta, 'undo', saved);
     const after_link = recorded_link_content(delta, 'redo', saved);
 
@@ -1069,6 +1126,8 @@ function copy_value(value: HistoryValue, owner: HistoryActionOwner): HistoryValu
         text: owner.own_string(value.text),
         ...(value.formula ? { formula: value.formula } : {}),
         ...(value.kind === undefined ? {} : { kind: value.kind }),
+        // Owned and frozen when it was checked in; immutable, so shared.
+        ...(value.restore === undefined ? {} : { restore: value.restore }),
         ...(runs === undefined
             ? {}
             : { runs: { runs: copy_runs(runs.runs, owner) } }),

@@ -1,4 +1,5 @@
 import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
+import { stored_cell_restore_bytes } from '../stored-cell';
 import {
     MAX_HISTORY_ACTION_CELLS,
     MAX_HISTORY_ACTION_ENCODED_BYTES,
@@ -361,9 +362,11 @@ export interface HistoryBarrier {
      * source coordinate in the workbook may name different content.
      * `formula-rewrite-save`: a save moved cells, and the writer retargeted
      * formulas across the workbook that recorded actions still hold as they
-     * were written before it.
+     * were written before it. `stored-cells-omitted`: a save wrote more cells
+     * than its receipt could report, so history could not learn how the file
+     * stored what it wrote over, and Undo would put back text in its place.
      */
-    readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save';
+    readonly reason: 'action-too-large' | 'structural-save' | 'formula-rewrite-save' | 'stored-cells-omitted';
     /**
      * The gesture that forced it, for the message. Truncated to
      * `MAX_BARRIER_LABEL_LENGTH`: a label can be built from data, and retaining an
@@ -592,6 +595,8 @@ function action_charger(): ActionCharger {
             for (const run of payload.runs?.runs ?? []) {
                 total += RUN_OVERHEAD_BYTES + string_bytes(run.text);
             }
+            // A stored cell to put back is retained with the value.
+            if (payload.restore !== undefined) total += once(payload.restore, stored_cell_restore_bytes);
             return total;
         }),
         link: (link) => once(link, (payload) => {
@@ -2946,7 +2951,7 @@ export const STRUCTURAL_SAVE_BARRIER_MESSAGE =
  */
 export function install_structural_save_barrier(
     state: HistoryStackState,
-    reason: 'structural-save' | 'formula-rewrite-save' = 'structural-save',
+    reason: 'structural-save' | 'formula-rewrite-save' | 'stored-cells-omitted' = 'structural-save',
 ): HistoryStackState {
     return {
         undoStack: [],

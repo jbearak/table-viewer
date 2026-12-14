@@ -174,6 +174,11 @@ export interface HistoryStore {
      * save changed.
      */
     install_formula_rewrite_save_barrier(): void;
+    /**
+     * Install the same workbook-wide barrier, as `stored-cells-omitted`,
+     * after a save whose receipt of the cells it wrote was too large to send.
+     */
+    install_stored_cells_omitted_barrier(): void;
 }
 
 export interface HistoryStoreOptions {
@@ -300,6 +305,11 @@ export function create_history_store(
 
         install_formula_rewrite_save_barrier: () => {
             state = install_structural_save_barrier(state, 'formula-rewrite-save');
+            notify();
+        },
+
+        install_stored_cells_omitted_barrier: () => {
+            state = install_structural_save_barrier(state, 'stored-cells-omitted');
             notify();
         },
 

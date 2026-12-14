@@ -123,6 +123,13 @@ export function validate_dirty_bases(
      * retry cannot clear.
      */
     read_kind?: (source_row: number, col: number) => StoredCellKind | undefined,
+    /**
+     * Whether the file no longer stores, exactly, the cell an entry's restore
+     * must find (`CsvDirtyEntry.storedValue.over`): a conflict however alike
+     * the two read. The conflict reports the file's kind, so the notice can
+     * say the stored type could not be confirmed.
+     */
+    stored_changed?: (source_row: number, col: number) => boolean,
 ): BaseValidationOutcome {
     const removed_keys: string[] = [];
     const conflicted_keys: string[] = [];
@@ -186,9 +193,10 @@ export function validate_dirty_bases(
                 changed = true;
             }
         }
+        const restore_changed = stored_changed?.(source_row, col) === true;
         const records_kind = entry.baseKind !== undefined || expected.kind !== undefined
             || entry.fileKindUnknown === true;
-        const current_kind = records_kind ? read_kind?.(source_row, col) : undefined;
+        const current_kind = records_kind || restore_changed ? read_kind?.(source_row, col) : undefined;
         // A kind no longer trusted (`CsvDirtyEntry.fileKindUnknown`) is a
         // conflict whatever the file stores, so the person sees the file
         // side, and its kind, before anything is written over it.
@@ -197,6 +205,7 @@ export function validate_dirty_bases(
             && current_kind !== undefined
             && (entry.fileKindUnknown === true || current_kind !== expected.kind)
         ) changed = true;
+        if (restore_changed) changed = true;
         if (!changed) continue;
         conflicted_keys.push(key);
         // A missing link reader cannot establish a safe next compare-and-set
