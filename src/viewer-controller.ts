@@ -14437,7 +14437,7 @@ export function attach_viewer(
         if (moved_as_values > 0) {
             show_owner_warning(
                 `${moved_as_values === 1 ? '1 moved cell was' : `${moved_as_values.toLocaleString()} moved cells were`} saved as `
-                + `${moved_as_values === 1 ? 'its value' : 'their values'}, not as the cell they were cut from: several moved cells `
+                + `${moved_as_values === 1 ? 'its value, not as the cell it was' : 'their values, not as the cell they were'} cut from: several moved cells `
                 + 'name the same original cell, and copying it for each would have written more than 16 MB of cell content in one Save.',
             );
         }

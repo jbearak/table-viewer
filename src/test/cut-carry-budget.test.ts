@@ -160,6 +160,73 @@ describe('cut Save carries each stored cell once', () => {
         expect(rows.slice(1).map((row) => row[1]?.raw)).toEqual(Array(repeats).fill('x'));
     }, 60_000);
 
+    // A2 is cut to B2, and a styled blank A3 to C2 with A2 named as its
+    // content: a second carry of A2. A1's second carry fills the budget to one
+    // byte short, so C2 is past it and written as its value, which must stay
+    // the kind it was, with the style its cut moved. B2 is the carry, for
+    // comparison.
+    it.each([
+        ['a number', '<v>0.3333333333333333</v>', 3, '0.3333333333333333', false, '<v>0.3333333333333333</v>'],
+        ['a boolean', '<v>1</v>', 1, 'true', false, ' t="b"><v>1</v>'],
+        ['an error', '<v>#DIV/0!</v>', 2, '#DIV/0!', false, ' t="e"><v>#DIV/0!</v>'],
+        ['a date serial', '<v>44927</v>', 4, '2023-01-01T00:00:00.000Z', false, '<v>44927</v>'],
+        ['the text 1e3', '<is><t>1e3</t></is>', 1, '1e3', true, ' t="inlineStr"><is><t xml:space="preserve">1e3</t></is>'],
+        ['the text 007', '<is><t>007</t></is>', 3, '007', true, ' t="inlineStr"><is><t xml:space="preserve">007</t></is>'],
+        ['the text 2023-01-01 in a date style', '<is><t>2023-01-01</t></is>', 4, '2023-01-01', true,
+            ' t="inlineStr"><is><t xml:space="preserve">2023-01-01</t></is>'],
+        // The grid keeps a cut `=1+1` string text with one plain run.
+        ['the text =1+1', '<is><t>=1+1</t></is>', 3, '=1+1', true, ' t="inlineStr"><is><t xml:space="preserve">=1+1</t></is>'],
+        // Past MAX_VALUE_ONLY_CARRY_LENGTH: written from the grid's text of
+        // the number, which is still that number.
+        ['a number longer than any writer makes', `<v>0.${'3'.repeat(70)}</v>`, 3, '0.3333333333333333', false,
+            '<v>0.3333333333333333</v>'],
+    ] as const)('writes a move of %s past the budget as that value, of its kind, with the moved style', async (
+        _name, stored, style, shown, string, written,
+    ) => {
+        const type = (stored.startsWith('<is>') ? ' t="inlineStr"' : '')
+            + (shown === 'true' ? ' t="b"' : shown === '#DIV/0!' ? ' t="e"' : '');
+        const sheet = (size: number): Uint8Array => build_fixture_xlsx({
+            numberFormats: ['yyyy-mm-dd'],
+            sheets: [{ name: 'Data', body: `<sheetData><row r="1">${phonetic_cell('A1', size)}</row>`
+                + `<row r="2"><c r="A2" s="${style}"${type}>${stored}</c><c r="D2"><v>0</v></c></row>`
+                + `<row r="3"><c r="A3" s="${style}"/><c r="D3"><v>0</v></c></row></sheetData>` }],
+        });
+        const size = MAX_REPEATED_CARRY_BYTES - 1 - per_carry(sheet(0));
+        const bytes = sheet(size);
+        expect(per_carry(bytes)).toBe(MAX_REPEATED_CARRY_BYTES - 1);
+        const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        dispose = viewer.dispose;
+        const warnings = vi.spyOn(vscode_mock.window, 'showWarningMessage');
+        const cells: Record<string, CsvDirtyEntry> = {
+            '0:0': { value: '', base: 'x' },
+            '2:1': { value: 'x', base: '', movedFrom: { row: 0, col: 0, order: 0, content: { row: 0, col: 0 } } },
+            '2:2': { value: 'x', base: '', movedFrom: { row: 0, col: 0, order: 1, content: { row: 0, col: 0 } } },
+            '1:0': { value: '', base: shown },
+        };
+        for (const [col, from] of [[1, 1], [2, 2]] as const) {
+            cells[`1:${col}`] = {
+                value: shown,
+                base: '',
+                ...(string ? { valueKind: 't' as const } : {}),
+                ...(shown.startsWith('=') ? { valueRuns: { runs: [{ text: shown }] } } : {}),
+                movedFrom: { row: from, col: 0, order: 2, content: { row: 1, col: 0 }, format: {} },
+            };
+        }
+
+        const errors = vi.spyOn(vscode_mock.window, 'showErrorMessage');
+        const saved = await viewer.save([{ sheetIndex: 0, cells }]);
+        expect(errors.mock.calls).toEqual([]);
+        expect(saved).toMatchObject({ success: true });
+
+        const xml = part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')!;
+        const carried = /<c r="B2"( [^>]*)?>[\s\S]*?<\/c>/.exec(xml)?.[0];
+        const value = /<c r="C2"( [^>]*)?>[\s\S]*?<\/c>/.exec(xml)?.[0];
+        expect(carried).toBe(`<c r="B2" s="${style}"${type}>${stored}</c>`);
+        expect(value).toBe(`<c r="C2" s="${style}"${written.startsWith('<') ? '>' : ''}${written}</c>`);
+        // A1's repeat to C3 fits, one byte short; A2's to C2 does not.
+        expect(warnings).toHaveBeenCalledWith(expect.stringContaining('1 moved cell was saved as its value'));
+    }, 60_000);
+
     it('saves a real cut of many large cells, far past the budget in all, each moved once', async () => {
         const size = 100_000;
         const sources = Math.ceil((MAX_REPEATED_CARRY_BYTES * 1.25) / size);

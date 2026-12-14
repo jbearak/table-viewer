@@ -57,9 +57,14 @@ worker.once('error', (error) => {
 });
 worker.once('message', (reply) => {
     clearTimeout(timer);
-    const bytes = reply.ok ? Buffer.from(reply.bytes) : undefined;
+    const bytes = reply.ok ? Buffer.from(reply.output.bytes) : undefined;
     if (!bytes || !a1_holds_edit(bytes)) {
         console.error('The XLSX write worker did not write the edit:', reply.ok ? `${bytes?.length} bytes` : reply.failure);
+        process.exit(1);
+    }
+    // One plain edit carries nothing, so no cell can have been written as its value.
+    if (reply.output.cellsAsValues !== undefined) {
+        console.error('The XLSX write worker reported cells written as values:', reply.output.cellsAsValues);
         process.exit(1);
     }
     console.log(`Packaged XLSX write worker wrote ${bytes.length} bytes (Electron ${process.versions.electron}).`);
