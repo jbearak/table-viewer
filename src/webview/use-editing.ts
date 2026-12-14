@@ -10,6 +10,7 @@ import {
 import {
     base_runs_match,
     can_adopt_literal_base,
+    copied_number_intent,
     copy_dirty_entry,
     dirty_entry_base_formatting_unknown,
     dirty_entry_observed_base,
@@ -195,6 +196,7 @@ export interface CellValueEdit {
     readonly literal?: true | 'string';
     readonly copied?: import('./copied-cell-versions').CopiedCellVersion;
     readonly copiedAsValue?: true;
+    readonly copiedNumber?: true;
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
@@ -422,7 +424,13 @@ export function cut_move_origin(
     get_cell: ((row: number, col: number) => EditableSourceCell | null | undefined) | undefined,
     syntax: EditSyntax,
     removals: ReadonlyMap<string, number> = cut_formatting_removals(entries),
-): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit; format?: MovedCellFormat; copied?: CellValueEdit['copied'] } | undefined {
+): {
+    content: { row: number; col: number } | null;
+    parsed?: ParsedCellEdit;
+    format?: MovedCellFormat;
+    copied?: CellValueEdit['copied'];
+    copiedNumber?: true;
+} | undefined {
     if (moved.row_identity !== undefined && moved.row_identity.kind !== 'source') return undefined;
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
     const loaded = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
@@ -459,6 +467,7 @@ export function cut_move_origin(
         }
         return with_format({
             content,
+            ...(source.copiedNumber ? { copiedNumber: true as const } : {}),
             parsed: { text: source.value, ...(source.valueRuns === undefined ? {} : { rich: source.valueRuns }) },
         });
     }
@@ -563,7 +572,8 @@ function plan_value_write(
     // Semantic comparison: retyping a bold cell's own `**markup**`, however
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    if (!edit.copied && !edit.copiedAsValue && (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text))) {
+    if (!edit.copied && !edit.copiedAsValue && !edit.copiedNumber
+        && (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text))) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
@@ -635,7 +645,7 @@ function plan_value_write(
         make_dirty_entry(
             parsed.text,
             original.text,
-            keeps_cell_font ? undefined : committed_value_runs(parsed, persisted),
+            keeps_cell_font || edit.copiedNumber ? undefined : committed_value_runs(parsed, persisted),
             original.rich,
             link_dimension?.link, link_dimension?.baseLink,
             {
@@ -644,6 +654,7 @@ function plan_value_write(
                 // has to fall back to the projected value.
                 valueKind: (edit.copied?.literal === 'string'
                     || (edit.literal === 'string' && (edit.movedFrom !== undefined || edit.copiedAsValue))) && parsed.text !== '' ? 't' : undefined,
+                copiedNumber: edit.copiedNumber,
                 storedValue: edit.copied?.image === undefined ? undefined : { value: parsed.text, cell: edit.copied.image },
                 baseFormula: original.formula,
                 // The base is the entry's own, so is how the file stored it:
@@ -1037,10 +1048,17 @@ export function use_editing(
                     // Whether capture or paste ran out of space, a number's
                     // font must not turn it into rich text. Keep literal strings.
                     const value = planned.entry;
-                    const numeric = value?.valueRuns && value.valueKind !== 't' && xlsx_number_read_back(value.value) !== undefined;
+                    const copiedNumber = value && copied_number_intent(value);
+                    const numeric = copiedNumber || (value?.valueRuns && value.valueKind !== 't'
+                        && xlsx_number_read_back(value.value) !== undefined);
                     if (value && (value.storedValue || numeric)) {
                         const { storedValue: _image, valueRuns, ...rest } = value;
-                        const entry = { ...rest, ...(!numeric && valueRuns ? { valueRuns } : {}), writeValue: true as const };
+                        const entry = {
+                            ...rest,
+                            ...(!numeric && valueRuns ? { valueRuns } : {}),
+                            ...(copiedNumber ? { copiedNumber } : {}),
+                            writeValue: true as const,
+                        };
                         planned = { entry, overlay: overlay_state_from_dirty_entry(entry, 'in-overlay') };
                     }
                 }

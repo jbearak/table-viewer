@@ -130,6 +130,7 @@ export interface XlsxCellEdit {
      * back as the number 1000. Absent (the ordinary case) infers as before.
      */
     readonly force_text?: boolean;
+    readonly copiedNumber?: true;
     /** Canonical source cell when this write is the destination of a cut move. */
     readonly movedFrom?: {
         readonly row: number;
@@ -424,6 +425,7 @@ function build_cell_xml(
         return `<${q('c')} r="${ref}"${style_attr} t="inlineStr"><${q('is')}><${q('t')} xml:space="preserve">${encode_xml_string_text(value)}</${q('t')}></${q('is')}></${q('c')}>`;
     }
     const classified = classify_xlsx_cell_value(value, {
+        copiedNumber: edit.copiedNumber,
         datemode: options.datemode,
         is_text_format: is_text_number_format(options.number_format_code?.(xf_index ?? 0)),
         is_date_style: (serial) => options.is_date_style(xf_index ?? 0, serial),

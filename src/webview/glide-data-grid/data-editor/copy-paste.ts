@@ -9,6 +9,7 @@ import {
     type PasteOrigin,
 } from "../internal/data-grid/data-grid-types.js";
 import { translate_a1_formula } from "../../../xlsx-formula.js";
+import { needs_copied_number } from "../../../xlsx-cell-value.js";
 import { MAX_HISTORY_ACTION_CELLS } from "../../../history-limits.js";
 
 import type { CopiedVersions } from "../../copied-cell-versions";
@@ -46,6 +47,8 @@ type BasicCellBuffer = {
  */
 export interface CopyMark {
     readonly operationId: string;
+    /** In-memory only. External clipboard text must use normal input precision. */
+    readonly copiedNumber?: true;
     readonly literal?: LiteralKind;
 }
 
@@ -115,6 +118,9 @@ export function forgetClipboardOperation(): void {
 // Platform clipboards may rewrite line endings or add one at the end.
 const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n");
 
+/** Extra kind in the row-major copy record, never read from clipboard HTML. */
+export const COPIED_NUMBER = 3;
+
 /**
  * Record a text copy as this window's latest copy, and give the HTML flavor
  * to write beside `text`: a plain table of the cell texts, as other apps
@@ -126,7 +132,7 @@ export function recordTextCopy(
     values: readonly (readonly string[])[],
     rows: readonly TextCopyRow[],
     columns: readonly TextCopyColumn[],
-    /** Row-major: 0 not literal, 1 literal, 2 a literal string (see LiteralKind). */
+    /** Row-major: 0 editor input, 1 literal, 2 literal string, 3 high-precision number. */
     literal: Uint8Array,
     versions?: Promise<CopiedVersions>,
 ): string {
@@ -164,6 +170,7 @@ function textCopyCells(
             copyMark: {
                 operationId,
                 ...(kind === 1 ? { literal: true as const } : kind === 2 ? { literal: "string" as const } : {}),
+                ...(kind === COPIED_NUMBER ? { copiedNumber: true as const } : {}),
             },
             ...(rowIdentity === undefined || locationRow === undefined || sourceColumn === undefined
                 ? {}
@@ -282,6 +289,7 @@ function convertCellToBuffer(
     action: ClipboardAction,
     operationId?: string,
 ): CellBuffer {
+    const number = action === "copy" ? cell.copyNumber : undefined;
     const withClipboardData = <T extends CellBuffer>(buffer: T): T => {
         const { literal, ...identity } = cell.clipboardData ?? {};
         const clipboardData = cell.clipboardData === undefined
@@ -295,6 +303,7 @@ function convertCellToBuffer(
             ? undefined
             : {
                 operationId,
+                ...(number !== undefined && needs_copied_number(number) ? { copiedNumber: true as const } : {}),
                 ...(literal !== undefined
                     ? { literal }
                     : cell.copyLiteral !== undefined ? { literal: cell.copyLiteral } : {}),
@@ -305,10 +314,11 @@ function convertCellToBuffer(
             ...(copyMark === undefined ? {} : { copyMark }),
         };
     };
-    if (cell.copyData !== undefined) {
+    const copied = number ?? cell.copyData;
+    if (copied !== undefined) {
         return withClipboardData({
-            formatted: cell.copyData,
-            rawValue: cell.copyData,
+            formatted: copied,
+            rawValue: copied,
             format: "string",
         });
     }
@@ -680,8 +690,8 @@ export function resolveCopyBufferValue(
 
 /**
  * What a pasted value carries from this window's latest copy: whether its
- * text is a literal value, and, from the same worksheet, the cell it was
- * copied from. Anything else, including plain text alone or an older copy's
+ * text is literal or a high-precision number and, within a worksheet, which
+ * cell supplied it. Anything else, including plain text alone or an older copy's
  * payload, is an external paste and carries nothing.
  */
 export function verifiedCopyOrigin(
@@ -701,12 +711,14 @@ export function verifiedCopyOrigin(
         && metadata.operationId === mark.operationId
         && destinationSource !== undefined
         && metadata.source === destinationSource;
-    if (!sameSheetCell && mark.literal === undefined) return undefined;
+    const copiedNumber = mark.copiedNumber && !(sameSheetCell && metadata.formula !== undefined);
+    if (!sameSheetCell && mark.literal === undefined && !copiedNumber) return undefined;
     const version = sameSheetCell && metadata.rowIdentity?.kind !== "pending"
         ? versions?.get(`${metadata.rowIdentity?.sourceRow ?? metadata.location[1]}:${metadata.location[0]}`)
         : undefined;
     return {
         ...(version === undefined ? {} : { version }),
+        ...(copiedNumber ? { copiedNumber: true as const } : {}),
         ...(version === undefined && versions?.truncated && sameSheetCell &&
             metadata.rowIdentity?.kind !== "pending" && metadata.formula === undefined
             ? { valueOnly: true as const } : {}),

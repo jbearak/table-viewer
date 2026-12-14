@@ -72,6 +72,7 @@ export interface FormulaCalculationAddress {
 
 export interface FormulaCalculationEdit extends FormulaCalculationAddress {
     readonly value: string;
+    readonly copiedNumber?: true;
     /** Exact classification chosen by the eventual XLSX writer. */
     readonly writesFormula: boolean;
     readonly runs?: readonly RichTextRun[];
@@ -360,6 +361,7 @@ function scalar_from_edit(
         ) date_mode = 1;
     }
     const classified = classify_xlsx_cell_value(value, {
+        copiedNumber: edit.copiedNumber,
         datemode: date_mode,
         was_boolean: cell?.rawType === 'boolean',
         was_iso_date: cell?.xlsxIsoDate === true,

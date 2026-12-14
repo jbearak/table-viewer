@@ -41,6 +41,7 @@ import {
     type RichTextRun,
 } from '../cell-content';
 import { cell_edits_equal } from '../cell-edit-model';
+import { needs_copied_number } from '../xlsx-cell-value';
 import { stored_cells_equal, stored_cells_match, is_cell_version, type CellImage, type StoredCellRestore } from '../stored-cell';
 import type { PendingFormulaReferenceBasis, RowIdentity } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
@@ -93,10 +94,9 @@ export interface HistoryValue {
 }
 
 /**
- * Whether two pending values say alike how Save stores them. Only text (`t`)
- * says anything a dirty entry keeps (`valueKind`): any other kind a value
- * carries (the file's number under a rebased anchor, say) is dropped when the
- * value lands in the store, so it never tells two values apart.
+ * Whether pending values agree on how Save stores them. Explicit text
+ * and a number the input parser would treat as text survive projection
+ * into the dirty entry. Other kinds only describe a historical file side.
  */
 export function value_kinds_equal(left: HistoryValue, right: HistoryValue): boolean {
     const a = left.restore?.cell;
@@ -104,7 +104,9 @@ export function value_kinds_equal(left: HistoryValue, right: HistoryValue): bool
     if (is_cell_version(a) || is_cell_version(b)) {
         return is_cell_version(a) && is_cell_version(b) && stored_cells_equal(a, b);
     }
-    return (left.kind === 't') === (right.kind === 't');
+    return (left.kind === 't') === (right.kind === 't')
+        && (left.kind === 'n' && needs_copied_number(left.text))
+            === (right.kind === 'n' && needs_copied_number(right.text));
 }
 
 /** `value` qualified by the kind a save stored it as, when known. */
@@ -344,7 +346,7 @@ export function overlay_state_from_dirty_entry(
     value_intent: ValueDimensionIntent = 'infer',
 ): PresentCellOverlayState {
     const value = history_value_with_restore(
-        history_value_with_kind(history_value(entry.value, entry.valueRuns), entry.valueKind),
+        history_value_with_kind(history_value(entry.value, entry.valueRuns), entry.copiedNumber ? 'n' : entry.valueKind),
         entry.storedValue,
     );
     const base = history_value_with_kind(
@@ -419,6 +421,7 @@ export function dirty_entry_from_overlay_state(
             baseKind: base.kind,
             baseDigest: base.baseDigest,
             valueKind: value.kind === 't' ? 't' : undefined,
+            copiedNumber: value.kind === 'n' && !value.restore ? true : undefined,
             storedValue: value.restore,
             writeValue: state.value.writeValue,
             retainValue: state.value.retainValue,

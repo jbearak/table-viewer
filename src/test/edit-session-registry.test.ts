@@ -367,6 +367,19 @@ describe('edit session registry', () => {
         expect(registry.formula_projection().moves).toEqual([]);
     });
 
+    it('recalculates when a copied number is replaced with the same digits as text', () => {
+        const { registry } = make_session_ref('session');
+        const store = registry.for_sheet(0);
+        const entry = { value: '0.3333333333333333', base: '0' };
+        store.commit('session', '0:0', { ...entry, copiedNumber: true });
+        const copied = registry.formula_projection();
+        expect(copied.edits[0].copiedNumber).toBe(true);
+        store.commit('session', '0:0', entry);
+        const typed = registry.formula_projection();
+        expect(typed.edits[0].copiedNumber).toBeUndefined();
+        expect(typed.calculationRevision).toBeGreaterThan(copied.calculationRevision);
+    });
+
     it('updates formula inputs incrementally without revisiting unchanged dirty cells', () => {
         const { registry } = make_session_ref('session');
         const store = registry.for_sheet(0);

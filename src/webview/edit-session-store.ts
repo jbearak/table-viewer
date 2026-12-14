@@ -13,6 +13,7 @@
  */
 
 import {
+    copied_number_intent,
     copy_dirty_entry,
     dirty_entries_equal,
     dirty_entry_observed_base,
@@ -128,14 +129,16 @@ export type EditSessionFormulaChange =
 
 export interface EditSessionFormulaInput {
     readonly value: string;
+    readonly copiedNumber?: true;
     readonly runs?: readonly RichTextRun[];
     readonly formulaAnchors?: DirtyEntry['formulaAnchors'];
 }
 
-function formula_input(entry: DirtyEntry | undefined): EditSessionFormulaInput | undefined {
+export function formula_input(entry: DirtyEntry | undefined): EditSessionFormulaInput | undefined {
     if (!entry || !dirty_entry_value_dimension_present(entry)) return undefined;
     return {
         value: entry.value,
+        ...(copied_number_intent(entry) ? { copiedNumber: true as const } : {}),
         ...(entry.valueRuns !== undefined ? { runs: entry.valueRuns.runs } : {}),
         ...(entry.formulaAnchors !== undefined ? { formulaAnchors: entry.formulaAnchors } : {}),
     };
@@ -146,7 +149,7 @@ function formula_inputs_equal(
     right: EditSessionFormulaInput | undefined,
 ): boolean {
     if (left === undefined || right === undefined) return left === right;
-    if (left.value !== right.value) return false;
+    if (left.value !== right.value || left.copiedNumber !== right.copiedNumber) return false;
     if (JSON.stringify(left.formulaAnchors ?? null) !== JSON.stringify(right.formulaAnchors ?? null)) {
         return false;
     }

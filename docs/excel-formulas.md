@@ -58,4 +58,6 @@ Undo a move before saving if you need to reverse it. After the workbook is saved
 
 For cells read from an `.xlsx` workbook, Copy puts the unrounded number in both the plain-text and HTML clipboard formats. This includes numeric formula results. For example, a result of `0.125` displayed as `13%` copies as `0.125`. Dates still follow the Formatting setting. A newly entered or unsaved formula may appear as its `=` formula text because it has no trustworthy calculated value yet.
 
+In the same window, pasting into an existing cell on another worksheet keeps a copied number numeric even when it has more than 15 significant digits. The destination keeps its own format, including the Text format. Newly inserted rows and columns use the rules for typed input. If a number exceeds that precision there, Table Viewer keeps the digits as text and tells you how many numbers were affected. Numbers entered by hand or pasted from outside Table Viewer still follow the usual 15-digit rule.
+
 Formula-aware copy and move semantics use Table Viewer-specific attributes in the HTML clipboard payload. Other applications ignore those attributes. Excel's standard HTML clipboard data exposes cached values rather than formula source, so formulas copied from Excel into Table Viewer paste as values. Another application receives the public value or unsaved formula text described above.

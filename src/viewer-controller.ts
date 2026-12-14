@@ -1830,6 +1830,8 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 ...prospective_cell(row, col),
                 value: stored === ABSENT_CELL ? '' : stored === undefined ? written : value,
                 ...(header_edit || kept_text ? { force_text: true } : {}),
+                ...(!header_edit && dirty_edits?.[key]?.copiedNumber && dirty_edits[key].value === written
+                    ? { copiedNumber: true as const } : {}),
                 ...(!header_edit && runs && runs.length > 0 ? { runs } : {}),
                 ...(moved_from === undefined ? {} : { movedFrom: moved_from }),
                 ...(value_edit_order === undefined ? {} : { valueEditOrder: value_edit_order }),

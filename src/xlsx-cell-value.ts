@@ -86,6 +86,17 @@ export function fits_excel_number_precision(text: string): boolean {
     return end - start <= MAX_EXACT_DIGITS;
 }
 
+/**
+ * These are the finite numbers an XLSX reader can give Copy, but which
+ * the 15-digit rule for typed text would otherwise store as strings.
+ * Accept only the exact spelling produced by String(number).
+ */
+export function needs_copied_number(value: string): boolean {
+    if (value.length <= MAX_EXACT_DIGITS) return false;
+    const number = Number(value);
+    return Number.isFinite(number) && String(number) === value && !fits_excel_number_precision(value);
+}
+
 function boolean_literal(value: string): '1' | '0' | null {
     const text = value.trim().toUpperCase();
     if (text === 'TRUE') return '1';
@@ -114,6 +125,8 @@ export interface XlsxValueClassificationContext {
     readonly was_iso_date?: boolean;
     /** The cell's number format is Text (`@`); see {@link is_text_number_format}. */
     readonly is_text_format?: boolean;
+    /** A verified copy of an existing numeric scalar, independent of its display format. */
+    readonly copiedNumber?: true;
 }
 
 /**
@@ -138,6 +151,7 @@ export function classify_xlsx_cell_value(
 ): XlsxValueClassification {
     if (value === '') return { kind: 'empty' };
     if (context.is_text_format) return { kind: 'string', text: value };
+    if (context.copiedNumber && needs_copied_number(value)) return { kind: 'number', text: value };
 
     const serial = iso_to_serial(value, context.datemode);
     if (context.was_iso_date && serial !== null) {

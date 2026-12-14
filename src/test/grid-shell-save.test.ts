@@ -304,6 +304,7 @@ async function render_grid(
             after_order?: number,
         ) => string;
         // Editing without a session held yet.
+        csv_editable?: boolean;
         editing_session_held?: boolean;
         edit_session_id?: string;
         on_request_edit_session?: (quiet?: boolean) => Promise<boolean>;
@@ -3558,7 +3559,11 @@ describe('GridShell saved presentation', () => {
      */
     async function saved_a1(
         value = 'saved',
-        options: { show_formatting?: boolean; edit_syntax?: 'plain' | 'markdown' } = {},
+        options: {
+            show_formatting?: boolean;
+            edit_syntax?: 'plain' | 'markdown';
+            grid_actions_ref?: React.MutableRefObject<GridActionsHandle | null>;
+        } = {},
     ) {
         const grid = await render_grid(undefined, {
             initial_edits: { '0:0': { value, base: 'base' } },
@@ -3576,6 +3581,36 @@ describe('GridShell saved presentation', () => {
         });
         return { ...grid, operation, shown, released };
     }
+
+    it('copies a newly saved number before the workbook refreshes', async () => {
+        grid_mock.number_format_for_source_cell = () => ({ code: '0.00' });
+        const writeText = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        const grid_actions_ref = React.createRef<GridActionsHandle | null>();
+        const grid = await saved_a1('1.2345', { edit_syntax: 'markdown', show_formatting: true, grid_actions_ref });
+        expect(grid.shown).toBe(true);
+        await act(async () => grid_mock.props!.onGridSelectionChange!({
+            current: { cell: [0, 0], range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] },
+            columns: CompactSelection.empty(), rows: CompactSelection.empty(),
+        }));
+        await act(async () => grid_actions_ref.current!.copy_selection());
+        await vi.waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+        expect(writeText).toHaveBeenCalledWith('1.2345');
+    });
+
+    it('exports the same unrounded value from a read-only browser Copy', async () => {
+        grid_mock.numeric_column = 0;
+        grid_mock.text_for_source_row = () => ['1.2345', '', ''];
+        grid_mock.formatted_for_source_cell = () => '1.23';
+        await render_grid(undefined, {
+            edit_syntax: 'markdown', show_formatting: true, editing_session_held: false, csv_editable: false,
+        });
+        const { getCopyBufferContents } = await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const source = grid_mock.props!.getCellContent!([0, 0]) as GridCell;
+        const { textPlain, textHtml } = getCopyBufferContents([[source]], [0], 'copy');
+        expect(textPlain).toBe('1.2345');
+        expect(textHtml).toContain('1.2345');
+    });
 
     it('shows the saved value through the grid readers until restored', async () => {
         const { editing_ref, shown } = await saved_a1();

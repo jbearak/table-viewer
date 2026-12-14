@@ -290,6 +290,17 @@ describe('replay_cell_matches', () => {
         )).toBe(true);
     });
 
+    it('distinguishes copied numbers from identical editor text during durable replay', () => {
+        const text = '1.234567890123456';
+        const copied = expectation(value_overlay({ text, kind: 'n' }, { text: 'disk' }));
+        const typed = expectation(value_overlay({ text }, { text: 'disk' }));
+        const numeric = cells({ '3:4': { value: text, base: 'disk', copiedNumber: true } });
+        const plain = cells({ '3:4': make_dirty_entry(text, 'disk') });
+        expect(replay_cell_matches(numeric, copied)).toBe(true);
+        expect(replay_cell_matches(plain, copied)).toBe(false);
+        expect(replay_cell_matches(numeric, typed)).toBe(false);
+    });
+
     it('matches an entry carrying a kind-only conflict the renderer adopted', () => {
         // The host's Save saw the number 42 re-stored as the text "42". The
         // prepared persisted side carries no kind, so it must not erase it.

@@ -546,6 +546,21 @@ describe('calculate_workbook_formulas', () => {
         ]);
     });
 
+    it('counts an unrounded copied number in SUM while identical typed digits stay text', () => {
+        const source = workbook([{ name: 'Sheet1', rows: [[
+            cell('0'), cell('0'), cell('0', { formula: '=SUM(A1:B1)' }),
+        ]] }]);
+        const value = '0.3333333333333333';
+        // Results are presented to the calculator's usual 15 digits.
+        expect(calculate_workbook_formulas(source, {
+            edits: [
+                { ...target(0, 0, 0), value, copiedNumber: true, writesFormula: false },
+                { ...target(0, 0, 1), value, writesFormula: false },
+            ],
+            targets: [target(0, 0, 2)],
+        })).toEqual([{ ...target(0, 0, 2), value: '0.333333333333333' }]);
+    });
+
     it('treats a rich numeric edit as text when the writer will use inlineStr', () => {
         const source = workbook([{ name: 'Sheet1', rows: [[
             cell('12', { rawType: 'number' }),

@@ -220,6 +220,7 @@ async function render_grid(
             columnCount: column_count,
             merges: [],
             hasFormatting: false,
+            copyRawNumbers: true,
         },
         sheet_index: 0,
         generation: 1,
@@ -854,7 +855,10 @@ async function paste_version(versions: CopiedVersions, row: number, to_row = row
 }
 
 describe('version-backed in-app copies', () => {
-    it.each(['row', 'column'] as const)('pastes the unrounded value into a pending %s and reports the fallback', async (axis) => {
+    it.each([
+        ['row', '1.2345'], ['column', '1.2345'],
+        ['row', '0.3333333333333333'], ['column', '0.3333333333333333'],
+    ] as const)('pastes into a pending %s and reports how it kept %s', async (axis, value) => {
         const bytes = build_fixture_xlsx({ numberFormats: ['0.00'], sheets: [{ name: 'Data', body:
             '<sheetData><row r="1"><c r="A1" s="4"><v>1.2345</v></c><c r="B1"><v>2</v></c></row></sheetData>' }] });
         const viewer = await open_xlsx(bytes, {
@@ -892,6 +896,7 @@ describe('version-backed in-app copies', () => {
             pending_row_store: pending, copied_versions, source_generation: viewer.generation() }, true);
         const versions = await grid_mock.props!.captureCopyVersions!({ rows: [{ start: 0, end: 0 }], columns: [0] });
         const version = versions!.get('0:0')!;
+        const from_other_sheet = value !== '1.2345';
         expect(version.parsed.text).toBe('1.2345');
         expect(copy_text(loaded, 0, 0, true)).toBe('1.23');
         const { host_bridge } = await import('../webview/host-bridge');
@@ -899,18 +904,22 @@ describe('version-backed in-app copies', () => {
         await act(async () => {
             expect(grid_mock.props!.onCellsEdited!([{
                 location: axis === 'row' ? [1, 1] : [2, 0],
-                value: { kind: 'text', data: '1.23' },
-                copiedFrom: { version, literal: true },
+                value: { kind: 'text', data: from_other_sheet ? value : '1.23' },
+                copiedFrom: from_other_sheet ? { copiedNumber: true } : { version, literal: true },
                 ...(axis === 'row' ? { targetRowIdentity: clipboard_data(1, 1).rowIdentity, targetSourceColumn: 1 } : {}),
             }], 'paste')).not.toBe('refused');
         });
         const structural = pending.snapshot();
         const next = axis === 'row' ? structural.appendedRows[0]?.cells[1] : structural.pendingColumns?.[0]?.cells['s:0'];
-        expect(next?.value).toBe('1.2345');
-        expect(post).toHaveBeenCalledWith({ type: 'showWarning', message: expect.stringMatching(/^1 cell was pasted as a value/) });
+        expect(next?.value).toBe(value);
+        expect(post).toHaveBeenCalledWith({
+            type: 'showWarning',
+            message: expect.stringMatching(from_other_sheet ? /^1 number was pasted as text/ : /^1 cell was pasted as a value/),
+        });
         expect(await viewer.publish(0, structural)).toBe(true);
         expect(await viewer.save([{ sheetIndex: 0, structural }])).toMatchObject({ success: true });
-        expect(cell_xml(viewer.file.bytes, axis === 'row' ? 'B2' : 'C1')).toContain('<v>1.2345</v>');
+        const xml = cell_xml(viewer.file.bytes, axis === 'row' ? 'B2' : 'C1');
+        expect(xml).toContain(from_other_sheet ? '>' + value + '</t>' : '<v>' + value + '</v>');
         source.close();
         viewer.dispose();
     });
@@ -948,9 +957,11 @@ describe('version-backed in-app copies', () => {
         expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
     });
 
-    it.each(['capture', 'paste'])('pastes a styled number as a number when %s exceeds the budget', async (stage) => {
+    it.each([
+        ['capture', '1.2345'], ['paste', '1.2345'], ['paste', '1.234567890123456'],
+    ])('keeps a styled number when %s exceeds the budget for %s', async (stage, number) => {
         const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body:
-            '<sheetData><row r="1"><c r="A1"><v>0</v></c><c r="B1" s="1"><v>1.2345</v></c>'
+            `<sheetData><row r="1"><c r="A1"><v>0</v></c><c r="B1" s="1"><v>${number}</v></c>`
             + '<c r="C1"><v>0</v></c></row></sheetData>' }] });
         const viewer = await open_xlsx(raw, { state: { excelFirstRowHeaders: { Data: 'off' } } });
         const source = await build_source_from_buffer(raw, 'copy.xlsx');
@@ -978,7 +989,7 @@ describe('version-backed in-app copies', () => {
         expect(store.get('0:2')?.storedValue).toBeUndefined();
         expect(post).toHaveBeenCalledWith({ type: 'showWarning', message: expect.stringMatching(/^1 cell was pasted as a value/) });
         await save_store(viewer, store);
-        expect(stored(viewer.file.bytes, 'C1')).toMatchObject({ t: 'n', v: '1.2345' });
+        expect(stored(viewer.file.bytes, 'C1')).toMatchObject({ t: 'n', v: number });
         source.close();
         viewer.dispose();
     });
@@ -1006,6 +1017,29 @@ describe('version-backed in-app copies', () => {
         await save_store(viewer, store);
         expect(stored(viewer.file.bytes, 'C2')).toEqual(stored(bytes, 'B2'));
         await expect_saved_text(viewer.file.bytes, 'C10', 9, 2, '1e3');
+    });
+
+    it('keeps the number through a cut before Save while matching external digits stay text', async () => {
+        const { store, viewer } = await open_moves(MOVED_TYPES, 4, true);
+        const text = '1.234567890123456';
+        const cp = await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const html = cp.recordTextCopy(text, 'Other', [[text]], [{ displayRow: 0 }],
+            [{ displayColumn: 0 }], Uint8Array.of(cp.COPIED_NUMBER));
+        const token = cp.currentClipboardOperationId();
+        const cell = cp.resolveTextCopy(html, text)![0][0];
+        const copiedFrom = cp.verifiedCopyOrigin(cell, 'Here', token);
+        expect(copiedFrom).toEqual({ copiedNumber: true });
+        expect(cp.resolveTextCopy(html, '1.23')).toBeUndefined();
+        expect(cp.verifiedCopyOrigin(cell, 'Here', cp.beginClipboardOperation())).toBeUndefined();
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{ location: [2, 0], value: { kind: 'text', data: text }, copiedFrom }], 'paste');
+        });
+        expect(store.get('0:2')?.copiedNumber).toBe(true);
+        await cut_cell([2, 0], [2, 1], text);
+        await paste_cell([2, 2], text);
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C2')).toMatchObject({ t: 'n', v: text });
+        await expect_saved_text(viewer.file.bytes, 'C3', 2, 2, text);
     });
 
     it('cuts a pending copy as the stored cell, including a 16-digit number', async () => {
