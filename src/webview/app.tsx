@@ -360,6 +360,7 @@ import {
 } from './history-cell-state-model';
 import {
     peek_history,
+    history_cell_keys,
     action_has_view_change,
     view_step_change,
     width_step_changes,
@@ -4700,7 +4701,22 @@ export function App(): React.JSX.Element {
             : null;
         set_save_operation(operation);
         save_in_flight_ref.current = true;
-        host_bridge.postMessage({ type: 'saveCsv', operation });
+        // Only the written cells history names need the receipt of how the
+        // file stored them: a paste history couldn't keep costs nothing.
+        const history_state = history_store_ref.current?.snapshot();
+        host_bridge.postMessage({
+            type: 'saveCsv',
+            operation,
+            storedCellKeys: operation.worksheets.map((worksheet) => {
+                const named = history_state === undefined
+                    ? new Set<string>()
+                    : history_cell_keys(history_state, worksheet);
+                return {
+                    sheetIndex: worksheet.sheetIndex,
+                    keys: Object.keys(worksheet.dirtyEdits).filter((key) => named.has(key)),
+                };
+            }),
+        });
         return operation;
     }, [csv_edit_session_id, say_history, view_request_is_pending, warn_save_waits_for_header]);
 

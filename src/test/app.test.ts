@@ -11719,7 +11719,7 @@ describe('editing session save and release', () => {
         expect(retry).toBeDefined();
         expect(retry.saveRequestId).not.toBe(submitted.saveRequestId);
         expect(retry.worksheets[0].dirtyEdits).toEqual(dirty);
-        expect(post_message).toHaveBeenCalledWith({ type: 'saveCsv', operation: retry });
+        expect(post_message).toHaveBeenCalledWith(expect.objectContaining({ type: 'saveCsv', operation: retry }));
     });
 
     it('retains safe dirty state when the renderer-held proposal is itself malformed', async () => {
@@ -11780,7 +11780,7 @@ describe('editing session save and release', () => {
         expect(retry.saveRequestId).not.toBe(malformed.saveRequestId);
         expect(retry.worksheets[0].dirtyEdits).toEqual(dirty);
         expect(retry.worksheets[0].edits).toEqual({ '0:0': 'draft' });
-        expect(post_message).toHaveBeenCalledWith({ type: 'saveCsv', operation: retry });
+        expect(post_message).toHaveBeenCalledWith(expect.objectContaining({ type: 'saveCsv', operation: retry }));
     });
 
     it('keeps a local save locked through delayed idle before exact active acceptance', async () => {
@@ -20201,6 +20201,25 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
             },
         }));
     }
+
+    it('asks a Save\'s receipt for only the written cells history names', async () => {
+        grid_shell_mock.is_dirty = true;
+        grid_shell_mock.has_uncommitted_changes = true;
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true },
+        }));
+        await acquire_editing_session(post_message);
+        const dirty = { '0:0': { value: 'edited', base: 'Alice' }, '1:0': { value: 'pasted', base: 'Bob' } };
+        await act(async () => seed_mounted_store(dirty));
+        await report_grid_editing(true, true, [], dirty);
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        record_cell_edit(props.history_store!, 'edited', 'Alice');
+        post_message.mockClear();
+        await click_button('Save');
+        await vi.waitUntil(() => sent(post_message, 'saveCsv') !== undefined);
+        expect(sent(post_message, 'saveCsv').storedCellKeys).toEqual([{ sheetIndex: 0, keys: ['0:0'] }]);
+    });
 
     it('undoes a saved edit on the first press, as an edit over the saved file', async () => {
         const { post_message } = await render_app();

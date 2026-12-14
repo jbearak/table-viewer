@@ -85,7 +85,10 @@ export interface OpenXlsx {
         sheetIndex: number;
         structural?: Partial<WorksheetPendingEdits>;
         cells?: Record<string, CsvDirtyEntry>;
-    }[]): Promise<{ success: boolean; receipt?: Record<string, unknown>; rejection?: Record<string, unknown> }>;
+    }[], options?: {
+        /** The written cells the receipt need report, as the renderer sends them; absent asks for every one. */
+        readonly storedCellKeys?: readonly { readonly sheetIndex: number; readonly keys: readonly string[] }[];
+    }): Promise<{ success: boolean; receipt?: Record<string, unknown>; rejection?: Record<string, unknown> }>;
     /**
      * Prepare and commit one history replay of cell overlays on sheet 0; the
      * committed message, or undefined when the host refused it. `entries`
@@ -224,11 +227,12 @@ export async function open_xlsx(
             return messages().some((message) =>
                 message.type === 'pendingChangesAcknowledged' && message.sequence === at);
         },
-        async save(worksheets) {
+        async save(worksheets, options) {
             save_sequence += 1;
             const save_request_id = `save-${save_sequence}`;
             await panel.__receive({
                 type: 'saveCsv',
+                ...(options?.storedCellKeys === undefined ? {} : { storedCellKeys: options.storedCellKeys }),
                 operation: {
                     editSessionId: session_id()!,
                     saveRequestId: save_request_id,

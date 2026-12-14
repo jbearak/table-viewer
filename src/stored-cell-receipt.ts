@@ -5,7 +5,7 @@
  * here on arrival, since a webview takes nothing from the host on trust
  * either.
  */
-import { cell_key } from './cell-key';
+import { cell_key, is_canonical_cell_key } from './cell-key';
 import { MAX_HISTORY_ACTION_CELLS, MAX_HISTORY_ACTION_ENCODED_BYTES } from './history-limits';
 import { is_plain_record } from './plain-record';
 import { own_stored_cell, stored_cell_bytes, type StoredCell, type StoredCellWrite } from './stored-cell';
@@ -16,12 +16,14 @@ export interface WorksheetStoredCellWrites extends WorksheetTarget {
 }
 
 /**
- * Most cells one receipt describes: as many as one history action may hold,
- * so any Save whose edits history could undo is covered.
+ * Most cells one receipt describes: as many cell changes as one history
+ * action can retain (its byte bound, at the 1 KiB each change costs at
+ * least), so any Save whose cells history keeps is covered. The renderer
+ * asks only for the written cells its history names (`storedCellKeys`).
  */
-export const MAX_STORED_CELL_RECEIPT_CELLS = MAX_HISTORY_ACTION_CELLS;
-/** Most bytes one receipt may cost, by `stored_cell_bytes`: one action's bound. */
-export const MAX_STORED_CELL_RECEIPT_BYTES = MAX_HISTORY_ACTION_ENCODED_BYTES;
+export const MAX_STORED_CELL_RECEIPT_CELLS = Math.min(MAX_HISTORY_ACTION_CELLS, MAX_HISTORY_ACTION_ENCODED_BYTES / 1024);
+/** Most bytes one receipt may cost, by `stored_cell_bytes`: half an action's bound. */
+export const MAX_STORED_CELL_RECEIPT_BYTES = MAX_HISTORY_ACTION_ENCODED_BYTES / 2;
 
 /** What Undo says once it reaches a Save whose receipt of the cells it wrote is missing. */
 export const STORED_CELLS_OMITTED_BARRIER_MESSAGE =
@@ -90,6 +92,38 @@ export function own_saved_stored_cells(value: unknown): readonly WorksheetStored
         worksheets.push(Object.freeze({ ...target, cells: Object.freeze(writes) }));
     }
     return Object.freeze(worksheets);
+}
+
+/**
+ * The cells a Save's receipt need report, per worksheet: the written cells
+ * history refers to. The renderer sends them with the Save (`saveCsv`'s
+ * `storedCellKeys`), so the receipt carries what history can use and no more.
+ */
+export interface WorksheetStoredCellKeys {
+    readonly sheetIndex: number;
+    readonly keys: readonly string[];
+}
+
+/**
+ * The requested keys by worksheet index, or undefined when `value` is not a
+ * valid list within the receipt's bounds (the host then reports every cell).
+ */
+export function own_stored_cell_keys(value: unknown): ReadonlyMap<number, ReadonlySet<string>> | undefined {
+    if (!Array.isArray(value) || value.length > MAX_RECEIPT_WORKSHEETS) return undefined;
+    const keys = new Map<number, Set<string>>();
+    let count = 0;
+    for (const worksheet of value as unknown[]) {
+        if (!is_plain_record(worksheet) || !Array.isArray(worksheet.keys)) return undefined;
+        const sheet_index = worksheet.sheetIndex;
+        if (typeof sheet_index !== 'number' || !Number.isSafeInteger(sheet_index) || sheet_index < 0) return undefined;
+        const sheet = keys.get(sheet_index) ?? new Set<string>();
+        for (const key of worksheet.keys as unknown[]) {
+            if (++count > MAX_STORED_CELL_RECEIPT_CELLS || !is_canonical_cell_key(key)) return undefined;
+            sheet.add(key as string);
+        }
+        keys.set(sheet_index, sheet);
+    }
+    return keys;
 }
 
 /** The writes a receipt reports for one worksheet, by cell key; undefined when it names none. */

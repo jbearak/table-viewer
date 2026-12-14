@@ -64,7 +64,7 @@ import type { FormulaAnchors } from './formula-anchors';
 import type { ColumnIdentity } from './worksheet-layout';
 import { is_plain_record } from './plain-record';
 import { own_stored_cell_restore, stored_cell_restores_equal, type StoredCellRestore } from './stored-cell';
-import type { WorksheetStoredCellWrites } from './stored-cell-receipt';
+import type { WorksheetStoredCellKeys, WorksheetStoredCellWrites } from './stored-cell-receipt';
 import { is_canonical_cell_key } from './cell-key';
 import { MAX_SHEET_COLUMNS } from './spreadsheet-safety';
 import {
@@ -4588,7 +4588,11 @@ export type WebviewMessage =
     }
     | { type: 'releaseEditSession'; editSessionId: string }
     | { type: 'discardEditSession'; editSessionId: string }
-    | { type: 'saveCsv'; operation: CsvSaveOperationRequest }
+    /**
+     * `storedCellKeys`: the written cells the renderer's history refers to,
+     * the only ones the Save's receipt need report (`stored-cell-receipt.ts`).
+     */
+    | { type: 'saveCsv'; operation: CsvSaveOperationRequest; storedCellKeys?: readonly WorksheetStoredCellKeys[] }
     // `sheetIndex`/`sheetName` say which worksheet's slot this complete map is
     // for. A workbook-scoped session (#154) can hold edits on several sheets, so
     // the host can no longer infer the slot from the session — the post has to

@@ -63,8 +63,10 @@ import {
 import { prepare_csv_serializer, serialize_delimited_values } from './serialize-csv';
 import { stored_cell_reads_as, stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
 import {
+    own_stored_cell_keys,
     stored_cell_receipt_fits,
     stored_cell_write_bytes,
+    type WorksheetStoredCellKeys,
     type WorksheetStoredCellWrites,
 } from './stored-cell-receipt';
 import {
@@ -541,11 +543,13 @@ export interface SavePlan {
      *
      * `on_stored_cells`, for an .xlsx save that changes no layout: told of
      * each worksheet's written cells as stored before and after the write,
-     * from the write itself, before the bytes are returned.
+     * from the write itself, before the bytes are returned; only the cells
+     * `stored_cell_keys` lists, when given.
      */
     produce(
         raw: Uint8Array,
         on_stored_cells?: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void,
+        stored_cell_keys?: readonly WorksheetStoredCellKeys[],
     ): Uint8Array | Promise<Uint8Array>;
 }
 
@@ -1201,6 +1205,26 @@ interface StoredCellReceiptOutcome {
     readonly cells?: readonly WorksheetStoredCellWrites[];
     /** The receipt was past its bounds (or unreadable) and was left out. */
     readonly omitted?: true;
+}
+
+/**
+ * The cells a Save's receipt reports, per worksheet: those the renderer asked
+ * for, and every restore the Save writes, whose cell before the write the
+ * guard checks. Undefined (every written cell) when the renderer asked for
+ * nothing in particular.
+ */
+function receipt_cell_keys(
+    worksheets: readonly CsvSaveWorksheetOperation[],
+    requested: ReadonlyMap<number, ReadonlySet<string>> | undefined,
+): WorksheetStoredCellKeys[] | undefined {
+    if (requested === undefined) return undefined;
+    return worksheets.map((worksheet) => {
+        const keys = new Set(requested.get(worksheet.sheetIndex) ?? []);
+        for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
+            if (restore_guard(entry) !== undefined) keys.add(key);
+        }
+        return { sheetIndex: worksheet.sheetIndex, keys: [...keys] };
+    });
 }
 
 /**
@@ -2371,7 +2395,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         observed_rich: planned.map(({ observed_rich }) => observed_rich),
         observed_links: planned.map(({ observed_links }) => observed_links),
         cells_as_values,
-        produce: (raw, on_stored_cells) => {
+        produce: (raw, on_stored_cells, stored_cell_keys) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
                 const unremovable = first_unremovable_saved_row(
@@ -2432,10 +2456,15 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     ...options,
                     onCellsAsValues: (counts) => { cells_as_values.counts = counts; },
                     ...(stored === undefined ? {} : { onStoredCells: stored }),
+                    ...(stored === undefined || stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
                 })
                 : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, stored === undefined
                     ? options
-                    : { ...options, captureStoredCells: true })).then((output) => {
+                    : {
+                        ...options,
+                        captureStoredCells: true,
+                        ...(stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
+                    })).then((output) => {
                     if (output.cellsAsValues !== undefined) cells_as_values.counts = output.cellsAsValues;
                     for (const sheet of output.storedCells ?? []) stored?.(sheet.sheetIndex, sheet.cells);
                     return output.bytes;
@@ -13736,7 +13765,13 @@ export function attach_viewer(
         }
     }
 
-    async function handle_save(input: unknown): Promise<void> {
+    async function handle_save(input: unknown, stored_cell_keys?: unknown): Promise<void> {
+        // The written cells the renderer's history refers to. Absent (an
+        // older caller), the receipt reports every written cell; past the
+        // receipt's bounds, or invalid, it reports none and says so.
+        const requested_stored_cells = stored_cell_keys === undefined
+            ? undefined
+            : own_stored_cell_keys(stored_cell_keys) ?? 'beyond-bounds' as const;
         const receiver_epoch = session.current_receiver_epoch;
         if (active_save_operation) return;
         const parsed = parse_save_operation(input);
@@ -14180,7 +14215,8 @@ export function attach_viewer(
             // not the text the grid showed: reported by the write itself. A
             // save that renumbers rows or moves cells stops history at itself,
             // so it reports none.
-            const captures_stored_cells = file_format.id === 'xlsx'
+            const captures_stored_cells: boolean = file_format.id === 'xlsx'
+                && requested_stored_cells !== 'beyond-bounds'
                 && !receipt_has_structure(save_receipt)
                 && !identity.worksheets.some((worksheet) =>
                     Object.values(worksheet.dirtyEdits).some((entry) => entry.movedFrom !== undefined));
@@ -14188,6 +14224,9 @@ export function attach_viewer(
             const produced = plan.produce(
                 current_raw,
                 captures_stored_cells ? (sheet_index, cells) => { written_cells.set(sheet_index, cells); } : undefined,
+                captures_stored_cells && requested_stored_cells !== 'beyond-bounds'
+                    ? receipt_cell_keys(identity.worksheets, requested_stored_cells)
+                    : undefined,
             );
             if (produced instanceof Uint8Array) {
                 saved_bytes = produced;
@@ -14214,6 +14253,8 @@ export function attach_viewer(
             }
             if (captures_stored_cells) {
                 stored_cell_writes = stored_cell_receipt(identity.worksheets, durable_targets, written_cells);
+            } else if (requested_stored_cells === 'beyond-bounds') {
+                stored_cell_writes = { omitted: true };
             }
             if (
                 save_receipt !== undefined
@@ -17094,7 +17135,7 @@ export function attach_viewer(
                 return;
             case 'saveCsv':
                 if (editing_supported) {
-                    const save = handle_save(msg.operation);
+                    const save = handle_save(msg.operation, msg.storedCellKeys);
                     active_save_drain = save;
                     try {
                         await save;

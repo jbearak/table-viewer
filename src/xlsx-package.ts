@@ -2098,6 +2098,12 @@ export interface XlsxWorkbookWriteOptions {
      * than another read of each worksheet.
      */
     readonly onStoredCells?: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void;
+    /**
+     * With `onStoredCells`, the only cells to report, by worksheet (`row:col`
+     * keys); a worksheet not listed reports none. Absent reports every
+     * written cell. Unlisted cells are never kept or parsed.
+     */
+    readonly storedCellKeys?: readonly { readonly sheetIndex: number; readonly keys: readonly string[] }[];
 }
 
 /**
@@ -3301,6 +3307,9 @@ export function write_xlsx_workbook_cell_edits(
         formula_results_by_sheet.set(result.sheetIndex, sheet);
     }
     const touched_sheets = new Set(active_by_sheet.keys());
+    const stored_cell_keys = options?.storedCellKeys === undefined
+        ? undefined
+        : new Map(options.storedCellKeys.map(({ sheetIndex, keys }) => [sheetIndex, new Set(keys)]));
     /** Each worksheet's written cells, as the write reports them, when the caller asked. */
     const written_by_sheet = new Map<number, { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[]>();
     for (const sheet_index of formula_invalidations_by_sheet.keys()) {
@@ -3340,6 +3349,7 @@ export function write_xlsx_workbook_cell_edits(
         }
         const written_cells: { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[] = [];
         if (options?.onStoredCells !== undefined && active_entry !== undefined) written_by_sheet.set(sheetIndex, written_cells);
+        const reported = stored_cell_keys?.get(sheetIndex);
         const result = active_entry === undefined
             ? {
                 worksheet_xml: update_formula_cached_values(
@@ -3367,6 +3377,7 @@ export function write_xlsx_workbook_cell_edits(
                     formula_result_updates,
                     ...(written_by_sheet.has(sheetIndex) ? {
                         on_cell_written: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => {
+                            if (stored_cell_keys !== undefined && reported?.has(`${row}:${col}`) !== true) return;
                             written_cells.push({ row, col, before, after });
                         },
                     } : {}),

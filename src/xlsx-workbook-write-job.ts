@@ -29,6 +29,8 @@ export interface XlsxWorkbookWriteJob {
     readonly structuredColumnRenames?: readonly StructuredFormulaColumnRename[];
     /** Report the written cells as stored before and after (`XlsxWorkbookWriteOptions.onStoredCells`). */
     readonly captureStoredCells?: true;
+    /** With `captureStoredCells`, only these (`XlsxWorkbookWriteOptions.storedCellKeys`). */
+    readonly storedCellKeys?: XlsxWorkbookWriteOptions['storedCellKeys'];
 }
 
 /** What one workbook write gives back. Survives structured clone. */
@@ -79,6 +81,7 @@ export function xlsx_workbook_write_job(
             structuredColumnRenames: options.structuredColumnRenames,
         }),
         ...(options?.captureStoredCells === true ? { captureStoredCells: true as const } : {}),
+        ...(options?.storedCellKeys === undefined ? {} : { storedCellKeys: options.storedCellKeys }),
     };
 }
 
@@ -98,6 +101,7 @@ export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWork
             onStoredCells: (sheetIndex: number, cells: readonly StoredCellWrite[]) => {
                 stored_cells.push({ sheetIndex, cells });
             },
+            ...(job.storedCellKeys === undefined ? {} : { storedCellKeys: job.storedCellKeys }),
         } : {}),
     };
     const bytes = write_xlsx_workbook_cell_edits(job.raw, job.worksheets, options);

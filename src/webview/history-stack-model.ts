@@ -1871,6 +1871,24 @@ export function rekey_saved_appended_row_history(
     return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
 }
 
+/**
+ * The cells of `worksheet` that either stack's cell changes name, as cell
+ * keys: the cells a Save's receipt need report for history to use it
+ * (`saveCsv`'s `storedCellKeys`).
+ */
+export function history_cell_keys(state: HistoryStackState, worksheet: WorksheetTarget): Set<string> {
+    const keys = new Set<string>();
+    for (const entry of [...state.undoStack, ...state.redoStack]) {
+        for (const change of entry.action.changes) {
+            if (change.kind !== 'cell') continue;
+            // The recorded target first, as a rebase resolves it.
+            if (!worksheet_target_matches(change.delta.worksheet, worksheet)) continue;
+            keys.add(`${change.delta.sourceRow}:${change.delta.sourceColumn}`);
+        }
+    }
+    return keys;
+}
+
 /** One source cell a save wrote, and the content it left there. */
 export interface SavedHistoryCell extends SavedCellContent {
     readonly worksheet: WorksheetTarget;

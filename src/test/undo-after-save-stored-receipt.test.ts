@@ -593,4 +593,26 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(await cell.save({ [cell.key]: forged })).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">abc</t></is></c>');
     }, 60_000);
+    it('reports only the written cells the renderer asks for, and every restore the Save writes', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        const cells = { ...undone, '0:1': make_dirty_entry('5', '0', undefined, undefined, undefined, undefined, { formattingKnown: true }) };
+        const result = await cell.viewer.save([{ sheetIndex: 0, cells }], { storedCellKeys: [{ sheetIndex: 0, keys: [] }] }) as { storedCells?: unknown };
+        // A1 is a restore, which the guard reads; B1 isn't asked for.
+        expect(own_saved_stored_cells(result.storedCells)?.[0]?.cells.map((write) => [write.sourceRow, write.sourceColumn]))
+            .toEqual([[0, 0]]);
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1"><v>9007199254740993</v></c>');
+    }, 60_000);
+    it('says the receipt was left out when the cells asked for are not a valid list', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
+        viewer = cell.viewer;
+        const typed = make_dirty_entry('abc', cell.shown.text, undefined, undefined, undefined, undefined, { formattingKnown: true });
+        const result = await cell.viewer.save([{ sheetIndex: 0, cells: { [cell.key]: typed } }], {
+            storedCellKeys: [{ sheetIndex: 0, keys: ['not a key'] }],
+        });
+        expect(result).toMatchObject({ success: true, storedCellsOmitted: true });
+        expect(result).not.toHaveProperty('storedCells');
+    }, 60_000);
 });
