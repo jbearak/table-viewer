@@ -91,6 +91,8 @@ export interface OpenXlsx {
      * committed message, or undefined when the host refused it.
      */
     replay(id: string, cells: readonly unknown[]): Promise<Record<string, unknown> | undefined>;
+    /** Acquire a new edit session, as the renderer does after a Save ended one. */
+    renew_session(): Promise<void>;
 }
 
 export async function open_xlsx(
@@ -256,6 +258,10 @@ export async function open_xlsx(
                     ?.operation?.saveRequestId === save_request_id);
             if (result === undefined) throw new Error(`No saveResult arrived for ${save_request_id}.`);
             return result as never;
+        },
+        async renew_session() {
+            await panel.__receive({ type: 'requestEditSession', requestId: `edit-${save_sequence}` });
+            await controller.drain();
         },
         async replay(id, cells) {
             const worksheet = { sheetIndex: 0, sheetName: sheet_name(0) };
