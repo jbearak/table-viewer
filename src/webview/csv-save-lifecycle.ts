@@ -500,6 +500,9 @@ export function saved_history_cells(
             ...(write?.before && write.after
                 ? { stored: { text: dirty_entry_observed_base(owned).value, before: write.before, after: write.after } }
                 : {}),
+            // An XLSX Save with no receipt for this worksheet: what it left is
+            // unknown. (A CSV Save has none, and nothing restores a stored cell.)
+            ...(wrote_value && stored === undefined && syntax === 'markdown' ? { receiptOmitted: true as const } : {}),
             ...(owned.link === undefined
                 ? {}
                 : { hyperlink: { value: owned.link, base: owned.baseLink ?? null } }),

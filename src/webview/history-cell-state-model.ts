@@ -789,6 +789,11 @@ export interface SavedCellContent {
         readonly before: StoredCell;
         readonly after: StoredCell;
     };
+    /**
+     * The Save wrote the value with no receipt for this worksheet (it was
+     * left out, `stored-cell-receipt.ts`), so what it left there is unknown.
+     */
+    readonly receiptOmitted?: true;
 }
 
 /**
@@ -814,8 +819,10 @@ function value_restored_over_saved(
         // A Save that wrote the value without saying what it left (its
         // receipt was left out) wrote over the cell every restore here
         // expects: such a side is replayed by its text, as without receipts,
-        // never by a stored cell from before that Save.
-        if (saved.value === undefined || value.restore === undefined) return value;
+        // never by a stored cell from before that Save. With a receipt, a
+        // cell the Save created or cleared leaves a restore as it is: one
+        // expecting another cell is a conflict when it is saved.
+        if (saved.receiptOmitted !== true || value.restore === undefined) return value;
         const { restore: _dropped, ...text } = value;
         return text;
     }

@@ -626,7 +626,23 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(await cell.save(undone)).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1'))
             .toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">9007199254740992</t></is></c>');
-    }, 60_000);    it('replays by text a restore an earlier receipt recorded, across a Save whose receipt was left out', async () => {
+    }, 60_000);    it('restores the stored cell exactly across a Save that cleared the cell and its Undo', async () => {
+        const original = '<c r="A1"><v>9007199254740993</v></c>';
+        const cell = await open_cell({ stored: original });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        await cell.edit_and_save('');
+        let revision = cell.physical_revision();
+        expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">abc</t></is></c>');
+        await cell.settle(revision);
+        revision = cell.physical_revision();
+        const undone = cell.replay('undo');
+        expect(undone[cell.key]!.storedValue?.cell).toEqual({ v: '9007199254740993' });
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe(original);
+    }, 60_000);
+    it('replays by text a restore an earlier receipt recorded, across a Save whose receipt was left out', async () => {
         const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
         viewer = cell.viewer;
         await cell.edit_and_save('abc');
