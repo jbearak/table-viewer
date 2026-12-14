@@ -334,6 +334,11 @@ function string_item_text(nodes: readonly StoredXmlContent[] | undefined): strin
 
 const lines = (text: string): string => text.replace(/\r\n?/g, '\n');
 
+/** How the reader shows a stored number under a style: its text, and whether that is a date. */
+export interface StoredNumberReader {
+    readonly shown_number: (style: number, number: number) => { readonly text: string; readonly date: boolean };
+}
+
 /**
  * Whether a stored cell reads as `value`, the text its restore puts back:
  * the number it stores (the double a reader shows for 9007199254740993 or a
@@ -343,13 +348,25 @@ const lines = (text: string): string => text.replace(/\r\n?/g, '\n');
  * the caller, by its text. A restore that reads as something else is not
  * the content it claims, and is written as typed text.
  */
-export function stored_cell_reads_as(cell: StoredCell, value: string): boolean {
+export function stored_cell_reads_as(cell: StoredCell, value: string, reader?: StoredNumberReader): boolean {
     if (cell.f !== undefined) return true;
     switch (cell.t ?? 'n') {
-        case 'n':
+        case 'n': {
             if (cell.v === undefined) return value === '';
-            if (NUMBER_TEXT.test(value) && Number(value) === Number(cell.v)) return true;
+            const number = Number(cell.v);
+            if (reader !== undefined) {
+                // As the reader shows it under the workbook's own format and
+                // date system: a date as its ISO text, anything else as the number.
+                const shown = reader.shown_number(cell.s ?? 0, number);
+                if (value === shown.text) return true;
+                return !shown.date && NUMBER_TEXT.test(value) && Number(value) === number;
+            }
+            if (NUMBER_TEXT.test(value) && Number(value) === number) return true;
+            // Without the workbook's formats, a styled number may show as a
+            // date: decided again where the workbook is read
+            // (`xlsx_restores_not_writable`).
             return cell.s !== undefined && cell.s !== 0 && /\d/.test(value);
+        }
         case 'b':
             return value.trim().toUpperCase() === (cell.v?.trim() === '1' ? 'TRUE' : 'FALSE');
         case 'e':

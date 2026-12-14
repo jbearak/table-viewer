@@ -3,7 +3,7 @@
 // lets a person save a restore the file no longer agrees with.
 
 import { describe, expect, it } from 'vitest';
-import { own_stored_cell, own_stored_cell_restore, stored_cells_equal, type StoredCell } from '../stored-cell';
+import { own_stored_cell, own_stored_cell_restore, stored_cell_reads_as, stored_cells_equal, type StoredCell } from '../stored-cell';
 import {
     MAX_STORED_CELL_RECEIPT_BYTES,
     MAX_STORED_CELL_RECEIPT_CELLS,
@@ -58,6 +58,28 @@ describe('own_stored_cell', () => {
         expect(make_dirty_entry('2', 'abc', undefined, undefined, undefined, undefined, {
             storedValue: { value: '1', cell },
         }).storedValue).toBeUndefined();
+    });
+});
+
+describe('stored_cell_reads_as', () => {
+    // As the workbook's formats show a number: style 4 a date, others the number.
+    const reader = {
+        shown_number: (style: number, number: number) => style === 4
+            ? { text: `date ${number}`, date: true }
+            : { text: String(number), date: false },
+    };
+
+    it('reads a number as the workbook shows it, when the workbook can be read', () => {
+        expect(stored_cell_reads_as({ s: 4, v: '45078' }, 'date 45078', reader)).toBe(true);
+        expect(stored_cell_reads_as({ s: 4, v: '45078' }, '45078', reader)).toBe(false);
+        expect(stored_cell_reads_as({ s: 5, v: '5' }, 'SKU123', reader)).toBe(false);
+        expect(stored_cell_reads_as({ s: 5, v: '1e3' }, '1000', reader)).toBe(true);
+        expect(stored_cell_reads_as({ s: 5, v: '1000' }, '1e3', reader)).toBe(true);
+    });
+
+    it('leaves a styled number to the workbook check, without the workbook', () => {
+        expect(stored_cell_reads_as({ s: 5, v: '5' }, 'SKU123')).toBe(true);
+        expect(stored_cell_reads_as({ v: '5' }, 'SKU123')).toBe(false);
     });
 });
 

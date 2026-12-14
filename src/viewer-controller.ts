@@ -76,7 +76,7 @@ import {
     xlsx_append_style_dependency_fingerprint,
     xlsx_stored_cell_kinds,
     xlsx_stored_cells,
-    xlsx_restores_with_missing_references,
+    xlsx_restores_not_writable,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
@@ -1293,18 +1293,18 @@ function restore_reads_as_typed(stored: StoredCell, value: string): boolean {
     return false;
 }
 
-/** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
 /**
  * The restores (`CsvDirtyEntry.storedValue`) in `worksheets`, still expecting
- * the cell a Save left, whose stored cell names a style or metadata record
- * `raw` lacks, as `sheetIndex:row:col`.
+ * the cell a Save left, that `raw` can't take as recorded
+ * (`xlsx_restores_not_writable`: a style or metadata record it lacks, or a
+ * number its formats would show as other text), as `sheetIndex:row:col`.
  */
-function restores_with_missing_references(
+function restores_not_writable(
     worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
     raw: Uint8Array,
 ): Set<string> {
     const keys: string[] = [];
-    const cells: StoredCell[] = [];
+    const restores: { cell: StoredCell; value: string }[] = [];
     for (const worksheet of worksheets) {
         for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
             // Once the person acknowledged a conflict on it, a restore no
@@ -1312,13 +1312,13 @@ function restores_with_missing_references(
             if (restore_guard(entry) === undefined) continue;
             const cell = restored_stored_cell(entry, entry.value)!;
             keys.push(`${worksheet.sheetIndex}:${key}`);
-            cells.push(cell);
+            restores.push({ cell, value: entry.value });
         }
     }
     const missing = new Set<string>();
-    if (cells.length === 0) return missing;
+    if (restores.length === 0) return missing;
     try {
-        for (const index of xlsx_restores_with_missing_references(raw, cells)) missing.add(keys[index]!);
+        for (const index of xlsx_restores_not_writable(raw, restores)) missing.add(keys[index]!);
     } catch (error) {
         log_sanitized_failure('Could not read the styles a restore names', error);
         for (const key of keys) missing.add(key);
@@ -1340,6 +1340,7 @@ function stored_cell_kind_of(cell: StoredCell): StoredCellKind {
     }
 }
 
+/** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
 function restore_guard(entry: CsvDirtyEntry): StoredCell | undefined {
     if (entry.movedFrom !== undefined || restored_stored_cell(entry, entry.value) === undefined) return undefined;
     return entry.storedValue!.over;
@@ -14184,9 +14185,11 @@ export function attach_viewer(
                 return;
             }
             // A restore naming a style or metadata record these bytes lack
-            // (another program compacted them) can't be written as recorded:
-            // a conflict the person sees, never a failed write.
-            const unreferenced = restores_with_missing_references(identity.worksheets, current_raw);
+            // (another program compacted them), or a number their formats
+            // would show as other text (a date style turned into a percentage),
+            // can't be written as recorded: a conflict the person sees, never a
+            // failed write or a silently different value.
+            const unreferenced = restores_not_writable(identity.worksheets, current_raw);
             if (unreferenced.size > 0) {
                 const refusal = restore_rejection(
                     identity.worksheets,

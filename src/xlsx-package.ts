@@ -1,5 +1,13 @@
 import { parse_stored_cell, parse_string_item } from './xlsx-stored-cell';
-import { own_stored_cell, stored_xml_equal, type StoredCell, type StoredCellWrite, type StoredXmlContent } from './stored-cell';
+import {
+    own_stored_cell,
+    stored_cell_reads_as,
+    stored_xml_equal,
+    type StoredCell,
+    type StoredCellWrite,
+    type StoredNumberReader,
+    type StoredXmlContent,
+} from './stored-cell';
 import { row_xml_digest_reader, type RowXmlDigestReader } from './xlsx-row-digest';
 import { createHash } from 'node:crypto';
 import { output_walk_budget } from './formula-output-readers';
@@ -68,7 +76,9 @@ import {
 import {
     create_number_format_resolver,
     get_style,
+    is_valid_excel_date_serial,
     number_format_is_date,
+    serial_to_iso,
 } from './spreadsheet-format';
 import {
     decode_xml,
@@ -3545,14 +3555,43 @@ function restored_cell_reference_check(zip: ZipPackage): (stored: StoredCell) =>
 }
 
 /**
- * Which of `cells` name a style or metadata record the package `raw` lacks,
- * by index. Reads only the styles and metadata parts, and only when a cell
- * names one.
+ * Whether a restored cell can be written as recorded into the package:
+ * {@link restored_cell_reference_check}, and a number reads as the text the
+ * restore puts back under the workbook's own number format and date system
+ * (another program may have turned its style from a date into a percentage).
  */
-export function xlsx_restores_with_missing_references(raw: Uint8Array, cells: readonly StoredCell[]): Set<number> {
-    const missing = new Set<number>();
-    if (!cells.some((cell) => (cell.s !== undefined && cell.s !== 0) || cell.cm !== undefined || cell.vm !== undefined)) {
-        return missing;
+function restored_cell_check(zip: ZipPackage): (stored: StoredCell, value: string) => boolean {
+    const has_reference = restored_cell_reference_check(zip);
+    let reader: StoredNumberReader | undefined;
+    return (stored, value) => {
+        if (!has_reference(stored)) return false;
+        if (stored.f !== undefined || (stored.t ?? 'n') !== 'n') return true;
+        if (reader === undefined) {
+            const { is_date_style } = read_style_write_context(zip);
+            const datemode = read_datemode(zip);
+            reader = {
+                shown_number: (style, number) => is_date_style(style, number) && is_valid_excel_date_serial(number, datemode)
+                    ? { text: serial_to_iso(number, datemode), date: true }
+                    : { text: String(number), date: false },
+            };
+        }
+        return stored_cell_reads_as(stored, value, reader);
+    };
+}
+
+/**
+ * Which of `restores` the package `raw` can't take as recorded, by index
+ * ({@link restored_cell_check}). Reads only the styles, metadata and workbook
+ * parts, and only when a restore needs one.
+ */
+export function xlsx_restores_not_writable(
+    raw: Uint8Array,
+    restores: readonly { readonly cell: StoredCell; readonly value: string }[],
+): Set<number> {
+    const refused = new Set<number>();
+    if (!restores.some(({ cell }) => (cell.s !== undefined && cell.s !== 0)
+        || cell.cm !== undefined || cell.vm !== undefined || (cell.f === undefined && (cell.t ?? 'n') === 'n'))) {
+        return refused;
     }
     let zip: ZipPackage;
     try {
@@ -3560,9 +3599,9 @@ export function xlsx_restores_with_missing_references(raw: Uint8Array, cells: re
     } catch {
         throw new Error('Not a valid .xlsx file');
     }
-    const has_reference = restored_cell_reference_check(zip);
-    cells.forEach((cell, index) => { if (!has_reference(cell)) missing.add(index); });
-    return missing;
+    const check = restored_cell_check(zip);
+    restores.forEach(({ cell, value }, index) => { if (!check(cell, value)) refused.add(index); });
+    return refused;
 }
 
 function restored_cells_for_package(
@@ -3575,17 +3614,15 @@ function restored_cells_for_package(
     for (const stored of restored) {
         if (own_stored_cell(stored) === undefined) throw new Error('A restored cell is not a stored cell this version can write.');
     }
-    // A Save refuses an unacknowledged restore that names a style or metadata
-    // record the package lacks (`xlsx_restores_with_missing_references`). One
-    // the person saved anyway, after that conflict, writes its text.
-    const has_reference = restored_cell_reference_check(zip);
-    if (restored.some((stored) => !has_reference(stored))) {
-        worksheets = worksheets.map((worksheet) => ({
-            ...worksheet,
-            edits: worksheet.edits.map((edit) =>
-                edit.stored === undefined || has_reference(edit.stored) ? edit : { ...edit, stored: undefined }),
-        }));
-    }
+    // A Save refuses an unacknowledged restore the package can't take as
+    // recorded (`xlsx_restores_not_writable`). One the person saved anyway,
+    // after that conflict, writes its text.
+    const writable = restored_cell_check(zip);
+    worksheets = worksheets.map((worksheet) => !worksheet.edits.some((edit) => edit.stored !== undefined) ? worksheet : {
+        ...worksheet,
+        edits: worksheet.edits.map((edit) =>
+            edit.stored === undefined || writable(edit.stored, edit.value) ? edit : { ...edit, stored: undefined }),
+    });
     const wanted = new Set<number>();
     for (const stored of restored) if (stored.t === 's' && stored.v !== undefined) wanted.add(Number(stored.v));
     const items = shared_string_items(zip, wanted);

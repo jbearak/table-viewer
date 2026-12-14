@@ -623,3 +623,89 @@ describe('Undo after Save restores the stored cell exactly, across other changes
             .toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">9007199254740992</t></is></c>');
     }, 60_000);
 });
+
+describe('Undo after Save restores the stored cell exactly, through the host\'s refresh', () => {
+    let viewer: OpenXlsx | undefined;
+    afterEach(() => {
+        viewer?.dispose();
+        viewer = undefined;
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    it.each<[string, Fixture, string, string]>([
+        ['scientific', {stored: '<c r="A1"><v>9007199254740993</v></c>'}, '1e3', '1000'],
+        ['date', {stored: '<c r="A1" s="4"><v>45078.5</v></c>', numberFormats: ['m/d/yy']}, '2025-03-04', '2025-03-04T00:00:00.000Z'],
+    ])('Undo-Save after refreshed normalized %s', async (_name, fixture, typed, shown) => {
+        const cell = await open_cell(fixture);
+        viewer = cell.viewer;
+        await cell.edit_and_save(typed);
+        const stale = cell.replay('undo');
+        expect(stale[cell.key]?.base).toBe(typed);
+        expect(await cell.save(stale)).toMatchObject({ success: false, rejection: { reason: 'baseMismatch' }});
+        cell.replay('redo', stale);
+        const current = await build_source_from_buffer(viewer.file.bytes, 'undo.xlsx');
+        const parsed = cell_edit_base(
+            (current.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[])[0]!,
+            'markdown',
+        );
+        current.close();
+        expect(parsed.text).toBe(shown);
+        cell.file.set(cell.key, history_value(parsed.text, parsed.rich, parsed.formula));
+        const restored = cell.replay('undo');
+        expect(restored[cell.key]).toMatchObject({ observedBase: { value: shown }, storedValue: { cell: { v: expect.any(String) } } });
+        expect(await cell.save(restored)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(fixture.stored);
+    });
+});
+
+describe('Undo after Save restores the stored cell exactly, or reports a conflict', () => {
+    let viewer: OpenXlsx | undefined;
+    afterEach(() => {
+        viewer?.dispose();
+        viewer = undefined;
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    async function refresh_value(cell: Awaited<ReturnType<typeof open_cell>>) {
+        const source = await build_source_from_buffer(cell.viewer.file.bytes, 'undo.xlsx');
+        try {
+            const base = cell_edit_base((source.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[])[0]!, 'markdown');
+            cell.file.set(cell.key, history_value(base.text, base.rich, base.formula));
+            return base.text;
+        } finally {
+            source.close();
+        }
+    }
+
+    it('rejects a mismatched styled number restore', async () => {
+        const cell = await open_cell({ stored: '<c r="A1" s="4"><v>7</v></c>', numberFormats: ['0.00%'] });
+        viewer = cell.viewer;
+        const restored = make_dirty_entry('SKU123', cell.shown.text, undefined, cell.shown.runs, undefined, undefined, {
+            formattingKnown: true,
+            storedValue: { value: 'SKU123', cell: { s: 4, v: '5' }, over: { s: 4, v: '7' } },
+        });
+        // Its style shows 5 as 500.00%, not SKU123: a conflict, never the 5.
+        const result = await cell.save({ [cell.key]: restored });
+        if (result.success) expect(await refresh_value(cell)).toBe('SKU123');
+        else expect(result).toMatchObject({ rejection: { reason: 'baseMismatch' } });
+        expect(saved_cell(viewer.file.bytes, 'A1')).not.toContain('<v>5</v>');
+    });
+
+    it('preserves number format semantics or conflicts after external reassignment of a style', async () => {
+        const cell = await open_cell({ stored: '<c r="A1" s="4"><v>45078.5</v></c>', numberFormats: ['yyyy-mm-dd hh:mm'] });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const styles = part_text(viewer.file.bytes, 'xl/styles.xml')!;
+        const changed = styles.replace('yyyy-mm-dd hh:mm', '0.00%');
+        expect(changed).not.toBe(styles);
+        await viewer.change(with_parts(viewer.file.bytes, { 'xl/styles.xml': changed }));
+        await refresh_value(cell);
+        const result = await cell.save(cell.replay('undo'));
+        if (result.success) expect(await refresh_value(cell)).toBe(cell.shown.text);
+        else expect(result).toMatchObject({ rejection: { reason: 'baseMismatch' } });
+    });
+});
