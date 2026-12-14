@@ -146,6 +146,7 @@ import {
 import {
     copied_cell_text,
     copied_literal,
+    copied_number_text,
     format_selection_tsv,
     copy_truncation_message,
     DEFAULT_MAX_COPY_SOURCE_BYTES,
@@ -10077,8 +10078,8 @@ export function GridShell({
                     link_modifier_held,
                     diff_colors,
                 );
-                const copy_cell = sheet_meta.copyRawNumbers && rendered_cell?.rawType === 'number' && rendered_cell.raw != null
-                    ? { ...grid_cell, copyNumber: rendered_cell.raw } : grid_cell;
+                const number = copied_number_text(rendered_cell, sheet_meta.copyRawNumbers);
+                const copy_cell = number !== undefined ? { ...grid_cell, copyNumber: number } : grid_cell;
                 return pending_id === undefined ? copy_cell : {
                     ...copy_cell,
                     clipboardData: {
@@ -10329,10 +10330,9 @@ export function GridShell({
                 ? dirty
                 : undefined;
             const number = value_dirty
-                ? (copied_number_intent(value_dirty) ? value_dirty.value : undefined)
-                : (loaded_cell?.rawType === 'number' ? loaded_cell.raw : undefined);
-            const copy_cell = sheet_meta.copyRawNumbers && number != null
-                ? { ...grid_cell, copyNumber: number } : grid_cell;
+                ? (sheet_meta.copyRawNumbers && copied_number_intent(value_dirty) ? value_dirty.value : undefined)
+                : copied_number_text(loaded_cell, sheet_meta.copyRawNumbers);
+            const copy_cell = number !== undefined ? { ...grid_cell, copyNumber: number } : grid_cell;
             if (source_row === undefined) return copy_cell;
             const dirty_formula_source = edit_syntax === 'markdown'
                 && value_dirty !== undefined
@@ -12851,8 +12851,8 @@ export function GridShell({
                             },
                 );
                 for (const [index, column] of selection.source_columns.entries()) {
-                    const number = sheet_meta.copyRawNumbers && row_cells_read?.[column]?.rawType === 'number'
-                        && texts[index] !== '';
+                    const number = texts[index] !== ''
+                        && copied_number_text(row_cells_read?.[column], sheet_meta.copyRawNumbers) !== undefined;
                     literal.push(number ? COPIED_NUMBER : literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },

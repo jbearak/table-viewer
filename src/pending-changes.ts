@@ -1778,7 +1778,11 @@ function measure_pending_cells<T>(
             const kind = shared_digest && is_plain_record(value) ? packed_number_kind(value) : undefined;
             if (kind !== undefined) number_savings += PACKED_NUMBER_SAVING[kind]!;
             regular += cost + (regular > 2 ? 1 : 0);
-            if (ordinary_bytes() > limit) pending_row_error('exceed the encoded-byte safety bound');
+            // The second ordinary cell can make both entries smaller by
+            // enabling packing. A lone entry is checked after the loop.
+            if ((!shared_digest || repeated_bytes > 0) && ordinary_bytes() > limit) {
+                pending_row_error('exceed the encoded-byte safety bound');
+            }
             if (output) output.remaining[key] = entry;
         }
     }

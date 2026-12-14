@@ -99,6 +99,7 @@ import {
 } from './formula-dependencies';
 import {
     calculate_workbook_formulas_bounded,
+    type FormulaCalculationEdit,
     type FormulaCalculationRequest,
     type FormulaCalculationResult,
 } from './formula-calculation';
@@ -2141,14 +2142,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             }
         }
     }
-    const calculation_edits: Array<{
-        sheetIndex: number;
-        row: number;
-        column: number;
-        value: string;
-        writesFormula: boolean;
-        runs?: XlsxCellEdit['runs'];
-    }> = [];
+    const calculation_edits: FormulaCalculationEdit[] = [];
     /** Saved names, by worksheet, that one column gave up and another takes in this save. */
     const reused_column_names = new Map<number, Set<string>>();
     for (const worksheet of planned) {
@@ -2268,6 +2262,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 column: edit.col,
                 value: edit.value,
                 writesFormula: is_xlsx_formula_edit(edit),
+                valueKind: edit.force_text ? 't' : edit.copiedNumber ? 'n' : undefined,
                 ...(edit.runs !== undefined ? { runs: edit.runs } : {}),
             });
         }

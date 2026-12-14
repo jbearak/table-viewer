@@ -48,6 +48,8 @@ export interface RenderedCell extends
     italic: boolean;
     /** Original scalar category retained for correct numeric sorting. */
     rawType?: 'string' | 'number' | 'boolean' | 'date' | 'error' | 'empty';
+    /** A deleted comparison cell can come from a different format than the sheet. */
+    copyRawNumber?: boolean;
     /** Internal identity used by comparisons when display-safe `raw` is lossy. */
     comparisonKey?: string;
     /** Canonical filter identity when display-safe `raw` is lossy. Matching and

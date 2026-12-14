@@ -47,6 +47,7 @@ describe('host-owned XLSX cell versions', () => {
         const cases: SheetPendingEditCells[] = [
             { '0:0': number },
             { '0:0': number, '0:1': number },
+            { '0:0': { ...number, writeValue: true }, '0:1': { ...number, writeValue: true } },
             { '0:0': a, '0:1': number, '0:2': { ...a, value: number.value, copiedNumber: true } },
             { '0:0': number, '0:1': a, '0:2': b },
             { '0:0': a },

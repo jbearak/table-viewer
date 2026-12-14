@@ -198,11 +198,17 @@ export function copy_truncation_message(
  * can have labels for numeric codes, so keep their usual display setting. */
 type CopyFormatting = boolean | 'exceptNumbers';
 
+export function copied_number_text(
+    cell: RenderedCell | null | undefined,
+    raw_numbers: boolean | undefined,
+): string | undefined {
+    return cell?.rawType === 'number' && (cell.copyRawNumber ?? raw_numbers) && cell.raw != null
+        ? get_raw_cell_text(cell.raw) : undefined;
+}
+
 export function copied_cell_text(cell: RenderedCell, formatting: CopyFormatting): string {
-    if (!formatting || (formatting === 'exceptNumbers' && cell.rawType === 'number')) {
-        return get_raw_cell_text(cell.raw);
-    }
-    return cell.formatted;
+    if (!formatting) return get_raw_cell_text(cell.raw);
+    return copied_number_text(cell, formatting === 'exceptNumbers') ?? cell.formatted;
 }
 
 /**

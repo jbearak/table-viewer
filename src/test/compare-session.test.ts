@@ -15,6 +15,7 @@ import {
 } from '../data-source/interface';
 import { ABSENT, type SheetAlignment } from '../diff-compare/row-alignment';
 import { cell, FixtureSource } from './helpers/fixture-source';
+import { copied_cell_text } from '../webview/grid-copy-model';
 
 /** Serves cells verbatim, unlike FixtureSource's string rows, so a test can
  *  give a cell the deferred identity a Stata binary strL carries. */
@@ -340,18 +341,21 @@ describe('CompareDataSource', () => {
         expect(meta(undefined, undefined)).toBeUndefined();
     });
 
-    it('keeps display labels when a compared worksheet includes deleted rows from a labeled source', () => {
-        const numeric = (rows: string[][]) => {
-            const source = new FixtureSource([{ name: 'Sheet1', rows }]);
-            const meta = source.meta();
-            meta.sheets[0].copyRawNumbers = true;
-            source.meta = () => meta;
-            return source;
-        };
-        const modified = numeric([['a']]);
-        const original = new FixtureSource([{ name: 'Sheet1', rows: [['a'], ['b']] }]);
-        expect(new CompareDataSource(modified, original).meta().sheets[0].copyRawNumbers).toBeUndefined();
-        expect(new CompareDataSource(modified, numeric([['a'], ['b']])).meta().sheets[0].copyRawNumbers).toBe(true);
+    it.each([true, false])('copies each side of a mixed comparison using its own numeric format (modified XLSX %s)', (xlsx) => {
+        const decimal = { ...cell('1.2345'), rawType: 'number' as const, formatted: '1.23' };
+        const labelled = { ...cell('1'), rawType: 'number' as const, formatted: 'Yes' };
+        const modified = new StubSource([[xlsx ? decimal : labelled]]);
+        const original = new StubSource([[cell('old')], [xlsx ? labelled : decimal]]);
+        const numbers = xlsx ? modified : original;
+        const meta = numbers.meta();
+        meta.sheets[0].copyRawNumbers = true;
+        numbers.meta = () => meta;
+        const source = new CompareDataSource(modified, original);
+        const formatting = source.meta().sheets[0].copyRawNumbers ? 'exceptNumbers' : true;
+        const copy = (row: (RenderedCell | null)[]) => copied_cell_text(row[0]!, formatting);
+        const expected = xlsx ? ['1.2345', 'Yes'] : ['Yes', '1.2345'];
+        expect(source.read_rows(0, 0, 2).rows.map(copy)).toEqual(expected);
+        expect(source.read_rows_indexed(0, [1, 0]).rows.map(copy)).toEqual([expected[1], expected[0]]);
     });
 
     it('leaves the modified meta untouched when it is already the larger side', () => {

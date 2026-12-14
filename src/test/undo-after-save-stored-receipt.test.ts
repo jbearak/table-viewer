@@ -292,6 +292,22 @@ describe('Undo after Save restores the stored cell exactly', () => {
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1"><f>B1+1</f><v>6</v></c>');
     }, 60_000);
 
+    it.each([
+        // The pasted value retains all digits. Formula results use the calculator's usual 15.
+        ['0.3333333333333333', { copiedNumber: true }, '0.333333333333333'],
+        ['1.2345', { valueKind: 't' }, '0'],
+    ] as const)('calculates SUM from the type Save writes for copied %s', async (value, kind, sum) => {
+        const cell = await open_cell({
+            stored: '<c r="A1"><v>1</v></c>',
+            others: '<c r="B1"><f>SUM(A1)</f><v>1</v></c>',
+        });
+        viewer = cell.viewer;
+        const edit = make_dirty_entry(value, '1', undefined, undefined, undefined, undefined, kind);
+        expect(await cell.save({ '0:0': edit })).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toContain(sum === '0' ? 't="inlineStr"' : `<v>${value}</v>`);
+        expect(saved_cell(viewer.file.bytes, 'B1')).toContain(`<v>${sum}</v>`);
+    });
+
     it('keeps no calculated result in a dependent when a restored cell reads as another type', async () => {
         const cell = await open_cell({
             stored: '<c r="A1" t="s"><v>1</v></c>',

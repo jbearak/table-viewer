@@ -1101,6 +1101,21 @@ describe('version-backed in-app copies', () => {
         await expect_saved_text(viewer.file.bytes, 'C3', 2, 2, text);
     });
 
+    it('cuts the numeric value of a fixed restore without moving its metadata', async () => {
+        const { viewer, store } = await open_moves(MOVED_TYPES, 4);
+        const value = '0.3333333333333333';
+        await act(async () => {
+            store.commit(SESSION, '0:2', {
+                value, base: '0',
+                storedValue: { value, cell: { version: 'a'.repeat(43), kind: 'n', fixed: true } },
+            });
+        });
+        await cut_cell([2, 0], [2, 1], value);
+        expect(store.get('1:2')?.storedValue).toBeUndefined();
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C2')).toMatchObject({ t: 'n', v: value });
+    });
+
     it('cuts a pending copy as the stored cell, including a 16-digit number', async () => {
         const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19);
         const versions = (await grid_mock.props!.captureCopyVersions!({

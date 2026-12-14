@@ -10,6 +10,7 @@ import {
 import {
     base_runs_match,
     can_adopt_literal_base,
+    copied_number_intent,
     copy_dirty_entry,
     dirty_entry_base_formatting_unknown,
     dirty_entry_observed_base,
@@ -467,7 +468,7 @@ export function cut_move_origin(
         }
         return with_format({
             content,
-            ...(source.copiedNumber ? { copiedNumber: true as const } : {}),
+            ...(copied_number_intent(source) ? { copiedNumber: true as const } : {}),
             parsed: { text: source.value, ...(source.valueRuns === undefined ? {} : { rich: source.valueRuns }) },
         });
     }
