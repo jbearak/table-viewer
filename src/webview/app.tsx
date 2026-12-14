@@ -1,3 +1,6 @@
+import { is_file_digest, pack_save_bases, save_message_bases } from '../cell-basis';
+import { forgetClipboardOperation } from './glide-data-grid/data-editor/copy-paste';
+import { CopiedCellVersions } from './copied-cell-versions';
 import { spill_formula, table_owner } from '../xlsx-formula-cache';
 import { own_saved_stored_cells, stored_cell_writes_for, type WorksheetStoredCellWrites } from '../stored-cell-receipt';
 import { cell_key, parse_cell_key } from '../cell-key';
@@ -68,7 +71,6 @@ import {
     receipt_has_structure,
     stored_kind_change_detail,
     unconfirmed_stored_kind_detail,
-    save_restores_exceed_durable_bound,
     structure_row_mapper,
     type CsvSaveLifecycle,
     type CsvSaveOperation,
@@ -362,6 +364,7 @@ import {
 import {
     peek_history,
     history_cell_keys,
+    history_cell_versions,
     action_has_view_change,
     view_step_change,
     width_step_changes,
@@ -1784,6 +1787,8 @@ export function App(): React.JSX.Element {
      * assembled. The object also has to survive a GridShell remount, which is
      * keyed by generation and by sheet.
      */
+    const [copied_versions] = useState(() => new CopiedCellVersions((message) => host_bridge.postMessage(message)));
+    useEffect(() => () => copied_versions.clear(), [copied_versions]);
     const history_store_ref = useRef<HistoryStore | null>(null);
     if (history_store_ref.current === null) {
         history_store_ref.current = create_history_store(undefined, {
@@ -3461,6 +3466,7 @@ export function App(): React.JSX.Element {
         readonly editSessionId: string;
         readonly saveRequestId: string;
         readonly cells: readonly WorksheetStoredCellWrites[] | undefined;
+        readonly digest?: string;
     } | undefined>(undefined);
     /** This window's last ordinary Save receipt, for its refresh (`own_save_deltas_for_refresh`). */
     const own_save_receipt_ref = useRef<OwnSaveReceipt | undefined>(undefined);
@@ -3654,6 +3660,7 @@ export function App(): React.JSX.Element {
     const restore_abandoned_ref = useRef<boolean[]>([]);
     const generation_ref = useRef(1);
     const source_generation_ref = useRef(1);
+    const xlsx_digest_ref = useRef<string>();
     // Metadata is cloned into every host delivery, but formula topology changes
     // only when the adopted source changes. Key the compiled graph to that fact,
     // plus the document epoch that disambiguates a new file restarting counters.
@@ -4651,19 +4658,8 @@ export function App(): React.JSX.Element {
         // trusted: the kind the host read is what the next Save checks.
         edit_session_registry_ref.current!.acknowledge_reported_kinds(save_pressed_at_ref.current);
         const sheets = meta_ref.current?.sheets ?? [];
-        let preflight = edit_session_registry_ref.current!
+        const preflight = edit_session_registry_ref.current!
             .collect_dirty_worksheets(sheets);
-        // Restores too large for the Save's durable copy: dropped, so the Save
-        // writes the typed text and asks for no receipt, as without receipts,
-        // and history rebases by that text. Dropped from the edits themselves,
-        // so the Save the host echoes back, its durable copy and these edits
-        // stay one set of entries.
-        const drops_restores = preflight.status !== 'blocked'
-            && save_restores_exceed_durable_bound(preflight.worksheets);
-        if (drops_restores) {
-            edit_session_registry_ref.current!.drop_restores();
-            preflight = edit_session_registry_ref.current!.collect_dirty_worksheets(sheets);
-        }
         if (preflight.status === 'blocked') {
             host_bridge.postMessage({
                 type: 'showWarning',
@@ -4714,10 +4710,13 @@ export function App(): React.JSX.Element {
         save_in_flight_ref.current = true;
         // Only the written cells history names need the receipt of how the
         // file stored them: a paste history couldn't keep costs nothing.
-        const history_state = drops_restores ? undefined : history_store_ref.current?.snapshot();
+        const history_state = history_store_ref.current?.snapshot();
         host_bridge.postMessage({
             type: 'saveCsv',
-            operation,
+            operation: pack_save_bases(operation),
+            ...(edit_syntax_ref.current !== 'markdown' || !history_state ? {} : {
+                liveCellVersions: [...history_cell_versions(history_state), ...copied_versions.live()],
+            }),
             storedCellKeys: operation.worksheets.map((worksheet) => {
                 const named = history_state === undefined
                     ? new Set<string>()
@@ -4874,7 +4873,8 @@ export function App(): React.JSX.Element {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated, edit_syntax_ref.current, stored_cell_writes_for(stored_receipt?.cells, worksheet))) {
+                    }, hydrated, edit_syntax_ref.current, stored_cell_writes_for(stored_receipt?.cells, worksheet),
+                    stored_receipt?.digest ?? xlsx_digest_ref.current)) {
                         saved_cells.push(cell);
                     }
                 }
@@ -4912,7 +4912,7 @@ export function App(): React.JSX.Element {
                 && edit_syntax_ref.current === 'markdown'
                 && resolved.some(([, worksheet]) => saved_worksheet_moves_cells(worksheet))
             ) {
-                history_store_ref.current!.install_formula_rewrite_save_barrier();
+                history_store_ref.current!.install_formula_rewrite_save_barrier(saved_cells);
                 // Cells moved: a known stored kind may name another cell now.
                 edit_session_registry_ref.current!.distrust_known_file_sides(undefined, { entries: true });
             }
@@ -5258,7 +5258,7 @@ export function App(): React.JSX.Element {
 
     useEffect(() => {
         const handler = (event: MessageEvent) => {
-            const msg = event.data as HostMessage;
+            const msg = save_message_bases(event.data, 'expand');
 
             if (msg.type === 'cellHighlightsChanged') {
                 const identity = snapshot_identity_ref.current;
@@ -6122,6 +6122,8 @@ export function App(): React.JSX.Element {
                         clear_resolution_timers(view_action_ref.current?.action.resolving ?? []);
                         view_action_ref.current = undefined;
                         history_store_ref.current!.clear();
+                        copied_versions.clear();
+                        forgetClipboardOperation();
                         // An empty history does not notify, so the menu is told here.
                         publish_history_menu_ref.current();
                         history_document_ref.current += 1;
@@ -6668,6 +6670,7 @@ export function App(): React.JSX.Element {
                     set_generation(snapshot.generation);
                     generation_ref.current = snapshot.generation;
                     source_generation_ref.current = snapshot.sourceGeneration;
+                    xlsx_digest_ref.current = snapshot.xlsxDigest;
                     if (snapshot.presentation === 'initial') {
                         set_highlight_status('');
                         set_highlight_selection_available(false);
@@ -8157,6 +8160,7 @@ export function App(): React.JSX.Element {
         host_bridge.postMessage({
             type: 'ready',
             structuralLayout: WEBVIEW_STRUCTURAL_LAYOUT_VERSION,
+            cellVersions: true,
         });
         return () => {
             release_edit_session();
@@ -12691,7 +12695,7 @@ export function App(): React.JSX.Element {
 
     useEffect(() => {
         const handler = (event: MessageEvent) => {
-            const msg = event.data as HostMessage;
+            const msg = save_message_bases(event.data, 'expand');
             if (msg.type === 'compareProgress') {
                 set_compare_progress({
                     scannedRows: msg.scannedRows,
@@ -13060,6 +13064,8 @@ export function App(): React.JSX.Element {
                 apply_save_lifecycle(msg.lifecycle);
             } else if (msg.type === 'toolbarAnnouncement') {
                 set_excel_header_status(msg.message);
+            } else if (msg.type === 'cellVersionsCaptured') {
+                copied_versions.receive(msg);
             } else if (msg.type === 'saveResult') {
                 if (msg.lifecycle.state === 'succeeded') {
                     // Checked here, on arrival; one that fails the check is
@@ -13068,7 +13074,7 @@ export function App(): React.JSX.Element {
                     saved_stored_cells_ref.current = {
                         editSessionId: msg.lifecycle.operation.editSessionId,
                         saveRequestId: msg.lifecycle.operation.saveRequestId,
-                        cells,
+                        digest: msg.xlsxDigest, cells,
                     };
                 }
                 const proposed_operation = save_projection_ref.current.operation;
@@ -13117,7 +13123,13 @@ export function App(): React.JSX.Element {
                     msg.lifecycle.state === 'succeeded'
                     && authoritative.state === 'succeeded'
                     && authoritative.revision === msg.lifecycle.revision
-                ) set_installed_read_values([]);
+                ) {
+                    // Editing is fenced during Save. A new gesture admitted
+                    // after success but before the page reload sees our output,
+                    // so the Save itself must not look like a foreign change.
+                    if (is_file_digest(msg.xlsxDigest)) xlsx_digest_ref.current = msg.xlsxDigest;
+                    set_installed_read_values([]);
+                }
                 const pending_grid_focus = pending_save_grid_focus_ref.current;
                 const restore_rejected_grid_focus = operation !== undefined
                     && pending_grid_focus?.editSessionId === operation.editSessionId
@@ -13290,7 +13302,9 @@ export function App(): React.JSX.Element {
                                 submitted[key] ?? { value: '', base: '' },
                             ]),
                         ),
-                        ...(rejection.observedBases !== undefined
+                        // The host can have read the cell before a refresh
+                        // that reached this window ahead of its verdict.
+                        ...(rejection.observedBases !== undefined && msg.xlsxDigest === xlsx_digest_ref.current
                             ? { observed_bases: rejection.observedBases }
                             : {}),
                         source_generation: source_generation_ref.current,
@@ -15690,6 +15704,8 @@ export function App(): React.JSX.Element {
             formula_results_prospective={prospective_formula_state !== undefined}
             generation={generation}
             source_generation={source_generation_ref.current}
+            copied_versions={copied_versions}
+            xlsx_digest={xlsx_digest_ref.current}
             row_count={effective_row_count}
             show_formatting={show_formatting}
             auto_fit_active={auto_fit_active[active_sheet_index] ?? false}

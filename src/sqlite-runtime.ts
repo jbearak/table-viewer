@@ -16,6 +16,7 @@ import {
 import {
     is_direct_vscode_file_state_identity,
     SQLITE_FILE_STATE_PROTOCOL_VERSION,
+    compatible_state_protocol,
     type SqliteFileStateIdentity,
 } from './sqlite-file-state-schema';
 import {
@@ -370,8 +371,7 @@ function assert_database_fences(runtime: RuntimeState, database: DatabaseSync): 
     const minWriter = sqlite_safe_integer(meta.min_writer_protocol, 'minimum writer protocol', 1);
     const maxWriter = sqlite_safe_integer(meta.max_writer_protocol, 'maximum writer protocol', 1);
     const generation = sqlite_safe_integer(meta.coordination_generation, 'coordination generation', 1);
-    if (protocol < minReader || protocol > maxReader
-        || protocol < minWriter || protocol > maxWriter
+    if (!compatible_state_protocol(protocol, minReader, maxReader, minWriter, maxWriter)
         || generation !== runtime.generation) {
         throw sqlite_file_state_protocol_error({ protocol, coordinationGeneration: generation });
     }

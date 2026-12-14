@@ -61,6 +61,8 @@ export interface XlsxHyperlinkEdit {
     readonly col: number;
     /** The link to write, or null to clear the cell's link. */
     readonly link: CellHyperlink | null;
+    /** Restore the label of a hyperlink whose cell had no stored value. */
+    readonly display?: string;
     /**
      * The edit leaves an internal link's location as the cell already had it
      * (a tooltip-only change). Keep the location the worksheet now holds at
@@ -799,7 +801,7 @@ export function apply_hyperlink_edits(
     const new_rel_elements: string[] = [];
     for (const [ref, edit] of by_ref) {
         if (edit.link === null) continue;
-        const previous_display = displaced_display.get(ref) ?? undefined;
+        const previous_display = edit.display ?? displaced_display.get(ref) ?? undefined;
         const display = previous_display !== undefined
             ? ` display="${encode_xml_attr(previous_display)}"` : '';
         if (edit.link.kind === 'internal') {

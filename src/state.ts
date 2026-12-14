@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { compare_authority } from './authority-order';
 import {
     decode_stored_per_file_state,
+    parse_stored_per_file_state,
     has_any_pending_edits,
     type PerFileState,
     type StoredPerFileState,
@@ -166,6 +167,8 @@ export interface PersistedAuthorityStageRecord extends AuthorityTransactionStage
 }
 
 export interface PersistedCompleteKeyedStateEntry {
+    /** A transaction's own checked read. Never carried forward into a write. */
+    readonly decodedState?: StoredPerFileState;
     readonly entry: PersistedKeyedStateEntry;
     readonly stages: readonly PersistedAuthorityStageRecord[];
 }
@@ -635,7 +638,7 @@ export function create_keyed_file_state_persistence(
                 }
             },
             write_entry(value) {
-                const decoded = decode_stored_per_file_state(JSON.parse(value.entry.stateJson));
+                const decoded = parse_stored_per_file_state(value.entry.stateJson);
                 const previous = all.entries[value.entry.path];
                 const hasPendingEdits = state_has_pending_edits(decoded);
                 const authority = decode_authority(value.entry.authority);
@@ -772,7 +775,7 @@ export function create_keyed_file_state_persistence(
 }
 
 function decode_complete_state(value: PersistedCompleteKeyedStateEntry): StoredPerFileState {
-    return decode_stored_per_file_state(JSON.parse(value.entry.stateJson));
+    return value.decodedState ?? parse_stored_per_file_state(value.entry.stateJson);
 }
 
 function snapshot_from_complete(
@@ -784,8 +787,9 @@ function snapshot_from_complete(
         : { state: {}, revision: absenceRevision };
 }
 
-function clone_complete(value: PersistedCompleteKeyedStateEntry): PersistedCompleteKeyedStateEntry {
-    return structuredClone(value);
+function clone_complete({ entry, stages }: PersistedCompleteKeyedStateEntry): PersistedCompleteKeyedStateEntry {
+    // Subsequent writes may replace stateJson. Keep only persisted fields.
+    return structuredClone({ entry, stages });
 }
 
 function write_complete(
@@ -1107,7 +1111,7 @@ export function create_keyed_authority_store(
             const capturedAt = Date.now();
             return writeTransaction('compareAndSet', (tx) => {
                 const currentEntry = tx.read_entry(filePath);
-                const current = snapshot_from_complete(currentEntry, tx.metadata().absenceRevision);
+                const absence = tx.metadata().absenceRevision;
                 const authority = structuredClone(currentEntry?.entry.authority ?? empty_authority());
                 // Exact once, and before every stale/unsupported guard.
                 const validation = validate?.();
@@ -1124,9 +1128,9 @@ export function create_keyed_authority_store(
                         || authority.projectionRevision === basis.expectedProjectionRevision));
                 if (
                     !validationPasses
-                    || current.revision !== expectedRevision
+                    || (currentEntry?.entry.stateRevision ?? absence) !== expectedRevision
                     || !basisMatches
-                ) return { type: 'conflict', snapshot: current, authority };
+                ) return { type: 'conflict', snapshot: snapshot_from_complete(currentEntry, absence), authority };
 
                 const revision = tx.allocate_revision();
                 const complete: PersistedCompleteKeyedStateEntry = {
@@ -1152,12 +1156,15 @@ export function create_keyed_authority_store(
                     },
                     stages: currentEntry?.stages.map((stage) => structuredClone(stage)) ?? [],
                 };
-                write_complete(tx, complete);
+                // The proposal is already an isolated, validated copy.
+                // Only JSON goes to the transaction. Avoid materializing
+                // the old state and two more copies of the new one here.
+                tx.write_entry(complete);
                 run_retention(tx, getMax(), new Set(), capturedAt);
                 tx.set_updated_at(capturedAt);
                 return {
                     type: 'committed',
-                    snapshot: { state: structuredClone(proposed), revision },
+                    snapshot: { state: proposed, revision },
                     authority: structuredClone(authority),
                 };
             });

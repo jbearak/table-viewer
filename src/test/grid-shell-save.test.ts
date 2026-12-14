@@ -911,14 +911,14 @@ describe('GridShell CSV save', () => {
     });
 
     it.each([
+        ['a plain number in a cell with a bold font', '5', undefined],
         ['formatted text', 'bold x', { runs: [{ text: 'bold', style: { bold: true } }, { text: ' x' }] }],
         // A reload restores the plain runs marking a formula-looking string as text.
         ['a literal formula-looking string', '=1+1', { runs: [{ text: '=1+1' }] }],
-    ] as [string, string, RichText][])('clears a saved cell holding %s observed before its success terminal', async (_kind, value, runs) => {
-        // The loaded page still shows the cell as it was before the save, so
-        // the in-flight save's value is the persisted side until the reload.
-        // That side includes the save's runs, or the observation records an
-        // unformatted file side that never matches what the save wrote.
+    ] as [string, string, RichText | undefined][])('clears a saved cell holding %s observed before its success terminal', async (_kind, value, runs) => {
+        // The old font must not be combined with the proposed value and
+        // observed as if another writer had changed that cell on disk.
+        if (runs === undefined) grid_mock.bold_for_source_cell = () => true;
         const operation: CsvSaveOperation = {
             editSessionId: 'session-1',
             saveRequestId: 'formatted',
@@ -3586,6 +3586,30 @@ describe('GridShell saved presentation', () => {
         const off = await saved_a1('1e3', { edit_syntax: 'markdown', show_formatting: false });
         expect(off.shown).toBe(true);
         expect(grid_mock.props!.getCellContent!([0, 0]).data).toBe('1000');
+    });
+
+    it.each(['copy', 'undo'])('keeps the spelling of numeric-looking text on %s before and just after Save', async (source) => {
+        const literal = '1e3';
+        const dirty: CsvDirtyEntry = {
+            value: literal, base: 'base',
+            ...(source === 'copy' ? { valueKind: 't' as const } : {}),
+            storedValue: {
+                value: literal,
+                cell: { version: 'a'.repeat(43), kind: 't' },
+                ...(source === 'undo' ? { over: { version: 'b'.repeat(43), kind: 'n' as const } } : {}),
+            },
+        };
+        const grid = await render_grid(undefined, {
+            initial_edits: { '0:0': dirty }, edit_syntax: 'markdown', show_formatting: true,
+        });
+        const cell = () => grid_mock.props!.getCellContent!([0, 0]) as { data: string; displayData?: string };
+        expect(cell().displayData ?? cell().data).toBe(literal);
+        expect(await request_save(grid.editing_ref)).toBe(true);
+        const operation = posted_save(grid.post_message)!;
+        await save_result(true);
+        await grid.rerender({ editing_session_held: false, edit_syntax: 'markdown', show_formatting: false });
+        await act(async () => { expect(grid.editing_ref.current!.present_saved(operation, FACTS)).toBe(true); });
+        expect(cell().data).toBe(literal);
     });
 
     it('shows a styled number as it reads back when its style is the cell style', async () => {

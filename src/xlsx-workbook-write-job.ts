@@ -16,6 +16,7 @@ import {
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { StructuredFormulaColumnRename } from './xlsx-formula';
 import type { StoredCellWrite } from './stored-cell';
+import { capture_written_cells } from './xlsx-cell-versions';
 
 /** Everything one workbook write reads. Survives structured clone. */
 export interface XlsxWorkbookWriteJob {
@@ -28,7 +29,7 @@ export interface XlsxWorkbookWriteJob {
     readonly formulaWritePlan?: XlsxFormulaWritePlanContents;
     readonly structuredColumnRenames?: readonly StructuredFormulaColumnRename[];
     /** Report the written cells as stored before and after (`XlsxWorkbookWriteOptions.onStoredCells`). */
-    readonly captureStoredCells?: true;
+    readonly captureStoredCells?: true | 'revisions';
     /** With `captureStoredCells`, only these (`XlsxWorkbookWriteOptions.storedCellKeys`). */
     readonly storedCellKeys?: XlsxWorkbookWriteOptions['storedCellKeys'];
 }
@@ -57,7 +58,7 @@ export function xlsx_workbook_write_job(
     worksheets: readonly XlsxWorksheetCellEdits[],
     options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure' | 'onCellsAsValues' | 'onStoredCells'> & {
         readonly structure?: Omit<NonNullable<XlsxWorkbookWriteOptions['structure']>, 'onRestructured'>;
-        readonly captureStoredCells?: true;
+        readonly captureStoredCells?: true | 'revisions';
     },
 ): XlsxWorkbookWriteJob {
     return {
@@ -80,7 +81,7 @@ export function xlsx_workbook_write_job(
         ...(options?.structuredColumnRenames === undefined ? {} : {
             structuredColumnRenames: options.structuredColumnRenames,
         }),
-        ...(options?.captureStoredCells === true ? { captureStoredCells: true as const } : {}),
+        ...(options?.captureStoredCells === undefined ? {} : { captureStoredCells: options.captureStoredCells }),
         ...(options?.storedCellKeys === undefined ? {} : { storedCellKeys: options.storedCellKeys }),
     };
 }
@@ -105,9 +106,14 @@ export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWork
         } : {}),
     };
     const bytes = write_xlsx_workbook_cell_edits(job.raw, job.worksheets, options);
+    if (job.captureStoredCells === 'revisions') {
+        capture_written_cells(job.raw, bytes, job.storedCellKeys ?? [], (sheetIndex, cells) => {
+            stored_cells.push({ sheetIndex, cells });
+        });
+    }
     return {
         bytes,
-        ...(job.captureStoredCells === true ? { storedCells: stored_cells } : {}),
+        ...(job.captureStoredCells ? { storedCells: stored_cells } : {}),
         ...(as_values === undefined ? {} : { cellsAsValues: as_values }),
     };
 }

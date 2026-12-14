@@ -9,6 +9,7 @@
 // writes the file. Each text has to stay the text it was: no Markdown runs in
 // the grid, no `<f>` in the workbook, the exact field in the CSV.
 
+import { content_digest } from '../content-digest';
 import { readFileSync } from 'node:fs';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -18,12 +19,15 @@ import { build_source_from_buffer } from '../data-source/from-buffer';
 import { create_edit_session_store, type EditSessionStore } from '../webview/edit-session-store';
 import { create_pending_row_store, type PendingRowStore } from '../webview/pending-row-store';
 import { collect_save_payload } from '../webview/csv-save-model';
+import { CopiedCellVersions, type CopiedVersions } from '../webview/copied-cell-versions';
 import { copied_cell_text } from '../webview/grid-copy-model';
 import { parse_xlsx } from '../parse-xlsx';
 import { csv_table_profile, simulate_process_restart_for_tests } from '../viewer-controller';
 import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
 import { open_xlsx, part_text } from './helpers/xlsx-viewer';
 import * as vscode_mock from './mocks/vscode';
+import { fake_viewer_host } from './mocks/host-ports';
+import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 
 type GridItem = {
     location: [number, number];
@@ -44,6 +48,9 @@ type ClipboardData = {
 
 const grid_mock = vi.hoisted(() => ({
     props: null as null | {
+        captureCopyVersions?: (request: {
+            rows: { start: number; end: number }[]; columns: number[];
+        }) => Promise<CopiedVersions> | undefined;
         onCellsEdited?: (items: readonly unknown[], source: string) => boolean | 'refused' | void;
         getCellContent?: (cell: [number, number]) => {
             data?: string;
@@ -187,7 +194,10 @@ const SESSION = 'session-1';
 async function render_grid(
     rows: RowWindow['rows'],
     column_count: number,
-    stores: { edit_session: EditSessionStore; pending_row_store?: PendingRowStore },
+    stores: {
+        edit_session: EditSessionStore; pending_row_store?: PendingRowStore;
+        copied_versions?: CopiedCellVersions; source_generation?: number; xlsx_digest?: string;
+    },
     show_formatting = false,
 ) {
     grid_mock.rows = rows.map((cells) => [...cells]);
@@ -533,7 +543,12 @@ async function open_moves(path: string, rows: number, show_formatting = false) {
     const source = await build_source_from_buffer(bytes, 'moves.xlsx');
     const loaded = source.read_rows(0, 0, rows).rows;
     const store = create_edit_session_store({ session_id: SESSION });
-    await render_grid(loaded, 3, { edit_session: store }, show_formatting);
+    const copied_versions = new CopiedCellVersions((request) => {
+        void viewer.capture(request).then((message) => copied_versions.receive(message));
+    });
+    await render_grid(loaded, 3, {
+        edit_session: store, copied_versions, source_generation: viewer.generation(),
+    }, show_formatting);
     return { bytes, viewer, store, loaded };
 }
 
@@ -548,6 +563,78 @@ async function save_store(viewer: Awaited<ReturnType<typeof open_xlsx>>, store: 
 function copy_text(loaded: RowWindow['rows'], row: number, col: number, show_formatting = false): string {
     return copied_cell_text(loaded[row][col] as never, show_formatting);
 }
+
+it('keeps an ordinary edit tied to the original stored kind across a foreign refresh', async () => {
+    const book = (typed: boolean) => build_fixture_xlsx({ sheets: [{
+        name: 'Data',
+        body: '<sheetData><row r="1">' + (typed
+            ? '<c r="A1" t="inlineStr"><is><t>42</t></is></c>'
+            : '<c r="A1"><v>42</v></c>') + '</row></sheetData>',
+    }] });
+    const raw = book(false);
+    const source = await build_source_from_buffer(raw, 'ordinary.xlsx');
+    const viewer = await open_xlsx(raw, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+    const store = create_edit_session_store({ session_id: SESSION });
+    try {
+        await render_grid(source.read_rows(0, 0, 1).rows, 1, { edit_session: store });
+        await paste_cell([0, 0], '71', undefined, 'edit');
+        const payload = collect_save_payload(store.snapshot());
+        expect(payload.status).toBe('ready');
+        if (payload.status !== 'ready') return;
+        await viewer.change(book(true));
+        await viewer.renew_session();
+        const result = await viewer.save([{ sheetIndex: 0, cells: payload.dirtyEdits as never }]);
+        expect(result).toMatchObject({ success: false, rejection: {
+            reason: 'baseMismatch', observedBases: { '0:0': { value: '42', kind: 't' } },
+        } });
+        expect(stored(viewer.file.bytes, 'A1')?.t).toBe('inlineStr');
+    } finally {
+        viewer.dispose();
+        source.close();
+    }
+});
+
+it('binds a first edit to its gesture, before a refresh that reuses the same style index', async () => {
+    const book = (code: string) => build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" s="4"><v>42</v></c></row></sheetData>' }],
+        numberFormats: [code],
+    });
+    const raw = book('0.0');
+    const next = book('0.00');
+    const source = await build_source_from_buffer(raw, 'ordinary.xlsx');
+    const viewer = await open_xlsx(raw, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+    const store = create_edit_session_store({ session_id: SESSION });
+    try {
+        await render_grid(source.read_rows(0, 0, 1).rows, 1, {
+            edit_session: store, xlsx_digest: content_digest(raw),
+        });
+        await paste_cell([0, 0], '71', undefined, 'edit');
+        await paste_cell([0, 0], '72', undefined, 'edit');
+        const edited = store.get('0:0')!;
+        expect(edited.baseDigest).toBe(content_digest(raw));
+        // The host has not seen either publication when the new file lands.
+        await viewer.change(next);
+        await viewer.renew_session();
+        const cells = { '0:0': edited };
+        const result = await viewer.save([{ sheetIndex: 0, cells }]);
+        expect(result).toMatchObject({ success: false, rejection: {
+            reason: 'baseMismatch', observedBases: { '0:0': { value: '42', kind: 'n' } },
+        } });
+        expect(viewer.file.writes).toHaveLength(0);
+        await act(async () => {
+            store.observe_file_bases(SESSION, new Map([['0:0', { value: '42', kind: 'n' }]]),
+                { read_by_host: true, digest: content_digest(next) });
+        });
+        expect(store.get('0:0')).toMatchObject({ fileKindUnknown: true, baseDigest: content_digest(raw) });
+        await act(async () => { store.acknowledge_reported_kinds(SESSION); });
+        expect(store.get('0:0')!.baseDigest).toBe(content_digest(next));
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'A1')).toEqual({ t: 'n', s: '4', v: '72' });
+    } finally {
+        viewer.dispose();
+        source.close();
+    }
+});
 
 describe('typing over a cell styled by its font', () => {
     // The editor commit as the data editor reports it, Saved through the host.
@@ -746,6 +833,214 @@ async function paste_cell(to: [number, number], text: string, literal?: true | '
 function painted(col: number, display_row: number): string | undefined {
     return (grid_mock.props!.getCellContent!([col, display_row]) as { displayData?: string }).displayData;
 }
+
+async function paste_version(versions: CopiedVersions, row: number, to_row = row) {
+    const copy = clipboard_data(1, row);
+    const destination = clipboard_data(2, to_row);
+    const version = versions.get(row + ':1');
+    expect(version).toBeDefined();
+    await act(async () => {
+        expect(grid_mock.props!.onCellsEdited!([{
+            location: destination.gridLocation,
+            value: { kind: 'text', data: version!.parsed.text },
+            copiedFrom: {
+                cell: { sourceColumn: 1, rowIdentity: copy.rowIdentity },
+                literal: copy.literal, version,
+            },
+            targetRowIdentity: destination.rowIdentity,
+            targetSourceColumn: destination.location[0],
+        }], 'paste')).not.toBe('refused');
+    });
+}
+
+describe('version-backed in-app copies', () => {
+    it.each(['row', 'column'] as const)('pastes the unrounded value into a pending %s and reports the fallback', async (axis) => {
+        const bytes = build_fixture_xlsx({ numberFormats: ['0.00'], sheets: [{ name: 'Data', body:
+            '<sheetData><row r="1"><c r="A1" s="4"><v>1.2345</v></c><c r="B1"><v>2</v></c></row></sheetData>' }] });
+        const viewer = await open_xlsx(bytes, {
+            state: { excelFirstRowHeaders: { Data: 'off' } },
+            host: { ...fake_viewer_host, xlsxWorkbookWriter: { write: async job => run_xlsx_workbook_write_job(job) } },
+        });
+        const pending = create_pending_row_store({ session_id: SESSION });
+        if (axis === 'row') {
+            const append = await viewer.append('row', 1);
+            expect(append.granted).toBe(true);
+            await viewer.settle('row', true);
+            expect(pending.append_rows(SESSION, append.rowIds!, append.formatTemplate!, 1, append.appendBasis)).toBe(true);
+        } else {
+            const insert = await viewer.insertColumns({ requestId: 'column', anchor: 1, side: 'after' });
+            expect(insert.granted).toBe(true);
+            await viewer.settle('column', true);
+            const id = insert.columnIds![0]!;
+            const before = pending.snapshot();
+            pending.stage_replace(SESSION, before, {
+                ...before, structuralBasis: insert.structuralBasis,
+                columnLayout: {
+                    columns: [{ kind: 'source', sourceColumn: 0 }, { kind: 'source', sourceColumn: 1 },
+                        { kind: 'pending', pendingColumnId: id }],
+                    removedSourceColumns: [], discardedPendingColumns: [],
+                },
+                pendingColumns: [{ id, header: 'New', cells: {}, format: { kind: 'source', sourceColumn: 1 }, createdOrder: 1 }],
+            })!.commit();
+        }
+        const source = await build_source_from_buffer(bytes, 'precision.xlsx');
+        const loaded = source.read_rows(0, 0, 1).rows;
+        const copied_versions = new CopiedCellVersions(request => {
+            void viewer.capture(request).then(message => copied_versions.receive(message));
+        });
+        await render_grid(loaded, 2, { edit_session: create_edit_session_store({ session_id: SESSION }),
+            pending_row_store: pending, copied_versions, source_generation: viewer.generation() }, true);
+        const versions = await grid_mock.props!.captureCopyVersions!({ rows: [{ start: 0, end: 0 }], columns: [0] });
+        const version = versions!.get('0:0')!;
+        expect(version.parsed.text).toBe('1.2345');
+        expect(copy_text(loaded, 0, 0, true)).toBe('1.23');
+        const { host_bridge } = await import('../webview/host-bridge');
+        const post = vi.spyOn(host_bridge, 'postMessage');
+        await act(async () => {
+            expect(grid_mock.props!.onCellsEdited!([{
+                location: axis === 'row' ? [1, 1] : [2, 0],
+                value: { kind: 'text', data: '1.23' },
+                copiedFrom: { version, literal: true },
+                ...(axis === 'row' ? { targetRowIdentity: clipboard_data(1, 1).rowIdentity, targetSourceColumn: 1 } : {}),
+            }], 'paste')).not.toBe('refused');
+        });
+        const structural = pending.snapshot();
+        const next = axis === 'row' ? structural.appendedRows[0]?.cells[1] : structural.pendingColumns?.[0]?.cells['s:0'];
+        expect(next?.value).toBe('1.2345');
+        expect(post).toHaveBeenCalledWith({ type: 'showWarning', message: expect.stringMatching(/^1 cell was pasted as a value/) });
+        expect(await viewer.publish(0, structural)).toBe(true);
+        expect(await viewer.save([{ sheetIndex: 0, structural }])).toMatchObject({ success: true });
+        expect(cell_xml(viewer.file.bytes, axis === 'row' ? 'B2' : 'C1')).toContain('<v>1.2345</v>');
+        source.close();
+        viewer.dispose();
+    });
+
+    it('keeps the stored kind, precision and style through a Save with an unrelated cut', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 0, end: 18 }], columns: [1],
+        }))!;
+        expect(versions.has('18:1')).toBe(false); // Formula copy translates instead.
+        const rows = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 18];
+        await cut_cell([1, 13], [2, 13], copy_text(loaded, 13, 1));
+        for (const row of rows) {
+            expect(versions.get((row - 1) + ':1')?.image).toHaveProperty('version');
+            await paste_version(versions, row - 1);
+        }
+        await save_store(viewer, store);
+        for (const row of rows) {
+            expect(stored(viewer.file.bytes, 'C' + row), 'C' + row).toEqual(stored(bytes, 'B' + row));
+            expect(stored(viewer.file.bytes, 'B' + row)).toEqual(stored(bytes, 'B' + row));
+        }
+        await expect_saved_text(viewer.file.bytes, 'C10', 9, 2, '1e3');
+    });
+
+    it('copies a pending typed value without warning about losing a stored version', async () => {
+        const { store } = await open_moves(MOVED_TYPES, 19, true);
+        await paste_cell([1, 0], 'hello', undefined, 'edit');
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 0, end: 0 }], columns: [1],
+        }))!;
+        const { host_bridge } = await import('../webview/host-bridge');
+        const post = vi.spyOn(host_bridge, 'postMessage');
+        await paste_version(versions, 0, 1);
+        expect(store.get('1:2')).toMatchObject({ value: 'hello' });
+        expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
+    it.each(['capture', 'paste'])('pastes a styled number as a number when %s exceeds the budget', async (stage) => {
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body:
+            '<sheetData><row r="1"><c r="A1"><v>0</v></c><c r="B1" s="1"><v>1.2345</v></c>'
+            + '<c r="C1"><v>0</v></c></row></sheetData>' }] });
+        const viewer = await open_xlsx(raw, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        const source = await build_source_from_buffer(raw, 'copy.xlsx');
+        const store = create_edit_session_store({ session_id: SESSION });
+        const copied_versions = new CopiedCellVersions(request => {
+            void viewer.capture(request).then(message => copied_versions.receive(
+                stage === 'capture' ? { ...message, cells: {} } : message,
+            ));
+        });
+        await render_grid(source.read_rows(0, 0, 1).rows, 3, {
+            edit_session: store, copied_versions, source_generation: viewer.generation(),
+        }, true);
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 0, end: 0 }], columns: [1],
+        }))!;
+        expect(versions.get('0:1')?.parsed.rich).toBeDefined();
+        if (stage === 'paste') {
+            expect(versions.get('0:1')?.image).toBeDefined();
+            const pending = await import('../pending-changes');
+            vi.spyOn(pending, 'copy_entry_budget').mockReturnValue(() => false);
+        }
+        const { host_bridge } = await import('../webview/host-bridge');
+        const post = vi.spyOn(host_bridge, 'postMessage');
+        await paste_version(versions, 0);
+        expect(store.get('0:2')?.storedValue).toBeUndefined();
+        expect(post).toHaveBeenCalledWith({ type: 'showWarning', message: expect.stringMatching(/^1 cell was pasted as a value/) });
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C1')).toMatchObject({ t: 'n', v: '1.2345' });
+        source.close();
+        viewer.dispose();
+    });
+
+    it('keeps the first copy when a later paste exhausts the version budget and counts only the fallback', async () => {
+        const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19, true);
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 0, end: 9 }], columns: [1],
+        }))!;
+        await paste_version(versions, 1);
+        const admitted = store.get('1:2')!;
+        expect(admitted.storedValue).toBeDefined();
+        const capacity = Buffer.byteLength(JSON.stringify({ '1:2': admitted }));
+        const pending = await import('../pending-changes');
+        const budget = pending.copy_entry_budget;
+        vi.spyOn(pending, 'copy_entry_budget').mockImplementation((entries) => budget(entries, capacity));
+        const { host_bridge } = await import('../webview/host-bridge');
+        const post = vi.spyOn(host_bridge, 'postMessage');
+        await paste_version(versions, 9);
+        expect(store.get('1:2')).toEqual(admitted);
+        expect(store.get('9:2')).toMatchObject({ value: '1e3', valueKind: 't' });
+        expect(store.get('9:2')?.storedValue).toBeUndefined();
+        expect(painted(2, 9)).toBe('1e3');
+        expect(post).toHaveBeenCalledWith({ type: 'showWarning', message: expect.stringMatching(/^1 cell was pasted as a value/) });
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C2')).toEqual(stored(bytes, 'B2'));
+        await expect_saved_text(viewer.file.bytes, 'C10', 9, 2, '1e3');
+    });
+
+    it('cuts a pending copy as the stored cell, including a 16-digit number', async () => {
+        const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19);
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 1, end: 1 }], columns: [1],
+        }))!;
+        await paste_version(versions, 1, 0);
+        await cut_cell([2, 0], [2, 17], versions.get('1:1')!.parsed.text);
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C18')).toEqual(stored(bytes, 'B2'));
+    });
+
+    it('copies the pending Undo version even when the file still holds another value', async () => {
+        const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19);
+        const old = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 17, end: 17 }], columns: [1],
+        }))!.get('17:1')!;
+        await act(async () => {
+            store.commit(SESSION, '0:1', {
+                value: old.parsed.text, base: '0.3333333333333333',
+                storedValue: { value: old.parsed.text, cell: old.image! },
+                valueRuns: old.parsed.rich,
+            });
+        });
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 0, end: 0 }], columns: [1],
+        }))!;
+        expect(versions.get('0:1')?.image).toEqual(old.image);
+        await paste_version(versions, 0, 1);
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'B1')).toEqual(stored(bytes, 'B18'));
+        expect(stored(viewer.file.bytes, 'C2')).toEqual(stored(bytes, 'B18'));
+    });
+});
 
 describe('a cut string stays the string it was, before Save too', () => {
     it('shows a cut string as its text before Save, Formatting on', async () => {

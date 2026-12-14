@@ -1,3 +1,6 @@
+import { sanitized_moved_cell_format, type MovedCellFormat } from './moved-cell-format';
+import type { StoredCellKind } from './types';
+
 /**
  * A stored XLSX cell exactly as a Save read or wrote it, for its receipt.
  *
@@ -59,15 +62,59 @@ export interface StoredCell {
 }
 
 /**
+ * The renderer holds an identity and a preview, never the backing workbook
+ * record. The host resolves the identity in this document before writing.
+ * A legacy draft can still hold the previously shipped inline StoredCell.
+ */
+export interface CellVersion {
+    readonly version: string;
+    /** A formula's identity without the recalculable result. */
+    readonly formulaVersion?: string;
+    /** Metadata tied to this address may be restored, but never transplanted. */
+    readonly fixed?: true;
+    readonly kind: StoredCellKind;
+    readonly format?: MovedCellFormat;
+}
+
+export type CellImage = StoredCell | CellVersion;
+
+export function is_cell_version(cell: CellImage | null | undefined): cell is CellVersion {
+    return cell != null && 'version' in cell;
+}
+
+export function is_cell_version_id(id: unknown): id is string {
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{43}$/.test(id);
+}
+
+const VERSION_KEYS = new Set(['version', 'kind', 'format', 'formulaVersion', 'fixed']);
+
+export function own_cell_image(value: unknown): CellImage | undefined {
+    if (!is_plain_object(value) || !('version' in value)) return own_stored_cell(value);
+    const { version, kind, formulaVersion } = value;
+    if (!is_cell_version_id(version) || typeof kind !== 'string' || !/^[ftbeinx]$/.test(kind)
+        || (formulaVersion !== undefined && (kind !== 'f' || !is_cell_version_id(formulaVersion)))
+        || (value.fixed !== undefined && value.fixed !== true)
+        || !has_only(value, VERSION_KEYS)) return undefined;
+    const format = sanitized_moved_cell_format(value.format);
+    if (format?.numberFormat) Object.freeze(format.numberFormat);
+    return Object.freeze({
+        version, kind: kind as StoredCellKind,
+        ...(value.fixed === true ? { fixed: true as const } : {}),
+        ...(formulaVersion === undefined ? {} : { formulaVersion }),
+        ...(format === undefined ? {} : { format: Object.freeze(format) }),
+    });
+}
+
+/**
  * What a Save found and left in one cell it wrote (zero-based source
  * coordinates). `null` is no `<c>` at all; absent is a cell this format can't
  * describe exactly (a shared or array formula, unknown attributes or markup).
  */
-export interface StoredCellWrite {
+export interface StoredCellWrite<Image = StoredCell> {
     readonly sourceRow: number;
     readonly sourceColumn: number;
-    readonly before?: StoredCell | null;
-    readonly after?: StoredCell | null;
+    readonly before?: Image | null;
+    readonly after?: Image | null;
 }
 
 /**
@@ -82,8 +129,24 @@ export interface StoredCellWrite {
  */
 export interface StoredCellRestore {
     readonly value: string;
-    readonly cell: StoredCell;
-    readonly over?: StoredCell;
+    readonly cell: CellImage;
+    readonly over?: CellImage;
+}
+
+/**
+ * A versioned Undo can carry a string without a valueKind. Its spelling
+ * must survive both the edit preview and the wait for the saved page.
+ */
+export function keeps_stored_text(entry: {
+    readonly value: string; readonly valueKind?: 't'; readonly storedValue?: StoredCellRestore;
+}): boolean {
+    if (entry.valueKind === 't') return true;
+    const restore = entry.storedValue;
+    if (!restore || restore.value !== entry.value) return false;
+    const cell = restore.cell;
+    // A restored link label lives on the hyperlink, with no stored <c>.
+    return is_cell_version(cell) ? cell.kind === 't' || (cell.kind === 'x' && entry.value !== '')
+        : cell.f === undefined && (cell.t === 's' || cell.t === 'inlineStr' || cell.t === 'str');
 }
 
 /** Longest string one field may hold: well past Excel's 32,767-character cell. */
@@ -152,8 +215,17 @@ function is_stored_string(value: unknown): value is string {
 /** Characters left in one stored cell's budget (`MAX_STORED_CELL_CHARACTERS`). */
 interface StoredBudget { characters: number }
 
+// A shared string can serve thousands of cells. Reuse only our own
+// recursively frozen result, charging its characters to each cell.
+const owned_xml_costs = new WeakMap<readonly StoredXmlContent[], number>();
+
 /** An owned, frozen copy of a string item's children, or undefined when invalid. */
 function own_stored_xml(value: unknown, budget: StoredBudget): readonly StoredXmlContent[] | undefined {
+    const initial = budget.characters;
+    if (Array.isArray(value)) {
+        const cost = owned_xml_costs.get(value);
+        if (cost !== undefined) return (budget.characters -= cost) >= 0 ? value : undefined;
+    }
     let nodes = 0;
     const spend = (text: string): boolean => (budget.characters -= text.length) >= 0;
     const walk = (children: unknown, parent: string, depth: number): StoredXmlContent[] | undefined => {
@@ -202,7 +274,9 @@ function own_stored_xml(value: unknown, budget: StoredBudget): readonly StoredXm
         return out;
     };
     const owned = walk(value, '', 1);
-    return owned === undefined ? undefined : Object.freeze(owned);
+    if (owned === undefined) return undefined;
+    owned_xml_costs.set(owned, initial - budget.characters);
+    return Object.freeze(owned);
 }
 
 const ELEMENT_KEYS: ReadonlySet<string> = new Set(['n', 'a', 'c']);
@@ -270,9 +344,9 @@ export function own_stored_cell_restore(value: unknown): StoredCellRestore | und
     if (!is_plain_object(value) || !has_only(value, RESTORE_KEYS) || typeof value.value !== 'string') {
         return undefined;
     }
-    const cell = own_stored_cell(value.cell);
+    const cell = own_cell_image(value.cell);
     if (cell === undefined) return undefined;
-    const over = value.over === undefined ? undefined : own_stored_cell(value.over);
+    const over = value.over === undefined ? undefined : own_cell_image(value.over);
     if (value.over !== undefined && over === undefined) return undefined;
     return Object.freeze({ value: value.value, cell, ...(over === undefined ? {} : { over }) });
 }
@@ -302,10 +376,15 @@ export function stored_xml_equal(
  * another cell.
  */
 export function stored_cells_equal(
-    left: StoredCell,
-    right: StoredCell,
+    left: CellImage,
+    right: CellImage,
     options: { readonly ignore_formula_cache?: boolean } = {},
 ): boolean {
+    if (is_cell_version(left) || is_cell_version(right)) {
+        return is_cell_version(left) && is_cell_version(right)
+            && (left.version === right.version || (options.ignore_formula_cache === true
+                && left.formulaVersion !== undefined && left.formulaVersion === right.formulaVersion));
+    }
     const cache_free = options.ignore_formula_cache === true && left.f !== undefined && right.f !== undefined;
     return (cache_free || (left.t === right.t && left.v === right.v))
         && left.s === right.s
@@ -388,7 +467,7 @@ export function stored_cell_reads_as(cell: StoredCell, value: string, reader?: S
  * one of its inputs drops or replaces without making it another cell. The one
  * comparison history's rebase and the host's guard both use.
  */
-export function stored_cells_match(left: StoredCell, right: StoredCell): boolean {
+export function stored_cells_match(left: CellImage, right: CellImage): boolean {
     return stored_cells_equal(left, right, { ignore_formula_cache: true });
 }
 
@@ -420,8 +499,9 @@ function stored_xml_units(nodes: readonly StoredXmlContent[] | undefined): numbe
 }
 
 /** Estimated bytes a retained stored cell costs. */
-export function stored_cell_bytes(cell: StoredCell | null | undefined): number {
+export function stored_cell_bytes(cell: CellImage | null | undefined): number {
     if (cell === null || cell === undefined) return 8;
+    if (is_cell_version(cell)) return 144 + 2 * (cell.format?.numberFormat?.code.length ?? 0);
     return 2 * (64 + (cell.f?.length ?? 0) + (cell.v?.length ?? 0)
         + stored_xml_units(cell.is) + stored_xml_units(cell.si));
 }

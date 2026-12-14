@@ -18,6 +18,8 @@ import {
 import { SqliteFileStateError } from '../sqlite-file-state-errors';
 import { inspect_sqlite_recovery_gate } from '../sqlite-open-recovery';
 import { file_state_store_contract } from './file-state-store-contract';
+import { XlsxCellVersions } from '../xlsx-cell-versions';
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { SqliteTestDatabase } from './helpers/sqlite-test-database';
 
 let tempDirectory: string;
@@ -115,6 +117,93 @@ file_state_store_contract('SQLite backend', () => {
 });
 
 describe('SQLite file-state persistence', () => {
+    it.each([false, true])('protects an accepted draft from a previous build (idle %s)', async (idle) => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        const file = '/busy.xlsx';
+        // A wall-clock jump can make a live writer's accepted draft look older than boot.
+        const activity = idle ? 1 : Date.now();
+        const accepted = { pendingEdits: [{ sheetName: 'Data', cells: { '0:0': { value: '7', base: '0' } } }] };
+        const newer = { pendingEdits: [{ sheetName: 'Data', cells: {
+            '0:0': { value: '8', base: '0', baseDigest: 'a'.repeat(64) },
+        } }] };
+        try {
+            await opened.store.compare_and_set(file, 0, accepted);
+            const { revision } = await opened.store.read(file);
+            direct.prepare(`INSERT INTO writer_sessions (
+                writer_session_id, client_kind, client_version, negotiated_protocol, process_id,
+                opened_at_ms, last_activity_at_ms, opened_generation
+            ) VALUES ('prior', 'test', 'old', 1, ?, ?, ?, 1)`).run(process.pid, activity, activity);
+            direct.prepare(`INSERT INTO entry_leases VALUES ('bare-legacy-id', 'prior', ?, 0, 1)`).run(file);
+            await expect(opened.store.compare_and_set(file, revision, newer)).rejects.toMatchObject({
+                category: 'protocol', metadata: { operation: 'legacy-cell-writer' },
+            });
+            // A database-wide fence must also let the accepted Save on
+            // this file clean up before an unrelated workbook promotes.
+            const other = '/another.xlsx';
+            const initial = await opened.store.read(other);
+            await expect(opened.store.compare_and_set(other, initial.revision, newer)).rejects.toMatchObject({
+                category: 'protocol', metadata: { operation: 'legacy-database-writer' },
+            });
+            expect(await opened.store.read(other)).toEqual(initial);
+            expect(await opened.store.read(file)).toEqual({ state: accepted, revision });
+            if (idle) {
+                // The peer finishes its Save, leaving only an idle lease.
+                await opened.store.compare_and_set(file, revision, {});
+                expect((await opened.store.compare_and_set(other, initial.revision, newer)).type).toBe('committed');
+                return;
+            }
+            // A closed writer can't complete a pending write. Its lease may outlive it.
+            direct.exec("DELETE FROM writer_sessions WHERE writer_session_id = 'prior'");
+            expect((await opened.store.compare_and_set(file, revision, newer)).type).toBe('committed');
+            expect((await opened.store.read(file)).state).toEqual(newer);
+        } finally {
+            direct.close();
+            await opened.close();
+        }
+    });
+
+    it('persists one atomic cell version directory and fences older readers only while needed', async () => {
+        const database = freshDatabase();
+        const versions = new XlsxCellVersions();
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData/>' }] });
+        const cell = versions.pin(raw, { t: 'e', v: '#N/A' });
+        const over = versions.pin(raw, { v: '1' });
+        const entry = { value: '#N/A', base: '1', storedValue: { value: '#N/A', cell, over } };
+        const draft = versions.durable({ pendingEdits: [{ sheetName: 'Data', cells: { '0:0': entry } }] });
+        const reader = () => {
+            const db = new DatabaseSync(database.databasePath, { readOnly: true });
+            try {
+                return db.prepare('SELECT min_reader_protocol FROM state_meta').get()!.min_reader_protocol;
+            } finally { db.close(); }
+        };
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        try {
+            expect(reader()).toBe(1);
+            for (const path of ['/a.xlsx', '/b.xlsx']) {
+                expect((await opened.store.compare_and_set(path, 0, draft)).type).toBe('committed');
+                expect(reader()).toBe(2);
+            }
+        } finally { await opened.close(); }
+        const fresh = await open_sqlite_file_state_store(database.databasePath, database.options);
+        try {
+            for (const path of ['/a.xlsx', '/b.xlsx']) {
+                expect(reader()).toBe(2);
+                const { revision, state } = await fresh.store.read(path);
+                expect(state).toEqual(draft);
+                const changed = draft.cellVersionPages![0]!.replace('#N/A', '#VALUE!');
+                await expect(fresh.store.compare_and_set(path, revision, { ...draft, cellVersionPages: [changed] }))
+                    .rejects.toMatchObject({ category: 'malformed-state' });
+                expect(await fresh.store.read(path)).toEqual({ state: draft, revision });
+                const recovered = new XlsxCellVersions();
+                recovered.observe(state);
+                expect(recovered.get(cell)).toEqual({ t: 'e', v: '#N/A' });
+                expect((await fresh.store.compare_and_set(path, revision, {})).type).toBe('committed');
+            }
+            expect(reader()).toBe(1);
+        } finally { await fresh.close(); }
+    });
     it('opens through no-clobber initialization and exposes keyed authority', async () => {
         const database = freshDatabase();
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);

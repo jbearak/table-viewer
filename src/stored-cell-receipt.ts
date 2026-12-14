@@ -8,11 +8,11 @@
 import { cell_key, is_canonical_cell_key } from './cell-key';
 import { MAX_HISTORY_ACTION_CELLS, MAX_HISTORY_ACTION_ENCODED_BYTES } from './history-limits';
 import { is_plain_record } from './plain-record';
-import { own_stored_cell, stored_cell_bytes, type StoredCell, type StoredCellWrite } from './stored-cell';
+import { own_cell_image, stored_cell_bytes, type CellImage, type StoredCellWrite } from './stored-cell';
 import { sanitized_wire_worksheet_target, worksheet_target_matches, type WorksheetTarget } from './types';
 
 export interface WorksheetStoredCellWrites extends WorksheetTarget {
-    readonly cells: readonly StoredCellWrite[];
+    readonly cells: readonly StoredCellWrite<CellImage>[];
 }
 
 /**
@@ -31,7 +31,7 @@ export function stored_cell_receipt_fits(cells: number, bytes: number): boolean 
 }
 
 /** One write's cost against {@link MAX_STORED_CELL_RECEIPT_BYTES}. */
-export function stored_cell_write_bytes(write: StoredCellWrite): number {
+export function stored_cell_write_bytes(write: StoredCellWrite<CellImage>): number {
     return 32 + stored_cell_bytes(write.before) + stored_cell_bytes(write.after);
 }
 
@@ -43,9 +43,9 @@ function is_coordinate(value: unknown, limit: number): value is number {
     return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value < limit;
 }
 
-function own_side(value: unknown): StoredCell | null | undefined | false {
+function own_side(value: unknown): CellImage | null | undefined | false {
     if (value === undefined || value === null) return value;
-    return own_stored_cell(value) ?? false;
+    return own_cell_image(value) ?? false;
 }
 
 /**
@@ -65,7 +65,7 @@ export function own_saved_stored_cells(value: unknown): readonly WorksheetStored
         if (target === undefined || worksheet.sheetIndex === undefined || !Array.isArray(worksheet.cells)) {
             return undefined;
         }
-        const writes: StoredCellWrite[] = [];
+        const writes: StoredCellWrite<CellImage>[] = [];
         for (const write of worksheet.cells as unknown[]) {
             if (++cells > MAX_STORED_CELL_RECEIPT_CELLS) return undefined;
             if (!is_plain_record(write) || Object.keys(write).some((key) => !WRITE_KEYS.has(key))) return undefined;
@@ -75,7 +75,7 @@ export function own_saved_stored_cells(value: unknown): readonly WorksheetStored
             const before = own_side(write.before);
             const after = own_side(write.after);
             if (before === false || after === false) return undefined;
-            const owned: StoredCellWrite = Object.freeze({
+            const owned: StoredCellWrite<CellImage> = Object.freeze({
                 sourceRow: write.sourceRow,
                 sourceColumn: write.sourceColumn,
                 ...(before === undefined ? {} : { before }),
@@ -126,10 +126,10 @@ export function own_stored_cell_keys(value: unknown): ReadonlyMap<number, Readon
 export function stored_cell_writes_for(
     receipt: readonly WorksheetStoredCellWrites[] | undefined,
     target: WorksheetTarget,
-): ReadonlyMap<string, StoredCellWrite> | undefined {
+): ReadonlyMap<string, StoredCellWrite<CellImage>> | undefined {
     const worksheet = receipt?.find((candidate) => worksheet_target_matches(target, candidate));
     if (worksheet === undefined) return undefined;
-    const writes = new Map<string, StoredCellWrite>();
+    const writes = new Map<string, StoredCellWrite<CellImage>>();
     for (const write of worksheet.cells) writes.set(cell_key(write.sourceRow, write.sourceColumn), write);
     return writes;
 }

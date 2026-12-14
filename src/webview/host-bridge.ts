@@ -1,3 +1,4 @@
+import { pack_cell_bases } from '../cell-basis';
 import {
     copy_dirty_entry,
     type CsvDirtyEntry,
@@ -137,7 +138,7 @@ function pending_edit_payload(edits: SheetPendingEditCells | null): string {
             ? entry
             : copy_dirty_entry(entry);
     }
-    return JSON.stringify(canonical);
+    return JSON.stringify(pack_cell_bases(canonical));
 }
 
 function pending_changes_payload(changes: WorksheetPendingChanges): string {
@@ -149,7 +150,7 @@ function pending_changes_payload(changes: WorksheetPendingChanges): string {
         sheetIndex: changes.sheetIndex,
         ...(changes.sheetName !== undefined ? { sheetName: changes.sheetName } : {}),
         ...(changes.worksheetId !== undefined ? { worksheetId: changes.worksheetId } : {}),
-        cells,
+        ...pack_cell_bases(cells),
         // Array order is semantic. Never sort these for dedupe.
         formatTemplates: changes.formatTemplates,
         appendedRows: pending_rows(changes),
@@ -163,6 +164,18 @@ function pending_changes_payload(changes: WorksheetPendingChanges): string {
             ? {}
             : { structuralBasis: changes.structuralBasis }),
     });
+}
+
+/** Refresh compares these entries with the in-memory store in canonical field order. */
+function read_structural_payload(payload: string): WorksheetPendingChanges {
+    const { baseDigest, ...changes } = JSON.parse(payload) as WorksheetPendingChanges & { baseDigest?: string };
+    if (baseDigest === undefined) return changes;
+    const cells: Record<string, CsvDirtyEntry> = {};
+    for (const key in changes.cells) {
+        const entry = changes.cells[key]!;
+        cells[key] = entry.storedValue === undefined ? copy_dirty_entry(entry, { baseDigest }) : entry;
+    }
+    return { ...changes, cells };
 }
 
 /**
@@ -339,10 +352,12 @@ export const pending_edit_durability = {
             structural: false,
         });
         channel.unacknowledgedSequences.add(sequence);
+        const packed = edits && pack_cell_bases(edits);
         host_bridge.postMessage({
             type: 'pendingEditsChanged',
             editSessionId,
-            edits,
+            edits: packed?.cells ?? null,
+            ...(packed?.baseDigest ? { baseDigest: packed.baseDigest } : {}),
             sequence,
             sheetIndex,
             ...(sheetName !== undefined ? { sheetName } : {}),
@@ -509,16 +524,19 @@ export const pending_changes_durability = {
             ...(structural ? { sourceGeneration } : {}),
         });
         channel.unacknowledgedSequences.add(sequence);
+        const { cells, baseDigest } = pack_cell_bases(changes.cells);
         host_bridge.postMessage(structural ? {
             type: 'pendingChangesChanged',
             editSessionId,
-            changes,
+            changes: { ...changes, cells },
+            ...(baseDigest ? { baseDigest } : {}),
             sequence,
             sourceGeneration,
         } : {
             type: 'pendingEditsChanged',
             editSessionId,
-            edits: changes.cells,
+            edits: cells,
+            ...(baseDigest ? { baseDigest } : {}),
             sequence,
             sheetIndex: changes.sheetIndex,
             ...(changes.sheetName !== undefined ? { sheetName: changes.sheetName } : {}),
@@ -567,7 +585,7 @@ export const pending_changes_durability = {
         // `payload` was produced locally from a validated WorksheetPendingChanges
         // value. Parsing that private canonical snapshot gives refresh merging an
         // immutable publication base without retaining mutable caller objects.
-        return JSON.parse(publication.payload) as WorksheetPendingChanges;
+        return read_structural_payload(publication.payload);
     },
     /**
      * Structural publications for the sheet that a newer one superseded
@@ -583,7 +601,7 @@ export const pending_changes_durability = {
         const superseded = pending_edit_channels.get(editSessionId)?.supersededStructuralBySheet.get(
             worksheet_target_key({ sheetIndex, sheetName, worksheetId }),
         );
-        return (superseded ?? []).map((entry) => JSON.parse(entry.payload) as WorksheetPendingChanges);
+        return (superseded ?? []).map((entry) => read_structural_payload(entry.payload));
     },
     /**
      * Whether the session has as many unacknowledged structural publications

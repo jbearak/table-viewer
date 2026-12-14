@@ -20,6 +20,8 @@
  * `inserted_rows` (a source scan in `pending-changes.test.ts` enforces that).
  */
 
+import { is_file_digest } from './cell-basis';
+import { MAX_HISTORY_ACTION_CELLS, MAX_HISTORY_ACTION_ENCODED_BYTES } from './history-limits';
 import { is_plain_record } from './plain-record';
 import { is_cell_highlight_color, type CellHighlightColor } from './cell-highlight-colors';
 import { MAX_SHEET_COLUMNS, MAX_PENDING_ROW_INDEX } from './spreadsheet-safety';
@@ -1628,14 +1630,20 @@ function json_string_bytes(value: string, stop_after: number): number {
 export function assert_json_encoded_bound(
     value: unknown,
     maximum_bytes: number,
-): void {
+): number {
+    return json_measurer(maximum_bytes)(value);
+}
+
+function json_measurer(maximum_bytes: number) {
     const ancestors = new Set<object>();
     const string_byte_cache = new Map<string, number>();
     const measure_string = (entry: string): number => {
         const cached = string_byte_cache.get(entry);
         if (cached !== undefined) return cached;
         const measured = json_string_bytes(entry, maximum_bytes);
-        string_byte_cache.set(entry, measured);
+        // Maps with many version references have mostly distinct cell keys
+        // and hashes. Only cache the repeated vocabulary of the envelope.
+        if (string_byte_cache.size < 1024) string_byte_cache.set(entry, measured);
         return measured;
     };
     const measure = (entry: unknown, array_slot = false): number => {
@@ -1658,7 +1666,9 @@ export function assert_json_encoded_bound(
             }
         } else {
             let written = 0;
-            for (const [key, child] of Object.entries(entry)) {
+            for (const key in entry) {
+                if (!Object.hasOwn(entry, key)) continue;
+                const child = (entry as Record<string, unknown>)[key];
                 if (child === undefined) continue;
                 if (written > 0) bytes += 1;
                 bytes += measure_string(key) + 1 + measure(child);
@@ -1669,19 +1679,135 @@ export function assert_json_encoded_bound(
         ancestors.delete(entry);
         return bytes;
     };
-    if (measure(value) > maximum_bytes) {
-        pending_row_error('exceed the encoded-byte safety bound');
+    return (value: unknown): number => {
+        const bytes = measure(value);
+        if (bytes > maximum_bytes) pending_row_error('exceed the encoded-byte safety bound');
+        return bytes;
+    };
+}
+
+const MAX_RESTORE_ENTRY_BYTES = MAX_HISTORY_ACTION_ENCODED_BYTES / 2;
+
+/**
+ * A paste can repeat one clipboard cell many more times than Copy retained.
+ * Reserve space for existing entries first. Charge each new cell as a page
+ * of its own (one extra byte at most). The actual page walk below is exact.
+ */
+export function copy_entry_budget(
+    entries: ReadonlyMap<string, { readonly storedValue?: unknown }>,
+    capacity = MAX_RESTORE_ENTRY_BYTES,
+) {
+    let remaining = capacity;
+    let available = MAX_HISTORY_ACTION_CELLS;
+    const measure = json_measurer(MAX_PENDING_CHANGES_ENCODED_BYTES);
+    const cost = (key: string, entry: unknown) => {
+        try { return measure({ [key]: entry }); }
+        catch { return Infinity; }
+    };
+    for (const [key, entry] of entries) {
+        if (entry.storedValue === undefined) continue;
+        remaining -= cost(key, entry);
+        available--;
     }
+    return (key: string, before: { readonly storedValue?: unknown } | undefined, proposed: unknown): boolean => {
+        if (before?.storedValue !== undefined) {
+            remaining += cost(key, before);
+            available++;
+        }
+        const bytes = cost(key, proposed);
+        if (available < 1 || !Number.isFinite(bytes) || bytes > remaining) return false;
+        remaining -= bytes;
+        available--;
+        return true;
+    };
+}
+
+interface CellPages<T> {
+    remaining: Record<string, T>;
+    pages: Record<string, T>[];
+}
+
+/**
+ * Use the same walk for admission and serialization, including each page's
+ * braces and separators. The 8 MiB ordinary budget still includes layout.
+ * Only exact versions use the separate bounded pages.
+ */
+function measure_pending_cells<T>(
+    cells: Readonly<Record<string, T>>, limit: number, output?: CellPages<T>,
+): number {
+    const measure = json_measurer(MAX_PENDING_CHANGES_ENCODED_BYTES);
+    let regular = 2;
+    let shared_digest: string | undefined;
+    let repeated_bytes = 0;
+    let page = 0;
+    let versioned = 0;
+    let count = 0;
+    for (const key in cells) {
+        if (!Object.hasOwn(cells, key)) continue;
+        const entry = cells[key];
+        if (entry === undefined) continue;
+        const cost = json_string_bytes(key, MAX_PENDING_CHANGES_ENCODED_BYTES) + 1 + measure(entry);
+        const value: unknown = entry;
+        if (is_plain_record(value) && is_plain_record(value.storedValue)) {
+            const start = !page || page + cost + 1 > MAX_PENDING_CHANGES_ENCODED_BYTES;
+            const extra = cost + (start ? 2 : 1);
+            page = start ? extra : page + extra;
+            versioned += extra;
+            if (page > MAX_PENDING_CHANGES_ENCODED_BYTES || ++count > MAX_HISTORY_ACTION_CELLS
+                || versioned > MAX_RESTORE_ENTRY_BYTES) {
+                pending_row_error('exceed the versioned cell budget');
+            }
+            if (output) {
+                if (start) output.pages.push(Object.create(null));
+                output.pages[output.pages.length - 1]![key] = entry;
+            }
+        } else {
+            // pack_cell_bases writes one digest for a homogeneous map. A
+            // single different or missing basis puts all the earlier ones back.
+            const digest = is_plain_record(value) && is_file_digest(value.baseDigest)
+                && typeof value.value === 'string' ? value.baseDigest : undefined;
+            if (regular === 2) shared_digest = digest;
+            else if (digest !== undefined && digest === shared_digest) repeated_bytes += ',"baseDigest":""'.length + digest.length;
+            else {
+                shared_digest = undefined;
+                repeated_bytes = 0;
+            }
+            regular += cost + (regular > 2 ? 1 : 0);
+            if (regular - repeated_bytes > limit) pending_row_error('exceed the encoded-byte safety bound');
+            if (output) output.remaining[key] = entry;
+        }
+    }
+    if (regular - repeated_bytes > limit) pending_row_error('exceed the encoded-byte safety bound');
+    return regular - repeated_bytes;
+}
+
+export function split_restore_cells<T>(cells: Readonly<Record<string, T>>): CellPages<T> {
+    const output: CellPages<T> = { remaining: Object.create(null), pages: [] };
+    measure_pending_cells(cells, MAX_PENDING_CHANGES_ENCODED_BYTES, output);
+    return output;
+}
+
+export function pending_cells_ordinary_bytes(cells: Record<string, unknown>, limit: number): number {
+    return measure_pending_cells(cells, limit);
+}
+
+function assert_worksheet_bound(value: unknown, limit: number): void {
+    if (!is_plain_record(value) || !is_plain_record(value.cells)) {
+        assert_json_encoded_bound(value, limit);
+        return;
+    }
+    const overhead = assert_json_encoded_bound({ ...value, cells: {} }, limit) - 2;
+    pending_cells_ordinary_bytes(value.cells, limit - overhead);
 }
 
 /** Full durable-leaf cap, including the host's reserved conflict diagnostic. */
 export function assert_pending_changes_encoded_bound(value: unknown): void {
-    assert_json_encoded_bound(value, MAX_PENDING_CHANGES_ENCODED_BYTES);
+    assert_worksheet_bound(value, MAX_PENDING_CHANGES_ENCODED_BYTES);
 }
 
 /** Renderer/non-conflict cap. The remaining bytes belong to one host conflict. */
 export function assert_pending_user_changes_encoded_bound(value: unknown): void {
-    assert_json_encoded_bound(value, MAX_PENDING_USER_CHANGES_ENCODED_BYTES);
+    assert_worksheet_bound(value, MAX_PENDING_USER_CHANGES_ENCODED_BYTES);
 }
 
 /**

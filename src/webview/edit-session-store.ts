@@ -313,7 +313,7 @@ export interface EditSessionStore {
     observe_file_bases(
         session_id: string | undefined,
         bases: ReadonlyMap<string, CsvObservedFileBase>,
-        options?: { readonly read_by_host?: true },
+        options?: { readonly read_by_host?: true; readonly digest?: string },
     ): void;
     /**
      * The person pressed Save after a conflict showed the file side of cells
@@ -327,13 +327,6 @@ export interface EditSessionStore {
      * acknowledged and stays for their next Save. Omitted: now.
      */
     acknowledge_reported_kinds(session_id: string | undefined, pressed_at?: number): void;
-    /**
-     * Drop every entry's restore (`CsvDirtyEntry.storedValue`), keeping its
-     * text: for a Save whose restores its durable copy can't hold
-     * (`save_restores_exceed_durable_bound`), which then writes the typed
-     * text, as a Save without receipts does.
-     */
-    drop_restores(session_id: string | undefined): void;
     /** Capture true bases for base_pending entries whose page became resident.
      *  Notifies only when something changed. */
     resolve_pending_bases(session_id: string | undefined, get_cell_base: GetCellBase): void;
@@ -586,7 +579,7 @@ export function create_edit_session_store(
     // See `in_unknown_kind_mode`.
     let unknown_kind_mode = false;
     // Entries whose host read a Save conflict reported (`acknowledge_reported_kinds`).
-    const reported = new Map<string, { readonly entry: DirtyEntry; readonly shown: number }>();
+    const reported = new Map<string, { readonly entry: DirtyEntry; readonly shown: number; readonly digest?: string }>();
     // A report holds only while its cell holds that very entry: once the
     // entry is replaced or removed, it could never be acknowledged, so it
     // goes rather than keep the entry alive.
@@ -1018,6 +1011,11 @@ export function create_edit_session_store(
                 // over whatever the file stores.
                 const restore = adopted.storedValue;
                 const restore_refused = options?.read_by_host === true && restore?.over !== undefined;
+                const revision_changed = options?.read_by_host === true && options.digest !== undefined
+                    && entry.baseDigest !== undefined && entry.baseDigest !== options.digest;
+                if (revision_changed) {
+                    adopted = preserve_entry_order(key, copy_dirty_entry(adopted, { fileKindUnknown: true }));
+                }
                 if (restore_refused) {
                     adopted = preserve_entry_order(key, copy_dirty_entry(adopted, {
                         storedValue: { value: restore.value, cell: restore.cell },
@@ -1027,7 +1025,7 @@ export function create_edit_session_store(
                 next.set(key, adopted);
                 if (
                     options?.read_by_host === true
-                    && (observed.kind !== undefined || restore_refused)
+                    && (observed.kind !== undefined || restore_refused || revision_changed)
                     && adopted.fileKindUnknown === true
                 ) {
                     reported_now.set(key, adopted);
@@ -1041,7 +1039,7 @@ export function create_edit_session_store(
                 // its notice hands it.
                 const shown = ++reported_kind_clock;
                 for (const [key, adopted] of reported_now) {
-                    reported.set(key, { entry: state.entries.get(key) ?? adopted, shown });
+                    reported.set(key, { entry: state.entries.get(key) ?? adopted, shown, digest: options?.digest });
                 }
             };
             // The pending value did not move, so formula inputs are unchanged.
@@ -1058,17 +1056,10 @@ export function create_edit_session_store(
                 const entry = state.entries.get(key);
                 if (entry !== report.entry || entry.fileKindUnknown !== true) continue;
                 next ??= new Map(state.entries);
-                next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { fileKindUnknown: undefined })));
-            }
-            if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
-        },
-        drop_restores: (session_id) => {
-            if (!owns(session_id)) return;
-            let next: Map<string, DirtyEntry> | undefined;
-            for (const [key, entry] of state.entries) {
-                if (entry.storedValue === undefined) continue;
-                next ??= new Map(state.entries);
-                next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { storedValue: undefined })));
+                next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, {
+                    fileKindUnknown: undefined,
+                    ...(report.digest === undefined ? {} : { baseDigest: report.digest }),
+                })));
             }
             if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
         },

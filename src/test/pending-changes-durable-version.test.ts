@@ -42,7 +42,11 @@ vi.mock('../types', async (import_original) => {
         }
         return actual.decode_stored_per_file_state(value);
     };
-    return { ...actual, decode_stored_per_file_state: previous_release_decode };
+    return {
+        ...actual,
+        decode_stored_per_file_state: previous_release_decode,
+        parse_stored_per_file_state: (json: string) => previous_release_decode(JSON.parse(json)),
+    };
 });
 
 let temp_directory: string;

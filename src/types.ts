@@ -8,7 +8,7 @@ import type {
     PackedPendingFormulaCells,
 } from './data-source/interface';
 import type { CompareRowStatus } from './diff-compare/compare-source';
-import type { XlsxCellFormatFields, XlsxNumberFormat } from './spreadsheet-format';
+import type { XlsxCellFormatFields } from './spreadsheet-format';
 import type {
     SnapshotDisposition,
     WorkbookSnapshot,
@@ -24,17 +24,23 @@ import {
     type RichCellFields,
     type RichText,
 } from './cell-content';
+import { MAX_HISTORY_ACTION_CELLS, MAX_HISTORY_ACTION_ENCODED_BYTES } from './history-limits';
+import { expand_cell_bases, is_file_digest, pack_cell_bases } from './cell-basis';
+export { is_file_digest } from './cell-basis';
 import { sha256_hex } from './sha256';
 import { text_units } from './data-source/row-text-weight';
 import {
     has_pending_structural_changes,
     assert_pending_changes_encoded_bound,
     assert_pending_user_changes_encoded_bound,
+    split_restore_cells,
     assert_json_encoded_bound,
-    MAX_PENDING_USER_CHANGES_ENCODED_BYTES,
+    MAX_PENDING_CHANGES_ENCODED_BYTES,
     is_valid_hyperlink,
     MAX_PENDING_APPENDED_ROWS,
     own_pending_structural_changes,
+    pending_structure_error,
+    pending_changes_show_delimited,
     own_pending_formula_reference_bases,
     own_formula_anchors,
     own_pending_row_cells,
@@ -65,6 +71,8 @@ export { worksheet_identity_key } from './worksheet-identity';
 import type { FormulaAnchors } from './formula-anchors';
 import type { ColumnIdentity } from './worksheet-layout';
 import { is_plain_record } from './plain-record';
+import { sanitized_moved_cell_format, moved_cell_formats_equal, type MovedCellFormat } from './moved-cell-format';
+export { sanitized_moved_cell_format, type MovedCellFormat } from './moved-cell-format';
 import { own_stored_cell_restore, stored_cell_restores_equal, stored_cells_match, type StoredCellRestore } from './stored-cell';
 import type { WorksheetStoredCellKeys, WorksheetStoredCellWrites } from './stored-cell-receipt';
 import { is_canonical_cell_key } from './cell-key';
@@ -844,6 +852,8 @@ export interface PerFileState {
      * sheet, and an absent name is treated as "matches whatever is there".
      */
     pendingEdits?: (WorksheetPendingEdits | undefined)[];
+    /** Host-only version records referenced by a pending XLSX draft. */
+    cellVersionPages?: readonly string[];
     /**
      * A structural save's durable rekey intent, between storing it and applying
      * it after the write. In memory it sits here; on disk it is stored only
@@ -1381,6 +1391,8 @@ function rebase_pending_edit_orders(
  *
  * These are accepted, and all but the in-memory array are objects on disk:
  *
+ *  - `{version: 3, sheets: [...], versions, rekeyIntent?}` — the same
+ *    transaction, with separately bounded cell and version pages.
  *  - `{version: 2, sheets: [...], rekeyIntent?}` — what this version writes
  *    whenever any slot carries a layout field or an inserted row, or a rekey
  *    intent is stored. See {@link stringify_stored_per_file_state}.
@@ -1404,6 +1416,7 @@ function decode_pending_edits(
     value: unknown,
 ): {
     readonly slots: (WorksheetPendingEdits | undefined)[] | undefined;
+    readonly pages?: readonly string[];
     readonly rekeyIntent?: StructuralRekeyIntent;
 } {
     if (is_plain_record(value) && Object.hasOwn(value, 'sheets')) {
@@ -1414,24 +1427,39 @@ function decode_pending_edits(
                 ? keys.length === 1
                 : value.version === 1
                     ? keys.length === 2
-                    : value.version === 2
-                        && keys.every((key) => key === 'version' || key === 'sheets' || key === 'rekeyIntent')
+                    : (value.version === 2 || (value.version === 3 && Array.isArray(value.versions)))
+                        && keys.every((key) => key === 'version' || key === 'sheets' || key === 'rekeyIntent'
+                            || (value.version === 3 && key === 'versions'))
         );
         if (!valid_envelope) invalid_leaf('pendingEdits');
         const rekeyIntent = value.rekeyIntent === undefined
             ? undefined
             : own_structural_rekey_intent(value.rekeyIntent);
         return {
-            slots: decode_pending_edit_slots(value.sheets, versioned),
+            slots: decode_pending_edit_slots(value.sheets, versioned, value.version === 3),
+            ...(value.version === 3 ? { pages: own_version_pages(value.versions) } : {}),
             ...(rekeyIntent === undefined ? {} : { rekeyIntent }),
         };
     }
     return { slots: decode_pending_edit_slots(value) };
 }
 
+function own_version_pages(value: unknown): string[] {
+    if (!Array.isArray(value)) invalid_leaf('cellVersionPages');
+    let total = 0;
+    for (const page of value) {
+        if (typeof page !== 'string' || page.length > MAX_PENDING_CHANGES_ENCODED_BYTES) invalid_leaf('cellVersionPages');
+        const bytes = new TextEncoder().encode(page).byteLength;
+        total += bytes;
+        if (bytes > MAX_PENDING_CHANGES_ENCODED_BYTES || total > MAX_HISTORY_ACTION_ENCODED_BYTES) invalid_leaf('cellVersionPages');
+    }
+    return value;
+}
+
 function decode_pending_edit_slots(
     value: unknown,
     enforce_complete_bound = false,
+    versioned_cells = false,
 ): (WorksheetPendingEdits | undefined)[] | undefined {
     if (is_plain_record(value)) {
         if (Object.hasOwn(value, 'sheets')) invalid_leaf('pendingEdits');
@@ -1453,12 +1481,20 @@ function decode_pending_edit_slots(
         if (slot.worksheetId !== undefined && typeof slot.worksheetId !== 'string') {
             invalid_leaf('pendingEdits');
         }
-        const cells = validate_edit_cells(slot.cells);
+        if (!versioned_cells && slot.baseDigest !== undefined) invalid_leaf('pendingEdits');
+        const cells = validate_edit_cells(expand_cell_bases(slot.cells, slot.baseDigest));
+        delete slot.baseDigest;
+        // Bound the ordinary cells and structural fields together, before
+        // adding the separately budgeted pages. Do not walk a large Undo
+        // three times to measure the same values.
+        const pages = slot.cellPages;
+        delete slot.cellPages;
+        if (pages !== undefined && (!versioned_cells || !Array.isArray(pages)
+            || Object.values(cells).some(entry => typeof entry !== 'string' && entry.storedValue))) {
+            invalid_leaf('pendingEdits');
+        }
         // A slot without a sheet name was migrated from the CSV flat map.
         const structural = own_pending_structural_changes(slot, { delimited: slot.sheetName === undefined });
-        if (Object.keys(cells).length === 0 && !has_pending_structural_changes(structural)) {
-            return undefined;
-        }
         const decoded = {
             ...(slot.sheetName !== undefined ? { sheetName: slot.sheetName } : {}),
             ...(slot.worksheetId !== undefined ? { worksheetId: slot.worksheetId } : {}),
@@ -1503,6 +1539,26 @@ function decode_pending_edit_slots(
             || slot.pendingColumns !== undefined
             || slot.structuralBasis !== undefined
         ) assert_pending_changes_encoded_bound(decoded);
+        if (Array.isArray(pages)) {
+            let bytes = 0;
+            let count = 0;
+            for (const page of pages) {
+                bytes += assert_json_encoded_bound(page, MAX_PENDING_CHANGES_ENCODED_BYTES);
+                if (bytes > MAX_HISTORY_ACTION_ENCODED_BYTES / 2) invalid_leaf('pendingEdits');
+                const validated = validate_edit_cells(page);
+                for (const key in validated) {
+                    const entry = validated[key]!;
+                    if (++count > MAX_HISTORY_ACTION_CELLS || Object.hasOwn(cells, key)
+                        || typeof entry === 'string' || !entry.storedValue) invalid_leaf('pendingEdits');
+                    cells[key] = entry;
+                }
+            }
+            // Keep cross-field validation on the complete map.
+            if (pending_structure_error(structural, cells)
+                || ((slot.sheetName === undefined || pending_changes_show_delimited(structural))
+                    && pending_cells_carry_formula_anchors(cells))) invalid_leaf('pendingEdits');
+        }
+        if (Object.keys(cells).length === 0 && !has_pending_structural_changes(structural)) return undefined;
         // Bringing identities stored before they carried the sheet name up to
         // date lengthens them. A draft whose migration would cross the bound
         // is kept as stored instead, with its bare sheetId, so it parks: kept
@@ -1541,8 +1597,16 @@ export function pending_edits_require_version_2(
 }
 
 /** The `pendingEdits` envelope version `stringify_stored_per_file_state` writes for `state`. */
-export function stored_pending_edits_version(state: StoredPerFileState): 1 | 2 {
+export function stored_pending_edits_version(state: StoredPerFileState): 1 | 2 | 3 {
     const current = state as PerFileState;
+    if (current.pendingEdits?.some((slot) => {
+        if (!slot) return false;
+        for (const key in slot.cells) {
+            const entry = slot.cells[key]!;
+            if (typeof entry !== 'string' && (entry.storedValue !== undefined || entry.baseDigest !== undefined)) return true;
+        }
+        return false;
+    })) return 3;
     return current.structuralRekeyIntent !== undefined
         || pending_edits_require_version_2(current.pendingEdits)
         ? 2
@@ -1562,17 +1626,17 @@ export function stored_pending_edits_version(state: StoredPerFileState): 1 | 2 {
  * failing to open, with no migration able to reach it. One wrapper key is the
  * whole cost of not breaking them.
  *
- * The envelope is `{version: 2, sheets, rekeyIntent?}` exactly when
- * `stored_pending_edits_version` says so: when a slot carries layout state, or
- * a structural save's rekey intent is stored. A release that predates layouts
+ * Layout changes and structural Save intents require at least version 2.
+ * Cell versions and pinned file digests require version 3. It puts restores
+ * in bounded pages within the same transaction as their backing directory.
+ * The SQLite reader fence protects older clients while v3 data exists. A release that predates layouts
  * rebuilds each slot from the fields it knows, so it would silently drop a
  * layout and keep the rows it understands at the wrong coordinates; it rejects
  * any version but 1 instead, so its repository reports the entry malformed and
  * leaves it alone. The rekey intent rides inside the envelope, not as a
  * top-level leaf, for the same reason: an older build preserves unknown
  * top-level leaves verbatim, but would still drop a top-level intent's
- * meaning. Version 1 stays the default so ordinary editing remains readable by
- * the previous release.
+ * meaning. Other drafts continue to use version 1.
  *
  * Use this rather than `JSON.stringify` anywhere the result is durable. In-memory
  * comparisons may use either, as long as both sides use the same one.
@@ -1580,6 +1644,7 @@ export function stored_pending_edits_version(state: StoredPerFileState): 1 | 2 {
 export function stringify_stored_per_file_state(state: StoredPerFileState): string {
     const {
         pendingEdits: pending,
+        cellVersionPages: pages,
         structuralRekeyIntent: rekey_intent,
         ...rest
     } = state as PerFileState;
@@ -1601,20 +1666,36 @@ export function stringify_stored_per_file_state(state: StoredPerFileState): stri
     const version = stored_pending_edits_version({ pendingEdits: sheets, structuralRekeyIntent: rekey_intent });
     return JSON.stringify({
         ...rest,
-        pendingEdits: version === 1
-            ? { version: 1, sheets }
-            : {
-                version: 2,
-                sheets,
-                ...(rekey_intent === undefined ? {} : { rekeyIntent: rekey_intent }),
-            },
+        pendingEdits: {
+            version,
+            sheets: version !== 3 ? sheets : sheets.map((slot) => {
+                if (!slot) return slot;
+                const { remaining, pages: cellPages } = split_restore_cells(slot.cells);
+                return {
+                    ...slot, ...pack_cell_bases(remaining),
+                    ...(cellPages.length ? { cellPages } : {}),
+                };
+            }),
+            ...(version === 3 ? { versions: pages ?? [] } : {}),
+            ...(rekey_intent === undefined ? {} : { rekeyIntent: rekey_intent }),
+        },
     });
 }
 
 /** Validate known leaves while preserving unknown top-level leaves verbatim. */
 export function decode_stored_per_file_state(value: unknown): StoredPerFileState {
     if (!is_plain_record(value)) throw new TypeError('Persisted file state must be an object.');
-    const state = structuredClone(value);
+    return decode_owned_file_state(structuredClone(value));
+}
+
+/** JSON.parse already owns an isolated copy. Avoid cloning every cell again. */
+export function parse_stored_per_file_state(json: string): StoredPerFileState {
+    const value: unknown = JSON.parse(json);
+    if (!is_plain_record(value)) throw new TypeError('Persisted file state must be an object.');
+    return decode_owned_file_state(value);
+}
+
+function decode_owned_file_state(state: Record<string, unknown>): StoredPerFileState {
     if (state.columnWidths !== undefined) {
         validate_number_record_collection(state.columnWidths, 'columnWidths');
         if (Array.isArray(state.columnWidths)) {
@@ -1676,9 +1757,14 @@ export function decode_stored_per_file_state(value: unknown): StoredPerFileState
         : own_structural_rekey_intent(state.structuralRekeyIntent);
     delete state.structuralRekeyIntent;
     let enveloped_intent: StructuralRekeyIntent | undefined;
+    if (state.cellVersionPages !== undefined) own_version_pages(state.cellVersionPages);
     if (state.pendingEdits !== undefined) {
         const decoded = decode_pending_edits(state.pendingEdits);
         enveloped_intent = decoded.rekeyIntent;
+        if (decoded.pages !== undefined) {
+            if (state.cellVersionPages !== undefined) invalid_leaf('cellVersionPages');
+            if (decoded.pages.length) state.cellVersionPages = decoded.pages;
+        }
         state.pendingEdits = decoded.slots;
         if (state.pendingEdits === undefined) delete state.pendingEdits;
     }
@@ -2211,6 +2297,8 @@ export interface CsvDirtyEntry {
      * program changed as unchanged. Absent means unknown: text alone decides.
      */
     readonly baseKind?: StoredCellKind;
+    /** Verified XLSX revision the gesture observed, independent of later publications. */
+    readonly baseDigest?: string;
     /**
      * How the file stores this cell can no longer be trusted: a kind was
      * known for it, then rows may have moved under it (another panel's Save,
@@ -2623,46 +2711,6 @@ function is_valid_move_provenance(
         );
 }
 
-/** The presentation a cut moves with its value (see `CsvDirtyEntry.movedFrom.format`). */
-export interface MovedCellFormat {
-    readonly numberFormat?: XlsxNumberFormat;
-    readonly bold?: true;
-    readonly italic?: true;
-    readonly underline?: true;
-    readonly strikethrough?: true;
-}
-
-const MOVED_FORMAT_FLAGS = ['bold', 'italic', 'underline', 'strikethrough'] as const;
-/** Excel's own limit on a number format code is 255 characters. */
-const MAX_MOVED_NUMBER_FORMAT_LENGTH = 1024;
-
-/** A move's `format`, validated and owned, or undefined. */
-export function sanitized_moved_cell_format(value: unknown): MovedCellFormat | undefined {
-    if (!is_plain_record(value)) return undefined;
-    const out: { -readonly [K in keyof MovedCellFormat]: MovedCellFormat[K] } = {};
-    for (const [key, field] of Object.entries(value)) {
-        if (key === 'numberFormat') {
-            if (!is_plain_record(field) || typeof field.code !== 'string'
-                || field.code.length > MAX_MOVED_NUMBER_FORMAT_LENGTH
-                || (field.date1904 !== undefined && field.date1904 !== true)
-                || Object.keys(field).some((name) => name !== 'code' && name !== 'date1904')) return undefined;
-            out.numberFormat = field.date1904 === true ? { code: field.code, date1904: true } : { code: field.code };
-        } else if ((MOVED_FORMAT_FLAGS as readonly string[]).includes(key) && field === true) {
-            out[key as typeof MOVED_FORMAT_FLAGS[number]] = true;
-        } else {
-            return undefined;
-        }
-    }
-    return out;
-}
-
-function moved_cell_formats_equal(left: MovedCellFormat | undefined, right: MovedCellFormat | undefined): boolean {
-    if (left === undefined || right === undefined) return left === right;
-    return left.numberFormat?.code === right.numberFormat?.code
-        && left.numberFormat?.date1904 === right.numberFormat?.date1904
-        && MOVED_FORMAT_FLAGS.every((flag) => left[flag] === right[flag]);
-}
-
 /** A move's `content` cell, validated, or undefined. */
 export function sanitized_move_content(
     value: unknown,
@@ -2711,6 +2759,8 @@ export type CsvDirtyMap = Readonly<Record<string, CsvDirtyEntry>>;
 export interface DirtyEntryOptions {
     readonly baseFormula?: true;
     readonly baseKind?: StoredCellKind;
+    /** Verified XLSX revision the gesture observed, independent of later publications. */
+    readonly baseDigest?: string;
     readonly fileKindUnknown?: true;
     readonly valueKind?: 't';
     readonly storedValue?: StoredCellRestore;
@@ -2747,6 +2797,7 @@ export function make_dirty_entry(
         ...(baseRuns !== undefined ? { baseRuns } : {}),
         ...(options.baseFormula === true ? { baseFormula: true as const } : {}),
         ...(options.baseKind !== undefined ? { baseKind: options.baseKind } : {}),
+        ...(options.baseDigest !== undefined ? { baseDigest: options.baseDigest } : {}),
         ...(options.fileKindUnknown === true ? { fileKindUnknown: true as const } : {}),
         ...(options.valueKind === 't' ? { valueKind: 't' as const } : {}),
         ...(options.storedValue !== undefined && options.storedValue.value === value
@@ -2798,6 +2849,7 @@ export function copy_dirty_entry(
             observedBase: merged.observedBase,
             baseFormula: merged.baseFormula,
             baseKind: merged.baseKind,
+            baseDigest: merged.baseDigest,
             fileKindUnknown: merged.fileKindUnknown,
             valueKind: merged.valueKind,
             storedValue: same_value || Object.prototype.hasOwnProperty.call(overrides, 'storedValue')
@@ -3007,6 +3059,7 @@ export function sanitized_dirty_entry(entry: {
     readonly baseRuns?: unknown;
     readonly baseFormula?: unknown;
     readonly baseKind?: unknown;
+    readonly baseDigest?: unknown;
     readonly fileKindUnknown?: unknown;
     readonly valueKind?: unknown;
     readonly storedValue?: unknown;
@@ -3113,6 +3166,7 @@ export function sanitized_dirty_entry(entry: {
             baseFormula: entry.baseFormula === true && entry.baseRuns === undefined
                 && is_xlsx_formula_text(entry.base) ? true : undefined,
             baseKind: is_stored_cell_kind(entry.baseKind) ? entry.baseKind : undefined,
+            baseDigest: is_file_digest(entry.baseDigest) ? entry.baseDigest : undefined,
             fileKindUnknown: entry.fileKindUnknown === true ? true : undefined,
             valueKind: entry.valueKind === 't' ? 't' : undefined,
             storedValue: entry.storedValue === undefined ? undefined : own_stored_cell_restore(entry.storedValue),
@@ -3141,6 +3195,7 @@ export function sanitized_wire_dirty_entry(entry: unknown): CsvDirtyEntry | unde
         || typeof entry.value !== 'string'
         || typeof entry.base !== 'string'
     ) return undefined;
+    if (entry.baseDigest !== undefined && !is_file_digest(entry.baseDigest)) return undefined;
     if (entry.movedFrom !== undefined && !is_valid_move_provenance(entry.movedFrom)) return undefined;
     if (entry.valueEditOrder !== undefined && !is_valid_value_edit_order(entry.valueEditOrder)) {
         return undefined;
@@ -3150,13 +3205,14 @@ export function sanitized_wire_dirty_entry(entry: unknown): CsvDirtyEntry | unde
         return undefined;
     }
     if (!formula_anchor_fields_valid(entry)) return undefined;
-    return sanitized_dirty_entry(entry as {
+    const owned = sanitized_dirty_entry(entry as {
         readonly value: string;
         readonly base: string;
         readonly valueRuns?: unknown;
         readonly baseRuns?: unknown;
         readonly baseFormula?: unknown;
         readonly baseKind?: unknown;
+        readonly baseDigest?: unknown;
         readonly storedValue?: unknown;
         readonly link?: unknown;
         readonly baseLink?: unknown;
@@ -3169,6 +3225,9 @@ export function sanitized_wire_dirty_entry(entry: unknown): CsvDirtyEntry | unde
         readonly formulaReferenceBases?: unknown;
         readonly formulaAnchors?: unknown;
     });
+    // A bad reference cannot be sanitized into a different kind of write.
+    if (entry.storedValue !== undefined && owned.storedValue?.value !== entry.value) return undefined;
+    return owned;
 }
 
 /** Formula Anchors, when present, are valid for the entry's value. */
@@ -3205,6 +3264,7 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
         value.baseFormula !== true || value.baseRuns !== undefined || !is_xlsx_formula_text(value.base)
     )) return false;
     if (value.baseKind !== undefined && !is_stored_cell_kind(value.baseKind)) return false;
+    if (value.baseDigest !== undefined && !is_file_digest(value.baseDigest)) return false;
     if (value.fileKindUnknown !== undefined && value.fileKindUnknown !== true) return false;
     if (value.valueKind !== undefined && value.valueKind !== 't') return false;
     if (value.storedValue !== undefined) {
@@ -3304,6 +3364,7 @@ export function dirty_entries_equal(
         && optional_runs_equal(left.valueRuns, right.valueRuns)
         && left.baseFormula === right.baseFormula
         && left.baseKind === right.baseKind
+        && left.baseDigest === right.baseDigest
         && left.fileKindUnknown === right.fileKindUnknown
         && left.valueKind === right.valueKind
         && stored_cell_restores_equal(left.storedValue, right.storedValue)
@@ -3400,61 +3461,6 @@ export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     }
     if (entry.writeValue === true) return true;
     return changed_from_original;
-}
-
-/** Room `save_restores_exceed_durable_bound` leaves for the empty structural fields the host adds. */
-const DURABLE_SLOT_FIELDS_HEADROOM_BYTES = 1024;
-
-/**
- * Whether the restores (`CsvDirtyEntry.storedValue`) in a Save's worksheets
- * take any worksheet's durable copy of the Save past its encoded-byte bound,
- * where the same Save as typed text fits. The renderer then drops them before
- * it sends the Save (`EditSessionStore.drop_restores`), so the Save writes the
- * typed text, as without receipts, rather than failing where that one
- * succeeds. The durable slot also keeps the worksheet's other pending state:
- * the host's reserved conflict bytes stand in for it.
- */
-export function save_restores_exceed_durable_bound(
-    worksheets: readonly {
-        readonly target?: WorksheetTarget;
-        readonly dirtyEdits: Readonly<Record<string, CsvDirtyEntry>>;
-        readonly structuralChanges?: unknown;
-    }[],
-): boolean {
-    // Measured as the host measures the worksheet's pending state, its target
-    // fields included, less room for the structural fields it fills in empty
-    // (`formatTemplates`, `appendedRows`, `tailRemovals`, `conflicts`, about
-    // 100 bytes), so no Save keeps restores the host's bound then refuses.
-    const fits = (
-        worksheet: (typeof worksheets)[number],
-        dirty_edits: Readonly<Record<string, CsvDirtyEntry>>,
-        headroom: number,
-    ): boolean => {
-        try {
-            assert_json_encoded_bound({
-                ...(worksheet.target ?? {}),
-                cells: dirty_edits,
-                ...(worksheet.structuralChanges !== null && typeof worksheet.structuralChanges === 'object'
-                    ? worksheet.structuralChanges
-                    : {}),
-            }, MAX_PENDING_USER_CHANGES_ENCODED_BYTES - headroom);
-            return true;
-        } catch {
-            return false;
-        }
-    };
-    let exceeds = false;
-    for (const worksheet of worksheets) {
-        const entries = Object.entries(worksheet.dirtyEdits);
-        if (!entries.some(([, entry]) => entry.storedValue !== undefined)) continue;
-        if (fits(worksheet, worksheet.dirtyEdits, DURABLE_SLOT_FIELDS_HEADROOM_BYTES)) continue;
-        // Too large even as text, by the host's own bound less nothing: left
-        // to fail as it would.
-        const typed = Object.fromEntries(entries.map(([key, entry]) =>
-            [key, entry.storedValue === undefined ? entry : copy_dirty_entry(entry, { storedValue: undefined })]));
-        if (fits(worksheet, typed, 0)) exceeds = true;
-    }
-    return exceeds;
 }
 
 /** The save payload includes ordered writes even when the text is unchanged.
@@ -3617,6 +3623,8 @@ export function is_wire_csv_save_rejection(
 
 /** One worksheet-local payload inside an atomic workbook save. */
 export interface CsvSaveWorksheetOperation extends WorksheetTarget {
+    /** Wire-only shorthand for a uniform sheet. Expanded at both endpoints. */
+    readonly baseDigest?: string;
     readonly edits: Readonly<Record<string, string>>;
     readonly dirtyEdits: CsvDirtyMap;
     /** Present on the new protocol; absent is the legacy cell-only operation. */
@@ -4008,6 +4016,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'baseRuns',
     'baseFormula',
     'baseKind',
+    'baseDigest',
     'fileKindUnknown',
     'valueKind',
     'storedValue',
@@ -4250,6 +4259,7 @@ export interface TransformSettledProjection {
 
 /** Messages from extension host to webview. */
 export type HostMessage =
+    | { type: 'cellVersionsCaptured'; requestId: string; cells: Readonly<Record<string, import('./stored-cell').CellVersion>> }
     | { type: 'fontChanged'; fontFamily: string | null; fontSize: number | null }
     /**
      * A message for the toolbar's polite live region, such as "Removed the
@@ -4334,6 +4344,8 @@ export type HostMessage =
          * (`stored-cell-receipt.ts`), for Undo across the Save to put back.
          */
         storedCells?: readonly WorksheetStoredCellWrites[];
+        /** The verified output on success, or the input a rejected cell observation describes. */
+        xlsxDigest?: string;
     }
     // `sheetIndex` mirrors the request's: optional, defaulting to the only sheet
     // a single-sheet source has. Every host answer echoes back the sheet it was
@@ -4572,13 +4584,14 @@ export type HostMessage =
 
 /** Messages from webview to extension host */
 export type WebviewMessage =
+    | { type: 'captureCellVersions'; requestId: string; sourceGeneration: number; sheetIndex: number; keys: readonly string[] }
     /**
      * `structuralLayout` declares that this renderer understands Worksheet
      * Layouts. The host grants an edit session on a file whose durable Pending
      * Changes are version 2 only to a renderer that declares it, so an older
      * webview that outlived an update cannot overwrite layout state.
      */
-    | { type: 'ready'; structuralLayout?: typeof WEBVIEW_STRUCTURAL_LAYOUT_VERSION }
+    | { type: 'ready'; structuralLayout?: typeof WEBVIEW_STRUCTURAL_LAYOUT_VERSION; cellVersions?: true }
     /**
      * Abandon a comparison that is still aligning its rows. The window has
      * nothing to show yet — alignment is what makes the diff correct, not an
@@ -4657,7 +4670,7 @@ export type WebviewMessage =
      * `storedCellKeys`: the written cells the renderer's history refers to,
      * the only ones the Save's receipt need report (`stored-cell-receipt.ts`).
      */
-    | { type: 'saveCsv'; operation: CsvSaveOperationRequest; storedCellKeys?: readonly WorksheetStoredCellKeys[] }
+    | { type: 'saveCsv'; operation: CsvSaveOperationRequest; liveCellVersions?: readonly string[]; storedCellKeys?: readonly WorksheetStoredCellKeys[] }
     // `sheetIndex`/`sheetName` say which worksheet's slot this complete map is
     // for. A workbook-scoped session (#154) can hold edits on several sheets, so
     // the host can no longer infer the slot from the session — the post has to
@@ -4666,8 +4679,8 @@ export type WebviewMessage =
     // no sheet names to reorder (the CSV shape). The host validates the pair and
     // resolves the *name* at write time, so a post queued across an external
     // reorder still lands in the worksheet the user actually edited.
-    | { type: 'pendingEditsChanged'; edits: Record<string, CsvDirtyEntry> | null; editSessionId: string; sequence: number; sheetIndex?: number; sheetName?: string; worksheetId?: string }
-    | { type: 'pendingChangesChanged'; changes: WorksheetPendingChanges; editSessionId: string; sequence: number; sourceGeneration: number }
+    | { type: 'pendingEditsChanged'; baseDigest?: string; edits: Record<string, CsvDirtyEntry> | null; editSessionId: string; sequence: number; sheetIndex?: number; sheetName?: string; worksheetId?: string }
+    | { type: 'pendingChangesChanged'; baseDigest?: string; changes: WorksheetPendingChanges; editSessionId: string; sequence: number; sourceGeneration: number }
     /** Renderer close/reload barrier response; zero means no map was produced. */
     | { type: 'pendingEditsFlush'; requestId: string; editSessionId?: string; highestProducedSequence: number }
     | { type: 'pendingChangesFlush'; requestId: string; editSessionId?: string; highestProducedSequence: number }

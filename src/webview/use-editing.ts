@@ -43,7 +43,7 @@ import type { HistoryChange } from './history-stack-model';
 import type { HistoryStore } from './history-store';
 import type { AnchorFormulaResult, FormulaAnchors } from '../formula-anchors';
 import { unanchored_formula_text } from '../formula-anchor-layout';
-import type { PendingFormulaReferenceBasis } from '../pending-changes';
+import { copy_entry_budget, type PendingFormulaReferenceBasis } from '../pending-changes';
 import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
 import {
     cell_edit_base,
@@ -58,7 +58,7 @@ import {
     type EqualsIntent,
     type ParsedCellEdit,
 } from '../cell-edit-model';
-import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
+import { xlsx_edit_writes_formula, xlsx_number_read_back } from '../xlsx-cell-value';
 import type { RowIdentity } from '../pending-changes';
 import {
     commit_staged_transaction,
@@ -109,6 +109,7 @@ export interface EditingCell {
 export interface UseEditingOptions {
     /** How this sheet's cells are edited. Defaults to 'plain'. */
     readonly syntax?: EditSyntax;
+    readonly xlsx_digest?: string;
     /**
      * The full loaded cell by source coordinates, for markdown mode only:
      * edit text and file-side bases derive from the cell's effective rich
@@ -192,6 +193,8 @@ export interface CellValueEdit {
      * keeps a string (`valueKind`) when it is a cut.
      */
     readonly literal?: true | 'string';
+    readonly copied?: import('./copied-cell-versions').CopiedCellVersion;
+    readonly copiedAsValue?: true;
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
     readonly openedValue?: string;
@@ -226,6 +229,7 @@ export type EditGestureResult = 'committed' | 'noop' | 'refused';
  * see {@link use_editing}'s `read_persisted_cell`.
  */
 interface PersistedCellRead {
+    readonly kind?: StoredCellKind;
     readonly base: ParsedCellEdit;
     /**
      * `base`'s runs only restate the cell's own font: the cell holds no rich
@@ -235,6 +239,22 @@ interface PersistedCellRead {
     readonly cell_font_base?: true;
     /** `undefined` when the cell's page is not resident. */
     readonly history: PersistedCellHistoryState | undefined;
+}
+
+/**
+ * The kind the source exposed when the gesture began. Never guess from
+ * text (a product code can look numeric) or a synthetic hyperlink label.
+ */
+function loaded_kind(cell: EditableSourceCell | null | undefined): StoredCellKind | undefined {
+    if (cell == null || cell.formula !== undefined || cell.hyperlink !== undefined || cell.raw === '') return undefined;
+    switch (cell.rawType) {
+        case 'number': return 'n';
+        case 'boolean': return 'b';
+        case 'error': return 'e';
+        case 'string': return 't';
+        case 'date': return 'xlsxIsoDate' in cell && cell.xlsxIsoDate ? 'i' : 'n';
+    }
+    return undefined;
 }
 
 /** One cell's new whole-cell hyperlink, or `null` to clear it. */
@@ -402,7 +422,7 @@ export function cut_move_origin(
     get_cell: ((row: number, col: number) => EditableSourceCell | null | undefined) | undefined,
     syntax: EditSyntax,
     removals: ReadonlyMap<string, number> = cut_formatting_removals(entries),
-): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit; format?: MovedCellFormat } | undefined {
+): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit; format?: MovedCellFormat; copied?: CellValueEdit['copied'] } | undefined {
     if (moved.row_identity !== undefined && moved.row_identity.kind !== 'source') return undefined;
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
     const loaded = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
@@ -419,6 +439,14 @@ export function cut_move_origin(
         // A pending value moves as the grid holds it, runs included; it is a
         // stored value only while an earlier cut's record says so.
         const content = source.movedFrom?.content ?? null;
+        const image = source.storedValue?.cell;
+        if (image && 'version' in image && !image.fixed && image.kind !== 'f') {
+            const parsed = { text: source.value, ...(source.valueRuns === undefined ? {} : { rich: source.valueRuns }) };
+            return {
+                parsed, content: null, format: image.format ?? {},
+                copied: { parsed, image, ...(image.kind === 't' ? { literal: 'string' as const } : {}) },
+            };
+        }
         // A blank pending value moves nothing but its formatting.
         if (content === null && source.value === '' && source.valueRuns === undefined) {
             return format === undefined ? undefined : { content: null, format };
@@ -535,7 +563,7 @@ function plan_value_write(
     // Semantic comparison: retyping a bold cell's own `**markup**`, however
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    if (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text)) {
+    if (!edit.copied && !edit.copiedAsValue && (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text))) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
@@ -612,9 +640,11 @@ function plan_value_write(
             link_dimension?.link, link_dimension?.baseLink,
             {
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
-                // A cut of a string stays the text it was, not the number or
-                // date it reads as, as Save writes it. Any other write drops it.
-                valueKind: edit.literal === 'string' && edit.movedFrom !== undefined && parsed.text !== '' ? 't' : undefined,
+                // A literal numeric-looking string stays text even if Save
+                // has to fall back to the projected value.
+                valueKind: (edit.copied?.literal === 'string'
+                    || (edit.literal === 'string' && (edit.movedFrom !== undefined || edit.copiedAsValue))) && parsed.text !== '' ? 't' : undefined,
+                storedValue: edit.copied?.image === undefined ? undefined : { value: parsed.text, cell: edit.copied.image },
                 baseFormula: original.formula,
                 // The base is the entry's own, so is how the file stored it:
                 // without it Save compares text alone, and another program's
@@ -733,6 +763,7 @@ export function use_editing(
     options?: UseEditingOptions,
 ) {
     const syntax: EditSyntax = options?.syntax ?? 'plain';
+    const xlsx_digest = options?.xlsx_digest;
     const get_cell = options?.get_cell;
     const gestures_admitted = options?.gestures_admitted;
     const own_store_ref = useRef<EditSessionStore | null>(null);
@@ -810,6 +841,7 @@ export function use_editing(
             const resident = raw !== undefined && (get_cell === undefined || cell !== undefined);
             return {
                 base,
+                kind: cell != null && (cell.formula ?? cell.raw ?? '') === text ? loaded_kind(cell) : undefined,
                 ...(cell != null && base.rich !== undefined && cell.richText === undefined && cell.formula === undefined
                     ? { cell_font_base: true as const }
                     : {}),
@@ -887,7 +919,7 @@ export function use_editing(
      * entry, because the entry cannot express the difference.
      */
     const run_edit_gesture = useCallback(
-        <T extends { readonly source_row: number; readonly source_col: number }>(
+        <T extends Pick<CellValueEdit, 'source_row' | 'source_col' | 'copied' | 'copiedAsValue'>>(
             edits: readonly T[],
             label: string,
             additional_history_changes: readonly HistoryChange[],
@@ -898,6 +930,7 @@ export function use_editing(
                 persisted: PersistedCellRead,
             ) => PlannedOverlayWrite | undefined,
             additional_mutations: readonly StagedMutation[] = [],
+            copied_as_values?: (count: number) => void,
         ): EditGestureResult => {
             if (edits.length === 0) return 'noop';
             if (gestures_admitted !== undefined && !gestures_admitted()) return 'refused';
@@ -909,6 +942,8 @@ export function use_editing(
             // state the batch began in. Both the entry and the overlay it means,
             // because a planner needs the intent as much as the fields.
             const working = new Map<string, PlannedOverlayWrite>();
+            let reserve_copy: ReturnType<typeof copy_entry_budget> | undefined;
+            let fallback_count = 0;
 
             for (const edit of edits) {
                 const { source_row, source_col } = edit;
@@ -925,6 +960,7 @@ export function use_editing(
                         : cell_edit_base(materialized, syntax);
                     persisted = {
                         base,
+                        kind: syntax === 'markdown' ? loaded_kind(materialized) : undefined,
                         history: {
                             value: history_value(base.text, base.rich, base.formula),
                             hyperlink: materialized?.hyperlink ?? null,
@@ -966,11 +1002,48 @@ export function use_editing(
                     planned = with_known_file_kind(
                         planned,
                         removed === undefined
-                            ? active_store.known_file_side(key)
+                            ? active_store.known_file_side(key) ?? (
+                                xlsx_digest === undefined && persisted.kind !== undefined && dirty_entry_value_dimension_present(planned.entry)
+                                    ? { value: persisted.base.text, kind: persisted.kind }
+                                    : undefined
+                            )
                             : removed.base_pending === true ? undefined : dirty_entry_observed_base(removed),
                     );
                 }
 
+                // Pin the file side here, when the cell first becomes dirty.
+                // A later refresh can publish the same intent under a different
+                // source generation. Recommitting it must keep the original.
+                const digest = before_entry?.baseDigest ?? xlsx_digest;
+                if (digest !== undefined && planned.entry && !planned.entry.base_pending
+                    && planned.entry.storedValue?.over === undefined) {
+                    const entry = { ...planned.entry, baseDigest: digest };
+                    planned = {
+                        entry,
+                        overlay: overlay_state_from_dirty_entry(
+                            entry,
+                            planned.overlay.kind === 'present' && planned.overlay.value.kind === 'untouched'
+                                ? 'link-only' : 'in-overlay',
+                        ),
+                    };
+                }
+                let value_only = edit.copiedAsValue || (edit.copied && !edit.copied.image && !edit.copied.typed);
+                if (edit.copied?.image && planned.entry?.storedValue) {
+                    reserve_copy ??= copy_entry_budget(active_store.snapshot());
+                    value_only = !reserve_copy(key, before_entry, planned.entry);
+                }
+                if (value_only) {
+                    fallback_count++;
+                    // Whether capture or paste ran out of space, a number's
+                    // font must not turn it into rich text. Keep literal strings.
+                    const value = planned.entry;
+                    const numeric = value?.valueRuns && value.valueKind !== 't' && xlsx_number_read_back(value.value) !== undefined;
+                    if (value && (value.storedValue || numeric)) {
+                        const { storedValue: _image, valueRuns, ...rest } = value;
+                        const entry = { ...rest, ...(!numeric && valueRuns ? { valueRuns } : {}), writeValue: true as const };
+                        planned = { entry, overlay: overlay_state_from_dirty_entry(entry, 'in-overlay') };
+                    }
+                }
                 writes.push({ key, entry: planned.entry });
                 working.set(key, planned);
 
@@ -1014,9 +1087,10 @@ export function use_editing(
             // decision an oversized gesture stays applied with history cleared
             // behind it rather than being rejected.
             commit_staged_transaction(mutations);
+            if (fallback_count) copied_as_values?.(fallback_count);
             return 'committed';
         },
-        [active_store, capture, gestures_admitted, read_persisted_cell, session_id, syntax],
+        [active_store, capture, gestures_admitted, read_persisted_cell, session_id, syntax, xlsx_digest],
     );
 
     /**
@@ -1060,6 +1134,7 @@ export function use_editing(
             label = 'Edit cell',
             additional_history_changes: readonly HistoryChange[] = [],
             additional_mutations: readonly StagedMutation[] = [],
+            copied_as_values?: (count: number) => void,
         ): EditGestureResult => {
             const pending_entries = active_store.snapshot();
             let gesture_order = edits.find((edit) => edit.editOrder !== undefined)?.editOrder;
@@ -1168,6 +1243,7 @@ export function use_editing(
                     );
                 },
                 additional_mutations,
+                copied_as_values,
             );
         },
         [

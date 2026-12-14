@@ -301,6 +301,8 @@ export interface NormalizedPerFileState extends Omit<PerFileState, 'rowHeights'>
 }
 
 export interface WorkbookSnapshot {
+    /** The XLSX revision that supplied the grid's rows. */
+    readonly xlsxDigest?: string;
     readonly identity: WorkbookSnapshotIdentity;
     readonly generation: number;
     readonly sourceGeneration: number;
@@ -522,6 +524,8 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
                 projectionRevision: authority.projectionRevision,
             },
         },
+        ...(input.capabilities.editSyntax === 'markdown' && authority.physicalDigest
+            ? { xlsxDigest: authority.physicalDigest } : {}),
         generation: input.core.generation,
         sourceGeneration: input.core.sourceGeneration,
         presentation: input.presentation,
@@ -634,6 +638,8 @@ export function normalize_complete_per_file_state(
     // already owned it.
     const rekey_intent = (stored as PerFileState).structuralRekeyIntent;
     if (rekey_intent !== undefined) normalized.structuralRekeyIntent = rekey_intent;
+    const versions = (stored as PerFileState).cellVersionPages;
+    if (versions !== undefined) normalized.cellVersionPages = versions;
     return normalized;
 }
 
@@ -645,7 +651,7 @@ export function complete_normalized_per_file_state(
     // Dropped, not completed — see `NormalizedPerFileState`. Destructured away rather than
     // simply left out of the literal, because the spread below would otherwise carry the
     // normalizer's copy straight through.
-    const { rowHeights: _drop_row_heights, ...normalized } =
+    const { rowHeights: _drop_row_heights, cellVersionPages: _host_versions, ...normalized } =
         normalize_complete_per_file_state(stored, sheets);
     return {
         ...normalized,

@@ -36,7 +36,7 @@ import { is_plain_record } from '../plain-record';
 import { cell_edits_equal, type EditSyntax } from '../cell-edit-model';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import { parse_cell_key } from '../cell-key';
-import type { StoredCellWrite } from '../stored-cell';
+import { is_cell_version, type CellImage, type StoredCellWrite } from '../stored-cell';
 import { history_value } from './history-cell-state-model';
 import type { SavedHistoryCell } from './history-stack-model';
 
@@ -470,7 +470,8 @@ export function saved_history_cells(
     retained: SheetPendingEditCells | undefined,
     syntax: EditSyntax = 'plain',
     /** The Save's receipt of the cells it wrote in this worksheet, by cell key (`stored-cell-receipt.ts`). */
-    stored?: ReadonlyMap<string, StoredCellWrite>,
+    stored?: ReadonlyMap<string, StoredCellWrite<CellImage>>,
+    savedDigest?: string,
 ): SavedHistoryCell[] {
     if (!is_plain_record(worksheet.dirtyEdits)) return [];
     const cells: SavedHistoryCell[] = [];
@@ -481,19 +482,24 @@ export function saved_history_cells(
         const wrote_value = Object.prototype.hasOwnProperty.call(worksheet.edits, key);
         if (!wrote_value && owned.link === undefined) continue;
         const formula = syntax === 'markdown' && xlsx_edit_writes_formula(owned.value, owned.valueRuns?.runs);
-        // A link-only write can rewrite the stored cell too (a link's display
-        // text on an empty cell): a restore expecting the cell from before it
-        // follows it, though nothing restores to what it left.
         const write = stored?.get(key);
+        // Clearing the link can move its display label into a new <c>.
+        // That implicit write has two real sides, even with no text edit.
+        const promoted = !wrote_value && owned.link === null
+            && is_cell_version(write?.before) && write.before.kind === 'x'
+            && is_cell_version(write.after) && write.after.kind === 't';
         cells.push({
             worksheet: target,
             ...coordinates,
             // The content the Save left, with the stored cell it left when the
             // receipt says (`HistoryValue.stored`).
-            ...(wrote_value ? {
-                value: write?.after
-                    ? { ...history_value(owned.value, owned.valueRuns, formula ? true : undefined), stored: write.after }
-                    : history_value(owned.value, owned.valueRuns, formula ? true : undefined),
+            ...(wrote_value || promoted ? {
+                ...(promoted ? { promoted: true as const } : {}),
+                value: {
+                    ...history_value(owned.value, owned.valueRuns, formula && !promoted ? true : undefined),
+                    ...(write?.after ? { stored: write.after } : savedDigest ? { baseDigest: savedDigest } : {}),
+                },
+                ...(owned.storedValue === undefined ? {} : { written: owned.storedValue.cell }),
             } : {}),
             // What the file stored before, which showed as the text the Save
             // validated against, and what the Save left there.
@@ -502,7 +508,7 @@ export function saved_history_cells(
                 : {}),
             // An XLSX Save with no receipt for this worksheet: what it left is
             // unknown. (A CSV Save has none, and nothing restores a stored cell.)
-            ...(wrote_value && stored === undefined && syntax === 'markdown' ? { receiptOmitted: true as const } : {}),
+            ...(wrote_value && write === undefined && syntax === 'markdown' ? { receiptOmitted: true as const } : {}),
             ...(owned.link === undefined
                 ? {}
                 : { hyperlink: { value: owned.link, base: owned.baseLink ?? null } }),

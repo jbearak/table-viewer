@@ -1,3 +1,5 @@
+import { keeps_stored_text } from '../stored-cell';
+import { save_message_bases } from '../cell-basis';
 import { cell_key, parse_cell_key } from '../cell-key';
 import React, {
     useCallback,
@@ -232,10 +234,12 @@ import {
     parse_committed_edit,
     parse_cell_edit,
     type EditSyntax,
+    type ParsedCellEdit,
     type EqualsIntent,
 } from '../cell-edit-model';
 import { cell_date_serial, format_xlsx_edit_preview, type XlsxNumberFormat } from '../spreadsheet-format';
 import { MAX_SHEET_ROWS } from '../spreadsheet-safety';
+import type { CopiedCellVersions } from './copied-cell-versions';
 import { recordTextCopy, type TextCopyRow } from './glide-data-grid/data-editor/copy-paste';
 import { joinSelectionRanges } from './glide-data-grid/data-editor/data-editor-fns';
 import {
@@ -305,6 +309,7 @@ function live_edit_changed(live: LiveEdit): boolean {
 
 interface PendingColumnTextEdit {
     readonly pendingColumnId: string;
+    readonly parsed?: ParsedCellEdit;
     readonly rowKey: string;
     readonly text: string;
     readonly literal?: true | 'string';
@@ -517,7 +522,9 @@ function moved_presentation_cell(
     const moved = dirty?.movedFrom?.format !== undefined && dirty.movedFrom.rowIdentity?.kind !== 'pending'
         ? dirty.movedFrom
         : undefined;
-    const format = (moved_away ?? -1) > (moved?.order ?? -1) ? PLAIN_MOVED_FORMAT : moved?.format;
+    const restored = dirty?.storedValue?.cell;
+    const format = restored && 'version' in restored ? restored.format ?? PLAIN_MOVED_FORMAT
+        : (moved_away ?? -1) > (moved?.order ?? -1) ? PLAIN_MOVED_FORMAT : moved?.format;
     if (format === undefined) return cell;
     const base = cell ?? BLANK_XLSX_CELL;
     let by_cell = moved_presentation_cache.get(format);
@@ -572,7 +579,7 @@ function cached_dirty_presentation(
             was_boolean: cell.rawType === 'boolean',
             was_iso_date: cell.xlsxIsoDate,
             // A copy or cut of a string shows as the text Save keeps.
-            force_text: requires_rich || dirty.valueKind === 't',
+            force_text: requires_rich || keeps_stored_text(dirty),
             current_date_serial: cell_date_serial(cell),
         })
         : undefined;
@@ -1848,6 +1855,8 @@ export interface GridShellProps {
     generation: number;
     /** Source revision the pending structural overlay was derived from. */
     source_generation: number;
+    copied_versions?: CopiedCellVersions;
+    xlsx_digest?: string;
     /**
      * Effective displayed row count (may be filtered).
      *
@@ -2257,6 +2266,8 @@ export function GridShell({
     formula_anchor_references,
     generation,
     source_generation,
+    copied_versions,
+    xlsx_digest,
     row_count: source_row_count = sheet_meta.rowCount,
     show_formatting,
     auto_fit_active = false,
@@ -2721,7 +2732,8 @@ export function GridShell({
                 // A number reads back in its own form (`1e3` as `1000`), and
                 // Formatting off shows the raw value. Styled text that needs
                 // its runs is written as text and keeps its spelling.
-                const raw = xlsx_editing && !dirty_requires_rich_text(dirty, original)
+                const literal = keeps_stored_text(dirty) || dirty_requires_rich_text(dirty, original);
+                const raw = xlsx_editing && !literal
                     ? xlsx_number_read_back(dirty.value) ?? dirty.value
                     : dirty.value;
                 return {
@@ -2730,7 +2742,7 @@ export function GridShell({
                     formatted: overlay?.dirty_display ?? dirty.value,
                     richText: overlay?.dirty_rich,
                     numericRaw: undefined,
-                    rawType: undefined,
+                    rawType: literal ? 'string' : undefined,
                     comparisonKey: undefined,
                     filterKey: undefined,
                     rawByteLength: undefined,
@@ -3446,10 +3458,6 @@ export function GridShell({
     const saved_edits_ref = useRef<Record<string, string>>(
         restored_worksheet ? { ...restored_worksheet.edits } : {},
     );
-    // The same save's entries: the runs it writes are part of that persisted side.
-    const saved_dirty_ref = useRef<Readonly<Record<string, CsvDirtyEntry>>>(
-        restored_worksheet ? { ...restored_worksheet.dirtyEdits } : {},
-    );
     const save_operation_ref = useRef<CsvSaveOperation | undefined>(
         restored_save_operation,
     );
@@ -3600,6 +3608,7 @@ export function GridShell({
         commit_hyperlinks,
     } = use_editing(get_cell_raw, generation, edit_session_id, store, {
         syntax: edit_syntax,
+        xlsx_digest,
         capture: history_capture,
         gestures_admitted,
         formula_edit_text: (source_row, source_column, text, after_order) => {
@@ -3620,38 +3629,14 @@ export function GridShell({
                 formula_display(text, undefined, formula_workbook, sheet_index).text,
         }),
         next_value_edit_order: issue_value_edit_order,
-        // Same identity discipline as get_cell_raw: rebinds with `version` so
-        // freshly-loaded pages refresh markdown edit text and bases.
+        // Until Save settles, neither the old page nor the proposed edit
+        // is a new persisted cell. In particular, observing the proposed
+        // value in the old page's font creates a fictitious external change.
         get_cell: useCallback(
-            (source_row: number, col: number) => {
-                const cell = get_cell_for_source_ref.current(source_row, col);
-                // Until the reload, an in-flight save's value is the persisted
-                // side (see get_cell_raw), and its runs are part of that side.
-                // The loaded page still holds the cell as it was before the
-                // save, so without them a reload observed before the save's
-                // success records unformatted text the save never wrote.
-                const key = `${source_row}:${col}`;
-                const saved = saved_edits_ref.current[key];
-                if (cell == null || saved === undefined) return cell;
-                const runs = saved_dirty_ref.current[key]?.valueRuns;
-                // A saved formula is persisted as its source, whatever font
-                // the cell has; anything else is the saved text and its runs.
-                const formula = edit_syntax === 'markdown' && xlsx_edit_writes_formula(
-                    saved,
-                    runs && runs.runs.length > 0 ? runs.runs : undefined,
-                );
-                return {
-                    ...cell,
-                    raw: saved,
-                    richText: formula ? undefined : runs,
-                    formula: formula ? saved : undefined,
-                    // The link stays as loaded. The observation reads a link
-                    // only for an entry with a pending link change, and until
-                    // the reload the loaded link is that entry's own base link,
-                    // so no link change is observed in the meantime.
-                };
-            },
-            [version, edit_syntax],
+            (row: number, col: number) => saved_edits_ref.current[cell_key(row, col)] === undefined
+                ? get_cell_for_source_ref.current(row, col)
+                : undefined,
+            [version],
         ),
     });
     // Paste can acquire an edit session and replace the idle empty map
@@ -3985,9 +3970,9 @@ export function GridShell({
             edit_session_id,
             new Map(Object.entries(host_observed_bases)),
             // A Save conflict's: the host read these sides from the file.
-            { read_by_host: true },
+            { read_by_host: true, digest: xlsx_digest },
         );
-    }, [edit_session_id, host_observed_bases, store]);
+    }, [edit_session_id, host_observed_bases, store, xlsx_digest]);
     // The paint callback deliberately stays stable across edits. It reads the
     // current recursive invalidation set through this mirror, while the repaint
     // effect below damages only formulas entering or leaving the set.
@@ -4626,7 +4611,6 @@ export function GridShell({
         }
         save_operation_ref.current = save_operation;
         saved_edits_ref.current = worksheet ? { ...worksheet.edits } : {};
-        saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
         save_in_flight_ref.current = true;
         set_save_in_flight(true);
     }, [edit_session_id, save_operation, worksheet_payload]);
@@ -4643,7 +4627,6 @@ export function GridShell({
             const worksheet = worksheet_payload(operation);
             save_operation_ref.current = operation;
             saved_edits_ref.current = worksheet ? { ...worksheet.edits } : {};
-            saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
             if (worksheet) replace_dirty(worksheet.dirtyEdits);
             save_in_flight_ref.current = true;
             set_save_in_flight(true);
@@ -4676,7 +4659,6 @@ export function GridShell({
         // subscribers observe that recovery.
         save_operation_ref.current = undefined;
         saved_edits_ref.current = {};
-        saved_dirty_ref.current = {};
         save_in_flight_ref.current = false;
         set_save_in_flight(false);
         replace_dirty(restore);
@@ -4696,11 +4678,11 @@ export function GridShell({
 
     useEffect(() => {
         const handler = (event: MessageEvent) => {
-            const msg = event.data;
+            const msg = save_message_bases(event.data, 'expand');
             if (
                 msg?.type !== 'saveOperationStarted'
                 && msg?.type !== 'saveResult'
-                && msg?.type !== 'editSessionRevoked'
+                && !(msg?.type === 'editSessionRevoked' && msg.reason === 'saved')
             ) return;
             apply_save_lifecycle(msg.lifecycle as CsvSaveLifecycle);
         };
@@ -8518,7 +8500,7 @@ export function GridShell({
         const gesture_order = issue_value_edit_order();
         const planned: PendingColumnCellEdit[] = [];
         for (const edit of edits) {
-            const parsed = parse_committed_edit(edit.text, edit_syntax, edit.literal, edit.equalsIntent);
+            const parsed = edit.parsed ?? parse_committed_edit(edit.text, edit_syntax, edit.literal, edit.equalsIntent);
             const existing = before.pendingColumns
                 ?.find((column) => column.id === edit.pendingColumnId)?.cells[edit.rowKey];
             const formula_fields = commit_formula_fields(
@@ -8767,7 +8749,6 @@ export function GridShell({
         };
         save_operation_ref.current = operation;
         saved_edits_ref.current = worksheet ? { ...worksheet.edits } : {};
-        saved_dirty_ref.current = worksheet ? { ...worksheet.dirtyEdits } : {};
         save_in_flight_ref.current = true;
         set_save_in_flight(true);
         set_live_uncommitted(false);
@@ -10595,6 +10576,24 @@ export function GridShell({
             const literal_paste = (copied_from: EditListItem['copiedFrom']): true | 'string' | undefined => (
                 edit_syntax === 'markdown' ? copied_from?.literal : undefined
             );
+            // Pending rows and columns cannot hold a stored-cell reference.
+            // Keep the captured value instead of its rounded clipboard text.
+            // A number's font must not turn it into a rich string on Save.
+            let value_copies = 0;
+            const pending_copy = (origin: EditListItem['copiedFrom']): ParsedCellEdit | undefined => {
+                if (source !== 'paste' || !origin) return undefined;
+                const copy = origin.version;
+                if (origin.valueOnly || (copy && !copy.typed)) value_copies++;
+                return copy && !copy.typed && !copy.literal ? { text: copy.parsed.text } : copy?.parsed;
+            };
+            const report_value_copies = () => {
+                if (value_copies) host_bridge.postMessage({
+                    type: 'showWarning',
+                    message: value_copies === 1
+                        ? '1 cell was pasted as a value. Its original type or formatting could not be copied.'
+                        : value_copies.toLocaleString() + ' cells were pasted as values. Their original types or formatting could not be copied.',
+                });
+            };
             const column_edits: PendingColumnTextEdit[] = [];
             const rest: EditListItem[] = [];
             for (const item of items) {
@@ -10618,6 +10617,7 @@ export function GridShell({
                     pendingColumnId: target.pendingColumnId,
                     rowKey: target.rowKey,
                     text: item_text(item.value),
+                    parsed: pending_copy(item.copiedFrom),
                     equalsIntent: source === 'edit' ? equals_at(item.location) : undefined,
                     ...(literal_paste(item.copiedFrom) === undefined ? {} : { literal: literal_paste(item.copiedFrom) }),
                 });
@@ -10625,10 +10625,12 @@ export function GridShell({
             // A paste that admitted rows below the sheet records them in the
             // same action, so it takes the combined path below.
             if (column_edits.length > 0 && rest.length === 0 && paste_history_for(source) === null) {
-                return commit_pending_column_cells(
+                if (!commit_pending_column_cells(
                     column_edits,
                     edit_history_label(source, column_edits.length),
-                ) ? true : 'refused';
+                )) return 'refused';
+                report_value_copies();
+                return true;
             }
             items = rest;
 
@@ -10814,6 +10816,7 @@ export function GridShell({
                     const link = move_gesture ? cut_link(movedFromRowIdentity, moved_source) : existing?.link;
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
                     const parsed = origin?.parsed
+                        ?? (move_gesture ? undefined : pending_copy(copiedFrom))
                         ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom),
                             source === 'edit' ? equals_at(location) : undefined);
                     const formula_fields = commit_formula_fields(
@@ -10919,9 +10922,11 @@ export function GridShell({
                 // not consult the cell's editability, so refuse it here too.
                 if (is_removed_source_row_ref.current(source_row)) continue;
                 const text = item_text(value);
+                const copied = source === 'paste' && !move_gesture ? copiedFrom?.version : undefined;
                 if (
                     source === 'paste'
                     && movedFrom === undefined
+                    && (copied === undefined || copied.cleanGeneration === source_generation)
                     && copiedFrom?.cell?.rowIdentity.kind === 'source'
                     && copiedFrom.cell.rowIdentity.sourceRow === source_row
                     && copiedFrom.cell.sourceColumn === source_column
@@ -10935,8 +10940,10 @@ export function GridShell({
                 edits.push({
                     source_row,
                     source_col: source_column,
-                    value: text,
+                    value: copied?.parsed.text ?? text,
                     ...(literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
+                    ...(copied === undefined ? {} : { parsed: copied.parsed, copied }),
+                    ...(copiedFrom?.valueOnly ? { copiedAsValue: true } : {}),
                     equalsIntent: source === 'edit' ? equals_at(location) : undefined,
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }
@@ -10983,6 +10990,7 @@ export function GridShell({
                                 ...(origin?.format === undefined ? {} : { format: origin.format }),
                             },
                             ...(origin?.parsed === undefined ? {} : { parsed: origin.parsed }),
+                            ...(origin?.copied === undefined ? {} : { copied: origin.copied }),
                         };
                     })()),
                 });
@@ -11205,6 +11213,7 @@ export function GridShell({
                     formula_conflict_staging === undefined
                         ? []
                         : [formula_conflict_staging.mutation],
+                    count => { value_copies += count; },
                 )
                 : 'noop' as const;
             const source_committed = source_result === 'committed';
@@ -11290,6 +11299,7 @@ export function GridShell({
                 }
             }
             if (damaged.length > 0) grid_ref.current?.updateCells(damaged);
+            report_value_copies();
             // Claim the batch, so Glide does not also replay it one cell at a
             // time through `onCellEdited`.
             return true;
@@ -11315,6 +11325,7 @@ export function GridShell({
             paste_history_for,
             refuse_waiting_paste_rows,
             pasted_copy_of_cell,
+            source_generation,
             pending_projection,
             pending_store,
             planned_auto_grow_height,
@@ -12535,6 +12546,48 @@ export function GridShell({
         columns, copy_virtual_column, display_column_for_source, effective_column_names,
         sheet_meta.columnNames, sheet_meta.columnNamesShortened,
     ]);
+    // Native and menu copy use the same canonical worksheet coordinates as
+    // verifiedCopyOrigin. No version is inferred from what the TSV displays.
+    const capture_copy = useCallback((
+        rows: Iterable<TextCopyRow>,
+        columns: readonly number[],
+    ) => {
+        if (!copied_versions || edit_syntax !== 'markdown' || saved_cells_active() || read_live_edit()) return;
+        function* coordinates(): IterableIterator<readonly [number, number]> {
+            for (const row of rows) {
+                if (row.rowIdentity?.kind !== 'source') continue;
+                const covered = merge_index.row_lookup(row.displayRow);
+                for (const column of columns) {
+                    if (column >= sheet_meta.columnCount) continue;
+                    const display = display_column_for_source(column);
+                    if (display !== undefined && covered(display)) continue;
+                    yield [row.rowIdentity.sourceRow, column];
+                }
+            }
+        }
+        return copied_versions.capture(
+            source_generation, sheet_index, coordinates(), store.snapshot(), get_cell_for_source_ref.current,
+        );
+    }, [copied_versions, edit_syntax, saved_cells_active, read_live_edit, merge_index, sheet_meta.columnCount,
+        display_column_for_source, source_generation, sheet_index, store]);
+
+    const capture_native_copy = useCallback((event: {
+        readonly rows: readonly { readonly start: number; readonly end: number }[];
+        readonly columns: readonly number[];
+    }) => {
+        function* rows(): IterableIterator<TextCopyRow> {
+            for (const { start, end } of event.rows) {
+                for (let row = start; row <= end; row++) {
+                    const projected = pending_projection.row_at(row);
+                    if (projected !== undefined && projected.kind !== 'source') continue;
+                    const sourceRow = projected?.identity?.sourceRow ?? get_source_row(projected?.sourceDisplayRow ?? row);
+                    if (sourceRow !== undefined) yield { displayRow: row, rowIdentity: { kind: 'source', sourceRow } };
+                }
+            }
+        }
+        return capture_copy(rows(), event.columns.flatMap((column) => source_column_for_display(column) ?? []));
+    }, [capture_copy, pending_projection, get_source_row, source_column_for_display]);
+
     const copy_source_selection = useCallback((
         selection: Parameters<typeof format_selection_tsv>[0],
         include_header = false,
@@ -12784,10 +12837,12 @@ export function GridShell({
                 ...(column < sheet_meta.columnCount ? { sourceColumn: column } : {}),
             })),
             Uint8Array.from(literal),
+            capture_copy(copied_rows, selection.source_columns),
         );
         void safe_write_to_clipboard(text, html);
     }, [
         clipboard_source,
+        capture_copy,
         copy_header,
         copy_virtual_column,
         display_column_for_source,
@@ -15286,6 +15341,7 @@ export function GridShell({
                 maxCopyRows={native_copy_row_limit}
                 onCopyRowsLimited={on_copy_rows_limited}
                 onCopyRows={on_copy_rows}
+                captureCopyVersions={capture_native_copy}
                 onMultipleSelectionsRefused={on_multiple_selections_refused}
                 onBeforeCut={restore_saved}
                 gridSelection={grid_selection}

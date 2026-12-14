@@ -539,6 +539,9 @@ export type EditListItem = {
 
 /** What a verified internal copy says about a pasted value. */
 export type PasteOrigin = {
+    /** Only present for this window's verified in-app copy. */
+    readonly version?: import("../../../copied-cell-versions").CopiedCellVersion;
+    readonly valueOnly?: true;
     /** The copied text is a literal value (see `clipboardData.literal`). */
     readonly literal?: LiteralKind;
     /** The cell it was copied from, when that is on the destination's worksheet. */

@@ -23,6 +23,7 @@ import {
     MAX_PENDING_CHANGES_ENCODED_BYTES,
     MAX_PENDING_COLUMNS,
     MAX_PENDING_USER_CHANGES_ENCODED_BYTES,
+    pending_cells_ordinary_bytes,
     own_pending_structural_changes,
     pending_rows,
     pending_structure_error,
@@ -328,11 +329,18 @@ export function create_pending_row_store(
             (total, [key, value]) => total + json_property_bytes(key, value),
             0,
         );
-        const cells_bytes = json_bytes('cells') + 1 + cells_encoded_bytes;
-        return object_bytes(
-            worksheet_bytes + cells_bytes + measure.propertyBytes,
+        const with_cells = (bytes: number) => object_bytes(
+            worksheet_bytes + json_bytes('cells') + 1 + bytes + measure.propertyBytes,
             worksheet_properties.length + 1 + measure.propertyCount,
         );
+        const all = with_cells(cells_encoded_bytes);
+        if (all <= MAX_PENDING_USER_CHANGES_ENCODED_BYTES) return all;
+        // The host accounts for restores in separately bounded pages.
+        try {
+            return with_cells(pending_cells_ordinary_bytes(cells, MAX_PENDING_CHANGES_ENCODED_BYTES));
+        } catch {
+            return Infinity;
+        }
     };
     const measure_with_row_replacements = (
         replacements: readonly {

@@ -2,6 +2,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'esbuild';
+import { content_digest } from '../../src/content-digest';
+import { XlsxCellVersions } from '../../src/xlsx-cell-versions';
+import { run_in_worker } from '../../src/xlsx-worker';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { MAX_REPEATED_CARRY_BYTES, write_xlsx_workbook_cell_edits } from '../../src/xlsx-package';
 import {
@@ -26,7 +29,7 @@ beforeAll(async () => {
     out_dir = mkdtempSync(join(tmpdir(), 'table-viewer-xlsx-worker-'));
     // Built as desktop/build.mjs builds it.
     await build({
-        entryPoints: [join(__dirname, '..', 'main', 'xlsx-workbook-write-worker.ts')],
+        entryPoints: [join(__dirname, '..', '..', 'src', 'xlsx-workbook-write-worker.ts')],
         bundle: true,
         platform: 'node',
         format: 'cjs',
@@ -60,6 +63,25 @@ const raw = new Uint8Array(readFileSync(FIXTURE));
 const worksheets = [{ sheetIndex: 0, edits: [{ row: 1, col: 1, value: 'from a worker' }] }];
 
 describe('the desktop XLSX workbook writer', () => {
+    it('captures an exact cell for Copy on a worker only from the requested physical revision', async () => {
+        const book = build_fixture_xlsx({ sheets: [{ name: 'Data', body:
+            '<sheetData><row r="1"><c r="A1" s="2"><v>0.01230</v></c></row></sheetData>',
+        }] });
+        const keys = new Set(['0:0']);
+        const job = { raw: book, sheet: 0, keys, digest: content_digest(book) };
+        const capture = await run_in_worker(worker_path, job);
+        const host = new XlsxCellVersions();
+        const cells = host.accept_copy(capture);
+        expect(cells.get('0:0')).toMatchObject({ kind: 'n' });
+        expect(host.get(cells.get('0:0')!)).toEqual({ s: 2, v: '0.01230' });
+        const outdated = await run_in_worker(worker_path, { ...job, digest: content_digest(raw) });
+        expect(host.accept_copy(outdated).size).toBe(0);
+        expect(host.size).toBe(1);
+        const tight = new XlsxCellVersions(1);
+        expect(tight.accept_copy(capture).size).toBe(0);
+        expect(tight.size).toBe(0);
+    });
+
     it('writes on a worker thread the bytes the in-process writer writes, and leaves the input intact', async () => {
         const { port, paths, fallbacks } = writer();
         const input = raw.slice();

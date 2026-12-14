@@ -1,3 +1,4 @@
+import { expand_cell_bases, save_message_bases } from './cell-basis';
 import { create_refresh_end_notice } from './refresh-end-notice';
 import { randomUUID } from 'crypto';
 import { isUtf8 } from 'node:buffer';
@@ -61,8 +62,12 @@ import {
     MAX_WORKBOOK_FORMULAS,
 } from './spreadsheet-safety';
 import { prepare_csv_serializer, serialize_delimited_values } from './serialize-csv';
-import { stored_cell_reads_as, stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
+import { SqliteFileStateError } from './sqlite-file-state-errors';
+import { pending_version_ids, stored_cell_kind_of, VersionDirectoryFullError } from './cell-version-pages';
+import { XlsxCellVersions, version_keys, capture_written_cells, ABSENT_CELL } from './xlsx-cell-versions';
+import { is_cell_version, stored_cell_reads_as, stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
 import {
+    MAX_STORED_CELL_RECEIPT_CELLS,
     own_stored_cell_keys,
     stored_cell_receipt_fits,
     stored_cell_write_bytes,
@@ -75,7 +80,7 @@ import {
     write_xlsx_workbook_cell_edits,
     xlsx_append_style_dependency_fingerprint,
     xlsx_stored_cell_kinds,
-    xlsx_stored_cells,
+    xlsx_stored_cell_reader,
     xlsx_restores_not_writable,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
@@ -550,6 +555,7 @@ export interface SavePlan {
         raw: Uint8Array,
         on_stored_cells?: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void,
         stored_cell_keys?: readonly WorksheetStoredCellKeys[],
+        capture_revisions?: boolean,
     ): Uint8Array | Promise<Uint8Array>;
 }
 
@@ -764,6 +770,7 @@ export type ViewerProfile = ViewerProfileBase & (
  */
 type EditCleanupScope =
     | { type: 'workbook' }
+    | { type: 'cellSave' }
     | { type: 'worksheets'; targets: readonly WorksheetTarget[] };
 
 type CsvEditFilePhase =
@@ -1097,6 +1104,8 @@ interface CsvSaveHostOperation {
     readonly identity: CsvSaveOperation;
     /** Host-resolved worksheet targets, in the operation's deterministic order. */
     readonly durableTargets: readonly WorksheetTarget[];
+    /** The input revision a cell conflict describes, even if delivery follows a refresh. */
+    readonly xlsxDigest?: string;
     phase: 'preparing' | 'accepted' | 'writing';
 }
 
@@ -1260,7 +1269,10 @@ function stored_cell_receipt(
  */
 function restored_stored_cell(entry: CsvDirtyEntry | undefined, value: string): StoredCell | undefined {
     const restore = entry?.storedValue;
-    if (restore === undefined || entry!.value !== value || restore.value !== value) return undefined;
+    if (restore === undefined || is_cell_version(restore.cell) || entry!.value !== value || restore.value !== value) return undefined;
+    // A display-only hyperlink stores its visible text on the link, with
+    // no <c>. Its restore deletes the promoted cell and reinstalls the label.
+    if (restore.cell === ABSENT_CELL && entry!.link != null) return ABSENT_CELL;
     const formula = xlsx_edit_writes_formula(value, entry!.valueRuns?.runs);
     if (formula ? restore.cell.f === undefined || `=${restore.cell.f}` !== value : restore.cell.f !== undefined) {
         return undefined;
@@ -1311,6 +1323,7 @@ function restores_not_writable(
             // longer expects a cell; the writer then writes its text.
             if (!writes_restore(worksheet, key, entry)) continue;
             const cell = restored_stored_cell(entry, entry.value)!;
+            if (cell === ABSENT_CELL) continue;
             keys.push(`${worksheet.sheetIndex}:${key}`);
             restores.push({ cell, value: entry.value });
         }
@@ -1326,20 +1339,6 @@ function restores_not_writable(
     return missing;
 }
 
-/** A stored cell's {@link StoredCellKind}, as `xlsx_stored_cell_kinds` reads it. */
-function stored_cell_kind_of(cell: StoredCell): StoredCellKind {
-    if (cell.f !== undefined) return 'f';
-    switch (cell.t) {
-        case 's':
-        case 'inlineStr':
-        case 'str': return cell.v !== undefined || cell.is !== undefined ? 't' : 'x';
-        case 'b': return 'b';
-        case 'e': return 'e';
-        case 'd': return 'i';
-        default: return cell.v === undefined || cell.v.trim() === '' ? 'x' : 'n';
-    }
-}
-
 /**
  * Whether this Save writes `entry`'s restore at `key`, still expecting a
  * cell: only a cell it writes (`edits`) is guarded. An entry it doesn't
@@ -1352,7 +1351,8 @@ function writes_restore(worksheet: CsvSaveWorksheetOperation, key: string, entry
 /** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
 function restore_guard(entry: CsvDirtyEntry): StoredCell | undefined {
     if (entry.movedFrom !== undefined || restored_stored_cell(entry, entry.value) === undefined) return undefined;
-    return entry.storedValue!.over;
+    const over = entry.storedValue!.over;
+    return is_cell_version(over) ? undefined : over;
 }
 
 function harvest_source_bases(
@@ -1820,7 +1820,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             // and a formula it retargets is written as retargeted, without the
             // result recorded for the old references (as is one a cut or
             // rename retargets: see the writer).
-            const restored = moved_from === undefined && written === value
+            const restored = (moved_from === undefined || moved_from.content === null) && written === value
                 ? restored_stored_cell(dirty_edits?.[key], value)
                 : undefined;
             // A Header Row name is written as text (`force_text`), which no
@@ -1828,12 +1828,13 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             const stored = header_edit && restored?.f !== undefined ? undefined : restored;
             cell_edits.push({
                 ...prospective_cell(row, col),
-                value: stored === undefined ? written : value,
+                value: stored === ABSENT_CELL ? '' : stored === undefined ? written : value,
                 ...(header_edit || kept_text ? { force_text: true } : {}),
                 ...(!header_edit && runs && runs.length > 0 ? { runs } : {}),
                 ...(moved_from === undefined ? {} : { movedFrom: moved_from }),
                 ...(value_edit_order === undefined ? {} : { valueEditOrder: value_edit_order }),
-                ...(stored === undefined ? {} : { stored }),
+                ...(stored === ABSENT_CELL ? { restore_absence: true as const }
+                    : stored === undefined ? {} : { stored }),
             });
         }
         // Link edits come from the exact dirty entries, not `edits`: a
@@ -1849,6 +1850,8 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             // WRITTEN value is constrained to http(s); bases mirror whatever
             // the file already holds. Fail the save closed rather than write a
             // scheme the dialog could never have produced.
+            const label = entry.value !== '' && entry.storedValue?.cell === ABSENT_CELL && edits[key] === entry.value
+                ? { display: entry.value } : {};
             if (entry.link?.kind === 'external') {
                 const normalized = parse_http_external_url(entry.link.target);
                 if (normalized === null) {
@@ -1856,6 +1859,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 }
                 link_edits.push({
                     ...prospective_cell(row, col),
+                    ...label,
                     link: { ...entry.link, target: normalized },
                 });
                 continue;
@@ -1871,6 +1875,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 && observed_link.location === entry.link.location;
             link_edits.push({
                 ...prospective_cell(row, col),
+                ...label,
                 link: entry.link ?? null,
                 ...(keep_location ? { keepLocation: true } : {}),
             });
@@ -2408,7 +2413,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         observed_rich: planned.map(({ observed_rich }) => observed_rich),
         observed_links: planned.map(({ observed_links }) => observed_links),
         cells_as_values,
-        produce: (raw, on_stored_cells, stored_cell_keys) => {
+        produce: (raw, on_stored_cells, stored_cell_keys, capture_revisions) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
                 const unremovable = first_unremovable_saved_row(
@@ -2464,24 +2469,29 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             const write = (
                 options?: Parameters<typeof xlsx_workbook_write_job>[2],
                 stored?: typeof on_stored_cells,
-            ): Uint8Array | Promise<Uint8Array> => input.xlsx_workbook_writer === undefined
-                ? write_xlsx_workbook_cell_edits(raw, planned, {
-                    ...options,
-                    onCellsAsValues: (counts) => { cells_as_values.counts = counts; },
-                    ...(stored === undefined ? {} : { onStoredCells: stored }),
-                    ...(stored === undefined || stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
-                })
-                : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, stored === undefined
+            ): Uint8Array | Promise<Uint8Array> => {
+                if (input.xlsx_workbook_writer === undefined) {
+                    const bytes = write_xlsx_workbook_cell_edits(raw, planned, {
+                        ...options,
+                        onCellsAsValues: (counts) => { cells_as_values.counts = counts; },
+                        ...(stored === undefined || capture_revisions ? {} : { onStoredCells: stored }),
+                        ...(stored === undefined || stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
+                    });
+                    if (capture_revisions && stored) capture_written_cells(raw, bytes, stored_cell_keys ?? [], stored);
+                    return bytes;
+                }
+                return input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, stored === undefined
                     ? options
                     : {
                         ...options,
-                        captureStoredCells: true,
+                        captureStoredCells: capture_revisions ? 'revisions' : true,
                         ...(stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
                     })).then((output) => {
                     if (output.cellsAsValues !== undefined) cells_as_values.counts = output.cellsAsValues;
                     for (const sheet of output.storedCells ?? []) stored?.(sheet.sheetIndex, sheet.cells);
                     return output.bytes;
                 });
+            };
             if (!structural_save) {
                 return write(
                     formula_write_plan || structured_column_renames.length > 0 ? {
@@ -3535,6 +3545,7 @@ export function attach_viewer(
     const uri = create_resource_identity(resource).uri;
     const file_path = uri.fsPath;
     const file_format = parser_format_for(file_path);
+    const cell_versions = new XlsxCellVersions();
     /** What the Pending Changes codecs know of this file: CSV and TSV values never carry formula anchors. */
     const wire_pending_changes_format = Object.freeze({
         delimited: file_format.id === 'csv' || file_format.id === 'tsv',
@@ -3909,6 +3920,12 @@ export function attach_viewer(
     let renderer_ready = false;
     /** Whether the current renderer declared `structuralLayout` in its ready message. */
     let renderer_understands_layout = false;
+    let renderer_understands_versions = false;
+    function renderer_can_edit_draft(state: StoredPerFileState): boolean {
+        if (renderer_understands_layout && renderer_understands_versions) return true;
+        const version = stored_pending_edits_version(state);
+        return version === 1 || (renderer_understands_layout && (version === 2 || renderer_understands_versions));
+    }
     const pending_sheet_selections = new Set<{
         readonly sheetName: string;
         readonly resolve: (found: boolean) => void;
@@ -5337,6 +5354,37 @@ export function attach_viewer(
         pending_edit_ack_waiters.clear();
     }
 
+    // A publication replaces only one worksheet. A later sequence on
+    // another sheet cannot make a failed recovery write safe to close.
+    const failed_sheet_posts = new Map<string, number>();
+    function start_publication_session(id: string): void {
+        if (id === pending_edit_sequence_session_id) return;
+        pending_edit_sequence_session_id = id;
+        highest_pending_edit_sequence = 0;
+        highest_acknowledged_edit_sequence = 0;
+        failed_sheet_posts.clear();
+        refused_edit_publication = undefined;
+    }
+
+    function failed_through(id: string, sequence: number): boolean {
+        if (id !== pending_edit_sequence_session_id) return false;
+        for (const failed of failed_sheet_posts.values()) if (failed <= sequence) return true;
+        return false;
+    }
+
+    function failed_post(id: string, target: WorksheetTarget, sequence: number): boolean {
+        return pending_edit_sequence_session_id === id && failed_sheet_posts.get(
+            worksheet_target_key(canonical_worksheet_target(target) ?? target),
+        ) === sequence;
+    }
+
+    function settle_sheet_post(id: string, target: WorksheetTarget, sequence: number): void {
+        if (id !== pending_edit_sequence_session_id || !failed_sheet_posts.size) return;
+        const key = worksheet_target_key(canonical_worksheet_target(target) ?? target);
+        const failed = failed_sheet_posts.get(key);
+        if (failed !== undefined && failed <= sequence) failed_sheet_posts.delete(key);
+    }
+
     function resolve_pending_edit_ack_waiters(): void {
         for (const waiter of pending_edit_ack_waiters) {
             if (
@@ -5344,7 +5392,8 @@ export function attach_viewer(
                 || highest_acknowledged_edit_sequence < waiter.sequence
             ) continue;
             pending_edit_ack_waiters.delete(waiter);
-            waiter.resolve();
+            if (failed_through(waiter.editSessionId, waiter.sequence)) waiter.reject(refused_publication_error());
+            else waiter.resolve();
         }
     }
 
@@ -5357,11 +5406,20 @@ export function attach_viewer(
     const refused_publication_error = () =>
         new Error('The viewer refused the pending changes a flush was waiting for.');
 
-    function refuse_pending_edit_ack(edit_session_id: string, sequence: number): void {
-        if (!Number.isSafeInteger(sequence)) return;
-        refused_edit_publication = { editSessionId: edit_session_id, sequence };
+    function refuse_pending_edit_ack(id: string, sequence: number, target: WorksheetTarget): void {
+        if (!Number.isSafeInteger(sequence) || sequence < 1) return;
+        if (id === active_edit_session_id && Number.isSafeInteger(target?.sheetIndex)) {
+            start_publication_session(id);
+            const canonical = canonical_worksheet_target(target) ?? target;
+            // A rejected replay of an already durable post cannot make
+            // that sheet dirty again. Another sheet's success proves nothing.
+            if (sequence <= highest_acknowledged_edit_sequence && sequence <= last_published_sequence(id, canonical)) return;
+            const key = worksheet_target_key(canonical);
+            failed_sheet_posts.set(key, Math.max(failed_sheet_posts.get(key) ?? 0, sequence));
+        }
+        refused_edit_publication = { editSessionId: id, sequence };
         for (const waiter of pending_edit_ack_waiters) {
-            if (waiter.editSessionId !== edit_session_id || waiter.sequence !== sequence) continue;
+            if (waiter.editSessionId !== id || waiter.sequence !== sequence) continue;
             pending_edit_ack_waiters.delete(waiter);
             waiter.reject(refused_publication_error());
         }
@@ -5371,7 +5429,8 @@ export function attach_viewer(
         if (
             pending_edit_sequence_session_id === edit_session_id
             && highest_acknowledged_edit_sequence >= sequence
-        ) return Promise.resolve();
+        ) return failed_through(edit_session_id, sequence)
+            ? Promise.reject(refused_publication_error()) : Promise.resolve();
         if (disposed) return Promise.reject(new Error('Viewer controller is disposed.'));
         if (
             refused_edit_publication?.editSessionId === edit_session_id
@@ -5396,12 +5455,20 @@ export function attach_viewer(
             || (receiver_epoch !== undefined
                 && receiver_epoch !== session.current_receiver_epoch)
         ) return Promise.resolve(false);
+        // If the ready-time read failed the session can replay a snapshot
+        // projected for a previous renderer. Keep that draft host-side too.
+        if (message.type === 'workbookSnapshot' && message.snapshot.state.pendingEdits
+            && !renderer_can_edit_draft(message.snapshot.state)) {
+            const { pendingEdits: _pending, ...state } = message.snapshot.state;
+            message = { ...message, snapshot: { ...message.snapshot, state } };
+        }
         const delivered = message.type === 'workbookSnapshot'
             ? note_snapshot_posted(message.snapshot)
             : undefined;
         try {
             options.integrationTestPort?.on_host_message(message);
-            return Promise.resolve(webview.postMessage(message))
+            const wire = renderer_understands_versions ? save_message_bases(message, 'pack') : message;
+            return Promise.resolve(webview.postMessage(wire))
                 .then((accepted) => {
                     if (accepted) delivered?.();
                     return accepted;
@@ -5593,6 +5660,9 @@ export function attach_viewer(
         },
         onCurrentAdoptionAcknowledged: (adoption) => {
             if (disposed || session.current_adoption() !== adoption) return;
+            const digest = adoption.source === 'commitReceipt'
+                ? adoption.receipt.resultingBasis.physicalDigest
+                : adoption.authority.physicalDigest;
             const rehydration_rejection = pending_rehydration_rejections.get(adoption);
             pending_rehydration_rejections.delete(adoption);
             if (
@@ -5606,6 +5676,7 @@ export function attach_viewer(
                     success: false,
                     lifecycle,
                     rejection: rehydration_rejection.rejection,
+                    ...(file_format.id === 'xlsx' && renderer_understands_versions ? { xlsxDigest: digest } : {}),
                 }, session.current_receiver_epoch);
                 // This host-generated verdict did not lock or persist a save. Keep
                 // the failed envelope only long enough to deliver the existing
@@ -5616,9 +5687,6 @@ export function attach_viewer(
                     'failed',
                 );
             }
-            const digest = adoption.source === 'commitReceipt'
-                ? adoption.receipt.resultingBasis.physicalDigest
-                : adoption.authority.physicalDigest;
             for (const [index, warning] of (adoption.warnings ?? []).entries()) {
                 const basis = digest
                     ?? (adoption.source === 'commitReceipt'
@@ -5903,7 +5971,8 @@ export function attach_viewer(
     /**
      * May this panel be told it still has the edit capability — `csvEditable`?
      *
-     * The owner: yes, unconditionally. Rows deliberately stay put mid-edit, so a
+     * The owner keeps it across sorts if the receiver understands the draft.
+     * Rows deliberately stay put mid-edit, so a
      * sort the user installs in the very panel they are editing must not revoke the
      * capability and eject them from edit mode. This is exactly why the answer
      * cannot be `may_begin_editing()`: an existing session's capability has to
@@ -5918,7 +5987,9 @@ export function attach_viewer(
      */
     function may_retain_capability(): boolean {
         const phase = edit_phase();
-        if (phase.type === 'owned' && phase.token === edit_session_token) return true;
+        if (phase.type === 'owned' && phase.token === edit_session_token) {
+            return renderer_can_edit_draft({ pendingEdits: durable_pending_edits });
+        }
         return !transform_work_in_flight() && phase.type === 'free';
     }
 
@@ -6081,6 +6152,7 @@ export function attach_viewer(
         // names it reached for could be the wrong workbook's or absent entirely. Deferring
         // costs nothing: the conversion is O(sheets) and does not touch the height maps.
         if (snapshot.revision >= durable_row_heights_revision) {
+            cell_versions.observe(state);
             durable_row_heights_revision = snapshot.revision;
             durable_row_heights_state = retained_row_height_maps(
                 durable_row_heights_state,
@@ -6532,7 +6604,10 @@ export function attach_viewer(
             pending_edit_session_targets.set(edit_session_id, targets);
         }
         targets.set(worksheet_target_key(target), { target, sequence });
-        last_published_sequences.set(append_ledger_key(edit_session_id, target), sequence);
+        // A legacy cells-only post can name just the sheet. Save uses
+        // the canonical identity including its stable ID.
+        const canonical = canonical_worksheet_target(target) ?? target;
+        last_published_sequences.set(append_ledger_key(edit_session_id, canonical), sequence);
     }
 
     /**
@@ -6966,6 +7041,7 @@ export function attach_viewer(
         target: WorksheetTarget,
         sequence: number,
     ): void {
+        settle_sheet_post(edit_session_id, target, sequence);
         const targets = pending_edit_session_targets.get(edit_session_id);
         if (!targets) return;
         const key = worksheet_target_key(target);
@@ -7625,6 +7701,7 @@ export function attach_viewer(
         edit_session_id: string,
         save_operation?: CsvSaveHostOperation,
         write_fence?: symbol,
+        scope: EditCleanupScope = { type: 'workbook' },
     ): symbol | undefined {
         const phase = edit_phase();
         const holds_authority = write_fence === undefined
@@ -7643,11 +7720,6 @@ export function attach_viewer(
         ) return undefined;
         if (save_operation === undefined && active_save_operation) return undefined;
         const operation = Symbol(file_key);
-        // A save clears the one worksheet it wrote; a discard ends the session
-        // for the whole workbook and clears every live slot.
-        const scope: EditCleanupScope = save_operation
-            ? { type: 'worksheets', targets: save_operation.durableTargets }
-            : { type: 'workbook' };
         active_save_operation = undefined;
         active_edit_session_targets.delete(edit_session_id);
         pending_edit_session_targets.delete(edit_session_id);
@@ -8163,8 +8235,10 @@ export function attach_viewer(
         allow_claim = false,
         sheets?: readonly WorksheetIdentityInput[],
     ): FileStateSnapshot {
+        const projected = project_state_for_panel_unstripped(snapshot, allow_claim, sheets);
+        const { cellVersionPages, ...view } = projected.state as PerFileState;
         return without_unresolved_view_state(
-            project_state_for_panel_unstripped(snapshot, allow_claim, sheets),
+            cellVersionPages === undefined ? projected : { ...projected, state: view },
             sheets ?? source?.meta().sheets ?? [],
         );
     }
@@ -8255,23 +8329,20 @@ export function attach_viewer(
         // state is rehydrated only for a renderer that declared layouts. Before
         // its ready message nothing has declared anything, so the claim waits
         // for the ready path, which claims (or refuses) with the answer known.
-        const layout_peer_blocked = !renderer_understands_layout
-            && stored_pending_edits_version(state) === 2;
+        const layout_peer_blocked = !renderer_can_edit_draft(state);
         // A claim is only worth making when some slot describes a worksheet this
         // workbook actually has. Already-owned projections never need this scan.
         const rehydratable = !owns_session && allow_claim && editing_supported
             && blocking_rekey_intent(state) === undefined
             && has_rehydratable_pending_edits(state.pendingEdits, sheets);
-        if (rehydratable && layout_peer_blocked && renderer_ready) {
+        if ((owns_session || rehydratable) && layout_peer_blocked && renderer_ready) {
             show_owner_warning('Reload this window to keep editing this file.');
         }
         const represents_session = !predates_completed_clear
             && !edit_cleanup_blocked()
             && editing_supported
-            && (
-                owns_session
-                || (rehydratable && !layout_peer_blocked && try_claim_edit_session(false))
-            );
+            && !layout_peer_blocked
+            && (owns_session || (rehydratable && try_claim_edit_session(false)));
         // A rehydration claim acquires the session with no grant round-trip,
         // so the grant-time ledger seeding never runs for it. Seed here, once,
         // at the moment the claim succeeds — publications of the restored
@@ -8337,6 +8408,7 @@ export function attach_viewer(
      * and the write. Every other save reads nothing here.
      */
     function stored_kind_rejection(
+        digest: string,
         worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
         raw: Uint8Array,
         src: DataSource,
@@ -8347,8 +8419,12 @@ export function attach_viewer(
             const kinded: Record<string, CsvDirtyEntry> = {};
             const wanted: (readonly [number, number])[] = [];
             for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
+                // An unchanged physical revision proves the original base
+                // even for values a text comparison cannot distinguish. If
+                // the original is gone, require an explicit acknowledgement.
+                if (entry.baseDigest !== undefined && entry.baseDigest === digest && !entry.fileKindUnknown) continue;
                 if (
-                    entry.baseKind === undefined
+                    entry.baseDigest === undefined && entry.baseKind === undefined
                     && entry.fileKindUnknown !== true
                     && dirty_entry_observed_base(entry).kind === undefined
                 ) continue;
@@ -8358,6 +8434,7 @@ export function attach_viewer(
                 wanted.push([coordinates.sourceRow, coordinates.sourceColumn]);
             }
             if (wanted.length === 0) continue;
+            const unchanged = cell_versions.unchanged_cells(raw, worksheet.sheetIndex, kinded, wanted);
             let kinds: Map<string, StoredCellKind> | undefined = new Map();
             try {
                 for (const [key, kind] of xlsx_stored_cell_kinds(raw, worksheet.sheetIndex, wanted)) {
@@ -8384,6 +8461,11 @@ export function attach_viewer(
                 kinds === undefined
                     ? undefined
                     : (source_row, col) => kinds!.get(`${source_row}:${col}`) ?? 'x',
+                (source_row, col) => {
+                    const entry = kinded[cell_key(source_row, col)];
+                    return entry?.baseDigest !== undefined && entry.baseDigest !== digest
+                        && !unchanged.has(cell_key(source_row, col));
+                },
             );
             if (validation.type !== 'valid') return base_validation_save_rejection(validation, index);
         }
@@ -8402,7 +8484,7 @@ export function attach_viewer(
      */
     function restore_rejection(
         worksheets: readonly CsvSaveWorksheetOperation[],
-        current: (sheet_index: number, keys: readonly (readonly [number, number])[]) => ReadonlyMap<string, StoredCell | null | undefined>,
+        current: (sheet_index: number, keys: readonly (readonly [number, number])[]) => ReturnType<typeof xlsx_stored_cell_reader>,
         raw: Uint8Array,
         src: DataSource,
         plan: SavePlan,
@@ -8420,7 +8502,7 @@ export function attach_viewer(
                 keys.push([coordinates.sourceRow, coordinates.sourceColumn]);
             }
             if (keys.length === 0) continue;
-            let cells: ReadonlyMap<string, StoredCell | null | undefined>;
+            let cells: ReturnType<typeof xlsx_stored_cell_reader>;
             let undescribed_kinds: ReadonlyMap<string, string> | undefined;
             try {
                 cells = current(worksheet.sheetIndex, keys);
@@ -8461,8 +8543,8 @@ export function attach_viewer(
                     if (refused?.(worksheet.sheetIndex, key) === true) return true;
                     const guard = restore_guard(guarded[key]!);
                     const cell = cells.get(key);
-                    return guard !== undefined && (cell === undefined || cell === null
-                        || !stored_cells_match(cell, guard));
+                    if (guard === ABSENT_CELL) return cell !== null;
+                    return guard !== undefined && (cell == null || !stored_cells_match(cell, guard));
                 },
             );
             if (validation.type !== 'valid') return base_validation_save_rejection(validation, index);
@@ -8551,6 +8633,7 @@ export function attach_viewer(
         updater: (
             current: PerFileState,
             sheets: readonly WorksheetIdentityInput[],
+            revision: number,
         ) => PerFileState,
         sheet_identities: readonly WorksheetIdentity[] = source?.meta().sheets ?? [],
         validate?: () => boolean,
@@ -8562,12 +8645,12 @@ export function attach_viewer(
         for (;;) {
             if (validate && !validate()) return undefined;
             const current = normalize_host_state(snapshot.state, sheet_identities);
-            const next = updater(current, sheet_identities);
+            const next = updater(current, sheet_identities, snapshot.revision);
             if (next === current) return undefined;
             const result = await state_store.compare_and_set(
                 state_path,
                 snapshot.revision,
-                next,
+                cell_versions.durable(next),
                 validate,
                 write_basis ?? undefined,
             );
@@ -8623,6 +8706,7 @@ export function attach_viewer(
             )) return undefined;
             if (validate && !validate()) return undefined;
             snapshot = result.snapshot;
+            observe_durable_state(snapshot);
         }
     }
 
@@ -9055,7 +9139,7 @@ export function attach_viewer(
             const result = await state_store.compare_and_set(
                 state_path,
                 snapshot.revision,
-                next,
+                cell_versions.durable(next),
                 is_current,
                 { expectedAuthorityRevision: expected_authority_revision },
             );
@@ -9070,6 +9154,7 @@ export function attach_viewer(
                 || !is_current()
             ) return { type: 'aborted' };
             snapshot = result.snapshot;
+            observe_durable_state(snapshot);
         }
     }
 
@@ -9652,6 +9737,9 @@ export function attach_viewer(
                 }
                 : {}),
         });
+        if (editing_supported && file_format.id === 'xlsx' && raw !== undefined && raw === observed_raw) {
+            candidate_workbooks.set(candidate, raw);
+        }
         candidate_sizes.set(candidate, {
             // The size checks read both the stat and the bytes read.
             fileBytes: Math.max(stat.size, observation.byteLength ?? 0),
@@ -9903,11 +9991,14 @@ export function attach_viewer(
     let file_size_admission: FileSizeAdmission | undefined;
     /** Each built candidate's sizes, which become the admission if one confirmed with Open Anyway is adopted. */
     const candidate_sizes = new WeakMap<SourceCandidate, FileSizeAdmission>();
+    const candidate_workbooks = new WeakMap<SourceCandidate, Uint8Array>();
     /** Candidates built under this load's Open Anyway, admitted once adopted. */
     const admitted_candidates = new WeakSet<SourceCandidate>();
 
     /** Called as a candidate is adopted: its sizes are admitted if the user confirmed it. */
     function admit_adopted_candidate(candidate: SourceCandidate): void {
+        const bytes = candidate_workbooks.get(candidate);
+        if (bytes) cell_versions.remember(candidate.observation.digest, bytes);
         if (!admitted_candidates.has(candidate)) return;
         file_size_admission = candidate_sizes.get(candidate);
     }
@@ -10081,7 +10172,7 @@ export function attach_viewer(
                     next_highlights,
                 );
                 const next_state = plan?.changed || highlight_state_changed || structural_state_changed
-                    ? { ...planned_state, cellHighlights: next_highlights }
+                    ? cell_versions.durable({ ...planned_state, cellHighlights: next_highlights })
                     : undefined;
                 const staged = await stage_authority(
                     durable_state_store,
@@ -10400,7 +10491,7 @@ export function attach_viewer(
                                     candidate.observation,
                                     next,
                                 ),
-                                ...(owns_edit_session() && active_edit_session_id
+                                ...(owns_edit_session() && active_edit_session_id && may_retain_capability()
                                     ? { csvEditSessionId: active_edit_session_id }
                                     : {}),
                                 ...(editing_supported && profile.edit_syntax
@@ -10820,7 +10911,7 @@ export function attach_viewer(
                                             source_observation,
                                             source!,
                                         ),
-                                        ...(owns_edit_session() && active_edit_session_id
+                                        ...(owns_edit_session() && active_edit_session_id && may_retain_capability()
                                             ? { csvEditSessionId: active_edit_session_id }
                                             : {}),
                                         ...(editing_supported && profile.edit_syntax
@@ -10936,10 +11027,21 @@ export function attach_viewer(
         // unresolved structural save's "It finished".
         drop_parked_structural_payloads = false,
     ): Promise<FileStateSnapshot> {
+        if (scope.type === 'cellSave' && !drop_parked_structural_payloads) {
+            // An earlier cleanup failed. Only the journal knows whether
+            // this file still holds our write or another revision.
+            await resolve_stored_rekey_intent(undefined);
+        }
         const committed = await update_file_state((stored, sheets) => {
             const current = drop_parked_structural_payloads
                 ? without_parked_structural_payloads(stored)
                 : stored;
+            if (scope.type === 'cellSave') {
+                // The state transition owns retirement. Another writer may
+                // already have published a newer draft on the same sheet.
+                if (current.structuralRekeyIntent) throw new Error('The saved edit state still needs recovery.');
+                return current;
+            }
             if (!current.pendingEdits) return current;
             if (scope.type === 'workbook') {
                 // The one workbook dialog discards the entire session, including
@@ -13361,7 +13463,10 @@ export function attach_viewer(
             type: 'saveResult',
             success: false,
             lifecycle,
-            ...(rejection === undefined ? { basesValidated: true as const } : { rejection }),
+            ...(rejection === undefined ? { basesValidated: true as const } : {
+                rejection,
+                ...(operation.xlsxDigest === undefined ? {} : { xlsxDigest: operation.xlsxDigest }),
+            }),
         });
     }
 
@@ -13461,7 +13566,7 @@ export function attach_viewer(
                 : canonical_worksheet_target(target, authoritative_sheets);
             const maps = sanitized_wire_save_maps(
                 requested.edits,
-                requested.dirtyEdits,
+                expand_cell_bases(requested.dirtyEdits, requested.baseDigest),
             );
             if (!target || !canonical_target || canonical_target.sheetIndex !== target.sheetIndex
                 || !maps) return malformed();
@@ -13778,11 +13883,69 @@ export function attach_viewer(
         }
     }
 
-    async function handle_save(input: unknown, stored_cell_keys?: unknown): Promise<void> {
+    // One source read per revision for simultaneous copy requests. Capture
+    // must finish before a following Save can replace that revision on disk.
+    let copy_read: { digest: string; raw: Promise<Uint8Array>; users: number } | undefined;
+    let copy_capture: Promise<void> = Promise.resolve();
+    let clipboard_versions = new Set<string>();
+
+    async function read_copy_source(digest: string): Promise<Uint8Array> {
+        // Open Anyway admitted the adopted file. Do not spend that
+        // allowance on a replacement the watcher has not adopted yet.
+        const observed = source_observation;
+        const stat = await host.fs.stat(uri);
+        if (observed?.digest !== digest || observed.fingerprint !== `${stat.mtime}:${stat.size}`
+            || observed.byteLength !== stat.size) {
+            assert_safe_file_size(stat.size, host.config.max_file_size_mib());
+        }
+        const bytes = await host.fs.read_file(uri);
+        if (bytes.byteLength !== stat.size) throw new Error('The workbook changed size during Copy.');
+        return bytes; // The capture checks the digest before reading cells.
+    }
+
+    async function capture_copy(msg: Extract<WebviewMessage, { type: 'captureCellVersions' }>): Promise<void> {
+        const { requestId, sheetIndex, sourceGeneration } = msg;
+        if (typeof requestId !== 'string' || requestId.length > 128) return;
+        const epoch = session.current_receiver_epoch;
+        const digest = session.acknowledged_physical_digest();
+        const keys = own_stored_cell_keys([msg])?.get(sheetIndex);
+        const pinned = clipboard_versions = new Set<string>();
+        const reply: Extract<HostMessage, { type: 'cellVersionsCaptured' }> = {
+            type: 'cellVersionsCaptured', requestId, cells: {},
+        };
+        if (renderer_understands_versions && file_format.id === 'xlsx'
+            && digest !== undefined && keys?.size && sourceGeneration === core?.source_generation
+            && sheetIndex < (source?.meta().sheets.length ?? 0) && session.acknowledged_current()) {
+            const previous = copy_capture;
+            const read = copy_read?.digest === digest ? copy_read
+                : copy_read = { digest, raw: read_copy_source(digest), users: 0 };
+            read.users++;
+            try {
+                const raw = await read.raw;
+                // Avoid concurrent worksheet inflations for rapid successive
+                // copies. Read the original bytes before waiting for our turn.
+                await previous;
+                if (disposed || epoch !== session.current_receiver_epoch) return;
+                const worker = host.captureXlsxCells;
+                const cells = worker && (raw.byteLength >= 64 * 1024 || keys.size > 1024)
+                    ? cell_versions.accept_copy(await worker({ raw, digest, sheet: sheetIndex, keys }))
+                    : content_digest(raw) === digest ? cell_versions.capture(raw, sheetIndex, keys) : new Map();
+                if (disposed || epoch !== session.current_receiver_epoch) return;
+                for (const cell of cells.values()) pinned.add(cell.version);
+                reply.cells = Object.fromEntries(cells);
+            } catch {
+                // Paste keeps the text and reports exactly how many cells lost fidelity.
+            } finally {
+                if (--read.users === 0 && copy_read === read) copy_read = undefined;
+            }
+        }
+        void post_to_receiver(reply, epoch);
+    }
+
+    async function handle_save(input: unknown, stored_cell_keys?: unknown, live_versions?: unknown): Promise<void> {
         // The written cells the renderer's history refers to. Absent (an
-        // older caller), the receipt reports every written cell; past the
-        // receipt's bounds, or invalid, it reports none, and the renderer
-        // rebases history by text.
+        // older caller), attempt all written cells. A versioned writer can
+        // retain complete pairs up to the budget and count omissions.
         const requested_stored_cells = stored_cell_keys === undefined
             ? undefined
             : own_stored_cell_keys(stored_cell_keys) ?? 'beyond-bounds' as const;
@@ -13950,23 +14113,38 @@ export function attach_viewer(
 
         const save_core = core;
         let plan: SavePlan;
+        let write_worksheets: readonly CsvSaveWorksheetOperation[];
+        const versioned = file_format.id === 'xlsx' && renderer_understands_versions;
+        const make_plan = (worksheets: readonly CsvSaveWorksheetOperation[]) => profile.plan_save({
+            source: src,
+            file_path,
+            cached_formula_calculation: (request) =>
+                save_core.cached_formula_calculation(request),
+            ...(host.xlsxWorkbookWriter === undefined
+                ? {}
+                : { xlsx_workbook_writer: host.xlsxWorkbookWriter }),
+            worksheets: worksheets.map((worksheet) => ({
+                sheet_index: worksheet.sheetIndex,
+                edits: worksheet.edits,
+                wanted_bases: new Set(Object.keys(worksheet.dirtyEdits)),
+                dirty_edits: worksheet.dirtyEdits,
+                structural_changes: worksheet.structuralChanges,
+            })),
+        });
+        const unrecorded = new Map<string, number>();
+        const lost_format = new Map<string, number>();
         try {
-            plan = profile.plan_save({
-                source: src,
-                file_path,
-                cached_formula_calculation: (request) =>
-                    save_core.cached_formula_calculation(request),
-                ...(host.xlsxWorkbookWriter === undefined
-                    ? {}
-                    : { xlsx_workbook_writer: host.xlsxWorkbookWriter }),
-                worksheets: identity.worksheets.map((worksheet) => ({
-                    sheet_index: worksheet.sheetIndex,
-                    edits: worksheet.edits,
-                    wanted_bases: new Set(Object.keys(worksheet.dirtyEdits)),
-                    dirty_edits: worksheet.dirtyEdits,
-                    structural_changes: worksheet.structuralChanges,
-                })),
-            });
+            if (versioned && Array.isArray(live_versions) && live_versions.every((id) => typeof id === 'string' && id.length === 43)) {
+                const live = pending_version_ids(identity.worksheets.map((sheet) => ({ cells: sheet.dirtyEdits })));
+                for (const id of pending_version_ids(durable_pending_edits)) live.add(id);
+                for (const id of clipboard_versions) live.add(id);
+                for (const id of live_versions) live.add(id);
+                cell_versions.retain(live);
+            }
+            write_worksheets = versioned
+                ? identity.worksheets.map((worksheet) => cell_versions.resolve(worksheet))
+                : identity.worksheets;
+            plan = make_plan(write_worksheets);
         } catch (error) {
             const active = begin_save_lifecycle(identity);
             const lifecycle = finish_save_lifecycle(active.operation, 'failed');
@@ -14047,6 +14225,7 @@ export function attach_viewer(
                 success: false,
                 lifecycle,
                 rejection,
+                ...(versioned ? { xlsxDigest: expected_digest } : {}),
             });
             return;
         }
@@ -14066,6 +14245,7 @@ export function attach_viewer(
         const operation: CsvSaveHostOperation = {
             identity,
             durableTargets: durable_targets,
+            ...(versioned ? { xlsxDigest: expected_digest } : {}),
             phase: 'preparing',
         };
         active_save_operation = operation;
@@ -14097,6 +14277,7 @@ export function attach_viewer(
         // and post-write rekey", step 3), and whether the write was attempted:
         // every abort before the write clears the intent and keeps the payload.
         let rekey_intent: StructuralRekeyIntent | undefined;
+        let version_write = false;
         let write_attempted = false;
         let write_completed = false;
         /** A failed write's own recovery already applied the intent. */
@@ -14109,14 +14290,22 @@ export function attach_viewer(
             });
         };
         let accepted_sequences: readonly number[] = [];
+        let refused_at_save: ReadonlyMap<string, number> | undefined;
         try {
             await pending_edit_writes.catch(() => {});
+            // A rejected post does not replace a durable draft. Keep it
+            // separate from the sequences used to retire accepted payloads.
+            if (identity.editSessionId === pending_edit_sequence_session_id && failed_sheet_posts.size) {
+                refused_at_save = new Map(failed_sheet_posts);
+            }
+            if (versioned) await copy_capture;
             await save_append_authority.ready;
             if (!save_may_continue(operation)) return;
             // The renderer refuses Save while it holds a parked store. A draft
             // parked durably before this window opened has no store there, so
             // the same refusal is made here.
-            const durable_state = (await read_file_state(false)).state as PerFileState;
+            const durable_snapshot = await read_file_state(false);
+            const durable_state = durable_snapshot.state as PerFileState;
             if (!save_may_continue(operation)) return;
             if (has_parked_pending_drafts(durable_state.pendingEdits, src.meta().sheets)) {
                 finish_save_failure(operation, PARKED_DRAFT_SAVE_MESSAGE);
@@ -14132,7 +14321,21 @@ export function attach_viewer(
             ))) {
                 throw new Error('The pending-row authority changed before Save began.');
             }
-            const blocking_intent = await persist_accepted_save(operation);
+            // A live older client or a full version directory prevents a
+            // new recovery draft. Journal the write against the previous
+            // generation. The workbook still gets the checked edits.
+            let prior_revision: number | undefined;
+            let direct_notice: string | undefined;
+            const blocking_intent = await persist_accepted_save(operation).catch((error) => {
+                const reason = direct_save_reason(error);
+                if (!versioned || !reason) throw error;
+                persisted_save_targets.delete(identity);
+                prior_revision = durable_snapshot.revision;
+                const count = identity.worksheets.reduce((total, sheet) => total + Object.keys(sheet.dirtyEdits).length, 0);
+                direct_notice = reason + ' Saving ' + count.toLocaleString() + (count === 1 ? ' edit' : ' edits')
+                    + ' directly to the workbook. Until Save finishes, only the previous draft is recoverable.';
+                return undefined;
+            });
             if (blocking_intent !== undefined) {
                 // Another save's intent is stored: this save must not replace
                 // that save's accepted payload, so it was never persisted.
@@ -14197,7 +14400,7 @@ export function attach_viewer(
             // The stored kinds some replayed bases record, read from these same
             // verified bytes: the number 42 and the text "42" read alike, so a
             // kind another program changed is a conflict text cannot see.
-            const kind_rejection = stored_kind_rejection(identity.worksheets, current_raw, src, plan);
+            const kind_rejection = stored_kind_rejection(expected_digest, identity.worksheets, current_raw, src, plan);
             if (kind_rejection !== undefined) {
                 finish_save_failure(operation, undefined, undefined, kind_rejection);
                 return;
@@ -14207,11 +14410,23 @@ export function attach_viewer(
             // would show as other text (a date style turned into a percentage),
             // can't be written as recorded: a conflict the person sees, never a
             // failed write or a silently different value.
-            const unreferenced = restores_not_writable(identity.worksheets, current_raw);
+            const unreferenced = restores_not_writable(write_worksheets, current_raw);
+            if (versioned) {
+                for (const sheet of identity.worksheets) {
+                    for (const key in sheet.dirtyEdits) {
+                        const restore = sheet.dirtyEdits[key]!.storedValue;
+                        if (!restore) continue;
+                        if ((is_cell_version(restore.cell) && !cell_versions.matches_dependencies(restore.cell, current_raw))
+                            || (is_cell_version(restore.over) && !cell_versions.matches_dependencies(restore.over, current_raw))) {
+                            unreferenced.add(`${sheet.sheetIndex}:${key}`);
+                        }
+                    }
+                }
+            }
             if (unreferenced.size > 0) {
                 const refusal = restore_rejection(
-                    identity.worksheets,
-                    (sheet_index, keys) => xlsx_stored_cells(current_raw, sheet_index, keys),
+                    write_worksheets,
+                    (sheet_index, keys) => xlsx_stored_cell_reader(current_raw, sheet_index, keys),
                     current_raw,
                     src,
                     plan,
@@ -14221,28 +14436,61 @@ export function attach_viewer(
                     finish_save_failure(operation, undefined, undefined, refusal);
                     return;
                 }
+                // A copy, or a restore whose conflict the person accepted,
+                // can outlive its style table. Never reuse an xf index for
+                // another style. Preserve the stored scalar where possible.
+                write_worksheets = write_worksheets.map((sheet) => {
+                    const dirty = { ...sheet.dirtyEdits };
+                    for (const key in dirty) {
+                        if (!unreferenced.has(`${sheet.sheetIndex}:${key}`) || !Object.hasOwn(sheet.edits, key)) continue;
+                        const entry = dirty[key]!;
+                        const restore = entry.storedValue;
+                        if (!restore || is_cell_version(restore.cell)) continue;
+                        const { s, cm, vm, ph, ...bare } = restore.cell;
+                        // A rich string can itself name the changed palette,
+                        // theme or font. Keep its text literal on this fallback.
+                        dirty[key] = !bare.is && !bare.si && stored_cell_reads_as(bare, entry.value)
+                            ? { ...entry, storedValue: { ...restore, cell: bare } }
+                            : { ...entry, storedValue: undefined, valueKind: 't' };
+                        const name = sheet.sheetName ?? String(sheet.sheetIndex + 1);
+                        lost_format.set(name, (lost_format.get(name) ?? 0) + 1);
+                    }
+                    return { ...sheet, dirtyEdits: dirty };
+                });
+                plan = make_plan(write_worksheets);
+                save_receipt = plan.receipt;
             }
 
             // `current_raw` is now known to be the bytes this session parsed, so
             // it is the correct base for a splice as well as for the comparison
             // above. A CSV plan ignores it and re-serializes from the source.
-            // How each cell this Save writes was stored before it and after,
-            // so Undo across the Save can put back the stored cell exactly,
-            // not the text the grid showed: reported by the write itself. A
-            // save that renumbers rows or moves cells stops history at itself,
-            // so it reports none.
-            const captures_stored_cells: boolean = file_format.id === 'xlsx'
-                && requested_stored_cells !== 'beyond-bounds'
+            // A versioned Save reads only the independent cells the live
+            // gestures name, on the writing thread. Older panels take the
+            // original unversioned receipt when the edit pass is sufficient.
+            const captures_stored_cells = file_format.id === 'xlsx'
+                && (versioned || requested_stored_cells !== 'beyond-bounds')
                 && !receipt_has_structure(save_receipt)
-                && !identity.worksheets.some((worksheet) =>
-                    Object.values(worksheet.dirtyEdits).some((entry) => entry.movedFrom !== undefined));
+                && (versioned || !identity.worksheets.some((worksheet) =>
+                    Object.values(worksheet.dirtyEdits).some((entry) => entry.movedFrom !== undefined)));
+            // A malformed or over-wide hint cannot invalidate a one-cell
+            // Undo. Fall back to the submitted edits, still bounded at the
+            // writer, rather than making the whole receipt disappear.
+            const tracked = requested_stored_cells === 'beyond-bounds' ? undefined : requested_stored_cells;
+            let remaining = MAX_STORED_CELL_RECEIPT_CELLS;
+            const versioned_keys = captures_stored_cells && versioned ? identity.worksheets.map((sheet) => {
+                const selection = version_keys(
+                    sheet, tracked === undefined ? undefined : tracked.get(sheet.sheetIndex) ?? new Set(), remaining,
+                );
+                remaining -= selection.keys.length;
+                return selection;
+            }) : undefined;
+            const keys = !captures_stored_cells ? undefined
+                : versioned_keys ?? receipt_cell_keys(identity.worksheets, tracked);
             const written_cells = new Map<number, readonly StoredCellWrite[]>();
             const produced = plan.produce(
                 current_raw,
-                captures_stored_cells ? (sheet_index, cells) => { written_cells.set(sheet_index, cells); } : undefined,
-                captures_stored_cells && requested_stored_cells !== 'beyond-bounds'
-                    ? receipt_cell_keys(identity.worksheets, requested_stored_cells)
-                    : undefined,
+                captures_stored_cells ? (index, cells) => { written_cells.set(index, cells); } : undefined,
+                keys, versioned,
             );
             if (produced instanceof Uint8Array) {
                 saved_bytes = produced;
@@ -14252,14 +14500,23 @@ export function attach_viewer(
                 // the final stat below, as for every other wait before the write.
                 saved_bytes = await produced;
                 if (!save_may_continue(operation)) return;
+                // An old conflict cannot authorize replacing the revision a
+                // refresh adopted while the worker held the original bytes.
+                if (file_coordinator.authority().physicalRevision !== verified_physical_revision) {
+                    await refuse_as_external_change();
+                    return;
+                }
             }
             // Before anything reaches the disk: a restore over a cell another
             // program changed is a conflict.
-            const restore_conflict = restore_rejection(identity.worksheets, (sheet_index, keys) => {
-                if (!captures_stored_cells) return xlsx_stored_cells(current_raw, sheet_index, keys);
+            const restore_conflict = restore_rejection(write_worksheets, (sheet_index, keys) => {
+                if (!captures_stored_cells) return xlsx_stored_cell_reader(current_raw, sheet_index, keys);
                 const before = new Map<string, StoredCell | null | undefined>();
                 for (const cell of written_cells.get(sheet_index) ?? []) {
                     before.set(`${cell.sourceRow}:${cell.sourceColumn}`, cell.before);
+                }
+                if (versioned && keys.some(([row, col]) => !before.has(cell_key(row, col)))) {
+                    return xlsx_stored_cell_reader(current_raw, sheet_index, keys);
                 }
                 return before;
             }, current_raw, src, plan);
@@ -14267,7 +14524,17 @@ export function attach_viewer(
                 finish_save_failure(operation, undefined, undefined, restore_conflict);
                 return;
             }
-            if (captures_stored_cells) {
+            if (versioned_keys) {
+                const captured: WorksheetStoredCellWrites[] = [];
+                const budget = { count: 0, bytes: 0 };
+                for (const [index, sheet] of identity.worksheets.entries()) {
+                    const result = cell_versions.changes(current_raw, saved_bytes, sheet, durable_targets[index]!,
+                        versioned_keys[index]!.total, written_cells.get(sheet.sheetIndex) ?? [], budget);
+                    if (result.writes !== undefined) captured.push(result.writes);
+                    if (result.unavailable > 0) unrecorded.set(sheet.sheetName ?? String(sheet.sheetIndex + 1), result.unavailable);
+                }
+                if (captured.length > 0) stored_cell_writes = captured;
+            } else if (captures_stored_cells) {
                 stored_cell_writes = stored_cell_receipt(identity.worksheets, durable_targets, written_cells);
             }
             if (
@@ -14360,8 +14627,24 @@ export function attach_viewer(
             // Step 3: a save that writes any live layout change records how it
             // renumbers rows and columns before the file changes, in its own
             // compare-and-set, never between the final stat and the write.
-            if (receipt_has_structure(save_receipt)) {
-                const intent: StructuralRekeyIntent = Object.freeze({
+            // A pending version table is also an atomic draft. Reuse the
+            // before/after recovery journal with an empty layout delta so
+            // a crash after replacing the workbook cannot reapply that draft.
+            version_write = versioned && !receipt_has_structure(save_receipt)
+                && !save_receipt?.appendedRows.length && !save_receipt?.removedSourceRows.length
+                && identity.worksheets.some((sheet) => Object.values(sheet.dirtyEdits)
+                    .some((entry) => entry.storedValue !== undefined || entry.baseDigest !== undefined));
+            // There cannot be an in-between crash to recover when the two
+            // digests coincide. Commit only the state transition in that case.
+            const already_written = version_write && expected_digest === saved_digest;
+            const still_accepted = (current: PerFileState, revision: number) => prior_revision !== undefined
+                ? revision === prior_revision
+                : !version_write || operation.durableTargets.every((target, index) => pending_changes_echo_operation(
+                    pending_changes_for_sheet(current.pendingEdits, target.sheetIndex, target.sheetName, target.worksheetId),
+                    identity.worksheets[index]!,
+                ));
+            const transition_intent: StructuralRekeyIntent | undefined =
+                receipt_has_structure(save_receipt) || version_write || prior_revision !== undefined ? Object.freeze({
                     saveId: randomUUID(),
                     beforeDigest: expected_digest,
                     afterDigest: saved_digest,
@@ -14369,12 +14652,14 @@ export function attach_viewer(
                         ...target,
                         acceptedSequence: accepted_sequences[index] ?? 0,
                     }))),
-                    receipt: save_receipt!,
+                    receipt: save_receipt ?? { appendedRows: [], removedSourceRows: [] },
                     owner: Object.freeze({
                         id: PROCESS_OWNER_ID,
                         leaseExpiresAtMs: Date.now() + structural_save_lease_ms,
                     }),
-                });
+                }) : undefined;
+            if (transition_intent && !already_written) {
+                const intent = transition_intent;
                 IN_FLIGHT_STRUCTURAL_SAVES.add(intent.saveId);
                 rekey_intent = intent;
                 // One intent per file. Another save's intent, live in another
@@ -14386,7 +14671,8 @@ export function attach_viewer(
                 // retried once the first settles.
                 let competing: StructuralRekeyIntent | undefined;
                 const stored = await update_file_state(
-                    (current) => {
+                    (current, _sheets, revision) => {
+                        if (!still_accepted(current, revision)) return current;
                         const existing = current.structuralRekeyIntent;
                         competing = existing !== undefined && existing.saveId !== intent.saveId
                             ? existing
@@ -14412,6 +14698,7 @@ export function attach_viewer(
                 if (!stored || (stored.state as PerFileState).structuralRekeyIntent?.saveId !== intent.saveId) {
                     throw new Error('The save operation changed before its row and column changes were recorded.');
                 }
+                if (direct_notice) show_owner_warning(direct_notice);
                 stop_lease_renewal = renew_structural_save_lease(intent.saveId);
                 // Every pre-write exit clears the intent in the `finally` below.
                 if (!save_may_continue(operation)) return;
@@ -14470,31 +14757,33 @@ export function attach_viewer(
 
             post_save_reservation = refresh_subscription.reserve_post_save();
             operation.phase = 'writing';
-            // Once this call starts, release/discard/disposal cannot transfer the
-            // edit epoch until durable completion and cleanup ownership transfer.
-            write_attempted = true;
-            // Around the write, so another panel reading the file while it
-            // changes sees the revision move (`foreign_save_since_applied`).
-            own_save_revisions.add(file_coordinator.bump_save_revision());
-            try {
-                await host.fs.write_file(uri, saved_bytes);
-            } catch (error) {
+            if (!already_written) {
+                // Once this call starts, release/discard/disposal cannot transfer the
+                // edit epoch until durable completion and cleanup ownership transfer.
+                write_attempted = true;
+                // Around the write, so another panel reading the file while it
+                // changes sees the revision move (`foreign_save_since_applied`).
                 own_save_revisions.add(file_coordinator.bump_save_revision());
-                // The write may have landed before it failed. If the file now
-                // has the saved bytes, recovery applied the intent here: the
-                // rekey is committed and the intent cleared. Record that, so the
-                // catch below reports the save as the success it was without
-                // resolving it a second time.
-                if (
-                    rekey_intent !== undefined
-                    && await settle_failed_structural_write(rekey_intent, src.meta().sheets) === 'applied'
-                ) {
-                    write_completed = true;
-                    structural_write_applied = true;
+                try {
+                    await host.fs.write_file(uri, saved_bytes);
+                } catch (error) {
+                    own_save_revisions.add(file_coordinator.bump_save_revision());
+                    // The write may have landed before it failed. If the file now
+                    // has the saved bytes, recovery applied the intent here: the
+                    // rekey is committed and the intent cleared. Record that, so the
+                    // catch below reports the save as the success it was without
+                    // resolving it a second time.
+                    if (
+                        rekey_intent !== undefined
+                        && await settle_failed_structural_write(rekey_intent, src.meta().sheets) === 'applied'
+                    ) {
+                        write_completed = true;
+                        structural_write_applied = true;
+                    }
+                    throw error;
                 }
-                throw error;
+                own_save_revisions.add(file_coordinator.bump_save_revision());
             }
-            own_save_revisions.add(file_coordinator.bump_save_revision());
             write_completed = true;
 
             // The watcher is reserved across this write and CAS so the state
@@ -14506,16 +14795,19 @@ export function attach_viewer(
             const rebase_is_current = () => save_operation_is_current(operation)
                 && source_authority.authorityRevision === expected_authority
                 && file_coordinator.state_write_is_current(expected_authority);
-            const structural_intent = rekey_intent;
+            const structural_intent = transition_intent;
             let rekey_announcements: readonly string[] = [];
-            let rebased = await update_file_state((current, sheets) => {
+            let rebased = await update_file_state((current, sheets, revision) => {
                 if (!save_operation_is_current(operation)) return current;
+                if (already_written && (current.structuralRekeyIntent !== undefined || !still_accepted(current, revision))) {
+                    throw new Error('The pending edits changed before Save finished.');
+                }
                 if (structural_intent !== undefined) {
                     // Step 5, in one transition: apply the rekey, retire each
                     // worksheet's accepted payload unless a later publication
                     // replaced it, and clear the intent. An intent another
                     // reader already resolved as finished has nothing left to do.
-                    if (current.structuralRekeyIntent?.saveId !== structural_intent.saveId) {
+                    if (!already_written && current.structuralRekeyIntent?.saveId !== structural_intent.saveId) {
                         rebase_was_noop = true;
                         return current;
                     }
@@ -14685,7 +14977,10 @@ export function attach_viewer(
                     }) === 'applied';
                 }
             }
-            if (!(recovered_after_write && active_save_operation === operation && !disposed)) {
+            // A completed cell write remains successful if draft cleanup
+            // failed. Keep the journal for recovery and warn below.
+            const cells_written = version_write && write_attempted && write_completed;
+            if (!((recovered_after_write || cells_written) && active_save_operation === operation && !disposed)) {
                 // A disposed failure releases the edit session from this catch. Do
                 // not let that release wait on the Save's own authority fence; the
                 // finally below would otherwise be unreachable.
@@ -14712,7 +15007,7 @@ export function attach_viewer(
                     return;
                 }
                 show_owner_error(
-                    `Failed to save: ${error instanceof Error ? error.message : String(error)}`,
+                    legacy_cell_writer(error) ?? `Failed to save: ${error instanceof Error ? error.message : String(error)}`,
                 );
                 void post_to_receiver({
                     type: 'saveResult',
@@ -14749,13 +15044,28 @@ export function attach_viewer(
             }
         }
 
+        // Direct Save can be the first durable acknowledgement of the
+        // submitted worksheets. It cannot settle a later refusal.
+        if (refused_at_save && identity.editSessionId === pending_edit_sequence_session_id) {
+            for (const target of operation.durableTargets) {
+                const failed = refused_at_save.get(worksheet_target_key(target));
+                if (failed === undefined) continue;
+                settle_sheet_post(identity.editSessionId, target, failed);
+                highest_acknowledged_edit_sequence = Math.max(highest_acknowledged_edit_sequence, failed);
+            }
+            resolve_pending_edit_ack_waiters();
+        }
         // Atomically prevent every attachment from claiming or projecting edits
         // until the durable pending-state clear finishes.
         const succeeded_lifecycle = finish_save_lifecycle(identity, 'succeeded');
+        const cleanup_scope: EditCleanupScope = version_write
+            ? { type: 'cellSave' }
+            : { type: 'worksheets', targets: operation.durableTargets };
         let cleanup_operation = begin_edit_cleanup(
             identity.editSessionId,
             operation,
             write_fence?.release,
+            cleanup_scope,
         );
         if (!cleanup_operation) {
             cleanup_operation = Symbol(file_key);
@@ -14765,10 +15075,7 @@ export function attach_viewer(
                 file_edit_state.phase = {
                     type: 'cleanupPending',
                     operation: cleanup_operation,
-                    scope: {
-                        type: 'worksheets',
-                        targets: operation.durableTargets,
-                    },
+                    scope: cleanup_scope,
                 };
             }
             console.error('CSV save lost edit ownership after writeFile');
@@ -14780,8 +15087,15 @@ export function attach_viewer(
             lifecycle: succeeded_lifecycle,
             ...(save_receipt === undefined ? {} : { receipt: save_receipt }),
             ...(stored_cell_writes === undefined ? {} : { storedCells: stored_cell_writes }),
+            ...(versioned ? { xlsxDigest: saved_digest } : {}),
         });
         notify_edit_state();
+        for (const [name, count] of lost_format) {
+            show_owner_warning(`Saved ${count.toLocaleString()} ${count === 1 ? 'cell' : 'cells'} on “${name}” without the original formatting or metadata because the workbook definitions changed.`);
+        }
+        for (const [name, count] of unrecorded) {
+            show_owner_warning(`Saved the file. Undo can restore only the text of ${count.toLocaleString()} edited ${count === 1 ? 'cell' : 'cells'} on “${name}”.`);
+        }
         const moved_as_values = plan.cells_as_values?.counts?.moved ?? 0;
         if (moved_as_values > 0) {
             show_owner_warning(
@@ -14801,10 +15115,7 @@ export function attach_viewer(
             );
         });
 
-        void clear_pending_edits({
-            type: 'worksheets',
-            targets: operation.durableTargets,
-        }, true).then((snapshot) => {
+        void clear_pending_edits(cleanup_scope, true).then((snapshot) => {
             finish_edit_cleanup(cleanup_operation, true, snapshot);
             if (!disposed) update_session_state_material(snapshot, false);
         }).catch((error) => {
@@ -14963,6 +15274,36 @@ export function attach_viewer(
         }
     }
 
+    function direct_save_reason(error: unknown): string | undefined {
+        if (error instanceof VersionDirectoryFullError) return 'The recovery draft is too large.';
+        return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-database-writer'
+            ? 'An older version of Table Viewer has another file open.' : undefined;
+    }
+
+    function legacy_cell_writer(error: unknown): string | undefined {
+        return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-cell-writer'
+            ? 'This workbook is open in an older version of Table Viewer. Finish saving and close it there, then save here.'
+            : undefined;
+    }
+
+    let warned_pending_session: string | undefined;
+    function report_pending_failure(id: string, sequence: number, target: WorksheetTarget, error?: unknown): void {
+        refuse_pending_edit_ack(id, sequence, target);
+        if (disposed || id !== active_edit_session_id || warned_pending_session === id) return;
+        warned_pending_session = id;
+        show_owner_warning(legacy_cell_writer(error)
+            ?? 'The latest edits could not be kept for recovery. Keep this window open and save the file before closing.');
+    }
+
+    function pending_write_result(write: Promise<void>, id: string, sequence: number, target: WorksheetTarget): Promise<void> {
+        return write.catch((error) => {
+            // Refuse the flush for this generation, but a handled capacity
+            // warning must not poison drain after a successful direct Save.
+            report_pending_failure(id, sequence, target, error);
+            if (!direct_save_reason(error)) throw error;
+        });
+    }
+
     const receive_webview_message = async (msg: WebviewMessage): Promise<void> => {
         options.integrationTestPort?.on_webview_message(msg);
         if (disposed) return;
@@ -14982,6 +15323,7 @@ export function attach_viewer(
                 }
                 renderer_ready = true;
                 renderer_understands_layout = msg.structuralLayout === WEBVIEW_STRUCTURAL_LAYOUT_VERSION;
+                renderer_understands_versions = msg.cellVersions === true;
                 // A new renderer has no notice bar yet: the next durable read
                 // re-posts an unresolved structural save.
                 posted_unresolved_save_id = undefined;
@@ -15018,6 +15360,8 @@ export function attach_viewer(
                 replay_leases.clear();
                 replay_preparation_in_flight = false;
                 pending_edit_sequence_session_id = undefined;
+                failed_sheet_posts.clear();
+                refused_edit_publication = undefined;
                 highest_pending_edit_sequence = 0;
                 highest_acknowledged_edit_sequence = 0;
                 // The inbound ready message guarantees the receiver is installed;
@@ -15244,6 +15588,11 @@ export function attach_viewer(
                         );
                     }
                 } finally {
+                    // The receiver may have different draft capabilities even
+                    // when this panel still owns the same edit session.
+                    if (session.ready_epoch_is_current(begun.receiverEpoch) && owns_edit_session()) {
+                        recapture_edit_capabilities();
+                    }
                     const ready = session.complete_ready(begun.receiverEpoch);
                     needs_initial_source = ready.type === 'needsInitialSource';
                 }
@@ -15913,8 +16262,7 @@ export function attach_viewer(
                 // would rebuild version-2 Pending Changes from the fields it
                 // knows and overwrite the layout on its first publication.
                 const denied_by_layout_peer = edit_state !== undefined
-                    && !renderer_understands_layout
-                    && stored_pending_edits_version(edit_state.state) === 2;
+                    && !renderer_can_edit_draft(edit_state.state);
                 // An unresolved structural save: until the user says whether it
                 // finished, no edit may build on either reading of the file.
                 const blocking_intent = edit_state === undefined
@@ -17146,9 +17494,15 @@ export function attach_viewer(
             case 'resolveStructuralSave':
                 if (editing_supported) await handle_resolve_structural_save(msg);
                 return;
+            case 'captureCellVersions': {
+                const captured = capture_copy(msg);
+                copy_capture = Promise.all([copy_capture, captured]).then(() => undefined);
+                await captured;
+                return;
+            }
             case 'saveCsv':
                 if (editing_supported) {
-                    const save = handle_save(msg.operation, msg.storedCellKeys);
+                    const save = handle_save(msg.operation, msg.storedCellKeys, msg.liveCellVersions);
                     active_save_drain = save;
                     try {
                         await save;
@@ -17179,7 +17533,7 @@ export function attach_viewer(
                     // A replayed sequence whose first write is still queued is
                     // that write's to acknowledge or refuse.
                     if (reason !== 'sequence-claimed-but-unacknowledged') {
-                        refuse_pending_edit_ack(msg.editSessionId, msg.sequence);
+                        refuse_pending_edit_ack(msg.editSessionId, msg.sequence, msg.changes);
                     }
                 };
                 if (
@@ -17208,12 +17562,14 @@ export function attach_viewer(
                     });
                     return;
                 }
-                const changes = own_wire_pending_changes(msg.changes, wire_pending_changes_format);
+                const changes = own_wire_pending_changes(msg.baseDigest === undefined ? msg.changes : {
+                    ...msg.changes, cells: expand_cell_bases(msg.changes?.cells, msg.baseDigest),
+                }, wire_pending_changes_format);
                 // Captured now: a reload before the queued write must not
                 // change how this renderer's publication is read.
                 const publisher_understands_layout = renderer_understands_layout;
                 if (!changes) {
-                    drop_publication('malformed-changes');
+                    report_pending_failure(msg.editSessionId, msg.sequence, msg.changes);
                     return;
                 }
                 const message_target: WorksheetTarget = {
@@ -17230,18 +17586,14 @@ export function attach_viewer(
                     });
                     return;
                 }
-                if (pending_edit_sequence_session_id !== msg.editSessionId) {
-                    pending_edit_sequence_session_id = msg.editSessionId;
-                    highest_pending_edit_sequence = 0;
-                    highest_acknowledged_edit_sequence = 0;
-                }
+                start_publication_session(msg.editSessionId);
                 if (!Number.isSafeInteger(msg.sequence) || msg.sequence <= 0) {
                     drop_publication('invalid-sequence');
                     return;
                 }
                 const sequence = msg.sequence;
                 if (sequence <= highest_pending_edit_sequence) {
-                    if (sequence <= highest_acknowledged_edit_sequence) {
+                    if (sequence <= highest_acknowledged_edit_sequence && !failed_post(msg.editSessionId, message_target, sequence)) {
                         await post_to_receiver({
                             type: 'pendingChangesAcknowledged',
                             editSessionId: msg.editSessionId,
@@ -17598,10 +17950,10 @@ export function attach_viewer(
                     }, receiver_epoch);
                     resolve_pending_edit_ack_waiters();
                 }).finally(() => pending_edit_admissions.delete(admission));
-                pending_edit_writes = write;
-                const append_tail = write.then(() => {}, () => {});
+                pending_edit_writes = pending_write_result(write, edit_session_id, sequence, posted_target);
+                const append_tail = pending_edit_writes.then(() => {}, () => {});
                 append_admission_tails.set(APPEND_ADMISSION_AUTHORITY_TAIL, append_tail);
-                await write;
+                await pending_edit_writes;
                 if (append_admission_tails.get(APPEND_ADMISSION_AUTHORITY_TAIL) === append_tail) {
                     append_admission_tails.delete(APPEND_ADMISSION_AUTHORITY_TAIL);
                 }
@@ -17624,11 +17976,7 @@ export function attach_viewer(
                         ))
                     )
                 ) return;
-                if (pending_edit_sequence_session_id !== msg.editSessionId) {
-                    pending_edit_sequence_session_id = msg.editSessionId;
-                    highest_pending_edit_sequence = 0;
-                    highest_acknowledged_edit_sequence = 0;
-                }
+                start_publication_session(msg.editSessionId);
                 // Older in-process tests and pre-upgrade renderers may omit the
                 // sequence. Admit those through the same serialized legacy path while
                 // every current renderer supplies an explicit webview-monotonic value.
@@ -17636,7 +17984,7 @@ export function attach_viewer(
                     ? msg.sequence
                     : highest_pending_edit_sequence + 1;
                 if (sequence <= highest_pending_edit_sequence) {
-                    if (sequence <= highest_acknowledged_edit_sequence) {
+                    if (sequence <= highest_acknowledged_edit_sequence && !failed_post(msg.editSessionId, message_target, sequence)) {
                         await post_to_receiver({
                             type: 'pendingEditsAcknowledged',
                             editSessionId: msg.editSessionId,
@@ -17654,14 +18002,24 @@ export function attach_viewer(
                 // The wire variant also guards the record shape itself: a
                 // renderer posting `null` or a non-record entry must not throw
                 // past the handler — that entry is dropped, the rest survive.
-                const edits = msg.edits
-                    ? Object.fromEntries(
-                        Object.entries(msg.edits).flatMap(([key, entry]) => {
-                            const sanitized = sanitized_wire_dirty_entry(entry);
-                            return sanitized ? [[key, sanitized] as const] : [];
-                        }),
-                    )
-                    : null;
+                const proposed = expand_cell_bases(msg.edits, msg.baseDigest);
+                if (msg.baseDigest !== undefined && proposed === undefined) {
+                    report_pending_failure(msg.editSessionId, sequence, message_target);
+                    return;
+                }
+                const edits: Record<string, CsvDirtyEntry> | null = proposed ? Object.create(null) : null;
+                if (edits && proposed) {
+                    for (const [key, entry] of Object.entries(proposed)) {
+                        const sanitized = sanitized_wire_dirty_entry(entry);
+                        if (sanitized) edits[key] = sanitized;
+                        else if (msg.baseDigest !== undefined || entry?.baseDigest !== undefined || entry?.storedValue !== undefined) {
+                            // An incomplete versioned post must not erase the
+                            // last generation this panel promised to recover.
+                            report_pending_failure(edit_session_id, sequence, message_target);
+                            return;
+                        }
+                    }
+                }
                 const admission = Symbol(edit_session_id);
                 pending_edit_admissions.add(admission);
                 // The sheet the post names. Writes land in that slot only, so a
@@ -17811,9 +18169,12 @@ export function attach_viewer(
                             editSessionId: sanitized_edit_session_suffix(edit_session_id),
                             sequence,
                         });
+                        refuse_pending_edit_ack(edit_session_id, sequence, posted_target);
                         return;
                     }
-                    if (result.type !== 'aborted') {
+                    if (result.type === 'aborted') {
+                        refuse_pending_edit_ack(edit_session_id, sequence, posted_target);
+                    } else {
                         retire_pending_edit_target(
                             edit_session_id,
                             posted_target,
@@ -17920,8 +18281,8 @@ export function attach_viewer(
                 }).finally(() => {
                     pending_edit_admissions.delete(admission);
                 });
-                pending_edit_writes = write;
-                await write;
+                pending_edit_writes = pending_write_result(write, edit_session_id, sequence, posted_target);
+                await pending_edit_writes;
                 return;
             }
             case 'prepareHistoryReplay': {
