@@ -63,7 +63,7 @@ export { worksheet_identity_key } from './worksheet-identity';
 import type { FormulaAnchors } from './formula-anchors';
 import type { ColumnIdentity } from './worksheet-layout';
 import { is_plain_record } from './plain-record';
-import { own_stored_cell_restore, stored_cell_restores_equal, type StoredCellRestore } from './stored-cell';
+import { own_stored_cell_restore, stored_cell_restores_equal, stored_cells_match, type StoredCellRestore } from './stored-cell';
 import type { WorksheetStoredCellKeys, WorksheetStoredCellWrites } from './stored-cell-receipt';
 import { is_canonical_cell_key } from './cell-key';
 import { MAX_SHEET_COLUMNS } from './spreadsheet-safety';
@@ -3367,6 +3367,13 @@ export function dirty_entry_base_formatting_unknown(entry: CsvDirtyEntry): boole
  */
 export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     if (!dirty_entry_value_dimension_present(entry)) return false;
+    // A restore puts back another stored cell than the one it expects, however
+    // alike the two read (`1` over `1.0`, the number 1000 over the text): a
+    // write, though the file's text already reads as the value.
+    const restore = entry.storedValue;
+    if (restore?.over !== undefined && restore.value === entry.value && !stored_cells_match(restore.cell, restore.over)) {
+        return true;
+    }
     const changed_from_original = entry.value !== entry.base
         || !optional_runs_equal(entry.valueRuns, entry.baseRuns);
 

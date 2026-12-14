@@ -1300,7 +1300,7 @@ function restore_reads_as_typed(stored: StoredCell, value: string): boolean {
  * number its formats would show as other text), as `sheetIndex:row:col`.
  */
 function restores_not_writable(
-    worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
+    worksheets: readonly CsvSaveWorksheetOperation[],
     raw: Uint8Array,
 ): Set<string> {
     const keys: string[] = [];
@@ -1309,7 +1309,7 @@ function restores_not_writable(
         for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
             // Once the person acknowledged a conflict on it, a restore no
             // longer expects a cell; the writer then writes its text.
-            if (restore_guard(entry) === undefined) continue;
+            if (!writes_restore(worksheet, key, entry)) continue;
             const cell = restored_stored_cell(entry, entry.value)!;
             keys.push(`${worksheet.sheetIndex}:${key}`);
             restores.push({ cell, value: entry.value });
@@ -1338,6 +1338,15 @@ function stored_cell_kind_of(cell: StoredCell): StoredCellKind {
         case 'd': return 'i';
         default: return cell.v === undefined || cell.v.trim() === '' ? 'x' : 'n';
     }
+}
+
+/**
+ * Whether this Save writes `entry`'s restore at `key`, still expecting a
+ * cell: only a cell it writes (`edits`) is guarded. An entry it doesn't
+ * write leaves the cell as it is, whatever the file stores.
+ */
+function writes_restore(worksheet: CsvSaveWorksheetOperation, key: string, entry: CsvDirtyEntry): boolean {
+    return Object.prototype.hasOwnProperty.call(worksheet.edits, key) && restore_guard(entry) !== undefined;
 }
 
 /** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
@@ -8390,7 +8399,7 @@ export function attach_viewer(
      * a read of those bytes.
      */
     function restore_rejection(
-        worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
+        worksheets: readonly CsvSaveWorksheetOperation[],
         current: (sheet_index: number, keys: readonly (readonly [number, number])[]) => ReadonlyMap<string, StoredCell | null | undefined>,
         raw: Uint8Array,
         src: DataSource,
@@ -8402,7 +8411,7 @@ export function attach_viewer(
             const guarded: Record<string, CsvDirtyEntry> = {};
             const keys: (readonly [number, number])[] = [];
             for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
-                if (restore_guard(entry) === undefined) continue;
+                if (!writes_restore(worksheet, key, entry)) continue;
                 const coordinates = parse_cell_key(key);
                 if (coordinates === undefined) continue;
                 guarded[key] = entry;

@@ -167,6 +167,18 @@ async function open_cell(fixture: Fixture) {
         await settle(opened);
     };
 
+    /** What the grid shows once the refresh after a Save lands: the file's text, as the reader reads it. */
+    const reread = async () => {
+        const source = await build_source_from_buffer(viewer.file.bytes, 'undo.xlsx');
+        try {
+            const base = cell_edit_base((source.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[])[0]!, 'markdown');
+            file.set(key, history_value(base.text, base.rich, base.formula));
+            return base.text;
+        } finally {
+            source.close();
+        }
+    };
+
     const link_and_save = async (link: CellHyperlink) => {
         const base = file.get(key)!;
         const entry = make_dirty_entry(base.text, base.text, base.runs, base.runs, link, fileLink);
@@ -183,7 +195,7 @@ async function open_cell(fixture: Fixture) {
         await settle(since);
     };
 
-    return { viewer, shown, key, save, settle, replay, edit_and_save, link_and_save, physical_revision, file, history };
+    return { viewer, shown, key, save, settle, replay, reread, edit_and_save, link_and_save, physical_revision, file, history };
 }
 
 describe('Undo after Save restores the stored cell exactly', () => {
@@ -944,5 +956,47 @@ describe('Undo after Save restores a formatted number exactly, under the workboo
         });
         expect(await cell.save({ [cell.key]: restored })).toMatchObject({ success: true });
         expect(saved_cell(viewer.file.bytes, 'A1')).toBe('<c r="A1" s="4" t="inlineStr"><is><t xml:space="preserve">SKU123</t></is></c>');
+    });
+});
+
+describe('Undo after Save restores the stored cell when the file already reads as its text', () => {
+    let viewer: OpenXlsx | undefined;
+    afterEach(() => {
+        viewer?.dispose();
+        viewer = undefined;
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    it.each<[string, Fixture, string]>([
+        ['the number 1 saved as 1.0', { stored: '<c r="A1"><v>1</v></c>' }, '1.0'],
+        ['the number 1000 saved as 1e3', { stored: '<c r="A1"><v>1000</v></c>' }, '1e3'],
+        ['the text 1000 saved as 1e3', { stored: '<c r="A1" t="inlineStr"><is><t>1000</t></is></c>' }, '1e3'],
+        ['a shared string 1000 saved as 1e3', { stored: '<c r="A1" t="s"><v>1</v></c>', sharedStrings: ['x', '1000'] }, '1e3'],
+    ])('restores %s', async (_name, fixture, typed) => {
+        const cell = await open_cell(fixture);
+        viewer = cell.viewer;
+        await cell.edit_and_save(typed);
+        // The refresh shows the saved cell as the text the original read as.
+        expect(await cell.reread()).toBe(cell.shown.text);
+        const undone = cell.replay('undo');
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(fixture.stored);
+    });
+
+    it('guards only a restore the Save writes, not one left in its entries unwritten', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>7</v></c>' });
+        viewer = cell.viewer;
+        // Its text is the file's, and it puts back the cell it expects: nothing
+        // to write, so the 7 another program left is no conflict.
+        const unwritten = make_dirty_entry('7', '7', undefined, undefined, undefined, undefined, {
+            formattingKnown: true,
+            storedValue: { value: '7', cell: { v: '7.0' }, over: { v: '7.0' } },
+        });
+        const typed = make_dirty_entry('5', '0', undefined, undefined, undefined, undefined, { formattingKnown: true });
+        expect(await viewer.save([{ sheetIndex: 0, cells: { [cell.key]: unwritten, '0:1': typed } }])).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe('<c r="A1"><v>7</v></c>');
+        expect(saved_cell(viewer.file.bytes, 'B1')).toBe('<c r="B1"><v>5</v></c>');
     });
 });
