@@ -968,6 +968,16 @@ function shows_saved_cell(value: HistoryValue, saved: SavedCellContent): boolean
     return after !== undefined && cell !== undefined && stored_cells_match(cell, after);
 }
 
+/**
+ * Whether `value` puts back another stored cell than the one the save left,
+ * though both read as the same text (the number 1e3 and the text 1000): a
+ * Redo of it still has a cell to write.
+ */
+function restores_other_cell(value: HistoryValue, saved: SavedCellContent): boolean {
+    const after = saved.stored?.after;
+    return after !== undefined && value.restore !== undefined && !stored_cells_match(value.restore.cell, after);
+}
+
 /** The overlay that shows `value` and `link` over what the save wrote. */
 function overlay_over_saved(
     state: CellOverlayState,
@@ -981,7 +991,9 @@ function overlay_over_saved(
     // A dimension the save did not write keeps its recorded membership.
     const value_present = saved.value === undefined
         ? recorded !== undefined
-        : !history_values_equal(value, saved.value) && !shows_saved_cell(value, saved);
+        : history_values_equal(value, saved.value)
+            ? restores_other_cell(value, saved)
+            : !shows_saved_cell(value, saved);
     const link_present = saved.hyperlink === undefined
         ? link_in_overlay(state)
         : !hyperlinks_equal(link, saved.hyperlink.value);

@@ -1026,6 +1026,26 @@ describe('Undo after Save restores the stored cell when the file already reads a
         expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
     });
 
+    it('redoes a saved Undo that put back text reading as the number it replaced', async () => {
+        const original = '<c r="A1" t="inlineStr"><is><t>1000</t></is></c>';
+        const cell = await open_cell({ stored: original });
+        viewer = cell.viewer;
+        await cell.edit_and_save('1e3');
+        const numeric = saved_cell(viewer.file.bytes, 'A1');
+        expect(await cell.reread()).toBe('1000');
+        const revision = cell.physical_revision();
+        const other = make_dirty_entry('9', '0', undefined, undefined, undefined, undefined, { formattingKnown: true });
+        expect(await cell.save({ ...cell.replay('undo'), '0:1': other })).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
+        await cell.settle(revision);
+        expect(await cell.reread()).toBe('1000');
+        // Both cells read as 1000, but Redo still has the number to put back.
+        const redo = cell.replay('redo');
+        expect(redo[cell.key]).toBeDefined();
+        expect(await cell.save(redo)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(numeric);
+    }, 60_000);
+
     it('guards only a restore the Save writes, not one left in its entries unwritten', async () => {
         const cell = await open_cell({ stored: '<c r="A1"><v>7</v></c>' });
         viewer = cell.viewer;
