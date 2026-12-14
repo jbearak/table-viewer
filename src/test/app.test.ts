@@ -34612,6 +34612,46 @@ describe('a Save conflict over a stored type that could not be trusted (r26 revi
             .toMatchObject({ type: 'conflicts', keys: [key] });
     });
 
+    it('keeps a stored-cell restore conflict visible after adopting the file side', async () => {
+        const entry = {
+            value: '#DIV/0!',
+            base: '42',
+            formattingKnown: true as const,
+            storedValue: {
+                value: '#DIV/0!',
+                cell: { t: 'e' as const, v: '#DIV/0!' },
+                over: { v: '42', s: 1 },
+            },
+        };
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, { capabilities: caps }));
+        await acquire_editing_session(post_message);
+        await act(async () => { store().commit(session, key, entry); });
+        await report_grid_editing(true, true, [], { [key]: entry });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: false,
+            lifecycle: {
+                revision: 12, state: 'failed',
+                operation: { ...operation, worksheets: [{
+                    sheetIndex: 0, sheetName: sheet, edits: { [key]: entry.value }, dirtyEdits: { [key]: entry },
+                }] },
+            },
+            rejection: {
+                reason: 'baseMismatch', worksheetOperationIndex: 0, keys: [key],
+                observedBases: { [key]: { value: '42', kind: 'n' } },
+            },
+        });
+        await report_grid_editing(true, true, [], { [key]: entry });
+        expect(props().host_rejected_keys).toEqual([key]);
+        await adopt_host_read();
+        expect(store().get(key)).toMatchObject({ fileKindUnknown: true });
+        expect({
+            keys: props().host_rejected_keys,
+            hasBanner: container!.querySelector('.external-change-banner') !== null,
+        }).toEqual({ keys: [key], hasBanner: true });
+    });
+
     /** The rejection's host read, adopted as GridShell does, after `before` ran. */
     async function reject_after(before: () => void) {
         const { post_message } = await render_app();

@@ -906,9 +906,19 @@ const EMPTY_CONFLICTS: readonly PendingStructuralConflict[] = Object.freeze([]);
 const GRID_FOCUS_RESTORE_RETRY_MS = 16;
 const EXTERNAL_CHANGE_FORMATTING_COMPARISON_BUDGET = 1_000_000;
 
-/** `entry` without `fileKindUnknown`, for matching a judged edit (`live_rejected_keys`). */
+/**
+ * `entry` without the state its conflict itself changes, for matching a
+ * judged edit (`live_rejected_keys`): `fileKindUnknown`, and the stored cell a
+ * restore expects (`storedValue.over`), which adopting the host's read drops
+ * (`EditSessionStore.observe_file_bases`).
+ */
 function without_kind_unknown(entry: CsvDirtyEntry): CsvDirtyEntry {
-    return entry.fileKindUnknown === true ? copy_dirty_entry(entry, { fileKindUnknown: undefined }) : entry;
+    const restore = entry.storedValue;
+    if (entry.fileKindUnknown !== true && restore?.over === undefined) return entry;
+    return copy_dirty_entry(entry, {
+        fileKindUnknown: undefined,
+        ...(restore?.over === undefined ? {} : { storedValue: { value: restore.value, cell: restore.cell } }),
+    });
 }
 
 function review_value(value: string): string {
