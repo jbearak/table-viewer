@@ -43,6 +43,10 @@ export function pending_version_ids(slots: PendingSlots): Set<string> {
 /** Reserve the other half for the referencing entries. */
 export const MAX_VERSION_STORAGE_BYTES = MAX_HISTORY_ACTION_ENCODED_BYTES / 2;
 
+/** Two individually valid sets of versions cannot share a new draft.
+ * A malformed or oversized directory read from disk never raises this. */
+export class VersionDirectoryFullError extends RangeError {}
+
 export interface VersionRecord {
     readonly encoded: string;
     readonly dependency: string;
@@ -86,7 +90,7 @@ export function pack_versions(ids: Iterable<string>, records: Pick<ReadonlyMap<s
         const record = records.get(id);
         if (record === undefined) throw new Error('Missing draft cell version.');
         cost += record.cost;
-        if (cost > MAX_VERSION_STORAGE_BYTES) throw new RangeError('Version directory exceeds the history budget.');
+        if (cost > MAX_VERSION_STORAGE_BYTES) throw new VersionDirectoryFullError('Version directory exceeds the history budget.');
         const { dependency, encoded } = record;
         const size = Buffer.byteLength(encoded) + 1;
         const header = dependency.length + 5;

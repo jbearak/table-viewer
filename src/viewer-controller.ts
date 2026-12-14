@@ -63,7 +63,7 @@ import {
 } from './spreadsheet-safety';
 import { prepare_csv_serializer, serialize_delimited_values } from './serialize-csv';
 import { SqliteFileStateError } from './sqlite-file-state-errors';
-import { pending_version_ids, stored_cell_kind_of } from './cell-version-pages';
+import { pending_version_ids, stored_cell_kind_of, VersionDirectoryFullError } from './cell-version-pages';
 import { XlsxCellVersions, version_keys, capture_written_cells, ABSENT_CELL } from './xlsx-cell-versions';
 import { is_cell_version, stored_cell_reads_as, stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
 import {
@@ -5611,6 +5611,9 @@ export function attach_viewer(
         },
         onCurrentAdoptionAcknowledged: (adoption) => {
             if (disposed || session.current_adoption() !== adoption) return;
+            const digest = adoption.source === 'commitReceipt'
+                ? adoption.receipt.resultingBasis.physicalDigest
+                : adoption.authority.physicalDigest;
             const rehydration_rejection = pending_rehydration_rejections.get(adoption);
             pending_rehydration_rejections.delete(adoption);
             if (
@@ -5624,6 +5627,7 @@ export function attach_viewer(
                     success: false,
                     lifecycle,
                     rejection: rehydration_rejection.rejection,
+                    ...(file_format.id === 'xlsx' && renderer_understands_versions ? { xlsxDigest: digest } : {}),
                 }, session.current_receiver_epoch);
                 // This host-generated verdict did not lock or persist a save. Keep
                 // the failed envelope only long enough to deliver the existing
@@ -5634,9 +5638,6 @@ export function attach_viewer(
                     'failed',
                 );
             }
-            const digest = adoption.source === 'commitReceipt'
-                ? adoption.receipt.resultingBasis.physicalDigest
-                : adoption.authority.physicalDigest;
             for (const [index, warning] of (adoption.warnings ?? []).entries()) {
                 const basis = digest
                     ?? (adoption.source === 'commitReceipt'
@@ -14244,20 +14245,17 @@ export function attach_viewer(
             ))) {
                 throw new Error('The pending-row authority changed before Save began.');
             }
-            // An older client can still have a Save in flight on a different
-            // file. Leave the reader protocol alone until it has cleared its
-            // own draft. Journal this write against the last acknowledged
-            // generation using the older client's existing v2 intent. The
-            // workbook still receives the complete, checked in-memory edits.
+            // A live older client or a full version directory prevents a
+            // new recovery draft. Journal the write against the previous
+            // generation. The workbook still gets the checked edits.
             let prior_revision: number | undefined;
             const blocking_intent = await persist_accepted_save(operation).catch((error) => {
-                if (!versioned || !(error instanceof SqliteFileStateError)
-                    || error.metadata.operation !== 'legacy-database-writer') throw error;
+                const reason = direct_save_reason(error);
+                if (!versioned || !reason) throw error;
                 persisted_save_targets.delete(identity);
                 prior_revision = durable_snapshot.revision;
                 const count = identity.worksheets.reduce((total, sheet) => total + Object.keys(sheet.dirtyEdits).length, 0);
-                show_owner_warning('An older version of Table Viewer has another file open. '
-                    + 'Saving ' + count.toLocaleString() + (count === 1 ? ' edit' : ' edits')
+                show_owner_warning(reason + ' Saving ' + count.toLocaleString() + (count === 1 ? ' edit' : ' edits')
                     + ' directly to the workbook. Until Save finishes, only the previous draft is recoverable.');
                 return undefined;
             });
@@ -14372,7 +14370,9 @@ export function attach_viewer(
                         const restore = entry.storedValue;
                         if (!restore || is_cell_version(restore.cell)) continue;
                         const { s, cm, vm, ph, ...bare } = restore.cell;
-                        dirty[key] = stored_cell_reads_as(bare, entry.value)
+                        // A rich string can itself name the changed palette,
+                        // theme or font. Keep its text literal on this fallback.
+                        dirty[key] = !bare.is && !bare.si && stored_cell_reads_as(bare, entry.value)
                             ? { ...entry, storedValue: { ...restore, cell: bare } }
                             : { ...entry, storedValue: undefined, valueKind: 't' };
                         const name = sheet.sheetName ?? String(sheet.sheetIndex + 1);
@@ -15185,6 +15185,12 @@ export function attach_viewer(
         }
     }
 
+    function direct_save_reason(error: unknown): string | undefined {
+        if (error instanceof VersionDirectoryFullError) return 'The recovery draft is too large.';
+        return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-database-writer'
+            ? 'An older version of Table Viewer has another file open.' : undefined;
+    }
+
     function legacy_cell_writer(error: unknown): string | undefined {
         return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-cell-writer'
             ? 'This workbook is open in an older version of Table Viewer. Finish saving and close it there, then save here.'
@@ -15198,6 +15204,15 @@ export function attach_viewer(
         warned_pending_session = id;
         show_owner_warning(legacy_cell_writer(error)
             ?? 'The latest edits could not be kept for recovery. Keep this window open and save the file before closing.');
+    }
+
+    function pending_write_result(write: Promise<void>, id: string, sequence: number): Promise<void> {
+        return write.catch((error) => {
+            // Refuse the flush for this generation, but a handled capacity
+            // warning must not poison drain after a successful direct Save.
+            report_pending_failure(id, sequence, error);
+            if (!direct_save_reason(error)) throw error;
+        });
     }
 
     const receive_webview_message = async (msg: WebviewMessage): Promise<void> => {
@@ -17843,13 +17858,10 @@ export function attach_viewer(
                     }, receiver_epoch);
                     resolve_pending_edit_ack_waiters();
                 }).finally(() => pending_edit_admissions.delete(admission));
-                pending_edit_writes = write;
-                const append_tail = write.then(() => {}, () => {});
+                pending_edit_writes = pending_write_result(write, edit_session_id, sequence);
+                const append_tail = pending_edit_writes.then(() => {}, () => {});
                 append_admission_tails.set(APPEND_ADMISSION_AUTHORITY_TAIL, append_tail);
-                await write.catch((error) => {
-                    report_pending_failure(edit_session_id, sequence, error);
-                    if (!(error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-database-writer')) throw error;
-                });
+                await pending_edit_writes;
                 if (append_admission_tails.get(APPEND_ADMISSION_AUTHORITY_TAIL) === append_tail) {
                     append_admission_tails.delete(APPEND_ADMISSION_AUTHORITY_TAIL);
                 }
@@ -18178,11 +18190,8 @@ export function attach_viewer(
                 }).finally(() => {
                     pending_edit_admissions.delete(admission);
                 });
-                pending_edit_writes = write;
-                await write.catch((error) => {
-                    report_pending_failure(edit_session_id, sequence, error);
-                    if (!(error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-database-writer')) throw error;
-                });
+                pending_edit_writes = pending_write_result(write, edit_session_id, sequence);
+                await pending_edit_writes;
                 return;
             }
             case 'prepareHistoryReplay': {

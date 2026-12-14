@@ -271,6 +271,8 @@ interface StyleElement {
     readonly inner: string;
 }
 
+type StyleBinding = (name: string, attributes: readonly (readonly [string, string])[]) => string | undefined;
+
 type CanonicalOpenToken = readonly [
     'open',
     string,
@@ -313,6 +315,7 @@ function style_elements(styles: string, section_name: string, element_name: stri
 function canonical_style_markup(
     markup: string,
     used_prefixes?: Set<string>,
+    binding?: StyleBinding,
 ): readonly unknown[] {
     const tokens: unknown[] = [];
     let position = 0;
@@ -383,6 +386,8 @@ function canonical_style_markup(
         }
         attributes.sort(([left], [right]) => left.localeCompare(right));
         tokens.push(['open', name, attributes, self_closing]);
+        const resolved = binding?.(name.slice(name_colon + 1), attributes);
+        if (resolved !== undefined) tokens.push(['binding', resolved]);
         position = end + 1;
     }
     return tokens;
@@ -428,7 +433,7 @@ function append_style_dependency_fingerprint(
     tables: AppendStyleTables,
     cell_style_indexes: readonly (number | null)[],
     row_style_index?: number,
-    theme?: () => string,
+    binding?: StyleBinding,
 ): string {
     const selected = [...new Set([
         ...cell_style_indexes.map((style) => style ?? row_style_index ?? 0),
@@ -439,14 +444,8 @@ function append_style_dependency_fingerprint(
         return `sha256:${createHash('sha256').update(JSON.stringify({ selected })).digest('hex')}`;
     }
     const used_prefixes = new Set<string>();
-    let theme_dependency: string | undefined;
-    const canonical = (element: StyleElement | undefined): readonly unknown[] | null => {
-        if (element === undefined) return null;
-        const xml = element.open + element.inner;
-        // A color index or font scheme is local to the workbook theme.
-        if (theme && /\stheme\s*=|<(?:[\w.-]+:)?scheme\b/.test(xml)) theme_dependency = theme();
-        return canonical_style_markup(xml, used_prefixes);
-    };
+    const canonical = (element: StyleElement | undefined): readonly unknown[] | null =>
+        element === undefined ? null : canonical_style_markup(element.open + element.inner, used_prefixes, binding);
     const referenced = (xf: StyleElement, attribute: string): number => {
         const value = Number(get_xml_attr(xf.open, attribute) ?? 0);
         return Number.isSafeInteger(value) && value >= 0 ? value : -1;
@@ -492,7 +491,7 @@ function append_style_dependency_fingerprint(
                     && used_prefixes.has(name.slice('xmlns:'.length)));
         root = [tables.root_token[1], namespaces];
     }
-    return `sha256:${createHash('sha256').update(JSON.stringify({ root, dependency, theme_dependency })).digest('hex')}`;
+    return `sha256:${createHash('sha256').update(JSON.stringify({ root, dependency })).digest('hex')}`;
 }
 
 function assert_valid_append_style_request(
@@ -1911,7 +1910,8 @@ export function xlsx_version_styles(raw: Uint8Array) {
     const zip = ZipPackage.open(raw);
     const context = read_style_write_context(zip);
     const datemode = read_datemode(zip);
-    const tables = parse_append_style_tables(read_part_text(zip, '/xl/styles.xml'));
+    const styles = read_part_text(zip, '/xl/styles.xml');
+    const tables = parse_append_style_tables(styles);
     let theme_digest: string | undefined;
     const theme = () => {
         if (theme_digest !== undefined) return theme_digest;
@@ -1919,6 +1919,17 @@ export function xlsx_version_styles(raw: Uint8Array) {
         const rel = [...rels.values()].find((r) => !r.external && r.type.endsWith('/relationships/theme'));
         const path = rel ? resolve_target('xl/workbook.xml', rel.target) : 'xl/theme/theme1.xml';
         return theme_digest = createHash('sha256').update(read_part_bytes(zip, '/' + path) ?? '').digest('hex');
+    };
+    // A reference in a cell format or a string run has the same meaning.
+    // Only palette entries actually used by this cell affect its identity.
+    let palette: readonly StyleElement[] | undefined;
+    const binding: StyleBinding = (name, attributes) => {
+        if (name === 'scheme' || attributes.some(([key]) => key === 'theme')) return theme();
+        const indexed = attributes.find(([key]) => key === 'indexed');
+        if (!indexed) return undefined;
+        palette ??= style_elements(styles ?? '', 'indexedColors', 'rgbColor');
+        const color = palette[Number(indexed[1])];
+        return color ? get_xml_attr(color.open, 'rgb') ?? undefined : undefined;
     };
     const by_style = new Map<number, { dependency: string; format: import('./moved-cell-format').MovedCellFormat }>();
     let metadata: string | undefined;
@@ -1928,7 +1939,7 @@ export function xlsx_version_styles(raw: Uint8Array) {
         if (style === undefined) {
             const code = context.number_format_code(index);
             style = {
-                dependency: `${datemode}:${append_style_dependency_fingerprint(tables, [index], undefined, theme)}`,
+                dependency: `${datemode}:${append_style_dependency_fingerprint(tables, [index], undefined, binding)}`,
                 format: {
                     ...context.cell_font_style(index),
                     ...(code === undefined ? {} : {
@@ -1938,9 +1949,28 @@ export function xlsx_version_styles(raw: Uint8Array) {
             };
             by_style.set(index, style);
         }
-        if (cell.cm === undefined && cell.vm === undefined) return style;
-        metadata ??= createHash('sha256').update(read_part_bytes(zip, '/xl/metadata.xml') ?? '').digest('hex');
-        return { dependency: style.dependency + ':' + metadata, format: style.format };
+        if (!cell.is && !cell.si && cell.cm === undefined && cell.vm === undefined) return style;
+        const extra: string[] = [];
+        const visit = (nodes: readonly StoredXmlContent[]) => {
+            for (const node of nodes) {
+                if (typeof node === 'string') continue;
+                const resolved = binding(node.n, node.a ?? []);
+                if (resolved !== undefined) extra.push(resolved);
+                if (node.n === 'phoneticPr') {
+                    const font = tables.fonts[Number(node.a?.find(([key]) => key === 'fontId')?.[1])];
+                    if (font) extra.push(JSON.stringify(canonical_style_markup(font.open + font.inner, undefined, binding)));
+                }
+                if (node.c) visit(node.c);
+            }
+        };
+        visit(cell.is ?? cell.si ?? []);
+        if (cell.cm !== undefined || cell.vm !== undefined) {
+            metadata ??= createHash('sha256').update(read_part_bytes(zip, '/xl/metadata.xml') ?? '').digest('hex');
+            extra.push(metadata);
+        }
+        if (!extra.length) return style;
+        const hash = createHash('sha256').update(JSON.stringify(extra)).digest('hex');
+        return { dependency: style.dependency + ':' + hash, format: style.format };
     };
 }
 

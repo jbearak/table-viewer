@@ -117,11 +117,13 @@ file_state_store_contract('SQLite backend', () => {
 });
 
 describe('SQLite file-state persistence', () => {
-    it('keeps an accepted draft while a previous build can still be replacing the file', async () => {
+    it.each([false, true])('protects an accepted draft from a previous build (idle %s)', async (idle) => {
         const database = freshDatabase();
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
         const direct = new DatabaseSync(database.databasePath);
         const file = '/busy.xlsx';
+        const uptime = vi.spyOn(process, 'uptime').mockReturnValue(3600);
+        const activity = Date.now() - (idle ? 11 * 60_000 : 0);
         const accepted = { pendingEdits: [{ sheetName: 'Data', cells: { '0:0': { value: '7', base: '0' } } }] };
         const newer = { pendingEdits: [{ sheetName: 'Data', cells: {
             '0:0': { value: '8', base: '0', baseDigest: 'a'.repeat(64) },
@@ -132,7 +134,7 @@ describe('SQLite file-state persistence', () => {
             direct.prepare(`INSERT INTO writer_sessions (
                 writer_session_id, client_kind, client_version, negotiated_protocol, process_id,
                 opened_at_ms, last_activity_at_ms, opened_generation
-            ) VALUES ('prior', 'test', 'old', 1, ?, ?, ?, 1)`).run(process.pid, Date.now(), Date.now());
+            ) VALUES ('prior', 'test', 'old', 1, ?, ?, ?, 1)`).run(process.pid, activity, activity);
             direct.prepare(`INSERT INTO entry_leases VALUES ('bare-legacy-id', 'prior', ?, 0, 1)`).run(file);
             await expect(opened.store.compare_and_set(file, revision, newer)).rejects.toMatchObject({
                 category: 'protocol', metadata: { operation: 'legacy-cell-writer' },
@@ -146,11 +148,18 @@ describe('SQLite file-state persistence', () => {
             });
             expect(await opened.store.read(other)).toEqual(initial);
             expect(await opened.store.read(file)).toEqual({ state: accepted, revision });
+            if (idle) {
+                // The peer finishes its Save, leaving only an idle lease.
+                await opened.store.compare_and_set(file, revision, {});
+                expect((await opened.store.compare_and_set(other, initial.revision, newer)).type).toBe('committed');
+                return;
+            }
             // A closed writer can't complete a pending write. Its lease may outlive it.
             direct.exec("DELETE FROM writer_sessions WHERE writer_session_id = 'prior'");
             expect((await opened.store.compare_and_set(file, revision, newer)).type).toBe('committed');
             expect((await opened.store.read(file)).state).toEqual(newer);
         } finally {
+            uptime.mockRestore();
             direct.close();
             await opened.close();
         }

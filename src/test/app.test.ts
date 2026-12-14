@@ -34737,23 +34737,27 @@ describe('a Save conflict over a stored type that could not be trusted (r26 revi
         expect(container!.querySelector('.external-change-banner')).not.toBeNull();
     }
 
-    it('never adopts an older host read as evidence about the current file', async () => {
+    it.each(['a'.repeat(64), undefined, 'b'.repeat(64)])('only adopts a host read of the current XLSX revision (%s)', async (digest) => {
         const { post_message } = await render_app();
         await dispatch_host_message(initial_snapshot_message(meta, { capabilities: caps, xlsxDigest: 'b'.repeat(64) }));
         await acquire_editing_session(post_message);
         await act(async () => { store().commit(session, key, unconfirmed); });
         await report_grid_editing(true, true, [], { [key]: unconfirmed });
         await dispatch_host_message({
-            type: 'saveResult', success: false, xlsxDigest: 'a'.repeat(64),
-            lifecycle: { revision: 12, state: 'failed', operation },
+            type: 'saveResult', success: false, xlsxDigest: digest,
+            lifecycle: { revision: 12, state: 'failed', operation: { ...operation, saveRequestId: 'rehydration:1' } },
             rejection: {
                 reason: 'baseMismatch', worksheetOperationIndex: 0, keys: [key],
                 observedBases: { [key]: { value: '42', kind: 't' } },
             },
         });
-        expect(props().host_observed_bases).toBeUndefined();
-        await act(async () => { props().on_save_request?.(); });
-        expect(props().save_operation!.worksheets[0].dirtyEdits[key]).toEqual(unconfirmed);
+        if (digest === 'b'.repeat(64)) {
+            expect(props().host_observed_bases).toEqual({ [key]: { value: '42', kind: 't' } });
+        } else {
+            expect(props().host_observed_bases).toBeUndefined();
+            await act(async () => { props().on_save_request?.(); });
+            expect(props().save_operation!.worksheets[0].dirtyEdits[key]).toEqual(unconfirmed);
+        }
     });
 
     /** What GridShell's effect does with `host_observed_bases`, on the real store. */

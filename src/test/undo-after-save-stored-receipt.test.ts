@@ -18,6 +18,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cell_edit_base, type EditableSourceCell } from '../cell-edit-model';
 import { content_digest } from '../content-digest';
 import { keeps_stored_text } from '../stored-cell';
+import * as pages from '../cell-version-pages';
+import { XlsxCellVersions } from '../xlsx-cell-versions';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { MAX_STORED_CELL_RECEIPT_CELLS, own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
@@ -393,6 +395,41 @@ describe('Undo after Save restores the stored cell exactly', () => {
         }
     });
 
+    it('saves directly when another worksheet’s draft fills the directory beside a local copy', async () => {
+        const sheet = { name: 'Data', body:
+            '<sheetData><row r="1"><c r="A1"><v>1.50</v></c><c r="B1"><v>7</v></c></row></sheetData>' };
+        const raw = build_fixture_xlsx({ sheets: [sheet, { ...sheet, name: 'Other' }] });
+        const opened = await open_xlsx(raw, { state: { excelFirstRowHeaders: { Data: 'off', Other: 'off' } } });
+        viewer = opened;
+        // Charge one clipboard cell the whole budget without allocating it.
+        const record = pages.version_record;
+        vi.spyOn(pages, 'version_record').mockImplementationOnce((cell, dependency) =>
+            ({ ...record(cell, dependency), cost: pages.MAX_VERSION_STORAGE_BYTES }));
+        const { cells } = await viewer.capture({
+            type: 'captureCellVersions', requestId: 'large', sourceGeneration: viewer.generation(),
+            sheetIndex: 0, keys: ['0:0'],
+        });
+        const peer = new XlsxCellVersions();
+        const other = { base: '7', value: '#N/A', storedValue: {
+            value: '#N/A', cell: peer.pin(raw, { t: 'e', v: '#N/A' }),
+        } };
+        const state = peer.durable({ ...opened.durable(), pendingEdits: [
+            undefined, { sheetName: 'Other', cells: { '0:1': other } },
+        ] });
+        expect((await opened.store.store.compare_and_set(FILE, opened.store.revision(FILE), state)).type).toBe('committed');
+        const local = { '0:1': {
+            base: '7', value: '1.5', storedValue: { value: '1.5', cell: cells['0:0']! },
+        } };
+        expect(await viewer.publish_cells(local)).toBe(false);
+        expect(viewer.durable().pendingEdits?.[1]?.cells['0:1']).toEqual(other);
+        expect(await viewer.save([{ sheetIndex: 0, cells: local }])).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'B1')).toBe('<c r="B1"><v>1.50</v></c>');
+        expect(viewer.warning).toHaveBeenCalledWith(expect.stringMatching(/Saving 1 edit directly/));
+        expect(viewer.durable().pendingEdits?.[1]?.cells['0:1']).toEqual(other);
+        expect(viewer.durable().pendingEdits?.[0]).toBeUndefined();
+        expect(viewer.durable().structuralRekeyIntent).toBeUndefined();
+    });
+
     it('keeps the last acknowledged generation when a versioned cell post is incomplete', async () => {
         const opened = await open_cell({ stored: '<c r="A1" t="e"><v>#DIV/0!</v></c>' });
         viewer = opened.viewer;
@@ -508,6 +545,68 @@ describe('Undo after Save restores the stored cell exactly', () => {
             rejection: { observedBases: { '0:0': { kind: 'n' } } },
         });
         expect(viewer.file.writes).toHaveLength(0);
+    });
+
+    it('binds a reopened draft conflict to the revision that supplied its file value', async () => {
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body:
+            '<sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>',
+        }] });
+        viewer = await open_xlsx(raw, { state: {
+            excelFirstRowHeaders: { Data: 'off' },
+            pendingEdits: [{ sheetName: 'Data', cells: {
+                '0:0': { base: '12', value: '7', baseDigest: 'a'.repeat(64) },
+            } }],
+        } });
+        await vi.waitFor(() => expect(viewer!.messages().some(message => message.type === 'saveResult')).toBe(true));
+        expect(viewer.messages().find(message => message.type === 'saveResult')).toMatchObject({
+            success: false, xlsxDigest: content_digest(raw),
+            lifecycle: { operation: { saveRequestId: expect.stringMatching(/^rehydration:/) } },
+            rejection: { observedBases: { '0:0': { value: '42' } } },
+        });
+        expect(viewer.file.writes).toHaveLength(0);
+    });
+
+    it.each(['indexed fill', 'rich text', 'unrelated color'])('follows only the palette entries the cell uses (%s)', async (kind) => {
+        const rich = kind === 'rich text';
+        const text = rich ? '1e3' : '12';
+        const cell = await open_cell({
+            stored: rich
+                ? '<c r="A1" t="inlineStr"><is><r><rPr><color indexed="10"/></rPr><t>1e3</t></r></is></c>'
+                : '<c r="A1" s="3"><v>12.00</v></c>',
+            parts: { 'xl/styles.xml': (xml) => xml.replace('rgb="FFFFFF00"', 'indexed="10"')
+                .replace('</styleSheet>', '<colors><indexedColors>' + '<rgbColor rgb="FF000000"/>'.repeat(10)
+                    + '<rgbColor rgb="FFFF0000"/><rgbColor rgb="FF0000FF"/></indexedColors></colors></styleSheet>') },
+        });
+        viewer = cell.viewer;
+        const original = viewer.file.bytes;
+        const { cells } = await viewer.capture({
+            type: 'captureCellVersions', requestId: 'color', sheetIndex: 0, keys: ['0:0'],
+            sourceGeneration: viewer.generation(),
+        });
+        const unrelated = kind === 'unrelated color';
+        const changed = with_parts(original, {
+            'xl/styles.xml': part_text(original, 'xl/styles.xml')!.replace(unrelated ? 'FF0000FF' : 'FFFF0000', 'FF00FF00'),
+        });
+        await viewer.change(changed);
+        await viewer.renew_session();
+        if (!unrelated) {
+            expect(await cell.save({ '0:0': { base: text, baseDigest: content_digest(original), value: '7' } }))
+                .toMatchObject({ success: false, rejection: { reason: 'baseMismatch' } });
+            expect(viewer.file.writes).toHaveLength(0);
+        }
+        expect(await cell.save({ '0:1': {
+            base: '0', baseDigest: content_digest(changed), value: text,
+            storedValue: { value: text, cell: cells['0:0']! },
+        } })).toMatchObject({ success: true });
+        const written = saved_cell(viewer.file.bytes, 'B1');
+        if (unrelated) {
+            expect(written).toBe('<c r="B1" s="3"><v>12.00</v></c>');
+            expect(viewer.warning).not.toHaveBeenCalled();
+        } else {
+            expect(written).toContain(rich ? '>1e3</t>' : '<v>12.00</v>');
+            expect(written).not.toMatch(/indexed=| s="3"/);
+            expect(viewer.warning).toHaveBeenCalledWith(expect.stringMatching(/1 cell .*without the original formatting/));
+        }
     });
 
     it('keeps the scalar and warns when the copied format refers to a changed theme', async () => {
