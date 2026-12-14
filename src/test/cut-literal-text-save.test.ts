@@ -948,6 +948,41 @@ describe('version-backed in-app copies', () => {
         expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
     });
 
+    it.each(['capture', 'paste'])('pastes a styled number as a number when %s exceeds the budget', async (stage) => {
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body:
+            '<sheetData><row r="1"><c r="A1"><v>0</v></c><c r="B1" s="1"><v>1.2345</v></c>'
+            + '<c r="C1"><v>0</v></c></row></sheetData>' }] });
+        const viewer = await open_xlsx(raw, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        const source = await build_source_from_buffer(raw, 'copy.xlsx');
+        const store = create_edit_session_store({ session_id: SESSION });
+        const copied_versions = new CopiedCellVersions(request => {
+            void viewer.capture(request).then(message => copied_versions.receive(
+                stage === 'capture' ? { ...message, cells: {} } : message,
+            ));
+        });
+        await render_grid(source.read_rows(0, 0, 1).rows, 3, {
+            edit_session: store, copied_versions, source_generation: viewer.generation(),
+        }, true);
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 0, end: 0 }], columns: [1],
+        }))!;
+        expect(versions.get('0:1')?.parsed.rich).toBeDefined();
+        if (stage === 'paste') {
+            expect(versions.get('0:1')?.image).toBeDefined();
+            const pending = await import('../pending-changes');
+            vi.spyOn(pending, 'copy_entry_budget').mockReturnValue(() => false);
+        }
+        const { host_bridge } = await import('../webview/host-bridge');
+        const post = vi.spyOn(host_bridge, 'postMessage');
+        await paste_version(versions, 0);
+        expect(store.get('0:2')?.storedValue).toBeUndefined();
+        expect(post).toHaveBeenCalledWith({ type: 'showWarning', message: expect.stringMatching(/^1 cell was pasted as a value/) });
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C1')).toMatchObject({ t: 'n', v: '1.2345' });
+        source.close();
+        viewer.dispose();
+    });
+
     it('keeps the first copy when a later paste exhausts the version budget and counts only the fallback', async () => {
         const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19, true);
         const versions = (await grid_mock.props!.captureCopyVersions!({

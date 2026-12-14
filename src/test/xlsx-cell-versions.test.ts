@@ -57,6 +57,22 @@ describe('host-owned XLSX cell versions', () => {
         }
     });
 
+    it.each([undefined, 'b'.repeat(64)])('charges the packed ordinary cells beside a restore with basis %s', (baseDigest) => {
+        const edit = { base: '1', value: '2', baseDigest: 'a'.repeat(64) };
+        const restore = make_dirty_entry('3', '4', undefined, undefined, undefined, undefined, {
+            baseDigest, storedValue: { value: '3', cell: { v: '3' } },
+        });
+        const cells = { '0:0': edit, '0:1': restore, '0:2': edit };
+        const packed = pack_cell_bases(cells);
+        expect(packed.baseDigest).toBe(edit.baseDigest);
+        expect(expand_cell_bases(packed.cells, packed.baseDigest)).toEqual(cells);
+        // Restore entries are charged to a separate budget in full.
+        const size = Buffer.byteLength(JSON.stringify(packed)) - '{"cells":}'.length
+            - Buffer.byteLength(JSON.stringify({ '0:1': restore })) + 1;
+        expect(pending_cells_ordinary_bytes(cells, size)).toBe(size);
+        expect(() => pending_cells_ordinary_bytes(cells, size - 1)).toThrow(/encoded-byte/);
+    });
+
     it('commits the verified file cell, including the difference between absent and a styled blank', () => {
         const source = workbook();
         const versions = new XlsxCellVersions();
@@ -104,6 +120,20 @@ describe('host-owned XLSX cell versions', () => {
             expect(parse.mock.calls.length).toBeLessThanOrEqual(5);
         } finally {
             parse.mockRestore();
+            fits.mockRestore();
+        }
+    });
+
+    it('leaves space for the next Copy when the reference would exceed the reply budget', () => {
+        const versions = new XlsxCellVersions(500);
+        const raw = workbook();
+        const fits = vi.spyOn(receipt, 'stored_cell_receipt_fits')
+            .mockReturnValueOnce(true).mockReturnValueOnce(false);
+        try {
+            expect(versions.capture(raw, 0, ['0:0']).size).toBe(0);
+            expect(versions.size).toBe(0);
+            expect(versions.capture(raw, 0, ['0:1']).size).toBe(1);
+        } finally {
             fits.mockRestore();
         }
     });

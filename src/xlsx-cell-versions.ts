@@ -235,9 +235,10 @@ export class XlsxCellVersions {
             // Formula translation and cell metadata are coordinate-dependent.
             if (cell?.f !== undefined || cell?.cm !== undefined || cell?.vm !== undefined || cell?.ph !== undefined) continue;
             try {
-                const ref = this.pin(raw, cell);
+                const { ref, record } = this.prepare(raw, cell);
                 const cost = stored_cell_bytes(ref);
                 if (!stored_cell_receipt_fits(versions.size + 1, bytes + cost)) break;
+                this.add(ref.version, record);
                 versions.set(key, ref);
                 bytes += cost;
             } catch (error) {

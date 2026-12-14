@@ -2072,6 +2072,8 @@ it('stops, whole, a paste that reaches across a column already marked removed', 
     });
     await act(async () => fireEvent.click(view.ui.getByRole('menuitem', { name: 'Delete column' })));
     expect(view.pending.snapshot().columnLayout?.removedSourceColumns).toEqual([1]);
+    // Delete focuses the next live column once the new layout is on screen.
+    await vi.waitUntil(() => ctx.props!.gridSelection?.current?.cell[0] === 2);
     await view.select(0, 10, 1);
     const readText = vi.fn(async () => 'first\tsecond\tthird');
     Object.assign(navigator.clipboard, { readText });

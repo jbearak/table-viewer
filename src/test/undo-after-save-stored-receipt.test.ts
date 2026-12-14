@@ -131,6 +131,7 @@ async function open_cell(fixture: Fixture) {
             SHEET,
         );
         if (options?.omitReceipt) expect(stored?.get(key)).toBeDefined();
+        if (options?.omitReceipt === false) expect(stored?.get(key)).toBeUndefined();
         const saved = saved_history_cells(operation, SHEET, undefined, 'markdown', options?.omitReceipt ? undefined : stored,
             (result as { xlsxDigest?: string }).xlsxDigest);
         history.rebase_saved_cells(saved);

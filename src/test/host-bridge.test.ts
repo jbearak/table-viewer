@@ -388,8 +388,11 @@ describe('host-bridge', () => {
             const entry = make_dirty_entry(value, '0', undefined, undefined, undefined, undefined, {
                 baseDigest: 'd'.repeat(64), formattingKnown: true, baseKind: 'n',
             });
+            const restore = make_dirty_entry('3', '4', undefined, undefined, undefined, undefined, {
+                storedValue: { value: '3', cell: { v: '3' } },
+            });
             return {
-                sheetIndex: 0, sheetName: 'Data', cells: { '0:0': entry, '0:1': entry },
+                sheetIndex: 0, sheetName: 'Data', cells: { '0:0': entry, '0:1': entry, '0:2': restore },
                 formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
                 rowLayout: { runs: [{ kind: 'source' as const, start: 0, count: 2 }],
                     removedSourceRows: [], discardedPendingRows: [] },

@@ -171,7 +171,10 @@ function read_structural_payload(payload: string): WorksheetPendingChanges {
     const { baseDigest, ...changes } = JSON.parse(payload) as WorksheetPendingChanges & { baseDigest?: string };
     if (baseDigest === undefined) return changes;
     const cells: Record<string, CsvDirtyEntry> = {};
-    for (const key in changes.cells) cells[key] = copy_dirty_entry(changes.cells[key]!, { baseDigest });
+    for (const key in changes.cells) {
+        const entry = changes.cells[key]!;
+        cells[key] = entry.storedValue === undefined ? copy_dirty_entry(entry, { baseDigest }) : entry;
+    }
     return { ...changes, cells };
 }
 

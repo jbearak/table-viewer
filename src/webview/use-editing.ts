@@ -58,7 +58,7 @@ import {
     type EqualsIntent,
     type ParsedCellEdit,
 } from '../cell-edit-model';
-import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
+import { xlsx_edit_writes_formula, xlsx_number_read_back } from '../xlsx-cell-value';
 import type { RowIdentity } from '../pending-changes';
 import {
     commit_staged_transaction,
@@ -1027,17 +1027,21 @@ export function use_editing(
                         ),
                     };
                 }
-                if (edit.copiedAsValue || (edit.copied && !edit.copied.image && !edit.copied.typed)) {
-                    fallback_count++;
-                } else if (edit.copied?.image && planned.entry?.storedValue) {
+                let value_only = edit.copiedAsValue || (edit.copied && !edit.copied.image && !edit.copied.typed);
+                if (edit.copied?.image && planned.entry?.storedValue) {
                     reserve_copy ??= copy_entry_budget(active_store.snapshot());
-                    if (!reserve_copy(key, before_entry, planned.entry)) {
-                        // Only this new copy degrades. Keep literal text and
-                        // the original base, and record what will be written.
-                        const { storedValue: _image, ...value } = planned.entry;
-                        const entry = { ...value, writeValue: true as const };
+                    value_only = !reserve_copy(key, before_entry, planned.entry);
+                }
+                if (value_only) {
+                    fallback_count++;
+                    // Whether capture or paste ran out of space, a number's
+                    // font must not turn it into rich text. Keep literal strings.
+                    const value = planned.entry;
+                    const numeric = value?.valueRuns && value.valueKind !== 't' && xlsx_number_read_back(value.value) !== undefined;
+                    if (value && (value.storedValue || numeric)) {
+                        const { storedValue: _image, valueRuns, ...rest } = value;
+                        const entry = { ...rest, ...(!numeric && valueRuns ? { valueRuns } : {}), writeValue: true as const };
                         planned = { entry, overlay: overlay_state_from_dirty_entry(entry, 'in-overlay') };
-                        fallback_count++;
                     }
                 }
                 writes.push({ key, entry: planned.entry });

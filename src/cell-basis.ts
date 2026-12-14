@@ -7,8 +7,8 @@ export function is_file_digest(value: unknown): value is string {
 
 /**
  * One paste can fill 100,000 cells from one revision. Put that revision
- * once on the batch at each serialization boundary. A mixed batch keeps
- * its individual bases. In memory each cell always owns its own basis.
+ * once on the batch if all ordinary cells share it. Stored versions keep
+ * their own bases, just as they do on separate pages in durable storage.
  */
 export function pack_cell_bases<T extends SheetPendingEditCells>(
     cells: T,
@@ -17,7 +17,9 @@ export function pack_cell_bases<T extends SheetPendingEditCells>(
     let count = 0;
     for (const key in cells) {
         const entry = cells[key];
-        if (typeof entry === 'string' || !entry?.baseDigest) return { cells };
+        if (typeof entry === 'string') return { cells };
+        if (entry?.storedValue !== undefined) continue;
+        if (!entry?.baseDigest) return { cells };
         digest ??= entry.baseDigest;
         if (entry.baseDigest !== digest) return { cells };
         count++;
@@ -25,8 +27,12 @@ export function pack_cell_bases<T extends SheetPendingEditCells>(
     if (count < 2) return { cells };
     const packed: SheetPendingEditCells = {};
     for (const key in cells) {
-        const { baseDigest: _basis, ...entry } = cells[key] as CsvDirtyEntry;
-        packed[key] = entry;
+        const cell = cells[key] as CsvDirtyEntry;
+        if (cell.storedValue !== undefined) packed[key] = cell;
+        else {
+            const { baseDigest: _basis, ...entry } = cell;
+            packed[key] = entry;
+        }
     }
     return { cells: packed as T, baseDigest: digest };
 }
@@ -38,8 +44,12 @@ export function expand_cell_bases<T>(cells: T, digest: unknown): T | undefined {
     const result: Record<string, unknown> = Object.create(null);
     for (const key in cells) {
         const entry = cells[key];
-        if (!is_plain_record(entry) || entry.baseDigest !== undefined) return undefined;
-        result[key] = { ...entry, baseDigest: digest };
+        if (!is_plain_record(entry)) return undefined;
+        if (entry.storedValue !== undefined) result[key] = entry;
+        else {
+            if (entry.baseDigest !== undefined) return undefined;
+            result[key] = { ...entry, baseDigest: digest };
+        }
     }
     return result as T;
 }
