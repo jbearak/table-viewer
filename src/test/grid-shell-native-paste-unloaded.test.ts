@@ -373,6 +373,27 @@ async function landed(view: Awaited<ReturnType<typeof mount>>) {
     return Array.from({ length: 60 }, (_, i) => view.text(1, 50 + i));
 }
 
+it('pastes a verified number over matching digits even without stored versions', async () => {
+    // During the saved-cell display Copy has the number but no version map.
+    const view = await mount({ rows: 50, extra_props: {
+        edit_syntax: 'markdown',
+        sheet_meta: { name: 'Target', rowCount: 50, sourceRowCount: 50, columnCount: 3,
+            merges: [], hasFormatting: true, copyRawNumbers: true },
+    } });
+    await view.show(0);
+    await vi.waitUntil(() => view.text(1, 0) === 'old0');
+    const value = '1.234567890123456';
+    await act(async () => { view.store.commit('s', '0:2', { value, base: 'old0' }); });
+    expect(view.text(1, 0)).toBe(value);
+    const { recordTextCopy, COPIED_NUMBER } = await import('../webview/glide-data-grid/data-editor/copy-paste');
+    const html = recordTextCopy(value, 'Source', [[value]], [{ displayRow: 0 }],
+        [{ displayColumn: 0 }], Uint8Array.of(COPIED_NUMBER));
+    view.clipboard.set('text/plain', value);
+    view.clipboard.set('text/html', html);
+    await view.paste_at(0);
+    expect(view.store.get('0:2')?.copiedNumber).toBe(true);
+});
+
 it('stops a Copy pasted over unloaded rows whole, with a warning, then pastes all 60 once they load', async () => {
     const view = await mount();
     await view.take('copy');

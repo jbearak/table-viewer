@@ -1971,8 +1971,8 @@ describe('GridShell paste of the text Copy wrote', () => {
         const pasted = resolveTextCopy(html, await item.items['text/plain'].text())!;
         expect(pasted[0].map((cell) => cell.rawValue)).toEqual(['1.2345', '"review', 'Ready']);
         const origins = pasted[0].map((cell) => verifiedCopyOrigin(cell, 'Sheet1-source', token));
-        // Another worksheet learns only which values are literal text.
-        expect(origins).toEqual([undefined, { literal: true }, { literal: true }]);
+        // Another worksheet sees the numeric result, without the source coordinates.
+        expect(origins).toEqual([{ copiedNumber: true }, { literal: true }, { literal: true }]);
         const source = (grid_mock.props!.getCellContent as unknown as (
             cell: [number, number],
         ) => { clipboardData?: { source: string } })([0, 0]).clipboardData!.source;
@@ -1982,6 +1982,7 @@ describe('GridShell paste of the text Copy wrote', () => {
             copiedFrom: verifiedCopyOrigin(cell, source, token) as never,
         }));
         expect(items[0].copiedFrom).toEqual({
+            copiedNumber: true,
             cell: { sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 0 } },
         });
         await act(async () => {

@@ -10,7 +10,6 @@ import {
 import {
     base_runs_match,
     can_adopt_literal_base,
-    copied_number_intent,
     copy_dirty_entry,
     dirty_entry_base_formatting_unknown,
     dirty_entry_observed_base,
@@ -59,7 +58,7 @@ import {
     type EqualsIntent,
     type ParsedCellEdit,
 } from '../cell-edit-model';
-import { xlsx_edit_writes_formula, xlsx_number_read_back } from '../xlsx-cell-value';
+import { needs_copied_number, xlsx_edit_writes_formula, xlsx_number_read_back } from '../xlsx-cell-value';
 import type { RowIdentity } from '../pending-changes';
 import {
     commit_staged_transaction,
@@ -196,6 +195,7 @@ export interface CellValueEdit {
     readonly literal?: true | 'string';
     readonly copied?: import('./copied-cell-versions').CopiedCellVersion;
     readonly copiedAsValue?: true;
+    /** A number can replace a text cell showing the same digits. Only long numbers need this in the draft. */
     readonly copiedNumber?: true;
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
@@ -639,13 +639,16 @@ function plan_value_write(
         || (before_entry === undefined && persisted_formatting_known)
         ? true
         : undefined;
+    // A full version takes precedence. Keep the number on the edit in
+    // case only its value fits in the draft.
+    const copiedNumber = edit.copied?.image ? undefined : edit.copiedNumber;
     // Explicit plain runs when the user stripped a styled base's markup — see
     // committed_value_runs.
     return planned(with_current_file_side(
         make_dirty_entry(
             parsed.text,
             original.text,
-            keeps_cell_font || edit.copiedNumber ? undefined : committed_value_runs(parsed, persisted),
+            keeps_cell_font || copiedNumber ? undefined : committed_value_runs(parsed, persisted),
             original.rich,
             link_dimension?.link, link_dimension?.baseLink,
             {
@@ -654,7 +657,7 @@ function plan_value_write(
                 // has to fall back to the projected value.
                 valueKind: (edit.copied?.literal === 'string'
                     || (edit.literal === 'string' && (edit.movedFrom !== undefined || edit.copiedAsValue))) && parsed.text !== '' ? 't' : undefined,
-                copiedNumber: edit.copiedNumber,
+                copiedNumber,
                 storedValue: edit.copied?.image === undefined ? undefined : { value: parsed.text, cell: edit.copied.image },
                 baseFormula: original.formula,
                 // The base is the entry's own, so is how the file stored it:
@@ -930,7 +933,7 @@ export function use_editing(
      * entry, because the entry cannot express the difference.
      */
     const run_edit_gesture = useCallback(
-        <T extends Pick<CellValueEdit, 'source_row' | 'source_col' | 'copied' | 'copiedAsValue'>>(
+        <T extends Pick<CellValueEdit, 'source_row' | 'source_col' | 'copied' | 'copiedAsValue' | 'copiedNumber'>>(
             edits: readonly T[],
             label: string,
             additional_history_changes: readonly HistoryChange[],
@@ -1048,7 +1051,8 @@ export function use_editing(
                     // Whether capture or paste ran out of space, a number's
                     // font must not turn it into rich text. Keep literal strings.
                     const value = planned.entry;
-                    const copiedNumber = value && copied_number_intent(value);
+                    const copiedNumber = edit.copiedNumber && value && !value.valueKind && needs_copied_number(value.value)
+                        ? true as const : undefined;
                     const numeric = copiedNumber || (value?.valueRuns && value.valueKind !== 't'
                         && xlsx_number_read_back(value.value) !== undefined);
                     if (value && (value.storedValue || numeric)) {

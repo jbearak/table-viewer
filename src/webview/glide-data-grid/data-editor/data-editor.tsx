@@ -4218,13 +4218,24 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                     cellData.clipboardData,
                                     expectedOperation,
                                 );
+                                const target = cellData.clipboardData;
+                                // A matched cut's recorded literal mark has already been verified.
+                                const copiedFrom = cutSources === undefined
+                                    ? verifiedCopyOrigin(
+                                        dataItem,
+                                        target?.source ?? destinationSource,
+                                        expectedOperation,
+                                        versions,
+                                    )
+                                    : dataItem.copyMark?.literal !== undefined
+                                        ? { literal: dataItem.copyMark.literal }
+                                        : undefined;
                                 let newVal = pasteToCell(cellData, index, rawValue, dataItem.formatted);
-                                // Fork addition: renderers report pasting a cell's own
-                                // text as no change, but a cut still moves onto it — onto
-                                // itself, or onto a cell that happens to read the same.
+                                // Equal editor text can still move a cell or change its
+                                // stored type, even when Copy has no version snapshot.
                                 if (
                                     newVal === undefined
-                                    && (cutSources !== undefined || versions !== undefined)
+                                    && (cutSources !== undefined || versions !== undefined || copiedFrom?.copiedNumber)
                                     && !isInnerOnlyCell(cellData)
                                     && isReadWriteCell(cellData)
                                     && cellData.readonly !== true
@@ -4241,20 +4252,6 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                     if (current === pasted) newVal = { location: index, value: cellData };
                                 }
                                 if (newVal !== undefined) {
-                                    const target = cellData.clipboardData;
-                                    // A matched cut writes the cells recorded at cut
-                                    // time, so their literal mark is already verified;
-                                    // the move itself is told by `movedFrom`.
-                                    const copiedFrom = cutSources === undefined
-                                        ? verifiedCopyOrigin(
-                                            dataItem,
-                                            target?.source ?? destinationSource,
-                                            expectedOperation,
-                                            versions,
-                                        )
-                                        : dataItem.copyMark?.literal !== undefined
-                                            ? { literal: dataItem.copyMark.literal }
-                                            : undefined;
                                     editList.push({
                                         ...newVal,
                                         ...(copiedFrom === undefined ? {} : { copiedFrom }),

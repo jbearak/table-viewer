@@ -9,7 +9,6 @@ import {
     type PasteOrigin,
 } from "../internal/data-grid/data-grid-types.js";
 import { translate_a1_formula } from "../../../xlsx-formula.js";
-import { needs_copied_number } from "../../../xlsx-cell-value.js";
 import { MAX_HISTORY_ACTION_CELLS } from "../../../history-limits.js";
 
 import type { CopiedVersions } from "../../copied-cell-versions";
@@ -47,7 +46,7 @@ type BasicCellBuffer = {
  */
 export interface CopyMark {
     readonly operationId: string;
-    /** In-memory only. External clipboard text must use normal input precision. */
+    /** In-memory only. A number may replace identical digits stored as text. */
     readonly copiedNumber?: true;
     readonly literal?: LiteralKind;
 }
@@ -132,7 +131,7 @@ export function recordTextCopy(
     values: readonly (readonly string[])[],
     rows: readonly TextCopyRow[],
     columns: readonly TextCopyColumn[],
-    /** Row-major: 0 editor input, 1 literal, 2 literal string, 3 high-precision number. */
+    /** Row-major: 0 editor input, 1 literal, 2 literal string, 3 numeric value. */
     literal: Uint8Array,
     versions?: Promise<CopiedVersions>,
 ): string {
@@ -303,7 +302,7 @@ function convertCellToBuffer(
             ? undefined
             : {
                 operationId,
-                ...(number !== undefined && needs_copied_number(number) ? { copiedNumber: true as const } : {}),
+                ...(number === undefined ? {} : { copiedNumber: true as const }),
                 ...(literal !== undefined
                     ? { literal }
                     : cell.copyLiteral !== undefined ? { literal: cell.copyLiteral } : {}),
@@ -690,7 +689,7 @@ export function resolveCopyBufferValue(
 
 /**
  * What a pasted value carries from this window's latest copy: whether its
- * text is literal or a high-precision number and, within a worksheet, which
+ * text is literal or numeric and, within a worksheet, which
  * cell supplied it. Anything else, including plain text alone or an older copy's
  * payload, is an external paste and carries nothing.
  */

@@ -519,7 +519,7 @@ const moved_presentation_cache = new WeakMap<MovedCellFormat, WeakMap<RenderedCe
  */
 function moved_presentation_cell(
     cell: RenderedCell | null | undefined,
-    dirty: CsvDirtyEntry | undefined,
+    dirty: Pick<CsvDirtyEntry, 'movedFrom' | 'storedValue'> | undefined,
     moved_away: number | undefined,
 ): RenderedCell | null | undefined {
     const moved = dirty?.movedFrom?.format !== undefined && dirty.movedFrom.rowIdentity?.kind !== 'pending'
@@ -10602,10 +10602,10 @@ export function GridShell({
             // captured value and report numbers the input policy saves as text.
             let value_copies = 0;
             let text_numbers = 0;
-            const pending_copy = (origin: EditListItem['copiedFrom']): ParsedCellEdit | undefined => {
+            const pending_copy = (origin: EditListItem['copiedFrom'], text: string): ParsedCellEdit | undefined => {
                 if (source !== 'paste' || !origin) return undefined;
                 const copy = origin.version;
-                if (origin.copiedNumber) text_numbers++;
+                if (origin.copiedNumber && needs_copied_number(copy?.parsed.text ?? text)) text_numbers++;
                 else if (origin.valueOnly || (copy && !copy.typed)) value_copies++;
                 return copy && !copy.typed && !copy.literal ? { text: copy.parsed.text } : copy?.parsed;
             };
@@ -10642,11 +10642,12 @@ export function GridShell({
                 const target = captured
                     ?? pending_column_overlay_target(item.location[0], item.location[1]);
                 if (target === undefined) continue;
+                const text = item_text(item.value);
                 column_edits.push({
                     pendingColumnId: target.pendingColumnId,
                     rowKey: target.rowKey,
-                    text: item_text(item.value),
-                    parsed: pending_copy(item.copiedFrom),
+                    text,
+                    parsed: pending_copy(item.copiedFrom, text),
                     equalsIntent: source === 'edit' ? equals_at(item.location) : undefined,
                     ...(literal_paste(item.copiedFrom) === undefined ? {} : { literal: literal_paste(item.copiedFrom) }),
                 });
@@ -10666,6 +10667,17 @@ export function GridShell({
             const edits: CellValueEdit[] = [];
             const pending_before = pending_store.snapshot();
             const dirty_before = store.snapshot();
+            // A value paste replaces an unsaved restore, but keeps the
+            // destination's formatting, including any earlier cut.
+            const accepts_number = (row: number, column: number): boolean => {
+                const key = cell_key(row, column);
+                const destination = moved_presentation_cell(
+                    get_cell_for_source_ref.current(row, column),
+                    { movedFrom: dirty_before.get(key)?.movedFrom },
+                    moved_away_ref.current.get(key),
+                );
+                return !is_text_number_format(destination?.numberFormat?.code);
+            };
             // What a cut moves, read before the gesture lands so a block cut
             // moves every cell at once: the saved cell whose stored value it is,
             // and that value as the grid holds it (see `cut_move_origin`). Only
@@ -10846,7 +10858,7 @@ export function GridShell({
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
                     if (origin?.copiedNumber) text_numbers++;
                     const parsed = origin?.parsed
-                        ?? (move_gesture ? undefined : pending_copy(copiedFrom))
+                        ?? (move_gesture ? undefined : pending_copy(copiedFrom, text))
                         ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom),
                             source === 'edit' ? equals_at(location) : undefined);
                     const formula_fields = commit_formula_fields(
@@ -10967,6 +10979,8 @@ export function GridShell({
                         formula_gesture
                         && xlsx_edit_writes_formula(text, undefined)
                     );
+                const copied_number = source === 'paste' && !move_gesture && sheet_meta.copyRawNumbers
+                    && copiedFrom?.copiedNumber && accepts_number(source_row, source_column);
                 edits.push({
                     source_row,
                     source_col: source_column,
@@ -10974,9 +10988,7 @@ export function GridShell({
                     ...(literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
                     ...(copied === undefined ? {} : { parsed: copied.parsed, copied }),
                     ...(copiedFrom?.valueOnly ? { copiedAsValue: true } : {}),
-                    ...(source === 'paste' && !move_gesture && sheet_meta.copyRawNumbers && copiedFrom?.copiedNumber
-                        && !copied?.image && needs_copied_number(copied?.parsed.text ?? text)
-                        ? { copiedNumber: true as const } : {}),
+                    ...(copied_number ? { copiedNumber: true as const } : {}),
                     equalsIntent: source === 'edit' ? equals_at(location) : undefined,
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }
@@ -12838,7 +12850,7 @@ export function GridShell({
                 );
                 for (const [index, column] of selection.source_columns.entries()) {
                     const number = sheet_meta.copyRawNumbers && row_cells_read?.[column]?.rawType === 'number'
-                        && needs_copied_number(texts[index]);
+                        && texts[index] !== '';
                     literal.push(number ? COPIED_NUMBER : literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
