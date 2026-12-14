@@ -1126,7 +1126,7 @@ function copy_value(value: HistoryValue, owner: HistoryActionOwner): HistoryValu
         text: owner.own_string(value.text),
         ...(value.formula ? { formula: value.formula } : {}),
         ...(value.kind === undefined ? {} : { kind: value.kind }),
-        // Owned and frozen when it was checked in; immutable, so shared.
+        // Never mutated once built (its stored cells are the receipt's frozen ones), so shared.
         ...(value.restore === undefined ? {} : { restore: value.restore }),
         ...(runs === undefined
             ? {}
