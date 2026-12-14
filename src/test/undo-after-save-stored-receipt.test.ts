@@ -1000,3 +1000,58 @@ describe('Undo after Save restores the stored cell when the file already reads a
         expect(saved_cell(viewer.file.bytes, 'B1')).toBe('<c r="B1"><v>5</v></c>');
     });
 });
+
+describe('Undo after Save over a cell the refresh shows as other text than was typed', () => {
+    let viewer: OpenXlsx | undefined;
+    afterEach(() => {
+        viewer?.dispose();
+        viewer = undefined;
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    const cases: [string, Fixture, string, string][] = [
+        ['a 16-digit number', { stored: '<c r="A1"><v>1234567890123456</v></c>' }, '1e3', '2e3'],
+        ['a date', { stored: '<c r="A1" s="4"><v>45078.5</v></c>', numberFormats: ['yyyy-mm-dd hh:mm'] }, '2024-01-05', '2024-02-06'],
+        ['an error', { stored: '<c r="A1" t="e"><v>#DIV/0!</v></c>' }, '1.0', 'abc'],
+        ['a boolean', { stored: '<c r="A1" t="b"><v>1</v></c>' }, 'FALSE', 'TRUE'],
+    ];
+
+    /** Type and Save, then show the file as the refresh reads it. */
+    async function edit_save_reread(cell: Awaited<ReturnType<typeof open_cell>>, text: string) {
+        await cell.edit_and_save(text);
+        await cell.reread();
+    }
+
+    it.each(cases)('undoes two saved edits of %s at once and saves the original', async (_name, fixture, first, second) => {
+        const cell = await open_cell(fixture);
+        viewer = cell.viewer;
+        await edit_save_reread(cell, first);
+        await edit_save_reread(cell, second);
+        // The second Undo replays over the first's pending restore.
+        const pending = cell.replay('undo');
+        const undone = cell.replay('undo', pending);
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(fixture.stored);
+    }, 60_000);
+
+    it('undoes and redoes two saved edits of a date, each saved', async () => {
+        const [, fixture, first, second] = cases[1]!;
+        const cell = await open_cell(fixture);
+        viewer = cell.viewer;
+        await edit_save_reread(cell, first);
+        const after_first = saved_cell(viewer.file.bytes, 'A1');
+        await edit_save_reread(cell, second);
+        const after_second = saved_cell(viewer.file.bytes, 'A1');
+        for (const [direction, expected] of [
+            ['undo', after_first], ['undo', fixture.stored], ['redo', after_first], ['redo', after_second],
+        ] as const) {
+            const revision = cell.physical_revision();
+            expect(await cell.save(cell.replay(direction)), direction).toMatchObject({ success: true });
+            expect(saved_cell(viewer.file.bytes, 'A1')).toBe(expected);
+            await cell.settle(revision);
+            await cell.reread();
+        }
+    }, 60_000);
+});

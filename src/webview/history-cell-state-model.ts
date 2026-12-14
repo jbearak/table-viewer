@@ -836,7 +836,14 @@ function value_restored_over_saved(
             ? stored_cells_match(value.stored, stored.before)
             : value.text === stored.text;
         if (!showed_before) return value;
-        return history_value_with_restore(value, { value: value.text, cell: stored.before, over: stored.after });
+        // Recognized by its cell, it showed as the text the Save validated
+        // against (the `1e3` typed reads back as `1000`): the text a side
+        // recorded over that file shows too, so the two compare equal when
+        // one Undo replays over the other's pending restore.
+        const shown = value.text === stored.text || value.runs !== undefined || value.formula === true
+            ? value
+            : { ...value, text: stored.text };
+        return history_value_with_restore(shown, { value: shown.text, cell: stored.before, over: stored.after });
     }
     const restore = value.restore;
     if (restore?.over === undefined || !stored_cells_match(restore.over, stored.before)) return value;
