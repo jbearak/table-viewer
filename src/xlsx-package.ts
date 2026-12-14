@@ -2493,7 +2493,8 @@ export function write_xlsx_workbook_cell_edits(
                 // many cuts would write that cell's whole `<c>` once for each.
                 const origin = `${sheet_index}:${from.row}:${from.col}`;
                 if (carried_origins.has(origin)) {
-                    repeated_carry_bytes += source.attributes.length + source.inner.length;
+                    repeated_carry_bytes += Buffer.byteLength(source.attributes, 'utf8')
+                        + Buffer.byteLength(source.inner, 'utf8');
                     if (repeated_carry_bytes > MAX_REPEATED_CARRY_BYTES) {
                         throw new Error(
                             'This Save moves more cell content than Table Viewer can write at once: '

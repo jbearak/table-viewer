@@ -13,15 +13,15 @@ import { open_xlsx, part_text } from './helpers/xlsx-viewer';
 import * as vscode_mock from './mocks/vscode';
 
 // A cell that shows "x" and stores `size` more bytes in its phonetic reading.
-const phonetic_cell = (ref: string, size: number): string =>
-    `<c r="${ref}" t="inlineStr"><is><t>x</t><rPh sb="0" eb="1"><t>${'y'.repeat(size)}</t></rPh></is></c>`;
+const phonetic_cell = (ref: string, size: number, character = 'y'): string =>
+    `<c r="${ref}" t="inlineStr"><is><t>x</t><rPh sb="0" eb="1"><t>${character.repeat(size)}</t></rPh></is></c>`;
 
 /** Row 1 holds `sources` such cells in column A; rows below exist so destinations are in range. */
-function workbook(sources: number, size: number, rows: number): Uint8Array {
+function workbook(sources: number, size: number, rows: number, character = 'y'): Uint8Array {
     const body = Array.from({ length: Math.max(sources, rows) }, (_, index) => {
         const r = index + 1;
         const cells = [
-            ...(index < sources ? [phonetic_cell(`A${r}`, size)] : []),
+            ...(index < sources ? [phonetic_cell(`A${r}`, size, character)] : []),
             `<c r="D${r}"><v>0</v></c>`,
         ];
         return `<row r="${r}">${cells.join('')}</row>`;
@@ -72,6 +72,27 @@ describe('cut Save carries each stored cell once', () => {
             'Failed to save: This Save moves more cell content than Table Viewer can write at once: '
             + 'several moved cells name the same original cell. Nothing was saved.',
         ]);
+    }, 60_000);
+
+    it('counts the bytes a carry writes, not its characters', async () => {
+        // Each 日 is one character and three UTF-8 bytes: half the budget in
+        // characters is half again past it in bytes.
+        const size = 8_000;
+        const repeats = Math.ceil(MAX_REPEATED_CARRY_BYTES / 2 / size) + 1;
+        const bytes = workbook(1, size, repeats + 1, '日');
+        const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        dispose = viewer.dispose;
+        const cells: Record<string, CsvDirtyEntry> = {};
+        for (let index = 0; index < repeats; index += 1) {
+            cells[`${index + 1}:1`] = {
+                value: 'x',
+                base: '',
+                movedFrom: { row: index + 1, col: 0, order: 0, content: { row: 0, col: 0 } },
+            };
+        }
+
+        expect(await viewer.save([{ sheetIndex: 0, cells }])).toMatchObject({ success: false });
+        expect(viewer.file.writes).toHaveLength(0);
     }, 60_000);
 
     it('saves repeats of one stored cell just within the budget, and the file reopens', async () => {
