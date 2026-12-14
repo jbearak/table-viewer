@@ -10979,16 +10979,18 @@ export function GridShell({
                         formula_gesture
                         && xlsx_edit_writes_formula(text, undefined)
                     );
-                const copied_number = source === 'paste' && !move_gesture && sheet_meta.copyRawNumbers
-                    && copiedFrom?.copiedNumber && accepts_number(source_row, source_column);
+                const number_origin = source === 'paste' && !move_gesture
+                    && sheet_meta.copyRawNumbers && copiedFrom?.copiedNumber;
+                const literal = number_origin && !accepts_number(source_row, source_column)
+                    ? 'string' : literal_paste(copiedFrom);
                 edits.push({
                     source_row,
                     source_col: source_column,
                     value: copied?.parsed.text ?? text,
-                    ...(literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
+                    ...(literal === undefined ? {} : { literal }),
                     ...(copied === undefined ? {} : { parsed: copied.parsed, copied }),
                     ...(copiedFrom?.valueOnly ? { copiedAsValue: true } : {}),
-                    ...(copied_number ? { copiedNumber: true as const } : {}),
+                    ...(number_origin && literal !== 'string' ? { copiedNumber: true as const } : {}),
                     equalsIntent: source === 'edit' ? equals_at(location) : undefined,
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }

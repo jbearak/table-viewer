@@ -693,7 +693,7 @@ export function create_edit_session_registry(
         right: FormulaCalculationEdit,
     ): boolean => {
         if (left.value !== right.value || left.writesFormula !== right.writesFormula
-            || left.copiedNumber !== right.copiedNumber) return false;
+            || left.valueKind !== right.valueKind) return false;
         if (JSON.stringify(left.formulaAnchors ?? null) !== JSON.stringify(right.formulaAnchors ?? null)) {
             return false;
         }
@@ -719,8 +719,8 @@ export function create_edit_session_registry(
         const retained_runs = runs && runs.length > 0 ? runs : undefined;
         return {
             value: input.value,
-            ...(input.copiedNumber ? { copiedNumber: true as const } : {}),
-            writesFormula: xlsx_edit_writes_formula(input.value, retained_runs),
+            ...(input.valueKind ? { valueKind: input.valueKind } : {}),
+            writesFormula: xlsx_edit_writes_formula(input.value, retained_runs, input.valueKind === 't'),
             ...(retained_runs !== undefined ? { runs: retained_runs } : {}),
             ...(input.formulaAnchors !== undefined ? { formulaAnchors: input.formulaAnchors } : {}),
         };

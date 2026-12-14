@@ -190,7 +190,7 @@ export interface CellValueEdit {
     /**
      * `value` is literal text, not editor markup (the app's own copy of a
      * plain cell); `'string'` when that cell held a string, which Save then
-     * keeps a string (`valueKind`) when it is a cut.
+     * keeps a string (`valueKind`) on a copy or cut.
      */
     readonly literal?: true | 'string';
     readonly copied?: import('./copied-cell-versions').CopiedCellVersion;
@@ -569,10 +569,13 @@ function plan_value_write(
                 : undefined
         );
 
-    // Semantic comparison: retyping a bold cell's own `**markup**`, however
-    // spelled, is a revert; deleting the `**` is an edit. A formula compares
+    // A number and its digits stored as text can replace each other. Other
+    // plain strings need no extra type field in a cross-sheet draft.
+    const copied_digits = edit.literal === 'string' && !edit.movedFrom && !edit.copied?.image
+        && (xlsx_number_read_back(parsed.text) !== undefined || needs_copied_number(parsed.text));
+    // Retyping a bold cell's own markup is a revert. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    if (!edit.copied && !edit.copiedAsValue && !edit.copiedNumber
+    if (!edit.copied && !edit.copiedAsValue && !edit.copiedNumber && !copied_digits
         && (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text))) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
@@ -655,7 +658,7 @@ function plan_value_write(
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
                 // A literal numeric-looking string stays text even if Save
                 // has to fall back to the projected value.
-                valueKind: (edit.copied?.literal === 'string'
+                valueKind: (copied_digits || edit.copied?.literal === 'string'
                     || (edit.literal === 'string' && (edit.movedFrom !== undefined || edit.copiedAsValue))) && parsed.text !== '' ? 't' : undefined,
                 copiedNumber,
                 storedValue: edit.copied?.image === undefined ? undefined : { value: parsed.text, cell: edit.copied.image },
@@ -933,7 +936,8 @@ export function use_editing(
      * entry, because the entry cannot express the difference.
      */
     const run_edit_gesture = useCallback(
-        <T extends Pick<CellValueEdit, 'source_row' | 'source_col' | 'copied' | 'copiedAsValue' | 'copiedNumber'>>(
+        <T extends Pick<CellValueEdit,
+            'source_row' | 'source_col' | 'literal' | 'copied' | 'copiedAsValue' | 'copiedNumber'>>(
             edits: readonly T[],
             label: string,
             additional_history_changes: readonly HistoryChange[],
@@ -1061,6 +1065,7 @@ export function use_editing(
                             ...rest,
                             ...(!numeric && valueRuns ? { valueRuns } : {}),
                             ...(copiedNumber ? { copiedNumber } : {}),
+                            ...(edit.literal === 'string' && value.value !== '' ? { valueKind: 't' as const } : {}),
                             writeValue: true as const,
                         };
                         planned = { entry, overlay: overlay_state_from_dirty_entry(entry, 'in-overlay') };

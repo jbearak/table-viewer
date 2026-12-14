@@ -72,7 +72,8 @@ export interface FormulaCalculationAddress {
 
 export interface FormulaCalculationEdit extends FormulaCalculationAddress {
     readonly value: string;
-    readonly copiedNumber?: true;
+    /** An explicit text or numeric value, where the typed-input rule alone would change its type. */
+    readonly valueKind?: 't' | 'n';
     /** Exact classification chosen by the eventual XLSX writer. */
     readonly writesFormula: boolean;
     readonly runs?: readonly RichTextRun[];
@@ -361,11 +362,11 @@ function scalar_from_edit(
         ) date_mode = 1;
     }
     const classified = classify_xlsx_cell_value(value, {
-        copiedNumber: edit.copiedNumber,
+        copiedNumber: edit.valueKind === 'n' ? true : undefined,
         datemode: date_mode,
         was_boolean: cell?.rawType === 'boolean',
         was_iso_date: cell?.xlsxIsoDate === true,
-        is_text_format: is_text_number_format(cell?.numberFormat?.code),
+        is_text_format: edit.valueKind === 't' || is_text_number_format(cell?.numberFormat?.code),
         is_date_style: (serial) => cell?.numberFormat !== undefined
             && number_format_is_date(cell.numberFormat, serial),
         display_date_serial: (text) => cell?.numberFormat === undefined

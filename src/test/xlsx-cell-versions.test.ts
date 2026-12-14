@@ -8,7 +8,7 @@ import type { StoredCellWrite } from '../stored-cell';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { xlsx_stored_cells, write_xlsx_workbook_cell_edits } from '../xlsx-package';
 import { make_dirty_entry, type SheetPendingEditCells } from '../types';
-import { pending_cells_ordinary_bytes } from '../pending-changes';
+import { MAX_PENDING_USER_CHANGES_ENCODED_BYTES, pending_cells_ordinary_bytes } from '../pending-changes';
 
 const workbook = (code = '0%') => build_fixture_xlsx({
     numberFormats: [code],
@@ -43,7 +43,12 @@ describe('host-owned XLSX cell versions', () => {
     it('charges exactly the stored revision bytes for shared and mixed bases', () => {
         const a = { base: '1', value: '2', baseDigest: 'a'.repeat(64) };
         const b = { ...a, baseDigest: 'b'.repeat(64) };
+        const number = { ...a, value: '0.3333333333333333', formattingKnown: true, copiedNumber: true } as const;
         const cases: SheetPendingEditCells[] = [
+            { '0:0': number },
+            { '0:0': number, '0:1': number },
+            { '0:0': a, '0:1': number, '0:2': { ...a, value: number.value, copiedNumber: true } },
+            { '0:0': number, '0:1': a, '0:2': b },
             { '0:0': a },
             { '0:0': a, '0:1': a, '0:2': a },
             { '0:0': a, '0:1': a, '0:2': b },
@@ -51,10 +56,25 @@ describe('host-owned XLSX cell versions', () => {
             { '0:0': '3', '0:1': a },
         ];
         for (const cells of cases) {
-            const size = Buffer.byteLength(JSON.stringify(pack_cell_bases(cells))) - '{"cells":}'.length;
+            const packed = pack_cell_bases(cells);
+            expect(expand_cell_bases(packed.cells, packed.baseDigest)).toEqual(cells);
+            const size = Buffer.byteLength(JSON.stringify(packed)) - '{"cells":}'.length;
             expect(pending_cells_ordinary_bytes(cells, size)).toBe(size);
             expect(() => pending_cells_ordinary_bytes(cells, size - 1)).toThrow(/encoded-byte/);
         }
+    });
+
+    it('keeps 100,000 unrounded numbers inside the existing paste and recovery limit', () => {
+        const baseDigest = 'a'.repeat(64);
+        const number = { base: '0', value: '0.3333333333333333', baseDigest, copiedNumber: true, formattingKnown: true } as const;
+        const cells: SheetPendingEditCells = {};
+        for (let i = 0; i < 100_000; i++) cells[i + ':0'] = number;
+        const bytes = pending_cells_ordinary_bytes(cells, MAX_PENDING_USER_CHANGES_ENCODED_BYTES);
+        const packed = pack_cell_bases(cells);
+        expect(Buffer.byteLength(JSON.stringify(packed)) - '{"cells":}'.length).toBe(bytes);
+        expect(expand_cell_bases(packed.cells, packed.baseDigest)?.['99999:0']).toEqual(number);
+        const conflict = { ...packed.cells['0:0'] as object, formattingKnown: true };
+        expect(expand_cell_bases({ '0:0': conflict }, baseDigest)).toBeUndefined();
     });
 
     it.each([undefined, 'b'.repeat(64)])('charges the packed ordinary cells beside a restore with basis %s', (baseDigest) => {

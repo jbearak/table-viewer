@@ -1042,8 +1042,10 @@ describe('version-backed in-app copies', () => {
         viewer.dispose();
     });
 
-    it.each([false, true])('copies a pending Text-formatted value as text (format moved by Cut %s)', async (move) => {
-        const text = '1.234567890123456';
+    it.each([
+        [false, '1.2345'], [true, '1.2345'],
+        [false, '1.234567890123456'], [true, '1.234567890123456'],
+    ] as const)('copies a pending Text-formatted cell as text (format moved by Cut %s, value %s)', async (move, text) => {
         const bytes = build_fixture_xlsx({ numberFormats: ['@'], sheets: [{ name: 'Data', body:
             '<sheetData>' + row(1, [cell('A1', 0, 4), cell('B1', 0), cell('C1', 0)]) + '</sheetData>' }] });
         const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
@@ -1057,14 +1059,14 @@ describe('version-backed in-app copies', () => {
                 location: [index, 0], value: { kind: 'text', data: text }, copiedFrom: { copiedNumber: true },
             })), 'paste');
         });
-        expect(store.get('0:' + column)?.copiedNumber).toBeUndefined();
-        expect(store.get('0:' + (1 - column))?.copiedNumber).toBe(true);
+        expect(store.get('0:' + column)?.valueKind).toBe('t');
+        expect(store.get('0:' + (1 - column))?.valueKind).toBeUndefined();
         const cp = await import('../webview/glide-data-grid/data-editor/copy-paste');
         const token = cp.beginClipboardOperation();
         const target = grid_mock.props!.getCellContent!([column, 0]) as GridCell;
         const { textPlain, textHtml } = cp.getCopyBufferContents([[target]], [column], 'copy', token);
         const copiedFrom = cp.verifiedCopyOrigin(cp.resolveTextCopy(textHtml, textPlain)![0][0], 'Other', token);
-        expect(copiedFrom?.copiedNumber).toBeUndefined();
+        expect(copiedFrom).toEqual({ literal: 'string' });
         await act(async () => {
             grid_mock.props!.onCellsEdited!([{ location: [2, 0], value: { kind: 'text', data: textPlain }, copiedFrom }], 'paste');
         });

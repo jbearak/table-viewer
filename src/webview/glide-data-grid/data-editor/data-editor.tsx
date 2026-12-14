@@ -4235,7 +4235,8 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                 // stored type, even when Copy has no version snapshot.
                                 if (
                                     newVal === undefined
-                                    && (cutSources !== undefined || versions !== undefined || copiedFrom?.copiedNumber)
+                                    && (cutSources !== undefined || versions !== undefined || copiedFrom?.copiedNumber
+                                        || (copiedFrom?.literal === "string" && cellData.copyNumber !== undefined))
                                     && !isInnerOnlyCell(cellData)
                                     && isReadWriteCell(cellData)
                                     && cellData.readonly !== true

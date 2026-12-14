@@ -343,7 +343,7 @@ export interface BaseGridCell {
         /**
          * The copied text is the cell's literal value, not markup, so a paste
          * must not read it as formatting. `"string"` also records that the
-         * cell held a string (not yet used to save the paste as text).
+         * cell held a string so an in-app paste can keep the text type.
          */
         readonly literal?: LiteralKind;
     };

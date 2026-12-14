@@ -5,6 +5,15 @@ export function is_file_digest(value: unknown): value is string {
     return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 }
 
+// A verified number with a known formatting base needs one flag on the
+// wire. Keeping both costs another 2 MiB on a 100,000-number paste.
+export function packable_number(entry: { readonly copiedNumber?: unknown; readonly formattingKnown?: unknown }): boolean {
+    return entry.copiedNumber === true && entry.formattingKnown === true;
+}
+
+export const PACKED_NUMBER_SAVING = ',"copiedNumber":true,"formattingKnown":true'.length
+    - ',"knownNumber":true'.length;
+
 /**
  * One paste can fill 100,000 cells from one revision. Put that revision
  * once on the batch if all ordinary cells share it. Stored versions keep
@@ -25,11 +34,14 @@ export function pack_cell_bases<T extends SheetPendingEditCells>(
         count++;
     }
     if (count < 2) return { cells };
-    const packed: SheetPendingEditCells = {};
+    const packed: Record<string, CsvDirtyEntry & { knownNumber?: true }> = {};
     for (const key in cells) {
         const cell = cells[key] as CsvDirtyEntry;
         if (cell.storedValue !== undefined) packed[key] = cell;
-        else {
+        else if (packable_number(cell)) {
+            const { baseDigest: _basis, copiedNumber: _number, formattingKnown: _known, ...entry } = cell;
+            packed[key] = { ...entry, knownNumber: true };
+        } else {
             const { baseDigest: _basis, ...entry } = cell;
             packed[key] = entry;
         }
@@ -45,7 +57,12 @@ export function expand_cell_bases<T>(cells: T, digest: unknown): T | undefined {
     for (const key in cells) {
         const entry = cells[key];
         if (!is_plain_record(entry)) return undefined;
-        if (entry.storedValue !== undefined) result[key] = entry;
+        if (entry.knownNumber !== undefined) {
+            if (entry.knownNumber !== true || entry.storedValue !== undefined || entry.baseDigest !== undefined
+                || entry.copiedNumber !== undefined || entry.formattingKnown !== undefined) return undefined;
+            const { knownNumber: _known, ...plain } = entry;
+            result[key] = { ...plain, baseDigest: digest, copiedNumber: true, formattingKnown: true };
+        } else if (entry.storedValue !== undefined) result[key] = entry;
         else {
             if (entry.baseDigest !== undefined) return undefined;
             result[key] = { ...entry, baseDigest: digest };
