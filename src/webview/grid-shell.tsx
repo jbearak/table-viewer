@@ -9726,12 +9726,18 @@ export function GridShell({
                 if (!formula && dirty === undefined) continue;
                 const overlay = value_overlay_for_cell(source_row, source_column, key, loaded, dirty);
                 if (overlay === undefined) continue;
+                // A cut's value paints in the number format and font the cut
+                // moved with it, not the cell's own.
+                const presented = edit_syntax === 'markdown'
+                    ? moved_presentation_cell(loaded, dirty, moved_away_ref.current.get(key))
+                    : loaded;
+                const font = presented === loaded ? measurable : measurable_from_rendered(presented ?? null, show_formatting);
                 // What the cell paints: an edit through its number format, or
                 // a recalculated result after the value it replaces.
                 visible_cells[source_column] = {
-                    text: displayed_text(loaded, show_formatting, { editable: false, ...overlay }),
-                    bold: measurable?.bold ?? false,
-                    italic: measurable?.italic ?? false,
+                    text: displayed_text(presented, show_formatting, { editable: false, ...overlay }),
+                    bold: font?.bold ?? false,
+                    italic: font?.italic ?? false,
                     ...(show_formatting && overlay.dirty_rich !== undefined ? { runs: overlay.dirty_rich.runs } : {}),
                 };
             }
@@ -9777,6 +9783,7 @@ export function GridShell({
     }, [
         has_visible_columns,
         show_formatting,
+        edit_syntax,
         font_family,
         font_size_px,
         pending_display_row_by_physical,

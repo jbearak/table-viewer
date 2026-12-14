@@ -133,7 +133,8 @@ vi.mock('../webview/use-row-loader', () => {
             get_compare_base: () => undefined,
             get_page_size: () => 100,
             resident_row_ranges: () => [{ start: 0, end: grid_mock.rows.length }],
-            sample_loaded_rows: () => [],
+            sample_loaded_rows: (max: number) => grid_mock.rows.slice(0, max)
+                .map((cells, row) => ({ cells, source_row: row })),
             present_saved_cells: vi.fn(),
             restore_saved_cells: () => false,
             saved_cells_active: () => false,
@@ -630,6 +631,30 @@ describe('a cut keeps the stored type and value of what it moves, and its format
         expect(cell_xml(viewer.file.bytes, 'C14')).toContain('>5<');
         expect(stored(viewer.file.bytes, 'C18')).toEqual(stored(bytes, 'B18'));
         expect(stored(viewer.file.bytes, 'B18')?.s ?? null).toBeNull();
+    });
+
+    it('fits a column to a cut value in the font the cut moved with it', async () => {
+        // A canvas whose bold glyphs are far wider than its plain ones.
+        const context = {
+            font: '',
+            measureText(text: string) { return { width: text.length * (/\b600\b/.test(this.font) ? 30 : 7) }; },
+        };
+        const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+            .mockReturnValue(context as unknown as CanvasRenderingContext2D);
+        try {
+            const bytes = new Uint8Array(readFileSync(MOVED_TYPES));
+            const source = await build_source_from_buffer(bytes, 'moves.xlsx');
+            const loaded = source.read_rows(0, 0, 19).rows;
+            const store = create_edit_session_store({ session_id: SESSION });
+            const auto_fit_ref: { current: (() => Record<number, number> | null) | null } = { current: null };
+            await render_grid(loaded, 3, { edit_session: store, auto_fit_ref } as never, true);
+            // B18 is bold; C18, where it lands, is italic and not bold.
+            await cut_cell([1, 17], [2, 17], copy_text(loaded, 17, 1, true));
+            expect(painted(2, 17)).toBe('7.3');
+            expect(auto_fit_ref.current!()![2]).toBe('7.3'.length * 30 + 16);
+        } finally {
+            canvas.mockRestore();
+        }
     });
 
     it('shows a cut value in the formatting Save gives it', async () => {
