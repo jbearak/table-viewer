@@ -999,6 +999,33 @@ describe('Undo after Save restores the stored cell when the file already reads a
         expect(saved_cell(viewer.file.bytes, 'A1')).toBe(fixture.stored);
     });
 
+    it('puts back the stored cell the person saves anyway after a conflict, though the file reads as its text', async () => {
+        const original = '<c r="A1" t="inlineStr"><is><t>1000</t></is></c>';
+        const cell = await open_cell({ stored: original });
+        viewer = cell.viewer;
+        await cell.edit_and_save('1e3');
+        const numeric = saved_cell(viewer.file.bytes, 'A1')!;
+        // Another program stores the number 1000 there, which reads as the text.
+        const external = '<c r="A1"><v>1000</v></c>';
+        await viewer.change(with_parts(viewer.file.bytes, {
+            [SHEET_PATH]: part_text(viewer.file.bytes, SHEET_PATH)!.replace(numeric, external),
+        }));
+        expect(await cell.reread()).toBe('1000');
+        const undone = cell.replay('undo');
+        const other = make_dirty_entry('9', '0', undefined, undefined, undefined, undefined, { formattingKnown: true });
+        const refused = await cell.save({ ...undone, '0:1': other }) as {
+            success: boolean;
+            rejection?: { observedBases?: Record<string, CsvObservedFileBase> };
+        };
+        expect(refused).toMatchObject({ success: false, rejection: { reason: 'baseMismatch' } });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(external);
+        const store = create_edit_session_store({ session_id: 's' }, undone);
+        store.observe_file_bases('s', new Map(Object.entries(refused.rejection!.observedBases!)), { read_by_host: true });
+        store.acknowledge_reported_kinds('s');
+        expect(await cell.save({ [cell.key]: store.get(cell.key)!, '0:1': other })).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
+    });
+
     it('guards only a restore the Save writes, not one left in its entries unwritten', async () => {
         const cell = await open_cell({ stored: '<c r="A1"><v>7</v></c>' });
         viewer = cell.viewer;

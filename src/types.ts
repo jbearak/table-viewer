@@ -3369,9 +3369,12 @@ export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     if (!dirty_entry_value_dimension_present(entry)) return false;
     // A restore puts back another stored cell than the one it expects, however
     // alike the two read (`1` over `1.0`, the number 1000 over the text): a
-    // write, though the file's text already reads as the value.
+    // write, though the file's text already reads as the value. So is one the
+    // person saves anyway after its conflict (no `over`): what the file holds
+    // is then unknown, and the Save puts the cell back.
     const restore = entry.storedValue;
-    if (restore?.over !== undefined && restore.value === entry.value && !stored_cells_match(restore.cell, restore.over)) {
+    if (restore !== undefined && restore.value === entry.value
+        && (restore.over === undefined || !stored_cells_match(restore.cell, restore.over))) {
         return true;
     }
     const changed_from_original = entry.value !== entry.base
