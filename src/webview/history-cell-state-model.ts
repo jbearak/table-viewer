@@ -41,7 +41,7 @@ import {
     type RichTextRun,
 } from '../cell-content';
 import { cell_edits_equal } from '../cell-edit-model';
-import { stored_cells_equal, type StoredCell, type StoredCellRestore } from '../stored-cell';
+import { stored_cells_match, type StoredCell, type StoredCellRestore } from '../stored-cell';
 import type { PendingFormulaReferenceBasis, RowIdentity } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
 import {
@@ -82,6 +82,13 @@ export interface HistoryValue {
      * {@link history_values_equal} either.
      */
     readonly restore?: StoredCellRestore;
+    /**
+     * How the file stores this content, when a Save wrote it and its receipt
+     * said so: what a later Save's receipt finds there if nothing else
+     * changed it, whatever the reader shows it as (`1.0` reads as `1`). Not
+     * part of {@link history_values_equal}.
+     */
+    readonly stored?: StoredCell;
 }
 
 /**
@@ -805,11 +812,18 @@ function value_restored_over_saved(
     if (stored === undefined) return value;
     if (!value_in_overlay(state)) {
         // Only a value the Save wrote over has an earlier stored cell to restore.
-        if (saved.value === undefined || value.restore !== undefined || value.text !== stored.text) return value;
+        if (saved.value === undefined || value.restore !== undefined) return value;
+        // Content an earlier Save wrote is known by the cell it left, which
+        // the reader may show as other text; otherwise by the text the Save
+        // validated against.
+        const showed_before = value.stored !== undefined
+            ? stored_cells_match(value.stored, stored.before)
+            : value.text === stored.text;
+        if (!showed_before) return value;
         return history_value_with_restore(value, { value: value.text, cell: stored.before, over: stored.after });
     }
     const restore = value.restore;
-    if (restore?.over === undefined || !stored_cells_equal(restore.over, stored.before)) return value;
+    if (restore?.over === undefined || !stored_cells_match(restore.over, stored.before)) return value;
     return { ...value, restore: { ...restore, over: stored.after } };
 }
 
@@ -1128,6 +1142,7 @@ function copy_value(value: HistoryValue, owner: HistoryActionOwner): HistoryValu
         ...(value.kind === undefined ? {} : { kind: value.kind }),
         // Never mutated once built (its stored cells are the receipt's frozen ones), so shared.
         ...(value.restore === undefined ? {} : { restore: value.restore }),
+        ...(value.stored === undefined ? {} : { stored: value.stored }),
         ...(runs === undefined
             ? {}
             : { runs: { runs: copy_runs(runs.runs, owner) } }),

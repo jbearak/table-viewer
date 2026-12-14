@@ -287,6 +287,16 @@ export function stored_cells_equal(
         && stored_xml_equal(left.si, right.si);
 }
 
+/**
+ * Whether two stored cells are the same cell as far as a restore is
+ * concerned: equal but for a formula's cached result, which a Save that wrote
+ * one of its inputs drops or replaces without making it another cell. The one
+ * comparison history's rebase and the host's guard both use.
+ */
+export function stored_cells_match(left: StoredCell, right: StoredCell): boolean {
+    return stored_cells_equal(left, right, { ignore_formula_cache: true });
+}
+
 export function stored_cell_restores_equal(
     left: StoredCellRestore | undefined,
     right: StoredCellRestore | undefined,

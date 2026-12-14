@@ -488,7 +488,13 @@ export function saved_history_cells(
         cells.push({
             worksheet: target,
             ...coordinates,
-            ...(wrote_value ? { value: history_value(owned.value, owned.valueRuns, formula ? true : undefined) } : {}),
+            // The content the Save left, with the stored cell it left when the
+            // receipt says (`HistoryValue.stored`).
+            ...(wrote_value ? {
+                value: write?.after
+                    ? { ...history_value(owned.value, owned.valueRuns, formula ? true : undefined), stored: write.after }
+                    : history_value(owned.value, owned.valueRuns, formula ? true : undefined),
+            } : {}),
             // What the file stored before, which showed as the text the Save
             // validated against, and what the Save left there.
             ...(write?.before && write.after

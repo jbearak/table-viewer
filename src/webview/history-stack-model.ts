@@ -1,5 +1,5 @@
 import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
-import { stored_cell_restore_bytes } from '../stored-cell';
+import { stored_cell_bytes, stored_cell_restore_bytes } from '../stored-cell';
 import {
     MAX_HISTORY_ACTION_CELLS,
     MAX_HISTORY_ACTION_ENCODED_BYTES,
@@ -597,6 +597,7 @@ function action_charger(): ActionCharger {
             }
             // A stored cell to put back is retained with the value.
             if (payload.restore !== undefined) total += once(payload.restore, stored_cell_restore_bytes);
+            if (payload.stored !== undefined) total += once(payload.stored, stored_cell_bytes);
             return total;
         }),
         link: (link) => once(link, (payload) => {

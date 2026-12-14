@@ -61,7 +61,7 @@ import {
     MAX_WORKBOOK_FORMULAS,
 } from './spreadsheet-safety';
 import { prepare_csv_serializer, serialize_delimited_values } from './serialize-csv';
-import { stored_cells_equal, type StoredCell, type StoredCellWrite } from './stored-cell';
+import { stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
 import {
     stored_cell_receipt_fits,
     stored_cell_write_bytes,
@@ -8365,7 +8365,7 @@ export function attach_viewer(
                     const guard = restore_guard(guarded[key]!);
                     const cell = cells.get(key);
                     return guard !== undefined && (cell === undefined || cell === null
-                        || !stored_cells_equal(cell, guard, { ignore_formula_cache: true }));
+                        || !stored_cells_match(cell, guard));
                 },
             );
             if (validation.type !== 'valid') return base_validation_save_rejection(validation, index);
