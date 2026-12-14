@@ -20,14 +20,16 @@ export const SQLITE_FILE_STATE_PROTOCOL_VERSION = 1;
 
 /**
  * The SQL mutation protocol and writer-session markers stay at 1. While
- * versioned cell drafts exist, opening the document payload needs reader 2.
+ * versioned cell drafts exist, inline payloads need reader 2. A database
+ * with a separate draft_pages table needs reader 3 until the last page retires.
  * An earlier binary checks both numbers before decoding any entry and again
  * at the start of every transaction, including already-open writers.
  */
 export function compatible_state_protocol(
     protocol: number, minReader: number, maxReader: number, minWriter: number, maxWriter: number,
 ): boolean {
-    const cell_versions = protocol === 1 && minReader === 2 && maxReader === 2 && minWriter === 1 && maxWriter === 1;
+    const cell_versions = protocol === 1 && (minReader === 2 || minReader === 3)
+        && maxReader === minReader && minWriter === 1 && maxWriter === 1;
     return cell_versions || (protocol >= minReader && protocol <= maxReader
         && protocol >= minWriter && protocol <= maxWriter);
 }

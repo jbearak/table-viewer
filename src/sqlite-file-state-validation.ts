@@ -16,7 +16,8 @@ import {
     sqlite_file_state_protocol_error,
     sqlite_file_state_schema_error,
 } from './sqlite-file-state-errors';
-import { parse_stored_per_file_state, type StoredPerFileState } from './types';
+import { parse_stored_per_file_state, stored_pending_edits_version, type StoredPerFileState } from './types';
+import { DRAFT_PAGES_SQL, read_draft_pages } from './sqlite-draft-pages';
 import { validate_version_directory } from './cell-version-pages';
 import { state_has_pending_edits } from './state';
 
@@ -172,7 +173,7 @@ function normalize_sql(sql: string): string {
 function validate_schema_objects(
     database: DatabaseSync,
     identity: SqliteFileStateIdentity,
-): void {
+): boolean {
     const schema = sqlite_file_state_schema_identity(identity);
     const expected = new Map<string, { type: string; sql: string }>();
     for (const [name, sql] of Object.entries(schema.tableSql)) {
@@ -183,6 +184,8 @@ function validate_schema_objects(
     }
     const actual = rows(database, `SELECT type, name, sql FROM sqlite_schema
         WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name`);
+    const paged = actual.some(row => row.name === 'draft_pages');
+    if (paged) expected.set('draft_pages', { type: 'table', sql: DRAFT_PAGES_SQL });
     if (actual.length !== expected.size) {
         throw sqlite_file_state_schema_error({ rowCount: actual.length });
     }
@@ -203,6 +206,7 @@ function validate_schema_objects(
             throw sqlite_file_state_schema_error();
         }
     }
+    return paged;
 }
 
 function validate_pragmas(database: DatabaseSync, identity: SqliteFileStateIdentity): void {
@@ -253,12 +257,15 @@ function validate_entries(
     database: DatabaseSync,
     requiresRecovery: boolean,
     nextRevision: number,
+    paged: boolean,
 ): Map<string, boolean> {
     const pendingByPath = new Map<string, boolean>();
     const entryRows = rows(database, 'SELECT * FROM entries ORDER BY path');
     for (const entry of entryRows) {
         const path = text(entry.path);
-        const state = state_from_json(entry.state_json);
+        const payload = paged ? read_draft_pages(database, path, text(entry.state_json)) : undefined;
+        const state = state_from_json(payload?.json ?? entry.state_json);
+        if (payload && stored_pending_edits_version(state) !== 3) throw sqlite_file_state_malformed_error();
         const pending = state_has_pending_edits(state);
         pendingByPath.set(path, pending);
         if ((safe_number(entry.has_pending_edits) === 1) !== pending) {
@@ -550,14 +557,19 @@ function validate_snapshot(
     options: SqliteFileStateValidationOptions,
 ): ValidatedSqliteFileStateMetadata {
     validate_pragmas(database, options.identity);
-    validate_schema_objects(database, options.identity);
+    const paged = validate_schema_objects(database, options.identity);
     validate_integer_storage(database);
     validate_foreign_keys(database);
     validate_migration_history(database, options.identity);
     const { meta, entryCount } = validate_identity_and_counters(database, options);
     const nextRevision = safe_number(meta.next_revision) as number;
     const requiresPendingEditRecovery = options.requiresPendingEditRecovery ?? false;
-    const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision);
+    const requiresPages = meta.min_reader_protocol === 3n && meta.max_reader_protocol === 3n
+        && meta.min_writer_protocol === 1n && meta.max_writer_protocol === 1n;
+    if (paged !== requiresPages || (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1'))) {
+        throw sqlite_file_state_schema_error();
+    }
+    const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision, paged);
     validate_stages(database, nextRevision);
     validate_coordination(database, meta);
     validate_legacy(database, options.identity, meta, pending);

@@ -24,6 +24,7 @@ import {
     type SqliteRuntimeHooks,
 } from './sqlite-runtime';
 import {
+    capture_sqlite_state,
     create_sqlite_file_state_read_repository,
     create_sqlite_file_state_write_repository,
 } from './sqlite-file-state-repository';
@@ -78,22 +79,27 @@ export function create_sqlite_file_state_persistence_from_runtime(
 ): KeyedFileStatePersistence {
     let closePromise: Promise<void> | undefined;
     const now = options.now ?? Date.now;
+    const verified = new Set<string>();
     const persistence: KeyedFileStatePersistence = {
+        capture_state: capture_sqlite_state,
         runtime_key: runtime.runtime_key,
         canonicalization_revision_policy: 'allocate-revision-when-target-absent',
         supports_recovery_records: options.supportsRecoveryRecords ?? false,
         read_transaction: (body) => runtime.read_transaction((tx) => body(
             create_sqlite_file_state_read_repository(tx, {
                 writerSessionId: runtime.writer_session_id,
-                now,
+                now, verified,
             }),
         )),
-        write_transaction: (kind, body) => runtime.write_transaction(kind, (tx) => body(
-            create_sqlite_file_state_write_repository(tx, {
+        write_transaction: (kind, body) => runtime.write_transaction(kind, (tx) => {
+            const repository = create_sqlite_file_state_write_repository(tx, {
                 writerSessionId: runtime.writer_session_id,
-                now,
-            }),
-        )),
+                now, verified,
+            });
+            const result = body(repository);
+            repository.finish();
+            return result;
+        }),
         close(): Promise<void> {
             closePromise ??= drain_keyed_state_runtime(runtime.runtime_key)
                 .then(() => runtime.close());

@@ -176,3 +176,20 @@ The staged replay case used `#DIV/0!` and distinct numbers ending in `.50`. The 
 Copying one clean cell in a 66 MB workbook with 400,000 rows and ten columns took about 1.1 s. With capture on the host thread, the largest observed gap between timer callbacks was 1,159 ms. With capture on a worker that gap was 12 ms across three runs per host bundle, sampling every 10 ms. The worker keeps the host responsive while Paste waits for the result. These timings measure the controller and worker in Node.
 
 The regression suites cover the page boundary, interrupted writes, exact replay, stale bases, Copy during Undo, prior readers and malformed generations. Desktop tests also drive the native clipboard event handlers, Save, Undo, Redo and relaunch. The migration narrows the state a future fix must reconstruct. It does not make structural Undo, cross-sheet Copy or all external file races safe by construction.
+
+### Large drafts after the migration
+
+I reran the distinct-value case against [#501](https://github.com/jbearak/table-viewer/pull/501) and the SQLite implementation that reuses unchanged pages. With 125,000 restores and 250,000 version references, I closed the store, reopened it, read the draft and added one ordinary cell. The measurements below cover the state replacement after that read. The byte counts measure payloads passed to SQLite, excluding indexes and filesystem traffic.
+
+| Measure | Inline draft at 742ca0d4 | Paged draft |
+| --- | ---: | ---: |
+| Payload sent to SQLite | 36,708,696 bytes | 76,926 bytes |
+| State replacement | 2.54 s | 1.44 s |
+| Time from acquiring the write lock to starting commit | 1.54 s | 0.09 s |
+| Peak process memory through that edit | 1,138 MiB | 763 MiB |
+
+Replacing the first numeric restore then sent 335,324 bytes. The amount depends on the edit. For example, mixing workbook revisions can force many cells to encode their base digests individually. A live older writer can also keep a draft inline so it can finish saving.
+
+I also measured how much memory stays live between edits. The host used to retain up to 32 complete snapshots for late acknowledgments, including ones the panel had already applied. In a controller run with 12,000 restored cells, I edited a single cell 36 times, cleared the test transport's log of old snapshots and requested garbage collection after each edit. On #501 the JavaScript heap grew from 114 to 274 MiB and leveled off. Releasing each applied snapshot from the delivery ledger kept the heap at 110 MiB throughout the run. Deliveries still awaiting acknowledgment keep their original retry behavior.
+
+In a separate controller run I saved 120,000 distinct edits, undid them, reopened the draft, added a number and saved again. Publishing that extra edit took 3.20 s, down from 4.81 s. Peak process memory over the full run fell from 3,720 to 3,338 MiB. The final worksheet retained the error, the last decimal's stored precision and the new number. Large edits remain expensive because the app still builds the next draft in memory and verifies all the old bytes before replacing it.

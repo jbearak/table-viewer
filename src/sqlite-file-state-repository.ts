@@ -8,7 +8,11 @@ import {
     sqlite_file_state_malformed_error,
 } from './sqlite-file-state-errors';
 import { validate_version_directory } from './cell-version-pages';
-import { state_has_pending_edits } from './state';
+import {
+    DRAFT_PAGES_SQL, KEEP_PAGED_AT_BYTES, PAGE_DRAFT_AT_BYTES,
+    read_draft_pages, replace_draft_pages, split_draft,
+} from './sqlite-draft-pages';
+import { CapturedFileState, state_has_pending_edits } from './state';
 import type {
     KeyedStateReadTransaction,
     KeyedStateStoreMetadata,
@@ -33,6 +37,7 @@ import {
 
 /** Distinguish the current lease holder from binaries which can only read v1/v2 drafts. */
 const VERSIONED_ENTRY_LEASE_PREFIX = 'cell-versions:';
+const PAGED_ENTRY_LEASE_PREFIX = VERSIONED_ENTRY_LEASE_PREFIX + 'pages:';
 const SQLITE_MAX_INTEGER = 9_223_372_036_854_775_807n;
 const MAX_VALIDATED_RECENCY = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -41,6 +46,8 @@ type SqliteRow = Record<string, unknown>;
 export interface SqliteFileStateRepositoryOptions {
     readonly writerSessionId: string;
     readonly now?: () => number;
+    /** Only hashes of recently validated page collections. No state is shared. */
+    readonly verified?: Set<string>;
 }
 
 function malformed(): never {
@@ -109,10 +116,12 @@ interface DecodedStateJson {
     readonly state: StoredPerFileState;
 }
 
-function decode_state_json(value: unknown): DecodedStateJson {
+function decode_state_json(value: unknown, check_versions = false): DecodedStateJson {
     const json = text(value);
     try {
-        return { json, state: parse_stored_per_file_state(json) };
+        const state = parse_stored_per_file_state(json);
+        if (check_versions) validate_version_directory(state);
+        return { json, state };
     } catch {
         return malformed();
     }
@@ -149,14 +158,29 @@ function validate_metadata(value: PersistedKeyedStateEntryMetadata): void {
 
 function validate_entry(value: PersistedKeyedStateEntry): StoredPerFileState {
     validate_metadata(value);
-    const { state } = decode_state_json(value.stateJson);
+    const { state } = decode_state_json(value.stateJson, true);
     if (state_has_pending_edits(state) !== value.hasPendingEdits) malformed();
-    try {
-        validate_version_directory(state);
-    } catch {
-        return malformed();
-    }
     return state;
+}
+
+// Only the repository can see the validated page map. A public proposal
+// exposes the isolated state and its immutable serialization, never the map.
+const prepared_pages = new WeakMap<CapturedFileState, ReturnType<typeof split_draft>>();
+
+/** Split and check the large proposal before waiting for the SQLite writer. */
+export function capture_sqlite_state(input: PerFileState): CapturedFileState {
+    const proposal = new CapturedFileState(input);
+    if (stored_pending_edits_version(proposal.state) !== 3
+        || Buffer.byteLength(proposal.json) < KEEP_PAGED_AT_BYTES) return proposal;
+    try {
+        validate_version_directory(proposal.state);
+    } catch {
+        // Defer the error to the normal validation path. An outdated
+        // proposal must return the winning state before validating a write.
+        return proposal;
+    }
+    prepared_pages.set(proposal, split_draft(proposal.json));
+    return Object.freeze(proposal);
 }
 
 function validate_stage(stage: PersistedAuthorityStageRecord): void {
@@ -275,11 +299,28 @@ function recency_input(value: bigint): bigint {
     return sqlite_bigint(value);
 }
 
+function writer_may_be_running(pid: number): boolean {
+    try {
+        process.kill(pid, 0); // Test existence only. No signal is sent.
+        return true;
+    } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+}
+
+function pages_active(tx: SqliteReadTransactionContext): boolean {
+    return !!tx.prepare(`SELECT 1 FROM state_meta WHERE singleton = 1
+        AND min_reader_protocol = 3 AND max_reader_protocol = 3
+        AND min_writer_protocol = 1 AND max_writer_protocol = 1`).get();
+}
+
 /** Prepared-statement mapping for one already-open SQLite transaction. */
 export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
     readonly #tx: SqliteReadTransactionContext | SqliteWriteTransactionContext;
     readonly #writerSessionId: string;
     readonly #now: () => number;
+    readonly #verified: Set<string>;
+    #check_retirement = false;
 
     constructor(
         tx: SqliteReadTransactionContext | SqliteWriteTransactionContext,
@@ -290,6 +331,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         }
         this.#tx = tx;
         this.#writerSessionId = options.writerSessionId;
+        this.#verified = options.verified ?? new Set();
         this.#now = options.now ?? Date.now;
     }
 
@@ -323,13 +365,29 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         return row === undefined ? undefined : metadata_from_row(this.#tx, row);
     }
 
+    // Keep alternate windows from evicting one another's validation on
+    // every keystroke. A match still requires hashing every stored page.
+    #remember_verified(digest: string): void {
+        this.#verified.delete(digest);
+        this.#verified.add(digest);
+        if (this.#verified.size > 8) this.#verified.delete(this.#verified.values().next().value!);
+    }
+
     read_entry(path: string): PersistedCompleteKeyedStateEntry | undefined {
         const row = this.#tx.prepare(`SELECT ${COMPLETE_ENTRY_COLUMNS}
             FROM entries e WHERE e.path = ?`).get(path);
         if (!row) return undefined;
         const metadata = metadata_from_row(this.#tx, row);
-        const decoded = decode_state_json(row.state_json);
+        const paged = pages_active(this.#tx)
+            ? read_draft_pages(this.#tx, path, text(row.state_json))
+            : undefined;
+        // A live reader needs the same recoverable versions as a fresh
+        // opener. Reuse a prior check only for the same verified bytes.
+        const decoded = decode_state_json(paged?.json ?? row.state_json,
+            paged !== undefined && !this.#verified.has(paged.digest));
+        if (paged && stored_pending_edits_version(decoded.state) !== 3) malformed();
         if (state_has_pending_edits(decoded.state) !== metadata.hasPendingEdits) malformed();
+        if (paged) this.#remember_verified(paged.digest);
         return {
             decodedState: decoded.state,
             entry: { ...metadata, stateJson: decoded.json },
@@ -445,14 +503,43 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         if (tx.safe_integer(result.changes, 'store timestamp changes') !== 1) malformed();
     }
 
-    #write_entry_row(value: PersistedKeyedStateEntry): boolean {
-        const state = validate_entry(value);
-        const promote = stored_pending_edits_version(state) === 3;
+    /** A successful compare-and-set replaces no authority stages. Recheck
+     * every old page in this transaction, including pages about to retire. */
+    replace_state(value: PersistedKeyedStateEntry, proposal: CapturedFileState): void {
+        const tx = this.#write_tx();
+        const prior = tx.prepare('SELECT state_json, has_pending_edits FROM entries WHERE path = ?').get(value.path);
+        if (prior) {
+            const json = text(prior.state_json);
+            const paged = pages_active(tx) ? read_draft_pages(tx, value.path, json, this.#verified) : undefined;
+            const pending = integer(tx, prior.has_pending_edits, 'pending edits', 0, 1) === 1;
+            if (paged && !pending) malformed();
+            if (!paged || paged.json !== undefined) {
+                const current = decode_state_json(paged?.json ?? json, paged !== undefined).state;
+                if (state_has_pending_edits(current) !== pending
+                    || (paged && stored_pending_edits_version(current) !== 3)) malformed();
+            }
+        }
+        if (!this.#write_entry_row(value, proposal)) this.#check_retirement = true;
+    }
+
+    #write_entry_row(value: PersistedKeyedStateEntry, proposal?: CapturedFileState): boolean {
+        const prepared = proposal && value.hasPendingEdits && value.stateJson === proposal.json
+            ? prepared_pages.get(proposal) : undefined;
+        if (prepared) validate_metadata(value);
+        const state = prepared ? undefined : validate_entry(value);
+        const promote = state === undefined || stored_pending_edits_version(state) === 3;
         if (promote || (state as PerFileState).structuralRekeyIntent !== undefined) {
             this.#check_legacy_writers(value.path, promote);
         }
+        const tx = this.#write_tx();
+        const active = pages_active(tx);
+        const bytes = promote ? Buffer.byteLength(value.stateJson) : 0;
+        const keep = active && bytes >= KEEP_PAGED_AT_BYTES
+            && (bytes >= PAGE_DRAFT_AT_BYTES || !!tx.prepare('SELECT 1 FROM draft_pages WHERE entry_path = ? LIMIT 1').get(value.path));
+        const paged = keep || (bytes >= PAGE_DRAFT_AT_BYTES && this.#enable_pages())
+            ? prepared ?? split_draft(value.stateJson) : undefined;
         const copy = value.copyProvenance;
-        const result = this.#write_tx().prepare(`INSERT INTO entries (
+        const result = tx.prepare(`INSERT INTO entries (
             path, state_revision, state_json, has_pending_edits,
             authority_commit_sequence, authority_revision, physical_revision,
             projection_revision, physical_digest, recency_order, updated_at_ms,
@@ -478,7 +565,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             copy_source_revision = excluded.copy_source_revision`).run(
             value.path,
             value.stateRevision,
-            value.stateJson,
+            paged?.manifest ?? value.stateJson,
             value.hasPendingEdits ? 1 : 0,
             value.authority.commitSequence,
             value.authority.authorityRevision,
@@ -495,7 +582,32 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             copy?.sourceRevision ?? null,
         );
         if (this.#tx.safe_integer(result.changes, 'entry write changes') !== 1) malformed();
+        // The entry must exist before its pages. Foreign keys cascade on delete.
+        if (paged) {
+            replace_draft_pages(tx, value.path, paged.contents);
+            this.#remember_verified(paged.digest);
+        } else if (active) {
+            const removed = tx.prepare('DELETE FROM draft_pages WHERE entry_path = ?').run(value.path);
+            if (Number(removed.changes)) this.#check_retirement = true;
+        }
         return promote;
+    }
+
+    /** A v3 writer may still need to retire an accepted Save on any workbook.
+     * Leave this generation inline until the old holder has finished. */
+    #enable_pages(): boolean {
+        const tx = this.#write_tx();
+        const previous = tx.prepare(`SELECT DISTINCT s.process_id FROM entry_leases l
+            JOIN writer_sessions s ON l.writer_session_id = s.writer_session_id
+            WHERE l.lease_id GLOB ? AND l.lease_id NOT GLOB ?`)
+            .all(VERSIONED_ENTRY_LEASE_PREFIX + '*', PAGED_ENTRY_LEASE_PREFIX + '*');
+        if (previous.some(row => writer_may_be_running(integer(tx, row.process_id, 'lease owner', 1)))) return false;
+        const result = tx.prepare(`UPDATE state_meta SET min_reader_protocol = 3, max_reader_protocol = 3
+            WHERE singleton = 1 AND min_reader_protocol = 2 AND max_reader_protocol = 2
+            AND min_writer_protocol = 1 AND max_writer_protocol = 1`).run();
+        if (Number(result.changes) !== 1) return false;
+        tx.prepare(DRAFT_PAGES_SQL).run();
+        return true;
     }
 
     /**
@@ -524,11 +636,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             const pid = integer(tx, lease.process_id, 'lease owner', 1);
             // A wall-clock correction can make a live lease predate boot.
             // With an accepted draft, age alone never rules out a paused Save.
-            try {
-                process.kill(pid, 0); // Test existence only. No signal is sent.
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue;
-            }
+            if (!writer_may_be_running(pid)) continue;
             if (lease.current_entry_path === path) {
                 throw sqlite_file_state_protocol_error({ operation: 'legacy-cell-writer' });
             }
@@ -544,13 +652,20 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
 
     #version_reader_active(): boolean {
         return !!this.#write_tx().prepare(`SELECT 1 FROM state_meta WHERE singleton = 1
-            AND min_reader_protocol = 2 AND max_reader_protocol = 2
+            AND min_reader_protocol IN (2, 3) AND min_reader_protocol = max_reader_protocol
             AND min_writer_protocol = 1 AND max_writer_protocol = 1`).get();
     }
 
-    #release_version_reader_if_idle(): void {
+    /** Only the final entry and stage set determines the reader requirement.
+     * A rekey can remove the last paged entry and then write it at a new path. */
+    finish(): void {
+        if (!this.#check_retirement || !this.#version_reader_active()) return;
         const tx = this.#write_tx();
-        if (!this.#version_reader_active()) return;
+        if (pages_active(tx)) {
+            if (tx.prepare('SELECT 1 FROM draft_pages LIMIT 1').get()) return;
+            tx.prepare('DROP TABLE draft_pages').run();
+            tx.prepare('UPDATE state_meta SET min_reader_protocol = 2, max_reader_protocol = 2 WHERE singleton = 1').run();
+        }
         tx.prepare(`UPDATE state_meta SET min_reader_protocol = 1, max_reader_protocol = 1
             WHERE singleton = 1 AND NOT EXISTS (
                 SELECT 1 FROM entries WHERE has_pending_edits = 1
@@ -670,7 +785,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         }
         // An entry or stage we just installed still needs the fence.
         // Avoid a database-wide JSON scan on each versioned keystroke.
-        if (!keeps_v3) this.#release_version_reader_if_idle();
+        if (!keeps_v3) this.#check_retirement = true;
     }
 
     delete_authority_stages_before(boundary: number): readonly string[] {
@@ -688,14 +803,14 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         if (paths.length > 0) {
             tx.prepare(`DELETE FROM authority_stages INDEXED BY authority_stages_by_age
                 WHERE created_at_ms < ?`).run(safeBoundary);
-            this.#release_version_reader_if_idle();
+            this.#check_retirement = true;
         }
         return paths;
     }
 
     delete_entry(path: string): void {
         this.#write_tx().prepare('DELETE FROM entries WHERE path = ?').run(path);
-        this.#release_version_reader_if_idle();
+        this.#check_retirement = true;
     }
 
     insert_lease(lease_id: string, path: string): void {
@@ -710,7 +825,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             lease_id, writer_session_id, current_entry_path, acquired_at_ms,
             acquired_generation
         ) VALUES (?, ?, ?, ?, ?)`).run(
-            VERSIONED_ENTRY_LEASE_PREFIX + lease_id,
+            PAGED_ENTRY_LEASE_PREFIX + lease_id,
             this.#writerSessionId,
             path,
             acquiredAt,
@@ -733,7 +848,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         const result = tx.prepare(`DELETE FROM entry_leases
             WHERE writer_session_id = ? AND lease_id = ?`).run(
             this.#writerSessionId,
-            VERSIONED_ENTRY_LEASE_PREFIX + lease_id,
+            PAGED_ENTRY_LEASE_PREFIX + lease_id,
         );
         return tx.safe_integer(result.changes, 'lease delete changes') === 1;
     }
@@ -757,9 +872,11 @@ export function create_sqlite_file_state_read_repository(
 export function create_sqlite_file_state_write_repository(
     tx: SqliteWriteTransactionContext,
     options: SqliteFileStateRepositoryOptions,
-): KeyedStateWriteTransaction {
+): KeyedStateWriteTransaction & { finish(): void } {
     const repository = new SqliteFileStateRepository(tx, options);
     return {
+        finish: () => repository.finish(),
+        replace_state: (entry, proposal) => repository.replace_state(entry, proposal),
         metadata: () => repository.metadata(),
         read_entry_metadata: (path) => repository.read_entry_metadata(path),
         read_entry: (path) => repository.read_entry(path),
@@ -822,8 +939,10 @@ export function scan_sqlite_file_state_inspection(
     // process that did not close cleanly and there is no sound way to test
     // another session's liveness from here (this codebase deliberately refuses
     // PID and heartbeat checks elsewhere for the same reason).
+    const extra = pages_active(tx) ? ` + (SELECT COALESCE(SUM(length(CAST(p.payload AS BLOB))), 0)
+        FROM draft_pages p WHERE p.entry_path = e.path)` : '';
     return tx.prepare(`SELECT e.path, e.has_pending_edits, e.updated_at_ms, e.touched_at_ms,
-        length(CAST(e.state_json AS BLOB)) AS size_bytes,
+        length(CAST(e.state_json AS BLOB))${extra} AS size_bytes,
         EXISTS(SELECT 1 FROM entry_leases l WHERE l.current_entry_path = e.path
             AND l.writer_session_id = ?) AS is_leased_here,
         EXISTS(SELECT 1 FROM authority_stages s WHERE s.entry_path = e.path) AS has_stages

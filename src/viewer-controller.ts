@@ -31,7 +31,7 @@ import {
     transform_states_equal,
     type PanelLike,
 } from './panel-core';
-import { PanelSession, type PanelAdoption } from './panel-session';
+import { capture_published_draft, PanelSession, type PanelAdoption } from './panel-session';
 import {
     get_delimiter,
     type ConfigPort,
@@ -9144,9 +9144,10 @@ export function attach_viewer(
                 { expectedAuthorityRevision: expected_authority_revision },
             );
             if (result.type === 'committed') {
-                observe_durable_state(result.snapshot);
-                if (!disposed && is_current()) update_session_state_material(result.snapshot);
-                return { type: 'committed', snapshot: result.snapshot };
+                const published = capture_published_draft(result.snapshot);
+                observe_durable_state(published);
+                if (!disposed && is_current()) update_session_state_material(published);
+                return { type: 'committed', snapshot: published };
             }
             file_coordinator.observe_state_authority(result.authority);
             if (
