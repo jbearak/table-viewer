@@ -13,7 +13,7 @@ import { cell_edit_base, type EditableSourceCell } from '../cell-edit-model';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
-import { make_dirty_entry, type CsvDirtyEntry, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
+import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, type CsvDirtyEntry, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
 import { saved_history_cells } from '../webview/csv-save-lifecycle';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import {
@@ -33,6 +33,8 @@ import { open_xlsx, part_text, with_parts, type OpenXlsx } from './helpers/xlsx-
 import { fake_viewer_host } from './mocks/host-ports';
 import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 
+import type { CellHyperlink } from '../cell-content';
+
 const SHEET: WorksheetTarget = { sheetIndex: 0, sheetName: 'Data' };
 const SHEET_PATH = 'xl/worksheets/sheet1.xml';
 
@@ -43,6 +45,7 @@ function saved_cell(bytes: Uint8Array, ref: string): string | undefined {
 
 interface Fixture {
     readonly stored: string;
+    readonly header?: true;
     readonly others?: string;
     readonly sharedStrings?: readonly string[];
     readonly numberFormats?: readonly string[];
@@ -58,13 +61,13 @@ async function open_cell(fixture: Fixture) {
     const bytes = build_fixture_xlsx({
         sheets: [{
             name: 'Data',
-            body: `<sheetData><row r="1">${fixture.stored}${fixture.others ?? '<c r="B1"><v>0</v></c>'}</row></sheetData>`,
+            body: `<sheetData><row r="1">${fixture.stored}${fixture.others ?? '<c r="B1"><v>0</v></c>'}</row><row r="2"><c r="A2"><v>1</v></c></row></sheetData>`,
         }],
         ...(fixture.sharedStrings === undefined ? {} : { sharedStrings: [...fixture.sharedStrings] }),
         ...(fixture.numberFormats === undefined ? {} : { numberFormats: [...fixture.numberFormats] }),
     });
     const viewer = await open_xlsx(bytes, {
-        state: { excelFirstRowHeaders: { Data: 'off' } },
+        state: { excelFirstRowHeaders: { Data: fixture.header ? 'on' : 'off' } },
         ...(fixture.offThread ? {
             host: {
                 ...fake_viewer_host,
@@ -81,8 +84,9 @@ async function open_cell(fixture: Fixture) {
     );
     const shown: HistoryValue = history_value(edit_base.text, edit_base.rich, edit_base.formula);
     const key = cell_key(0, 0);
-    const file = new Map<string, HistoryValue>([[key, shown]]);
+    const file = new Map<string, HistoryValue>([[key, shown], ['0:1', history_value('0')]]);
     const history = create_history_store();
+    let fileLink: CellHyperlink | null = null;
 
     const physical_revision = () => ([...viewer.messages()].reverse().find((message) => message.type === 'workbookSnapshot') as {
         snapshot: { identity: { sourceBasis: { physicalRevision: number } } };
@@ -93,11 +97,14 @@ async function open_cell(fixture: Fixture) {
         const result = await viewer.save([{ sheetIndex: 0, cells }]);
         if (!result.success) return result;
         for (const [cell, entry] of Object.entries(cells)) {
-            file.set(cell, history_value(entry.value, entry.valueRuns, xlsx_edit_writes_formula(entry.value, entry.valueRuns?.runs) || undefined));
+            if (dirty_entry_writes_value(entry)) {
+                file.set(cell, history_value(entry.value, entry.valueRuns, xlsx_edit_writes_formula(entry.value, entry.valueRuns?.runs) || undefined));
+            }
+            if (cell === key && entry.link !== undefined) fileLink = entry.link;
         }
         const operation: CsvSaveWorksheetOperation = {
             ...SHEET,
-            edits: Object.fromEntries(Object.entries(cells).map(([cell, entry]) => [cell, entry.value])),
+            edits: Object.fromEntries(Object.entries(cells).filter(([, entry]) => dirty_entry_writes_value(entry)).map(([cell, entry]) => [cell, entry.value])),
             dirtyEdits: cells,
         };
         const stored = stored_cell_writes_for(
@@ -115,13 +122,13 @@ async function open_cell(fixture: Fixture) {
     };
 
     /** The entries Undo or Redo leaves, planned from what the grid holds. */
-    const replay = (direction: HistoryDirection): Record<string, CsvDirtyEntry> => {
+    const replay = (direction: HistoryDirection, current: Record<string, CsvDirtyEntry> = {}): Record<string, CsvDirtyEntry> => {
         const peek = peek_history(history.snapshot(), direction);
         if (peek.kind !== 'available') throw new Error(`Nothing to ${direction}.`);
         const plan = plan_history_replay(peek.entry.action, direction, (_sheet, row, column) => ({
-            overlay: absent_overlay(),
+            overlay: current[cell_key(row, column)] ? overlay_state_from_dirty_entry(current[cell_key(row, column)]!) : absent_overlay(),
             persisted: file.get(cell_key(row, column)) ?? history_value(''),
-            persistedHyperlink: null,
+            persistedHyperlink: fileLink,
         }));
         if (plan.kind === 'refused') throw new Error(`${direction} was refused: ${plan.reason}`);
         const entries: Record<string, CsvDirtyEntry> = {};
@@ -131,27 +138,45 @@ async function open_cell(fixture: Fixture) {
     };
 
     /** Type `text` into A1, as one recorded gesture, and Save it. */
-    const edit_and_save = async (text: string) => {
-        const typed = make_dirty_entry(text, shown.text, undefined, shown.runs, undefined, undefined, {
+    const edit_and_save = async (text: string, column = 0) => {
+        const edit_key = cell_key(0, column);
+        const base = file.get(edit_key)!;
+        const typed = make_dirty_entry(text, base.text, undefined, base.runs, undefined, undefined, {
             formattingKnown: true,
-            ...(shown.formula ? { baseFormula: true as const } : {}),
+            ...(base.formula ? { baseFormula: true as const } : {}),
         });
         const delta = build_cell_history_delta({
             worksheet: SHEET,
             sourceRow: 0,
-            sourceColumn: 0,
+            sourceColumn: column,
             before: absent_overlay(),
             after: overlay_state_from_dirty_entry(typed),
-            persistedValue: shown,
-            persistedHyperlink: null,
+            persistedValue: base,
+            persistedHyperlink: fileLink,
         });
         history.stage_record({ label: 'Edit cell', changes: [{ kind: 'cell', delta: delta! }] }).commit();
         const opened = physical_revision();
-        expect(await save({ [key]: typed })).toMatchObject({ success: true });
+        expect(await save({ [edit_key]: typed })).toMatchObject({ success: true });
         await settle(opened);
     };
 
-    return { viewer, shown, key, save, settle, replay, edit_and_save, physical_revision };
+    const link_and_save = async (link: CellHyperlink) => {
+        const base = file.get(key)!;
+        const entry = make_dirty_entry(base.text, base.text, base.runs, base.runs, link, fileLink);
+        const delta = build_cell_history_delta({
+            worksheet: SHEET, sourceRow: 0, sourceColumn: 0,
+            before: absent_overlay(), after: overlay_state_from_dirty_entry(entry),
+            persistedValue: base, persistedHyperlink: fileLink,
+        });
+        history.stage_record({ label: 'Edit link', changes: [{ kind: 'cell', delta: delta! }] }).commit();
+        const since = physical_revision();
+        const result = await save({ [key]: entry });
+        expect(result).toMatchObject({ success: true });
+        expect(result).not.toHaveProperty('storedCells');
+        await settle(since);
+    };
+
+    return { viewer, shown, key, save, settle, replay, edit_and_save, link_and_save, physical_revision, file, history };
 }
 
 describe('Undo after Save restores the stored cell exactly', () => {
@@ -301,4 +326,210 @@ describe('Undo after Save restores the stored cell exactly', () => {
         expect(cell.viewer.file.writes.length).toBe(writes);
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe(change(saved));
     }, 60_000);
+});
+
+// Review repros (cycle 1): history across normalized reads, formula
+// recalculation between Saves, layouts, link-only Saves, unrelated cuts and
+// off-thread writes.
+describe('Undo after Save restores the stored cell exactly, across other changes', () => {
+    let viewer: OpenXlsx | undefined;
+    afterEach(() => {
+        viewer?.dispose();
+        viewer = undefined;
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    it('restores the exact number in a configured header', async () => {
+        const original = '<c r="A1"><v>9007199254740993</v></c>';
+        const cell = await open_cell({ stored: original, header: true });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        expect(undone[cell.key]?.storedValue?.cell).toEqual({ v: '9007199254740993' });
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
+    });
+
+    it('undoes two saves on one cell and saves after an intervening formula recalc', async () => {
+        const original = '<c r="A1"><v>9007199254740993</v></c>';
+        const cell = await open_cell({ stored: original });
+        viewer = cell.viewer;
+        await cell.edit_and_save('=B1+1');
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe('<c r="A1"><f>B1+1</f><v>1</v></c>');
+        await cell.edit_and_save('5', 1);
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe('<c r="A1"><f>B1+1</f><v>6</v></c>');
+        await cell.edit_and_save('abc');
+        const undone_once = cell.replay('undo');
+        const undone_twice = { ...undone_once, ...cell.replay('undo', undone_once) };
+        const undone_thrice = { ...undone_twice, ...cell.replay('undo', undone_twice) };
+        expect(undone_thrice[cell.key]).toMatchObject({
+            value: cell.shown.text,
+            storedValue: { cell: { v: '9007199254740993' } },
+        });
+        const result = await cell.save(undone_thrice);
+        expect({
+            success: result.success,
+            savedCell: saved_cell(viewer.file.bytes, 'A1'),
+        }).toEqual({ success: true, savedCell: original });
+    });
+
+    it('checks the stored base when redoing a value Excel normalized', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('1.0');
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe('<c r="A1"><v>1.0</v></c>');
+        const current = await build_source_from_buffer(viewer.file.bytes, 'undo.xlsx');
+        const parsed = cell_edit_base(
+            (current.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[])[0]!,
+            'markdown',
+        );
+        current.close();
+        expect(parsed.text).toBe('1');
+        cell.file.set(cell.key, history_value(parsed.text, parsed.rich, parsed.formula));
+        const since = cell.physical_revision();
+        expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
+        await cell.settle(since);
+        const previous = saved_cell(viewer.file.bytes, 'A1')!;
+        expect(previous).toBe('<c r="A1"><v>9007199254740993</v></c>');
+        const sheet = part_text(viewer.file.bytes, SHEET_PATH)!;
+        const external = '<c r="A1"><v>9007199254740992</v></c>';
+        await viewer.change(with_parts(viewer.file.bytes, { [SHEET_PATH]: sheet.replace(previous, external) }));
+        const redone = cell.replay('redo');
+        const result = await cell.save(redone);
+        expect({
+            success: result.success,
+            savedCell: saved_cell(viewer.file.bytes, 'A1'),
+        }).toEqual({ success: false, savedCell: external });
+    });
+
+    it('restores the exact number in a Save that also inserts a row', async () => {
+        const original = '<c r="A1"><v>9007199254740993</v></c>';
+        const cell = await open_cell({ stored: original });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        const insert = await viewer.insert({ requestId: 'insert', anchor: 0, side: 'after' });
+        expect(insert).toMatchObject({ granted: true });
+        await viewer.settle('insert', true);
+        const id = insert.rowIds![0]!;
+        const result = await viewer.save([{
+            sheetIndex: 0,
+            cells: undone,
+            structural: {
+                formatTemplates: [insert.formatTemplate!],
+                appendedRows: [{
+                    id, origin: 'insert', cells: { 0: { value: 'inserted' } },
+                    createdOrder: 1, formatTemplateId: insert.formatTemplate!.id,
+                }],
+                appendBasis: insert.appendBasis!,
+                rowLayout: {
+                    runs: [
+                        { kind: 'source', start: 0, count: 1 },
+                        { kind: 'pending', ids: [id] },
+                        { kind: 'source', start: 1, count: 1 },
+                    ],
+                    removedSourceRows: [],
+                    discardedPendingRows: [],
+                },
+                structuralBasis: viewer.basis(0),
+            },
+        }]);
+        expect(result).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A2')).toContain('inserted');
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
+    });
+
+    it('keeps the guard across a subsequent link-only Save', async () => {
+        const cell = await open_cell({ stored: '<c r="A1" t="e"><v>#DIV/0!</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('9007199254740992');
+        const previous = saved_cell(viewer.file.bytes, 'A1')!;
+        const external = '<c r="A1"><v>9007199254740993</v></c>';
+        const sheet = part_text(viewer.file.bytes, SHEET_PATH)!;
+        await viewer.change(with_parts(viewer.file.bytes, { [SHEET_PATH]: sheet.replace(previous, external) }));
+        await cell.link_and_save({ kind: 'external', target: 'https://example.test/' });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(external);
+        const undoLink = cell.replay('undo');
+        const undoBoth = { ...undoLink, ...cell.replay('undo', undoLink) };
+        expect(undoBoth[cell.key]).toMatchObject({
+            value: '#DIV/0!', link: null, storedValue: { over: { t: 'inlineStr' } },
+        });
+        expect(await cell.save(undoBoth)).toMatchObject({ success: false });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(external);
+    });
+
+    it('undoes an earlier link-only Save without changing the current stored value', async () => {
+        const original = '<c r="A1"><v>9007199254740993</v></c>';
+        const cell = await open_cell({ stored: original });
+        viewer = cell.viewer;
+        await cell.link_and_save({ kind: 'external', target: 'https://example.test/' });
+        await cell.edit_and_save('abc');
+        const since = cell.physical_revision();
+        expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
+        await cell.settle(since);
+        const sheet = part_text(viewer.file.bytes, SHEET_PATH)!;
+        const external = '<c r="A1"><v>9007199254740992</v></c>';
+        await viewer.change(with_parts(viewer.file.bytes, { [SHEET_PATH]: sheet.replace(original, external) }));
+        const undoLink = cell.replay('undo');
+        expect(dirty_entry_writes_value(undoLink[cell.key]!)).toBe(false);
+        expect(await cell.save(undoLink)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(external);
+    });
+
+    it('restores an unchanged guarded number when an unrelated cut moves cells', async () => {
+        const original = '<c r="A1"><v>9007199254740993</v></c>';
+        const cell = await open_cell({ stored: original });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        undone['0:1'] = make_dirty_entry('', '0', undefined, undefined, undefined, undefined, { valueEditOrder: 1 });
+        undone['1:1'] = make_dirty_entry('0', '', undefined, undefined, undefined, undefined, {
+            valueEditOrder: 1, movedFrom: { row: 0, col: 1, order: 1, content: { row: 0, col: 1 } },
+        });
+        const result = await cell.save(undone);
+        expect(result).toMatchObject({ success: true });
+        expect(result).not.toHaveProperty('storedCells');
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
+        expect(saved_cell(viewer.file.bytes, 'B2')).toBe('<c r="B2"><v>0</v></c>');
+    });
+
+    it('uses the numeric type of a recalculated formula result with identical cache text', async () => {
+        const formula = 'B1';
+        const original = `<c r="A1" t="b"><f>${formula}</f><v>1</v></c>`;
+        const cell = await open_cell({ stored: original, others: '<c r="B1" t="b"><v>1</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const current = await build_source_from_buffer(viewer.file.bytes, 'undo.xlsx');
+        const base = cell_edit_base(
+            (current.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[])[1]!,
+            'markdown',
+        );
+        current.close();
+        const undone = cell.replay('undo');
+        undone['0:1'] = make_dirty_entry('1.0', base.text, undefined, base.rich, undefined, undefined, { formattingKnown: true });
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'B1')).toBe('<c r="B1"><v>1.0</v></c>');
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(`<c r="A1"><f>${formula}</f><v>1</v></c>`);
+    });
+
+    it('round trips two edits across separate Saves and saved undo and redo steps', async () => {
+        const original = '<c r="A1"><v>9007199254740993</v></c>';
+        const cell = await open_cell({ stored: original, offThread: true });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const first = saved_cell(viewer.file.bytes, 'A1');
+        await cell.edit_and_save('42');
+        const second = saved_cell(viewer.file.bytes, 'A1');
+        for (const [direction, expected] of [
+            ['undo', first], ['undo', original], ['redo', first], ['redo', second],
+        ] as const) {
+            const since = cell.physical_revision();
+            expect(await cell.save(cell.replay(direction))).toMatchObject({ success: true });
+            expect(saved_cell(viewer.file.bytes, 'A1')).toBe(expected);
+            await cell.settle(since);
+        }
+    });
 });
