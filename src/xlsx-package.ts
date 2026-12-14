@@ -2334,6 +2334,10 @@ export function write_xlsx_workbook_cell_edits(
         }
         const content_sources = new Set<string>();
         const blank_sources = new Set<string>();
+        // Each stored cell a cut carries, across the Save, and the bytes of
+        // every carry after a cell's first: a real cut moves each cell once.
+        const carried_origins = new Set<string>();
+        let repeated_carry_bytes = 0;
 
         for (const move of moves) {
             const sheet_moves = moves_by_sheet.get(move.sheetIndex) ?? [];
@@ -2475,6 +2479,19 @@ export function write_xlsx_workbook_cell_edits(
                         && Number(text) === Number(edit.value.trim()))
                     || (source.type === 'b' && (text.trim() === '1' ? typed === 'true' : typed === 'false'));
                 if (!matches) continue;
+                // A move message that names one stored cell as the value of
+                // many cuts would write that cell's whole `<c>` once for each.
+                const origin = `${sheet_index}:${from.row}:${from.col}`;
+                if (carried_origins.has(origin)) {
+                    repeated_carry_bytes += source.attributes.length + source.inner.length;
+                    if (repeated_carry_bytes > MAX_REPEATED_CARRY_BYTES) {
+                        throw new Error(
+                            'This Save moves more cell content than Table Viewer can write at once: '
+                            + 'several moved cells name the same original cell. Nothing was saved.',
+                        );
+                    }
+                }
+                carried_origins.add(origin);
                 carried.push({ edit, source });
             }
             // Written with the source cell's own name. Bindings it or its
@@ -3250,6 +3267,14 @@ function excel_table_name(open: string): string {
 }
 
 const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * How much stored cell content one Save may carry into cut destinations
+ * beyond each original cell's first carry. A real cut moves each cell once, so
+ * it never reaches this; only a move message that names one stored cell for
+ * many destinations does.
+ */
+export const MAX_REPEATED_CARRY_BYTES = 16 * 1024 * 1024;
 
 /** The text of a `<si>` or `<is>` item, as the reader shows it. */
 function string_item_text(inner: string): string {
