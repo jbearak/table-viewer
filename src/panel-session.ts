@@ -3,7 +3,7 @@ import { deep_clone_and_freeze } from './immutable';
 import type { FileStateSnapshot } from './state';
 import type { DataSource } from './data-source/interface';
 import type { ViewerPanelCore } from './panel-core';
-import type { HostMessage } from './types';
+import type { HostMessage, PerFileState } from './types';
 import {
     build_workbook_snapshot,
     type RetainedSnapshotCommandResult,
@@ -207,11 +207,32 @@ function capture_adoption(adoption: PanelAdoption): CapturedAdoptionMaterial {
 function captured_state_snapshot(
     material: CapturedAdoptionMaterial,
 ): Readonly<FileStateSnapshot> {
-    const state = material.projection.stateSnapshot
+    // capture_adoption already isolated and recursively froze this material.
+    return material.projection.stateSnapshot
         ?? (material.source === 'commitReceipt'
             ? material.receipt.stateSnapshot
             : material.stateSnapshot);
-    return deep_clone_and_freeze(state);
+}
+
+// A publication is installed immediately and projected again for each
+// subscriber. Share only the copy we made, never a caller's shallow freeze.
+const captured_drafts = new WeakSet<object>();
+
+export function capture_published_draft(snapshot: FileStateSnapshot): FileStateSnapshot {
+    const state = snapshot.state as PerFileState;
+    if (!state.cellVersionPages?.length || !state.pendingEdits) return snapshot;
+    const pendingEdits = deep_clone_and_freeze(state.pendingEdits);
+    captured_drafts.add(pendingEdits);
+    return { revision: snapshot.revision, state: { ...state, pendingEdits } };
+}
+
+function capture_panel_state(snapshot: Readonly<FileStateSnapshot>): Readonly<FileStateSnapshot> {
+    const { pendingEdits, ...rest } = snapshot.state as PerFileState;
+    if (!pendingEdits || !captured_drafts.has(pendingEdits)) return deep_clone_and_freeze(snapshot);
+    return Object.freeze({
+        revision: snapshot.revision,
+        state: Object.freeze({ ...deep_clone_and_freeze(rest), pendingEdits }),
+    });
 }
 
 function physical_digest(adoption: CapturedAdoption): string | undefined {
@@ -438,7 +459,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
     ): boolean {
         if (this._lifecycle === 'disposed' || !this.current) return false;
         if (stateSnapshot.revision < this.current.stateSnapshot.revision) return false;
-        this.current.stateSnapshot = deep_clone_and_freeze(stateSnapshot);
+        this.current.stateSnapshot = capture_panel_state(stateSnapshot);
         if (options.deliver === true) this.deliver_material_refresh();
         return true;
     }

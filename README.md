@@ -198,6 +198,8 @@ It also removes other friction from reading tables:
 - Unsaved changes are cached, so you won't lose your work if you close the tab, window, or app
 - If a cell changes in the file while you have a pending edit for that cell, an informational banner appears and the cell gets a neutral blue highlight. **Review changes** shows the original file value, the current file value, and your pending edit. You can go to the cell, dismiss the notice without changing anything, or discard that pending edit individually
 
+**Before downgrading Table Viewer**, save any edits you want to keep and discard any remaining drafts in the newer version. A pending Excel draft can temporarily prevent an older version from opening the shared settings database, even for other files. If the older version offers to set the database aside, quit and reopen it with the newer version. Setting it aside moves the drafts out of view.
+
 **Diffing**
 
 In the desktop app, choose **File → Compare Files…** and select an original (before) file and a modified (after) file. The comparison is read-only and neither file is changed.

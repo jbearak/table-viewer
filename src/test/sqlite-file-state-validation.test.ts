@@ -14,6 +14,7 @@ import {
     type SqliteDesktopFileStateIdentity,
     type SqliteVscodeFileStateIdentity,
 } from '../sqlite-file-state-schema';
+import { DRAFT_PAGES_SQL } from '../sqlite-draft-pages';
 import { validate_sqlite_file_state_database } from '../sqlite-file-state-validation';
 import { type StoredPerFileState, stringify_stored_per_file_state } from '../types';
 import { sheet_edits } from './pending-edits-helper';
@@ -162,6 +163,19 @@ describe('SQLite file-state structural validation', () => {
             nextRevision: 4,
             nextRecencyOrder: 2n,
         });
+    });
+
+    it('requires the exact optional page schema and reader level together', () => {
+        const database = createDatabase();
+        database.exec('UPDATE state_meta SET min_reader_protocol=3, max_reader_protocol=3');
+        expectValidationCategory(database, 'schema');
+        database.exec('CREATE TABLE draft_pages (value TEXT)');
+        expectValidationCategory(database, 'schema');
+        database.exec('DROP TABLE draft_pages');
+        database.exec(DRAFT_PAGES_SQL);
+        expectValidationCategory(database, 'schema'); // An empty table should have retired.
+        database.exec('UPDATE state_meta SET min_reader_protocol=2, max_reader_protocol=2');
+        expectValidationCategory(database, 'schema');
     });
 
     it('rejects exact schema/index SQL drift', () => {

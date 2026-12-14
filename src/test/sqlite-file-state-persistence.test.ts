@@ -18,6 +18,7 @@ import {
 import { SqliteFileStateError } from '../sqlite-file-state-errors';
 import { inspect_sqlite_recovery_gate } from '../sqlite-open-recovery';
 import { file_state_store_contract } from './file-state-store-contract';
+import type { PerFileState } from '../types';
 import { XlsxCellVersions } from '../xlsx-cell-versions';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { SqliteTestDatabase } from './helpers/sqlite-test-database';
@@ -56,7 +57,7 @@ function deferredStore(
 }
 
 function instrumentPayloadIo(persistence: KeyedFileStatePersistence) {
-    const counts = { reads: 0, writes: 0 };
+    const counts = { reads: 0, writes: 0, replacements: 0 };
     const readTx = (tx: KeyedStateReadTransaction): KeyedStateReadTransaction => ({
         ...tx,
         read_entry(entryPath) {
@@ -70,6 +71,10 @@ function instrumentPayloadIo(persistence: KeyedFileStatePersistence) {
             counts.reads += 1;
             return tx.read_entry(entryPath);
         },
+        replace_state: tx.replace_state && ((value, proposal) => {
+            counts.replacements += 1;
+            tx.replace_state!(value, proposal);
+        }),
         write_entry(value) {
             counts.writes += 1;
             tx.write_entry(value);
@@ -88,6 +93,7 @@ function instrumentPayloadIo(persistence: KeyedFileStatePersistence) {
         reset() {
             counts.reads = 0;
             counts.writes = 0;
+            counts.replacements = 0;
         },
     };
 }
@@ -116,7 +122,256 @@ file_state_store_contract('SQLite backend', () => {
     allocateRevisionWhenCanonicalTargetAbsent: true,
 });
 
+function reader_protocol(database: DatabaseSync) {
+    return database.prepare('SELECT min_reader_protocol FROM state_meta').get()!.min_reader_protocol;
+}
+
+function large_draft() {
+    const versions = new XlsxCellVersions();
+    const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body: '<sheetData/>' }] });
+    const cell = versions.pin(raw, { t: 'e', v: '#DIV/0!' });
+    const over = versions.pin(raw, { v: '1' });
+    const entry = { value: '#DIV/0!', base: '1', storedValue: { value: '#DIV/0!', cell, over } };
+    const cells = Object.fromEntries(Array.from({ length: 6000 }, (_, row) => [row + ':0', entry]));
+    return versions.durable({ pendingEdits: [{ sheetName: 'Data', cells }] });
+}
+
 describe('SQLite file-state persistence', () => {
+    it('keeps a large draft in reusable pages and reconstructs a conflicting or reopened snapshot', async () => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        const file = '/paged.xlsx';
+        const draft = large_draft();
+        try {
+            const first = await opened.store.compare_and_set(file, 0, draft);
+            expect(first.type).toBe('committed');
+            expect(reader_protocol(direct)).toBe(3);
+            const pages = () => direct.prepare('SELECT digest FROM draft_pages').all().map(page => page.digest);
+            const prior = new Set(pages());
+            expect(prior.size).toBeGreaterThan(5);
+            const proposed = await opened.store.read(file);
+            // A new edit in the ordinary map moves the start of all the old restores.
+            const more = { value: '1.25', base: '0', baseDigest: '4'.repeat(64) };
+            const current = proposed.state as PerFileState;
+            current.pendingEdits![0]!.cells['0:1'] = more;
+            current.pendingEdits![0]!.cells['1:1'] = more;
+            const result = await opened.store.compare_and_set(file, proposed.revision, current);
+            expect(result.type).toBe('committed');
+            const shared = pages().filter(id => prior.has(id));
+            expect(shared.length).toBeGreaterThan(prior.size / 2);
+            const stale = await opened.store.compare_and_set(file, proposed.revision, {});
+            expect(stale.type).toBe('conflict');
+            expect((stale.snapshot.state as PerFileState).pendingEdits![0]!.cells['0:1']).toEqual(more);
+            expect((stale.snapshot.state as PerFileState).pendingEdits![0]!.cells['0:0']).toEqual(draft.pendingEdits![0]!.cells['0:0']);
+            // A second base stops the ordinary entries sharing one encoded digest.
+            current.pendingEdits![0]!.cells['1:1'] = { ...more, baseDigest: '5'.repeat(64) };
+            const mixed = await opened.store.compare_and_set(file, result.snapshot.revision, current);
+            expect(mixed.type).toBe('committed');
+            const inventory = await opened.maintenance.inspect();
+            expect(inventory.entries[0]!.sizeBytes).toBeGreaterThan(512 * 1024);
+        } finally { direct.close(); await opened.close(); }
+
+        const fresh = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const reader = new DatabaseSync(database.databasePath);
+        try {
+            const recovered = await fresh.store.read(file);
+            const cells = (recovered.state as PerFileState).pendingEdits![0]!.cells;
+            expect(cells['0:1']).toMatchObject({ value: '1.25', baseDigest: '4'.repeat(64) });
+            expect(cells['1:1']).toMatchObject({ value: '1.25', baseDigest: '5'.repeat(64) });
+            expect(cells['5999:0']).toEqual(draft.pendingEdits![0]!.cells['5999:0']);
+            const versions = new XlsxCellVersions();
+            versions.observe(recovered.state);
+            expect(versions.size).toBe(2);
+            const inline = { pendingEdits: [{ sheetName: 'Data', cells: { '0:1': cells['0:1']! } }] };
+            const next = await fresh.store.compare_and_set(file, recovered.revision, inline);
+            expect(next.type).toBe('committed');
+            expect(reader_protocol(reader)).toBe(2);
+            expect(reader.prepare("SELECT 1 FROM sqlite_schema WHERE name='draft_pages'").get()).toBeUndefined();
+            expect((await fresh.store.compare_and_set(file, next.snapshot.revision, {})).type).toBe('committed');
+            expect(reader_protocol(reader)).toBe(1);
+        } finally { reader.close(); await fresh.close(); }
+    });
+
+    it('keeps the schema stable near the paging threshold and never merges a stale change', async () => {
+        const database = freshDatabase();
+        const first = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const second = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        const file = '/paste.xlsx';
+        const draft = (length: number) => ({
+            pendingEdits: [{ sheetName: 'Data', cells: Object.fromEntries(Array.from({ length }, (_, index) => [
+                index + ':0', { value: '🚲'.repeat(26), base: '0', baseDigest: 'b'.repeat(64) },
+            ])) }],
+        });
+        const cookie = () => direct.prepare('PRAGMA schema_version').get()!.schema_version;
+        try {
+            const initial = cookie();
+            const inline = await first.store.compare_and_set(file, 0, draft(3000));
+            expect(cookie()).toBe(initial);
+            const pager = await second.store.compare_and_set(file, inline.snapshot.revision, draft(5000));
+            expect(reader_protocol(direct)).toBe(3);
+            const active = cookie();
+            const conflict = await first.store.compare_and_set(file, inline.snapshot.revision, draft(10));
+            expect(conflict).toMatchObject({ type: 'conflict', snapshot: { revision: pager.snapshot.revision } });
+            expect(Object.keys((conflict.snapshot.state as PerFileState).pendingEdits![0]!.cells)).toHaveLength(5000);
+            const kept = await second.store.compare_and_set(file, pager.snapshot.revision, draft(3000));
+            expect(cookie()).toBe(active);
+            expect(reader_protocol(direct)).toBe(3);
+            const saved = await first.store.read(file);
+            expect((saved.state as PerFileState).pendingEdits![0]!.cells['2999:0']).toMatchObject({ value: '🚲'.repeat(26) });
+            await first.store.compare_and_set(file, kept.snapshot.revision, draft(100));
+            expect(reader_protocol(direct)).toBe(2);
+        } finally { direct.close(); await first.close(); await second.close(); }
+    });
+
+    it('rolls back the whole draft, including the optional schema, on a failed commit', async () => {
+        const database = freshDatabase();
+        let fail = false;
+        const opened = await open_sqlite_file_state_store(database.databasePath, {
+            ...database.options,
+            hooks: { onEvent(event) { if (fail && event === 'after-callback') throw new Error('interrupted'); } },
+        });
+        const direct = new DatabaseSync(database.databasePath);
+        const file = '/draft.xlsx';
+        const draft = large_draft();
+        try {
+            fail = true;
+            await expect(opened.store.compare_and_set(file, 0, draft)).rejects.toThrow();
+            expect(reader_protocol(direct)).toBe(1);
+            expect(direct.prepare("SELECT 1 FROM sqlite_schema WHERE name='draft_pages'").get()).toBeUndefined();
+            fail = false;
+            const first = await opened.store.compare_and_set(file, 0, draft);
+            expect(first.type).toBe('committed');
+            const revision = first.snapshot.revision;
+            fail = true;
+            await expect(opened.store.compare_and_set(file, revision, { ...draft, activeSheetIndex: 2 })).rejects.toThrow();
+            await expect(opened.store.compare_and_set(file, revision, {})).rejects.toThrow();
+            expect(reader_protocol(direct)).toBe(3);
+            fail = false;
+            const recovered = await opened.store.read(file);
+            expect(recovered.revision).toBe(revision);
+            expect(recovered.state).not.toHaveProperty('activeSheetIndex');
+            expect((recovered.state as PerFileState).pendingEdits![0]!.cells['0:0']).toEqual(draft.pendingEdits![0]!.cells['0:0']);
+        } finally { direct.close(); await opened.close(); }
+    });
+
+    it.each(['lost', 'changed', 'extra', 'reordered'])('refuses to read or overwrite a draft with %s pages', async (damage) => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        const file = '/draft.xlsx';
+        try {
+            const first = await opened.store.compare_and_set(file, 0, large_draft());
+            expect(reader_protocol(direct)).toBe(3);
+            const revision = first.snapshot.revision;
+            await opened.store.read(file);
+            const json = direct.prepare('SELECT state_json FROM entries').get()!.state_json as string;
+            const manifest = JSON.parse(json);
+            const pages = manifest.pendingEdits.pages;
+            expect(pages.length).toBeGreaterThan(2);
+            if (damage === 'lost') direct.prepare('DELETE FROM draft_pages WHERE digest=?').run(pages[0]);
+            if (damage === 'changed') {
+                // Leave the revision, metadata and page length intact.
+                direct.prepare("UPDATE draft_pages SET payload='!' || substr(payload, 2) WHERE digest=?").run(pages[1]);
+            }
+            if (damage === 'extra') direct.prepare("INSERT INTO draft_pages VALUES (?, ?, 'wrong')").run(file, 'z'.repeat(43));
+            if (damage === 'reordered') {
+                [pages[0], pages[1]] = [pages[1], pages[0]];
+                direct.prepare('UPDATE entries SET state_json=?').run(JSON.stringify(manifest));
+            }
+            await expect(opened.store.read(file)).rejects.toMatchObject({ category: 'malformed-state' });
+            await expect(opened.store.compare_and_set(file, revision, {})).rejects.toMatchObject({ category: 'malformed-state' });
+            expect(direct.prepare('SELECT state_revision FROM entries').get()!.state_revision).toBe(revision);
+        } finally { direct.close(); await opened.close(); }
+        await expect(open_sqlite_file_state_store(database.databasePath, database.options))
+            .rejects.toMatchObject({ category: 'malformed-state' });
+    });
+
+    it('keeps the prior reader live on another workbook and retries paging after it closes', async () => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        try {
+            // A v3 holder from before paging. Even a clock change must not
+            // let a newer writer interrupt its post-write cleanup.
+            direct.prepare(`INSERT INTO writer_sessions (
+                writer_session_id, client_kind, client_version, negotiated_protocol, process_id,
+                opened_at_ms, last_activity_at_ms, opened_generation
+            ) VALUES ('inline', 'test', 'previous', 1, ?, 1, 1, 1)`).run(process.pid);
+            direct.exec("INSERT INTO entry_leases VALUES ('cell-versions:prior', 'inline', '/other.xlsx', 0, 1)");
+            const file = '/large.xlsx';
+            const draft = large_draft();
+            const inline = await opened.store.compare_and_set(file, 0, draft);
+            expect(inline.type).toBe('committed');
+            expect(reader_protocol(direct)).toBe(2);
+            expect(direct.prepare("SELECT 1 FROM sqlite_schema WHERE name='draft_pages'").get()).toBeUndefined();
+            direct.exec("DELETE FROM entry_leases WHERE writer_session_id='inline'");
+            const paged = await opened.store.compare_and_set(file, inline.snapshot.revision, draft);
+            expect(paged.type).toBe('committed');
+            expect(reader_protocol(direct)).toBe(3);
+            expect((await opened.store.read(file)).revision).toBe(paged.snapshot.revision);
+        } finally { direct.close(); await opened.close(); }
+    });
+
+    it('keeps pending authority stages intact across a state replacement and retires readers in order', async () => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
+        const direct = new DatabaseSync(database.databasePath);
+        const file = '/stage.xlsx';
+        const draft = large_draft();
+        try {
+            const first = await opened.store.compare_and_set(file, 0, draft);
+            const revision = first.snapshot.revision;
+            expect(await opened.store.stage_authority_transaction(file, {
+                id: 'undo', kind: 'projection', ordinal: 1, expectedStateRevision: revision,
+                expectedCommitSequence: 0, nextState: draft,
+            })).toEqual({ type: 'staged' });
+            const staged = () => direct.prepare('SELECT stage_id, next_state_json FROM authority_stages').get();
+            const held = staged();
+            expect(held?.stage_id).toBe('undo');
+            expect((await opened.store.compare_and_set(file, revision, {})).type).toBe('committed');
+            expect(reader_protocol(direct)).toBe(2);
+            expect(staged()).toEqual(held);
+            await opened.store.discard_authority_transaction(file, 'undo');
+            expect(reader_protocol(direct)).toBe(1);
+        } finally { direct.close(); await opened.close(); }
+    });
+
+    it('carries pages through a VS Code rekey, then trims only confirmed drafts', async () => {
+        const database = freshDatabase();
+        const options = {
+            ...database.options,
+            identity: {
+                ...database.options.identity,
+                productKind: 'vscode' as const, schemaKind: 'direct-vscode' as const, clientProfileId: 'profile',
+            },
+        };
+        const opened = await open_sqlite_file_state_store(database.databasePath, options);
+        const file = '/lower.xlsx';
+        try {
+            const state = large_draft();
+            await opened.store.compare_and_set('/LOWER.xlsx', 0, state);
+            await opened.store.compare_and_set('/other.xlsx', 0, state);
+            await opened.store.canonicalize_path!(file, path => path.toLowerCase());
+            const unconfirmed = await opened.maintenance.trim({ paths: [file], confirmedPendingEditPaths: [] });
+            expect(unconfirmed.skippedUnconfirmedPaths).toEqual([file]);
+            const first = await opened.maintenance.trim({ paths: ['/other.xlsx'], confirmedPendingEditPaths: ['/other.xlsx'] });
+            expect(first.deletedPaths).toEqual(['/other.xlsx']);
+        } finally { await opened.close(); }
+        const fresh = await open_sqlite_file_state_store(database.databasePath, options);
+        try {
+            const snapshot = await fresh.store.read(file);
+            expect(Object.keys((snapshot.state as PerFileState).pendingEdits![0]!.cells)).toHaveLength(6000);
+            expect((await fresh.maintenance.trim({ paths: [file], confirmedPendingEditPaths: [file] })).deletedPaths).toEqual([file]);
+            const direct = new DatabaseSync(database.databasePath);
+            try {
+                expect(reader_protocol(direct)).toBe(1);
+                expect(direct.prepare("SELECT 1 FROM sqlite_schema WHERE name='draft_pages'").get()).toBeUndefined();
+            } finally { direct.close(); }
+        } finally { await fresh.close(); }
+    });
+
     it.each([false, true])('protects an accepted draft from a previous build (idle %s)', async (idle) => {
         const database = freshDatabase();
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
@@ -331,7 +586,7 @@ describe('SQLite file-state persistence', () => {
             expectedCommitSequence: 0,
         });
         await store.discard_authority_transaction('/entry', 'stage');
-        expect(instrumented.counts).toEqual({ reads: 0, writes: 0 });
+        expect(instrumented.counts).toEqual({ reads: 0, writes: 0, replacements: 0 });
     });
 
     it('scans metadata without decoding each logical state payload', async () => {
@@ -365,11 +620,11 @@ describe('SQLite file-state persistence', () => {
 
         instrumented.reset();
         await store.read('/entry-12');
-        expect(instrumented.counts).toEqual({ reads: 1, writes: 0 });
+        expect(instrumented.counts).toEqual({ reads: 1, writes: 0, replacements: 0 });
 
         instrumented.reset();
         await store.compare_and_set('/entry-12', 13, { activeSheetIndex: 99 });
-        expect(instrumented.counts).toEqual({ reads: 1, writes: 1 });
+        expect(instrumented.counts).toEqual({ reads: 0, writes: 0, replacements: 1 });
 
         instrumented.reset();
         await store.copy_entry_if_absent!('/entry-12', '/copy', 'bounded-copy');

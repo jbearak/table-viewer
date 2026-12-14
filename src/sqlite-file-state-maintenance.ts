@@ -245,6 +245,7 @@ export function create_sqlite_file_state_maintenance(
                     repository.delete_entry(path);
                     deletedPaths.push(path);
                 }
+                repository.finish();
                 if (deletedPaths.length > 0) {
                     // Readers cache by revision, so a deletion has to advance the
                     // absence revision or a window holding a stale snapshot would

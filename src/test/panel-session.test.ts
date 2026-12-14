@@ -7,6 +7,7 @@ import type {
 } from '../file-coordinator';
 import {
     PanelSession,
+    capture_published_draft,
     type PanelAdoption,
     type PanelSessionScheduler,
 } from '../panel-session';
@@ -1247,6 +1248,33 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
             authority: { revision: 4 },
             stateRevision: 10,
         });
+    });
+
+    it('shares only a detached, deeply frozen draft across publication and delivery', async () => {
+        const { session, posted } = make_session();
+        session.replace_adoption(adoption());
+        const entry = { value: '1.25', base: '0' };
+        const pendingEdits = sheet_edits({ '0:0': entry });
+        Object.freeze(pendingEdits);
+        const published = capture_published_draft({ revision: 8, state: { pendingEdits, cellVersionPages: ['[]'] } });
+        const owned = (published.state as PerFileState).pendingEdits;
+        expect(owned).not.toBe(pendingEdits);
+        expect(Object.isFrozen(sheet_cells(owned)!['0:0'])).toBe(true);
+        const widths = { 0: 123 };
+        session.update_state_snapshot({ revision: 8, state: { pendingEdits: owned, columnWidths: [widths] } });
+        entry.value = 'changed';
+        widths[0] = 456;
+        session.ready();
+        await settle();
+        const delivered = snapshot(posted);
+        expect(sheet_cells(delivered.state.pendingEdits)!['0:0']).toEqual({ value: '1.25', base: '0' });
+        expect(delivered.state.columnWidths).toEqual([{ 0: 123 }]);
+        // A shallow frozen array from somebody else still needs its own copy.
+        session.update_state_snapshot({ revision: 9, state: { pendingEdits } });
+        entry.value = 'later';
+        session.ready();
+        await settle();
+        expect(sheet_cells(snapshot(posted).state.pendingEdits)!['0:0']).toMatchObject({ value: 'changed' });
     });
 
     it('updates only future snapshot state without mutating or echoing issued work', async () => {

@@ -197,7 +197,22 @@ export interface KeyedStateReadTransaction {
     entry_is_leased_here(path: string): boolean;
 }
 
+/** A proposal owns the state before joining the queue. A backend can prepare
+ * its private encoding at the same point, outside the writer transaction. */
+export class CapturedFileState {
+    readonly state: StoredPerFileState;
+    readonly json: string;
+
+    constructor(input: PerFileState) {
+        this.state = decode_stored_per_file_state(input);
+        this.json = stringify_stored_per_file_state(this.state);
+    }
+}
+
 export interface KeyedStateWriteTransaction extends KeyedStateReadTransaction {
+    /** Replace just the state. The adapter checks the existing payload and
+     * keeps any authority stages untouched. Other backends use write_entry. */
+    replace_state?(value: PersistedKeyedStateEntry, proposal: CapturedFileState): void;
     allocate_revision(): number;
     allocate_recency_order(): bigint;
     set_absence_revision(revision: number): void;
@@ -230,6 +245,7 @@ export type KeyedStateMutationKind =
     | 'retention';
 
 export interface KeyedFileStatePersistence {
+    capture_state?(state: PerFileState): CapturedFileState;
     readonly runtime_key: object;
     readonly canonicalization_revision_policy: CanonicalizationRevisionPolicy;
     readonly supports_recovery_records?: boolean;
@@ -1106,13 +1122,14 @@ export function create_keyed_authority_store(
 
         compare_and_set(filePath, expectedRevision, state, validate, basis) {
             // Proposal capture and structural validation happen before queue admission.
-            const proposed = decode_stored_per_file_state(state);
-            const proposedJson = stringify_stored_per_file_state(proposed);
+            const proposal = persistence.capture_state?.(state) ?? new CapturedFileState(state);
+            const proposed = proposal.state;
             const capturedAt = Date.now();
             return writeTransaction('compareAndSet', (tx) => {
-                const currentEntry = tx.read_entry(filePath);
+                const full = tx.replace_state ? undefined : tx.read_entry(filePath);
+                const current = tx.replace_state ? tx.read_entry_metadata(filePath) : full?.entry;
                 const absence = tx.metadata().absenceRevision;
-                const authority = structuredClone(currentEntry?.entry.authority ?? empty_authority());
+                const authority = structuredClone(current?.authority ?? empty_authority());
                 // Exact once, and before every stale/unsupported guard.
                 const validation = validate?.();
                 const validationPasses = validation === undefined || validation === true;
@@ -1128,38 +1145,32 @@ export function create_keyed_authority_store(
                         || authority.projectionRevision === basis.expectedProjectionRevision));
                 if (
                     !validationPasses
-                    || (currentEntry?.entry.stateRevision ?? absence) !== expectedRevision
+                    || (current?.stateRevision ?? absence) !== expectedRevision
                     || !basisMatches
-                ) return { type: 'conflict', snapshot: snapshot_from_complete(currentEntry, absence), authority };
+                ) {
+                    const winner = tx.replace_state ? tx.read_entry(filePath) : full;
+                    return { type: 'conflict', snapshot: snapshot_from_complete(winner, absence), authority };
+                }
 
                 const revision = tx.allocate_revision();
-                const complete: PersistedCompleteKeyedStateEntry = {
-                    entry: {
-                        path: filePath,
-                        stateRevision: revision,
-                        stateJson: proposedJson,
-                        hasPendingEdits: state_has_pending_edits(proposed),
-                        authority,
-                        recencyOrder: tx.allocate_recency_order(),
-                        updatedAtMs: max_timestamp(currentEntry?.entry.updatedAtMs, capturedAt),
-                        ...(currentEntry?.entry.touchedAtMs === undefined
-                            ? {}
-                            : { touchedAtMs: currentEntry.entry.touchedAtMs }),
-                        recoveryEntryId: currentEntry?.entry.recoveryEntryId ?? filePath,
-                        ...(basis?.recoveryRecordId === undefined
-                            ? {}
-                            : { recoveryRecordId: basis.recoveryRecordId }),
-                        authorityStageCount: currentEntry?.stages.length ?? 0,
-                        ...(currentEntry?.entry.oldestAuthorityStageCreatedAtMs === undefined
-                            ? {}
-                            : { oldestAuthorityStageCreatedAtMs: currentEntry.entry.oldestAuthorityStageCreatedAtMs }),
-                    },
-                    stages: currentEntry?.stages.map((stage) => structuredClone(stage)) ?? [],
+                const entry: PersistedKeyedStateEntry = {
+                    path: filePath,
+                    stateRevision: revision,
+                    stateJson: proposal.json,
+                    hasPendingEdits: state_has_pending_edits(proposed),
+                    authority,
+                    recencyOrder: tx.allocate_recency_order(),
+                    updatedAtMs: max_timestamp(current?.updatedAtMs, capturedAt),
+                    ...(current?.touchedAtMs === undefined ? {} : { touchedAtMs: current.touchedAtMs }),
+                    recoveryEntryId: current?.recoveryEntryId ?? filePath,
+                    ...(basis?.recoveryRecordId === undefined ? {} : { recoveryRecordId: basis.recoveryRecordId }),
+                    authorityStageCount: full?.stages.length ?? current?.authorityStageCount ?? 0,
+                    ...(current?.oldestAuthorityStageCreatedAtMs === undefined
+                        ? {}
+                        : { oldestAuthorityStageCreatedAtMs: current.oldestAuthorityStageCreatedAtMs }),
                 };
-                // The proposal is already an isolated, validated copy.
-                // Only JSON goes to the transaction. Avoid materializing
-                // the old state and two more copies of the new one here.
-                tx.write_entry(complete);
+                if (tx.replace_state) tx.replace_state(entry, proposal);
+                else tx.write_entry({ entry, stages: full?.stages.map((stage) => structuredClone(stage)) ?? [] });
                 run_retention(tx, getMax(), new Set(), capturedAt);
                 tx.set_updated_at(capturedAt);
                 return {
