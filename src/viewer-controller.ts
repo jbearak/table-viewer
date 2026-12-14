@@ -1812,13 +1812,15 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     { rowIdentity: { kind: 'source', sourceRow: row }, sourceColumn: col },
                     runs,
                 );
-            // The stored cell an Undo or Redo puts back, written exactly: a
-            // Header Row name too, though the rename checks read its committed
-            // name. A layout change that moves the cell moves the stored cell
-            // with it, and a formula it retargets is written as retargeted,
-            // without the result recorded for the old references (as is one a
-            // cut or rename retargets: see the writer).
-            const restored = moved_from === undefined && (header_edit || written === value)
+            // The stored cell an Undo or Redo puts back, written exactly, only
+            // as the text this Save writes: a Header Row name in its committed
+            // form, which the structured references renamed with it read (a
+            // name with runs of spaces is written collapsed, as typed). A
+            // layout change that moves the cell moves the stored cell with it,
+            // and a formula it retargets is written as retargeted, without the
+            // result recorded for the old references (as is one a cut or
+            // rename retargets: see the writer).
+            const restored = moved_from === undefined && written === value
                 ? restored_stored_cell(dirty_edits?.[key], value)
                 : undefined;
             // A Header Row name is written as text (`force_text`), which no

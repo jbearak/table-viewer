@@ -82,7 +82,8 @@ async function open_cell(fixture: Fixture) {
             },
         } : {}),
     });
-    const source = await build_source_from_buffer(bytes, 'undo.xlsx');
+    // The cell's own text, whether or not the sheet reads as having a header.
+    const source = await build_source_from_buffer(bytes, 'undo.xlsx', { excelHeaderOverrides: { Data: 'off' } });
     // What the grid edits the cell as: its text, runs, or formula.
     const edit_base = cell_edit_base(
         (source.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[])[0]!,
@@ -169,7 +170,7 @@ async function open_cell(fixture: Fixture) {
 
     /** What the grid shows once the refresh after a Save lands: the file's text, as the reader reads it. */
     const reread = async () => {
-        const source = await build_source_from_buffer(viewer.file.bytes, 'undo.xlsx');
+        const source = await build_source_from_buffer(viewer.file.bytes, 'undo.xlsx', { excelHeaderOverrides: { Data: 'off' } });
         try {
             const base = cell_edit_base((source.read_rows(0, 0, 1).rows[0] as unknown as EditableSourceCell[])[0]!, 'markdown');
             file.set(key, history_value(base.text, base.rich, base.formula));
@@ -790,16 +791,29 @@ describe('Undo after Save restores the stored cell exactly, or reports a conflic
     });
 });
 
-it('restores a stored header with significant whitespace', async () => {
+it('restores a Header Row name with runs of spaces as typed, keeping the structured references renamed with it bound', async () => {
     const original = '<c r="A1" t="inlineStr"><is><t xml:space="preserve">  Some   Name  </t></is></c>';
-    const cell = await open_cell({ stored: original, header: true });
+    const cell = await open_cell({
+        stored: original,
+        others: '<c r="B1" t="inlineStr"><is><t>Result</t></is></c>',
+        header: true,
+        parts: { [SHEET_PATH]: (xml) => xml.replace('<c r="A2"><v>1</v></c>', '<c r="A2"><v>1</v></c><c r="B2"><f>[@Some   Name]</f><v>1</v></c>') },
+    });
     try {
-        expect(cell.shown.text).toBe('  Some   Name  ');
-        await cell.edit_and_save('abc');
-        const undo = cell.replay('undo');
-        expect(undo[cell.key]?.storedValue?.cell).toBeDefined();
-        expect(await cell.save(undo)).toMatchObject({ success: true });
-        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe(original);
+        await cell.edit_and_save('Replacement');
+        expect(saved_cell(cell.viewer.file.bytes, 'B2')).toContain('<f>[@Replacement]</f>');
+        expect(await cell.reread()).toBe('Replacement');
+        expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
+        // As main writes a Header Row name: its committed form, which the
+        // rename of the formula's reference uses too.
+        const source = await build_source_from_buffer(cell.viewer.file.bytes, 'undo.xlsx', { excelHeaderOverrides: { Data: 'on' } });
+        try {
+            const name = source.meta().sheets[0]!.columnNames![0];
+            expect(name).toBe('Some Name');
+            expect(saved_cell(cell.viewer.file.bytes, 'B2')).toContain(`<f>[@${name}]</f>`);
+        } finally {
+            source.close();
+        }
     } finally {
         cell.viewer.dispose();
         vi.restoreAllMocks();
