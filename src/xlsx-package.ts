@@ -1,5 +1,5 @@
 import { parse_stored_cell, parse_string_item } from './xlsx-stored-cell';
-import { own_stored_cell, stored_xml_equal, type StoredCell, type StoredXmlContent } from './stored-cell';
+import { own_stored_cell, stored_xml_equal, type StoredCell, type StoredCellWrite, type StoredXmlContent } from './stored-cell';
 import { row_xml_digest_reader, type RowXmlDigestReader } from './xlsx-row-digest';
 import { createHash } from 'node:crypto';
 import { output_walk_budget } from './formula-output-readers';
@@ -31,6 +31,7 @@ import {
     writable_worksheet_sheet_data,
     worksheet_sheet_data_element,
     type XlsxCellEdit,
+    type XlsxWrittenCellXml,
 } from './xlsx-cell-write';
 import {
     all_workbook_formula_cells_impact,
@@ -2090,6 +2091,13 @@ export interface XlsxWorkbookWriteOptions {
      * original cells' stored content, past `MAX_REPEATED_CARRY_BYTES`.
      */
     readonly onCellsAsValues?: (counts: CellsWrittenAsValues) => void;
+    /**
+     * Told, once the package is written, of each worksheet's written cells as
+     * stored before and after the write (`stored-cell.ts`): a Save's receipt
+     * of what it wrote over, taken from the pass that writes the cells rather
+     * than another read of each worksheet.
+     */
+    readonly onStoredCells?: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void;
 }
 
 /**
@@ -3293,6 +3301,8 @@ export function write_xlsx_workbook_cell_edits(
         formula_results_by_sheet.set(result.sheetIndex, sheet);
     }
     const touched_sheets = new Set(active_by_sheet.keys());
+    /** Each worksheet's written cells, as the write reports them, when the caller asked. */
+    const written_by_sheet = new Map<number, { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[]>();
     for (const sheet_index of formula_invalidations_by_sheet.keys()) {
         touched_sheets.add(sheet_index);
     }
@@ -3328,6 +3338,8 @@ export function write_xlsx_workbook_cell_edits(
                 continue;
             }
         }
+        const written_cells: { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[] = [];
+        if (options?.onStoredCells !== undefined && active_entry !== undefined) written_by_sheet.set(sheetIndex, written_cells);
         const result = active_entry === undefined
             ? {
                 worksheet_xml: update_formula_cached_values(
@@ -3353,6 +3365,11 @@ export function write_xlsx_workbook_cell_edits(
                     sheet_name: part.name,
                     formula_result_invalidations: invalidations,
                     formula_result_updates,
+                    ...(written_by_sheet.has(sheetIndex) ? {
+                        on_cell_written: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => {
+                            written_cells.push({ row, col, before, after });
+                        },
+                    } : {}),
                 },
             });
         const final_rels = result.relationships_xml;
@@ -3400,7 +3417,79 @@ export function write_xlsx_workbook_cell_edits(
 
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
-    return zip.write();
+    const written = zip.write();
+    if (options?.onStoredCells !== undefined) report_stored_cells(zip, written_by_sheet, options.onStoredCells);
+    return written;
+}
+
+/** A written `<c>` element split into its name, opening tag and inner XML. */
+function split_cell_xml(text: string): XlsxWrittenCellXml | undefined {
+    const name = /^<([^\s/>]+)/.exec(text)?.[1];
+    if (name === undefined) return undefined;
+    let quote = '';
+    for (let index = 1; index < text.length; index += 1) {
+        const char = text[index];
+        if (quote !== '') {
+            if (char === quote) quote = '';
+        } else if (char === '"' || char === "'") {
+            quote = char;
+        } else if (char === '>') {
+            const open = text.slice(0, index + 1);
+            if (open.endsWith('/>')) return index + 1 === text.length ? { name, open, inner: '' } : undefined;
+            const close = `</${name}>`;
+            if (!text.endsWith(close)) return undefined;
+            return { name, open, inner: text.slice(index + 1, text.length - close.length) };
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Turn each worksheet's written cells into stored cells, reading the shared
+ * string table once for every `t="s"` cell among them (the write never
+ * changes it), and hand them to `report`.
+ */
+function report_stored_cells(
+    zip: ZipPackage,
+    written_by_sheet: ReadonlyMap<number, readonly { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[]>,
+    report: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void,
+): void {
+    const shared_index = (cell: XlsxWrittenCellXml | undefined): number | undefined => {
+        if (cell === undefined || get_xml_attr(cell.open, 't') !== 's') return undefined;
+        const index = /<(?:[\w.-]+:)?v>\s*(\d{1,10})\s*</.exec(cell.inner)?.[1];
+        return index === undefined ? undefined : Number(index);
+    };
+    const split = new Map<number, { row: number; col: number; before: XlsxWrittenCellXml | null; after: XlsxWrittenCellXml | undefined }[]>();
+    const wanted = new Set<number>();
+    for (const [sheet_index, cells] of written_by_sheet) {
+        const owned = cells.map(({ row, col, before, after }) => {
+            const written = split_cell_xml(after);
+            for (const cell of [before ?? undefined, written]) {
+                const index = shared_index(cell);
+                if (index !== undefined) wanted.add(index);
+            }
+            return { row, col, before, after: written };
+        });
+        split.set(sheet_index, owned);
+    }
+    const items = shared_string_items(zip, wanted);
+    const stored = (cell: XlsxWrittenCellXml): StoredCell | undefined =>
+        parse_stored_cell(cell.open, cell.name, cell.inner, (index) => items.get(index));
+    for (const [sheet_index, cells] of split) {
+        // Last wins, as the write applies edits to one cell.
+        const by_cell = new Map<string, StoredCellWrite>();
+        for (const { row, col, before, after } of cells) {
+            const was = before === null ? null : stored(before);
+            const now = after === undefined ? undefined : stored(after);
+            by_cell.set(`${row}:${col}`, {
+                sourceRow: row,
+                sourceColumn: col,
+                ...(was === undefined ? {} : { before: was }),
+                ...(now === undefined ? {} : { after: now }),
+            });
+        }
+        report(sheet_index, [...by_cell.values()]);
+    }
 }
 
 /**

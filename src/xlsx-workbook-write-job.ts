@@ -15,6 +15,7 @@ import {
 } from './xlsx-package';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { StructuredFormulaColumnRename } from './xlsx-formula';
+import type { StoredCellWrite } from './stored-cell';
 
 /** Everything one workbook write reads. Survives structured clone. */
 export interface XlsxWorkbookWriteJob {
@@ -26,11 +27,15 @@ export interface XlsxWorkbookWriteJob {
     };
     readonly formulaWritePlan?: XlsxFormulaWritePlanContents;
     readonly structuredColumnRenames?: readonly StructuredFormulaColumnRename[];
+    /** Report the written cells as stored before and after (`XlsxWorkbookWriteOptions.onStoredCells`). */
+    readonly captureStoredCells?: true;
 }
 
 /** What one workbook write gives back. Survives structured clone. */
 export interface XlsxWorkbookWriteOutput {
     readonly bytes: Uint8Array;
+    /** Per worksheet, when the job asked (`captureStoredCells`). */
+    readonly storedCells?: readonly { readonly sheetIndex: number; readonly cells: readonly StoredCellWrite[] }[];
     /** Cells written as their values past a carry budget (`XlsxWorkbookWriteOptions.onCellsAsValues`). */
     readonly cellsAsValues?: CellsWrittenAsValues;
 }
@@ -48,8 +53,9 @@ export interface XlsxWorkbookWriterPort {
 export function xlsx_workbook_write_job(
     raw: Uint8Array,
     worksheets: readonly XlsxWorksheetCellEdits[],
-    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure' | 'onCellsAsValues'> & {
+    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure' | 'onCellsAsValues' | 'onStoredCells'> & {
         readonly structure?: Omit<NonNullable<XlsxWorkbookWriteOptions['structure']>, 'onRestructured'>;
+        readonly captureStoredCells?: true;
     },
 ): XlsxWorkbookWriteJob {
     return {
@@ -72,11 +78,13 @@ export function xlsx_workbook_write_job(
         ...(options?.structuredColumnRenames === undefined ? {} : {
             structuredColumnRenames: options.structuredColumnRenames,
         }),
+        ...(options?.captureStoredCells === true ? { captureStoredCells: true as const } : {}),
     };
 }
 
 export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWorkbookWriteOutput {
     let as_values: CellsWrittenAsValues | undefined;
+    const stored_cells: { sheetIndex: number; cells: readonly StoredCellWrite[] }[] = [];
     const options: XlsxWorkbookWriteOptions = {
         onCellsAsValues: (counts) => { as_values = counts; },
         ...(job.structure === undefined ? {} : { structure: job.structure }),
@@ -86,9 +94,18 @@ export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWork
         ...(job.structuredColumnRenames === undefined ? {} : {
             structuredColumnRenames: job.structuredColumnRenames,
         }),
+        ...(job.captureStoredCells === true ? {
+            onStoredCells: (sheetIndex: number, cells: readonly StoredCellWrite[]) => {
+                stored_cells.push({ sheetIndex, cells });
+            },
+        } : {}),
     };
     const bytes = write_xlsx_workbook_cell_edits(job.raw, job.worksheets, options);
-    return as_values === undefined ? { bytes } : { bytes, cellsAsValues: as_values };
+    return {
+        bytes,
+        ...(job.captureStoredCells === true ? { storedCells: stored_cells } : {}),
+        ...(as_values === undefined ? {} : { cellsAsValues: as_values }),
+    };
 }
 
 /** A failed job as plain data. */

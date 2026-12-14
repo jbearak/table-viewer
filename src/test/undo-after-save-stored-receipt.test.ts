@@ -30,6 +30,8 @@ import { simulate_process_restart_for_tests } from '../viewer-controller';
 import * as vscode_mock from './mocks/vscode';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { open_xlsx, part_text, with_parts, type OpenXlsx } from './helpers/xlsx-viewer';
+import { fake_viewer_host } from './mocks/host-ports';
+import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 
 const SHEET: WorksheetTarget = { sheetIndex: 0, sheetName: 'Data' };
 const SHEET_PATH = 'xl/worksheets/sheet1.xml';
@@ -44,6 +46,8 @@ interface Fixture {
     readonly others?: string;
     readonly sharedStrings?: readonly string[];
     readonly numberFormats?: readonly string[];
+    /** Write through a host writer, as the desktop app does off its main thread. */
+    readonly offThread?: true;
 }
 
 /**
@@ -59,7 +63,16 @@ async function open_cell(fixture: Fixture) {
         ...(fixture.sharedStrings === undefined ? {} : { sharedStrings: [...fixture.sharedStrings] }),
         ...(fixture.numberFormats === undefined ? {} : { numberFormats: [...fixture.numberFormats] }),
     });
-    const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+    const viewer = await open_xlsx(bytes, {
+        state: { excelFirstRowHeaders: { Data: 'off' } },
+        ...(fixture.offThread ? {
+            host: {
+                ...fake_viewer_host,
+                // Only plain data crosses, as to a worker thread.
+                xlsxWorkbookWriter: { write: async (job) => structuredClone(run_xlsx_workbook_write_job(structuredClone(job))) },
+            },
+        } : {}),
+    });
     const source = await build_source_from_buffer(bytes, 'undo.xlsx');
     // What the grid edits the cell as: its text, runs, or formula.
     const edit_base = cell_edit_base(
@@ -164,6 +177,10 @@ describe('Undo after Save restores the stored cell exactly', () => {
         ['a date serial with its style', { stored: '<c r="A1" s="4"><v>45078.5</v></c>', numberFormats: ['yyyy-mm-dd hh:mm'] }],
         ['a formula with its cached value', { stored: '<c r="A1"><f>B1+1</f><v>1</v></c>' }],
         ['a literal = string', { stored: '<c r="A1" t="inlineStr"><is><t>=abc</t></is></c>' }],
+        ['an error, written off the main thread', { stored: '<c r="A1" t="e"><v>#DIV/0!</v></c>', offThread: true }],
+        ['a shared string, written off the main thread', {
+            stored: '<c r="A1" t="s"><v>1</v></c>', sharedStrings: ['first', 'Shared text'], offThread: true,
+        }],
     ])('puts back %s', async (_name, fixture) => {
         const cell = await open_cell(fixture);
         viewer = cell.viewer;

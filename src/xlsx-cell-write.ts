@@ -233,6 +233,20 @@ export interface XlsxWriteOptions {
     }[];
     /** Internal recursion guard after grouped formula follower caches are removed. */
     readonly formula_group_caches_invalidated?: boolean;
+    /**
+     * Told of each cell element this write replaces or inserts, from the pass
+     * that writes it: the element it replaces (`null` where none was) and
+     * the one it writes. For a Save's receipt of what it wrote over, at no
+     * cost of another read of the worksheet.
+     */
+    readonly on_cell_written?: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => void;
+}
+
+/** A stored `<c>` as written: its qualified name, opening tag and inner XML. */
+export interface XlsxWrittenCellXml {
+    readonly name: string;
+    readonly open: string;
+    readonly inner: string;
 }
 
 /** Encode text for XML element content, such as a formula's `<f>`. */
@@ -2948,17 +2962,21 @@ function apply_cell_edits_bytes(
             // Whole row absent: synthesize it, with its cells in column order.
             const cells = [...row_edits]
                 .sort((a, b) => a.col - b.col)
-                .map((e) => build_cell_xml(
-                    e.row,
-                    e.col,
-                    e,
-                    e.moved_style || null,
-                    options,
-                    false,
-                    false,
-                    calculated_formula_results.get(`${e.row}:${e.col}`),
-                    namespace_prefix,
-                ))
+                .map((e) => {
+                    const text = build_cell_xml(
+                        e.row,
+                        e.col,
+                        e,
+                        e.moved_style || null,
+                        options,
+                        false,
+                        false,
+                        calculated_formula_results.get(`${e.row}:${e.col}`),
+                        namespace_prefix,
+                    );
+                    options.on_cell_written?.(e.row, e.col, null, text);
+                    return text;
+                })
                 .join('');
             new_rows.push({
                 row,
@@ -3004,12 +3022,9 @@ function apply_cell_edits_bytes(
                 const cell_open_tag = opening_tag_text(xml, cell_span);
                 const xf = e.moved_style !== undefined ? e.moved_style || null : existing_style(cell_open_tag);
                 const existing_type = get_attr(cell_open_tag, 't');
-                splices.push({
-                    start: cell_span.start,
-                    end: cell_span.end,
-                    text: preserves_group
-                        ? build_grouped_formula_cell_xml(xml, cell_span, e.value, cell_reference(e.row, e.col))
-                        : build_cell_xml(
+                const text = preserves_group
+                    ? build_grouped_formula_cell_xml(xml, cell_span, e.value, cell_reference(e.row, e.col))
+                    : build_cell_xml(
                         e.row,
                         e.col,
                         e,
@@ -3020,29 +3035,34 @@ function apply_cell_edits_bytes(
                         calculated_formula_results.get(`${e.row}:${e.col}`),
                         namespace_prefix,
                         existing_date_serial(xml, cell_span, existing_type, xf, options),
-                    ),
-                });
+                    );
+                splices.push({ start: cell_span.start, end: cell_span.end, text });
+                options.on_cell_written?.(e.row, e.col, {
+                    name: /^<([^\s/>]+)/.exec(cell_open_tag)?.[1] ?? 'c',
+                    open: cell_open_tag,
+                    inner: cell_span.inner_end > cell_span.inner_start
+                        ? utf8_text(xml, cell_span.inner_start, cell_span.inner_end)
+                        : '',
+                }, text);
             } else {
                 let inserts = inserts_by_owner.get(row_span);
                 if (!inserts) {
                     inserts = [];
                     inserts_by_owner.set(row_span, inserts);
                 }
-                inserts.push({
-                    row: e.row,
-                    col: e.col,
-                    text: build_cell_xml(
-                        e.row,
-                        e.col,
-                        e,
-                        e.moved_style || null,
-                        options,
-                        false,
-                        false,
-                        calculated_formula_results.get(`${e.row}:${e.col}`),
-                        namespace_prefix,
-                    ),
-                });
+                const text = build_cell_xml(
+                    e.row,
+                    e.col,
+                    e,
+                    e.moved_style || null,
+                    options,
+                    false,
+                    false,
+                    calculated_formula_results.get(`${e.row}:${e.col}`),
+                    namespace_prefix,
+                );
+                inserts.push({ row: e.row, col: e.col, text });
+                options.on_cell_written?.(e.row, e.col, null, text);
             }
         }
     }
