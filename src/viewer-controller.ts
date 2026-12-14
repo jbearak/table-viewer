@@ -1349,40 +1349,6 @@ function writes_restore(worksheet: CsvSaveWorksheetOperation, key: string, entry
     return Object.prototype.hasOwnProperty.call(worksheet.edits, key) && restore_guard(entry) !== undefined;
 }
 
-/**
- * `operation`, or, when its restores (`CsvDirtyEntry.storedValue`) would take
- * a worksheet's durable copy of the Save past its encoded-byte bound, the same
- * Save without them: written as the typed text, as a Save without receipts
- * writes it, rather than failing where that one succeeds. A Save too large
- * even as text is left to fail as it would.
- */
-function saved_within_durable_bound(operation: CsvSaveOperation): CsvSaveOperation {
-    if (!operation.worksheets.some((worksheet) =>
-        Object.values(worksheet.dirtyEdits).some((entry) => entry.storedValue !== undefined))) return operation;
-    // The durable slot also keeps the worksheet's other pending state: the
-    // host's reserved conflict bytes stand in for it.
-    const fits = (worksheet: CsvSaveWorksheetOperation): boolean => {
-        try {
-            assert_pending_user_changes_encoded_bound({ cells: worksheet.dirtyEdits, ...(worksheet.structuralChanges ?? {}) });
-            return true;
-        } catch {
-            return false;
-        }
-    };
-    if (operation.worksheets.every(fits)) return operation;
-    return {
-        ...operation,
-        worksheets: operation.worksheets.map((worksheet) => ({
-            ...worksheet,
-            dirtyEdits: Object.fromEntries(Object.entries(worksheet.dirtyEdits).map(([key, entry]) => {
-                if (entry.storedValue === undefined) return [key, entry];
-                const { storedValue: _typed, ...text } = entry;
-                return [key, text];
-            })),
-        })),
-    };
-}
-
 /** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
 function restore_guard(entry: CsvDirtyEntry): StoredCell | undefined {
     if (entry.movedFrom !== undefined || restored_stored_cell(entry, entry.value) === undefined) return undefined;
@@ -13817,7 +13783,7 @@ export function attach_viewer(
         // older caller), the receipt reports every written cell; past the
         // receipt's bounds, or invalid, it reports none, and the renderer
         // rebases history by text.
-        let requested_stored_cells = stored_cell_keys === undefined
+        const requested_stored_cells = stored_cell_keys === undefined
             ? undefined
             : own_stored_cell_keys(stored_cell_keys) ?? 'beyond-bounds' as const;
         const receiver_epoch = session.current_receiver_epoch;
@@ -13833,11 +13799,7 @@ export function attach_viewer(
             }, receiver_epoch);
             return;
         }
-        // Restores too large for the Save's durable copy: saved as typed text,
-        // as without receipts, and with no receipt, so history rebases by that
-        // text (`saved_within_durable_bound`).
-        const identity = saved_within_durable_bound(parsed.operation);
-        if (identity !== parsed.operation) requested_stored_cells = 'beyond-bounds';
+        const identity = parsed.operation;
         // The session covers the workbook, so the save names its own worksheet —
         // but the index is a caller-controlled wire number that reaches the
         // planner and the meta lookup below, so it is bounded against the live

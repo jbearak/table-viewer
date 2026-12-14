@@ -3400,6 +3400,42 @@ export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     return changed_from_original;
 }
 
+/**
+ * Whether the restores (`CsvDirtyEntry.storedValue`) in a Save's worksheets
+ * take any worksheet's durable copy of the Save past its encoded-byte bound,
+ * where the same Save as typed text fits. The renderer then drops them before
+ * it sends the Save (`EditSessionStore.drop_restores`), so the Save writes the
+ * typed text, as without receipts, rather than failing where that one
+ * succeeds. The durable slot also keeps the worksheet's other pending state:
+ * the host's reserved conflict bytes stand in for it.
+ */
+export function save_restores_exceed_durable_bound(
+    worksheets: readonly { readonly dirtyEdits: Readonly<Record<string, CsvDirtyEntry>>; readonly structuralChanges?: unknown }[],
+): boolean {
+    const fits = (dirty_edits: Readonly<Record<string, CsvDirtyEntry>>, structural: unknown): boolean => {
+        try {
+            assert_pending_user_changes_encoded_bound({
+                cells: dirty_edits,
+                ...(structural !== null && typeof structural === 'object' ? structural : {}),
+            });
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    let exceeds = false;
+    for (const worksheet of worksheets) {
+        const entries = Object.entries(worksheet.dirtyEdits);
+        if (!entries.some(([, entry]) => entry.storedValue !== undefined)) continue;
+        if (fits(worksheet.dirtyEdits, worksheet.structuralChanges)) continue;
+        // Too large even as text: left to fail as it would.
+        const typed = Object.fromEntries(entries.map(([key, entry]) =>
+            [key, entry.storedValue === undefined ? entry : copy_dirty_entry(entry, { storedValue: undefined })]));
+        if (fits(typed, worksheet.structuralChanges)) exceeds = true;
+    }
+    return exceeds;
+}
+
 /** The save payload includes ordered writes even when the text is unchanged.
  * A cut of an empty linked cell still needs its move replayed and settled. */
 export function dirty_entry_writes_value(entry: CsvDirtyEntry): boolean {

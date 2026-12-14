@@ -13,8 +13,8 @@ import { cell_edit_base, type EditableSourceCell } from '../cell-edit-model';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { MAX_STORED_CELL_RECEIPT_CELLS, own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
-import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, type CsvDirtyEntry, type CsvObservedFileBase, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
-import { saved_history_cells } from '../webview/csv-save-lifecycle';
+import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, save_restores_exceed_durable_bound, type CsvDirtyEntry, type CsvObservedFileBase, type CsvSaveOperation, type TerminalCsvSaveLifecycle, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
+import { csv_save_operations_equal, saved_history_cells, terminal_csv_save_settles_operation } from '../webview/csv-save-lifecycle';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import {
     absent_overlay,
@@ -1124,29 +1124,93 @@ describe('Undo after Save of more restores than the Save\'s durable copy holds',
         simulate_process_restart_for_tests();
     });
 
-    it('saves them as the typed text, with no receipt, as a Save without receipts does', async () => {
+    const restores = (count: number): Record<string, CsvDirtyEntry> => {
+        const cells: Record<string, CsvDirtyEntry> = {};
+        for (let row = 0; row < count; row += 1) {
+            const value = `${row}.5`;
+            cells[`${row}:0`] = make_dirty_entry(value, String(row), undefined, undefined, undefined, undefined, {
+                formattingKnown: true,
+                storedValue: { value, cell: { v: `${row}.50` }, over: { v: String(row) } },
+            });
+        }
+        return cells;
+    };
+    const workbook = (count: number) => build_fixture_xlsx({ sheets: [{
+        name: 'Data',
+        body: `<sheetData>${Array.from({ length: count }, (_, row) => `<row r="${row + 1}"><c r="A${row + 1}"><v>${row}</v></c></row>`).join('')}</sheetData>`,
+    }] });
+    /** The Save the renderer sent, as it compares the host's echo with it. */
+    const sent = (operation: CsvSaveOperation, cells: Record<string, CsvDirtyEntry>): CsvSaveOperation => ({
+        editSessionId: operation.editSessionId,
+        saveRequestId: operation.saveRequestId,
+        worksheets: [{
+            sheetIndex: 0,
+            sheetName: 'Data',
+            edits: Object.fromEntries(Object.entries(cells).filter(([, entry]) => dirty_entry_writes_value(entry)).map(([key, entry]) => [key, entry.value])),
+            dirtyEdits: cells,
+        }],
+    });
+
+    it('drops them before the Save, which writes the typed text with no receipt and settles as sent', async () => {
         // 60,000 restores take the durable copy past its 8 MiB; as typed text
         // they fit, as they do without receipts.
         const count = 60_000;
-        const body = `<sheetData>${Array.from({ length: count }, (_, row) => `<row r="${row + 1}"><c r="A${row + 1}"><v>${row}</v></c></row>`).join('')}</sheetData>`;
-        const viewer = await open_xlsx(build_fixture_xlsx({ sheets: [{ name: 'Data', body }] }), {
-            state: { excelFirstRowHeaders: { Data: 'off' } },
-        });
+        const cells = restores(count);
+        expect(save_restores_exceed_durable_bound([{ dirtyEdits: cells }])).toBe(true);
+        expect(save_restores_exceed_durable_bound([{ dirtyEdits: restores(6_000) }])).toBe(false);
+        const store = create_edit_session_store({ session_id: 's' }, cells);
+        store.drop_restores('s');
+        const typed = Object.fromEntries(store.snapshot()) as Record<string, CsvDirtyEntry>;
+        expect(Object.values(typed).some((entry) => entry.storedValue !== undefined)).toBe(false);
+        expect(save_restores_exceed_durable_bound([{ dirtyEdits: typed }])).toBe(false);
+
+        const viewer = await open_xlsx(workbook(count), { state: { excelFirstRowHeaders: { Data: 'off' } } });
         try {
-            const cells: Record<string, CsvDirtyEntry> = {};
-            for (let row = 0; row < count; row += 1) {
-                const value = `${row}.5`;
-                cells[`${row}:0`] = make_dirty_entry(value, String(row), undefined, undefined, undefined, undefined, {
-                    formattingKnown: true,
-                    storedValue: { value, cell: { v: `${row}.50` }, over: { v: String(row) } },
-                });
-            }
-            const result = await viewer.save([{ sheetIndex: 0, cells }], { storedCellKeys: [] });
+            const result = await viewer.save([{ sheetIndex: 0, cells: typed }], { storedCellKeys: [{ sheetIndex: 0, keys: [] }] }) as {
+                success: boolean;
+                lifecycle: TerminalCsvSaveLifecycle;
+            };
             expect(result).toMatchObject({ success: true });
             expect(result).not.toHaveProperty('storedCells');
+            const echoed = (result.lifecycle as { readonly operation: CsvSaveOperation }).operation;
+            expect(csv_save_operations_equal(echoed, sent(echoed, typed))).toBe(true);
+            expect(terminal_csv_save_settles_operation(result.lifecycle, sent(echoed, typed))).toBe(true);
             const sheet = part_text(viewer.file.bytes, SHEET_PATH)!;
             expect(sheet).toContain('<c r="A1"><v>0.5</v></c>');
             expect(sheet).toContain(`<c r="A${count}"><v>${count - 1}.5</v></c>`);
+        } finally {
+            viewer.dispose();
+        }
+    }, 120_000);
+
+    it('leaves a restore whose text the file already shows unwritten once dropped', () => {
+        // A same-text restore writes only for its stored cell (1 over 1.0):
+        // dropped, nothing is left to write, so the Save names no edit for it.
+        const restore = make_dirty_entry('1', '1.0', undefined, undefined, undefined, undefined, {
+            formattingKnown: true,
+            observedBase: { value: '1' },
+            storedValue: { value: '1', cell: { v: '1' }, over: { v: '1.0' } },
+        });
+        expect(dirty_entry_writes_value(restore)).toBe(true);
+        const store = create_edit_session_store({ session_id: 's' }, { '0:0': restore });
+        store.drop_restores('s');
+        expect(dirty_entry_writes_value(store.get('0:0')!)).toBe(false);
+    });
+
+    it('fails a Save still carrying them, leaving the file, and settles it as sent', async () => {
+        const count = 60_000;
+        const bytes = workbook(count);
+        const cells = restores(count);
+        const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        try {
+            const result = await viewer.save([{ sheetIndex: 0, cells }], { storedCellKeys: [] }) as {
+                success: boolean;
+                lifecycle: TerminalCsvSaveLifecycle;
+            };
+            expect(result).toMatchObject({ success: false });
+            expect(Buffer.compare(Buffer.from(viewer.file.bytes), Buffer.from(bytes))).toBe(0);
+            const echoed = (result.lifecycle as { readonly operation: CsvSaveOperation }).operation;
+            expect(terminal_csv_save_settles_operation(result.lifecycle, sent(echoed, cells))).toBe(true);
         } finally {
             viewer.dispose();
         }

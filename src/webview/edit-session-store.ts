@@ -327,6 +327,13 @@ export interface EditSessionStore {
      * acknowledged and stays for their next Save. Omitted: now.
      */
     acknowledge_reported_kinds(session_id: string | undefined, pressed_at?: number): void;
+    /**
+     * Drop every entry's restore (`CsvDirtyEntry.storedValue`), keeping its
+     * text: for a Save whose restores its durable copy can't hold
+     * (`save_restores_exceed_durable_bound`), which then writes the typed
+     * text, as a Save without receipts does.
+     */
+    drop_restores(session_id: string | undefined): void;
     /** Capture true bases for base_pending entries whose page became resident.
      *  Notifies only when something changed. */
     resolve_pending_bases(session_id: string | undefined, get_cell_base: GetCellBase): void;
@@ -1052,6 +1059,16 @@ export function create_edit_session_store(
                 if (entry !== report.entry || entry.fileKindUnknown !== true) continue;
                 next ??= new Map(state.entries);
                 next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { fileKindUnknown: undefined })));
+            }
+            if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
+        },
+        drop_restores: (session_id) => {
+            if (!owns(session_id)) return;
+            let next: Map<string, DirtyEntry> | undefined;
+            for (const [key, entry] of state.entries) {
+                if (entry.storedValue === undefined) continue;
+                next ??= new Map(state.entries);
+                next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { storedValue: undefined })));
             }
             if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
         },

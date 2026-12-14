@@ -68,6 +68,7 @@ import {
     receipt_has_structure,
     stored_kind_change_detail,
     unconfirmed_stored_kind_detail,
+    save_restores_exceed_durable_bound,
     structure_row_mapper,
     type CsvSaveLifecycle,
     type CsvSaveOperation,
@@ -4650,8 +4651,19 @@ export function App(): React.JSX.Element {
         // trusted: the kind the host read is what the next Save checks.
         edit_session_registry_ref.current!.acknowledge_reported_kinds(save_pressed_at_ref.current);
         const sheets = meta_ref.current?.sheets ?? [];
-        const preflight = edit_session_registry_ref.current!
+        let preflight = edit_session_registry_ref.current!
             .collect_dirty_worksheets(sheets);
+        // Restores too large for the Save's durable copy: dropped, so the Save
+        // writes the typed text and asks for no receipt, as without receipts,
+        // and history rebases by that text. Dropped from the edits themselves,
+        // so the Save the host echoes back, its durable copy and these edits
+        // stay one set of entries.
+        const drops_restores = preflight.status !== 'blocked'
+            && save_restores_exceed_durable_bound(preflight.worksheets);
+        if (drops_restores) {
+            edit_session_registry_ref.current!.drop_restores();
+            preflight = edit_session_registry_ref.current!.collect_dirty_worksheets(sheets);
+        }
         if (preflight.status === 'blocked') {
             host_bridge.postMessage({
                 type: 'showWarning',
@@ -4702,7 +4714,7 @@ export function App(): React.JSX.Element {
         save_in_flight_ref.current = true;
         // Only the written cells history names need the receipt of how the
         // file stored them: a paste history couldn't keep costs nothing.
-        const history_state = history_store_ref.current?.snapshot();
+        const history_state = drops_restores ? undefined : history_store_ref.current?.snapshot();
         host_bridge.postMessage({
             type: 'saveCsv',
             operation,

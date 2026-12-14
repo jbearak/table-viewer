@@ -20220,6 +20220,87 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         expect(sent(post_message, 'saveCsv').storedCellKeys).toEqual([{ sheetIndex: 0, keys: ['0:0'] }]);
     });
 
+    it('drops restores too large for a Save\'s durable copy before sending it, then settles the Save and undoes by text', async () => {
+        grid_shell_mock.is_dirty = true;
+        grid_shell_mock.has_uncommitted_changes = true;
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sheet1'], false);
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' },
+        }));
+        await acquire_editing_session(post_message, 'bulk-restore-session');
+        // 60,000 restores, as an Undo across a Save of that many cells leaves:
+        // past the durable copy's 8 MiB, though their text fits.
+        const dirty: Record<string, CsvDirtyEntry> = {};
+        for (let row = 0; row < 60_000; row += 1) {
+            const value = `${row}.5`;
+            dirty[`${row}:0`] = {
+                value,
+                base: String(row),
+                formattingKnown: true,
+                storedValue: { value, cell: { v: `${row}.50` }, over: { v: String(row) } },
+            };
+        }
+        await act(async () => seed_mounted_store(dirty));
+        await report_grid_editing(true, true, [], dirty);
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        record_cell_edit(props.history_store!, '0.5', '0');
+        post_message.mockClear();
+        await click_button('Save');
+        await vi.waitUntil(() => sent(post_message, 'saveCsv') !== undefined);
+        const save = sent(post_message, 'saveCsv');
+        const operation = save.operation as CsvSaveOperation;
+        // Sent as the typed text, asking for no receipt; the edits match it.
+        expect(Object.values(operation.worksheets[0]!.dirtyEdits).some((entry) => entry.storedValue !== undefined)).toBe(false);
+        expect(Object.keys(operation.worksheets[0]!.edits)).toHaveLength(60_000);
+        expect(save.storedCellKeys).toEqual([{ sheetIndex: 0, keys: [] }]);
+        expect(props.edit_session!.get('0:0')?.storedValue).toBeUndefined();
+
+        // The host echoes the Save it was sent.
+        await dispatch_host_message({
+            type: 'saveOperationStarted',
+            lifecycle: { revision: 1, state: 'active', operation },
+        });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 2, state: 'succeeded', operation },
+        });
+        expect(props.edit_session!.size()).toBe(0);
+        post_message.mockClear();
+
+        await undo_via_menu();
+        await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
+        await grant_replay_session(meta, 'undo-session');
+        await vi.waitUntil(() => sent(post_message, 'prepareHistoryReplay') !== undefined);
+        const prepare = sent(post_message, 'prepareHistoryReplay');
+        await dispatch_host_message({
+            type: 'historyReplayPrepared',
+            prepared: {
+                requestId: prepare.request.requestId,
+                replayId: prepare.request.replayId,
+                leaseId: 'lease-1',
+                focusSheetIndex: 0,
+                focus: prepare.request.focus,
+                cells: [{
+                    ordinal: 0,
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    resolvedSheetIndex: 0,
+                    sourceRow: 0,
+                    sourceColumn: 0,
+                    overlay: { kind: 'absent' },
+                    persisted: { text: '0.5' },
+                    persistedHyperlink: null,
+                }],
+            },
+        });
+        const commit = sent(post_message, 'commitHistoryReplay');
+        expect(commit?.request.cells).toEqual([
+            { ordinal: 0, entry: expect.objectContaining({ value: '0', base: '0.5' }) },
+        ]);
+        expect(commit.request.cells[0].entry.storedValue).toBeUndefined();
+    }, 120_000);
+
     it('undoes a saved edit on the first press, as an edit over the saved file', async () => {
         const { post_message } = await render_app();
         const meta = make_meta(['Sheet1'], false);
