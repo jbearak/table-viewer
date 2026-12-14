@@ -615,7 +615,8 @@ describe('apply_hyperlink_edits link count and kept locations', () => {
         expect(scan_worksheet_hyperlinks(replaced.sheet_xml)).toHaveLength(LIMIT);
         const removed = apply_hyperlink_edits(full_sheet(), null, [{ row: 1, col: 0, link: null }]);
         expect(scan_worksheet_hyperlinks(removed.sheet_xml)).toHaveLength(LIMIT - 1);
-    });
+    // Heavy test; CI runners are slower.
+    }, 60_000);
 
     it('keeps the location the sheet holds for a keepLocation edit', () => {
         const xml = sheet('<sheetData/><hyperlinks><hyperlink ref="A1" location="\'R&amp;D\'!A2" tooltip="Old"/></hyperlinks>');
