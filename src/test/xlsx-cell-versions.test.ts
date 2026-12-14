@@ -64,17 +64,28 @@ describe('host-owned XLSX cell versions', () => {
         }
     });
 
-    it('keeps 100,000 unrounded numbers inside the existing paste and recovery limit', () => {
+    it('can replace 100,000 populated cells with unrounded numbers and restore their types', () => {
         const baseDigest = 'a'.repeat(64);
-        const number = { base: '0', value: '0.3333333333333333', baseDigest, copiedNumber: true, formattingKnown: true } as const;
+        const common = { base: '0.123456789012345', baseDigest, formattingKnown: true } as const;
+        const entries = [
+            { ...common, value: '0.3333333333333333', copiedNumber: true },
+            { ...common, value: '0.333333333333333' },
+            { ...common, value: '0.3333333333333333', valueKind: 't' },
+            { ...common, value: '0.3333333333333333' },
+            { ...common, value: common.base, writeValue: true },
+            { ...common, value: common.base, writeValue: true, valueKind: 't' },
+            { ...common, base: '0.3333333333333333', value: '0.3333333333333333', copiedNumber: true, writeValue: true },
+        ] as const;
         const cells: SheetPendingEditCells = {};
-        for (let i = 0; i < 100_000; i++) cells[i + ':0'] = number;
+        for (let i = 0; i < 100_000; i++) cells[i + ':0'] = entries[i % entries.length]!;
         const bytes = pending_cells_ordinary_bytes(cells, MAX_PENDING_USER_CHANGES_ENCODED_BYTES);
         const packed = pack_cell_bases(cells);
         expect(Buffer.byteLength(JSON.stringify(packed)) - '{"cells":}'.length).toBe(bytes);
-        expect(expand_cell_bases(packed.cells, packed.baseDigest)?.['99999:0']).toEqual(number);
+        const decoded = expand_cell_bases(packed.cells, packed.baseDigest);
+        entries.forEach((entry, i) => expect(decoded?.[i + ':0']).toEqual(entry));
         const conflict = { ...packed.cells['0:0'] as object, formattingKnown: true };
         expect(expand_cell_bases({ '0:0': conflict }, baseDigest)).toBeUndefined();
+        expect(expand_cell_bases({ '0:0': { value: '1', base: '2', k: 6 } }, baseDigest)).toBeUndefined();
     });
 
     it.each([undefined, 'b'.repeat(64)])('charges the packed ordinary cells beside a restore with basis %s', (baseDigest) => {

@@ -20,7 +20,7 @@
  * `inserted_rows` (a source scan in `pending-changes.test.ts` enforces that).
  */
 
-import { is_file_digest, packable_number, PACKED_NUMBER_SAVING } from './cell-basis';
+import { is_file_digest, packed_number_kind, PACKED_NUMBER_SAVING } from './cell-basis';
 import { MAX_HISTORY_ACTION_CELLS, MAX_HISTORY_ACTION_ENCODED_BYTES } from './history-limits';
 import { is_plain_record } from './plain-record';
 import { is_cell_highlight_color, type CellHighlightColor } from './cell-highlight-colors';
@@ -1775,7 +1775,8 @@ function measure_pending_cells<T>(
                 shared_digest = undefined;
                 repeated_bytes = 0;
             }
-            if (shared_digest && is_plain_record(value) && packable_number(value)) number_savings += PACKED_NUMBER_SAVING;
+            const kind = shared_digest && is_plain_record(value) ? packed_number_kind(value) : undefined;
+            if (kind !== undefined) number_savings += PACKED_NUMBER_SAVING[kind]!;
             regular += cost + (regular > 2 ? 1 : 0);
             if (ordinary_bytes() > limit) pending_row_error('exceed the encoded-byte safety bound');
             if (output) output.remaining[key] = entry;

@@ -5,14 +5,33 @@ export function is_file_digest(value: unknown): value is string {
     return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 }
 
-// A verified number with a known formatting base needs one flag on the
-// wire. Keeping both costs another 2 MiB on a 100,000-number paste.
-export function packable_number(entry: { readonly copiedNumber?: unknown; readonly formattingKnown?: unknown }): boolean {
-    return entry.copiedNumber === true && entry.formattingKnown === true;
+// Keep both decimal strings intact. For 100,000 populated cells, spelling
+// out their common formatting flag alone costs over 2 MiB. The wire key k
+// records that flag together with the rule for interpreting the digits.
+// Codes 0, 1 and 2 mean input, copied number and explicit text. Codes 3,
+// 4 and 5 also request a write even when the old and new digits match.
+const NUMBER_FLAGS = [
+    { formattingKnown: true },
+    { formattingKnown: true, copiedNumber: true },
+    { formattingKnown: true, valueKind: 't' },
+    { formattingKnown: true, writeValue: true },
+    { formattingKnown: true, copiedNumber: true, writeValue: true },
+    { formattingKnown: true, valueKind: 't', writeValue: true },
+] as const;
+
+export function packed_number_kind(entry: {
+    readonly value?: unknown; readonly formattingKnown?: unknown; readonly writeValue?: unknown;
+    readonly copiedNumber?: unknown; readonly valueKind?: unknown;
+}): number | undefined {
+    if (entry.formattingKnown !== true || typeof entry.value !== 'string') return undefined;
+    const n = Number(entry.value);
+    if (!Number.isFinite(n) || String(n) !== entry.value) return undefined;
+    const kind = entry.copiedNumber === true ? 1 : entry.valueKind === 't' ? 2 : 0;
+    return entry.writeValue === true ? kind + 3 : kind;
 }
 
-export const PACKED_NUMBER_SAVING = ',"copiedNumber":true,"formattingKnown":true'.length
-    - ',"knownNumber":true'.length;
+export const PACKED_NUMBER_SAVING = NUMBER_FLAGS.map((flags, k) =>
+    JSON.stringify(flags).length - JSON.stringify({ k }).length);
 
 /**
  * One paste can fill 100,000 cells from one revision. Put that revision
@@ -34,13 +53,20 @@ export function pack_cell_bases<T extends SheetPendingEditCells>(
         count++;
     }
     if (count < 2) return { cells };
-    const packed: Record<string, CsvDirtyEntry & { knownNumber?: true }> = {};
+    const packed: Record<string, CsvDirtyEntry & { k?: number }> = {};
     for (const key in cells) {
         const cell = cells[key] as CsvDirtyEntry;
-        if (cell.storedValue !== undefined) packed[key] = cell;
-        else if (packable_number(cell)) {
-            const { baseDigest: _basis, copiedNumber: _number, formattingKnown: _known, ...entry } = cell;
-            packed[key] = { ...entry, knownNumber: true };
+        if (cell.storedValue !== undefined) {
+            packed[key] = cell;
+            continue;
+        }
+        const k = packed_number_kind(cell);
+        if (k !== undefined) {
+            const {
+                baseDigest: _basis, copiedNumber: _number, valueKind: _kind,
+                formattingKnown: _known, writeValue: _write, ...entry
+            } = cell;
+            packed[key] = { ...entry, k };
         } else {
             const { baseDigest: _basis, ...entry } = cell;
             packed[key] = entry;
@@ -57,11 +83,12 @@ export function expand_cell_bases<T>(cells: T, digest: unknown): T | undefined {
     for (const key in cells) {
         const entry = cells[key];
         if (!is_plain_record(entry)) return undefined;
-        if (entry.knownNumber !== undefined) {
-            if (entry.knownNumber !== true || entry.storedValue !== undefined || entry.baseDigest !== undefined
-                || entry.copiedNumber !== undefined || entry.formattingKnown !== undefined) return undefined;
-            const { knownNumber: _known, ...plain } = entry;
-            result[key] = { ...plain, baseDigest: digest, copiedNumber: true, formattingKnown: true };
+        if (entry.k !== undefined) {
+            const { k, ...plain } = entry;
+            if (typeof k !== 'number' || !Number.isInteger(k) || !NUMBER_FLAGS[k]
+                || entry.storedValue !== undefined || entry.baseDigest !== undefined || entry.writeValue !== undefined
+                || entry.copiedNumber !== undefined || entry.valueKind !== undefined || entry.formattingKnown !== undefined) return undefined;
+            result[key] = { ...plain, baseDigest: digest, ...NUMBER_FLAGS[k] };
         } else if (entry.storedValue !== undefined) result[key] = entry;
         else {
             if (entry.baseDigest !== undefined) return undefined;
