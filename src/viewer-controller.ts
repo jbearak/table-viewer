@@ -61,7 +61,7 @@ import {
     MAX_WORKBOOK_FORMULAS,
 } from './spreadsheet-safety';
 import { prepare_csv_serializer, serialize_delimited_values } from './serialize-csv';
-import { stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
+import { stored_cell_reads_as, stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
 import {
     stored_cell_receipt_fits,
     stored_cell_write_bytes,
@@ -1247,6 +1247,8 @@ function restored_stored_cell(entry: CsvDirtyEntry | undefined, value: string): 
     if (formula ? restore.cell.f === undefined || `=${restore.cell.f}` !== value : restore.cell.f !== undefined) {
         return undefined;
     }
+    // A stored cell that reads as other text is not what the entry restores.
+    if (!stored_cell_reads_as(restore.cell, value)) return undefined;
     return restore.cell;
 }
 

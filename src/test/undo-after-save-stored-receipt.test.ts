@@ -583,4 +583,14 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(await cell.save({ [cell.key]: restore })).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">x</t></is></c>');
     }, 60_000);
+    it('writes the text as typed when a restore\'s stored cell reads as other text', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>7</v></c>' });
+        viewer = cell.viewer;
+        const forged = make_dirty_entry('abc', cell.shown.text, undefined, undefined, undefined, undefined, {
+            formattingKnown: true,
+            storedValue: { value: 'abc', cell: { v: '5' } },
+        });
+        expect(await cell.save({ [cell.key]: forged })).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">abc</t></is></c>');
+    }, 60_000);
 });

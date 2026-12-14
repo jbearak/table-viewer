@@ -317,6 +317,54 @@ export function stored_cells_equal(
         && stored_xml_equal(left.si, right.si);
 }
 
+/** The text a string item reads as: its `<t>`, or its runs' `<t>`s, without phonetic readings. */
+function string_item_text(nodes: readonly StoredXmlContent[] | undefined): string {
+    let text = '';
+    const own_text = (node: StoredXmlElement): string =>
+        (node.c ?? []).map((child) => typeof child === 'string' ? child : '').join('');
+    for (const node of nodes ?? []) {
+        if (typeof node === 'string') continue;
+        if (node.n === 't') text += own_text(node);
+        else if (node.n === 'r') {
+            for (const child of node.c ?? []) if (typeof child !== 'string' && child.n === 't') text += own_text(child);
+        }
+    }
+    return text;
+}
+
+const lines = (text: string): string => text.replace(/\r\n?/g, '\n');
+
+/**
+ * Whether a stored cell reads as `value`, the text its restore puts back:
+ * the number it stores (the double a reader shows for 9007199254740993 or a
+ * 16-digit number), `TRUE`/`FALSE`, its error, or its string's text. A
+ * styled number may show as anything with its digits (a date, a percentage),
+ * so with a style any text with a digit is taken. A formula is matched by
+ * the caller, by its text. A restore that reads as something else is not
+ * the content it claims, and is written as typed text.
+ */
+export function stored_cell_reads_as(cell: StoredCell, value: string): boolean {
+    if (cell.f !== undefined) return true;
+    switch (cell.t ?? 'n') {
+        case 'n':
+            if (cell.v === undefined) return value === '';
+            if (NUMBER_TEXT.test(value) && Number(value) === Number(cell.v)) return true;
+            return cell.s !== undefined && cell.s !== 0 && /\d/.test(value);
+        case 'b':
+            return value.trim().toUpperCase() === (cell.v?.trim() === '1' ? 'TRUE' : 'FALSE');
+        case 'e':
+            return cell.v !== undefined && value.trim() === cell.v.trim();
+        case 's':
+            return lines(string_item_text(cell.si)) === lines(value);
+        case 'inlineStr':
+            return lines(string_item_text(cell.is)) === lines(value);
+        case 'str':
+            return lines(cell.v ?? '') === lines(value);
+        case 'd':
+            return /\d/.test(value);
+    }
+}
+
 /**
  * Whether two stored cells are the same cell as far as a restore is
  * concerned: equal but for a formula's cached result, which a Save that wrote
