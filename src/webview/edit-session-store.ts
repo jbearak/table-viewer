@@ -327,6 +327,13 @@ export interface EditSessionStore {
      * acknowledged and stays for their next Save. Omitted: now.
      */
     acknowledge_reported_kinds(session_id: string | undefined, pressed_at?: number): void;
+    /**
+     * Drop every entry's restore (`CsvDirtyEntry.storedValue`), keeping its
+     * text: for a Save whose restores its durable copy can't hold
+     * (`save_restores_exceed_durable_bound`), which then writes the typed
+     * text, as a Save without receipts does.
+     */
+    drop_restores(session_id: string | undefined): void;
     /** Capture true bases for base_pending entries whose page became resident.
      *  Notifies only when something changed. */
     resolve_pending_bases(session_id: string | undefined, get_cell_base: GetCellBase): void;
@@ -1003,9 +1010,26 @@ export function create_edit_session_store(
             for (const [key, observed] of bases) {
                 const entry = next.get(key);
                 if (!entry || entry.base_pending) continue;
-                const adopted = preserve_entry_order(key, dirty_entry_with_observed_file_base(entry, observed));
+                let adopted = preserve_entry_order(key, dirty_entry_with_observed_file_base(entry, observed));
+                // A restore the host refused because the file no longer
+                // stores what the Save left (`CsvDirtyEntry.storedValue`):
+                // the person now sees the file side. Once they acknowledge it,
+                // as for a kind not trusted, the next Save writes the restore
+                // over whatever the file stores.
+                const restore = adopted.storedValue;
+                const restore_refused = options?.read_by_host === true && restore?.over !== undefined;
+                if (restore_refused) {
+                    adopted = preserve_entry_order(key, copy_dirty_entry(adopted, {
+                        storedValue: { value: restore.value, cell: restore.cell },
+                        fileKindUnknown: true,
+                    }));
+                }
                 next.set(key, adopted);
-                if (options?.read_by_host === true && observed.kind !== undefined && adopted.fileKindUnknown === true) {
+                if (
+                    options?.read_by_host === true
+                    && (observed.kind !== undefined || restore_refused)
+                    && adopted.fileKindUnknown === true
+                ) {
                     reported_now.set(key, adopted);
                 }
             }
@@ -1035,6 +1059,16 @@ export function create_edit_session_store(
                 if (entry !== report.entry || entry.fileKindUnknown !== true) continue;
                 next ??= new Map(state.entries);
                 next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { fileKindUnknown: undefined })));
+            }
+            if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
+        },
+        drop_restores: (session_id) => {
+            if (!owns(session_id)) return;
+            let next: Map<string, DirtyEntry> | undefined;
+            for (const [key, entry] of state.entries) {
+                if (entry.storedValue === undefined) continue;
+                next ??= new Map(state.entries);
+                next.set(key, preserve_entry_order(key, copy_dirty_entry(entry, { storedValue: undefined })));
             }
             if (next !== undefined) set_entries(next, state.pending_base, false, { kind: 'none' });
         },

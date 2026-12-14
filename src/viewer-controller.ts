@@ -61,12 +61,22 @@ import {
     MAX_WORKBOOK_FORMULAS,
 } from './spreadsheet-safety';
 import { prepare_csv_serializer, serialize_delimited_values } from './serialize-csv';
+import { stored_cell_reads_as, stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
+import {
+    own_stored_cell_keys,
+    stored_cell_receipt_fits,
+    stored_cell_write_bytes,
+    type WorksheetStoredCellKeys,
+    type WorksheetStoredCellWrites,
+} from './stored-cell-receipt';
 import {
     create_xlsx_formula_write_plan,
     capture_xlsx_append_row_format,
     write_xlsx_workbook_cell_edits,
     xlsx_append_style_dependency_fingerprint,
     xlsx_stored_cell_kinds,
+    xlsx_stored_cells,
+    xlsx_restores_not_writable,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
@@ -530,8 +540,17 @@ export interface SavePlan {
      *
      * A promise means the bytes are being written off this thread; the caller
      * must check the save is still current once it settles.
+     *
+     * `on_stored_cells`, for an .xlsx save that changes no layout: told of
+     * each worksheet's written cells as stored before and after the write,
+     * from the write itself, before the bytes are returned; only the cells
+     * `stored_cell_keys` lists, when given.
      */
-    produce(raw: Uint8Array): Uint8Array | Promise<Uint8Array>;
+    produce(
+        raw: Uint8Array,
+        on_stored_cells?: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void,
+        stored_cell_keys?: readonly WorksheetStoredCellKeys[],
+    ): Uint8Array | Promise<Uint8Array>;
 }
 
 /** Expected structural refusal, kept distinct from writer/programming failures. */
@@ -1182,6 +1201,160 @@ function group_cell_keys_by_source_row(
  * A row the projection hides is left unobserved, so validation sees `undefined`
  * and rejects rather than writing against a base nobody checked.
  */
+/**
+ * The cells a Save's receipt reports, per worksheet: those the renderer asked
+ * for, and every restore the Save writes, whose cell before the write the
+ * guard checks. Undefined (every written cell) when the renderer asked for
+ * nothing in particular.
+ */
+function receipt_cell_keys(
+    worksheets: readonly CsvSaveWorksheetOperation[],
+    requested: ReadonlyMap<number, ReadonlySet<string>> | undefined,
+): WorksheetStoredCellKeys[] | undefined {
+    if (requested === undefined) return undefined;
+    return worksheets.map((worksheet) => {
+        const keys = new Set(requested.get(worksheet.sheetIndex) ?? []);
+        for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
+            if (restore_guard(entry) !== undefined) keys.add(key);
+        }
+        return { sheetIndex: worksheet.sheetIndex, keys: [...keys] };
+    });
+}
+
+/**
+ * The receipt of the cells a Save wrote, per worksheet, from what its write
+ * reported (`SavePlan.produce`). Past the receipt's bounds, or when the
+ * write reported nothing for a worksheet it wrote cells in, it is left out
+ * (undefined): the renderer then rebases history by text, as without
+ * receipts, so Undo still works and writes the text the grid showed.
+ */
+function stored_cell_receipt(
+    worksheets: readonly CsvSaveWorksheetOperation[],
+    targets: readonly WorksheetTarget[],
+    written: ReadonlyMap<number, readonly StoredCellWrite[]>,
+): readonly WorksheetStoredCellWrites[] | undefined {
+    const receipt: WorksheetStoredCellWrites[] = [];
+    let count = 0;
+    let bytes = 0;
+    for (const [index, worksheet] of worksheets.entries()) {
+        const cells = written.get(worksheet.sheetIndex);
+        if (cells === undefined) {
+            if (Object.keys(worksheet.edits).length > 0) return undefined;
+            continue;
+        }
+        if (cells.length === 0) continue;
+        count += cells.length;
+        for (const cell of cells) bytes += stored_cell_write_bytes(cell);
+        if (!stored_cell_receipt_fits(count, bytes)) return undefined;
+        receipt.push({ ...(targets[index] ?? { sheetIndex: worksheet.sheetIndex }), cells });
+    }
+    return receipt.length === 0 ? undefined : receipt;
+}
+
+/**
+ * The stored cell a pending entry puts back (`CsvDirtyEntry.storedValue`),
+ * while it still applies: the entry's value is still the text it was
+ * recorded with, and says the same thing the stored cell does about being a
+ * formula (a formula's text is `=` and the stored `<f>`). An entry edited
+ * since, or a pair that disagrees, writes its text as typed.
+ */
+function restored_stored_cell(entry: CsvDirtyEntry | undefined, value: string): StoredCell | undefined {
+    const restore = entry?.storedValue;
+    if (restore === undefined || entry!.value !== value || restore.value !== value) return undefined;
+    const formula = xlsx_edit_writes_formula(value, entry!.valueRuns?.runs);
+    if (formula ? restore.cell.f === undefined || `=${restore.cell.f}` !== value : restore.cell.f !== undefined) {
+        return undefined;
+    }
+    // A stored cell that reads as other text is not what the entry restores.
+    if (!stored_cell_reads_as(restore.cell, value)) return undefined;
+    return restore.cell;
+}
+
+const NUMBER_LITERAL = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+
+/**
+ * Whether the save's formula calculation, which reads an edit's text as
+ * typed, reads a restored cell as what it stores: a formula, a number of that
+ * value, a matching boolean, or text that wouldn't read as anything else.
+ * Otherwise (the text "42", an error, a date) a dependent's calculated cache
+ * could disagree with the cell the save writes.
+ */
+function restore_reads_as_typed(stored: StoredCell, value: string): boolean {
+    if (stored.f !== undefined) return true;
+    const type = stored.t ?? 'n';
+    if (type === 'n') {
+        return stored.v !== undefined && NUMBER_LITERAL.test(value) && Number(value) === Number(stored.v);
+    }
+    if (type === 'b') return value.trim().toUpperCase() === (stored.v?.trim() === '1' ? 'TRUE' : 'FALSE');
+    if (type === 's' || type === 'inlineStr' || type === 'str') {
+        const text = value.trim();
+        return text !== '' && !/^[+\-.\d=#]/.test(text) && !/^(?:true|false)$/i.test(text);
+    }
+    return false;
+}
+
+/**
+ * The restores (`CsvDirtyEntry.storedValue`) in `worksheets`, still expecting
+ * the cell a Save left, that `raw` can't take as recorded
+ * (`xlsx_restores_not_writable`: a style or metadata record it lacks, or a
+ * number its formats would show as other text), as `sheetIndex:row:col`.
+ */
+function restores_not_writable(
+    worksheets: readonly CsvSaveWorksheetOperation[],
+    raw: Uint8Array,
+): Set<string> {
+    const keys: string[] = [];
+    const restores: { cell: StoredCell; value: string }[] = [];
+    for (const worksheet of worksheets) {
+        for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
+            // Once the person acknowledged a conflict on it, a restore no
+            // longer expects a cell; the writer then writes its text.
+            if (!writes_restore(worksheet, key, entry)) continue;
+            const cell = restored_stored_cell(entry, entry.value)!;
+            keys.push(`${worksheet.sheetIndex}:${key}`);
+            restores.push({ cell, value: entry.value });
+        }
+    }
+    const missing = new Set<string>();
+    if (restores.length === 0) return missing;
+    try {
+        for (const index of xlsx_restores_not_writable(raw, restores)) missing.add(keys[index]!);
+    } catch (error) {
+        log_sanitized_failure('Could not read the styles a restore names', error);
+        for (const key of keys) missing.add(key);
+    }
+    return missing;
+}
+
+/** A stored cell's {@link StoredCellKind}, as `xlsx_stored_cell_kinds` reads it. */
+function stored_cell_kind_of(cell: StoredCell): StoredCellKind {
+    if (cell.f !== undefined) return 'f';
+    switch (cell.t) {
+        case 's':
+        case 'inlineStr':
+        case 'str': return cell.v !== undefined || cell.is !== undefined ? 't' : 'x';
+        case 'b': return 'b';
+        case 'e': return 'e';
+        case 'd': return 'i';
+        default: return cell.v === undefined || cell.v.trim() === '' ? 'x' : 'n';
+    }
+}
+
+/**
+ * Whether this Save writes `entry`'s restore at `key`, still expecting a
+ * cell: only a cell it writes (`edits`) is guarded. An entry it doesn't
+ * write leaves the cell as it is, whatever the file stores.
+ */
+function writes_restore(worksheet: CsvSaveWorksheetOperation, key: string, entry: CsvDirtyEntry): boolean {
+    return Object.prototype.hasOwnProperty.call(worksheet.edits, key) && restore_guard(entry) !== undefined;
+}
+
+/** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
+function restore_guard(entry: CsvDirtyEntry): StoredCell | undefined {
+    if (entry.movedFrom !== undefined || restored_stored_cell(entry, entry.value) === undefined) return undefined;
+    return entry.storedValue!.over;
+}
+
 function harvest_source_bases(
     src: DataSource,
     sheet_index: number,
@@ -1628,23 +1801,39 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 assert_safe_xlsx_cell_text_length(committed_column_name(value).length);
                 header_edits.push({ col, value: committed_column_name(value) });
             }
+            const written = header_edit
+                ? committed_column_name(value)
+                : saved_formula_text(
+                    value,
+                    dirty_edits?.[key]?.value === value ? dirty_edits[key].formulaAnchors : undefined,
+                    sheet_index,
+                    worksheet_operation_index,
+                    structural,
+                    { rowIdentity: { kind: 'source', sourceRow: row }, sourceColumn: col },
+                    runs,
+                );
+            // The stored cell an Undo or Redo puts back, written exactly, only
+            // as the text this Save writes: a Header Row name in its committed
+            // form, which the structured references renamed with it read (a
+            // name with runs of spaces is written collapsed, as typed). A
+            // layout change that moves the cell moves the stored cell with it,
+            // and a formula it retargets is written as retargeted, without the
+            // result recorded for the old references (as is one a cut or
+            // rename retargets: see the writer).
+            const restored = moved_from === undefined && written === value
+                ? restored_stored_cell(dirty_edits?.[key], value)
+                : undefined;
+            // A Header Row name is written as text (`force_text`), which no
+            // layout change or cut retargets: never as a formula.
+            const stored = header_edit && restored?.f !== undefined ? undefined : restored;
             cell_edits.push({
                 ...prospective_cell(row, col),
-                value: header_edit
-                    ? committed_column_name(value)
-                    : saved_formula_text(
-                        value,
-                        dirty_edits?.[key]?.value === value ? dirty_edits[key].formulaAnchors : undefined,
-                        sheet_index,
-                        worksheet_operation_index,
-                        structural,
-                        { rowIdentity: { kind: 'source', sourceRow: row }, sourceColumn: col },
-                        runs,
-                    ),
+                value: stored === undefined ? written : value,
                 ...(header_edit || kept_text ? { force_text: true } : {}),
                 ...(!header_edit && runs && runs.length > 0 ? { runs } : {}),
                 ...(moved_from === undefined ? {} : { movedFrom: moved_from }),
                 ...(value_edit_order === undefined ? {} : { valueEditOrder: value_edit_order }),
+                ...(stored === undefined ? {} : { stored }),
             });
         }
         // Link edits come from the exact dirty entries, not `edits`: a
@@ -2196,10 +2385,15 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         // next calculation use the rewritten formulas.
         // The stored display of a link-only cell can change during the write.
         // A calculation against the source display cannot supersede invalidation.
+        // A restored cell the calculation would read as another type (the
+        // text "42" read as a number): no calculated cache can be trusted.
+        const restores_read_otherwise = planned.some((worksheet) => worksheet.edits.some((edit) =>
+            edit.stored !== undefined && !restore_reads_as_typed(edit.stored, edit.value)));
         const calculated_results = links.length > 0
             || too_many_calculation_edits
             || moves.length > 0
             || structured_column_renames.length > 0
+            || restores_read_otherwise
             ? []
             : input.cached_formula_calculation?.(formula_request)
                 ?? calculate_workbook_formulas_bounded(src, formula_request);
@@ -2214,7 +2408,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         observed_rich: planned.map(({ observed_rich }) => observed_rich),
         observed_links: planned.map(({ observed_links }) => observed_links),
         cells_as_values,
-        produce: (raw) => {
+        produce: (raw, on_stored_cells, stored_cell_keys) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
                 const unremovable = first_unremovable_saved_row(
@@ -2269,13 +2463,23 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             // It gives back what the write reports with the bytes.
             const write = (
                 options?: Parameters<typeof xlsx_workbook_write_job>[2],
+                stored?: typeof on_stored_cells,
             ): Uint8Array | Promise<Uint8Array> => input.xlsx_workbook_writer === undefined
                 ? write_xlsx_workbook_cell_edits(raw, planned, {
                     ...options,
                     onCellsAsValues: (counts) => { cells_as_values.counts = counts; },
+                    ...(stored === undefined ? {} : { onStoredCells: stored }),
+                    ...(stored === undefined || stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
                 })
-                : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, options)).then((output) => {
+                : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, stored === undefined
+                    ? options
+                    : {
+                        ...options,
+                        captureStoredCells: true,
+                        ...(stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
+                    })).then((output) => {
                     if (output.cellsAsValues !== undefined) cells_as_values.counts = output.cellsAsValues;
+                    for (const sheet of output.storedCells ?? []) stored?.(sheet.sheetIndex, sheet.cells);
                     return output.bytes;
                 });
             if (!structural_save) {
@@ -2286,6 +2490,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                             ? { structuredColumnRenames: structured_column_renames }
                             : {}),
                     } : undefined,
+                    on_stored_cells,
                 );
             }
             const refuse_structure = (error: unknown): never => {
@@ -8185,6 +8390,86 @@ export function attach_viewer(
         return undefined;
     }
 
+    /**
+     * The first worksheet whose restores (`CsvDirtyEntry.storedValue`) no
+     * longer find the stored cell the Save that recorded them left, as a save
+     * rejection; undefined when every one does. A restore is written only
+     * over that cell: any other is another program's change, however alike
+     * the two read, and so is one that can't be read. `current` gives a
+     * worksheet's guarded cells as the verified bytes store them: the cells
+     * the write reported replacing, or, for a save whose write reports none,
+     * a read of those bytes.
+     */
+    function restore_rejection(
+        worksheets: readonly CsvSaveWorksheetOperation[],
+        current: (sheet_index: number, keys: readonly (readonly [number, number])[]) => ReadonlyMap<string, StoredCell | null | undefined>,
+        raw: Uint8Array,
+        src: DataSource,
+        plan: SavePlan,
+        /** Restores refused whatever the cell stores, by worksheet and key. */
+        refused?: (sheet_index: number, key: string) => boolean,
+    ): CsvSaveRejection | undefined {
+        for (const [index, worksheet] of worksheets.entries()) {
+            const guarded: Record<string, CsvDirtyEntry> = {};
+            const keys: (readonly [number, number])[] = [];
+            for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
+                if (!writes_restore(worksheet, key, entry)) continue;
+                const coordinates = parse_cell_key(key);
+                if (coordinates === undefined) continue;
+                guarded[key] = entry;
+                keys.push([coordinates.sourceRow, coordinates.sourceColumn]);
+            }
+            if (keys.length === 0) continue;
+            let cells: ReadonlyMap<string, StoredCell | null | undefined>;
+            let undescribed_kinds: ReadonlyMap<string, string> | undefined;
+            try {
+                cells = current(worksheet.sheetIndex, keys);
+            } catch (error) {
+                log_sanitized_failure('Could not read the stored cells a restore writes over', error);
+                cells = new Map();
+            }
+            const validation = validate_dirty_bases(
+                guarded,
+                src.meta().sheets[worksheet.sheetIndex]?.sourceRowCount ?? 0,
+                (source_row, col) => plan.observed_bases[index]?.get(`${source_row}:${col}`),
+                plan.observed_rich
+                    ? (source_row, col) => plan.observed_rich?.[index]?.get(`${source_row}:${col}`)
+                    : undefined,
+                plan.observed_links
+                    ? (source_row, col) => plan.observed_links?.[index]?.get(`${source_row}:${col}`)
+                    : undefined,
+                // The conflict reports the file's kind, so the notice can say
+                // the stored type couldn't be confirmed and the person can
+                // acknowledge it: for a cell the stored shape can't describe,
+                // read from the bytes (only on this conflict's way out).
+                (source_row, col) => {
+                    const key = `${source_row}:${col}`;
+                    const cell = cells.get(key);
+                    if (cell === null) return 'x';
+                    if (cell !== undefined) return stored_cell_kind_of(cell);
+                    try {
+                        undescribed_kinds ??= xlsx_stored_cell_kinds(raw, worksheet.sheetIndex, keys);
+                    } catch (error) {
+                        log_sanitized_failure('Could not read the stored kinds of cells a restore writes over', error);
+                        undescribed_kinds = new Map();
+                    }
+                    const kind = undescribed_kinds.get(key);
+                    return is_stored_cell_kind(kind) ? kind : 'x';
+                },
+                (source_row, col) => {
+                    const key = `${source_row}:${col}`;
+                    if (refused?.(worksheet.sheetIndex, key) === true) return true;
+                    const guard = restore_guard(guarded[key]!);
+                    const cell = cells.get(key);
+                    return guard !== undefined && (cell === undefined || cell === null
+                        || !stored_cells_match(cell, guard));
+                },
+            );
+            if (validation.type !== 'valid') return base_validation_save_rejection(validation, index);
+        }
+        return undefined;
+    }
+
     function validate_restored_pending_edits(
         src: DataSource,
         pending_edits: SheetPendingEditCells,
@@ -13493,7 +13778,14 @@ export function attach_viewer(
         }
     }
 
-    async function handle_save(input: unknown): Promise<void> {
+    async function handle_save(input: unknown, stored_cell_keys?: unknown): Promise<void> {
+        // The written cells the renderer's history refers to. Absent (an
+        // older caller), the receipt reports every written cell; past the
+        // receipt's bounds, or invalid, it reports none, and the renderer
+        // rebases history by text.
+        const requested_stored_cells = stored_cell_keys === undefined
+            ? undefined
+            : own_stored_cell_keys(stored_cell_keys) ?? 'beyond-bounds' as const;
         const receiver_epoch = session.current_receiver_epoch;
         if (active_save_operation) return;
         const parsed = parse_save_operation(input);
@@ -13794,6 +14086,8 @@ export function attach_viewer(
         // normal one, and recovery after a completed write.
         let saved_digest!: string;
         let save_receipt = plan.receipt;
+        /** What each written cell stored before and after this Save (`stored-cell-receipt.ts`). */
+        let stored_cell_writes: readonly WorksheetStoredCellWrites[] | undefined;
         const persisted_append_snapshots = new Map<
             string,
             SavedAppendedRowSnapshot
@@ -13908,11 +14202,48 @@ export function attach_viewer(
                 finish_save_failure(operation, undefined, undefined, kind_rejection);
                 return;
             }
+            // A restore naming a style or metadata record these bytes lack
+            // (another program compacted them), or a number their formats
+            // would show as other text (a date style turned into a percentage),
+            // can't be written as recorded: a conflict the person sees, never a
+            // failed write or a silently different value.
+            const unreferenced = restores_not_writable(identity.worksheets, current_raw);
+            if (unreferenced.size > 0) {
+                const refusal = restore_rejection(
+                    identity.worksheets,
+                    (sheet_index, keys) => xlsx_stored_cells(current_raw, sheet_index, keys),
+                    current_raw,
+                    src,
+                    plan,
+                    (sheet_index, key) => unreferenced.has(`${sheet_index}:${key}`),
+                );
+                if (refusal !== undefined) {
+                    finish_save_failure(operation, undefined, undefined, refusal);
+                    return;
+                }
+            }
 
             // `current_raw` is now known to be the bytes this session parsed, so
             // it is the correct base for a splice as well as for the comparison
             // above. A CSV plan ignores it and re-serializes from the source.
-            const produced = plan.produce(current_raw);
+            // How each cell this Save writes was stored before it and after,
+            // so Undo across the Save can put back the stored cell exactly,
+            // not the text the grid showed: reported by the write itself. A
+            // save that renumbers rows or moves cells stops history at itself,
+            // so it reports none.
+            const captures_stored_cells: boolean = file_format.id === 'xlsx'
+                && requested_stored_cells !== 'beyond-bounds'
+                && !receipt_has_structure(save_receipt)
+                && !identity.worksheets.some((worksheet) =>
+                    Object.values(worksheet.dirtyEdits).some((entry) => entry.movedFrom !== undefined));
+            const written_cells = new Map<number, readonly StoredCellWrite[]>();
+            const produced = plan.produce(
+                current_raw,
+                captures_stored_cells ? (sheet_index, cells) => { written_cells.set(sheet_index, cells); } : undefined,
+                captures_stored_cells && requested_stored_cells !== 'beyond-bounds'
+                    ? receipt_cell_keys(identity.worksheets, requested_stored_cells)
+                    : undefined,
+            );
             if (produced instanceof Uint8Array) {
                 saved_bytes = produced;
             } else {
@@ -13921,6 +14252,23 @@ export function attach_viewer(
                 // the final stat below, as for every other wait before the write.
                 saved_bytes = await produced;
                 if (!save_may_continue(operation)) return;
+            }
+            // Before anything reaches the disk: a restore over a cell another
+            // program changed is a conflict.
+            const restore_conflict = restore_rejection(identity.worksheets, (sheet_index, keys) => {
+                if (!captures_stored_cells) return xlsx_stored_cells(current_raw, sheet_index, keys);
+                const before = new Map<string, StoredCell | null | undefined>();
+                for (const cell of written_cells.get(sheet_index) ?? []) {
+                    before.set(`${cell.sourceRow}:${cell.sourceColumn}`, cell.before);
+                }
+                return before;
+            }, current_raw, src, plan);
+            if (restore_conflict !== undefined) {
+                finish_save_failure(operation, undefined, undefined, restore_conflict);
+                return;
+            }
+            if (captures_stored_cells) {
+                stored_cell_writes = stored_cell_receipt(identity.worksheets, durable_targets, written_cells);
             }
             if (
                 save_receipt !== undefined
@@ -14431,6 +14779,7 @@ export function attach_viewer(
             success: true,
             lifecycle: succeeded_lifecycle,
             ...(save_receipt === undefined ? {} : { receipt: save_receipt }),
+            ...(stored_cell_writes === undefined ? {} : { storedCells: stored_cell_writes }),
         });
         notify_edit_state();
         const moved_as_values = plan.cells_as_values?.counts?.moved ?? 0;
@@ -16799,7 +17148,7 @@ export function attach_viewer(
                 return;
             case 'saveCsv':
                 if (editing_supported) {
-                    const save = handle_save(msg.operation);
+                    const save = handle_save(msg.operation, msg.storedCellKeys);
                     active_save_drain = save;
                     try {
                         await save;

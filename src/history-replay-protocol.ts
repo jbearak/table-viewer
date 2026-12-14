@@ -65,6 +65,7 @@
 
 import { is_xlsx_formula_text } from './xlsx-formula';
 import { is_plain_record } from './plain-record';
+import { own_stored_cell_restore, type StoredCellRestore } from './stored-cell';
 import { is_matching_rich_text, type CellHyperlink, type RichText } from './cell-content';
 import {
     MAX_HISTORY_ACTION_CELLS,
@@ -119,6 +120,8 @@ export interface WireHistoryValue {
     readonly text: string;
     readonly runs?: RichText;
     readonly kind?: StoredCellKind;
+    /** The stored cell a replay of this content puts back (`stored-cell.ts`). */
+    readonly restore?: StoredCellRestore;
 }
 
 export interface WireUntouchedValueDimension {
@@ -502,7 +505,14 @@ function is_source_index(value: unknown): value is number {
 function sanitized_wire_history_value(value: unknown): WireHistoryValue | undefined {
     if (!is_plain_record(value) || typeof value.text !== 'string') return undefined;
     if (value.kind !== undefined && !is_stored_cell_kind(value.kind)) return undefined;
-    const kind = value.kind === undefined ? {} : { kind: value.kind };
+    const restore = value.restore === undefined ? undefined : own_stored_cell_restore(value.restore);
+    // A restore of other text, or one that isn't valid, is refused whole:
+    // dropped, the replay would write text where the file stored a value.
+    if (value.restore !== undefined && (restore === undefined || restore.value !== value.text)) return undefined;
+    const kind = {
+        ...(value.kind === undefined ? {} : { kind: value.kind }),
+        ...(restore === undefined ? {} : { restore }),
+    };
     if (value.formula !== undefined) {
         if (value.formula !== true || value.runs !== undefined || !is_xlsx_formula_text(value.text)) return undefined;
         return Object.freeze({ text: value.text, formula: true as const, ...kind });
@@ -1059,6 +1069,7 @@ export function history_replay_proposal_digest(
                     : [['kinds', write.entry.baseKind ?? null, write.entry.observedBase?.kind ?? null]]),
                 ...(write.entry.fileKindUnknown === true ? [['kind-unknown']] : []),
                 ...(write.entry.valueKind === undefined ? [] : [['value-kind', write.entry.valueKind]]),
+                ...(write.entry.storedValue === undefined ? [] : [['stored', write.entry.storedValue]]),
             ],
         ]);
     const highlights = [...request.highlights]

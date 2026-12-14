@@ -303,6 +303,7 @@ export function create_history_store(
             notify();
         },
 
+
         skip_saved_row_removals: (direction, entry, append_history_ids) => {
             const next = skip_saved_row_removals(state, direction, entry, append_history_ids);
             if (next.state !== state) {

@@ -1,3 +1,13 @@
+import { parse_stored_cell, parse_string_item } from './xlsx-stored-cell';
+import {
+    own_stored_cell,
+    stored_cell_reads_as,
+    stored_xml_equal,
+    type StoredCell,
+    type StoredCellWrite,
+    type StoredNumberReader,
+    type StoredXmlContent,
+} from './stored-cell';
 import { row_xml_digest_reader, type RowXmlDigestReader } from './xlsx-row-digest';
 import { createHash } from 'node:crypto';
 import { output_walk_budget } from './formula-output-readers';
@@ -27,7 +37,9 @@ import {
     type WorksheetCellValueSource,
     type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
+    worksheet_sheet_data_element,
     type XlsxCellEdit,
+    type XlsxWrittenCellXml,
 } from './xlsx-cell-write';
 import {
     all_workbook_formula_cells_impact,
@@ -64,7 +76,9 @@ import {
 import {
     create_number_format_resolver,
     get_style,
+    is_valid_excel_date_serial,
     number_format_is_date,
+    serial_to_iso,
 } from './spreadsheet-format';
 import {
     decode_xml,
@@ -1325,6 +1339,98 @@ export function xlsx_stored_cell_kinds(
 }
 
 /**
+ * The children of each of `items` (0-based shared string indices) as stored
+ * string content (`stored-cell.ts`), read as `shared_string_texts` reads the
+ * table; an item that can't be described exactly maps to undefined.
+ */
+function shared_string_items(
+    zip: ZipPackage,
+    items: ReadonlySet<number>,
+): Map<number, readonly StoredXmlContent[] | undefined> {
+    const found = new Map<number, readonly StoredXmlContent[] | undefined>();
+    if (items.size === 0) return found;
+    const xml = read_part_text(zip, '/xl/sharedStrings.xml');
+    if (xml === null) return found;
+    let index = 0;
+    iter_elements(xml, 'si', (_open, inner) => {
+        if (items.has(index)) found.set(index, parse_string_item(inner, ''));
+        index += 1;
+    });
+    return found;
+}
+
+/**
+ * Each requested cell of one worksheet of `raw` exactly as stored, by
+ * `row:col` key: a {@link StoredCell}, `null` where no `<c>` exists, or
+ * undefined for a cell the stored shape can't describe exactly (see
+ * `xlsx-stored-cell.ts`). One scan of the worksheet and, when a cell is a
+ * shared string, one of the shared string table.
+ */
+export function xlsx_stored_cells(
+    raw: Uint8Array,
+    sheet_index: number,
+    keys: Iterable<readonly [number, number]>,
+): Map<string, StoredCell | null | undefined> {
+    const wanted = new Map<number, Set<number>>();
+    const coordinates: { row: number; col: number }[] = [];
+    for (const [row, col] of keys) {
+        coordinates.push({ row, col });
+        let cols = wanted.get(row);
+        if (cols === undefined) wanted.set(row, cols = new Set());
+        cols.add(col);
+    }
+    const cells = new Map<string, StoredCell | null | undefined>();
+    if (coordinates.length === 0) return cells;
+    let zip: ZipPackage;
+    try {
+        zip = ZipPackage.open(raw);
+    } catch {
+        throw new Error('Not a valid .xlsx file');
+    }
+    const part = worksheet_part_entries_from_package(zip)[sheet_index];
+    if (!part) throw new Error('Could not locate a worksheet');
+    const content = read_part_bytes(zip, `/${part.path}`);
+    if (!content) throw new Error('Could not read a worksheet');
+    // One scan of the rows, as `xlsx_stored_cell_kinds` reads them: the last
+    // `<c>` naming a cell is the one the reader shows.
+    const xml = worksheet_scan_input(content);
+    // The element only: the write itself refuses what it can't write, and a
+    // second validating scan would double this read's cost.
+    const sheet_data = worksheet_sheet_data_element(xml);
+    if (sheet_data === null) throw new Error('Could not read a worksheet');
+    const sources = new Map<string, { open: string; name: string; inner: string }>();
+    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        capture_cell: (row) => wanted.has(row),
+        on_cell: (row, col, cell) => {
+            if (!wanted.get(row)?.has(col)) return;
+            const open = opening_tag_text(xml, cell);
+            sources.set(`${row}:${col}`, {
+                open,
+                name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
+                inner: cell.inner_end > cell.inner_start
+                    ? Buffer.from(xml.subarray(cell.inner_start, cell.inner_end)).toString('utf8')
+                    : '',
+            });
+        },
+    });
+    const wanted_items = new Set<number>();
+    for (const source of sources.values()) {
+        if (get_xml_attr(source.open, 't') !== 's') continue;
+        const index = /<(?:[\w.-]+:)?v>\s*(\d{1,10})\s*</.exec(source.inner)?.[1];
+        if (index !== undefined) wanted_items.add(Number(index));
+    }
+    const items = shared_string_items(zip, wanted_items);
+    for (const { row, col } of coordinates) {
+        const key = `${row}:${col}`;
+        const source = sources.get(key);
+        cells.set(key, source === undefined
+            ? null
+            : parse_stored_cell(source.open, source.name, source.inner, (index) => items.get(index)));
+    }
+    return cells;
+}
+
+/**
  * Whether the first `name` element in `[from, to)` (or, with `every`, any of
  * them: each run of an inline string has its own `<t>`) holds character data.
  * `<v/>`, `<v></v>` and `<v><!-- blank --></v>` hold none. Whitespace does
@@ -1995,6 +2101,19 @@ export interface XlsxWorkbookWriteOptions {
      * original cells' stored content, past `MAX_REPEATED_CARRY_BYTES`.
      */
     readonly onCellsAsValues?: (counts: CellsWrittenAsValues) => void;
+    /**
+     * Told, once the package is written, of each worksheet's written cells as
+     * stored before and after the write (`stored-cell.ts`): a Save's receipt
+     * of what it wrote over, taken from the pass that writes the cells rather
+     * than another read of each worksheet.
+     */
+    readonly onStoredCells?: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void;
+    /**
+     * With `onStoredCells`, the only cells to report, by worksheet (`row:col`
+     * keys); a worksheet not listed reports none. Absent reports every
+     * written cell. Unlisted cells are never kept or parsed.
+     */
+    readonly storedCellKeys?: readonly { readonly sheetIndex: number; readonly keys: readonly string[] }[];
 }
 
 /**
@@ -2184,6 +2303,7 @@ export function write_xlsx_workbook_cell_edits(
     }
 
     const parts = worksheet_part_entries_from_package(zip);
+    active = restored_cells_for_package(zip, active);
     const worksheet_bytes = new Map<number, Uint8Array>();
     const read_worksheet_bytes = (sheet_index: number, error: string): Uint8Array => {
         const cached = worksheet_bytes.get(sheet_index);
@@ -3197,6 +3317,11 @@ export function write_xlsx_workbook_cell_edits(
         formula_results_by_sheet.set(result.sheetIndex, sheet);
     }
     const touched_sheets = new Set(active_by_sheet.keys());
+    const stored_cell_keys = options?.storedCellKeys === undefined
+        ? undefined
+        : new Map(options.storedCellKeys.map(({ sheetIndex, keys }) => [sheetIndex, new Set(keys)]));
+    /** Each worksheet's written cells, as the write reports them, when the caller asked. */
+    const written_by_sheet = new Map<number, { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[]>();
     for (const sheet_index of formula_invalidations_by_sheet.keys()) {
         touched_sheets.add(sheet_index);
     }
@@ -3232,6 +3357,9 @@ export function write_xlsx_workbook_cell_edits(
                 continue;
             }
         }
+        const written_cells: { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[] = [];
+        if (options?.onStoredCells !== undefined && active_entry !== undefined) written_by_sheet.set(sheetIndex, written_cells);
+        const reported = stored_cell_keys?.get(sheetIndex);
         const result = active_entry === undefined
             ? {
                 worksheet_xml: update_formula_cached_values(
@@ -3257,6 +3385,12 @@ export function write_xlsx_workbook_cell_edits(
                     sheet_name: part.name,
                     formula_result_invalidations: invalidations,
                     formula_result_updates,
+                    ...(written_by_sheet.has(sheetIndex) ? {
+                        on_cell_written: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => {
+                            if (stored_cell_keys !== undefined && reported?.has(`${row}:${col}`) !== true) return;
+                            written_cells.push({ row, col, before, after });
+                        },
+                    } : {}),
                 },
             });
         const final_rels = result.relationships_xml;
@@ -3304,7 +3438,205 @@ export function write_xlsx_workbook_cell_edits(
 
     // `xl/sharedStrings.xml` is deliberately not touched, including its `count`.
     // Values are written inline, so no shared-string table entry changes.
-    return zip.write();
+    const written = zip.write();
+    if (options?.onStoredCells !== undefined) report_stored_cells(zip, written_by_sheet, options.onStoredCells);
+    return written;
+}
+
+/** A written `<c>` element split into its name, opening tag and inner XML. */
+function split_cell_xml(text: string): XlsxWrittenCellXml | undefined {
+    const name = /^<([^\s/>]+)/.exec(text)?.[1];
+    if (name === undefined) return undefined;
+    let quote = '';
+    for (let index = 1; index < text.length; index += 1) {
+        const char = text[index];
+        if (quote !== '') {
+            if (char === quote) quote = '';
+        } else if (char === '"' || char === "'") {
+            quote = char;
+        } else if (char === '>') {
+            const open = text.slice(0, index + 1);
+            if (open.endsWith('/>')) return index + 1 === text.length ? { name, open, inner: '' } : undefined;
+            const close = `</${name}>`;
+            if (!text.endsWith(close)) return undefined;
+            return { name, open, inner: text.slice(index + 1, text.length - close.length) };
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Turn each worksheet's written cells into stored cells, reading the shared
+ * string table once for every `t="s"` cell among them (the write never
+ * changes it), and hand them to `report`.
+ */
+function report_stored_cells(
+    zip: ZipPackage,
+    written_by_sheet: ReadonlyMap<number, readonly { row: number; col: number; before: XlsxWrittenCellXml | null; after: string }[]>,
+    report: (sheetIndex: number, cells: readonly StoredCellWrite[]) => void,
+): void {
+    const shared_index = (cell: XlsxWrittenCellXml | undefined): number | undefined => {
+        if (cell === undefined || get_xml_attr(cell.open, 't') !== 's') return undefined;
+        const index = /<(?:[\w.-]+:)?v>\s*(\d{1,10})\s*</.exec(cell.inner)?.[1];
+        return index === undefined ? undefined : Number(index);
+    };
+    const split = new Map<number, { row: number; col: number; before: XlsxWrittenCellXml | null; after: XlsxWrittenCellXml | undefined }[]>();
+    const wanted = new Set<number>();
+    for (const [sheet_index, cells] of written_by_sheet) {
+        const owned = cells.map(({ row, col, before, after }) => {
+            const written = split_cell_xml(after);
+            for (const cell of [before ?? undefined, written]) {
+                const index = shared_index(cell);
+                if (index !== undefined) wanted.add(index);
+            }
+            return { row, col, before, after: written };
+        });
+        split.set(sheet_index, owned);
+    }
+    const items = shared_string_items(zip, wanted);
+    const stored = (cell: XlsxWrittenCellXml): StoredCell | undefined =>
+        parse_stored_cell(cell.open, cell.name, cell.inner, (index) => items.get(index));
+    for (const [sheet_index, cells] of split) {
+        // Last wins, as the write applies edits to one cell.
+        const by_cell = new Map<string, StoredCellWrite>();
+        for (const { row, col, before, after } of cells) {
+            const was = before === null ? null : stored(before);
+            const now = after === undefined ? undefined : stored(after);
+            by_cell.set(`${row}:${col}`, {
+                sourceRow: row,
+                sourceColumn: col,
+                ...(was === undefined ? {} : { before: was }),
+                ...(now === undefined ? {} : { after: now }),
+            });
+        }
+        report(sheet_index, [...by_cell.values()]);
+    }
+}
+
+/**
+ * The worksheets' restored cells (`XlsxCellEdit.stored`) checked against this
+ * package: each must name a style the workbook has. A shared string is
+ * written as its index again only while the table still holds the item the
+ * receipt read there; otherwise as the same content inline, which keeps its
+ * text and runs without touching the table.
+ */
+/**
+ * Whether a restored cell's style (`s`, an index into `cellXfs`) and cell or
+ * value metadata (`cm`, `vm`, 1-based records of `xl/metadata.xml`) exist in
+ * the package. Another program that compacts the styles can leave a recorded
+ * index pointing past them.
+ */
+function restored_cell_reference_check(zip: ZipPackage): (stored: StoredCell) => boolean {
+    let style_count: number | undefined;
+    let metadata: { cell: number; value: number } | undefined;
+    return (stored) => {
+        if (stored.s !== undefined && stored.s !== 0) {
+            if (style_count === undefined) {
+                const styles = read_part_text(zip, '/xl/styles.xml');
+                style_count = Math.max(styles === null ? 1 : parse_styles(styles).xfs.length, 1);
+            }
+            if (stored.s >= style_count) return false;
+        }
+        if (stored.cm !== undefined || stored.vm !== undefined) {
+            if (metadata === undefined) {
+                const text = read_part_text(zip, '/xl/metadata.xml') ?? '';
+                const records = (section: string): number => {
+                    const body = new RegExp(`<(?:[\\w.-]+:)?${section}\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?${section}>`).exec(text);
+                    return body?.[1]?.match(/<(?:[\w.-]+:)?bk\b/g)?.length ?? 0;
+                };
+                metadata = { cell: records('cellMetadata'), value: records('valueMetadata') };
+            }
+            const within = (index: string | undefined, count: number) =>
+                index === undefined || (Number(index) >= 1 && Number(index) <= count);
+            if (!within(stored.cm, metadata.cell) || !within(stored.vm, metadata.value)) return false;
+        }
+        return true;
+    };
+}
+
+/**
+ * Whether a restored cell can be written as recorded into the package:
+ * {@link restored_cell_reference_check}, and a number reads as the text the
+ * restore puts back under the workbook's own number format and date system
+ * (another program may have turned its style from a date into a percentage).
+ */
+function restored_cell_check(zip: ZipPackage): (stored: StoredCell, value: string) => boolean {
+    const has_reference = restored_cell_reference_check(zip);
+    let reader: StoredNumberReader | undefined;
+    return (stored, value) => {
+        if (!has_reference(stored)) return false;
+        if (stored.f !== undefined || (stored.t ?? 'n') !== 'n') return true;
+        if (reader === undefined) {
+            const { is_date_style } = read_style_write_context(zip);
+            const datemode = read_datemode(zip);
+            reader = {
+                shown_number: (style, number) => is_date_style(style, number) && is_valid_excel_date_serial(number, datemode)
+                    ? { text: serial_to_iso(number, datemode), date: true }
+                    : { text: String(number), date: false },
+            };
+        }
+        return stored_cell_reads_as(stored, value, reader);
+    };
+}
+
+/**
+ * Which of `restores` the package `raw` can't take as recorded, by index
+ * ({@link restored_cell_check}). Reads only the styles, metadata and workbook
+ * parts, and only when a restore needs one.
+ */
+export function xlsx_restores_not_writable(
+    raw: Uint8Array,
+    restores: readonly { readonly cell: StoredCell; readonly value: string }[],
+): Set<number> {
+    const refused = new Set<number>();
+    if (!restores.some(({ cell }) => (cell.s !== undefined && cell.s !== 0)
+        || cell.cm !== undefined || cell.vm !== undefined || (cell.f === undefined && (cell.t ?? 'n') === 'n'))) {
+        return refused;
+    }
+    let zip: ZipPackage;
+    try {
+        zip = ZipPackage.open(raw);
+    } catch {
+        throw new Error('Not a valid .xlsx file');
+    }
+    const check = restored_cell_check(zip);
+    restores.forEach(({ cell, value }, index) => { if (!check(cell, value)) refused.add(index); });
+    return refused;
+}
+
+function restored_cells_for_package(
+    zip: ZipPackage,
+    worksheets: readonly XlsxWorksheetCellEdits[],
+): XlsxWorksheetCellEdits[] {
+    const restored = worksheets.flatMap((worksheet) => worksheet.edits.flatMap((edit) =>
+        edit.stored === undefined ? [] : [edit.stored]));
+    if (restored.length === 0) return [...worksheets];
+    for (const stored of restored) {
+        if (own_stored_cell(stored) === undefined) throw new Error('A restored cell is not a stored cell this version can write.');
+    }
+    // A Save refuses an unacknowledged restore the package can't take as
+    // recorded (`xlsx_restores_not_writable`). One the person saved anyway,
+    // after that conflict, writes its text.
+    const writable = restored_cell_check(zip);
+    worksheets = worksheets.map((worksheet) => !worksheet.edits.some((edit) => edit.stored !== undefined) ? worksheet : {
+        ...worksheet,
+        edits: worksheet.edits.map((edit) =>
+            edit.stored === undefined || writable(edit.stored, edit.value) ? edit : { ...edit, stored: undefined }),
+    });
+    const wanted = new Set<number>();
+    for (const stored of restored) if (stored.t === 's' && stored.v !== undefined) wanted.add(Number(stored.v));
+    const items = shared_string_items(zip, wanted);
+    return worksheets.map((worksheet) => !worksheet.edits.some((edit) => edit.stored?.t === 's') ? worksheet : {
+        ...worksheet,
+        edits: worksheet.edits.map((edit) => {
+            const stored = edit.stored;
+            if (stored?.t !== 's' || stored.v === undefined) return edit;
+            const item = items.get(Number(stored.v));
+            if (item !== undefined && stored_xml_equal(item, stored.si)) return edit;
+            const { si, v: _index, ...rest } = stored;
+            return { ...edit, stored: { ...rest, t: 'inlineStr' as const, is: si } };
+        }),
+    });
 }
 
 /** A table's display name from its opening `<table>` tag, or ''. */

@@ -1,4 +1,5 @@
 import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
+import { stored_cell_bytes, stored_cell_restore_bytes } from '../stored-cell';
 import {
     MAX_HISTORY_ACTION_CELLS,
     MAX_HISTORY_ACTION_ENCODED_BYTES,
@@ -592,6 +593,9 @@ function action_charger(): ActionCharger {
             for (const run of payload.runs?.runs ?? []) {
                 total += RUN_OVERHEAD_BYTES + string_bytes(run.text);
             }
+            // A stored cell to put back is retained with the value.
+            if (payload.restore !== undefined) total += once(payload.restore, stored_cell_restore_bytes);
+            if (payload.stored !== undefined) total += once(payload.stored, stored_cell_bytes);
             return total;
         }),
         link: (link) => once(link, (payload) => {
@@ -1863,6 +1867,24 @@ export function rekey_saved_appended_row_history(
         return refused(state, 'Save appended rows', bounds.hardMaxBytes).state;
     }
     return bound_rekeyed_history({ ...state, undoStack, redoStack }, bounds);
+}
+
+/**
+ * The cells of `worksheet` that either stack's cell changes name, as cell
+ * keys: the cells a Save's receipt need report for history to use it
+ * (`saveCsv`'s `storedCellKeys`).
+ */
+export function history_cell_keys(state: HistoryStackState, worksheet: WorksheetTarget): Set<string> {
+    const keys = new Set<string>();
+    for (const entry of [...state.undoStack, ...state.redoStack]) {
+        for (const change of entry.action.changes) {
+            if (change.kind !== 'cell') continue;
+            // The recorded target first, as a rebase resolves it.
+            if (!worksheet_target_matches(change.delta.worksheet, worksheet)) continue;
+            keys.add(`${change.delta.sourceRow}:${change.delta.sourceColumn}`);
+        }
+    }
+    return keys;
 }
 
 /** One source cell a save wrote, and the content it left there. */

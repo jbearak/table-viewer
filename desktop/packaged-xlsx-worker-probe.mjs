@@ -4,7 +4,8 @@
 //
 //   ELECTRON_RUN_AS_NODE=1 "<packaged binary>" desktop/packaged-xlsx-worker-probe.mjs <app.asar> <fixture.xlsx>
 //
-// Exits non-zero unless the worker starts from the archive and writes the edit.
+// Exits non-zero unless the worker starts from the archive, writes the edit,
+// and reports the cell it wrote (the Save receipt, `storedCells`).
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -67,7 +68,18 @@ worker.once('message', (reply) => {
         console.error('The XLSX write worker reported cells written as values:', reply.output.cellsAsValues);
         process.exit(1);
     }
-    console.log(`Packaged XLSX write worker wrote ${bytes.length} bytes (Electron ${process.versions.electron}).`);
+    const written = reply.output.storedCells?.find((sheet) => sheet.sheetIndex === 0)?.cells
+        .find((cell) => cell.sourceRow === 0 && cell.sourceColumn === 0);
+    if (written?.after == null) {
+        console.error('The XLSX write worker did not report the cell it wrote:', JSON.stringify(reply.output.storedCells));
+        process.exit(1);
+    }
+    console.log(`Packaged XLSX write worker wrote ${bytes.length} bytes and reported A1 (Electron ${process.versions.electron}).`);
     void worker.terminate();
 });
-worker.postMessage({ raw, worksheets: [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: EDIT }] }] });
+worker.postMessage({
+    raw,
+    worksheets: [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: EDIT }] }],
+    captureStoredCells: true,
+    storedCellKeys: [{ sheetIndex: 0, keys: ['0:0'] }],
+});

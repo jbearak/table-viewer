@@ -1,4 +1,5 @@
 import { spill_formula, table_owner } from '../xlsx-formula-cache';
+import { own_saved_stored_cells, stored_cell_writes_for, type WorksheetStoredCellWrites } from '../stored-cell-receipt';
 import { cell_key, parse_cell_key } from '../cell-key';
 import { perf_mark } from './perf-marks';
 import { transform_states_equal } from '../transform-state-equality';
@@ -67,6 +68,7 @@ import {
     receipt_has_structure,
     stored_kind_change_detail,
     unconfirmed_stored_kind_detail,
+    save_restores_exceed_durable_bound,
     structure_row_mapper,
     type CsvSaveLifecycle,
     type CsvSaveOperation,
@@ -359,6 +361,7 @@ import {
 } from './history-cell-state-model';
 import {
     peek_history,
+    history_cell_keys,
     action_has_view_change,
     view_step_change,
     width_step_changes,
@@ -905,9 +908,19 @@ const EMPTY_CONFLICTS: readonly PendingStructuralConflict[] = Object.freeze([]);
 const GRID_FOCUS_RESTORE_RETRY_MS = 16;
 const EXTERNAL_CHANGE_FORMATTING_COMPARISON_BUDGET = 1_000_000;
 
-/** `entry` without `fileKindUnknown`, for matching a judged edit (`live_rejected_keys`). */
+/**
+ * `entry` without the state its conflict itself changes, for matching a
+ * judged edit (`live_rejected_keys`): `fileKindUnknown`, and the stored cell a
+ * restore expects (`storedValue.over`), which adopting the host's read drops
+ * (`EditSessionStore.observe_file_bases`).
+ */
 function without_kind_unknown(entry: CsvDirtyEntry): CsvDirtyEntry {
-    return entry.fileKindUnknown === true ? copy_dirty_entry(entry, { fileKindUnknown: undefined }) : entry;
+    const restore = entry.storedValue;
+    if (entry.fileKindUnknown !== true && restore?.over === undefined) return entry;
+    return copy_dirty_entry(entry, {
+        fileKindUnknown: undefined,
+        ...(restore?.over === undefined ? {} : { storedValue: { value: restore.value, cell: restore.cell } }),
+    });
 }
 
 function review_value(value: string): string {
@@ -3438,6 +3451,17 @@ export function App(): React.JSX.Element {
         INITIAL_CSV_SAVE_PROJECTION,
     );
     const processed_save_receipts_ref = useRef(new Set<string>());
+    /**
+     * The overwritten-cell receipt of the Save whose result just arrived
+     * (`stored-cell-receipt.ts`), for its tombstone to rebase history with.
+     * The host posts it in `saveResult`, ahead of any snapshot carrying the
+     * same terminal lifecycle, so it is here when the tombstone runs.
+     */
+    const saved_stored_cells_ref = useRef<{
+        readonly editSessionId: string;
+        readonly saveRequestId: string;
+        readonly cells: readonly WorksheetStoredCellWrites[] | undefined;
+    } | undefined>(undefined);
     /** This window's last ordinary Save receipt, for its refresh (`own_save_deltas_for_refresh`). */
     const own_save_receipt_ref = useRef<OwnSaveReceipt | undefined>(undefined);
     const meta_ref = useRef<WorkbookMeta | null>(null);
@@ -4627,8 +4651,19 @@ export function App(): React.JSX.Element {
         // trusted: the kind the host read is what the next Save checks.
         edit_session_registry_ref.current!.acknowledge_reported_kinds(save_pressed_at_ref.current);
         const sheets = meta_ref.current?.sheets ?? [];
-        const preflight = edit_session_registry_ref.current!
+        let preflight = edit_session_registry_ref.current!
             .collect_dirty_worksheets(sheets);
+        // Restores too large for the Save's durable copy: dropped, so the Save
+        // writes the typed text and asks for no receipt, as without receipts,
+        // and history rebases by that text. Dropped from the edits themselves,
+        // so the Save the host echoes back, its durable copy and these edits
+        // stay one set of entries.
+        const drops_restores = preflight.status !== 'blocked'
+            && save_restores_exceed_durable_bound(preflight.worksheets);
+        if (drops_restores) {
+            edit_session_registry_ref.current!.drop_restores();
+            preflight = edit_session_registry_ref.current!.collect_dirty_worksheets(sheets);
+        }
         if (preflight.status === 'blocked') {
             host_bridge.postMessage({
                 type: 'showWarning',
@@ -4677,7 +4712,22 @@ export function App(): React.JSX.Element {
             : null;
         set_save_operation(operation);
         save_in_flight_ref.current = true;
-        host_bridge.postMessage({ type: 'saveCsv', operation });
+        // Only the written cells history names need the receipt of how the
+        // file stored them: a paste history couldn't keep costs nothing.
+        const history_state = drops_restores ? undefined : history_store_ref.current?.snapshot();
+        host_bridge.postMessage({
+            type: 'saveCsv',
+            operation,
+            storedCellKeys: operation.worksheets.map((worksheet) => {
+                const named = history_state === undefined
+                    ? new Set<string>()
+                    : history_cell_keys(history_state, worksheet);
+                return {
+                    sheetIndex: worksheet.sheetIndex,
+                    keys: Object.keys(worksheet.dirtyEdits).filter((key) => named.has(key)),
+                };
+            }),
+        });
         return operation;
     }, [csv_edit_session_id, say_history, view_request_is_pending, warn_save_waits_for_header]);
 
@@ -4792,6 +4842,12 @@ export function App(): React.JSX.Element {
                 resolved.push([sheet_index, worksheet]);
             }
             const saved_cells: SavedHistoryCell[] = [];
+            const stored_receipt = disposition === 'tombstone'
+                && saved_stored_cells_ref.current?.editSessionId === operation.editSessionId
+                && saved_stored_cells_ref.current.saveRequestId === operation.saveRequestId
+                ? saved_stored_cells_ref.current
+                : undefined;
+            if (stored_receipt !== undefined) saved_stored_cells_ref.current = undefined;
             for (const [sheet_index, worksheet] of resolved) {
                 const entries = edit_session_registry_ref.current!
                     .for_sheet(sheet_index).snapshot();
@@ -4818,7 +4874,9 @@ export function App(): React.JSX.Element {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated, edit_syntax_ref.current)) saved_cells.push(cell);
+                    }, hydrated, edit_syntax_ref.current, stored_cell_writes_for(stored_receipt?.cells, worksheet))) {
+                        saved_cells.push(cell);
+                    }
                 }
                 if (disposition === 'tombstone' && worksheet.structuralChanges) {
                     const structural_store = edit_session_registry_ref.current!
@@ -4840,6 +4898,10 @@ export function App(): React.JSX.Element {
             // Without that, undo finds no overlay where it recorded one and
             // refuses.
             history_store_ref.current!.rebase_saved_cells(saved_cells);
+            // Without a receipt for a cell (one left out past its bounds, or a
+            // result that reached this window after the lifecycle did), its
+            // history is rebased by text, as before receipts: Undo still works,
+            // and writes the text the grid showed.
             // An .xlsx save that moved cells retargeted formulas across the
             // workbook, so any recorded formula may be text from before it:
             // Undo and Redo stop at this save, as after a structural one.
@@ -12999,6 +13061,16 @@ export function App(): React.JSX.Element {
             } else if (msg.type === 'toolbarAnnouncement') {
                 set_excel_header_status(msg.message);
             } else if (msg.type === 'saveResult') {
+                if (msg.lifecycle.state === 'succeeded') {
+                    // Checked here, on arrival; one that fails the check is
+                    // treated as absent, and history rebases by text.
+                    const cells = msg.storedCells === undefined ? undefined : own_saved_stored_cells(msg.storedCells);
+                    saved_stored_cells_ref.current = {
+                        editSessionId: msg.lifecycle.operation.editSessionId,
+                        saveRequestId: msg.lifecycle.operation.saveRequestId,
+                        cells,
+                    };
+                }
                 const proposed_operation = save_projection_ref.current.operation;
                 const transition = apply_save_lifecycle(msg.lifecycle);
                 // Lifecycle revision is the ordering authority for the whole result,

@@ -3,8 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { write_xlsx_workbook_cell_edits } from '../../src/xlsx-package';
-import { xlsx_workbook_write_job } from '../../src/xlsx-workbook-write-job';
+import { MAX_REPEATED_CARRY_BYTES, write_xlsx_workbook_cell_edits } from '../../src/xlsx-package';
+import {
+    run_xlsx_workbook_write_job,
+    xlsx_workbook_write_job,
+    type XlsxWorkbookWriteJob,
+} from '../../src/xlsx-workbook-write-job';
+import type { CsvDirtyEntry } from '../../src/types';
+import { build_fixture_xlsx } from '../../src/test/helpers/xlsx-structure-fixture';
+import { open_xlsx } from '../../src/test/helpers/xlsx-viewer';
+import { fake_viewer_host } from '../../src/test/mocks/host-ports';
 import {
     create_worker_xlsx_workbook_writer,
     type XlsxWorkbookWritePath,
@@ -89,6 +97,50 @@ describe('the desktop XLSX workbook writer', () => {
         expect(fallbacks).toHaveLength(1);
         expect(Buffer.from(bytes).equals(Buffer.from(write_xlsx_workbook_cell_edits(raw, worksheets)))).toBe(true);
     });
+
+    it('gives back the Save\'s receipt and the cells written as values together, across the worker', async () => {
+        // A cut of one 20 KB stored cell to more destinations than the carry
+        // budget holds: the job a Save sends its writer, recorded, then asked
+        // for the receipt too (`captureStoredCells`).
+        const size = 20_000;
+        const over = Math.ceil(MAX_REPEATED_CARRY_BYTES / size) + 2;
+        const body = Array.from({ length: over + 1 }, (_, index) => `<row r="${index + 1}">${index === 0
+            ? `<c r="A1" t="inlineStr"><is><t>x</t><rPh sb="0" eb="1"><t>${'y'.repeat(size)}</t></rPh></is></c>`
+            : ''}<c r="D${index + 1}"><v>0</v></c></row>`).join('');
+        let recorded: XlsxWorkbookWriteJob | undefined;
+        const viewer = await open_xlsx(build_fixture_xlsx({ sheets: [{ name: 'Data', body: `<sheetData>${body}</sheetData>` }] }), {
+            state: { excelFirstRowHeaders: { Data: 'off' } },
+            host: { ...fake_viewer_host, xlsxWorkbookWriter: { async write(job) {
+                recorded = structuredClone(job);
+                return run_xlsx_workbook_write_job(structuredClone(job));
+            } } },
+        });
+        try {
+            const cells: Record<string, CsvDirtyEntry> = {};
+            for (let index = 0; index < over; index += 1) {
+                cells[`${index + 1}:1`] = {
+                    value: 'x', base: '', movedFrom: { row: index + 1, col: 0, order: 0, content: { row: 0, col: 0 } },
+                };
+            }
+            expect(await viewer.save([{ sheetIndex: 0, cells }])).toMatchObject({ success: true });
+        } finally {
+            viewer.dispose();
+        }
+        const job: XlsxWorkbookWriteJob = {
+            ...recorded!,
+            captureStoredCells: true,
+            storedCellKeys: [{ sheetIndex: 0, keys: ['1:1', '2:1'] }],
+        };
+        const { port, paths } = writer();
+        const output = await port.write(job);
+        expect(paths).toEqual(['worker']);
+        const in_process = run_xlsx_workbook_write_job(structuredClone(job));
+        expect(output.cellsAsValues).toBeDefined();
+        expect(output.cellsAsValues).toEqual(in_process.cellsAsValues);
+        expect(output.storedCells?.[0]?.cells.map((cell) => [cell.sourceRow, cell.sourceColumn])).toEqual([[1, 1], [2, 1]]);
+        expect(output.storedCells).toEqual(in_process.storedCells);
+        expect(Buffer.from(output.bytes).equals(Buffer.from(in_process.bytes))).toBe(true);
+    }, 120_000);
 
     it('writes a small package in-process without starting a worker', async () => {
         const { port, paths } = writer({ worker_path: join(out_dir, 'missing-worker.js'), min_worker_bytes: raw.byteLength + 1 });

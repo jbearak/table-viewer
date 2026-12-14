@@ -85,12 +85,18 @@ export interface OpenXlsx {
         sheetIndex: number;
         structural?: Partial<WorksheetPendingEdits>;
         cells?: Record<string, CsvDirtyEntry>;
-    }[]): Promise<{ success: boolean; receipt?: Record<string, unknown>; rejection?: Record<string, unknown> }>;
+    }[], options?: {
+        /** The written cells the receipt need report, as the renderer sends them; absent asks for every one. */
+        readonly storedCellKeys?: readonly { readonly sheetIndex: number; readonly keys: readonly string[] }[];
+    }): Promise<{ success: boolean; receipt?: Record<string, unknown>; rejection?: Record<string, unknown> }>;
     /**
      * Prepare and commit one history replay of cell overlays on sheet 0; the
-     * committed message, or undefined when the host refused it.
+     * committed message, or undefined when the host refused it. `entries`
+     * are the entries the replay leaves, by ordinal; none removes the cell's.
      */
-    replay(id: string, cells: readonly unknown[]): Promise<Record<string, unknown> | undefined>;
+    replay(id: string, cells: readonly unknown[], entries?: readonly unknown[]): Promise<Record<string, unknown> | undefined>;
+    /** Acquire a new edit session, as the renderer does after a Save ended one. */
+    renew_session(): Promise<void>;
 }
 
 export async function open_xlsx(
@@ -221,11 +227,12 @@ export async function open_xlsx(
             return messages().some((message) =>
                 message.type === 'pendingChangesAcknowledged' && message.sequence === at);
         },
-        async save(worksheets) {
+        async save(worksheets, options) {
             save_sequence += 1;
             const save_request_id = `save-${save_sequence}`;
             await panel.__receive({
                 type: 'saveCsv',
+                ...(options?.storedCellKeys === undefined ? {} : { storedCellKeys: options.storedCellKeys }),
                 operation: {
                     editSessionId: session_id()!,
                     saveRequestId: save_request_id,
@@ -257,7 +264,11 @@ export async function open_xlsx(
             if (result === undefined) throw new Error(`No saveResult arrived for ${save_request_id}.`);
             return result as never;
         },
-        async replay(id, cells) {
+        async renew_session() {
+            await panel.__receive({ type: 'requestEditSession', requestId: `edit-${save_sequence}` });
+            await controller.drain();
+        },
+        async replay(id, cells, entries = []) {
             const worksheet = { sheetIndex: 0, sheetName: sheet_name(0) };
             const latest = last<{ snapshot: { identity: unknown } }>('workbookSnapshot');
             await panel.__receive({ type: 'snapshotApplied', identity: latest.snapshot.identity, disposition: 'applied' });
@@ -285,7 +296,7 @@ export async function open_xlsx(
                     replayId: prepared.replayId,
                     leaseId: prepared.leaseId,
                     mutationId: `${id}-mutation`,
-                    cells: cells.map((_cell, ordinal) => ({ ordinal, entry: null })),
+                    cells: cells.map((_cell, ordinal) => ({ ordinal, entry: entries[ordinal] ?? null })),
                     highlights: [],
                     structures: [],
                 },

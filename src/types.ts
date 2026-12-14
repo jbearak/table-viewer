@@ -30,6 +30,8 @@ import {
     has_pending_structural_changes,
     assert_pending_changes_encoded_bound,
     assert_pending_user_changes_encoded_bound,
+    assert_json_encoded_bound,
+    MAX_PENDING_USER_CHANGES_ENCODED_BYTES,
     is_valid_hyperlink,
     MAX_PENDING_APPENDED_ROWS,
     own_pending_structural_changes,
@@ -63,6 +65,8 @@ export { worksheet_identity_key } from './worksheet-identity';
 import type { FormulaAnchors } from './formula-anchors';
 import type { ColumnIdentity } from './worksheet-layout';
 import { is_plain_record } from './plain-record';
+import { own_stored_cell_restore, stored_cell_restores_equal, stored_cells_match, type StoredCellRestore } from './stored-cell';
+import type { WorksheetStoredCellKeys, WorksheetStoredCellWrites } from './stored-cell-receipt';
 import { is_canonical_cell_key } from './cell-key';
 import { MAX_SHEET_COLUMNS } from './spreadsheet-safety';
 import {
@@ -2226,6 +2230,15 @@ export interface CsvDirtyEntry {
      */
     readonly valueKind?: 't';
     /**
+     * The stored cell `value` puts back, exactly, when Undo or Redo brought it
+     * back over a cell a Save wrote (see `stored-cell.ts`): Save writes this
+     * stored cell (its type, exact `<v>`, style, string runs) in place of the
+     * text, while `value` is still the text it was recorded with and the file
+     * still stores `over` there. Any other stored cell is a conflict. `.xlsx`
+     * only; dropped by any change to the value.
+     */
+    readonly storedValue?: StoredCellRestore;
+    /**
      * Pending whole-cell hyperlink, when the user changed it: a link to write,
      * or `null` to clear. ABSENT means "no link change" — the value dimension
      * alone is dirty and the save leaves the cell's link untouched. A
@@ -2700,6 +2713,7 @@ export interface DirtyEntryOptions {
     readonly baseKind?: StoredCellKind;
     readonly fileKindUnknown?: true;
     readonly valueKind?: 't';
+    readonly storedValue?: StoredCellRestore;
     readonly observedBase?: CsvObservedFileBase;
     readonly writeValue?: true;
     readonly retainValue?: true;
@@ -2735,6 +2749,9 @@ export function make_dirty_entry(
         ...(options.baseKind !== undefined ? { baseKind: options.baseKind } : {}),
         ...(options.fileKindUnknown === true ? { fileKindUnknown: true as const } : {}),
         ...(options.valueKind === 't' ? { valueKind: 't' as const } : {}),
+        ...(options.storedValue !== undefined && options.storedValue.value === value
+            ? { storedValue: options.storedValue }
+            : {}),
         ...(link !== undefined ? { link } : {}),
         ...(baseLink !== undefined ? { baseLink } : {}),
         ...(options.observedBase !== undefined ? { observedBase: options.observedBase } : {}),
@@ -2767,6 +2784,9 @@ export function copy_dirty_entry(
     overrides: Partial<CsvDirtyEntry> = {},
 ): CsvDirtyEntry {
     const merged = { ...entry, ...overrides };
+    // A restore belongs to the value it was recorded with: new text or new
+    // runs are an edit made since, written as typed.
+    const same_value = merged.value === entry.value && merged.valueRuns === entry.valueRuns;
     return make_dirty_entry(
         merged.value,
         merged.base,
@@ -2780,6 +2800,9 @@ export function copy_dirty_entry(
             baseKind: merged.baseKind,
             fileKindUnknown: merged.fileKindUnknown,
             valueKind: merged.valueKind,
+            storedValue: same_value || Object.prototype.hasOwnProperty.call(overrides, 'storedValue')
+                ? merged.storedValue
+                : undefined,
             writeValue: merged.writeValue,
             retainValue: merged.retainValue,
             formattingKnown: merged.formattingKnown,
@@ -2986,6 +3009,7 @@ export function sanitized_dirty_entry(entry: {
     readonly baseKind?: unknown;
     readonly fileKindUnknown?: unknown;
     readonly valueKind?: unknown;
+    readonly storedValue?: unknown;
     readonly link?: unknown;
     readonly baseLink?: unknown;
     readonly observedBase?: unknown;
@@ -3091,6 +3115,7 @@ export function sanitized_dirty_entry(entry: {
             baseKind: is_stored_cell_kind(entry.baseKind) ? entry.baseKind : undefined,
             fileKindUnknown: entry.fileKindUnknown === true ? true : undefined,
             valueKind: entry.valueKind === 't' ? 't' : undefined,
+            storedValue: entry.storedValue === undefined ? undefined : own_stored_cell_restore(entry.storedValue),
             writeValue: entry.writeValue === true ? true : undefined,
             retainValue: entry.retainValue === true ? true : undefined,
             formattingKnown: entry.formattingKnown === true ? true : undefined,
@@ -3132,6 +3157,7 @@ export function sanitized_wire_dirty_entry(entry: unknown): CsvDirtyEntry | unde
         readonly baseRuns?: unknown;
         readonly baseFormula?: unknown;
         readonly baseKind?: unknown;
+        readonly storedValue?: unknown;
         readonly link?: unknown;
         readonly baseLink?: unknown;
         readonly observedBase?: unknown;
@@ -3181,6 +3207,10 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
     if (value.baseKind !== undefined && !is_stored_cell_kind(value.baseKind)) return false;
     if (value.fileKindUnknown !== undefined && value.fileKindUnknown !== true) return false;
     if (value.valueKind !== undefined && value.valueKind !== 't') return false;
+    if (value.storedValue !== undefined) {
+        const restore = own_stored_cell_restore(value.storedValue);
+        if (restore === undefined || restore.value !== value.value) return false;
+    }
     if (value.formattingKnown !== undefined && value.formattingKnown !== true) return false;
     if (value.movedFrom !== undefined && !is_valid_move_provenance(value.movedFrom)) return false;
     if (value.valueEditOrder !== undefined && !is_valid_value_edit_order(value.valueEditOrder)) {
@@ -3276,6 +3306,7 @@ export function dirty_entries_equal(
         && left.baseKind === right.baseKind
         && left.fileKindUnknown === right.fileKindUnknown
         && left.valueKind === right.valueKind
+        && stored_cell_restores_equal(left.storedValue, right.storedValue)
         && optional_runs_equal(left.baseRuns, right.baseRuns)
         && optional_links_equal(left.link, right.link)
         && optional_links_equal(left.baseLink, right.baseLink)
@@ -3338,6 +3369,16 @@ export function dirty_entry_base_formatting_unknown(entry: CsvDirtyEntry): boole
  */
 export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     if (!dirty_entry_value_dimension_present(entry)) return false;
+    // A restore puts back another stored cell than the one it expects, however
+    // alike the two read (`1` over `1.0`, the number 1000 over the text): a
+    // write, though the file's text already reads as the value. So is one the
+    // person saves anyway after its conflict (no `over`): what the file holds
+    // is then unknown, and the Save puts the cell back.
+    const restore = entry.storedValue;
+    if (restore !== undefined && restore.value === entry.value
+        && (restore.over === undefined || !stored_cells_match(restore.cell, restore.over))) {
+        return true;
+    }
     const changed_from_original = entry.value !== entry.base
         || !optional_runs_equal(entry.valueRuns, entry.baseRuns);
 
@@ -3359,6 +3400,61 @@ export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     }
     if (entry.writeValue === true) return true;
     return changed_from_original;
+}
+
+/** Room `save_restores_exceed_durable_bound` leaves for the empty structural fields the host adds. */
+const DURABLE_SLOT_FIELDS_HEADROOM_BYTES = 1024;
+
+/**
+ * Whether the restores (`CsvDirtyEntry.storedValue`) in a Save's worksheets
+ * take any worksheet's durable copy of the Save past its encoded-byte bound,
+ * where the same Save as typed text fits. The renderer then drops them before
+ * it sends the Save (`EditSessionStore.drop_restores`), so the Save writes the
+ * typed text, as without receipts, rather than failing where that one
+ * succeeds. The durable slot also keeps the worksheet's other pending state:
+ * the host's reserved conflict bytes stand in for it.
+ */
+export function save_restores_exceed_durable_bound(
+    worksheets: readonly {
+        readonly target?: WorksheetTarget;
+        readonly dirtyEdits: Readonly<Record<string, CsvDirtyEntry>>;
+        readonly structuralChanges?: unknown;
+    }[],
+): boolean {
+    // Measured as the host measures the worksheet's pending state, its target
+    // fields included, less room for the structural fields it fills in empty
+    // (`formatTemplates`, `appendedRows`, `tailRemovals`, `conflicts`, about
+    // 100 bytes), so no Save keeps restores the host's bound then refuses.
+    const fits = (
+        worksheet: (typeof worksheets)[number],
+        dirty_edits: Readonly<Record<string, CsvDirtyEntry>>,
+        headroom: number,
+    ): boolean => {
+        try {
+            assert_json_encoded_bound({
+                ...(worksheet.target ?? {}),
+                cells: dirty_edits,
+                ...(worksheet.structuralChanges !== null && typeof worksheet.structuralChanges === 'object'
+                    ? worksheet.structuralChanges
+                    : {}),
+            }, MAX_PENDING_USER_CHANGES_ENCODED_BYTES - headroom);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    let exceeds = false;
+    for (const worksheet of worksheets) {
+        const entries = Object.entries(worksheet.dirtyEdits);
+        if (!entries.some(([, entry]) => entry.storedValue !== undefined)) continue;
+        if (fits(worksheet, worksheet.dirtyEdits, DURABLE_SLOT_FIELDS_HEADROOM_BYTES)) continue;
+        // Too large even as text, by the host's own bound less nothing: left
+        // to fail as it would.
+        const typed = Object.fromEntries(entries.map(([key, entry]) =>
+            [key, entry.storedValue === undefined ? entry : copy_dirty_entry(entry, { storedValue: undefined })]));
+        if (fits(worksheet, typed, 0)) exceeds = true;
+    }
+    return exceeds;
 }
 
 /** The save payload includes ordered writes even when the text is unchanged.
@@ -3914,6 +4010,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'baseKind',
     'fileKindUnknown',
     'valueKind',
+    'storedValue',
     'link',
     'baseLink',
     'observedBase',
@@ -4232,6 +4329,11 @@ export type HostMessage =
         /** The host reached and passed dirty-base validation before this result. */
         basesValidated?: true;
         receipt?: PendingChangesSaveReceipt;
+        /**
+         * How each cell an `.xlsx` Save wrote was stored before and after it
+         * (`stored-cell-receipt.ts`), for Undo across the Save to put back.
+         */
+        storedCells?: readonly WorksheetStoredCellWrites[];
     }
     // `sheetIndex` mirrors the request's: optional, defaulting to the only sheet
     // a single-sheet source has. Every host answer echoes back the sheet it was
@@ -4551,7 +4653,11 @@ export type WebviewMessage =
     }
     | { type: 'releaseEditSession'; editSessionId: string }
     | { type: 'discardEditSession'; editSessionId: string }
-    | { type: 'saveCsv'; operation: CsvSaveOperationRequest }
+    /**
+     * `storedCellKeys`: the written cells the renderer's history refers to,
+     * the only ones the Save's receipt need report (`stored-cell-receipt.ts`).
+     */
+    | { type: 'saveCsv'; operation: CsvSaveOperationRequest; storedCellKeys?: readonly WorksheetStoredCellKeys[] }
     // `sheetIndex`/`sheetName` say which worksheet's slot this complete map is
     // for. A workbook-scoped session (#154) can hold edits on several sheets, so
     // the host can no longer infer the slot from the session — the post has to

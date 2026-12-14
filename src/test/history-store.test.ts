@@ -802,7 +802,10 @@ describe('create_history_store, body starts', () => {
     it('has no barrier a Header Row change installs', () => {
         const store = create_history_store();
         expect(Object.keys(store).filter((name) => name.includes('barrier')))
-            .toEqual(['install_structural_save_barrier', 'install_formula_rewrite_save_barrier']);
+            .toEqual([
+                'install_structural_save_barrier',
+                'install_formula_rewrite_save_barrier',
+            ]);
     });
 
     it('stops Undo and Redo at a save that rewrote formulas, with its own message', () => {
