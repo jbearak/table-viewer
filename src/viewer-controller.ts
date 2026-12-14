@@ -5354,6 +5354,29 @@ export function attach_viewer(
         pending_edit_ack_waiters.clear();
     }
 
+    // A publication replaces only one worksheet. A later sequence on
+    // another sheet cannot make a failed recovery write safe to close.
+    const failed_sheet_posts = new Map<string, number>();
+    let failed_sheet_session: string | undefined;
+    function failed_through(id: string, sequence: number): boolean {
+        if (id !== failed_sheet_session) return false;
+        for (const failed of failed_sheet_posts.values()) if (failed <= sequence) return true;
+        return false;
+    }
+
+    function failed_post(id: string, target: WorksheetTarget, sequence: number): boolean {
+        return failed_sheet_session === id && failed_sheet_posts.get(
+            worksheet_target_key(canonical_worksheet_target(target) ?? target),
+        ) === sequence;
+    }
+
+    function settle_sheet_post(id: string, target: WorksheetTarget, sequence: number): void {
+        if (id !== failed_sheet_session || !failed_sheet_posts.size) return;
+        const key = worksheet_target_key(canonical_worksheet_target(target) ?? target);
+        const failed = failed_sheet_posts.get(key);
+        if (failed !== undefined && failed <= sequence) failed_sheet_posts.delete(key);
+    }
+
     function resolve_pending_edit_ack_waiters(): void {
         for (const waiter of pending_edit_ack_waiters) {
             if (
@@ -5361,7 +5384,8 @@ export function attach_viewer(
                 || highest_acknowledged_edit_sequence < waiter.sequence
             ) continue;
             pending_edit_ack_waiters.delete(waiter);
-            waiter.resolve();
+            if (failed_through(waiter.editSessionId, waiter.sequence)) waiter.reject(refused_publication_error());
+            else waiter.resolve();
         }
     }
 
@@ -5388,7 +5412,8 @@ export function attach_viewer(
         if (
             pending_edit_sequence_session_id === edit_session_id
             && highest_acknowledged_edit_sequence >= sequence
-        ) return Promise.resolve();
+        ) return failed_through(edit_session_id, sequence)
+            ? Promise.reject(refused_publication_error()) : Promise.resolve();
         if (disposed) return Promise.reject(new Error('Viewer controller is disposed.'));
         if (
             refused_edit_publication?.editSessionId === edit_session_id
@@ -5413,6 +5438,13 @@ export function attach_viewer(
             || (receiver_epoch !== undefined
                 && receiver_epoch !== session.current_receiver_epoch)
         ) return Promise.resolve(false);
+        // If the ready-time read failed the session can replay a snapshot
+        // projected for a previous renderer. Keep that draft host-side too.
+        if (message.type === 'workbookSnapshot' && message.snapshot.state.pendingEdits
+            && !renderer_can_edit_draft(message.snapshot.state)) {
+            const { pendingEdits: _pending, ...state } = message.snapshot.state;
+            message = { ...message, snapshot: { ...message.snapshot, state } };
+        }
         const delivered = message.type === 'workbookSnapshot'
             ? note_snapshot_posted(message.snapshot)
             : undefined;
@@ -5922,7 +5954,8 @@ export function attach_viewer(
     /**
      * May this panel be told it still has the edit capability — `csvEditable`?
      *
-     * The owner: yes, unconditionally. Rows deliberately stay put mid-edit, so a
+     * The owner keeps it across sorts if the receiver understands the draft.
+     * Rows deliberately stay put mid-edit, so a
      * sort the user installs in the very panel they are editing must not revoke the
      * capability and eject them from edit mode. This is exactly why the answer
      * cannot be `may_begin_editing()`: an existing session's capability has to
@@ -5937,7 +5970,9 @@ export function attach_viewer(
      */
     function may_retain_capability(): boolean {
         const phase = edit_phase();
-        if (phase.type === 'owned' && phase.token === edit_session_token) return true;
+        if (phase.type === 'owned' && phase.token === edit_session_token) {
+            return renderer_can_edit_draft({ pendingEdits: durable_pending_edits });
+        }
         return !transform_work_in_flight() && phase.type === 'free';
     }
 
@@ -6552,7 +6587,10 @@ export function attach_viewer(
             pending_edit_session_targets.set(edit_session_id, targets);
         }
         targets.set(worksheet_target_key(target), { target, sequence });
-        last_published_sequences.set(append_ledger_key(edit_session_id, target), sequence);
+        // A legacy cells-only post can name just the sheet. Save uses
+        // the canonical identity including its stable ID.
+        const canonical = canonical_worksheet_target(target) ?? target;
+        last_published_sequences.set(append_ledger_key(edit_session_id, canonical), sequence);
     }
 
     /**
@@ -6986,6 +7024,7 @@ export function attach_viewer(
         target: WorksheetTarget,
         sequence: number,
     ): void {
+        settle_sheet_post(edit_session_id, target, sequence);
         const targets = pending_edit_session_targets.get(edit_session_id);
         if (!targets) return;
         const key = worksheet_target_key(target);
@@ -8279,16 +8318,14 @@ export function attach_viewer(
         const rehydratable = !owns_session && allow_claim && editing_supported
             && blocking_rekey_intent(state) === undefined
             && has_rehydratable_pending_edits(state.pendingEdits, sheets);
-        if (rehydratable && layout_peer_blocked && renderer_ready) {
+        if ((owns_session || rehydratable) && layout_peer_blocked && renderer_ready) {
             show_owner_warning('Reload this window to keep editing this file.');
         }
         const represents_session = !predates_completed_clear
             && !edit_cleanup_blocked()
             && editing_supported
-            && (
-                owns_session
-                || (rehydratable && !layout_peer_blocked && try_claim_edit_session(false))
-            );
+            && !layout_peer_blocked
+            && (owns_session || (rehydratable && try_claim_edit_session(false)));
         // A rehydration claim acquires the session with no grant round-trip,
         // so the grant-time ledger seeding never runs for it. Seed here, once,
         // at the moment the claim succeeds — publications of the restored
@@ -8652,6 +8689,7 @@ export function attach_viewer(
             )) return undefined;
             if (validate && !validate()) return undefined;
             snapshot = result.snapshot;
+            observe_durable_state(snapshot);
         }
     }
 
@@ -9099,6 +9137,7 @@ export function attach_viewer(
                 || !is_current()
             ) return { type: 'aborted' };
             snapshot = result.snapshot;
+            observe_durable_state(snapshot);
         }
     }
 
@@ -10435,7 +10474,7 @@ export function attach_viewer(
                                     candidate.observation,
                                     next,
                                 ),
-                                ...(owns_edit_session() && active_edit_session_id
+                                ...(owns_edit_session() && active_edit_session_id && may_retain_capability()
                                     ? { csvEditSessionId: active_edit_session_id }
                                     : {}),
                                 ...(editing_supported && profile.edit_syntax
@@ -10855,7 +10894,7 @@ export function attach_viewer(
                                             source_observation,
                                             source!,
                                         ),
-                                        ...(owns_edit_session() && active_edit_session_id
+                                        ...(owns_edit_session() && active_edit_session_id && may_retain_capability()
                                             ? { csvEditSessionId: active_edit_session_id }
                                             : {}),
                                         ...(editing_supported && profile.edit_syntax
@@ -13833,6 +13872,16 @@ export function attach_viewer(
     let copy_capture: Promise<void> = Promise.resolve();
     let clipboard_versions = new Set<string>();
 
+    async function read_copy_source(): Promise<Uint8Array> {
+        // The watcher may not have adopted a replacement yet. Apply the
+        // same admission check as Open before buffering, then verify the read.
+        const limit = host.config.max_file_size_mib();
+        assert_safe_file_size((await host.fs.stat(uri)).size, limit);
+        const bytes = await host.fs.read_file(uri);
+        assert_safe_file_size(bytes.byteLength, limit);
+        return bytes;
+    }
+
     async function capture_copy(msg: Extract<WebviewMessage, { type: 'captureCellVersions' }>): Promise<void> {
         const { requestId, sheetIndex, sourceGeneration } = msg;
         if (typeof requestId !== 'string' || requestId.length > 128) return;
@@ -13848,7 +13897,7 @@ export function attach_viewer(
             && sheetIndex < (source?.meta().sheets.length ?? 0) && session.acknowledged_current()) {
             const previous = copy_capture;
             const read = copy_read?.digest === digest ? copy_read
-                : copy_read = { digest, raw: Promise.resolve().then(() => host.fs.read_file(uri)), users: 0 };
+                : copy_read = { digest, raw: read_copy_source(), users: 0 };
             read.users++;
             try {
                 const raw = await read.raw;
@@ -14249,14 +14298,15 @@ export function attach_viewer(
             // new recovery draft. Journal the write against the previous
             // generation. The workbook still gets the checked edits.
             let prior_revision: number | undefined;
+            let direct_notice: string | undefined;
             const blocking_intent = await persist_accepted_save(operation).catch((error) => {
                 const reason = direct_save_reason(error);
                 if (!versioned || !reason) throw error;
                 persisted_save_targets.delete(identity);
                 prior_revision = durable_snapshot.revision;
                 const count = identity.worksheets.reduce((total, sheet) => total + Object.keys(sheet.dirtyEdits).length, 0);
-                show_owner_warning(reason + ' Saving ' + count.toLocaleString() + (count === 1 ? ' edit' : ' edits')
-                    + ' directly to the workbook. Until Save finishes, only the previous draft is recoverable.');
+                direct_notice = reason + ' Saving ' + count.toLocaleString() + (count === 1 ? ' edit' : ' edits')
+                    + ' directly to the workbook. Until Save finishes, only the previous draft is recoverable.';
                 return undefined;
             });
             if (blocking_intent !== undefined) {
@@ -14621,6 +14671,7 @@ export function attach_viewer(
                 if (!stored || (stored.state as PerFileState).structuralRekeyIntent?.saveId !== intent.saveId) {
                     throw new Error('The save operation changed before its row and column changes were recorded.');
                 }
+                if (direct_notice) show_owner_warning(direct_notice);
                 stop_lease_renewal = renew_structural_save_lease(intent.saveId);
                 // Every pre-write exit clears the intent in the `finally` below.
                 if (!save_may_continue(operation)) return;
@@ -14968,6 +15019,16 @@ export function attach_viewer(
 
         // Atomically prevent every attachment from claiming or projecting edits
         // until the durable pending-state clear finishes.
+        // A direct Save can be the first durable acknowledgement for
+        // this sheet. Only the accepted worksheets crossed that boundary.
+        if (identity.editSessionId === pending_edit_sequence_session_id) {
+            operation.durableTargets.forEach((target, index) => {
+                const accepted = accepted_sequences[index] ?? 0;
+                settle_sheet_post(identity.editSessionId, target, accepted);
+                highest_acknowledged_edit_sequence = Math.max(highest_acknowledged_edit_sequence, accepted);
+            });
+            resolve_pending_edit_ack_waiters();
+        }
         const succeeded_lifecycle = finish_save_lifecycle(identity, 'succeeded');
         const cleanup_scope: EditCleanupScope = version_write
             ? { type: 'cellSave' }
@@ -15198,7 +15259,21 @@ export function attach_viewer(
     }
 
     let warned_pending_session: string | undefined;
-    function report_pending_failure(id: string, sequence: number, error?: unknown): void {
+    function report_pending_failure(id: string, sequence: number, target: WorksheetTarget, error?: unknown): void {
+        if (id === active_edit_session_id && Number.isSafeInteger(sequence) && Number.isSafeInteger(target?.sheetIndex)) {
+            if (id !== failed_sheet_session) {
+                failed_sheet_posts.clear();
+                failed_sheet_session = id;
+            }
+            const canonical = canonical_worksheet_target(target) ?? target;
+            const key = worksheet_target_key(canonical);
+            failed_sheet_posts.set(key, Math.max(failed_sheet_posts.get(key) ?? 0, sequence));
+            // A malformed wire post can be refused before ordinary admission.
+            // A later Save of this sheet can still settle that sequence.
+            if (sequence > last_published_sequence(id, canonical)) {
+                last_published_sequences.set(append_ledger_key(id, canonical), sequence);
+            }
+        }
         refuse_pending_edit_ack(id, sequence);
         if (disposed || id !== active_edit_session_id || warned_pending_session === id) return;
         warned_pending_session = id;
@@ -15206,11 +15281,11 @@ export function attach_viewer(
             ?? 'The latest edits could not be kept for recovery. Keep this window open and save the file before closing.');
     }
 
-    function pending_write_result(write: Promise<void>, id: string, sequence: number): Promise<void> {
+    function pending_write_result(write: Promise<void>, id: string, sequence: number, target: WorksheetTarget): Promise<void> {
         return write.catch((error) => {
             // Refuse the flush for this generation, but a handled capacity
             // warning must not poison drain after a successful direct Save.
-            report_pending_failure(id, sequence, error);
+            report_pending_failure(id, sequence, target, error);
             if (!direct_save_reason(error)) throw error;
         });
     }
@@ -15271,6 +15346,8 @@ export function attach_viewer(
                 replay_leases.clear();
                 replay_preparation_in_flight = false;
                 pending_edit_sequence_session_id = undefined;
+                failed_sheet_posts.clear();
+                refused_edit_publication = undefined;
                 highest_pending_edit_sequence = 0;
                 highest_acknowledged_edit_sequence = 0;
                 // The inbound ready message guarantees the receiver is installed;
@@ -15497,6 +15574,11 @@ export function attach_viewer(
                         );
                     }
                 } finally {
+                    // The receiver may have different draft capabilities even
+                    // when this panel still owns the same edit session.
+                    if (session.ready_epoch_is_current(begun.receiverEpoch) && owns_edit_session()) {
+                        recapture_edit_capabilities();
+                    }
                     const ready = session.complete_ready(begun.receiverEpoch);
                     needs_initial_source = ready.type === 'needsInitialSource';
                 }
@@ -17473,7 +17555,7 @@ export function attach_viewer(
                 // change how this renderer's publication is read.
                 const publisher_understands_layout = renderer_understands_layout;
                 if (!changes) {
-                    report_pending_failure(msg.editSessionId, msg.sequence);
+                    report_pending_failure(msg.editSessionId, msg.sequence, msg.changes);
                     return;
                 }
                 const message_target: WorksheetTarget = {
@@ -17501,7 +17583,7 @@ export function attach_viewer(
                 }
                 const sequence = msg.sequence;
                 if (sequence <= highest_pending_edit_sequence) {
-                    if (sequence <= highest_acknowledged_edit_sequence) {
+                    if (sequence <= highest_acknowledged_edit_sequence && !failed_post(msg.editSessionId, message_target, sequence)) {
                         await post_to_receiver({
                             type: 'pendingChangesAcknowledged',
                             editSessionId: msg.editSessionId,
@@ -17858,7 +17940,7 @@ export function attach_viewer(
                     }, receiver_epoch);
                     resolve_pending_edit_ack_waiters();
                 }).finally(() => pending_edit_admissions.delete(admission));
-                pending_edit_writes = pending_write_result(write, edit_session_id, sequence);
+                pending_edit_writes = pending_write_result(write, edit_session_id, sequence, posted_target);
                 const append_tail = pending_edit_writes.then(() => {}, () => {});
                 append_admission_tails.set(APPEND_ADMISSION_AUTHORITY_TAIL, append_tail);
                 await pending_edit_writes;
@@ -17896,7 +17978,7 @@ export function attach_viewer(
                     ? msg.sequence
                     : highest_pending_edit_sequence + 1;
                 if (sequence <= highest_pending_edit_sequence) {
-                    if (sequence <= highest_acknowledged_edit_sequence) {
+                    if (sequence <= highest_acknowledged_edit_sequence && !failed_post(msg.editSessionId, message_target, sequence)) {
                         await post_to_receiver({
                             type: 'pendingEditsAcknowledged',
                             editSessionId: msg.editSessionId,
@@ -17916,7 +17998,7 @@ export function attach_viewer(
                 // past the handler — that entry is dropped, the rest survive.
                 const proposed = expand_cell_bases(msg.edits, msg.baseDigest);
                 if (msg.baseDigest !== undefined && proposed === undefined) {
-                    report_pending_failure(msg.editSessionId, msg.sequence);
+                    report_pending_failure(msg.editSessionId, sequence, message_target);
                     return;
                 }
                 const edits: Record<string, CsvDirtyEntry> | null = proposed ? Object.create(null) : null;
@@ -17927,7 +18009,7 @@ export function attach_viewer(
                         else if (msg.baseDigest !== undefined || entry?.baseDigest !== undefined || entry?.storedValue !== undefined) {
                             // An incomplete versioned post must not erase the
                             // last generation this panel promised to recover.
-                            report_pending_failure(edit_session_id, sequence);
+                            report_pending_failure(edit_session_id, sequence, message_target);
                             return;
                         }
                     }
@@ -18190,7 +18272,7 @@ export function attach_viewer(
                 }).finally(() => {
                     pending_edit_admissions.delete(admission);
                 });
-                pending_edit_writes = pending_write_result(write, edit_session_id, sequence);
+                pending_edit_writes = pending_write_result(write, edit_session_id, sequence, posted_target);
                 await pending_edit_writes;
                 return;
             }

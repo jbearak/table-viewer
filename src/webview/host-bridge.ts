@@ -166,6 +166,15 @@ function pending_changes_payload(changes: WorksheetPendingChanges): string {
     });
 }
 
+/** Refresh compares these entries with the in-memory store in canonical field order. */
+function read_structural_payload(payload: string): WorksheetPendingChanges {
+    const { baseDigest, ...changes } = JSON.parse(payload) as WorksheetPendingChanges & { baseDigest?: string };
+    if (baseDigest === undefined) return changes;
+    const cells: Record<string, CsvDirtyEntry> = {};
+    for (const key in changes.cells) cells[key] = copy_dirty_entry(changes.cells[key]!, { baseDigest });
+    return { ...changes, cells };
+}
+
 /**
  * Whether the structural channel must publish. Orphaned templates and a retained
  * basis count so a publication can explicitly clear or acknowledge them. Layout
@@ -573,7 +582,7 @@ export const pending_changes_durability = {
         // `payload` was produced locally from a validated WorksheetPendingChanges
         // value. Parsing that private canonical snapshot gives refresh merging an
         // immutable publication base without retaining mutable caller objects.
-        return JSON.parse(publication.payload) as WorksheetPendingChanges;
+        return read_structural_payload(publication.payload);
     },
     /**
      * Structural publications for the sheet that a newer one superseded
@@ -589,7 +598,7 @@ export const pending_changes_durability = {
         const superseded = pending_edit_channels.get(editSessionId)?.supersededStructuralBySheet.get(
             worksheet_target_key({ sheetIndex, sheetName, worksheetId }),
         );
-        return (superseded ?? []).map((entry) => JSON.parse(entry.payload) as WorksheetPendingChanges);
+        return (superseded ?? []).map((entry) => read_structural_payload(entry.payload));
     },
     /**
      * Whether the session has as many unacknowledged structural publications

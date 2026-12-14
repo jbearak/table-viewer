@@ -1737,6 +1737,8 @@ function measure_pending_cells<T>(
 ): number {
     const measure = json_measurer(MAX_PENDING_CHANGES_ENCODED_BYTES);
     let regular = 2;
+    let shared_digest: string | undefined;
+    let repeated_bytes = 0;
     let page = 0;
     let versioned = 0;
     let count = 0;
@@ -1760,17 +1762,23 @@ function measure_pending_cells<T>(
                 output.pages[output.pages.length - 1]![key] = entry;
             }
         } else {
-            // A revision is extra provenance. A batch costs what it did
-            // before the gesture started pinning its original file basis.
+            // pack_cell_bases writes one digest for a homogeneous map. A
+            // single different or missing basis puts all the earlier ones back.
             const digest = is_plain_record(value) && is_file_digest(value.baseDigest)
-                && typeof value.value === 'string' ? '"baseDigest":'.length + 66 + 1 : 0;
-            regular += cost + (regular > 2 ? 1 : 0) - digest;
-            if (regular > limit) pending_row_error('exceed the encoded-byte safety bound');
+                && typeof value.value === 'string' ? value.baseDigest : undefined;
+            if (regular === 2) shared_digest = digest;
+            else if (digest !== undefined && digest === shared_digest) repeated_bytes += ',"baseDigest":""'.length + digest.length;
+            else {
+                shared_digest = undefined;
+                repeated_bytes = 0;
+            }
+            regular += cost + (regular > 2 ? 1 : 0);
+            if (regular - repeated_bytes > limit) pending_row_error('exceed the encoded-byte safety bound');
             if (output) output.remaining[key] = entry;
         }
     }
-    if (regular > limit) pending_row_error('exceed the encoded-byte safety bound');
-    return regular;
+    if (regular - repeated_bytes > limit) pending_row_error('exceed the encoded-byte safety bound');
+    return regular - repeated_bytes;
 }
 
 export function split_restore_cells<T>(cells: Readonly<Record<string, T>>): CellPages<T> {

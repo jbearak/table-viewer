@@ -380,6 +380,33 @@ describe('host-bridge', () => {
         )).toEqual(cleared);
     });
 
+    it('returns the original bases when a refresh merges packed structural publications', async () => {
+        (globalThis as { __tableViewerHostBridge?: unknown }).__tableViewerHostBridge = { postMessage: vi.fn() };
+        const { pending_changes_durability: drafts } = await import('../webview/host-bridge');
+        const { make_dirty_entry } = await import('../types');
+        const snapshot = (value: string) => {
+            const entry = make_dirty_entry(value, '0', undefined, undefined, undefined, undefined, {
+                baseDigest: 'd'.repeat(64), formattingKnown: true, baseKind: 'n',
+            });
+            return {
+                sheetIndex: 0, sheetName: 'Data', cells: { '0:0': entry, '0:1': entry },
+                formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
+                rowLayout: { runs: [{ kind: 'source' as const, start: 0, count: 2 }],
+                    removedSourceRows: [], discardedPendingRows: [] },
+            };
+        };
+        const before = snapshot('1');
+        const after = snapshot('2');
+        drafts.publish('bases', before, 1);
+        drafts.publish('bases', after, 1);
+        const current = drafts.unacknowledged_structural_payload('bases', 0, 'Data');
+        const [previous] = drafts.superseded_structural_payloads('bases', 0, 'Data');
+        expect(current).toEqual(after);
+        expect(previous).toEqual(before);
+        expect(JSON.stringify(current!.cells)).toBe(JSON.stringify(after.cells));
+        expect(JSON.stringify(previous!.cells)).toBe(JSON.stringify(before.cells));
+    });
+
     it('keeps structural publications superseded before acknowledgement until a later one is acknowledged', async () => {
         const injected = { postMessage: vi.fn() };
         (globalThis as { __tableViewerHostBridge?: unknown })

@@ -1,4 +1,3 @@
-import { uptime } from 'node:os';
 import {
     SQLITE_FILE_STATE_EXHAUSTION_SENTINEL,
     SQLITE_FILE_STATE_MAX_COUNTER,
@@ -506,12 +505,15 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
      */
     #check_legacy_writers(path: string, promote: boolean): void {
         const tx = this.#write_tx();
+        // Once the fence is up no previous build can accept a Save.
+        // A new draft on an idle lease's path belongs to a current writer.
+        if (this.#version_reader_active()) return;
         // An earlier binary that already accepted a Save has no remaining
         // database transaction before replacing the workbook. Its coordinator
         // keeps a lease until it has also cleared the accepted draft. The
         // fence affects the entire database, so let every such Save finish,
         // including on other paths. Crashed processes can leave leases behind.
-        const leases = tx.prepare(`SELECT DISTINCT s.process_id, s.last_activity_at_ms, l.current_entry_path
+        const leases = tx.prepare(`SELECT DISTINCT s.process_id, l.current_entry_path
             FROM entry_leases l JOIN writer_sessions s ON s.writer_session_id = l.writer_session_id
             WHERE l.writer_session_id <> ? AND l.lease_id NOT GLOB ?
             AND (s.last_activity_at_ms >= ? OR EXISTS (
@@ -520,13 +522,8 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         let other = false;
         for (const lease of leases) {
             const pid = integer(tx, lease.process_id, 'lease owner', 1);
-            // A recycled PID cannot own a lease from before boot (or our
-            // process start). An idle peer with no accepted draft must
-            // transact before writing. A paused Save with a durable draft
-            // remains protected however long the write takes.
-            const last = integer(tx, lease.last_activity_at_ms, 'lease activity');
-            const lifetime = pid === process.pid ? process.uptime() : uptime();
-            if (last + 5_000 < this.#now() - lifetime * 1000) continue;
+            // A wall-clock correction can make a live lease predate boot.
+            // With an accepted draft, age alone never rules out a paused Save.
             try {
                 process.kill(pid, 0); // Test existence only. No signal is sent.
             } catch (error) {
@@ -545,12 +542,15 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         if (tx.safe_integer(changed.changes, 'reader fence changes') !== 1) malformed();
     }
 
-    #release_version_reader_if_idle(): void {
-        const tx = this.#write_tx();
-        const active = tx.prepare(`SELECT 1 FROM state_meta WHERE singleton = 1
+    #version_reader_active(): boolean {
+        return !!this.#write_tx().prepare(`SELECT 1 FROM state_meta WHERE singleton = 1
             AND min_reader_protocol = 2 AND max_reader_protocol = 2
             AND min_writer_protocol = 1 AND max_writer_protocol = 1`).get();
-        if (!active) return;
+    }
+
+    #release_version_reader_if_idle(): void {
+        const tx = this.#write_tx();
+        if (!this.#version_reader_active()) return;
         tx.prepare(`UPDATE state_meta SET min_reader_protocol = 1, max_reader_protocol = 1
             WHERE singleton = 1 AND NOT EXISTS (
                 SELECT 1 FROM entries WHERE has_pending_edits = 1

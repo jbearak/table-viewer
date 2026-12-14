@@ -234,6 +234,7 @@ import {
     parse_committed_edit,
     parse_cell_edit,
     type EditSyntax,
+    type ParsedCellEdit,
     type EqualsIntent,
 } from '../cell-edit-model';
 import { cell_date_serial, format_xlsx_edit_preview, type XlsxNumberFormat } from '../spreadsheet-format';
@@ -308,6 +309,7 @@ function live_edit_changed(live: LiveEdit): boolean {
 
 interface PendingColumnTextEdit {
     readonly pendingColumnId: string;
+    readonly parsed?: ParsedCellEdit;
     readonly rowKey: string;
     readonly text: string;
     readonly literal?: true | 'string';
@@ -3627,14 +3629,6 @@ export function GridShell({
                 formula_display(text, undefined, formula_workbook, sheet_index).text,
         }),
         next_value_edit_order: issue_value_edit_order,
-        on_copied_as_values: useCallback((count: number) => {
-            host_bridge.postMessage({
-                type: 'showWarning',
-                message: count === 1
-                    ? '1 cell was pasted as a value. Its original type or formatting could not be copied.'
-                    : count.toLocaleString() + ' cells were pasted as values. Their original types or formatting could not be copied.',
-            });
-        }, []),
         // Until Save settles, neither the old page nor the proposed edit
         // is a new persisted cell. In particular, observing the proposed
         // value in the old page's font creates a fictitious external change.
@@ -8506,7 +8500,7 @@ export function GridShell({
         const gesture_order = issue_value_edit_order();
         const planned: PendingColumnCellEdit[] = [];
         for (const edit of edits) {
-            const parsed = parse_committed_edit(edit.text, edit_syntax, edit.literal, edit.equalsIntent);
+            const parsed = edit.parsed ?? parse_committed_edit(edit.text, edit_syntax, edit.literal, edit.equalsIntent);
             const existing = before.pendingColumns
                 ?.find((column) => column.id === edit.pendingColumnId)?.cells[edit.rowKey];
             const formula_fields = commit_formula_fields(
@@ -10582,6 +10576,24 @@ export function GridShell({
             const literal_paste = (copied_from: EditListItem['copiedFrom']): true | 'string' | undefined => (
                 edit_syntax === 'markdown' ? copied_from?.literal : undefined
             );
+            // Pending rows and columns cannot hold a stored-cell reference.
+            // Keep the captured value instead of its rounded clipboard text.
+            // A number's font must not turn it into a rich string on Save.
+            let value_copies = 0;
+            const pending_copy = (origin: EditListItem['copiedFrom']): ParsedCellEdit | undefined => {
+                if (source !== 'paste' || !origin) return undefined;
+                const copy = origin.version;
+                if (origin.valueOnly || (copy && !copy.typed)) value_copies++;
+                return copy && !copy.typed && !copy.literal ? { text: copy.parsed.text } : copy?.parsed;
+            };
+            const report_value_copies = () => {
+                if (value_copies) host_bridge.postMessage({
+                    type: 'showWarning',
+                    message: value_copies === 1
+                        ? '1 cell was pasted as a value. Its original type or formatting could not be copied.'
+                        : value_copies.toLocaleString() + ' cells were pasted as values. Their original types or formatting could not be copied.',
+                });
+            };
             const column_edits: PendingColumnTextEdit[] = [];
             const rest: EditListItem[] = [];
             for (const item of items) {
@@ -10605,6 +10617,7 @@ export function GridShell({
                     pendingColumnId: target.pendingColumnId,
                     rowKey: target.rowKey,
                     text: item_text(item.value),
+                    parsed: pending_copy(item.copiedFrom),
                     equalsIntent: source === 'edit' ? equals_at(item.location) : undefined,
                     ...(literal_paste(item.copiedFrom) === undefined ? {} : { literal: literal_paste(item.copiedFrom) }),
                 });
@@ -10612,10 +10625,12 @@ export function GridShell({
             // A paste that admitted rows below the sheet records them in the
             // same action, so it takes the combined path below.
             if (column_edits.length > 0 && rest.length === 0 && paste_history_for(source) === null) {
-                return commit_pending_column_cells(
+                if (!commit_pending_column_cells(
                     column_edits,
                     edit_history_label(source, column_edits.length),
-                ) ? true : 'refused';
+                )) return 'refused';
+                report_value_copies();
+                return true;
             }
             items = rest;
 
@@ -10801,6 +10816,7 @@ export function GridShell({
                     const link = move_gesture ? cut_link(movedFromRowIdentity, moved_source) : existing?.link;
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
                     const parsed = origin?.parsed
+                        ?? (move_gesture ? undefined : pending_copy(copiedFrom))
                         ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom),
                             source === 'edit' ? equals_at(location) : undefined);
                     const formula_fields = commit_formula_fields(
@@ -11197,6 +11213,7 @@ export function GridShell({
                     formula_conflict_staging === undefined
                         ? []
                         : [formula_conflict_staging.mutation],
+                    count => { value_copies += count; },
                 )
                 : 'noop' as const;
             const source_committed = source_result === 'committed';
@@ -11282,6 +11299,7 @@ export function GridShell({
                 }
             }
             if (damaged.length > 0) grid_ref.current?.updateCells(damaged);
+            report_value_copies();
             // Claim the batch, so Glide does not also replay it one cell at a
             // time through `onCellEdited`.
             return true;

@@ -160,7 +160,6 @@ export interface UseEditingOptions {
     readonly anchor_formula?: (value: string) => AnchorFormulaResult;
     /** Told why a gesture was refused because a formula could not be anchored. */
     readonly on_formula_refused?: (reason: string) => void;
-    readonly on_copied_as_values?: (count: number) => void;
     /**
      * A persisted formula as the editor shows it: rendered for the current
      * layouts. Retyping that text is a revert; retyping the stored text,
@@ -767,7 +766,6 @@ export function use_editing(
     const xlsx_digest = options?.xlsx_digest;
     const get_cell = options?.get_cell;
     const gestures_admitted = options?.gestures_admitted;
-    const copied_as_values = options?.on_copied_as_values;
     const own_store_ref = useRef<EditSessionStore | null>(null);
     // Only when no store was handed down, matching GridShell's fallback: building
     // one anyway would allocate a map per mount that nothing ever reads.
@@ -932,6 +930,7 @@ export function use_editing(
                 persisted: PersistedCellRead,
             ) => PlannedOverlayWrite | undefined,
             additional_mutations: readonly StagedMutation[] = [],
+            copied_as_values?: (count: number) => void,
         ): EditGestureResult => {
             if (edits.length === 0) return 'noop';
             if (gestures_admitted !== undefined && !gestures_admitted()) return 'refused';
@@ -1087,7 +1086,7 @@ export function use_editing(
             if (fallback_count) copied_as_values?.(fallback_count);
             return 'committed';
         },
-        [active_store, capture, copied_as_values, gestures_admitted, read_persisted_cell, session_id, syntax, xlsx_digest],
+        [active_store, capture, gestures_admitted, read_persisted_cell, session_id, syntax, xlsx_digest],
     );
 
     /**
@@ -1131,6 +1130,7 @@ export function use_editing(
             label = 'Edit cell',
             additional_history_changes: readonly HistoryChange[] = [],
             additional_mutations: readonly StagedMutation[] = [],
+            copied_as_values?: (count: number) => void,
         ): EditGestureResult => {
             const pending_entries = active_store.snapshot();
             let gesture_order = edits.find((edit) => edit.editOrder !== undefined)?.editOrder;
@@ -1239,6 +1239,7 @@ export function use_editing(
                     );
                 },
                 additional_mutations,
+                copied_as_values,
             );
         },
         [

@@ -1,7 +1,7 @@
 // A `.xlsx` file opened through the controller with structural editing on,
 // for the structural save tests: admission, publication, save, and refresh
 // messages, and the file on disk.
-import { vi } from 'vitest';
+import { expect, vi } from 'vitest';
 import type * as vscode from 'vscode';
 import { attach_viewer, profile_for } from '../../viewer-controller';
 import { with_in_memory_authority_transactions } from '../../state-authority';
@@ -83,6 +83,9 @@ export interface OpenXlsx {
         appendBasis?: WorksheetPendingEdits['appendBasis'];
     }>;
     settle(request_id: string, accepted: boolean): Promise<void>;
+    /** Close handshake at this renderer's highest published sequence. */
+    flush(): Promise<void>;
+    receive(message: import('../../types').WebviewMessage): Promise<void>;
     publish_cells(edits: Record<string, CsvDirtyEntry>, baseDigest?: string): Promise<boolean>;
     publish(sheet_index: number, changes: Partial<WorksheetPendingEdits>): Promise<boolean>;
     save(worksheets: readonly {
@@ -215,6 +218,19 @@ export async function open_xlsx(
         },
         async settle(request_id, accepted) {
             await panel.__receive({ type: 'settleRowAdmission', requestId: request_id, editSessionId: session_id()!, accepted });
+            await controller.drain();
+        },
+        async flush() {
+            const start = messages().length;
+            const completion = controller.flush_pending_edits();
+            const request = () => messages().slice(start).find(m => m.type === 'requestPendingEditsFlush');
+            await vi.waitFor(() => expect(request()).toBeDefined());
+            await panel.__receive({ type: 'pendingEditsFlush', requestId: request()!.requestId,
+                editSessionId: session_id(), highestProducedSequence: sequence });
+            return completion;
+        },
+        async receive(message) {
+            await panel.__receive(message);
             await controller.drain();
         },
         async publish_cells(edits, baseDigest) {

@@ -179,16 +179,22 @@ export class XlsxCellVersions {
         this.bytes += record.cost;
     }
 
-    pin(raw: Uint8Array, cell: StoredCell | null): CellVersion {
+    private prepare(raw: Uint8Array, cell: StoredCell | null): { ref: CellVersion; record: VersionRecord } {
         const style = cell === null ? undefined : this.style(raw, cell);
         const record = version_record(cell, style?.dependency ?? '');
         const version = version_id(record);
-        this.add(version, record);
-        return Object.freeze({
+        const ref = Object.freeze({
             version,
             ...cell_version_fields(cell, record.dependency),
             ...(style === undefined || Object.keys(style.format).length === 0 ? {} : { format: style.format }),
         });
+        return { ref, record };
+    }
+
+    pin(raw: Uint8Array, cell: StoredCell | null): CellVersion {
+        const { ref, record } = this.prepare(raw, cell);
+        this.add(ref.version, record);
+        return ref;
     }
 
     static capture_job({ raw, digest, sheet, keys }: CopyCaptureJob): CopyCaptureResult {
@@ -297,15 +303,20 @@ export class XlsxCellVersions {
                 continue;
             }
             try {
-                const a = this.pin(before, write.before);
-                const b = this.pin(after, write.after);
+                const { ref: a, record: previous } = this.prepare(before, write.before);
+                const { ref: b, record: next } = this.prepare(after, write.after);
                 if (a.version === b.version && !Object.hasOwn(worksheet.edits, `${sourceRow}:${sourceColumn}`)) continue;
                 const pair = { sourceRow, sourceColumn, before: a, after: b };
                 const bytes = stored_cell_write_bytes(pair);
-                if (!stored_cell_receipt_fits(budget.count + 1, budget.bytes + bytes)) {
+                const extra = (this.records.has(a.version) ? 0 : previous.cost)
+                    + (a.version === b.version || this.records.has(b.version) ? 0 : next.cost);
+                if (this.bytes + extra > this.capacity
+                    || !stored_cell_receipt_fits(budget.count + 1, budget.bytes + bytes)) {
                     unavailable++;
                     continue;
                 }
+                this.add(a.version, previous);
+                this.add(b.version, next);
                 budget.count++;
                 budget.bytes += bytes;
                 cells.push(pair);

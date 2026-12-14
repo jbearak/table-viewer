@@ -7,7 +7,8 @@ import * as receipt from '../stored-cell-receipt';
 import type { StoredCellWrite } from '../stored-cell';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { xlsx_stored_cells, write_xlsx_workbook_cell_edits } from '../xlsx-package';
-import { make_dirty_entry } from '../types';
+import { make_dirty_entry, type SheetPendingEditCells } from '../types';
+import { pending_cells_ordinary_bytes } from '../pending-changes';
 
 const workbook = (code = '0%') => build_fixture_xlsx({
     numberFormats: [code],
@@ -37,6 +38,23 @@ describe('host-owned XLSX cell versions', () => {
         expect(pack_cell_bases(mixed)).toEqual({ cells: mixed });
         expect(expand_cell_bases(mixed, a.baseDigest)).toBeUndefined();
         expect(expand_cell_bases({}, 'invalid')).toBeUndefined();
+    });
+
+    it('charges exactly the stored revision bytes for shared and mixed bases', () => {
+        const a = { base: '1', value: '2', baseDigest: 'a'.repeat(64) };
+        const b = { ...a, baseDigest: 'b'.repeat(64) };
+        const cases: SheetPendingEditCells[] = [
+            { '0:0': a },
+            { '0:0': a, '0:1': a, '0:2': a },
+            { '0:0': a, '0:1': a, '0:2': b },
+            { '0:0': a, '0:1': { base: '', value: '3' } },
+            { '0:0': '3', '0:1': a },
+        ];
+        for (const cells of cases) {
+            const size = Buffer.byteLength(JSON.stringify(pack_cell_bases(cells))) - '{"cells":}'.length;
+            expect(pending_cells_ordinary_bytes(cells, size)).toBe(size);
+            expect(() => pending_cells_ordinary_bytes(cells, size - 1)).toThrow(/encoded-byte/);
+        }
     });
 
     it('commits the verified file cell, including the difference between absent and a styled blank', () => {
@@ -127,6 +145,25 @@ describe('host-owned XLSX cell versions', () => {
         versions.retain(new Set([keep.version]));
         expect(versions.get(keep)).toEqual({ v: '0' });
         expect(versions.capture(raw, 0, ['0:1']).size).toBe(1);
+    });
+
+    it('charges only complete pairs that are actually returned to history', () => {
+        const raw = workbook();
+        const sheet = {
+            sheetIndex: 0, edits: { '0:0': '1', '0:1': '2' },
+            dirtyEdits: { '0:0': make_dirty_entry('1', '0'), '0:1': make_dirty_entry('2', '3') },
+        };
+        const versions = new XlsxCellVersions(750);
+        const small = { sourceRow: 0, sourceColumn: 1, before: { v: '3' }, after: { v: '2' } };
+        const large = { ...small, sourceColumn: 0, before: { v: '0'.repeat(100) }, after: { v: '1'.repeat(100) } };
+        const run = (writes: StoredCellWrite[], count = 0) => versions.changes(
+            raw, raw, sheet, sheet, writes.length, writes, { count, bytes: 0 },
+        );
+        expect(run([small], receipt.MAX_STORED_CELL_RECEIPT_CELLS).unavailable).toBe(1);
+        expect(versions.size).toBe(0);
+        expect(run([large, small]).writes?.cells.map(cell => cell.sourceColumn)).toEqual([1]);
+        expect(versions.size).toBe(2);
+        expect(run([small]).unavailable).toBe(0);
     });
 
     it('rejects a draft with a missing, unrelated or changed backing record', () => {

@@ -122,8 +122,8 @@ describe('SQLite file-state persistence', () => {
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
         const direct = new DatabaseSync(database.databasePath);
         const file = '/busy.xlsx';
-        const uptime = vi.spyOn(process, 'uptime').mockReturnValue(3600);
-        const activity = Date.now() - (idle ? 11 * 60_000 : 0);
+        // A wall-clock jump can make a live writer's accepted draft look older than boot.
+        const activity = idle ? 1 : Date.now();
         const accepted = { pendingEdits: [{ sheetName: 'Data', cells: { '0:0': { value: '7', base: '0' } } }] };
         const newer = { pendingEdits: [{ sheetName: 'Data', cells: {
             '0:0': { value: '8', base: '0', baseDigest: 'a'.repeat(64) },
@@ -159,7 +159,6 @@ describe('SQLite file-state persistence', () => {
             expect((await opened.store.compare_and_set(file, revision, newer)).type).toBe('committed');
             expect((await opened.store.read(file)).state).toEqual(newer);
         } finally {
-            uptime.mockRestore();
             direct.close();
             await opened.close();
         }
