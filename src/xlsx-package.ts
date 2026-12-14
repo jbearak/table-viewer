@@ -3330,27 +3330,45 @@ export interface CellsWrittenAsValues {
 /**
  * The longest stored `<v>` a move past the carry budget still writes as its
  * value. Excel, openpyxl and XlsxWriter write a number in at most 24
- * characters, a boolean as 0 or 1, an error as one of Excel's error literals
- * (`#GETTING_DATA` is the longest) and a date as an ISO 8601 timestamp, so only
- * a `<v>` no writer makes is longer.
+ * characters, a boolean as 0 or 1 and an error as one of Excel's error
+ * literals (`#GETTING_DATA` is the longest), so only a `<v>` no writer makes
+ * is longer. A boolean's or error's padding does not count.
  */
 const MAX_VALUE_ONLY_CARRY_LENGTH = 64;
 
 /**
+ * The same for a date (`t="d"`), an ISO 8601 timestamp, which may carry any
+ * number of fractional digits.
+ */
+const MAX_DATE_VALUE_ONLY_CARRY_LENGTH = 256;
+
+/** `value` without leading or trailing XML whitespace. */
+function trim_xml_space(value: string): string {
+    const space = (index: number): boolean => ' \t\r\n'.includes(value[index]);
+    let start = 0;
+    let end = value.length;
+    while (start < end && space(start)) start += 1;
+    while (end > start && space(end - 1)) end -= 1;
+    return value.slice(start, end);
+}
+
+/**
  * A stored number, boolean, error or date as its value alone: its `t` and
- * `<v>`, without the picture or metadata the cell may hold. A number's `<v>`
- * past {@link MAX_VALUE_ONLY_CARRY_LENGTH} is written in its shortest form,
- * the same double. Undefined for any other kind, or another kind's `<v>` past
- * that length, which no valid value is.
+ * `<v>`, without the picture or metadata the cell may hold. A boolean or
+ * error is written without padding, and a number's `<v>` past
+ * {@link MAX_VALUE_ONLY_CARRY_LENGTH} in its shortest form, the same double.
+ * Undefined for any other kind, an empty value, or a boolean, error or date
+ * past its length, which no valid value is.
  */
 function stored_value_only(
     source: WorksheetCellValueSource,
 ): Pick<XlsxCarriedCellContent, 'attributes' | 'inner'> | undefined {
-    let value = source.value_text;
     const kind = source.type ?? 'n';
-    if (value === null) return undefined;
+    if (source.value_text === null) return undefined;
     if (kind !== 'n' && kind !== 'b' && kind !== 'e' && kind !== 'd') return undefined;
-    if (value.length > MAX_VALUE_ONLY_CARRY_LENGTH) {
+    let value = kind === 'b' || kind === 'e' ? trim_xml_space(source.value_text) : source.value_text;
+    if (value === '') return undefined;
+    if (value.length > (kind === 'd' ? MAX_DATE_VALUE_ONLY_CARRY_LENGTH : MAX_VALUE_ONLY_CARRY_LENGTH)) {
         // Only digits, a point, signs and an exponent: `Number` alone also
         // reads hex, binary and octal.
         const number = kind === 'n' && !/[^0-9eE.+\-\s]/.test(value) && /\d/.test(value) ? Number(value) : NaN;

@@ -160,36 +160,53 @@ describe('cut Save carries each stored cell once', () => {
         expect(rows.slice(1).map((row) => row[1]?.raw)).toEqual(Array(repeats).fill('x'));
     }, 60_000);
 
-    // A2 is cut to B2, and a styled blank A3 to C2 with A2 named as its
-    // content: a second carry of A2. A1's second carry fills the budget to one
-    // byte short, so C2 is past it and written as its value, which must stay
+    // Styled blanks A3 and A4 are cut to B2 and C2, each naming A2 as its
+    // content: two carries of A2. A1's second carry fills the budget to one
+    // byte short, so C2 is past it and written as A2's value, which must stay
     // the kind it was, with the style its cut moved. B2 is the carry, for
     // comparison.
+    // Each cell's attributes past `s`, then `>` and its inner XML (`stored` as
+    // A2 holds it, `written` as C2 must).
+    const padded = (value: string): string => `${value}${' '.repeat(70)}`;
+    const long_date = `2023-01-01T00:00:00.${'0'.repeat(60)}Z`;
     it.each([
-        ['a number', '<v>0.3333333333333333</v>', 3, '0.3333333333333333', false, '<v>0.3333333333333333</v>'],
-        ['a boolean', '<v>1</v>', 1, 'true', false, ' t="b"><v>1</v>'],
-        ['an error', '<v>#DIV/0!</v>', 2, '#DIV/0!', false, ' t="e"><v>#DIV/0!</v>'],
-        ['a date serial', '<v>44927</v>', 4, '2023-01-01T00:00:00.000Z', false, '<v>44927</v>'],
-        ['the text 1e3', '<is><t>1e3</t></is>', 1, '1e3', true, ' t="inlineStr"><is><t xml:space="preserve">1e3</t></is>'],
-        ['the text 007', '<is><t>007</t></is>', 3, '007', true, ' t="inlineStr"><is><t xml:space="preserve">007</t></is>'],
-        ['the text 2023-01-01 in a date style', '<is><t>2023-01-01</t></is>', 4, '2023-01-01', true,
+        ['a number', '><v>0.3333333333333333</v>', 3, '0.3333333333333333', false, '><v>0.3333333333333333</v>'],
+        ['a boolean', ' t="b"><v>1</v>', 1, 'true', false, ' t="b"><v>1</v>'],
+        ['an error', ' t="e"><v>#DIV/0!</v>', 2, '#DIV/0!', false, ' t="e"><v>#DIV/0!</v>'],
+        ['a date serial', '><v>44927</v>', 4, '2023-01-01T00:00:00.000Z', false, '><v>44927</v>'],
+        ['an ISO date', ` t="d"><v>2023-01-01T00:00:00Z</v>`, 4, '2023-01-01T00:00:00.000Z', false,
+            ` t="d"><v>2023-01-01T00:00:00Z</v>`],
+        ['the text 1e3', ' t="inlineStr"><is><t>1e3</t></is>', 1, '1e3', true,
+            ' t="inlineStr"><is><t xml:space="preserve">1e3</t></is>'],
+        ['the text 007', ' t="inlineStr"><is><t>007</t></is>', 3, '007', true,
+            ' t="inlineStr"><is><t xml:space="preserve">007</t></is>'],
+        ['the text 2023-01-01 in a date style', ' t="inlineStr"><is><t>2023-01-01</t></is>', 4, '2023-01-01', true,
             ' t="inlineStr"><is><t xml:space="preserve">2023-01-01</t></is>'],
         // The grid keeps a cut `=1+1` string text with one plain run.
-        ['the text =1+1', '<is><t>=1+1</t></is>', 3, '=1+1', true, ' t="inlineStr"><is><t xml:space="preserve">=1+1</t></is>'],
-        // Past MAX_VALUE_ONLY_CARRY_LENGTH: written from the grid's text of
-        // the number, which is still that number.
-        ['a number longer than any writer makes', `<v>0.${'3'.repeat(70)}</v>`, 3, '0.3333333333333333', false,
-            '<v>0.3333333333333333</v>'],
+        ['the text =1+1', ' t="inlineStr"><is><t>=1+1</t></is>', 3, '=1+1', true,
+            ' t="inlineStr"><is><t xml:space="preserve">=1+1</t></is>'],
+        // Past MAX_VALUE_ONLY_CARRY_LENGTH: the stored number in its shortest
+        // form, the same double.
+        ['a number longer than any writer makes', `><v>0.${'3'.repeat(70)}</v>`, 3, '0.3333333333333333', false,
+            '><v>0.3333333333333333</v>'],
+        // Padding is not part of a boolean or an error, so it does not count
+        // toward the length, and is not written.
+        ['a boolean padded past the length', ` t="b"><v>${padded('1')}</v>`, 1, 'true', false, ' t="b"><v>1</v>'],
+        ['an error padded past the length', ` t="e"><v>${padded('#DIV/0!')}</v>`, 2, padded('#DIV/0!'), false,
+            ' t="e"><v>#DIV/0!</v>'],
+        // A date has a longer length of its own.
+        ['an ISO date longer than any writer makes', ` t="d"><v>${long_date}</v>`, 4, '2023-01-01T00:00:00.000Z', false,
+            ` t="d"><v>${long_date}</v>`],
     ] as const)('writes a move of %s past the budget as that value, of its kind, with the moved style', async (
         _name, stored, style, shown, string, written,
     ) => {
-        const type = (stored.startsWith('<is>') ? ' t="inlineStr"' : '')
-            + (shown === 'true' ? ' t="b"' : shown === '#DIV/0!' ? ' t="e"' : '');
+        const cell = (ref: string, xml: string): string => `<c r="${ref}" s="${style}"${xml}</c>`;
         const sheet = (size: number): Uint8Array => build_fixture_xlsx({
             numberFormats: ['yyyy-mm-dd'],
             sheets: [{ name: 'Data', body: `<sheetData><row r="1">${phonetic_cell('A1', size)}</row>`
-                + `<row r="2"><c r="A2" s="${style}"${type}>${stored}</c><c r="D2"><v>0</v></c></row>`
-                + `<row r="3"><c r="A3" s="${style}"/><c r="D3"><v>0</v></c></row></sheetData>` }],
+                + `<row r="2">${cell('A2', stored)}<c r="D2"><v>0</v></c></row>`
+                + `<row r="3"><c r="A3" s="${style}"/><c r="D3"><v>0</v></c></row>`
+                + `<row r="4"><c r="A4" s="${style}"/><c r="D4"><v>0</v></c></row></sheetData>` }],
         });
         const size = MAX_REPEATED_CARRY_BYTES - 1 - per_carry(sheet(0));
         const bytes = sheet(size);
@@ -201,9 +218,8 @@ describe('cut Save carries each stored cell once', () => {
             '0:0': { value: '', base: 'x' },
             '2:1': { value: 'x', base: '', movedFrom: { row: 0, col: 0, order: 0, content: { row: 0, col: 0 } } },
             '2:2': { value: 'x', base: '', movedFrom: { row: 0, col: 0, order: 1, content: { row: 0, col: 0 } } },
-            '1:0': { value: '', base: shown },
         };
-        for (const [col, from] of [[1, 1], [2, 2]] as const) {
+        for (const [col, from] of [[1, 2], [2, 3]] as const) {
             cells[`1:${col}`] = {
                 value: shown,
                 base: '',
@@ -221,8 +237,8 @@ describe('cut Save carries each stored cell once', () => {
         const xml = part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')!;
         const carried = /<c r="B2"( [^>]*)?>[\s\S]*?<\/c>/.exec(xml)?.[0];
         const value = /<c r="C2"( [^>]*)?>[\s\S]*?<\/c>/.exec(xml)?.[0];
-        expect(carried).toBe(`<c r="B2" s="${style}"${type}>${stored}</c>`);
-        expect(value).toBe(`<c r="C2" s="${style}"${written.startsWith('<') ? '>' : ''}${written}</c>`);
+        expect(carried).toBe(cell('B2', stored));
+        expect(value).toBe(cell('C2', written));
         // A1's repeat to C3 fits, one byte short; A2's to C2 does not.
         expect(warnings).toHaveBeenCalledWith(expect.stringContaining('1 moved cell was saved as its value'));
     }, 60_000);
