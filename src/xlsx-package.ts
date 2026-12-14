@@ -2042,7 +2042,10 @@ function default_cell_styles(
     return styles;
 }
 
-function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]): Map<string, number> {
+function moved_cell_styles(
+    content: Uint8Array,
+    edits: readonly XlsxCellEdit[],
+): { styles: Map<string, number>; emptied: { row: number; col: number }[] } {
     type Step = { readonly row: number; readonly col: number; readonly order: number };
     const by_cell = new Map(edits.map((edit) => [`${edit.row}:${edit.col}`, edit]));
     // The cuts that filled a cell, newest last: each takes its source's formatting.
@@ -2111,7 +2114,18 @@ function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]):
             styles.set(key, source !== undefined ? source.style ?? 0 : defaults?.get(origin) ?? 0);
         }
     }
-    return styles;
+    // A cut source with no `<c>` and no edit of its own (nothing filled it
+    // since) still shows its row's or column's style: it needs a cell of its
+    // own in the default style, as Excel's Cut leaves it.
+    const bare = [...left.keys()].filter((key) => !by_cell.has(key)).map((key) => {
+        const [row, col] = key.split(':').map(Number) as [number, number];
+        return { row, col };
+    });
+    const stored_bare = bare.length === 0 ? new Map() : worksheet_cell_value_sources(worksheet_scan_input(content), bare);
+    const unstored = bare.filter(({ row, col }) => !stored_bare.has(`${row}:${col}`));
+    const shown = unstored.length === 0 ? new Map<string, number>() : default_cell_styles(content, unstored);
+    const emptied = unstored.filter(({ row, col }) => (shown.get(`${row}:${col}`) ?? 0) !== 0);
+    return { styles, emptied };
 }
 
 /**
@@ -2582,16 +2596,19 @@ export function write_xlsx_workbook_cell_edits(
         active = active.map((sheet) => {
             if (!moves_by_sheet.has(sheet.sheetIndex)
                 || !sheet.edits.some((edit) => edit.movedFrom?.format === true)) return sheet;
-            const styles = moved_cell_styles(
+            const { styles, emptied } = moved_cell_styles(
                 read_worksheet_bytes(sheet.sheetIndex, 'Could not read a worksheet to move a cell\'s style'),
                 sheet.edits,
             );
-            return styles.size === 0 ? sheet : {
+            return styles.size === 0 && emptied.length === 0 ? sheet : {
                 ...sheet,
-                edits: sheet.edits.map((edit) => {
-                    const style = styles.get(`${edit.row}:${edit.col}`);
-                    return style === undefined ? edit : { ...edit, moved_style: style };
-                }),
+                edits: [
+                    ...sheet.edits.map((edit) => {
+                        const style = styles.get(`${edit.row}:${edit.col}`);
+                        return style === undefined ? edit : { ...edit, moved_style: style };
+                    }),
+                    ...emptied.map(({ row, col }) => ({ row, col, value: '', moved_style: 0 })),
+                ],
             };
         });
         // Excel moves a note with its cell. Structural edits are refused on
