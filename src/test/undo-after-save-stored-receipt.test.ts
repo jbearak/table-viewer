@@ -819,3 +819,60 @@ it('retargets a restored formula through a row insertion in the same Save', asyn
         simulate_process_restart_for_tests();
     }
 });
+
+describe('Undo after Save writes a restored formula as this Save rewrites it', () => {
+    let viewer: OpenXlsx | undefined;
+    afterEach(() => {
+        viewer?.dispose();
+        viewer = undefined;
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    it('retargets a restored formula to a cell a cut in the same Save moves', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><f>A2</f><v>1</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        expect(undone[cell.key]?.storedValue?.cell.f).toBe('A2');
+        undone['1:0'] = make_dirty_entry('', '1', undefined, undefined, undefined, undefined, { valueEditOrder: 1 });
+        undone['1:1'] = make_dirty_entry('1', '', undefined, undefined, undefined, undefined, {
+            valueEditOrder: 1, movedFrom: { row: 1, col: 0, order: 1, content: { row: 1, col: 0 } },
+        });
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'B2')).toBe('<c r="B2"><v>1</v></c>');
+        expect(saved_cell(viewer.file.bytes, 'A1')).toContain('<f>B2</f>');
+    });
+
+    it('renames a restored formula\'s structured reference with a column the same Save renames', async () => {
+        const inline = (ref: string, text: string) => `<c r="${ref}" t="inlineStr"><is><t>${text}</t></is></c>`;
+        viewer = await open_xlsx(build_fixture_xlsx({
+            sheets: [{
+                name: 'Data',
+                body: `<sheetData><row r="1">${inline('A1', 'Old')}${inline('B1', 'Other')}</row>`
+                    + `<row r="2"><c r="A2"><v>1</v></c>${inline('B2', 'abc')}</row></sheetData>`,
+            }],
+        }), { state: { excelFirstRowHeaders: { Data: 'on' } } });
+        const restore = make_dirty_entry('=[@Old]', 'abc', undefined, undefined, undefined, undefined, {
+            formattingKnown: true,
+            storedValue: {
+                value: '=[@Old]',
+                cell: { f: '[@Old]', v: '1' },
+                over: { t: 'inlineStr', is: [{ n: 't', c: ['abc'] }] },
+            },
+        });
+        const rename = make_dirty_entry('New', 'Old', undefined, undefined, undefined, undefined, { formattingKnown: true });
+        expect(await viewer.save([{ sheetIndex: 0, cells: { '0:0': rename, '1:1': restore } }])).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'B2')).toContain('<f>[@New]</f>');
+    });
+
+    it('writes a Header Row formula a restore puts back as its text, as typed', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><f>A2</f><v>1</v></c>', header: true });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).not.toContain('<f>');
+    });
+});

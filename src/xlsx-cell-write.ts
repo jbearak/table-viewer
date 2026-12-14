@@ -363,7 +363,9 @@ function build_cell_xml(
     const ref = `${col_index_to_letter(col)}${row + 1}`;
     const q = (name: string): string => `${namespace_prefix}${name}`;
     const style_attr = xf_index !== null && xf_index !== 0 ? ` s="${xf_index}"` : '';
-    if (edit.stored !== undefined) {
+    // A restored formula a cut or a column rename in this save retargeted
+    // (`edit.value`) is written as retargeted, as typed, not as recorded.
+    if (edit.stored !== undefined && (edit.stored.f === undefined || `=${edit.stored.f}` === value)) {
         let stored = edit.stored;
         if (stored.f !== undefined) {
             const formula = `=${stored.f}`;

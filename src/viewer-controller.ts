@@ -1807,10 +1807,14 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             // Header Row name too, though the rename checks read its committed
             // name. A layout change that moves the cell moves the stored cell
             // with it, and a formula it retargets is written as retargeted,
-            // without the result recorded for the old references.
-            const stored = moved_from === undefined && (header_edit || written === value)
+            // without the result recorded for the old references (as is one a
+            // cut or rename retargets: see the writer).
+            const restored = moved_from === undefined && (header_edit || written === value)
                 ? restored_stored_cell(dirty_edits?.[key], value)
                 : undefined;
+            // A Header Row name is written as text (`force_text`), which no
+            // layout change or cut retargets: never as a formula.
+            const stored = header_edit && restored?.f !== undefined ? undefined : restored;
             cell_edits.push({
                 ...prospective_cell(row, col),
                 value: stored === undefined ? written : value,
