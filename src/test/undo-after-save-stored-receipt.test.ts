@@ -556,4 +556,31 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(await cell.save({ [cell.key]: again })).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1"><v>9007199254740993</v></c>');
     }, 60_000);
+    it('reports a conflict, not a failed write, when another program compacted the styles a restore names', async () => {
+        const cell = await open_cell({ stored: '<c r="A1" s="4"><v>45078.5</v></c>', numberFormats: ['yyyy-mm-dd hh:mm'] });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const styles = part_text(cell.viewer.file.bytes, 'xl/styles.xml')!;
+        const compact = styles.replace(/<cellXfs[^>]*>[\s\S]*?<\/cellXfs>/, '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>');
+        const sheet = part_text(cell.viewer.file.bytes, SHEET_PATH)!;
+        const saved = saved_cell(cell.viewer.file.bytes, 'A1')!;
+        // The same text, now unstyled, as a program that rewrites the workbook leaves it.
+        const rewritten = '<c r="A1" t="inlineStr"><is><t>abc</t></is></c>';
+        await cell.viewer.change(with_parts(cell.viewer.file.bytes, { 'xl/styles.xml': compact, [SHEET_PATH]: sheet.replace(saved, rewritten) }));
+        const writes = cell.viewer.file.writes.length;
+        const result = await cell.save(cell.replay('undo'));
+        expect(result).toMatchObject({ success: false, rejection: { reason: 'baseMismatch', keys: [cell.key] } });
+        expect(cell.viewer.file.writes.length).toBe(writes);
+    }, 60_000);
+
+    it('writes the text of an acknowledged restore whose style the workbook no longer has', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>7</v></c>' });
+        viewer = cell.viewer;
+        const restore = make_dirty_entry('x', cell.shown.text, undefined, undefined, undefined, undefined, {
+            formattingKnown: true,
+            storedValue: { value: 'x', cell: { t: 'inlineStr', s: 400, is: [{ n: 't', c: ['x'] }] } },
+        });
+        expect(await cell.save({ [cell.key]: restore })).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">x</t></is></c>');
+    }, 60_000);
 });

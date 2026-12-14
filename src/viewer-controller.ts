@@ -74,6 +74,7 @@ import {
     xlsx_append_style_dependency_fingerprint,
     xlsx_stored_cell_kinds,
     xlsx_stored_cells,
+    xlsx_restores_with_missing_references,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
@@ -1273,6 +1274,38 @@ function restore_reads_as_typed(stored: StoredCell, value: string): boolean {
 }
 
 /** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
+/**
+ * The restores (`CsvDirtyEntry.storedValue`) in `worksheets`, still expecting
+ * the cell a Save left, whose stored cell names a style or metadata record
+ * `raw` lacks, as `sheetIndex:row:col`.
+ */
+function restores_with_missing_references(
+    worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
+    raw: Uint8Array,
+): Set<string> {
+    const keys: string[] = [];
+    const cells: StoredCell[] = [];
+    for (const worksheet of worksheets) {
+        for (const [key, entry] of Object.entries(worksheet.dirtyEdits)) {
+            // Once the person acknowledged a conflict on it, a restore no
+            // longer expects a cell; the writer then writes its text.
+            if (restore_guard(entry) === undefined) continue;
+            const cell = restored_stored_cell(entry, entry.value)!;
+            keys.push(`${worksheet.sheetIndex}:${key}`);
+            cells.push(cell);
+        }
+    }
+    const missing = new Set<string>();
+    if (cells.length === 0) return missing;
+    try {
+        for (const index of xlsx_restores_with_missing_references(raw, cells)) missing.add(keys[index]!);
+    } catch (error) {
+        log_sanitized_failure('Could not read the styles a restore names', error);
+        for (const key of keys) missing.add(key);
+    }
+    return missing;
+}
+
 /** A stored cell's {@link StoredCellKind}, as `xlsx_stored_cell_kinds` reads it. */
 function stored_cell_kind_of(cell: StoredCell): StoredCellKind {
     if (cell.f !== undefined) return 'f';
@@ -8329,6 +8362,8 @@ export function attach_viewer(
         raw: Uint8Array,
         src: DataSource,
         plan: SavePlan,
+        /** Restores refused whatever the cell stores, by worksheet and key. */
+        refused?: (sheet_index: number, key: string) => boolean,
     ): CsvSaveRejection | undefined {
         for (const [index, worksheet] of worksheets.entries()) {
             const guarded: Record<string, CsvDirtyEntry> = {};
@@ -8379,6 +8414,7 @@ export function attach_viewer(
                 },
                 (source_row, col) => {
                     const key = `${source_row}:${col}`;
+                    if (refused?.(worksheet.sheetIndex, key) === true) return true;
                     const guard = restore_guard(guarded[key]!);
                     const cell = cells.get(key);
                     return guard !== undefined && (cell === undefined || cell === null
@@ -14114,6 +14150,24 @@ export function attach_viewer(
             if (kind_rejection !== undefined) {
                 finish_save_failure(operation, undefined, undefined, kind_rejection);
                 return;
+            }
+            // A restore naming a style or metadata record these bytes lack
+            // (another program compacted them) can't be written as recorded:
+            // a conflict the person sees, never a failed write.
+            const unreferenced = restores_with_missing_references(identity.worksheets, current_raw);
+            if (unreferenced.size > 0) {
+                const refusal = restore_rejection(
+                    identity.worksheets,
+                    (sheet_index, keys) => xlsx_stored_cells(current_raw, sheet_index, keys),
+                    current_raw,
+                    src,
+                    plan,
+                    (sheet_index, key) => unreferenced.has(`${sheet_index}:${key}`),
+                );
+                if (refusal !== undefined) {
+                    finish_save_failure(operation, undefined, undefined, refusal);
+                    return;
+                }
             }
 
             // `current_raw` is now known to be the bytes this session parsed, so

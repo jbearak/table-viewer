@@ -3499,6 +3499,61 @@ function report_stored_cells(
  * receipt read there; otherwise as the same content inline, which keeps its
  * text and runs without touching the table.
  */
+/**
+ * Whether a restored cell's style (`s`, an index into `cellXfs`) and cell or
+ * value metadata (`cm`, `vm`, 1-based records of `xl/metadata.xml`) exist in
+ * the package. Another program that compacts the styles can leave a recorded
+ * index pointing past them.
+ */
+function restored_cell_reference_check(zip: ZipPackage): (stored: StoredCell) => boolean {
+    let style_count: number | undefined;
+    let metadata: { cell: number; value: number } | undefined;
+    return (stored) => {
+        if (stored.s !== undefined && stored.s !== 0) {
+            if (style_count === undefined) {
+                const styles = read_part_text(zip, '/xl/styles.xml');
+                style_count = Math.max(styles === null ? 1 : parse_styles(styles).xfs.length, 1);
+            }
+            if (stored.s >= style_count) return false;
+        }
+        if (stored.cm !== undefined || stored.vm !== undefined) {
+            if (metadata === undefined) {
+                const text = read_part_text(zip, '/xl/metadata.xml') ?? '';
+                const records = (section: string): number => {
+                    const body = new RegExp(`<(?:[\\w.-]+:)?${section}\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?${section}>`).exec(text);
+                    return body?.[1]?.match(/<(?:[\w.-]+:)?bk\b/g)?.length ?? 0;
+                };
+                metadata = { cell: records('cellMetadata'), value: records('valueMetadata') };
+            }
+            const within = (index: string | undefined, count: number) =>
+                index === undefined || (Number(index) >= 1 && Number(index) <= count);
+            if (!within(stored.cm, metadata.cell) || !within(stored.vm, metadata.value)) return false;
+        }
+        return true;
+    };
+}
+
+/**
+ * Which of `cells` name a style or metadata record the package `raw` lacks,
+ * by index. Reads only the styles and metadata parts, and only when a cell
+ * names one.
+ */
+export function xlsx_restores_with_missing_references(raw: Uint8Array, cells: readonly StoredCell[]): Set<number> {
+    const missing = new Set<number>();
+    if (!cells.some((cell) => (cell.s !== undefined && cell.s !== 0) || cell.cm !== undefined || cell.vm !== undefined)) {
+        return missing;
+    }
+    let zip: ZipPackage;
+    try {
+        zip = ZipPackage.open(raw);
+    } catch {
+        throw new Error('Not a valid .xlsx file');
+    }
+    const has_reference = restored_cell_reference_check(zip);
+    cells.forEach((cell, index) => { if (!has_reference(cell)) missing.add(index); });
+    return missing;
+}
+
 function restored_cells_for_package(
     zip: ZipPackage,
     worksheets: readonly XlsxWorksheetCellEdits[],
@@ -3509,26 +3564,16 @@ function restored_cells_for_package(
     for (const stored of restored) {
         if (own_stored_cell(stored) === undefined) throw new Error('A restored cell is not a stored cell this version can write.');
     }
-    if (restored.some((stored) => stored.s !== undefined && stored.s !== 0)) {
-        const styles = read_part_text(zip, '/xl/styles.xml');
-        const count = styles === null ? 1 : parse_styles(styles).xfs.length;
-        if (restored.some((stored) => (stored.s ?? 0) >= Math.max(count, 1))) {
-            throw new Error('A restored cell names a cell style the workbook does not have.');
-        }
-    }
-    if (restored.some((stored) => stored.cm !== undefined || stored.vm !== undefined)) {
-        // Cell and value metadata indices name records of `xl/metadata.xml`.
-        const metadata = read_part_text(zip, '/xl/metadata.xml') ?? '';
-        const records = (section: string): number => {
-            const body = new RegExp(`<(?:[\\w.-]+:)?${section}\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?${section}>`).exec(metadata);
-            return body?.[1]?.match(/<(?:[\w.-]+:)?bk\b/g)?.length ?? 0;
-        };
-        const cell_records = records('cellMetadata');
-        const value_records = records('valueMetadata');
-        if (restored.some((stored) => (stored.cm !== undefined && Number(stored.cm) > cell_records)
-            || (stored.vm !== undefined && Number(stored.vm) > value_records))) {
-            throw new Error('A restored cell names cell metadata the workbook does not have.');
-        }
+    // A Save refuses an unacknowledged restore that names a style or metadata
+    // record the package lacks (`xlsx_restores_with_missing_references`). One
+    // the person saved anyway, after that conflict, writes its text.
+    const has_reference = restored_cell_reference_check(zip);
+    if (restored.some((stored) => !has_reference(stored))) {
+        worksheets = worksheets.map((worksheet) => ({
+            ...worksheet,
+            edits: worksheet.edits.map((edit) =>
+                edit.stored === undefined || has_reference(edit.stored) ? edit : { ...edit, stored: undefined }),
+        }));
     }
     const wanted = new Set<number>();
     for (const stored of restored) if (stored.t === 's' && stored.v !== undefined) wanted.add(Number(stored.v));
