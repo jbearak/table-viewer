@@ -14,14 +14,14 @@ if (port === null) throw new Error('The XLSX write worker must run as a worker t
 port.once('message', (job: XlsxWorkbookWriteJob) => {
     let reply: XlsxWorkbookWriteReply;
     try {
-        reply = { ok: true, bytes: run_xlsx_workbook_write_job(job) };
+        reply = { ok: true, output: run_xlsx_workbook_write_job(job) };
     } catch (error) {
         reply = { ok: false, failure: xlsx_workbook_write_failure(error) };
     }
     if (reply.ok) {
         try {
             // The worker exits next, so its buffer can move instead of being copied.
-            port.postMessage(reply, [reply.bytes.buffer as ArrayBuffer]);
+            port.postMessage(reply, [reply.output.bytes.buffer as ArrayBuffer]);
         } catch {
             port.postMessage(reply);
         }

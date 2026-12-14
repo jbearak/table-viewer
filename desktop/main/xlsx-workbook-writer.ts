@@ -8,11 +8,12 @@ import {
     xlsx_workbook_write_error,
     type XlsxWorkbookWriteFailure,
     type XlsxWorkbookWriteJob,
+    type XlsxWorkbookWriteOutput,
     type XlsxWorkbookWriterPort,
 } from '../../src/xlsx-workbook-write-job';
 
 export type XlsxWorkbookWriteReply =
-    | { readonly ok: true; readonly bytes: Uint8Array }
+    | { readonly ok: true; readonly output: XlsxWorkbookWriteOutput }
     | { readonly ok: false; readonly failure: XlsxWorkbookWriteFailure };
 
 /** Where a write ran: a test or log can tell a worker write from a fallback. */
@@ -43,10 +44,10 @@ export const DEFAULT_MIN_WORKER_BYTES = 64 * 1024;
 export function create_worker_xlsx_workbook_writer(
     options: WorkerXlsxWorkbookWriterOptions,
 ): XlsxWorkbookWriterPort {
-    const in_process = (job: XlsxWorkbookWriteJob, path: XlsxWorkbookWritePath): Uint8Array => {
-        const bytes = run_xlsx_workbook_write_job(job);
+    const in_process = (job: XlsxWorkbookWriteJob, path: XlsxWorkbookWritePath): XlsxWorkbookWriteOutput => {
+        const output = run_xlsx_workbook_write_job(job);
         options.on_write?.(path);
-        return bytes;
+        return output;
     };
     return {
         async write(job) {
@@ -68,7 +69,7 @@ export function create_worker_xlsx_workbook_writer(
             if (reply === undefined) return in_process(job, 'fallback');
             options.on_write?.('worker');
             if (!reply.ok) throw xlsx_workbook_write_error(reply.failure);
-            return reply.bytes;
+            return reply.output;
         },
     };
 }

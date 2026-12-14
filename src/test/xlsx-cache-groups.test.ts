@@ -15,7 +15,9 @@ import { source_column_layout } from '../worksheet-layout';
 import { layout_affected_formula_cells, webview_anchor_inputs, webview_formula_workbook } from '../webview/formula-anchor-model';
 import { grid_formula_impact } from '../webview/formula-grid-impact';
 import { delete_rows } from '../webview/pending-row-store';
-import { run_xlsx_workbook_write_job as run, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
+import { run_xlsx_workbook_write_job, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
+
+const run = (request: Parameters<typeof run_xlsx_workbook_write_job>[0]) => run_xlsx_workbook_write_job(request).bytes;
 import { create_xlsx_formula_write_plan, write_xlsx_workbook_cell_edits as save } from '../xlsx-package';
 import { ZipPackage } from '../zip-package';
 import { check, writes } from './helpers/xlsx-cache';

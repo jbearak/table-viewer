@@ -13,6 +13,7 @@ import { move_worksheet_rules } from './xlsx-rule-write';
 import {
     apply_utf8_splices,
     col_index_to_letter,
+    encode_xml,
     update_formula_cached_values,
     worksheet_formula_dependencies,
     worksheet_formula_move_edits,
@@ -1989,6 +1990,11 @@ export interface XlsxWorkbookWriteOptions {
     /** Opaque cache plan precomputed for this exact edit set. */
     readonly formulaWritePlan?: XlsxFormulaWritePlan;
     readonly structuredColumnRenames?: readonly StructuredFormulaColumnRename[];
+    /**
+     * Told how many cut destinations were written as their values, not their
+     * original cells' stored content, past `MAX_REPEATED_CARRY_BYTES`.
+     */
+    readonly onCellsAsValues?: (counts: CellsWrittenAsValues) => void;
 }
 
 /**
@@ -2361,7 +2367,8 @@ export function write_xlsx_workbook_cell_edits(
         // Each stored cell a cut carries, across the Save, and the bytes of
         // every carry after a cell's first: a real cut moves each cell once.
         const carried_origins = new Set<string>();
-        let repeated_carry_bytes = 0;
+        // Past it, a repeat is written as its value (`carry_budget`).
+        const repeats = carry_budget(MAX_REPEATED_CARRY_BYTES);
 
         for (const move of moves) {
             const sheet_moves = moves_by_sheet.get(move.sheetIndex) ?? [];
@@ -2437,7 +2444,14 @@ export function write_xlsx_workbook_cell_edits(
             // is written as its text.
             const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
-            const carried: Array<{ edit: XlsxCellEdit; source: WorksheetCellValueSource }> = [];
+            const carried: Array<{
+                edit: XlsxCellEdit;
+                source: WorksheetCellValueSource;
+                value?: Pick<XlsxCarriedCellContent, 'attributes' | 'inner'>;
+            }> = [];
+            // Moves of a stored string past the carry budget: written as the
+            // text it is, never read as typed input.
+            const kept_strings = new Set<string>();
             // Moves of a cell with no `<c>`, whose one-cell link's display is
             // the text the grid showed: written as that text, as Excel holds
             // it, not as the number `1e3` reads as.
@@ -2505,16 +2519,15 @@ export function write_xlsx_workbook_cell_edits(
                 if (!matches) continue;
                 // A move message that names one stored cell as the value of
                 // many cuts would write that cell's whole `<c>` once for each.
+                // Past the budget, the move is written as its value, of the
+                // kind it is: a string as that text, a number, boolean, error
+                // or date as its stored `<v>`.
                 const origin = `${sheet_index}:${from.row}:${from.col}`;
-                if (carried_origins.has(origin)) {
-                    repeated_carry_bytes += Buffer.byteLength(source.attributes, 'utf8')
-                        + Buffer.byteLength(source.inner, 'utf8');
-                    if (repeated_carry_bytes > MAX_REPEATED_CARRY_BYTES) {
-                        throw new Error(
-                            'This Save moves more cell content than Table Viewer can write at once: '
-                            + 'several moved cells name the same original cell. Nothing was saved.',
-                        );
-                    }
+                if (carried_origins.has(origin) && !repeats.take(source.attributes, source.inner)) {
+                    const value = string ? undefined : stored_value_only(source);
+                    if (value !== undefined) carried.push({ edit, source, value });
+                    else if (string || source.type === 'str') kept_strings.add(`${edit.row}:${edit.col}`);
+                    continue;
                 }
                 carried_origins.add(origin);
                 carried.push({ edit, source });
@@ -2526,9 +2539,11 @@ export function write_xlsx_workbook_cell_edits(
             const scopes = carried.length === 0
                 ? undefined
                 : worksheet_cell_scopes(worksheet_scan_input(content), carried.map(({ edit }) => edit));
-            for (const { edit, source } of carried) {
+            for (const { edit, source, value } of carried) {
                 const scope = scopes?.cells.get(`${edit.row}:${edit.col}`) ?? scopes?.sheet ?? new Map<string, string>();
-                const markup = `<${source.name}>${source.inner}`;
+                const attributes = value?.attributes ?? source.attributes;
+                const inner = value?.inner ?? source.inner;
+                const markup = `<${source.name}>${inner}`;
                 const declared = [...source.bindings].filter(([key, binding]) => {
                     if (scope.get(key) === binding) return false;
                     if (key === 'xmlns') return /<(?![!?/])[A-Za-z_][\w.-]*[\s/>]/.test(markup);
@@ -2537,11 +2552,11 @@ export function write_xlsx_workbook_cell_edits(
                 }).map(([, binding]) => ` ${binding}`).join('');
                 carried_by_cell.set(`${edit.row}:${edit.col}`, {
                     name: source.name,
-                    attributes: `${declared}${source.attributes}`,
-                    inner: source.inner,
+                    attributes: `${declared}${attributes}`,
+                    inner,
                 });
             }
-            if (carried_by_cell.size > 0 || labelled.size > 0) {
+            if (carried_by_cell.size > 0 || labelled.size > 0 || kept_strings.size > 0) {
                 active = active.map((entry) => entry.sheetIndex !== sheet_index ? entry : {
                     ...entry,
                     edits: entry.edits.map((edit) => {
@@ -2550,11 +2565,14 @@ export function write_xlsx_workbook_cell_edits(
                         // Carried content is the stored value, written as it
                         // is: never read as a formula, or as typed input.
                         if (carried !== undefined) return { ...edit, carried, force_text: true, runs: undefined };
+                        // Its runs still format the text as the grid showed it.
+                        if (kept_strings.has(key)) return { ...edit, force_text: true };
                         return labelled.has(key) ? { ...edit, force_text: true, runs: undefined } : edit;
                     }),
                 });
             }
         }
+        if (repeats.declined > 0) options?.onCellsAsValues?.({ moved: repeats.declined });
         const blank_clears = new Map<number, XlsxCellEdit[]>();
         const destinations_by_operation = new Set(moves.map((move) =>
             `${move.order ?? 0}:${move.sheetIndex}:${move.destinationRow}:${move.destinationColumn}`));
@@ -3303,6 +3321,85 @@ const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
  * many destinations does.
  */
 export const MAX_REPEATED_CARRY_BYTES = 16 * 1024 * 1024;
+
+/** Cut destinations a Save wrote as their values, past the carry budget (`onCellsAsValues`). */
+export interface CellsWrittenAsValues {
+    readonly moved: number;
+}
+
+/**
+ * The longest stored `<v>` a move past the carry budget still writes as its
+ * value. Excel, openpyxl and XlsxWriter write a number in at most 24
+ * characters, a boolean as 0 or 1 and an error as one of Excel's error
+ * literals (`#GETTING_DATA` is the longest), so only a `<v>` no writer makes
+ * is longer. A boolean's or error's padding does not count.
+ */
+const MAX_VALUE_ONLY_CARRY_LENGTH = 64;
+
+/**
+ * The same for a date (`t="d"`), an ISO 8601 timestamp, which may carry any
+ * number of fractional digits.
+ */
+const MAX_DATE_VALUE_ONLY_CARRY_LENGTH = 256;
+
+/** `value` without leading or trailing XML whitespace. */
+function trim_xml_space(value: string): string {
+    const space = (index: number): boolean => ' \t\r\n'.includes(value[index]);
+    let start = 0;
+    let end = value.length;
+    while (start < end && space(start)) start += 1;
+    while (end > start && space(end - 1)) end -= 1;
+    return value.slice(start, end);
+}
+
+/**
+ * A stored number, boolean, error or date as its value alone: its `t` and
+ * `<v>`, without the picture or metadata the cell may hold. A boolean or
+ * error is written without padding, and a number's `<v>` past
+ * {@link MAX_VALUE_ONLY_CARRY_LENGTH} in its shortest form, the same double.
+ * Undefined for any other kind, an empty value, or a boolean, error or date
+ * past its length, which no valid value is.
+ */
+function stored_value_only(
+    source: WorksheetCellValueSource,
+): Pick<XlsxCarriedCellContent, 'attributes' | 'inner'> | undefined {
+    const kind = source.type ?? 'n';
+    if (source.value_text === null) return undefined;
+    if (kind !== 'n' && kind !== 'b' && kind !== 'e' && kind !== 'd') return undefined;
+    let value = kind === 'b' || kind === 'e' ? trim_xml_space(source.value_text) : source.value_text;
+    if (value === '') return undefined;
+    if (value.length > (kind === 'd' ? MAX_DATE_VALUE_ONLY_CARRY_LENGTH : MAX_VALUE_ONLY_CARRY_LENGTH)) {
+        // Only digits, a point, signs and an exponent: `Number` alone also
+        // reads hex, binary and octal.
+        const number = kind === 'n' && !/[^0-9eE.+\-\s]/.test(value) && /\d/.test(value) ? Number(value) : NaN;
+        if (!Number.isFinite(number)) return undefined;
+        value = String(number);
+    }
+    const v = `${source.name.slice(0, source.name.lastIndexOf(':') + 1)}v`;
+    return { attributes: kind === 'n' ? '' : ` t="${kind}"`, inner: `<${v}>${encode_xml(value)}</${v}>` };
+}
+
+/**
+ * How much stored cell content a Save copies into other cells as it is, in
+ * UTF-8 bytes: a cell that would take it past `limit` is written as its value
+ * instead (`take` says no), and `declined` counts them for the Save to say so.
+ */
+function carry_budget(limit: number): { take(attributes: string, inner: string): boolean; readonly declined: number } {
+    let used = 0;
+    let declined = 0;
+    return {
+        take(attributes, inner) {
+            const bytes = Buffer.byteLength(attributes, 'utf8') + Buffer.byteLength(inner, 'utf8');
+            if (used + bytes > limit) {
+                declined += 1;
+                return false;
+            }
+            used += bytes;
+            return true;
+        },
+        get declined() { return declined; },
+    };
+}
 
 /** The text of a `<si>` or `<is>` item, as the reader shows it. */
 function string_item_text(inner: string): string {

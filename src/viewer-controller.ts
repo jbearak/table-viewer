@@ -513,6 +513,11 @@ export interface SavePlan {
      * verifiably has no link" from "the cell was never observed".
      */
     readonly observed_links?: readonly ReadonlyMap<string, CellHyperlink | null>[];
+    /**
+     * Set once the plan's bytes are produced: how many cut destinations were
+     * written as their values, past the most a Save copies of stored cells.
+     */
+    readonly cells_as_values?: { readonly counts?: import('./xlsx-package').CellsWrittenAsValues };
     /** Canonical identity transition committed by the bytes this plan produces. */
     readonly receipt?: import('./types').PendingChangesSaveReceipt;
     /**
@@ -1329,6 +1334,7 @@ function materialize_replay_cells(
  */
 function plan_xlsx_save(input: SavePlanInput): SavePlan {
     const { source: src } = input;
+    const cells_as_values: { counts?: import('./xlsx-package').CellsWrittenAsValues } = {};
     // A pending formula with stored anchors is written as it renders for the
     // layout the save produces, never as its stored text: discarding an
     // earlier appended row compacts the band, so the stored text of a
@@ -2207,6 +2213,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         observed_bases: planned.map(({ observed_bases }) => observed_bases),
         observed_rich: planned.map(({ observed_rich }) => observed_rich),
         observed_links: planned.map(({ observed_links }) => observed_links),
+        cells_as_values,
         produce: (raw) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
@@ -2259,11 +2266,18 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 }
             }
             // A host writer may run on another thread, so it gets only plain data.
+            // It gives back what the write reports with the bytes.
             const write = (
                 options?: Parameters<typeof xlsx_workbook_write_job>[2],
             ): Uint8Array | Promise<Uint8Array> => input.xlsx_workbook_writer === undefined
-                ? write_xlsx_workbook_cell_edits(raw, planned, options)
-                : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, options));
+                ? write_xlsx_workbook_cell_edits(raw, planned, {
+                    ...options,
+                    onCellsAsValues: (counts) => { cells_as_values.counts = counts; },
+                })
+                : input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, options)).then((output) => {
+                    if (output.cellsAsValues !== undefined) cells_as_values.counts = output.cellsAsValues;
+                    return output.bytes;
+                });
             if (!structural_save) {
                 return write(
                     formula_write_plan || structured_column_renames.length > 0 ? {
@@ -14419,6 +14433,14 @@ export function attach_viewer(
             ...(save_receipt === undefined ? {} : { receipt: save_receipt }),
         });
         notify_edit_state();
+        const moved_as_values = plan.cells_as_values?.counts?.moved ?? 0;
+        if (moved_as_values > 0) {
+            show_owner_warning(
+                `${moved_as_values === 1 ? '1 moved cell was' : `${moved_as_values.toLocaleString()} moved cells were`} saved as `
+                + `${moved_as_values === 1 ? 'its value, not as the cell it was' : 'their values, not as the cell they were'} cut from: several moved cells `
+                + 'name the same original cell, and copying it for each would have written more than 16 MB of cell content in one Save.',
+            );
+        }
 
         refresh_end_notice.save_requested(succeeded_lifecycle.revision);
         own_saved = { digest: saved_digest, saveRequestId: identity.saveRequestId };
