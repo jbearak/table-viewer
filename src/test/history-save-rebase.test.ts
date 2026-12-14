@@ -139,6 +139,10 @@ function worksheet(initial: Record<string, string>) {
                 'Edit link',
             );
         },
+        /** Install `entry` as the store holds it, as one recorded gesture. */
+        install(key: string, entry: HistoryDirtyEntry, label = 'Edit') {
+            record(key, entry, label);
+        },
         /** Drop every unsaved change, as one undoable gesture. */
         discard(key: string) {
             record(key, undefined, 'Discard');
@@ -309,6 +313,22 @@ describe('undo after a save', () => {
         expect(sheet.shows('0:0')).toBe('Draft');
         expect(sheet.undo()).toBe('done');
         expect(sheet.shows('0:0')).toBe('Alice');
+    });
+
+    it('redoes a saved number edit after Undo, when the cell\'s link-only entry knew the file stores a number', () => {
+        // The link-only entry's anchor is the file's number. The Save rebase
+        // keeps that anchor, kind and all, as the value Undo restores; the
+        // store keeps a value's kind only when it is text.
+        const sheet = worksheet({ '0:0': '42' });
+        sheet.install('0:0', { value: '42', base: '42', baseKind: 'n', link: LINK, baseLink: null }, 'Edit link');
+        sheet.edit('0:0', '81');
+        sheet.save();
+
+        expect(sheet.undo()).toBe('done');
+        expect(sheet.entry('0:0')).toMatchObject({ value: '42', base: '81' });
+        expect(sheet.redo()).toBe('done');
+        expect(sheet.shows('0:0')).toBe('81');
+        expect(sheet.unsaved()).toBe(false);
     });
 
     it('walks a saved link back without touching the text', () => {

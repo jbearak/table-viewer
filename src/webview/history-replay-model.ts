@@ -26,6 +26,7 @@ import {
     hyperlink_only_overlay,
     overlay_for_direction,
     transition_side,
+    value_kinds_equal,
     type CellHistoryDelta,
     type CellOverlayState,
     type HistoryDirection,
@@ -380,7 +381,7 @@ function value_dimension_matches(
         && JSON.stringify(current.formulaAnchors ?? null)
             === JSON.stringify(recorded.formulaAnchors ?? null)
         && history_values_equal(current.value, recorded.value)
-        && current.value.kind === recorded.value.kind
+        && value_kinds_equal(current.value, recorded.value)
         && history_values_equal(current.base, recorded.base);
 }
 

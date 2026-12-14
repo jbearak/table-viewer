@@ -76,6 +76,16 @@ export interface HistoryValue {
     readonly kind?: StoredCellKind;
 }
 
+/**
+ * Whether two pending values say alike how Save stores them. Only text (`t`)
+ * says anything a dirty entry keeps (`valueKind`): any other kind a value
+ * carries (the file's number under a rebased anchor, say) is dropped when the
+ * value lands in the store, so it never tells two values apart.
+ */
+export function value_kinds_equal(left: HistoryValue, right: HistoryValue): boolean {
+    return (left.kind === 't') === (right.kind === 't');
+}
+
 /** `value` qualified by the kind a save stored it as, when known. */
 export function history_value_with_kind(value: HistoryValue, kind: StoredCellKind | undefined): HistoryValue {
     return kind === undefined ? value : { ...value, kind };
@@ -417,7 +427,7 @@ function value_dimensions_equal(
         && JSON.stringify(left.formulaAnchors ?? null)
             === JSON.stringify(right.formulaAnchors ?? null)
         && history_values_equal(left.value, right.value)
-        && left.value.kind === right.value.kind
+        && value_kinds_equal(left.value, right.value)
         && history_values_equal(left.base, right.base);
 }
 
@@ -642,7 +652,7 @@ function value_metadata_moved(before: CellOverlayState, after: CellOverlayState)
         || left.writeValue !== right.writeValue
         || left.retainValue !== right.retainValue
         || left.formattingKnown !== right.formattingKnown
-        || left.value.kind !== right.value.kind
+        || !value_kinds_equal(left.value, right.value)
         || !move_provenance_equal(left.movedFrom, right.movedFrom)
         || left.valueEditOrder !== right.valueEditOrder
         || JSON.stringify(left.formulaReferenceBases ?? [])
