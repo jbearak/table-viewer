@@ -621,8 +621,7 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(await cell.save(undone)).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1'))
             .toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">9007199254740992</t></is></c>');
-    }, 60_000);
-});
+    }, 60_000);});
 
 describe('Undo after Save restores the stored cell exactly, through the host\'s refresh', () => {
     let viewer: OpenXlsx | undefined;
@@ -680,6 +679,36 @@ describe('Undo after Save restores the stored cell exactly, or reports a conflic
             source.close();
         }
     }
+
+    it.each<[string, Fixture, string]>([
+        ['scientific', {stored: '<c r="A1"><v>9007199254740993</v></c>'}, '1e3'],
+        ['date', {stored: '<c r="A1" s="4"><v>45078.5</v></c>', numberFormats: ['m/d/yy']}, '2025-03-04'],
+    ])('cycles saved Undo and Redo through two refreshed writes of %s', async (_name, fixture, typed) => {
+        const cell = await open_cell(fixture);
+        viewer = cell.viewer;
+        await cell.edit_and_save(typed);
+        const first = saved_cell(viewer.file.bytes, 'A1');
+        await refresh_value(cell);
+        await cell.edit_and_save('xyz');
+        const second = saved_cell(viewer.file.bytes, 'A1');
+        await refresh_value(cell);
+        for (const [index, [direction, expected]] of [
+            ['undo', first], ['undo', fixture.stored], ['redo', first], ['redo', second],
+        ].entries()) {
+            const revision = cell.physical_revision();
+            let replayed: Record<string, CsvDirtyEntry>;
+            try {
+                replayed = cell.replay(direction as HistoryDirection);
+            } catch (error) {
+                throw new Error(`Step ${index + 1}: ${direction} with persisted text ${cell.file.get(cell.key)?.text}: ${error}`);
+            }
+            const result = await cell.save(replayed);
+            expect(result).toMatchObject({ success: true });
+            expect(saved_cell(viewer.file.bytes, 'A1')).toBe(expected);
+            await cell.settle(revision);
+            await refresh_value(cell);
+        }
+    });
 
     it('rejects a mismatched styled number restore', async () => {
         const cell = await open_cell({ stored: '<c r="A1" s="4"><v>7</v></c>', numberFormats: ['0.00%'] });

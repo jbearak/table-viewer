@@ -933,6 +933,18 @@ function recorded_link_content(
     return saved.hyperlink?.base ?? null;
 }
 
+/**
+ * Whether `value` is the very cell the save left, though the reader shows it
+ * as other text (a stored `1e3` reads as `1000`): it restores that stored
+ * cell, or an earlier Save wrote it there. Such a side shows the saved file,
+ * so a later Undo or Redo of it finds the file as it expects.
+ */
+function shows_saved_cell(value: HistoryValue, saved: SavedCellContent): boolean {
+    const after = saved.stored?.after;
+    const cell = value.restore?.cell ?? value.stored;
+    return after !== undefined && cell !== undefined && stored_cells_match(cell, after);
+}
+
 /** The overlay that shows `value` and `link` over what the save wrote. */
 function overlay_over_saved(
     state: CellOverlayState,
@@ -946,7 +958,7 @@ function overlay_over_saved(
     // A dimension the save did not write keeps its recorded membership.
     const value_present = saved.value === undefined
         ? recorded !== undefined
-        : !history_values_equal(value, saved.value);
+        : !history_values_equal(value, saved.value) && !shows_saved_cell(value, saved);
     const link_present = saved.hyperlink === undefined
         ? link_in_overlay(state)
         : !hyperlinks_equal(link, saved.hyperlink.value);
