@@ -1755,7 +1755,10 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 ...(!header_edit && runs && runs.length > 0 ? { runs } : {}),
                 ...(moved_from === undefined ? {} : { movedFrom: moved_from }),
                 ...(value_edit_order === undefined ? {} : { valueEditOrder: value_edit_order }),
-                ...(header_edit || structure !== undefined || moved_from !== undefined ? {} : (() => {
+                // A Header Row cell takes its stored cell back only when its
+                // name is the text as typed: the rename checks read that name.
+                // A layout change moves the cell; the stored cell moves with it.
+                ...(moved_from !== undefined || (header_edit && committed_column_name(value) !== value) ? {} : (() => {
                     const stored = restored_stored_cell(dirty_edits?.[key], value);
                     return stored === undefined ? {} : { stored };
                 })()),
