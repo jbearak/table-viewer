@@ -82,6 +82,7 @@ const grid_mock = vi.hoisted(() => ({
     formula_for_source_cell: null as null | ((source_row: number, column: number) => string | undefined),
     bold_for_source_cell: null as null | ((source_row: number, column: number) => boolean),
     // A cell's display text when it differs from its raw value (a formatted date or number).
+    numeric_column: undefined as number | undefined,
     formatted_for_source_cell: null as null | ((source_row: number, column: number) => string | undefined),
     number_format_for_source_cell: null as null | ((source_row: number, column: number) => { code: string } | undefined),
     // Cells a Save put on screen (RowLoader.present_saved_cells), applied by
@@ -96,6 +97,7 @@ const loaded_cell = vi.hoisted(() => (source_row: number, column: number, raw: s
     const number_format = grid_mock.number_format_for_source_cell?.(source_row, column);
     const cell = {
         raw,
+        ...(column === grid_mock.numeric_column ? { rawType: 'number' as const } : {}),
         formatted: grid_mock.formatted_for_source_cell?.(source_row, column) ?? raw,
         bold: grid_mock.bold_for_source_cell?.(source_row, column) ?? false,
         italic: false,
@@ -277,6 +279,7 @@ async function render_grid(
         initial_edits?: Record<string, string | CsvDirtyEntry>;
         edit_session?: EditSessionStore;
         pending_row_store?: PendingRowStore;
+        grid_actions_ref?: React.MutableRefObject<GridActionsHandle | null>;
         use_fallback_store?: boolean;
         host_rejected_keys?: readonly string[];
         host_observed_bases?: Readonly<Record<string, CsvObservedFileBase>>;
@@ -301,6 +304,7 @@ async function render_grid(
             after_order?: number,
         ) => string;
         // Editing without a session held yet.
+        csv_editable?: boolean;
         editing_session_held?: boolean;
         edit_session_id?: string;
         on_request_edit_session?: (quiet?: boolean) => Promise<boolean>;
@@ -348,6 +352,7 @@ async function render_grid(
             columnCount: 3,
             merges: [],
             hasFormatting: false,
+            copyRawNumbers: save_props.edit_syntax === 'markdown' ? true as const : undefined,
         },
         sheet_index: 0,
         generation: 1,
@@ -530,6 +535,7 @@ afterEach(() => {
     grid_mock.text_for_source_row = null;
     grid_mock.formula_for_source_cell = null;
     grid_mock.bold_for_source_cell = null;
+    grid_mock.numeric_column = undefined;
     grid_mock.formatted_for_source_cell = null;
     grid_mock.number_format_for_source_cell = null;
     grid_mock.saved_cells = undefined;
@@ -1803,11 +1809,12 @@ describe('GridShell paste of the text Copy wrote', () => {
     it.each([
         ['currency', '1234.56', '$1,234.56'],
         ['percent', '0.75', '75.00%'],
-    ])('leaves a %s cell alone when the paste is its display text', async (_kind, raw, shown) => {
+    ])('leaves a %s cell alone when its numeric copy is pasted back', async (_kind, raw, shown) => {
+        grid_mock.numeric_column = 0;
         grid_mock.text_for_source_row = () => [raw, '', ''];
         grid_mock.formatted_for_source_cell = (_row, column) => (column === 0 ? shown : undefined);
         const { edit_session } = await render_grid(undefined, { edit_syntax: 'markdown', show_formatting: true });
-        await paste(shown);
+        await paste(raw);
         expect(edit_session!.snapshot().size).toBe(0);
     });
 
@@ -1856,8 +1863,8 @@ describe('GridShell paste of the text Copy wrote', () => {
     });
 
     it('leaves a cell with only a pending link alone when the paste is its own copy', async () => {
-        // Copy of a link-only cell writes the loaded display text, so its
-        // paste back puts back the value the cell holds, not the rounded 1.23.
+        // A link edit leaves the underlying numeric value available to Copy.
+        grid_mock.numeric_column = 0;
         grid_mock.text_for_source_row = () => ['1.2345', '', ''];
         grid_mock.formatted_for_source_cell = (_row, column) => (column === 0 ? '1.23' : undefined);
         const link_only: CsvDirtyEntry = {
@@ -1871,7 +1878,7 @@ describe('GridShell paste of the text Copy wrote', () => {
             show_formatting: true,
             initial_edits: { '0:0': link_only },
         });
-        await paste('1.23');
+        await paste('1.2345');
         expect(edit_session!.get('0:0')).toMatchObject({ value: '1.2345', base: '1.2345' });
         expect(edit_session!.get('0:0')?.link).toEqual({ kind: 'external', target: 'https://a.test/' });
         // Text that is not its copy is still a new value.
@@ -1885,9 +1892,41 @@ describe('GridShell paste of the text Copy wrote', () => {
         expect(edit_session!.get('0:0')).toMatchObject({ value: '6/1/23', base: DATE_RAW });
     });
 
+    it('copies the unrounded number in a new row before Save', async () => {
+        const pending = create_pending_row_store({ session_id: 'session-1' });
+        expect(pending.append_rows('session-1', ['new'], {
+            id: 'formats',
+            format: {
+                kind: 'xlsx', templateSourceRow: 0, styleFingerprint: 'style',
+                cellStyleIndexes: [1, 2, 3],
+                cellNumberFormats: [{ code: '0.00' }, { code: '@' }, { code: 'yyyy-mm-dd' }],
+            },
+        }, 1, {
+            sourceRowCount: 1, provisionalStartRow: 1, provisionalRowCount: 1,
+            columnCount: 3, schemaFingerprint: 'schema',
+        })).toBe(true);
+        pending.set_cell('session-1', 'new', 0, { value: '1.2345' });
+        pending.set_cell('session-1', 'new', 1, { value: '00123' });
+        pending.set_cell('session-1', 'new', 2, { value: '44927' });
+        const writeText = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        const grid_actions_ref = React.createRef<GridActionsHandle | null>();
+        await render_grid(
+            { visible_to_source: [0, 1, 2], source_to_visible: [0, 1, 2], hidden_count: 0 },
+            { edit_syntax: 'markdown', pending_row_store: pending, show_formatting: true, grid_actions_ref },
+        );
+        await act(async () => grid_mock.props!.onGridSelectionChange!({
+            current: { cell: [0, 1], range: { x: 0, y: 1, width: 3, height: 1 }, rangeStack: [] },
+            columns: CompactSelection.empty(), rows: CompactSelection.empty(),
+        }));
+        await act(async () => grid_actions_ref.current!.copy_selection());
+        await vi.waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+        expect(writeText).toHaveBeenCalledWith('1.2345\t00123\t2023-01-01');
+    });
+
     it('marks its own copy so pasting the row back changes nothing', async () => {
-        // A formula showing 6, a cell starting with a quote, and plain text:
-        // the plain-text reader would merge the last two.
+        // A formula with a rounded result, a cell starting with a quote, and plain text.
+        // The plain-text reader would merge the last two.
         const write = vi.fn(async (_items: readonly { items: Record<string, Blob> }[]) => {});
         vi.stubGlobal('ClipboardItem', class {
             constructor(readonly items: Record<string, Blob>) {}
@@ -1896,13 +1935,15 @@ describe('GridShell paste of the text Copy wrote', () => {
             configurable: true,
             value: { writeText: vi.fn(async () => {}), write },
         });
-        grid_mock.text_for_source_row = () => ['6', '"review', 'Ready'];
-        grid_mock.formula_for_source_cell = (_row, column) => (column === 0 ? '=B1*2' : undefined);
+        grid_mock.numeric_column = 0;
+        grid_mock.text_for_source_row = () => ['1.2345', '"review', 'Ready'];
+        grid_mock.formatted_for_source_cell = (_row, column) => column === 0 ? '1.23' : undefined;
+        grid_mock.formula_for_source_cell = (_row, column) => (column === 0 ? '=12345/10000' : undefined);
         const grid_actions_ref = React.createRef<GridActionsHandle | null>() as
             React.MutableRefObject<GridActionsHandle | null>;
         const { edit_session } = await render_grid(
             { visible_to_source: [0, 1, 2], source_to_visible: [0, 1, 2], hidden_count: 0 },
-            { edit_syntax: 'markdown', show_formatting: true, grid_actions_ref } as never,
+            { edit_syntax: 'markdown', show_formatting: true, grid_actions_ref },
         );
         await act(async () => {
             grid_mock.props!.onGridSelectionChange!({
@@ -1918,19 +1959,20 @@ describe('GridShell paste of the text Copy wrote', () => {
         await act(async () => grid_actions_ref.current!.copy_selection());
         await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
         const item = write.mock.calls[0][0][0];
-        expect(await item.items['text/plain'].text()).toBe('6\t"review\tReady');
+        expect(await item.items['text/plain'].text()).toBe('1.2345\t"review\tReady');
         // The module the shell loaded, which holds the current copy's record.
         const { currentClipboardOperationId, resolveTextCopy, verifiedCopyOrigin } =
             await import('../webview/glide-data-grid/data-editor/copy-paste');
         const html = await item.items['text/html'].text();
+        expect(html).toContain('1.2345');
         // The clipboard carries the token, not the cells' provenance.
         expect(html).not.toContain('data-tv-literal');
         const token = currentClipboardOperationId();
         const pasted = resolveTextCopy(html, await item.items['text/plain'].text())!;
-        expect(pasted[0].map((cell) => cell.rawValue)).toEqual(['6', '"review', 'Ready']);
+        expect(pasted[0].map((cell) => cell.rawValue)).toEqual(['1.2345', '"review', 'Ready']);
         const origins = pasted[0].map((cell) => verifiedCopyOrigin(cell, 'Sheet1-source', token));
-        // Another worksheet learns only which values are literal text.
-        expect(origins).toEqual([undefined, { literal: true }, { literal: true }]);
+        // Another worksheet sees the numeric result, without the source coordinates.
+        expect(origins).toEqual([{ copiedNumber: true }, { literal: true }, { literal: true }]);
         const source = (grid_mock.props!.getCellContent as unknown as (
             cell: [number, number],
         ) => { clipboardData?: { source: string } })([0, 0]).clipboardData!.source;
@@ -1940,6 +1982,7 @@ describe('GridShell paste of the text Copy wrote', () => {
             copiedFrom: verifiedCopyOrigin(cell, source, token) as never,
         }));
         expect(items[0].copiedFrom).toEqual({
+            copiedNumber: true,
             cell: { sourceColumn: 0, rowIdentity: { kind: 'source', sourceRow: 0 } },
         });
         await act(async () => {
@@ -1965,7 +2008,7 @@ describe('GridShell copy with headers', () => {
             React.MutableRefObject<GridActionsHandle | null>;
         await render_grid(
             { visible_to_source: [0, 1], source_to_visible: [0, 1, undefined], hidden_count: 1 },
-            { edit_syntax: 'markdown', grid_actions_ref } as never,
+            { edit_syntax: 'markdown', grid_actions_ref },
         );
         await act(async () => grid_actions_ref.current!.copy_sheet());
         await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
@@ -3517,7 +3560,11 @@ describe('GridShell saved presentation', () => {
      */
     async function saved_a1(
         value = 'saved',
-        options: { show_formatting?: boolean; edit_syntax?: 'plain' | 'markdown' } = {},
+        options: {
+            show_formatting?: boolean;
+            edit_syntax?: 'plain' | 'markdown';
+            grid_actions_ref?: React.MutableRefObject<GridActionsHandle | null>;
+        } = {},
     ) {
         const grid = await render_grid(undefined, {
             initial_edits: { '0:0': { value, base: 'base' } },
@@ -3535,6 +3582,36 @@ describe('GridShell saved presentation', () => {
         });
         return { ...grid, operation, shown, released };
     }
+
+    it('copies a newly saved number before the workbook refreshes', async () => {
+        grid_mock.number_format_for_source_cell = () => ({ code: '0.00' });
+        const writeText = vi.fn(async (_text: string) => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        const grid_actions_ref = React.createRef<GridActionsHandle | null>();
+        const grid = await saved_a1('1.2345', { edit_syntax: 'markdown', show_formatting: true, grid_actions_ref });
+        expect(grid.shown).toBe(true);
+        await act(async () => grid_mock.props!.onGridSelectionChange!({
+            current: { cell: [0, 0], range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] },
+            columns: CompactSelection.empty(), rows: CompactSelection.empty(),
+        }));
+        await act(async () => grid_actions_ref.current!.copy_selection());
+        await vi.waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+        expect(writeText).toHaveBeenCalledWith('1.2345');
+    });
+
+    it('exports the same unrounded value from a read-only browser Copy', async () => {
+        grid_mock.numeric_column = 0;
+        grid_mock.text_for_source_row = () => ['1.2345', '', ''];
+        grid_mock.formatted_for_source_cell = () => '1.23';
+        await render_grid(undefined, {
+            edit_syntax: 'markdown', show_formatting: true, editing_session_held: false, csv_editable: false,
+        });
+        const { getCopyBufferContents } = await import('../webview/glide-data-grid/data-editor/copy-paste');
+        const source = grid_mock.props!.getCellContent!([0, 0]) as GridCell;
+        const { textPlain, textHtml } = getCopyBufferContents([[source]], [0], 'copy');
+        expect(textPlain).toBe('1.2345');
+        expect(textHtml).toContain('1.2345');
+    });
 
     it('shows the saved value through the grid readers until restored', async () => {
         const { editing_ref, shown } = await saved_a1();

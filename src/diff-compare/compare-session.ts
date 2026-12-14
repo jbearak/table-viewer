@@ -1515,14 +1515,19 @@ export class CompareDataSource implements DataSource {
         const original_batch = original_rows.length > 0
             ? read_source_rows_indexed(this.original, pairing.originalIndex, original_rows).rows
             : [];
+        // Only deleted rows use the original's number presentation. Keep
+        // their labels or raw decimals even if the two formats differ.
+        const original_numbers = this.original_meta.sheets[pairing.originalIndex].copyRawNumbers;
+        const mixed = original_numbers !== this.modified_meta.sheets[sheet_index].copyRawNumbers;
         let modified_position = 0;
         let original_position = 0;
         return grid_rows.map((grid_row) => {
             const aligned = alignment[grid_row];
             if (!aligned) return [];
-            return aligned.modified !== ABSENT
-                ? modified_batch[modified_position++] ?? []
-                : original_batch[original_position++] ?? [];
+            if (aligned.modified !== ABSENT) return modified_batch[modified_position++] ?? [];
+            const row = original_batch[original_position++] ?? [];
+            return mixed ? row.map(cell => cell?.rawType === 'number'
+                ? { ...cell, copyRawNumber: !!original_numbers } : cell) : row;
         });
     }
 

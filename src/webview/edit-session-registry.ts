@@ -38,7 +38,6 @@
  */
 
 import {
-    dirty_entry_value_dimension_present,
     latest_dirty_value_edit_order,
     worksheet_identity,
     worksheet_target_lookup,
@@ -49,6 +48,7 @@ import {
 } from '../types';
 import {
     create_edit_session_store,
+    formula_input,
     KNOWN_FILE_SIDE_LIMIT,
     type DirtyEntry,
     type EditSessionFormulaChange,
@@ -692,7 +692,8 @@ export function create_edit_session_registry(
         left: FormulaCalculationEdit,
         right: FormulaCalculationEdit,
     ): boolean => {
-        if (left.value !== right.value || left.writesFormula !== right.writesFormula) return false;
+        if (left.value !== right.value || left.writesFormula !== right.writesFormula
+            || left.valueKind !== right.valueKind) return false;
         if (JSON.stringify(left.formulaAnchors ?? null) !== JSON.stringify(right.formulaAnchors ?? null)) {
             return false;
         }
@@ -718,19 +719,12 @@ export function create_edit_session_registry(
         const retained_runs = runs && runs.length > 0 ? runs : undefined;
         return {
             value: input.value,
-            writesFormula: xlsx_edit_writes_formula(input.value, retained_runs),
+            ...(input.valueKind ? { valueKind: input.valueKind } : {}),
+            writesFormula: xlsx_edit_writes_formula(input.value, retained_runs, input.valueKind === 't'),
             ...(retained_runs !== undefined ? { runs: retained_runs } : {}),
             ...(input.formulaAnchors !== undefined ? { formulaAnchors: input.formulaAnchors } : {}),
         };
     };
-    const formula_input = (entry: DirtyEntry): ReturnType<typeof calculation_input> | undefined =>
-        dirty_entry_value_dimension_present(entry)
-            ? calculation_input({
-                value: entry.value,
-                ...(entry.valueRuns !== undefined ? { runs: entry.valueRuns.runs } : {}),
-                ...(entry.formulaAnchors !== undefined ? { formulaAnchors: entry.formulaAnchors } : {}),
-            })
-            : undefined;
     const current_formula_entries = (): FormulaCalculationEdit[] => {
         const next: FormulaCalculationEdit[] = [];
         if (link_roots.size) {
@@ -743,8 +737,9 @@ export function create_edit_session_registry(
         for (const [sheetIndex, store] of stores) {
             for (const [key, entry] of store.snapshot()) {
                 if (entry.link !== undefined) update_link_root(sheetIndex, key, entry);
-                const input = formula_input(entry);
-                if (input === undefined) continue;
+                const value = formula_input(entry);
+                if (value === undefined) continue;
+                const input = calculation_input(value);
                 const cell = parse_cell_key(key);
                 if (!cell) continue;
                 formula_value_edit_count += 1;
@@ -754,10 +749,7 @@ export function create_edit_session_registry(
                     sheetIndex,
                     row: cell.sourceRow,
                     column: cell.sourceColumn,
-                    value: input.value,
-                    writesFormula: input.writesFormula,
-                    ...(input.runs !== undefined ? { runs: input.runs } : {}),
-                    ...(input.formulaAnchors !== undefined ? { formulaAnchors: input.formulaAnchors } : {}),
+                    ...input,
                 });
             }
         }
@@ -1076,10 +1068,7 @@ export function create_edit_session_registry(
             sheetIndex,
             row: cell.sourceRow,
             column: cell.sourceColumn,
-            value: value?.value ?? '',
-            writesFormula: value?.writesFormula ?? false,
-            ...(value?.runs !== undefined ? { runs: value.runs } : {}),
-            ...(value?.formulaAnchors !== undefined ? { formulaAnchors: value.formulaAnchors } : {}),
+            ...(value ?? { value: '', writesFormula: false }),
         };
         const position = formula_edit_position(wanted);
         const existing = formula_edits[position];

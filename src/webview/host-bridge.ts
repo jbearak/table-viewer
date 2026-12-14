@@ -1,4 +1,4 @@
-import { pack_cell_bases } from '../cell-basis';
+import { expand_cell_bases, pack_cell_bases } from '../cell-basis';
 import {
     copy_dirty_entry,
     type CsvDirtyEntry,
@@ -170,11 +170,9 @@ function pending_changes_payload(changes: WorksheetPendingChanges): string {
 function read_structural_payload(payload: string): WorksheetPendingChanges {
     const { baseDigest, ...changes } = JSON.parse(payload) as WorksheetPendingChanges & { baseDigest?: string };
     if (baseDigest === undefined) return changes;
+    const expanded = expand_cell_bases(changes.cells, baseDigest)!;
     const cells: Record<string, CsvDirtyEntry> = {};
-    for (const key in changes.cells) {
-        const entry = changes.cells[key]!;
-        cells[key] = entry.storedValue === undefined ? copy_dirty_entry(entry, { baseDigest }) : entry;
-    }
+    for (const key in expanded) cells[key] = copy_dirty_entry(expanded[key]!);
     return { ...changes, cells };
 }
 

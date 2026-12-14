@@ -1704,6 +1704,24 @@ describe('use_editing — hyperlink capture', () => {
         expect(entries.get('0:1')).toMatchObject({ value: 'site', link: null, baseLink: null });
     });
 
+    it('retains numeric paste intent only for the copied value and records a same-text retype', async () => {
+        await render_linked();
+        const value = '0.3333333333333333';
+        await act(async () => {
+            hook_result!.commit_edits([{ source_row: 0, source_col: 1, value, copiedNumber: true }]);
+        });
+        const entry = link_store!.get('0:1')!;
+        expect(entry.copiedNumber).toBe(true);
+        expect(is_strict_wire_dirty_entry(entry)).toBe(true);
+        for (const invalid of ['0123456789012345', '12345678901234567', 'Infinity', 'ordinary text']) {
+            expect(is_strict_wire_dirty_entry({ ...entry, value: invalid })).toBe(false);
+        }
+        expect(is_strict_wire_dirty_entry({ ...entry, valueKind: 't' })).toBe(false);
+        await act(async () => { hook_result!.commit_edit(0, 1, value); });
+        expect(link_store!.get('0:1')?.copiedNumber).toBeUndefined();
+        expect(history!.snapshot().undoStack).toHaveLength(2);
+    });
+
     it('keeps a cut string\'s text kind through undo and redo, and drops it on a retype', async () => {
         await render_linked();
         await act(async () => {

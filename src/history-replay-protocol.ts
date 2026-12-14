@@ -1074,6 +1074,7 @@ export function history_replay_proposal_digest(
                 ...(write.entry.fileKindUnknown === true ? [['kind-unknown']] : []),
                 ...(write.entry.baseDigest === undefined ? [] : [['revision', write.entry.baseDigest]]),
                 ...(write.entry.valueKind === undefined ? [] : [['value-kind', write.entry.valueKind]]),
+                ...(write.entry.copiedNumber ? [['copied-number', true]] : []),
                 ...(write.entry.storedValue === undefined ? [] : [['stored', write.entry.storedValue]]),
             ],
         ]);

@@ -146,6 +146,86 @@ async function paste_cell(page: Page, column: number, data: { html: string; text
     }, data);
 }
 
+test('Copy sends unrounded Excel numbers to another worksheet', async () => {
+    const { file, page } = await open_file('decimal.xlsx', Buffer.from(build_fixture_xlsx({
+        numberFormats: ['0.00'],
+        sheets: [{
+            name: 'Source',
+            body: '<sheetData>' + row(1, [cell('A1', 'Amount'), cell('B1', 'Label')])
+                + row(2, [cell('A2', 1.234567890123456, 4), cell('B2', 'First')])
+                + row(3, [cell('A3', 2), cell('B3', 'Next')]) + '</sheetData>',
+        }, sheet('Target', [['Value', 'Name'], [0, 'Left'], [3, 'Right']])],
+    })));
+    await expect.poll(() => body(page)).toEqual(['1.234567890123456|First', '2|Next']);
+    await select_cell(page, 0);
+    // Use the desktop Edit menu's Copy path. Capture both standard formats
+    // in this window only, without writing to the system clipboard.
+    const data = await page.evaluate(() => new Promise<{ html: string; text: string }>((resolve) => {
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                async write([item]: ClipboardItem[]) {
+                    const text = await (await item.getType('text/plain')).text();
+                    const html = await (await item.getType('text/html')).text();
+                    resolve({ html, text });
+                },
+                async writeText(text: string) { resolve({ html: '', text }); },
+            },
+        });
+        window.postMessage({ type: 'editCommand', command: 'copy' }, '*');
+    }));
+    expect(data.text).toBe('1.234567890123456');
+    expect(data.html).toContain('1.234567890123456');
+    await page.locator('.sheet-tab', { hasText: 'Target' }).click();
+    await expect.poll(() => body(page)).toEqual(['0|Left', '3|Right']);
+    await paste_cell(page, 0, data);
+    await save_changes(page);
+    await expect.poll(() => ZipPackage.open(new Uint8Array(fs.readFileSync(file)))
+        .read_text('/xl/worksheets/sheet2.xml')).toContain('<c r="A2"><v>1.234567890123456</v></c>');
+    expect(await take_dialogs(app!)).toEqual([]);
+});
+
+test('Copy sends unrounded formula results through Undo, Redo and a reopened draft', async () => {
+    const { file, page } = await open_file('thirds.xlsx', Buffer.from(build_fixture_xlsx({
+        numberFormats: ['0.00', '0%'],
+        sheets: [{
+            name: 'Source',
+            body: '<sheetData>' + row(1, [cell('A1', 'Share'), cell('B1', 'Label')])
+                + row(2, [cell('A2', { f: '1/3', v: 1 / 3 }, 4), cell('B2', 'Third')])
+                + row(3, [cell('A3', 1), cell('B3', 'All')]) + '</sheetData>',
+        }, {
+            name: 'Target',
+            body: '<sheetData>' + row(1, [cell('A1', 'Fraction'), cell('B1', 'Name')])
+                + row(2, [cell('A2', 0, 5), cell('B2', 'Left')])
+                + row(3, [cell('A3', 3), cell('B3', 'Right')]) + '</sheetData>',
+        }],
+    })));
+    await expect(page.locator('#glide-cell-2-0')).toHaveText('Third');
+    const data = await copy_cell(page, 0);
+    expect(data.text).toBe('0.3333333333333333');
+    expect(data.html).toContain(data.text);
+    await page.locator('.sheet-tab', { hasText: 'Target' }).click();
+    const original = ['0|Left', '3|Right'];
+    const pasted = [data.text + '|Left', '3|Right'];
+    await expect.poll(() => body(page)).toEqual(original);
+    await paste_cell(page, 0, data);
+    await expect.poll(() => body(page)).toEqual(pasted);
+    await step(page, 'undo', original);
+    await step(page, 'redo', pasted);
+    await close_viewer();
+
+    const reopened = await launch_structural_viewer(path.join(test_root, 'user-data'), file);
+    app = reopened.app;
+    await install_dialog_capture(app);
+    await wait_for_grid(reopened.page);
+    await reopened.page.locator('.sheet-tab', { hasText: 'Target' }).click();
+    await expect.poll(() => body(reopened.page)).toEqual(pasted);
+    await save_changes(reopened.page);
+    const xml = ZipPackage.open(new Uint8Array(fs.readFileSync(file))).read_text('/xl/worksheets/sheet2.xml');
+    expect(xml).toContain('<c r="A2" s="5"><v>0.3333333333333333</v></c>');
+    expect(await take_dialogs(app)).toEqual([]);
+});
+
 test('copying a pending Undo keeps the stored number and style across Save and Redo', async () => {
     test.setTimeout(120_000);
     const { file, page } = await open_file('copy.xlsx', Buffer.from(build_fixture_xlsx({

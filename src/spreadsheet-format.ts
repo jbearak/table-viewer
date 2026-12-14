@@ -563,6 +563,7 @@ export interface XlsxEditPreviewOptions {
     readonly was_iso_date?: boolean;
     /** Rich/styled edits are saved as text and must not receive numeric formatting. */
     readonly force_text?: boolean;
+    readonly copiedNumber?: true;
     /** The date the cell holds now, which fills the parts a typed date leaves out. */
     readonly current_date_serial?: number;
 }
@@ -580,6 +581,7 @@ export function format_xlsx_edit_preview(
         display_date_serial: (text) => display_date_to_serial(
             text, format.code, format.date1904 ? 1 : 0, { current_serial: options.current_date_serial },
         ),
+        copiedNumber: options.copiedNumber,
         was_boolean: options.was_boolean,
         was_iso_date: options.was_iso_date,
         is_text_format: is_text_number_format(format.code),

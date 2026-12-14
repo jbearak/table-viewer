@@ -20,7 +20,7 @@
  * `inserted_rows` (a source scan in `pending-changes.test.ts` enforces that).
  */
 
-import { is_file_digest } from './cell-basis';
+import { is_file_digest, packed_number_kind, PACKED_NUMBER_SAVING } from './cell-basis';
 import { MAX_HISTORY_ACTION_CELLS, MAX_HISTORY_ACTION_ENCODED_BYTES } from './history-limits';
 import { is_plain_record } from './plain-record';
 import { is_cell_highlight_color, type CellHighlightColor } from './cell-highlight-colors';
@@ -1739,6 +1739,9 @@ function measure_pending_cells<T>(
     let regular = 2;
     let shared_digest: string | undefined;
     let repeated_bytes = 0;
+    let number_savings = 0;
+    // A mixed basis or a single ordinary cell stays entirely unpacked.
+    const ordinary_bytes = () => repeated_bytes ? regular - repeated_bytes - number_savings : regular;
     let page = 0;
     let versioned = 0;
     let count = 0;
@@ -1772,13 +1775,19 @@ function measure_pending_cells<T>(
                 shared_digest = undefined;
                 repeated_bytes = 0;
             }
+            const kind = shared_digest && is_plain_record(value) ? packed_number_kind(value) : undefined;
+            if (kind !== undefined) number_savings += PACKED_NUMBER_SAVING[kind]!;
             regular += cost + (regular > 2 ? 1 : 0);
-            if (regular - repeated_bytes > limit) pending_row_error('exceed the encoded-byte safety bound');
+            // The second ordinary cell can make both entries smaller by
+            // enabling packing. A lone entry is checked after the loop.
+            if ((!shared_digest || repeated_bytes > 0) && ordinary_bytes() > limit) {
+                pending_row_error('exceed the encoded-byte safety bound');
+            }
             if (output) output.remaining[key] = entry;
         }
     }
-    if (regular - repeated_bytes > limit) pending_row_error('exceed the encoded-byte safety bound');
-    return regular - repeated_bytes;
+    if (ordinary_bytes() > limit) pending_row_error('exceed the encoded-byte safety bound');
+    return ordinary_bytes();
 }
 
 export function split_restore_cells<T>(cells: Readonly<Record<string, T>>): CellPages<T> {

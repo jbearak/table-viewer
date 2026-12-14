@@ -152,6 +152,7 @@ export function entry_from_wire_overlay(
             baseKind: base.kind,
             baseDigest: base.baseDigest,
             valueKind: value.kind === 't' ? 't' : undefined,
+            copiedNumber: value.kind === 'n' && !value.restore ? true : undefined,
             storedValue: value.restore,
             writeValue: dimension.writeValue,
             retainValue: dimension.retainValue,

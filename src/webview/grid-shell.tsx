@@ -39,6 +39,7 @@ import {
 import type { RenderedCell, SheetMeta } from '../data-source/interface';
 import {
     EMPTY_TRANSFORM,
+    copied_number_intent,
     dirty_entry_value_dimension_present,
     latest_dirty_value_edit_order,
     type CellHighlightColor,
@@ -145,6 +146,7 @@ import {
 import {
     copied_cell_text,
     copied_literal,
+    copied_number_text,
     format_selection_tsv,
     copy_truncation_message,
     DEFAULT_MAX_COPY_SOURCE_BYTES,
@@ -237,12 +239,14 @@ import {
     type ParsedCellEdit,
     type EqualsIntent,
 } from '../cell-edit-model';
-import { cell_date_serial, format_xlsx_edit_preview, type XlsxNumberFormat } from '../spreadsheet-format';
+import { cell_date_serial, format_xlsx_edit_preview, number_format_is_date, type XlsxNumberFormat } from '../spreadsheet-format';
 import { MAX_SHEET_ROWS } from '../spreadsheet-safety';
 import type { CopiedCellVersions } from './copied-cell-versions';
-import { recordTextCopy, type TextCopyRow } from './glide-data-grid/data-editor/copy-paste';
+import { COPIED_NUMBER, recordTextCopy, type TextCopyRow } from './glide-data-grid/data-editor/copy-paste';
 import { joinSelectionRanges } from './glide-data-grid/data-editor/data-editor-fns';
 import {
+    is_text_number_format,
+    needs_copied_number,
     xlsx_edit_writes_formula,
     xlsx_runs_require_inline_string,
     xlsx_number_read_back,
@@ -516,7 +520,7 @@ const moved_presentation_cache = new WeakMap<MovedCellFormat, WeakMap<RenderedCe
  */
 function moved_presentation_cell(
     cell: RenderedCell | null | undefined,
-    dirty: CsvDirtyEntry | undefined,
+    dirty: Pick<CsvDirtyEntry, 'movedFrom' | 'storedValue'> | undefined,
     moved_away: number | undefined,
 ): RenderedCell | null | undefined {
     const moved = dirty?.movedFrom?.format !== undefined && dirty.movedFrom.rowIdentity?.kind !== 'pending'
@@ -580,6 +584,7 @@ function cached_dirty_presentation(
             was_iso_date: cell.xlsxIsoDate,
             // A copy or cut of a string shows as the text Save keeps.
             force_text: requires_rich || keeps_stored_text(dirty),
+            copiedNumber: copied_number_intent(dirty),
             current_date_serial: cell_date_serial(cell),
         })
         : undefined;
@@ -724,6 +729,14 @@ const COMPARE_BAND_ALPHA = 0.12;
 const COMPARE_ADDED_BG_FALLBACK = `rgba(76, 175, 80, ${COMPARE_BAND_ALPHA})`;
 const COMPARE_DELETED_BG_FALLBACK = `rgba(229, 75, 75, ${COMPARE_BAND_ALPHA})`;
 
+/** Numeric clipboard spelling for a value shown between edit and reload.
+ * Keep dates and explicitly text-formatted cells on the display path. */
+function numeric_presentation(value: string, format?: XlsxNumberFormat, copied?: true): string | undefined {
+    if (is_text_number_format(format?.code)) return undefined;
+    const raw = copied && needs_copied_number(value) ? value : xlsx_number_read_back(value);
+    return raw !== undefined && format && number_format_is_date(format, Number(raw)) ? undefined : raw;
+}
+
 function pending_rendered_cell(
     cell: PendingRowCell | undefined,
     format: PendingRowFormat,
@@ -741,6 +754,9 @@ function pending_rendered_cell(
         && xlsx_edit_writes_formula(raw, cell?.valueRuns?.runs)
         ? raw
         : undefined;
+    // Unsaved rows still copy the text as entered, including trailing zeros.
+    const is_number = format.kind === 'xlsx' && cell?.valueRuns === undefined
+        && numeric_presentation(raw, number_format) !== undefined;
     return {
         raw: formula === undefined ? raw : '',
         // A number with no number format displays through General once saved.
@@ -755,7 +771,7 @@ function pending_rendered_cell(
         ...(number_format === undefined ? {} : { numberFormat: number_format }),
         bold: font_style?.bold ?? false,
         italic: font_style?.italic ?? false,
-        rawType: raw === '' ? 'empty' : 'string',
+        rawType: raw === '' ? 'empty' : is_number ? 'number' : 'string',
     };
 }
 
@@ -2733,16 +2749,17 @@ export function GridShell({
                 // Formatting off shows the raw value. Styled text that needs
                 // its runs is written as text and keeps its spelling.
                 const literal = keeps_stored_text(dirty) || dirty_requires_rich_text(dirty, original);
-                const raw = xlsx_editing && !literal
-                    ? xlsx_number_read_back(dirty.value) ?? dirty.value
-                    : dirty.value;
+                const number = xlsx_editing && !literal
+                    ? numeric_presentation(dirty.value, original?.numberFormat, copied_number_intent(dirty))
+                    : undefined;
+                const raw = number ?? dirty.value;
                 return {
                     ...(original ?? BLANK_XLSX_CELL),
                     raw: raw === '' ? null : raw,
                     formatted: overlay?.dirty_display ?? dirty.value,
                     richText: overlay?.dirty_rich,
                     numericRaw: undefined,
-                    rawType: literal ? 'string' : undefined,
+                    rawType: number !== undefined ? 'number' : literal ? 'string' : undefined,
                     comparisonKey: undefined,
                     filterKey: undefined,
                     rawByteLength: undefined,
@@ -10061,8 +10078,10 @@ export function GridShell({
                     link_modifier_held,
                     diff_colors,
                 );
-                return pending_id === undefined ? grid_cell : {
-                    ...grid_cell,
+                const number = copied_number_text(rendered_cell, sheet_meta.copyRawNumbers);
+                const copy_cell = number !== undefined ? { ...grid_cell, copyNumber: number } : grid_cell;
+                return pending_id === undefined ? copy_cell : {
+                    ...copy_cell,
                     clipboardData: {
                         source: clipboard_source,
                         location: [source_column, projected_row.intendedPhysicalRow],
@@ -10304,12 +10323,17 @@ export function GridShell({
                 diff_colors,
             );
             // No cut or copy provenance for cells the host withheld.
-            if (source_row === undefined || row_withheld) return grid_cell;
+            if (row_withheld) return grid_cell;
             // A link-only entry leaves the value, its formula and its kind
             // to the loaded cell, as the copied text does.
             const value_dirty = dirty !== undefined && dirty_entry_value_dimension_present(dirty)
                 ? dirty
                 : undefined;
+            const number = value_dirty
+                ? (sheet_meta.copyRawNumbers && copied_number_intent(value_dirty) ? value_dirty.value : undefined)
+                : copied_number_text(loaded_cell, sheet_meta.copyRawNumbers);
+            const copy_cell = number !== undefined ? { ...grid_cell, copyNumber: number } : grid_cell;
+            if (source_row === undefined) return copy_cell;
             const dirty_formula_source = edit_syntax === 'markdown'
                 && value_dirty !== undefined
                 && xlsx_edit_writes_formula(value_dirty.value, value_dirty.valueRuns?.runs)
@@ -10331,7 +10355,7 @@ export function GridShell({
                     : undefined
             );
             return {
-                ...grid_cell,
+                ...copy_cell,
                 clipboardData: {
                     source: clipboard_source,
                     location: [source_column, source_row],
@@ -10357,6 +10381,7 @@ export function GridShell({
             get_merge_anchor,
             is_row_withheld,
             show_formatting,
+            sheet_meta.copyRawNumbers,
             version,
             git_compare,
             // `version` above also bumps when a compareDiff sidecar lands, so
@@ -10400,16 +10425,13 @@ export function GridShell({
         ],
     );
 
+    const copy_formatting = show_formatting && sheet_meta.copyRawNumbers ? 'exceptNumbers' : show_formatting;
+
     /**
-     * Whether pasted text is what Copy writes for this source cell, so the
-     * paste puts back the value the cell already holds.
-     *
-     * Copy writes a cell's display text, and a paste reads it back as typed
-     * text: `6/1/23` in a date cell, `50%`, a rounded `3.14` or a formula's
-     * result would each replace the value it was copied from, as typing them
-     * would. A cell that shows exactly the pasted text, with no pending
-     * value edit (a pending link alone is not one), keeps its value. Formula text is a formula decision even when it
-     * matches (see `formula_gesture`), so it still pastes.
+     * Pasting a cell's own copied value back should leave the cell alone.
+     * Treating it as typed text could turn a date into a string or replace
+     * a formula with its result. Formula source still goes through
+     * `formula_gesture`.
      *
      * Asked only of a verified copy returning to the cell it was copied from
      * (`copiedFrom`). Other text that merely looks the same, such as `6` over
@@ -10427,9 +10449,9 @@ export function GridShell({
             ) return false;
             if (edit_syntax === 'markdown' && xlsx_edit_writes_formula(text, undefined)) return false;
             const cell = get_cell_for_source_ref.current(source_row, source_column);
-            return cell != null && copied_cell_text(cell, show_formatting) === text;
+            return cell != null && copied_cell_text(cell, copy_formatting) === text;
         },
-        [edit_syntax, show_formatting, store],
+        [copy_formatting, edit_syntax, store],
     );
 
     /**
@@ -10576,17 +10598,24 @@ export function GridShell({
             const literal_paste = (copied_from: EditListItem['copiedFrom']): true | 'string' | undefined => (
                 edit_syntax === 'markdown' ? copied_from?.literal : undefined
             );
-            // Pending rows and columns cannot hold a stored-cell reference.
-            // Keep the captured value instead of its rounded clipboard text.
-            // A number's font must not turn it into a rich string on Save.
+            // Pending rows and columns can only store editor input. Keep the
+            // captured value and report numbers the input policy saves as text.
             let value_copies = 0;
-            const pending_copy = (origin: EditListItem['copiedFrom']): ParsedCellEdit | undefined => {
+            let text_numbers = 0;
+            const pending_copy = (origin: EditListItem['copiedFrom'], text: string): ParsedCellEdit | undefined => {
                 if (source !== 'paste' || !origin) return undefined;
                 const copy = origin.version;
-                if (origin.valueOnly || (copy && !copy.typed)) value_copies++;
+                if (origin.copiedNumber && needs_copied_number(copy?.parsed.text ?? text)) text_numbers++;
+                else if (origin.valueOnly || (copy && !copy.typed)) value_copies++;
                 return copy && !copy.typed && !copy.literal ? { text: copy.parsed.text } : copy?.parsed;
             };
             const report_value_copies = () => {
+                if (text_numbers) host_bridge.postMessage({
+                    type: 'showWarning',
+                    message: text_numbers === 1
+                        ? '1 number was pasted as text in a new row or column to keep all its digits.'
+                        : text_numbers.toLocaleString() + ' numbers were pasted as text in new rows or columns to keep all their digits.',
+                });
                 if (value_copies) host_bridge.postMessage({
                     type: 'showWarning',
                     message: value_copies === 1
@@ -10613,11 +10642,12 @@ export function GridShell({
                 const target = captured
                     ?? pending_column_overlay_target(item.location[0], item.location[1]);
                 if (target === undefined) continue;
+                const text = item_text(item.value);
                 column_edits.push({
                     pendingColumnId: target.pendingColumnId,
                     rowKey: target.rowKey,
-                    text: item_text(item.value),
-                    parsed: pending_copy(item.copiedFrom),
+                    text,
+                    parsed: pending_copy(item.copiedFrom, text),
                     equalsIntent: source === 'edit' ? equals_at(item.location) : undefined,
                     ...(literal_paste(item.copiedFrom) === undefined ? {} : { literal: literal_paste(item.copiedFrom) }),
                 });
@@ -10637,6 +10667,17 @@ export function GridShell({
             const edits: CellValueEdit[] = [];
             const pending_before = pending_store.snapshot();
             const dirty_before = store.snapshot();
+            // A value paste replaces an unsaved restore, but keeps the
+            // destination's formatting, including any earlier cut.
+            const accepts_number = (row: number, column: number): boolean => {
+                const key = cell_key(row, column);
+                const destination = moved_presentation_cell(
+                    get_cell_for_source_ref.current(row, column),
+                    { movedFrom: dirty_before.get(key)?.movedFrom },
+                    moved_away_ref.current.get(key),
+                );
+                return !is_text_number_format(destination?.numberFormat?.code);
+            };
             // What a cut moves, read before the gesture lands so a block cut
             // moves every cell at once: the saved cell whose stored value it is,
             // and that value as the grid holds it (see `cut_move_origin`). Only
@@ -10815,8 +10856,9 @@ export function GridShell({
                             })();
                     const link = move_gesture ? cut_link(movedFromRowIdentity, moved_source) : existing?.link;
                     const origin = moved_origin(movedFromRowIdentity, moved_source, text);
+                    if (origin?.copiedNumber) text_numbers++;
                     const parsed = origin?.parsed
-                        ?? (move_gesture ? undefined : pending_copy(copiedFrom))
+                        ?? (move_gesture ? undefined : pending_copy(copiedFrom, text))
                         ?? parse_committed_edit(text, edit_syntax, literal_paste(copiedFrom),
                             source === 'edit' ? equals_at(location) : undefined);
                     const formula_fields = commit_formula_fields(
@@ -10937,13 +10979,18 @@ export function GridShell({
                         formula_gesture
                         && xlsx_edit_writes_formula(text, undefined)
                     );
+                const number_origin = source === 'paste' && !move_gesture
+                    && sheet_meta.copyRawNumbers && copiedFrom?.copiedNumber;
+                const literal = number_origin && !accepts_number(source_row, source_column)
+                    ? 'string' : literal_paste(copiedFrom);
                 edits.push({
                     source_row,
                     source_col: source_column,
                     value: copied?.parsed.text ?? text,
-                    ...(literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
+                    ...(literal === undefined ? {} : { literal }),
                     ...(copied === undefined ? {} : { parsed: copied.parsed, copied }),
                     ...(copiedFrom?.valueOnly ? { copiedAsValue: true } : {}),
+                    ...(number_origin && literal !== 'string' ? { copiedNumber: true as const } : {}),
                     equalsIntent: source === 'edit' ? equals_at(location) : undefined,
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }
@@ -10991,6 +11038,7 @@ export function GridShell({
                             },
                             ...(origin?.parsed === undefined ? {} : { parsed: origin.parsed }),
                             ...(origin?.copied === undefined ? {} : { copied: origin.copied }),
+                            ...(origin?.copiedNumber ? { copiedNumber: true as const } : {}),
                         };
                     })()),
                 });
@@ -11323,6 +11371,7 @@ export function GridShell({
             edit_syntax,
             history_capture,
             paste_history_for,
+            sheet_meta.copyRawNumbers,
             refuse_waiting_paste_rows,
             pasted_copy_of_cell,
             source_generation,
@@ -12698,7 +12747,8 @@ export function GridShell({
                 // the grid shows it: its text is the base it was taken from.
                 const entry = value_entry(dirty.get(key));
                 // A pending formula copies as it renders for the current layouts.
-                const displayed_value = live?.kind === 'source' && live.key === key
+                const editing = live?.kind === 'source' && live.key === key;
+                const displayed_value = editing
                     ? live.value
                     : entry !== undefined
                         && edit_syntax === 'markdown'
@@ -12713,7 +12763,7 @@ export function GridShell({
                     formatted: displayed_value,
                     bold: source_cell?.bold ?? false,
                     italic: source_cell?.italic ?? false,
-                    rawType: 'string',
+                    rawType: entry && !editing && copied_number_intent(entry) ? 'number' : 'string',
                 };
             }
             return displayed_row ?? source_cells;
@@ -12774,7 +12824,7 @@ export function GridShell({
                 return row_cells_read;
             },
             merge_index,
-            show_formatting,
+            copy_formatting,
             max_rows,
             (display_row, texts) => {
                 const projected = pending_projection.row_at(display_row);
@@ -12800,8 +12850,10 @@ export function GridShell({
                                 locationRow: source_row,
                             },
                 );
-                for (const column of selection.source_columns) {
-                    literal.push(literal_cell(display_row, projected, source_row, row_cells_read, column));
+                for (const [index, column] of selection.source_columns.entries()) {
+                    const number = texts[index] !== ''
+                        && copied_number_text(row_cells_read?.[column], sheet_meta.copyRawNumbers) !== undefined;
+                    literal.push(number ? COPIED_NUMBER : literal_cell(display_row, projected, source_row, row_cells_read, column));
                 }
             },
             // A Parquet or .dta sheet's row weight can lag its text (rows that
@@ -12862,7 +12914,8 @@ export function GridShell({
         sheet_meta.columnCount,
         sheet_meta.columnNamesShortened,
         sheet_meta.pagedByMeasuredText,
-        show_formatting,
+        sheet_meta.copyRawNumbers,
+        copy_formatting,
         safe_write_to_clipboard,
         store,
     ]);
@@ -13095,9 +13148,9 @@ export function GridShell({
         const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
         return tsv_line_bytes(copy_columns.map((column) => {
             const cell = cells?.[column];
-            return cell == null ? '' : copied_cell_text(cell, show_formatting);
+            return cell == null ? '' : copied_cell_text(cell, copy_formatting);
         }), has_previous);
-    }, [copy_columns, get_row, pending_projection, show_formatting]);
+    }, [copy_columns, copy_formatting, get_row, pending_projection]);
     const copy_sheet = useCallback(async () => {
         if (row_count === 0 || display_column_count === 0) return;
         // A page carries every source column even when most are hidden, so the

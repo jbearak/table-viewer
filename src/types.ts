@@ -15,6 +15,7 @@ import type {
     WorkbookSnapshotIdentity,
 } from './viewer-snapshot';
 import { is_xlsx_formula_text } from './xlsx-formula';
+import { needs_copied_number } from './xlsx-cell-value';
 import {
     hyperlinks_equal,
     is_matching_rich_text,
@@ -73,7 +74,7 @@ import type { ColumnIdentity } from './worksheet-layout';
 import { is_plain_record } from './plain-record';
 import { sanitized_moved_cell_format, moved_cell_formats_equal, type MovedCellFormat } from './moved-cell-format';
 export { sanitized_moved_cell_format, type MovedCellFormat } from './moved-cell-format';
-import { own_stored_cell_restore, stored_cell_restores_equal, stored_cells_match, type StoredCellRestore } from './stored-cell';
+import { is_cell_version, own_stored_cell_restore, stored_cell_restores_equal, stored_cells_match, type StoredCellRestore } from './stored-cell';
 import type { WorksheetStoredCellKeys, WorksheetStoredCellWrites } from './stored-cell-receipt';
 import { is_canonical_cell_key } from './cell-key';
 import { MAX_SHEET_COLUMNS } from './spreadsheet-safety';
@@ -2317,6 +2318,8 @@ export interface CsvDirtyEntry {
      * value sets it, and any other write of the value drops it.
      */
     readonly valueKind?: 't';
+    /** The value is an existing Excel number beyond the precision accepted for typed text. */
+    readonly copiedNumber?: true;
     /**
      * The stored cell `value` puts back, exactly, when Undo or Redo brought it
      * back over a cell a Save wrote (see `stored-cell.ts`): Save writes this
@@ -2756,6 +2759,13 @@ export function move_provenance_equal(
 
 export type CsvDirtyMap = Readonly<Record<string, CsvDirtyEntry>>;
 
+/** A version from Copy or Undo can also supply a number beyond typed precision. */
+export function copied_number_intent(entry: CsvDirtyEntry): true | undefined {
+    const cell = entry.storedValue?.cell;
+    return entry.copiedNumber ?? (is_cell_version(cell) && cell.kind === 'n' && needs_copied_number(entry.value)
+        ? true : undefined);
+}
+
 export interface DirtyEntryOptions {
     readonly baseFormula?: true;
     readonly baseKind?: StoredCellKind;
@@ -2763,6 +2773,7 @@ export interface DirtyEntryOptions {
     readonly baseDigest?: string;
     readonly fileKindUnknown?: true;
     readonly valueKind?: 't';
+    readonly copiedNumber?: true;
     readonly storedValue?: StoredCellRestore;
     readonly observedBase?: CsvObservedFileBase;
     readonly writeValue?: true;
@@ -2800,6 +2811,8 @@ export function make_dirty_entry(
         ...(options.baseDigest !== undefined ? { baseDigest: options.baseDigest } : {}),
         ...(options.fileKindUnknown === true ? { fileKindUnknown: true as const } : {}),
         ...(options.valueKind === 't' ? { valueKind: 't' as const } : {}),
+        ...(options.copiedNumber && !options.valueKind && needs_copied_number(value)
+            ? { copiedNumber: true as const } : {}),
         ...(options.storedValue !== undefined && options.storedValue.value === value
             ? { storedValue: options.storedValue }
             : {}),
@@ -2852,6 +2865,7 @@ export function copy_dirty_entry(
             baseDigest: merged.baseDigest,
             fileKindUnknown: merged.fileKindUnknown,
             valueKind: merged.valueKind,
+            copiedNumber: same_value ? merged.copiedNumber : overrides.copiedNumber,
             storedValue: same_value || Object.prototype.hasOwnProperty.call(overrides, 'storedValue')
                 ? merged.storedValue
                 : undefined,
@@ -3062,6 +3076,7 @@ export function sanitized_dirty_entry(entry: {
     readonly baseDigest?: unknown;
     readonly fileKindUnknown?: unknown;
     readonly valueKind?: unknown;
+    readonly copiedNumber?: unknown;
     readonly storedValue?: unknown;
     readonly link?: unknown;
     readonly baseLink?: unknown;
@@ -3169,6 +3184,7 @@ export function sanitized_dirty_entry(entry: {
             baseDigest: is_file_digest(entry.baseDigest) ? entry.baseDigest : undefined,
             fileKindUnknown: entry.fileKindUnknown === true ? true : undefined,
             valueKind: entry.valueKind === 't' ? 't' : undefined,
+            copiedNumber: entry.copiedNumber === true ? true : undefined,
             storedValue: entry.storedValue === undefined ? undefined : own_stored_cell_restore(entry.storedValue),
             writeValue: entry.writeValue === true ? true : undefined,
             retainValue: entry.retainValue === true ? true : undefined,
@@ -3267,6 +3283,9 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
     if (value.baseDigest !== undefined && !is_file_digest(value.baseDigest)) return false;
     if (value.fileKindUnknown !== undefined && value.fileKindUnknown !== true) return false;
     if (value.valueKind !== undefined && value.valueKind !== 't') return false;
+    if (value.copiedNumber !== undefined && (
+        value.copiedNumber !== true || value.valueKind !== undefined || !needs_copied_number(value.value)
+    )) return false;
     if (value.storedValue !== undefined) {
         const restore = own_stored_cell_restore(value.storedValue);
         if (restore === undefined || restore.value !== value.value) return false;
@@ -3367,6 +3386,7 @@ export function dirty_entries_equal(
         && left.baseDigest === right.baseDigest
         && left.fileKindUnknown === right.fileKindUnknown
         && left.valueKind === right.valueKind
+        && left.copiedNumber === right.copiedNumber
         && stored_cell_restores_equal(left.storedValue, right.storedValue)
         && optional_runs_equal(left.baseRuns, right.baseRuns)
         && optional_links_equal(left.link, right.link)
@@ -3403,6 +3423,7 @@ export function dirty_entry_value_dimension_present(entry: CsvDirtyEntry): boole
     // durable membership marker is the exception: it says an older value entry
     // was extended with a link and must keep behaving as a value dimension.
     return entry.link === undefined
+        || entry.copiedNumber === true
         || entry.retainValue === true
         || entry.writeValue === true
         || entry.movedFrom !== undefined
@@ -3430,6 +3451,7 @@ export function dirty_entry_base_formatting_unknown(entry: CsvDirtyEntry): boole
  */
 export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     if (!dirty_entry_value_dimension_present(entry)) return false;
+    if (entry.copiedNumber) return true;
     // A restore puts back another stored cell than the one it expects, however
     // alike the two read (`1` over `1.0`, the number 1000 over the text): a
     // write, though the file's text already reads as the value. So is one the
@@ -4019,6 +4041,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'baseDigest',
     'fileKindUnknown',
     'valueKind',
+    'copiedNumber',
     'storedValue',
     'link',
     'baseLink',

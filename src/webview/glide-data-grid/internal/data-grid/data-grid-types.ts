@@ -322,6 +322,8 @@ export interface BaseGridCell {
     readonly contentAlign?: "left" | "right" | "center";
     readonly cursor?: CSSProperties["cursor"];
     readonly copyData?: string;
+    /** Numeric spelling to use for Copy. Cut still carries its own display and move metadata. */
+    readonly copyNumber?: string;
     /**
      * Workbook-aware clipboard identity. Generic clipboard text still comes
      * from `copyData`; this payload is emitted only as validated Table Viewer
@@ -341,7 +343,7 @@ export interface BaseGridCell {
         /**
          * The copied text is the cell's literal value, not markup, so a paste
          * must not read it as formatting. `"string"` also records that the
-         * cell held a string (not yet used to save the paste as text).
+         * cell held a string so an in-app paste can keep the text type.
          */
         readonly literal?: LiteralKind;
     };
@@ -542,6 +544,7 @@ export type PasteOrigin = {
     /** Only present for this window's verified in-app copy. */
     readonly version?: import("../../../copied-cell-versions").CopiedCellVersion;
     readonly valueOnly?: true;
+    readonly copiedNumber?: true;
     /** The copied text is a literal value (see `clipboardData.literal`). */
     readonly literal?: LiteralKind;
     /** The cell it was copied from, when that is on the destination's worksheet. */

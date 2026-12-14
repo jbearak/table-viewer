@@ -15,7 +15,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { test, expect } from '@playwright/test';
-import type { ElectronApplication, Page } from '@playwright/test';
+import type { ElectronApplication, Locator, Page } from '@playwright/test';
 import {
     hot_journal_present,
     isolated_user_data,
@@ -52,12 +52,13 @@ async function click_grid_cell(
     page: Page,
     cell: { column: number; row: number },
     offset: { x: number; y: number },
-): Promise<void> {
+): Promise<Locator> {
     const target = page.locator(`#glide-cell-${cell.column}-${cell.row}`);
     await target.waitFor({ state: 'attached' });
     const box = (await page.locator(GRID_CANVAS).first().boundingBox())!;
     await page.mouse.click(box.x + offset.x, box.y + offset.y);
     await expect(target).toHaveAttribute('aria-selected', 'true');
+    return target;
 }
 
 /**
@@ -68,8 +69,9 @@ async function click_grid_cell(
  * exercises the same CAS, revision, and commit path without changing the fixture.
  */
 async function apply_sort(page: Page): Promise<void> {
-    await click_grid_cell(page, { column: 1, row: 0 }, { x: 120, y: 50 });
-    await page.keyboard.press('Shift+Alt+A');
+    const cell = await click_grid_cell(page, { column: 1, row: 0 }, { x: 120, y: 50 });
+    // The cell can stay selected while keyboard focus moves elsewhere during startup.
+    await cell.press('Shift+Alt+A');
     await expect(page.locator('.sort-strip .sort-chip')).toHaveCount(1);
 }
 
