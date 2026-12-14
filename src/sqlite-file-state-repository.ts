@@ -1,3 +1,4 @@
+import { uptime } from 'node:os';
 import {
     SQLITE_FILE_STATE_EXHAUSTION_SENTINEL,
     SQLITE_FILE_STATE_MAX_COUNTER,
@@ -445,7 +446,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         if (tx.safe_integer(result.changes, 'store timestamp changes') !== 1) malformed();
     }
 
-    #write_entry_row(value: PersistedKeyedStateEntry): void {
+    #write_entry_row(value: PersistedKeyedStateEntry): boolean {
         const state = validate_entry(value);
         const promote = stored_pending_edits_version(state) === 3;
         if (promote || (state as PerFileState).structuralRekeyIntent !== undefined) {
@@ -495,6 +496,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             copy?.sourceRevision ?? null,
         );
         if (this.#tx.safe_integer(result.changes, 'entry write changes') !== 1) malformed();
+        return promote;
     }
 
     /**
@@ -509,13 +511,22 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         // keeps a lease until it has also cleared the accepted draft. The
         // fence affects the entire database, so let every such Save finish,
         // including on other paths. Crashed processes can leave leases behind.
-        const leases = tx.prepare(`SELECT DISTINCT s.process_id, l.current_entry_path FROM entry_leases l
-            JOIN writer_sessions s ON s.writer_session_id = l.writer_session_id
-            WHERE l.writer_session_id <> ? AND l.lease_id NOT GLOB ?`)
-            .all(this.#writerSessionId, VERSIONED_ENTRY_LEASE_PREFIX + '*');
+        const leases = tx.prepare(`SELECT DISTINCT s.process_id, s.last_activity_at_ms, l.current_entry_path
+            FROM entry_leases l JOIN writer_sessions s ON s.writer_session_id = l.writer_session_id
+            WHERE l.writer_session_id <> ? AND l.lease_id NOT GLOB ?
+            AND (s.last_activity_at_ms >= ? OR EXISTS (
+                SELECT 1 FROM entries WHERE path = l.current_entry_path AND has_pending_edits = 1
+            ))`).all(this.#writerSessionId, VERSIONED_ENTRY_LEASE_PREFIX + '*', this.#now() - 10 * 60_000);
         let other = false;
         for (const lease of leases) {
             const pid = integer(tx, lease.process_id, 'lease owner', 1);
+            // A recycled PID cannot own a lease from before boot (or our
+            // process start). An idle peer with no accepted draft must
+            // transact before writing. A paused Save with a durable draft
+            // remains protected however long the write takes.
+            const last = integer(tx, lease.last_activity_at_ms, 'lease activity');
+            const lifetime = pid === process.pid ? process.uptime() : uptime();
+            if (last + 5_000 < this.#now() - lifetime * 1000) continue;
             try {
                 process.kill(pid, 0); // Test existence only. No signal is sent.
             } catch (error) {
@@ -557,8 +568,8 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             if (ids.has(stage.id)) malformed();
             ids.add(stage.id);
         }
-        this.#write_entry_row(value.entry);
-        this.write_authority_stages(value.entry.path, value.stages);
+        const promoted = this.#write_entry_row(value.entry);
+        this.write_authority_stages(value.entry.path, value.stages, promoted);
     }
 
     insert_empty_entry(value: PersistedKeyedStateEntryMetadata): void {
@@ -624,6 +635,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
     write_authority_stages(
         path: string,
         stages: readonly PersistedAuthorityStageRecord[],
+        keeps_v3 = false,
     ): void {
         const tx = this.#write_tx();
         const ids = new Set<string>();
@@ -641,6 +653,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             const json = stage.nextState === undefined ? null : stringify_stored_per_file_state(stage.nextState);
             if (stage.nextState !== undefined && stored_pending_edits_version(stage.nextState) === 3) {
                 this.#check_legacy_writers(path, true);
+                keeps_v3 = true;
             }
             const result = insert.run(
                 path,
@@ -655,7 +668,9 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             );
             if (tx.safe_integer(result.changes, 'authority stage insert changes') !== 1) malformed();
         }
-        this.#release_version_reader_if_idle();
+        // An entry or stage we just installed still needs the fence.
+        // Avoid a database-wide JSON scan on each versioned keystroke.
+        if (!keeps_v3) this.#release_version_reader_if_idle();
     }
 
     delete_authority_stages_before(boundary: number): readonly string[] {

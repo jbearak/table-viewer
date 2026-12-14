@@ -193,8 +193,10 @@ test('a copy taken before another Save survives pasting, closing and relaunching
             body: '<sheetData>' + row(1, [cell('A1', 'Left'), cell('B1', 'Right')])
                 + '<row r="2"><c r="A2" t="e"><v>#DIV/0!</v></c><c r="B2"><v>12</v></c></row>'
                 + row(3, [cell('A3', 3), cell('B3', 4)]) + '</sheetData>',
-        }],
+        }, sheet('Archive', Array.from({ length: 8000 }, (_, i) => [i, i * 13]))],
     })));
+    // Exercise both the Copy and Save worker paths in the built app.
+    expect(fs.statSync(file).size).toBeGreaterThan(64 * 1024);
     await expect.poll(() => body(page)).toEqual(['#DIV/0!|12', '3|4']);
     const data = await copy_cell(page, 0);
     expect(data.text).toBe('#DIV/0!');

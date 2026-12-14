@@ -192,6 +192,8 @@ export interface ViewerHost {
     readonly gitLfs?: GitLfsPort;
     /** Absent on hosts that write XLSX workbooks on the calling thread. */
     readonly xlsxWorkbookWriter?: XlsxWorkbookWriterPort;
+    /** Capture on the gesture's immutable source while the UI stays responsive. */
+    readonly captureXlsxCells?: typeof import('./xlsx-worker').capture_in_worker;
 }
 
 /** ',' for .csv (and anything else), '\t' for .tsv — chosen by extension. */

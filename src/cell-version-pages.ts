@@ -69,10 +69,11 @@ export function version_id(record: VersionRecord): string {
  * across a column avoids storing its fingerprint hundreds of thousands
  * of times. Each cell can be decoded without another page.
  */
-export function pack_versions(ids: Iterable<string>, records: ReadonlyMap<string, VersionRecord>): string[] {
+export function pack_versions(ids: Iterable<string>, records: Pick<ReadonlyMap<string, VersionRecord>, 'get'>): string[] {
     const pages: string[] = [];
     let groups = new Map<string, string[]>();
     let bytes = 2;
+    let cost = 0;
     const flush = () => {
         if (groups.size === 0) return;
         const parts: string[] = [];
@@ -84,6 +85,8 @@ export function pack_versions(ids: Iterable<string>, records: ReadonlyMap<string
     for (const id of ids) {
         const record = records.get(id);
         if (record === undefined) throw new Error('Missing draft cell version.');
+        cost += record.cost;
+        if (cost > MAX_VERSION_STORAGE_BYTES) throw new RangeError('Version directory exceeds the history budget.');
         const { dependency, encoded } = record;
         const size = Buffer.byteLength(encoded) + 1;
         const header = dependency.length + 5;

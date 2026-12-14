@@ -2,19 +2,15 @@
 // every window while the package is rebuilt. The controller still owns every
 // check, the disk write, and host state; the worker only turns bytes and edits
 // into bytes.
-import { Worker, type ResourceLimits } from 'node:worker_threads';
+import { run_in_worker } from '../../src/xlsx-worker';
+import type { ResourceLimits } from 'node:worker_threads';
 import {
     run_xlsx_workbook_write_job,
     xlsx_workbook_write_error,
-    type XlsxWorkbookWriteFailure,
     type XlsxWorkbookWriteJob,
     type XlsxWorkbookWriteOutput,
     type XlsxWorkbookWriterPort,
 } from '../../src/xlsx-workbook-write-job';
-
-export type XlsxWorkbookWriteReply =
-    | { readonly ok: true; readonly output: XlsxWorkbookWriteOutput }
-    | { readonly ok: false; readonly failure: XlsxWorkbookWriteFailure };
 
 /** Where a write ran: a test or log can tell a worker write from a fallback. */
 export type XlsxWorkbookWritePath = 'worker' | 'inProcess' | 'fallback';
@@ -72,38 +68,4 @@ export function create_worker_xlsx_workbook_writer(
             return reply.output;
         },
     };
-}
-
-/** Resolves with the worker's one reply; rejects if it never gives one. */
-function run_in_worker(
-    worker_path: string,
-    job: XlsxWorkbookWriteJob,
-    resource_limits: ResourceLimits | undefined,
-): Promise<XlsxWorkbookWriteReply> {
-    return new Promise((resolve, reject) => {
-        const worker = new Worker(worker_path, resource_limits === undefined ? {} : { resourceLimits: resource_limits });
-        // A write in flight must not keep a quitting app alive.
-        worker.unref();
-        let settled = false;
-        const settle = (finish: () => void): void => {
-            if (settled) return;
-            settled = true;
-            worker.removeAllListeners();
-            // Keep a listener so a late error cannot become an uncaught exception.
-            worker.on('error', () => {});
-            void worker.terminate();
-            finish();
-        };
-        worker.once('message', (reply: XlsxWorkbookWriteReply) => settle(() => resolve(reply)));
-        worker.once('messageerror', (error) => settle(() => reject(error)));
-        worker.once('error', (error) => settle(() => reject(error)));
-        worker.once('exit', (code) => settle(() => reject(
-            new Error(`The XLSX write worker exited with code ${code} before replying`),
-        )));
-        try {
-            worker.postMessage(job);
-        } catch (error) {
-            settle(() => reject(error));
-        }
-    });
 }

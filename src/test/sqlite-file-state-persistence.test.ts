@@ -132,7 +132,7 @@ describe('SQLite file-state persistence', () => {
             direct.prepare(`INSERT INTO writer_sessions (
                 writer_session_id, client_kind, client_version, negotiated_protocol, process_id,
                 opened_at_ms, last_activity_at_ms, opened_generation
-            ) VALUES ('prior', 'test', 'old', 1, ?, 0, 0, 1)`).run(process.pid);
+            ) VALUES ('prior', 'test', 'old', 1, ?, ?, ?, 1)`).run(process.pid, Date.now(), Date.now());
             direct.prepare(`INSERT INTO entry_leases VALUES ('bare-legacy-id', 'prior', ?, 0, 1)`).run(file);
             await expect(opened.store.compare_and_set(file, revision, newer)).rejects.toMatchObject({
                 category: 'protocol', metadata: { operation: 'legacy-cell-writer' },

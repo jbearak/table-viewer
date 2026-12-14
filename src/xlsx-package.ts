@@ -72,6 +72,7 @@ import {
     utf8_text,
     worksheet_scan_input,
     xml_character_data,
+    type Span,
 } from './ooxml-worksheet-scan';
 import {
     create_number_format_resolver,
@@ -427,6 +428,7 @@ function append_style_dependency_fingerprint(
     tables: AppendStyleTables,
     cell_style_indexes: readonly (number | null)[],
     row_style_index?: number,
+    theme?: () => string,
 ): string {
     const selected = [...new Set([
         ...cell_style_indexes.map((style) => style ?? row_style_index ?? 0),
@@ -437,10 +439,14 @@ function append_style_dependency_fingerprint(
         return `sha256:${createHash('sha256').update(JSON.stringify({ selected })).digest('hex')}`;
     }
     const used_prefixes = new Set<string>();
-    const canonical = (element: StyleElement | undefined): readonly unknown[] | null =>
-        element === undefined
-            ? null
-            : canonical_style_markup(`${element.open}${element.inner}`, used_prefixes);
+    let theme_dependency: string | undefined;
+    const canonical = (element: StyleElement | undefined): readonly unknown[] | null => {
+        if (element === undefined) return null;
+        const xml = element.open + element.inner;
+        // A color index or font scheme is local to the workbook theme.
+        if (theme && /\stheme\s*=|<(?:[\w.-]+:)?scheme\b/.test(xml)) theme_dependency = theme();
+        return canonical_style_markup(xml, used_prefixes);
+    };
     const referenced = (xf: StyleElement, attribute: string): number => {
         const value = Number(get_xml_attr(xf.open, attribute) ?? 0);
         return Number.isSafeInteger(value) && value >= 0 ? value : -1;
@@ -486,7 +492,7 @@ function append_style_dependency_fingerprint(
                     && used_prefixes.has(name.slice('xmlns:'.length)));
         root = [tables.root_token[1], namespaces];
     }
-    return `sha256:${createHash('sha256').update(JSON.stringify({ root, dependency })).digest('hex')}`;
+    return `sha256:${createHash('sha256').update(JSON.stringify({ root, dependency, theme_dependency })).digest('hex')}`;
 }
 
 function assert_valid_append_style_request(
@@ -1346,17 +1352,21 @@ export function xlsx_stored_cell_kinds(
 function shared_string_items(
     zip: ZipPackage,
     items: ReadonlySet<number>,
-): Map<number, readonly StoredXmlContent[] | undefined> {
-    const found = new Map<number, readonly StoredXmlContent[] | undefined>();
-    if (items.size === 0) return found;
-    const xml = read_part_text(zip, '/xl/sharedStrings.xml');
-    if (xml === null) return found;
+): { get(index: number): readonly StoredXmlContent[] | undefined } {
+    const found = new Map<number, string | readonly StoredXmlContent[] | undefined>();
+    const xml = items.size === 0 ? null : read_part_text(zip, '/xl/sharedStrings.xml');
     let index = 0;
-    iter_elements(xml, 'si', (_open, inner) => {
-        if (items.has(index)) found.set(index, parse_string_item(inner, ''));
+    if (xml !== null) iter_elements(xml, 'si', (_open, inner) => {
+        if (items.has(index)) found.set(index, inner);
         index += 1;
     });
-    return found;
+    return { get(index) {
+        const value = found.get(index);
+        if (typeof value !== 'string') return value;
+        const parsed = parse_string_item(value, '');
+        found.set(index, parsed);
+        return parsed;
+    } };
 }
 
 /**
@@ -1371,16 +1381,27 @@ export function xlsx_stored_cells(
     sheet_index: number,
     keys: Iterable<readonly [number, number]>,
 ): Map<string, StoredCell | null | undefined> {
+    const coordinates = [...keys];
+    const reader = xlsx_stored_cell_reader(raw, sheet_index, coordinates);
+    const cells = new Map<string, StoredCell | null | undefined>();
+    for (const [row, col] of coordinates) {
+        const key = `${row}:${col}`;
+        cells.set(key, reader.get(key));
+    }
+    return cells;
+}
+
+/** Index the requested coordinates, decoding their contents only as the caller spends its budget. */
+export function xlsx_stored_cell_reader(
+    raw: Uint8Array, sheet_index: number, keys: Iterable<readonly [number, number]>,
+): { readonly sheetName?: string; get(key: string): StoredCell | null | undefined } {
     const wanted = new Map<number, Set<number>>();
-    const coordinates: { row: number; col: number }[] = [];
     for (const [row, col] of keys) {
-        coordinates.push({ row, col });
         let cols = wanted.get(row);
         if (cols === undefined) wanted.set(row, cols = new Set());
         cols.add(col);
     }
-    const cells = new Map<string, StoredCell | null | undefined>();
-    if (coordinates.length === 0) return cells;
+    if (wanted.size === 0) return new Map();
     let zip: ZipPackage;
     try {
         zip = ZipPackage.open(raw);
@@ -1398,36 +1419,27 @@ export function xlsx_stored_cells(
     // second validating scan would double this read's cost.
     const sheet_data = worksheet_sheet_data_element(xml);
     if (sheet_data === null) throw new Error('Could not read a worksheet');
-    const sources = new Map<string, { open: string; name: string; inner: string }>();
+    const sources = new Map<string, Span>();
+    const wanted_items = new Set<number>();
     scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
         capture_cell: (row) => wanted.has(row),
         on_cell: (row, col, cell) => {
             if (!wanted.get(row)?.has(col)) return;
-            const open = opening_tag_text(xml, cell);
-            sources.set(`${row}:${col}`, {
-                open,
-                name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
-                inner: cell.inner_end > cell.inner_start
-                    ? Buffer.from(xml.subarray(cell.inner_start, cell.inner_end)).toString('utf8')
-                    : '',
-            });
+            sources.set(`${row}:${col}`, cell);
+            if (get_xml_attr(opening_tag_text(xml, cell), 't') !== 's') return;
+            const inner = utf8_text(xml, cell.inner_start, cell.inner_end);
+            const index = /<(?:[\w.-]+:)?v>\s*(\d{1,10})\s*</.exec(inner)?.[1];
+            if (index !== undefined) wanted_items.add(Number(index));
         },
     });
-    const wanted_items = new Set<number>();
-    for (const source of sources.values()) {
-        if (get_xml_attr(source.open, 't') !== 's') continue;
-        const index = /<(?:[\w.-]+:)?v>\s*(\d{1,10})\s*</.exec(source.inner)?.[1];
-        if (index !== undefined) wanted_items.add(Number(index));
-    }
     const items = shared_string_items(zip, wanted_items);
-    for (const { row, col } of coordinates) {
-        const key = `${row}:${col}`;
-        const source = sources.get(key);
-        cells.set(key, source === undefined
-            ? null
-            : parse_stored_cell(source.open, source.name, source.inner, (index) => items.get(index)));
-    }
-    return cells;
+    return { sheetName: part.name, get(key) {
+        const cell = sources.get(key);
+        if (cell === undefined) return null;
+        const open = opening_tag_text(xml, cell);
+        const name = /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c';
+        return parse_stored_cell(open, name, utf8_text(xml, cell.inner_start, cell.inner_end), items.get);
+    } };
 }
 
 /**
@@ -1899,7 +1911,15 @@ export function xlsx_version_styles(raw: Uint8Array) {
     const zip = ZipPackage.open(raw);
     const context = read_style_write_context(zip);
     const datemode = read_datemode(zip);
-    const fingerprint = create_xlsx_append_style_dependency_fingerprinter(raw);
+    const tables = parse_append_style_tables(read_part_text(zip, '/xl/styles.xml'));
+    let theme_digest: string | undefined;
+    const theme = () => {
+        if (theme_digest !== undefined) return theme_digest;
+        const rels = parse_relationships(read_part_text(zip, WORKBOOK_RELS_PATH) ?? '');
+        const rel = [...rels.values()].find((r) => !r.external && r.type.endsWith('/relationships/theme'));
+        const path = rel ? resolve_target('xl/workbook.xml', rel.target) : 'xl/theme/theme1.xml';
+        return theme_digest = createHash('sha256').update(read_part_bytes(zip, '/' + path) ?? '').digest('hex');
+    };
     const by_style = new Map<number, { dependency: string; format: import('./moved-cell-format').MovedCellFormat }>();
     let metadata: string | undefined;
     return (cell: StoredCell) => {
@@ -1908,7 +1928,7 @@ export function xlsx_version_styles(raw: Uint8Array) {
         if (style === undefined) {
             const code = context.number_format_code(index);
             style = {
-                dependency: `${datemode}:${fingerprint([index])}`,
+                dependency: `${datemode}:${append_style_dependency_fingerprint(tables, [index], undefined, theme)}`,
                 format: {
                     ...context.cell_font_style(index),
                     ...(code === undefined ? {} : {

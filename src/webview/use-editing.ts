@@ -1028,7 +1028,7 @@ export function use_editing(
                         ),
                     };
                 }
-                if (edit.copiedAsValue || (edit.copied && !edit.copied.image)) {
+                if (edit.copiedAsValue || (edit.copied && !edit.copied.image && !edit.copied.typed)) {
                     fallback_count++;
                 } else if (edit.copied?.image && planned.entry?.storedValue) {
                     reserve_copy ??= copy_entry_budget(active_store.snapshot());

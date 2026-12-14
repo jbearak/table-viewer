@@ -804,6 +804,8 @@ export interface SavedCellContent {
      * left out, `stored-cell-receipt.ts`), so what it left there is unknown.
      */
     readonly receiptOmitted?: true;
+    /** Clearing a display-only hyperlink wrote its label as a new cell. */
+    readonly promoted?: true;
     /** The desired version Save consumed, even when the writer had to adapt it. */
     readonly written?: CellImage;
 }
@@ -845,6 +847,10 @@ function value_restored_over_saved(
     if (!value_in_overlay(state)) {
         // Only a value the Save wrote over has an earlier stored cell to restore.
         if (saved.value === undefined || value.restore !== undefined) return value;
+        // Only the linked side held its label on the hyperlink. The clear
+        // side already shows the new stored string and needs no restore.
+        if (saved.promoted && state.kind === 'present' && state.hyperlink.kind === 'present'
+            && state.hyperlink.value === null) return value;
         // Content an earlier Save wrote is known by the cell it left, which
         // the reader may show as other text; otherwise by the text the Save
         // validated against.
@@ -1039,7 +1045,8 @@ function overlay_over_saved(
     // pending row, where a missing list means nobody recorded.
     const base = saved.value ?? recorded!.base;
     const write_value = saved.value === undefined ? recorded?.writeValue : undefined;
-    const retain_value = saved.value === undefined ? recorded?.retainValue : undefined;
+    const retain_value = saved.value === undefined ? recorded?.retainValue
+        : link_present && value.restore && history_values_equal(value, base) ? true : undefined;
     const formatting_known = saved.value === undefined ? recorded?.formattingKnown : true;
     return link_present
         ? combined_overlay(

@@ -4344,7 +4344,7 @@ export type HostMessage =
          * (`stored-cell-receipt.ts`), for Undo across the Save to put back.
          */
         storedCells?: readonly WorksheetStoredCellWrites[];
-        /** The verified result, also a conservative guard for previously pinned versions. */
+        /** The verified output on success, or the input a rejected cell observation describes. */
         xlsxDigest?: string;
     }
     // `sheetIndex` mirrors the request's: optional, defaulting to the only sheet

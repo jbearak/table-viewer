@@ -8,6 +8,8 @@ import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 export interface CopiedCellVersion {
     readonly parsed: ParsedCellEdit;
     readonly cleanGeneration?: number;
+    /** An unsaved edit with no stored type or format to lose. */
+    readonly typed?: true;
     readonly image?: CellImage;
     readonly literal?: 'string';
 }
@@ -83,14 +85,15 @@ export class CopiedCellVersions {
                 : loaded == null ? { text: '' } : cell_edit_base(loaded);
             const stored = value?.storedValue?.cell;
             const fixed = stored && (is_cell_version(stored)
-                ? stored.fixed || stored.kind === 'f'
+                ? stored.fixed || stored.kind === 'f' || (stored.kind === 'x' && parsed.text !== '')
                 : stored.f !== undefined || stored.vm !== undefined || stored.cm !== undefined || stored.ph !== undefined);
             const image = fixed ? undefined : stored;
             const literal = value ? keeps_stored_text(value)
                 : loaded?.rawType === 'string' || loaded?.hyperlink !== undefined;
             cells.set(key, {
                 parsed,
-                ...(value === undefined ? { cleanGeneration: sourceGeneration } : {}),
+                ...(value === undefined ? { cleanGeneration: sourceGeneration }
+                    : !stored && !value.movedFrom?.content ? { typed: true as const } : {}),
                 ...(literal ? { literal: 'string' as const } : {}),
                 ...(image ? { image } : {}),
             });

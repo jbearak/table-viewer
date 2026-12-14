@@ -2,6 +2,7 @@
 // the only module that bridges the shared viewer controller to the `vscode`
 // API surface it used to call directly.
 import * as vscode from 'vscode';
+import { capture_in_worker } from './xlsx-worker';
 import {
     file_size_limit_dialog_detail,
     file_size_limit_dialog_message,
@@ -154,6 +155,7 @@ async function confirm_git_trust(directory: string): Promise<boolean> {
 
 export const vscode_viewer_host: ViewerHost = {
     fs: vscode_file_system_port,
+    captureXlsxCells: capture_in_worker,
     ui: vscode_host_ui_port,
     config: vscode_config_port,
     refreshWatcherFactory: vscode_file_refresh_watcher_factory,

@@ -872,6 +872,19 @@ describe('version-backed in-app copies', () => {
         await expect_saved_text(viewer.file.bytes, 'C10', 9, 2, '1e3');
     });
 
+    it('copies a pending typed value without warning about losing a stored version', async () => {
+        const { store } = await open_moves(MOVED_TYPES, 19, true);
+        await paste_cell([1, 0], 'hello', undefined, 'edit');
+        const versions = (await grid_mock.props!.captureCopyVersions!({
+            rows: [{ start: 0, end: 0 }], columns: [1],
+        }))!;
+        const { host_bridge } = await import('../webview/host-bridge');
+        const post = vi.spyOn(host_bridge, 'postMessage');
+        await paste_version(versions, 0, 1);
+        expect(store.get('1:2')).toMatchObject({ value: 'hello' });
+        expect(post).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'showWarning' }));
+    });
+
     it('keeps the first copy when a later paste exhausts the version budget and counts only the fallback', async () => {
         const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19, true);
         const versions = (await grid_mock.props!.captureCopyVersions!({

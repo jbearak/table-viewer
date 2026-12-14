@@ -13302,7 +13302,9 @@ export function App(): React.JSX.Element {
                                 submitted[key] ?? { value: '', base: '' },
                             ]),
                         ),
-                        ...(rejection.observedBases !== undefined
+                        // The host can have read the cell before a refresh
+                        // that reached this window ahead of its verdict.
+                        ...(rejection.observedBases !== undefined && msg.xlsxDigest === xlsx_digest_ref.current
                             ? { observed_bases: rejection.observedBases }
                             : {}),
                         source_generation: source_generation_ref.current,

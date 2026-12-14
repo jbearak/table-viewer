@@ -1,17 +1,23 @@
-// Worker thread entry: runs one XLSX workbook write, posts the bytes or the
-// failure back, and exits. Built to dist/desktop/xlsx-workbook-write-worker.js.
+// Worker thread entry: handles one Save or Copy, then exits. Both hosts
+// bundle this script alongside their main entry point.
 import { parentPort } from 'node:worker_threads';
 import {
     run_xlsx_workbook_write_job,
     xlsx_workbook_write_failure,
     type XlsxWorkbookWriteJob,
-} from '../../src/xlsx-workbook-write-job';
-import type { XlsxWorkbookWriteReply } from './xlsx-workbook-writer';
+} from './xlsx-workbook-write-job';
+import type { XlsxWorkbookWriteReply } from './xlsx-worker';
+import { XlsxCellVersions, type CopyCaptureJob } from './xlsx-cell-versions';
 
 const port = parentPort;
 if (port === null) throw new Error('The XLSX write worker must run as a worker thread');
 
-port.once('message', (job: XlsxWorkbookWriteJob) => {
+port.once('message', (job: XlsxWorkbookWriteJob | CopyCaptureJob) => {
+    if ('keys' in job) {
+        port.postMessage(XlsxCellVersions.capture_job(job));
+        port.close();
+        return;
+    }
     let reply: XlsxWorkbookWriteReply;
     try {
         reply = { ok: true, output: run_xlsx_workbook_write_job(job) };

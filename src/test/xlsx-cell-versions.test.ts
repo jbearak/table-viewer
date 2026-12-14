@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { expand_cell_bases, pack_cell_bases, save_message_bases } from '../cell-basis';
 import { validate_version_directory } from '../cell-version-pages';
-import { XlsxCellVersions } from '../xlsx-cell-versions';
+import { XlsxCellVersions, capture_written_cells, version_keys } from '../xlsx-cell-versions';
+import * as codec from '../xlsx-stored-cell';
+import * as receipt from '../stored-cell-receipt';
+import type { StoredCellWrite } from '../stored-cell';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { xlsx_stored_cells, write_xlsx_workbook_cell_edits } from '../xlsx-package';
 import { make_dirty_entry } from '../types';
@@ -51,6 +54,60 @@ describe('host-owned XLSX cell versions', () => {
         expect(versions.capture(workbook('0.00'), 0, ['0:1']).get('0:1')).not.toEqual(snapshot.get('0:1'));
     });
 
+    it('counts requested cells past the remaining worker capacity without sending their keys', () => {
+        const edit = make_dirty_entry('9', '1');
+        const sheet = {
+            sheetIndex: 1, edits: { '0:0': '9', '0:1': '9' },
+            dirtyEdits: { '0:0': edit, '0:1': edit },
+        };
+        expect(version_keys(sheet, undefined, 1)).toEqual({ sheetIndex: 1, keys: ['0:0'], total: 2 });
+        expect(version_keys(sheet, new Set(['0:1']), 0)).toEqual({ sheetIndex: 1, keys: [], total: 1 });
+    });
+
+    it('bounds decoding before both revision maps or every copy origin are materialized', () => {
+        const keys = Array.from({ length: 100 }, (_, row) => row + ':0');
+        const raw = build_fixture_xlsx({
+            sharedStrings: ['x'.repeat(1000)],
+            sheets: [{ name: 'Data', body: '<sheetData>' + keys.map((_, row) =>
+                `<row r="${row + 1}"><c r="A${row + 1}" t="s"><v>0</v></c></row>`).join('') + '</sheetData>' }],
+        });
+        const parse = vi.spyOn(codec, 'parse_stored_cell');
+        const fits = vi.spyOn(receipt, 'stored_cell_receipt_fits').mockImplementation((_, bytes) => bytes <= 10_000);
+        try {
+            let written: readonly StoredCellWrite[] = [];
+            capture_written_cells(raw, raw, [{ sheetIndex: 0, keys }], (_sheet, cells) => { written = cells; });
+            expect(written).toHaveLength(2);
+            expect(parse.mock.calls.length).toBeLessThanOrEqual(6);
+            expect(written[0]!.before!.si).toBe(written[1]!.before!.si);
+            parse.mockClear();
+            const copy = new XlsxCellVersions().capture(raw, 0, keys);
+            expect(copy.size).toBeGreaterThan(0);
+            expect(copy.size).toBeLessThan(5);
+            expect(parse.mock.calls.length).toBeLessThanOrEqual(5);
+        } finally {
+            parse.mockRestore();
+            fits.mockRestore();
+        }
+    });
+
+    it('keeps a recovered draft readable beside a full clipboard and admits it after pruning', () => {
+        const raw = workbook();
+        const owner = new XlsxCellVersions();
+        const cell = owner.pin(raw, { t: 'e', v: '#DIV/0!' });
+        const recovered = owner.durable({ pendingEdits: [{ sheetName: 'Data', cells: {
+            '0:0': { value: '#DIV/0!', base: '1', storedValue: { value: '#DIV/0!', cell } },
+        } }] });
+        const peer = new XlsxCellVersions(500);
+        const clipboard = peer.pin(raw, { v: '12' });
+        expect(() => peer.observe(recovered)).not.toThrow();
+        expect(peer.get(clipboard)).toEqual({ v: '12' });
+        expect(peer.get(cell)).toEqual({ t: 'e', v: '#DIV/0!' });
+        expect(peer.durable(recovered)).toEqual(recovered);
+        peer.retain(new Set([cell.version]));
+        expect(peer.get(cell)).toEqual({ t: 'e', v: '#DIV/0!' });
+        expect(peer.size).toBe(1);
+    });
+
     it('keeps complete earlier pairs when a later value exceeds the host budget', () => {
         const raw = workbook();
         const versions = new XlsxCellVersions(750);
@@ -65,11 +122,11 @@ describe('host-owned XLSX cell versions', () => {
         expect(result.writes?.cells).toHaveLength(1);
         expect(result.unavailable).toBe(1);
         expect(versions.size).toBe(2);
-        expect(versions.capture(raw, 0, ['0:1'], 'copy').size).toBe(0);
+        expect(versions.capture(raw, 0, ['0:1']).size).toBe(0);
         const keep = versions.pin(raw, { v: '0' });
         versions.retain(new Set([keep.version]));
         expect(versions.get(keep)).toEqual({ v: '0' });
-        expect(versions.capture(raw, 0, ['0:1'], 'copy').size).toBe(1);
+        expect(versions.capture(raw, 0, ['0:1']).size).toBe(1);
     });
 
     it('rejects a draft with a missing, unrelated or changed backing record', () => {
@@ -103,7 +160,7 @@ describe('host-owned XLSX cell versions', () => {
         };
         const pages = versions.pages_for([{ cells }]);
         const restored = new XlsxCellVersions();
-        restored.install(pages);
+        restored.observe({ cellVersionPages: pages });
         expect(restored.size).toBe(2);
         const result = write_xlsx_workbook_cell_edits(after, [{ sheetIndex: 0, edits: [2, 3].map(col => ({
             row: 0, col, value, stored: restored.get(cell)!,

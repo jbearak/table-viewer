@@ -144,7 +144,8 @@ export function keeps_stored_text(entry: {
     const restore = entry.storedValue;
     if (!restore || restore.value !== entry.value) return false;
     const cell = restore.cell;
-    return is_cell_version(cell) ? cell.kind === 't'
+    // A restored link label lives on the hyperlink, with no stored <c>.
+    return is_cell_version(cell) ? cell.kind === 't' || (cell.kind === 'x' && entry.value !== '')
         : cell.f === undefined && (cell.t === 's' || cell.t === 'inlineStr' || cell.t === 'str');
 }
 
@@ -214,8 +215,17 @@ function is_stored_string(value: unknown): value is string {
 /** Characters left in one stored cell's budget (`MAX_STORED_CELL_CHARACTERS`). */
 interface StoredBudget { characters: number }
 
+// A shared string can serve thousands of cells. Reuse only our own
+// recursively frozen result, charging its characters to each cell.
+const owned_xml_costs = new WeakMap<readonly StoredXmlContent[], number>();
+
 /** An owned, frozen copy of a string item's children, or undefined when invalid. */
 function own_stored_xml(value: unknown, budget: StoredBudget): readonly StoredXmlContent[] | undefined {
+    const initial = budget.characters;
+    if (Array.isArray(value)) {
+        const cost = owned_xml_costs.get(value);
+        if (cost !== undefined) return (budget.characters -= cost) >= 0 ? value : undefined;
+    }
     let nodes = 0;
     const spend = (text: string): boolean => (budget.characters -= text.length) >= 0;
     const walk = (children: unknown, parent: string, depth: number): StoredXmlContent[] | undefined => {
@@ -264,7 +274,9 @@ function own_stored_xml(value: unknown, budget: StoredBudget): readonly StoredXm
         return out;
     };
     const owned = walk(value, '', 1);
-    return owned === undefined ? undefined : Object.freeze(owned);
+    if (owned === undefined) return undefined;
+    owned_xml_costs.set(owned, initial - budget.characters);
+    return Object.freeze(owned);
 }
 
 const ELEMENT_KEYS: ReadonlySet<string> = new Set(['n', 'a', 'c']);

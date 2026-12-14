@@ -3,17 +3,31 @@ import {
     cell_version_fields, matches_cell_version, version_id, version_record, type VersionRecord,
 } from './cell-version-pages';
 import { parse_cell_key } from './cell-key';
+import { content_digest } from './content-digest';
 import {
-    is_cell_version, stored_cell_bytes,
+    is_cell_version, stored_cell_bytes, stored_cells_match,
     type CellVersion, type StoredCell,
 } from './stored-cell';
 import {
-    stored_cell_receipt_fits, stored_cell_write_bytes, type WorksheetStoredCellKeys,
+    MAX_STORED_CELL_RECEIPT_CELLS, stored_cell_receipt_fits, stored_cell_write_bytes, type WorksheetStoredCellKeys,
     type WorksheetStoredCellWrites,
 } from './stored-cell-receipt';
 import type { StoredCellWrite } from './stored-cell';
 import type { CsvDirtyEntry, CsvSaveWorksheetOperation, PerFileState, StoredPerFileState, WorksheetPendingEdits, WorksheetTarget } from './types';
-import { xlsx_stored_cells, xlsx_version_styles } from './xlsx-package';
+import { xlsx_stored_cell_reader, xlsx_version_styles } from './xlsx-package';
+
+/** Only the worker and its owning host exchange these records. */
+export interface CopyCaptureJob {
+    readonly raw: Uint8Array;
+    readonly digest: string;
+    readonly sheet: number;
+    readonly keys: ReadonlySet<string>;
+}
+
+export interface CopyCaptureResult {
+    readonly cells: Map<string, CellVersion>;
+    readonly records: ReadonlyMap<string, VersionRecord>;
+}
 
 // A host-only sentinel, converted to the writer's explicit delete operation
 // before crossing to the worker. A styled blank is always a real StoredCell.
@@ -21,8 +35,9 @@ export const ABSENT_CELL: StoredCell = Object.freeze({});
 
 /** A cut invalidates its own coordinates. Other ordinary cells still have a before and after. */
 export function version_keys(
-    worksheet: CsvSaveWorksheetOperation, requested: ReadonlySet<string> | undefined,
-): WorksheetStoredCellKeys {
+    worksheet: CsvSaveWorksheetOperation, requested: ReadonlySet<string> | undefined, remaining: number,
+): WorksheetStoredCellKeys & { total: number } {
+    let total = 0;
     const moved = new Set<string>();
     const keys: string[] = [];
     for (const key in worksheet.dirtyEdits) {
@@ -38,9 +53,12 @@ export function version_keys(
     for (const key in worksheet.dirtyEdits) {
         const entry = worksheet.dirtyEdits[key]!;
         if (moved.has(key) || (requested !== undefined && !requested.has(key) && !entry.storedValue)) continue;
-        if (entry.link !== undefined || Object.hasOwn(worksheet.edits, key)) keys.push(key);
+        if (entry.link !== undefined || Object.hasOwn(worksheet.edits, key)) {
+            total++;
+            if (keys.length < remaining) keys.push(key);
+        }
     }
-    return { sheetIndex: worksheet.sheetIndex, keys };
+    return { sheetIndex: worksheet.sheetIndex, keys, total };
 }
 
 /**
@@ -57,20 +75,24 @@ export function capture_written_cells(
     let bytes = 0;
     for (const { sheetIndex, keys } of sheets) {
         if (!keys.length) continue;
-        const coordinates = keys.map((key) => {
+        if (count >= MAX_STORED_CELL_RECEIPT_CELLS) return;
+        const coordinates = keys.slice(0, MAX_STORED_CELL_RECEIPT_CELLS - count).map((key) => {
             const { sourceRow, sourceColumn } = parse_cell_key(key)!;
             return [sourceRow, sourceColumn] as const;
         });
         const cells: StoredCellWrite[] = [];
         try {
-            const input = xlsx_stored_cells(before, sheetIndex, coordinates);
-            const output = xlsx_stored_cells(after, sheetIndex, coordinates);
-            for (let i = 0; i < keys.length; i++) {
+            const input = xlsx_stored_cell_reader(before, sheetIndex, coordinates);
+            const output = xlsx_stored_cell_reader(after, sheetIndex, coordinates);
+            for (let i = 0; i < coordinates.length; i++) {
                 const [sourceRow, sourceColumn] = coordinates[i]!;
                 const key = keys[i]!;
                 const write = { sourceRow, sourceColumn, before: input.get(key), after: output.get(key) };
                 const cost = stored_cell_write_bytes(write);
-                if (!stored_cell_receipt_fits(count + 1, bytes + cost)) continue;
+                if (!stored_cell_receipt_fits(count + 1, bytes + cost)) {
+                    report(sheetIndex, cells);
+                    return;
+                }
                 count++;
                 bytes += cost;
                 cells.push(write);
@@ -93,6 +115,52 @@ export class XlsxCellVersions {
     private readonly styles = new WeakMap<Uint8Array, ReturnType<typeof xlsx_version_styles>>();
     private bytes = 0;
     private installed: readonly string[] = [];
+    // Another window's already committed generation can arrive beside a
+    // full local history. Only the current validated draft can back these
+    // records. It cannot grant more capacity for new captures.
+    private readonly recovered = new Map<string, VersionRecord>();
+    private readonly sources = new Map<string, Uint8Array>();
+
+    /** Two small, already verified revisions let Save distinguish a change
+     * elsewhere from a replacement of the edited cell, without a scan at
+     * each gesture. Older or larger inputs still require explicit review. */
+    remember(digest: string, raw: Uint8Array): void {
+        if (raw.byteLength > 8 * 1024 * 1024 || this.sources.has(digest)) return;
+        if (this.sources.size === 2) this.sources.delete(this.sources.keys().next().value!);
+        this.sources.set(digest, Uint8Array.from(raw));
+    }
+
+    unchanged_cells(
+        raw: Uint8Array, sheet: number, entries: Readonly<Record<string, CsvDirtyEntry>>,
+        coordinates: readonly (readonly [number, number])[],
+    ): ReadonlySet<string> {
+        const unchanged = new Set<string>();
+        if (coordinates.length > MAX_STORED_CELL_RECEIPT_CELLS) return unchanged;
+        let bytes = 0;
+        try {
+            let current: ReturnType<typeof xlsx_stored_cell_reader> | undefined;
+            const readers = new Map<Uint8Array, ReturnType<typeof xlsx_stored_cell_reader>>();
+            for (const [row, col] of coordinates) {
+                const key = `${row}:${col}`;
+                const digest = entries[key]?.baseDigest;
+                const original = digest && this.sources.get(digest);
+                if (!original) continue;
+                let reader = readers.get(original);
+                if (!reader) readers.set(original, reader = xlsx_stored_cell_reader(original, sheet, coordinates));
+                current ??= xlsx_stored_cell_reader(raw, sheet, coordinates);
+                if (reader.sheetName !== current.sheetName) continue;
+                const a = reader.get(key);
+                const b = current.get(key);
+                bytes += stored_cell_bytes(a) + stored_cell_bytes(b);
+                if (!stored_cell_receipt_fits(unchanged.size + 1, bytes)) break;
+                if (a === null && b === null || a && b && stored_cells_match(a, b)
+                    && this.style(original, a).dependency === this.style(raw, b).dependency) unchanged.add(key);
+            }
+        } catch {
+            // Missing evidence still asks for review, including on recovery.
+        }
+        return unchanged;
+    }
 
     get size(): number { return this.records.size; }
 
@@ -123,37 +191,63 @@ export class XlsxCellVersions {
         });
     }
 
-    /** Read exactly the requested addresses, including confirmed absent cells. */
-    capture(raw: Uint8Array, sheet: number, keys: Iterable<string>, purpose: 'history' | 'copy' = 'history'): Map<string, CellVersion> {
+    static capture_job({ raw, digest, sheet, keys }: CopyCaptureJob): CopyCaptureResult {
+        const directory = new XlsxCellVersions();
+        const cells = content_digest(raw) === digest ? directory.capture(raw, sheet, keys) : new Map();
+        return { cells, records: directory.records };
+    }
+
+    /** A worker's budget can exceed the space left beside live history.
+     * Keep existing versions and admit just the new origins that fit. */
+    accept_copy({ cells, records }: CopyCaptureResult): Map<string, CellVersion> {
+        for (const [key, cell] of cells) {
+            const record = records.get(cell.version);
+            if (!record || (!this.records.has(cell.version) && this.bytes + record.cost > this.capacity)) cells.delete(key);
+            else this.add(cell.version, record);
+        }
+        return cells;
+    }
+
+    /** Pin the copyable cells in a clipboard gesture, including confirmed absence. */
+    capture(raw: Uint8Array, sheet: number, keys: Iterable<string>): Map<string, CellVersion> {
         const coordinates: [number, number][] = [];
         for (const key of keys) {
+            if (coordinates.length >= MAX_STORED_CELL_RECEIPT_CELLS) break;
             const position = parse_cell_key(key);
             if (position !== undefined) coordinates.push([position.sourceRow, position.sourceColumn]);
         }
         const versions = new Map<string, CellVersion>();
         if (coordinates.length === 0) return versions;
         let bytes = 0;
-        for (const [key, cell] of xlsx_stored_cells(raw, sheet, coordinates)) {
+        const reader = xlsx_stored_cell_reader(raw, sheet, coordinates);
+        for (const [row, col] of coordinates) {
+            const key = `${row}:${col}`;
+            const cell = reader.get(key);
+            bytes += stored_cell_bytes(cell);
+            if (!stored_cell_receipt_fits(versions.size + 1, bytes)) break;
             if (cell === undefined) continue;
             // Formula translation and cell metadata are coordinate-dependent.
-            if (purpose === 'copy' && (cell?.f !== undefined || cell?.cm !== undefined
-                || cell?.vm !== undefined || cell?.ph !== undefined)) continue;
+            if (cell?.f !== undefined || cell?.cm !== undefined || cell?.vm !== undefined || cell?.ph !== undefined) continue;
             try {
                 const ref = this.pin(raw, cell);
                 const cost = stored_cell_bytes(ref);
-                if (purpose === 'copy' && !stored_cell_receipt_fits(versions.size + 1, bytes + cost)) continue;
+                if (!stored_cell_receipt_fits(versions.size + 1, bytes + cost)) break;
                 versions.set(key, ref);
                 bytes += cost;
             } catch (error) {
-                if (purpose !== 'copy' || !(error instanceof RangeError)) throw error;
+                if (!(error instanceof RangeError)) throw error;
                 // Paste reports each value whose stored version didn't fit.
             }
         }
         return versions;
     }
 
+    private record(id: string): VersionRecord | undefined {
+        return this.records.get(id) ?? this.recovered.get(id);
+    }
+
     get(ref: CellVersion): StoredCell | null | undefined {
-        const record = this.records.get(ref.version);
+        const record = this.record(ref.version);
         if (!record) return undefined;
         const cell = JSON.parse(record.encoded) as StoredCell | null;
         return matches_cell_version(ref, record, cell) ? cell : undefined;
@@ -161,7 +255,7 @@ export class XlsxCellVersions {
 
     matches_dependencies(ref: CellVersion, raw: Uint8Array): boolean {
         const cell = this.get(ref);
-        return cell === null || (cell !== undefined && this.style(raw, cell).dependency === this.records.get(ref.version)?.dependency);
+        return cell === null || (cell !== undefined && this.style(raw, cell).dependency === this.record(ref.version)?.dependency);
     }
 
     /**
@@ -228,11 +322,17 @@ export class XlsxCellVersions {
             this.records.delete(id);
             this.bytes -= record.cost;
         }
+        for (const [id, record] of this.recovered) {
+            if (live.has(id) && this.bytes + record.cost <= this.capacity) {
+                this.add(id, record);
+                this.recovered.delete(id);
+            }
+        }
     }
 
     /** Only a draft's own reachable versions go to disk in its transaction. */
     pages_for(slots: readonly (Pick<WorksheetPendingEdits, 'cells'> | undefined)[] | undefined): string[] {
-        return pack_versions(pending_version_ids(slots), this.records);
+        return pack_versions(pending_version_ids(slots), { get: id => this.record(id) });
     }
 
     /** Add the durable payload at the CAS, keeping versions out of snapshots. */
@@ -246,11 +346,12 @@ export class XlsxCellVersions {
     observe(state: StoredPerFileState): void {
         const pages = (state as PerFileState).cellVersionPages ?? [];
         if (pages.length === this.installed.length && pages.every((page, i) => page === this.installed[i])) return;
-        this.install(pages);
+        this.recovered.clear();
+        read_versions(pages, (id, record) => {
+            if (this.records.has(id)) return;
+            if (this.bytes + record.cost <= this.capacity) this.add(id, record);
+            else this.recovered.set(id, record);
+        });
         this.installed = pages;
-    }
-
-    install(pages: readonly string[]): void {
-        read_versions(pages, (id, record) => this.add(id, record));
     }
 }

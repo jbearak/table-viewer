@@ -8,6 +8,7 @@
 // out around, and zoom is simply per-window.
 import { randomUUID } from 'node:crypto';
 import * as path from 'path';
+import { capture_in_worker } from '../../src/xlsx-worker';
 import {
     BrowserWindow,
     dialog,
@@ -1665,6 +1666,7 @@ export class ViewerWindowManager {
                 return response === 0;
             }, this.trusted_git_directories),
             xlsxWorkbookWriter: desktop_xlsx_workbook_writer,
+            captureXlsxCells: capture_in_worker,
         };
     }
 }

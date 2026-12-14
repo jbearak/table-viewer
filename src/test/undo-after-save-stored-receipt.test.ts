@@ -16,6 +16,8 @@ import { open_sqlite_file_state_store } from '../sqlite-file-state-persistence';
 import { SqliteTestDatabase } from './helpers/sqlite-test-database';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cell_edit_base, type EditableSourceCell } from '../cell-edit-model';
+import { content_digest } from '../content-digest';
+import { keeps_stored_text } from '../stored-cell';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { MAX_STORED_CELL_RECEIPT_CELLS, own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
@@ -335,7 +337,12 @@ describe('Undo after Save restores the stored cell exactly', () => {
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="e"><v>#DIV/0!</v></c>');
     }, 60_000);
 
-    it.each([false, true])('keeps a prior writer safe during Copy and Save (same file %s)', async (sameFile) => {
+    it.each([
+        { sameFile: false, stale: false },
+        { sameFile: true, stale: false },
+        { sameFile: false, stale: true },
+        { sameFile: true, stale: true },
+    ])('keeps a prior writer safe during Copy and Save (same file $sameFile, reused PID $stale)', async ({ sameFile, stale }) => {
         const dir = mkdtempSync(join(tmpdir(), 'tv-cell-version-peer-'));
         const database = new SqliteTestDatabase(join(dir, 'peer.db'));
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
@@ -360,13 +367,13 @@ describe('Undo after Save restores the stored cell exactly', () => {
             direct.prepare(`INSERT INTO writer_sessions (
                 writer_session_id, client_kind, client_version, negotiated_protocol, process_id,
                 opened_at_ms, last_activity_at_ms, opened_generation
-            ) VALUES ('prior', 'test', 'old', 1, ?, 0, 0, 1)`).run(process.pid);
+            ) VALUES ('prior', 'test', 'old', 1, ?, ?, ?, 1)`).run(process.pid, stale ? 0 : Date.now(), stale ? 0 : Date.now());
             direct.prepare(`INSERT INTO entry_leases VALUES ('old-lease', 'prior', ?, 0, 1)`).run(sameFile ? FILE : other);
             const result = await viewer.save([{ sheetIndex: 0, cells: {
                 '0:1': { value: '#DIV/0!', base: '1', storedValue: { value: '#DIV/0!', cell } },
             } }]);
-            expect(result.success).toBe(!sameFile);
-            if (sameFile) {
+            expect(result.success).toBe(stale || !sameFile);
+            if (!stale && sameFile) {
                 expect(viewer.file.writes).toHaveLength(0);
             } else {
                 expect(saved_cell(viewer.file.bytes, 'B1')).toBe('<c r="B1" t="e"><v>#DIV/0!</v></c>');
@@ -374,7 +381,8 @@ describe('Undo after Save restores the stored cell exactly', () => {
                 expect(settled).not.toHaveProperty('pendingEdits');
                 expect(settled).not.toHaveProperty('structuralRekeyIntent');
             }
-            expect(sameFile ? error : viewer.warning).toHaveBeenCalledWith(expect.stringMatching(/older version/i));
+            if (stale) expect(viewer.warning).not.toHaveBeenCalled();
+            else expect(sameFile ? error : viewer.warning).toHaveBeenCalledWith(expect.stringMatching(/older version/i));
             expect((await opened.store.read(other)).state).toEqual(old);
         } finally {
             direct.close();
@@ -453,6 +461,123 @@ describe('Undo after Save restores the stored cell exactly', () => {
             liveCellVersions: [],
         })).toMatchObject({ success: true });
         expect(saved_cell(viewer.file.bytes, 'B1')).toBe('<c r="B1" t="e"><v>#DIV/0!</v></c>');
+    });
+
+    it('discards a worker conflict if a refresh adopted different bytes while it was writing', async () => {
+        const make = (a1: string) => build_fixture_xlsx({ sheets: [{
+            name: 'Data',
+            body: `<sheetData><row r="1">${a1}<c r="B1" t="e"><v>#N/A</v></c></row></sheetData>`,
+        }] });
+        let release!: () => void;
+        const wait = new Promise<void>((resolve) => { release = resolve; });
+        const write = vi.fn(async (job: Parameters<typeof run_xlsx_workbook_write_job>[0]) => {
+            await wait;
+            return run_xlsx_workbook_write_job(job);
+        });
+        viewer = await open_xlsx(make('<c r="A1"><v>12</v></c>'), {
+            state: { excelFirstRowHeaders: { Data: 'off' } },
+            host: { ...fake_viewer_host, xlsxWorkbookWriter: { write } },
+        });
+        const { cells } = await viewer.capture({
+            type: 'captureCellVersions', requestId: 'old', sheetIndex: 0,
+            sourceGeneration: viewer.generation(), keys: ['0:0', '0:1'],
+        });
+        const save = () => viewer!.save([{ sheetIndex: 0, cells: { '0:0': {
+            base: '12', value: '#N/A',
+            storedValue: { value: '#N/A', cell: cells['0:1']!, over: cells['0:0']! },
+        } } }]);
+        await viewer.change(make('<c r="A1" t="inlineStr"><is><t>12</t></is></c>'));
+        await viewer.renew_session();
+        const generation = viewer.generation();
+        const pending = save();
+        await vi.waitFor(() => expect(write).toHaveBeenCalled());
+        const current = make('<c r="A1"><v>12.00</v></c>');
+        const refresh = viewer.change(current);
+        try {
+            await vi.waitFor(() => expect(viewer!.generation()).toBeGreaterThan(generation));
+        } finally {
+            release();
+        }
+        const failed = await pending;
+        await refresh;
+        expect(failed.success).toBe(false);
+        expect(failed).not.toHaveProperty('rejection');
+        await viewer.renew_session();
+        expect(await save()).toMatchObject({
+            success: false, xlsxDigest: content_digest(current),
+            rejection: { observedBases: { '0:0': { kind: 'n' } } },
+        });
+        expect(viewer.file.writes).toHaveLength(0);
+    });
+
+    it('keeps the scalar and warns when the copied format refers to a changed theme', async () => {
+        const theme = 'xl/theme/custom.xml';
+        const cell = await open_cell({
+            stored: '<c r="A1" s="3"><v>12.00</v></c>',
+            parts: {
+                'xl/styles.xml': (xml) => xml.replace('rgb="FFFFFF00"', 'theme="4"'),
+                'xl/_rels/workbook.xml.rels': (xml) => xml.replace('</Relationships>',
+                    '<Relationship Id="rTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"'
+                    + ' Target="theme/custom.xml"/></Relationships>'),
+                [theme]: () => '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    + '<a:themeElements><a:clrScheme><a:accent1><a:srgbClr val="4F81BD"/></a:accent1></a:clrScheme></a:themeElements></a:theme>',
+            },
+        });
+        viewer = cell.viewer;
+        const { cells } = await viewer.capture({
+            type: 'captureCellVersions', requestId: 'theme', sheetIndex: 0, keys: ['0:0'],
+            sourceGeneration: viewer.generation(),
+        });
+        const changed = with_parts(viewer.file.bytes, {
+            [theme]: part_text(viewer.file.bytes, theme)!.replace('4F81BD', 'FF0000'),
+        });
+        await viewer.change(changed);
+        await viewer.renew_session();
+        expect(await cell.save({ '0:1': {
+            base: '0', baseDigest: content_digest(changed), value: '12',
+            storedValue: { value: '12', cell: cells['0:0']! },
+        } })).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'B1')).toBe('<c r="B1"><v>12.00</v></c>');
+        expect(viewer.warning).toHaveBeenCalledWith(expect.stringMatching(/1 cell .*without the original formatting/));
+    });
+
+    it('reports a completed Save when both cleanup attempts fail, then retires only the journal on recovery', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>1</v></c>' });
+        viewer = cell.viewer;
+        const { file, store } = cell.viewer;
+        const commit = store.store.compare_and_set.bind(store.store);
+        const fail = vi.spyOn(store.store, 'compare_and_set').mockImplementation(async (...args) => {
+            if (file.writes.length) throw new Error('State storage is unavailable');
+            return commit(...args);
+        });
+        const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
+        const result = await cell.save({ '0:0': { base: '1', value: '7', baseDigest: content_digest(file.bytes) } });
+        expect(saved_cell(file.bytes, 'A1')).toContain('<v>7</v>');
+        expect(result.success).toBe(true);
+        expect(viewer.warning).toHaveBeenCalledWith(expect.stringMatching(/saved.*could not clear/i));
+        expect(error).not.toHaveBeenCalledWith(expect.stringMatching(/Failed to save/));
+        expect(viewer.durable().structuralRekeyIntent?.afterDigest).toBe(content_digest(file.bytes));
+        expect(viewer.durable().pendingEdits?.[0]?.cells['0:0']).toMatchObject({ value: '7' });
+        viewer.dispose();
+        fail.mockRestore();
+        simulate_process_restart_for_tests();
+        viewer = await open_xlsx(file.bytes, { store });
+        expect(viewer.durable().structuralRekeyIntent).toBeUndefined();
+        expect(viewer.durable().pendingEdits).toBeUndefined();
+        expect(viewer.file.writes).toHaveLength(0);
+    });
+
+    it('checks the actual edited cell after an unrelated external update', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>12.00</v></c>' });
+        viewer = cell.viewer;
+        const original = viewer.file.bytes;
+        const xml = part_text(original, SHEET_PATH)!;
+        const entry = { value: '7', base: '12', baseDigest: content_digest(original) };
+        await viewer.change(with_parts(original, { [SHEET_PATH]: xml.replace('<v>0</v>', '<v>3</v>') }));
+        await viewer.renew_session();
+        expect(await cell.save({ '0:0': entry })).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toContain('<v>7</v>');
+        expect(saved_cell(viewer.file.bytes, 'B1')).toContain('<v>3</v>');
     });
 
     it('settles a byte-identical versioned Save without replacing the workbook', async () => {
@@ -664,21 +789,46 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(saved_cell(viewer.file.bytes, 'A1')).toBe(original);
     });
 
-    it('captures the implicit cell created by clearing a display-only hyperlink', async () => {
-        const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body:
-            '<sheetData><row r="1"><c r="B1"><v>1</v></c></row></sheetData>'
-            + '<hyperlinks><hyperlink ref="A1" location="Data!B1" display="1e3"/></hyperlinks>',
-        }] });
-        viewer = await open_xlsx(raw, { state: { excelFirstRowHeaders: { Data: 'off' } } });
-        const clear = make_dirty_entry('1e3', '1e3', undefined, undefined, null,
-            { kind: 'internal', location: 'Data!B1' });
+    it('reverses the implicit cell created by clearing a display-only hyperlink', async () => {
+        const link = { kind: 'internal', location: 'Data!B1' } as const;
+        const cell = await open_cell({
+            stored: '', offThread: true,
+            parts: { [SHEET_PATH]: (xml) => xml.replace('</sheetData>',
+                '</sheetData><hyperlinks><hyperlink ref="A1" location="Data!B1" display="1e3"/></hyperlinks>') },
+        });
+        viewer = cell.viewer;
+        const clear = make_dirty_entry('1e3', '1e3', undefined, undefined, null, link);
+        const delta = build_cell_history_delta({
+            worksheet: SHEET, sourceRow: 0, sourceColumn: 0,
+            before: absent_overlay(), after: overlay_state_from_dirty_entry(clear),
+            persistedValue: cell.shown, persistedHyperlink: link,
+        });
+        cell.history.stage_record({ label: 'Clear link', changes: [{ kind: 'cell', delta: delta! }] }).commit();
         expect(dirty_entry_writes_value(clear)).toBe(false);
-        const result = await viewer.save([{ sheetIndex: 0, cells: { '0:0': clear } }],
-            { storedCellKeys: [{ sheetIndex: 0, keys: ['0:0'] }] });
+        const since = cell.physical_revision();
+        const result = await cell.save({ '0:0': clear }, { storedCellKeys: [{ sheetIndex: 0, keys: ['0:0'] }] });
         expect(result).toMatchObject({ success: true, storedCells: [{ cells: [{
             sourceRow: 0, sourceColumn: 0, before: { kind: 'x' }, after: { kind: 't' },
         }] }] });
-        expect(saved_cell(viewer.file.bytes, 'A1')).toContain('1e3');
+        const promoted = saved_cell(viewer.file.bytes, 'A1');
+        expect(promoted).toContain('1e3');
+        await cell.settle(since);
+        for (const direction of ['undo', 'redo', 'undo'] as const) {
+            const entries = cell.replay(direction);
+            expect(entries[cell.key]).toMatchObject({
+                value: '1e3', link: direction === 'undo' ? link : null,
+                storedValue: { over: { kind: direction === 'undo' ? 't' : 'x' } },
+            });
+            expect(dirty_entry_writes_value(entries[cell.key]!)).toBe(true);
+            expect(keeps_stored_text(entries[cell.key]!)).toBe(true);
+            const revision = cell.physical_revision();
+            expect(await cell.save(entries)).toMatchObject({ success: true });
+            expect(saved_cell(viewer.file.bytes, 'A1')).toBe(direction === 'undo' ? undefined : promoted);
+            if (direction === 'undo') expect(part_text(viewer.file.bytes, SHEET_PATH)).toContain('display="1e3"');
+            else expect(part_text(viewer.file.bytes, SHEET_PATH)).not.toContain('<hyperlink ');
+            await cell.settle(revision);
+            expect(await cell.reread()).toBe('1e3');
+        }
     });
 
     it('keeps the guard across a subsequent link-only Save', async () => {
