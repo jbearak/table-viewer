@@ -14,7 +14,9 @@ import { parse_xlsx } from '../parse-xlsx';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
 import { collect_formula_output, recalculates_on_edit, type FormulaCacheDependencies } from '../xlsx-formula-cache';
 import { create_xlsx_formula_write_plan, write_xlsx_workbook_cell_edits as save } from '../xlsx-package';
-import { run_xlsx_workbook_write_job as run, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
+import { run_xlsx_workbook_write_job, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
+
+const run = (request: Parameters<typeof run_xlsx_workbook_write_job>[0]) => run_xlsx_workbook_write_job(request).bytes;
 import { open_xlsx, part_text } from './helpers/xlsx-viewer';
 import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
 import { fake_viewer_host } from './mocks/host-ports';
@@ -71,7 +73,7 @@ describe('calls that invalidate on a workbook edit', () => {
         const raw = fixture('seeds');
         const viewer = await open_xlsx(raw, { host: {
             ...fake_viewer_host,
-            xlsxWorkbookWriter: { async write(request) { return run(structuredClone(request)); } },
+            xlsxWorkbookWriter: { async write(request) { return run_xlsx_workbook_write_job(structuredClone(request)); } },
         } });
         expect((await viewer.save([{ sheetIndex: 0, cells: { '0:0': { value: '9', base: '2' } } }])).success).toBe(true);
         const changes = [{ sheetIndex: 0, edits: [{ row: 0, col: 0, value: '9' }] }];

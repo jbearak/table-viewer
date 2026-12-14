@@ -55,7 +55,7 @@ describe('the desktop XLSX workbook writer', () => {
     it('writes on a worker thread the bytes the in-process writer writes, and leaves the input intact', async () => {
         const { port, paths, fallbacks } = writer();
         const input = raw.slice();
-        const bytes = await port.write(xlsx_workbook_write_job(input, worksheets));
+        const { bytes } = await port.write(xlsx_workbook_write_job(input, worksheets));
         expect(paths).toEqual(['worker']);
         expect(fallbacks).toEqual([]);
         expect(Buffer.from(bytes).equals(Buffer.from(write_xlsx_workbook_cell_edits(raw, worksheets)))).toBe(true);
@@ -84,7 +84,7 @@ describe('the desktop XLSX workbook writer', () => {
 
     it('writes in-process, and says so, when the worker cannot start', async () => {
         const { port, paths, fallbacks } = writer({ worker_path: join(out_dir, 'missing-worker.js') });
-        const bytes = await port.write(xlsx_workbook_write_job(raw, worksheets));
+        const { bytes } = await port.write(xlsx_workbook_write_job(raw, worksheets));
         expect(paths).toEqual(['fallback']);
         expect(fallbacks).toHaveLength(1);
         expect(Buffer.from(bytes).equals(Buffer.from(write_xlsx_workbook_cell_edits(raw, worksheets)))).toBe(true);

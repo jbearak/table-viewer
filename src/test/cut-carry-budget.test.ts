@@ -3,6 +3,8 @@
 // that names one stored cell as the value of many cuts would write that cell
 // once per destination: 20,000 entries naming one 20 KB cell wrote a 400 MB
 // worksheet from a 2 MB message, which Table Viewer then could not reopen.
+// Past a budget the repeats are written as their values, and the Save says
+// how many.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { build_source_from_buffer } from '../data-source/from-buffer';
@@ -11,6 +13,8 @@ import type { CsvDirtyEntry } from '../types';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { open_xlsx, part_text } from './helpers/xlsx-viewer';
 import * as vscode_mock from './mocks/vscode';
+import { fake_viewer_host } from './mocks/host-ports';
+import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 
 // A cell that shows "x" and stores `size` more bytes in its phonetic reading.
 const phonetic_cell = (ref: string, size: number, character = 'y'): string =>
@@ -44,13 +48,20 @@ describe('cut Save carries each stored cell once', () => {
     // Every carry of A1 past its first counts; enough to pass the budget.
     const over = Math.ceil(MAX_REPEATED_CARRY_BYTES / SIZE) + 2;
 
+    /** What each repeat of A1 carries: its attributes and inner XML, in UTF-8 bytes. */
+    const per_carry = (bytes: Uint8Array): number => {
+        const a1 = /<c r="A1"( [^>]*)>([\s\S]*?)<\/c>/.exec(part_text(bytes, 'xl/worksheets/sheet1.xml')!)!;
+        return Buffer.byteLength(a1[1], 'utf8') + Buffer.byteLength(a1[2], 'utf8');
+    };
+
     it.each([
         ['distinct empty sources that each name A1 as their content', 'content'],
         ['A1 cut again and again, at a new order each time', 'order'],
-    ] as const)('refuses a move message with %s, past the budget, and writes nothing', async (_name, mode) => {
+    ] as const)('saves a move message with %s past the budget, the moves past it as their values, and says how many', async (_name, mode) => {
         const bytes = workbook(1, SIZE, over + 1);
         const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
         dispose = viewer.dispose;
+        const warnings = vi.spyOn(vscode_mock.window, 'showWarningMessage');
         const errors = vi.spyOn(vscode_mock.window, 'showErrorMessage');
         const cells: Record<string, CsvDirtyEntry> = mode === 'order' ? { '0:0': { value: '', base: 'x' } } : {};
         for (let index = 0; index < over; index += 1) {
@@ -62,16 +73,43 @@ describe('cut Save carries each stored cell once', () => {
                     : { row: 0, col: 0, order: index, content: { row: 0, col: 0 } },
             };
         }
+        // A1's first carry is free; its repeats fill the budget.
+        const values = over - 1 - Math.floor(MAX_REPEATED_CARRY_BYTES / per_carry(bytes));
 
         const saved = await viewer.save([{ sheetIndex: 0, cells }]);
 
-        expect(saved.success).toBe(false);
-        expect(viewer.file.writes).toHaveLength(0);
-        expect(viewer.file.bytes).toBe(bytes);
-        expect(errors.mock.calls.map(([message]) => message)).toEqual([
-            'Failed to save: This Save moves more cell content than Table Viewer can write at once: '
-            + 'several moved cells name the same original cell. Nothing was saved.',
-        ]);
+        expect(saved.success).toBe(true);
+        expect(errors).not.toHaveBeenCalled();
+        expect(warnings).toHaveBeenCalledWith(expect.stringContaining(
+            `${values.toLocaleString()} moved cells were saved as their values`,
+        ));
+        // The carries that fit hold the stored cell; the rest its value.
+        expect(phonetic_copies(viewer.file.bytes)).toBe(over - values + (mode === 'content' ? 1 : 0));
+        const reopened = await build_source_from_buffer(viewer.file.bytes, 'reopened.xlsx');
+        const rows = reopened.read_rows(0, 0, over + 1).rows as unknown as { raw: unknown }[][];
+        expect(rows.slice(1, over + 1).map((row) => row[1]?.raw)).toEqual(Array(over).fill('x'));
+    }, 60_000);
+
+    it('says how many moves were saved as their values when the write runs through a writer port', async () => {
+        const bytes = workbook(1, SIZE, over + 1);
+        const viewer = await open_xlsx(bytes, {
+            state: { excelFirstRowHeaders: { Data: 'off' } },
+            // As the desktop worker does: the job and its output cross as plain data.
+            host: { ...fake_viewer_host, xlsxWorkbookWriter: { async write(job) {
+                return structuredClone(run_xlsx_workbook_write_job(structuredClone(job)));
+            } } },
+        });
+        dispose = viewer.dispose;
+        const warnings = vi.spyOn(vscode_mock.window, 'showWarningMessage');
+        const cells: Record<string, CsvDirtyEntry> = {};
+        for (let index = 0; index < over; index += 1) {
+            cells[`${index + 1}:1`] = {
+                value: 'x', base: '', movedFrom: { row: index + 1, col: 0, order: 0, content: { row: 0, col: 0 } },
+            };
+        }
+        const values = over - 1 - Math.floor(MAX_REPEATED_CARRY_BYTES / per_carry(bytes));
+        expect(await viewer.save([{ sheetIndex: 0, cells }])).toMatchObject({ success: true });
+        expect(warnings).toHaveBeenCalledWith(expect.stringContaining(`${values.toLocaleString()} moved cells were saved as their values`));
     }, 60_000);
 
     it('counts the bytes a carry writes, not its characters', async () => {
@@ -82,6 +120,7 @@ describe('cut Save carries each stored cell once', () => {
         const bytes = workbook(1, size, repeats + 1, '日');
         const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
         dispose = viewer.dispose;
+        const warnings = vi.spyOn(vscode_mock.window, 'showWarningMessage');
         const cells: Record<string, CsvDirtyEntry> = {};
         for (let index = 0; index < repeats; index += 1) {
             cells[`${index + 1}:1`] = {
@@ -90,9 +129,11 @@ describe('cut Save carries each stored cell once', () => {
                 movedFrom: { row: index + 1, col: 0, order: 0, content: { row: 0, col: 0 } },
             };
         }
+        const values = repeats - 1 - Math.floor(MAX_REPEATED_CARRY_BYTES / per_carry(bytes));
+        expect(values).toBeGreaterThan(0);
 
-        expect(await viewer.save([{ sheetIndex: 0, cells }])).toMatchObject({ success: false });
-        expect(viewer.file.writes).toHaveLength(0);
+        expect(await viewer.save([{ sheetIndex: 0, cells }])).toMatchObject({ success: true });
+        expect(warnings).toHaveBeenCalledWith(expect.stringContaining(`${values.toLocaleString()} moved cells were saved as their values`));
     }, 60_000);
 
     it('saves repeats of one stored cell just within the budget, and the file reopens', async () => {

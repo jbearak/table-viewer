@@ -16,7 +16,9 @@ import { defined_name_collector } from '../xlsx-defined-names';
 import * as formulas from '../xlsx-formula';
 import { collect_formula_dependencies } from '../xlsx-formula-dependencies';
 import { create_xlsx_formula_write_plan, write_xlsx_workbook_cell_edits as save } from '../xlsx-package';
-import { run_xlsx_workbook_write_job as run, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
+import { run_xlsx_workbook_write_job, xlsx_workbook_write_job as job } from '../xlsx-workbook-write-job';
+
+const run = (request: Parameters<typeof run_xlsx_workbook_write_job>[0]) => run_xlsx_workbook_write_job(request).bytes;
 import { ZipPackage } from '../zip-package';
 import { check, writes } from './helpers/xlsx-cache';
 import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';

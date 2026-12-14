@@ -1989,6 +1989,11 @@ export interface XlsxWorkbookWriteOptions {
     /** Opaque cache plan precomputed for this exact edit set. */
     readonly formulaWritePlan?: XlsxFormulaWritePlan;
     readonly structuredColumnRenames?: readonly StructuredFormulaColumnRename[];
+    /**
+     * Told how many cut destinations were written as their values, not their
+     * original cells' stored content, past `MAX_REPEATED_CARRY_BYTES`.
+     */
+    readonly onCellsAsValues?: (counts: CellsWrittenAsValues) => void;
 }
 
 /**
@@ -2361,7 +2366,8 @@ export function write_xlsx_workbook_cell_edits(
         // Each stored cell a cut carries, across the Save, and the bytes of
         // every carry after a cell's first: a real cut moves each cell once.
         const carried_origins = new Set<string>();
-        let repeated_carry_bytes = 0;
+        // Past it, a repeat is written as its value (`carry_budget`).
+        const repeats = carry_budget(MAX_REPEATED_CARRY_BYTES);
 
         for (const move of moves) {
             const sheet_moves = moves_by_sheet.get(move.sheetIndex) ?? [];
@@ -2505,17 +2511,9 @@ export function write_xlsx_workbook_cell_edits(
                 if (!matches) continue;
                 // A move message that names one stored cell as the value of
                 // many cuts would write that cell's whole `<c>` once for each.
+                // Past the budget, the move is written as its value.
                 const origin = `${sheet_index}:${from.row}:${from.col}`;
-                if (carried_origins.has(origin)) {
-                    repeated_carry_bytes += Buffer.byteLength(source.attributes, 'utf8')
-                        + Buffer.byteLength(source.inner, 'utf8');
-                    if (repeated_carry_bytes > MAX_REPEATED_CARRY_BYTES) {
-                        throw new Error(
-                            'This Save moves more cell content than Table Viewer can write at once: '
-                            + 'several moved cells name the same original cell. Nothing was saved.',
-                        );
-                    }
-                }
+                if (carried_origins.has(origin) && !repeats.take(source.attributes, source.inner)) continue;
                 carried_origins.add(origin);
                 carried.push({ edit, source });
             }
@@ -2555,6 +2553,7 @@ export function write_xlsx_workbook_cell_edits(
                 });
             }
         }
+        if (repeats.declined > 0) options?.onCellsAsValues?.({ moved: repeats.declined });
         const blank_clears = new Map<number, XlsxCellEdit[]>();
         const destinations_by_operation = new Set(moves.map((move) =>
             `${move.order ?? 0}:${move.sheetIndex}:${move.destinationRow}:${move.destinationColumn}`));
@@ -3303,6 +3302,33 @@ const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
  * many destinations does.
  */
 export const MAX_REPEATED_CARRY_BYTES = 16 * 1024 * 1024;
+
+/** Cut destinations a Save wrote as their values, past the carry budget (`onCellsAsValues`). */
+export interface CellsWrittenAsValues {
+    readonly moved: number;
+}
+
+/**
+ * How much stored cell content a Save copies into other cells as it is, in
+ * UTF-8 bytes: a cell that would take it past `limit` is written as its value
+ * instead (`take` says no), and `declined` counts them for the Save to say so.
+ */
+function carry_budget(limit: number): { take(attributes: string, inner: string): boolean; readonly declined: number } {
+    let used = 0;
+    let declined = 0;
+    return {
+        take(attributes, inner) {
+            const bytes = Buffer.byteLength(attributes, 'utf8') + Buffer.byteLength(inner, 'utf8');
+            if (used + bytes > limit) {
+                declined += 1;
+                return false;
+            }
+            used += bytes;
+            return true;
+        },
+        get declined() { return declined; },
+    };
+}
 
 /** The text of a `<si>` or `<is>` item, as the reader shows it. */
 function string_item_text(inner: string): string {
