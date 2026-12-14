@@ -1,3 +1,4 @@
+import { keeps_stored_text, type StoredCellRestore } from '../stored-cell';
 import { get_raw_cell_text } from '../cell-display';
 import { rich_text_has_styles, type RichText } from '../cell-content';
 import { cell_edit_base, literal_equals_intent } from '../cell-edit-model';
@@ -231,10 +232,10 @@ export function copied_text_is_literal(
  */
 export function copied_literal(
     cell: RenderedCell | null | undefined,
-    dirty: { readonly value: string; readonly valueRuns?: RichText; readonly valueKind?: 't' } | undefined,
+    dirty: { readonly value: string; readonly valueRuns?: RichText; readonly valueKind?: 't'; readonly storedValue?: StoredCellRestore } | undefined,
 ): true | 'string' | undefined {
     if (!copied_text_is_literal(cell, dirty)) return undefined;
-    if (dirty !== undefined) return dirty.valueRuns !== undefined || dirty.valueKind === 't' ? 'string' : true;
+    if (dirty !== undefined) return dirty.valueRuns !== undefined || keeps_stored_text(dirty) ? 'string' : true;
     return cell?.rawType === 'string' ? 'string' : true;
 }
 

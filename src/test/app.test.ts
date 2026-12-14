@@ -1372,7 +1372,7 @@ describe('initial render', () => {
         const { post_message } = await render_app();
         // Peer compatibility rule 1: the host grants editing on version-2
         // Pending Changes only to a renderer that declares this.
-        expect(post_message).toHaveBeenCalledWith({ type: 'ready', structuralLayout: 1 });
+        expect(post_message).toHaveBeenCalledWith({ type: 'ready', structuralLayout: 1, cellVersions: true });
     });
 
     it('applies and clears live font updates', async () => {
@@ -11935,6 +11935,34 @@ describe('editing session save and release', () => {
         expect(latest_store_edits()).toEqual({});
     });
 
+    it('uses the verified Save output for the next gesture before the new page arrives', async () => {
+        grid_shell_mock.is_dirty = true;
+        grid_shell_mock.has_uncommitted_changes = true;
+        const { post_message } = await render_app();
+        const original = 'a'.repeat(64);
+        const written = 'b'.repeat(64);
+        await dispatch_host_message(initial_snapshot_message(make_meta(['Sheet1'], false), {
+            xlsxDigest: original,
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' },
+        }));
+        await acquire_editing_session(post_message);
+        seed_mounted_store();
+        expect(grid_shell_mock.latest_props?.xlsx_digest).toBe(original);
+        await click_button('Save');
+        const operation = grid_shell_mock.latest_props?.save_operation as CsvSaveOperation;
+        expect(operation).toBeDefined();
+        await dispatch_host_message({
+            type: 'saveResult', success: true, xlsxDigest: written,
+            lifecycle: { state: 'succeeded', revision: 2, operation },
+        });
+        expect(grid_shell_mock.latest_props?.xlsx_digest).toBe(written);
+        await dispatch_host_message({
+            type: 'saveResult', success: true, xlsxDigest: original,
+            lifecycle: { state: 'succeeded', revision: 1, operation },
+        });
+        expect(grid_shell_mock.latest_props?.xlsx_digest).toBe(written);
+    });
+
     it('applies a newer save terminal carried by a stale same-file snapshot', async () => {
         grid_shell_mock.is_dirty = true;
         grid_shell_mock.has_uncommitted_changes = true;
@@ -20220,7 +20248,7 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         expect(sent(post_message, 'saveCsv').storedCellKeys).toEqual([{ sheetIndex: 0, keys: ['0:0'] }]);
     });
 
-    it('drops restores too large for a Save\'s durable copy before sending it, then settles the Save and undoes by text', async () => {
+    it('preserves exact restores across the old worksheet limit and settles the Save as sent', async () => {
         grid_shell_mock.is_dirty = true;
         grid_shell_mock.has_uncommitted_changes = true;
         const { post_message } = await render_app();
@@ -20250,11 +20278,10 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
         await vi.waitUntil(() => sent(post_message, 'saveCsv') !== undefined);
         const save = sent(post_message, 'saveCsv');
         const operation = save.operation as CsvSaveOperation;
-        // Sent as the typed text, asking for no receipt; the edits match it.
-        expect(Object.values(operation.worksheets[0]!.dirtyEdits).some((entry) => entry.storedValue !== undefined)).toBe(false);
+        expect(operation.worksheets[0]!.dirtyEdits['0:0']!.storedValue).toEqual(dirty['0:0']!.storedValue);
         expect(Object.keys(operation.worksheets[0]!.edits)).toHaveLength(60_000);
-        expect(save.storedCellKeys).toEqual([{ sheetIndex: 0, keys: [] }]);
-        expect(props.edit_session!.get('0:0')?.storedValue).toBeUndefined();
+        expect(save.storedCellKeys).toEqual([{ sheetIndex: 0, keys: ['0:0'] }]);
+        expect(props.edit_session!.get('0:0')?.storedValue).toEqual(dirty['0:0']!.storedValue);
 
         // The host echoes the Save it was sent.
         await dispatch_host_message({

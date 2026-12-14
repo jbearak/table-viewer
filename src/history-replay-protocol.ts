@@ -86,6 +86,7 @@ import {
     sanitized_wire_dirty_entry,
     sanitized_wire_worksheet_target,
     is_stored_cell_kind,
+    is_file_digest,
     type CellHighlightColor,
     type CsvDirtyEntry,
     type StoredCellKind,
@@ -116,6 +117,7 @@ export const HISTORY_REPLAY_TERMINAL_RETENTION_MS = 5 * 60_000;
  * proves it.
  */
 export interface WireHistoryValue {
+    readonly baseDigest?: string;
     readonly formula?: true;
     readonly text: string;
     readonly runs?: RichText;
@@ -505,12 +507,14 @@ function is_source_index(value: unknown): value is number {
 function sanitized_wire_history_value(value: unknown): WireHistoryValue | undefined {
     if (!is_plain_record(value) || typeof value.text !== 'string') return undefined;
     if (value.kind !== undefined && !is_stored_cell_kind(value.kind)) return undefined;
+    if (value.baseDigest !== undefined && !is_file_digest(value.baseDigest)) return undefined;
     const restore = value.restore === undefined ? undefined : own_stored_cell_restore(value.restore);
     // A restore of other text, or one that isn't valid, is refused whole:
     // dropped, the replay would write text where the file stored a value.
     if (value.restore !== undefined && (restore === undefined || restore.value !== value.text)) return undefined;
     const kind = {
         ...(value.kind === undefined ? {} : { kind: value.kind }),
+        ...(value.baseDigest === undefined ? {} : { baseDigest: value.baseDigest }),
         ...(restore === undefined ? {} : { restore }),
     };
     if (value.formula !== undefined) {
@@ -1068,6 +1072,7 @@ export function history_replay_proposal_digest(
                     ? []
                     : [['kinds', write.entry.baseKind ?? null, write.entry.observedBase?.kind ?? null]]),
                 ...(write.entry.fileKindUnknown === true ? [['kind-unknown']] : []),
+                ...(write.entry.baseDigest === undefined ? [] : [['revision', write.entry.baseDigest]]),
                 ...(write.entry.valueKind === undefined ? [] : [['value-kind', write.entry.valueKind]]),
                 ...(write.entry.storedValue === undefined ? [] : [['stored', write.entry.storedValue]]),
             ],

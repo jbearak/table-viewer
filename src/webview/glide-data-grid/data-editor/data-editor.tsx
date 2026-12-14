@@ -723,6 +723,10 @@ export interface DataEditorProps extends Props, Pick<DataGridSearchProps, "image
      * Table Viewer refuses both once the file changed on disk, refuses a cut
      * with rows not loaded, and warns of a copy with rows not loaded.
      */
+    readonly captureCopyVersions?: (event: {
+        readonly rows: readonly { readonly start: number; readonly end: number }[];
+        readonly columns: readonly number[];
+    }) => Promise<import("../../copied-cell-versions").CopiedVersions> | undefined;
     readonly onCopyRows?: (event: {
         readonly action: "copy" | "cut";
         readonly rows: readonly { readonly start: number; readonly end: number }[];
@@ -984,6 +988,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
         maxCopyRows,
         onCopyRowsLimited,
         onCopyRows,
+        captureCopyVersions,
         onBeforeCut,
         onMultipleSelectionsRefused,
         onGroupHeaderContextMenu,
@@ -4039,6 +4044,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                     return; // I didn't want to read that paste value anyway
                 }
 
+                const versions = data?.versions === undefined ? undefined : await data.versions;
                 if (topologyChanged() || remounted()) {
                     reportTopologyChange();
                     return;
@@ -4218,7 +4224,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                 // itself, or onto a cell that happens to read the same.
                                 if (
                                     newVal === undefined
-                                    && cutSources !== undefined
+                                    && (cutSources !== undefined || versions !== undefined)
                                     && !isInnerOnlyCell(cellData)
                                     && isReadWriteCell(cellData)
                                     && cellData.readonly !== true
@@ -4244,6 +4250,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                             dataItem,
                                             target?.source ?? destinationSource,
                                             expectedOperation,
+                                            versions,
                                         )
                                         : dataItem.copyMark?.literal !== undefined
                                             ? { literal: dataItem.copyMark.literal }
@@ -4608,7 +4615,9 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
                 // Fork: only an admitted cut puts back what a Save displayed.
                 if (action === "cut") onBeforeCut?.();
-                operationId = beginClipboardOperation();
+                operationId = beginClipboardOperation(
+                    action === "copy" && copied !== undefined ? captureCopyVersions?.(copied) : undefined
+                );
                 pendingClipboardOperationIdRef.current = operationId;
                 pendingCutOperationIdRef.current = action === "cut" ? operationId : undefined;
                 pendingCutCellsRef.current = undefined;
@@ -4716,7 +4725,7 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                 }
             }
         },
-        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, onBeforeCut, onMultipleSelectionsRefused]
+        [columnsIn, getCellsForSelection, gridSelection, keybindings.copy, rowMarkerOffset, rows, copyHeaders, mergedCells, maxCopyRows, onCopyRowsLimited, onCopyRows, captureCopyVersions, onBeforeCut, onMultipleSelectionsRefused]
     );
 
     useEventListener("copy", onCopy, safeWindow, false, false);

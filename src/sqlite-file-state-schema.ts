@@ -17,6 +17,20 @@ export const SQLITE_DIRECT_VSCODE_FILE_STATE_USER_VERSION = 2;
 export const SQLITE_DIRECT_VSCODE_FILE_STATE_FORMAT =
     'tableViewer.fileState.sqlite.vscodeDirect.v1';
 export const SQLITE_FILE_STATE_PROTOCOL_VERSION = 1;
+
+/**
+ * The SQL mutation protocol and writer-session markers stay at 1. While
+ * versioned cell drafts exist, opening the document payload needs reader 2.
+ * An earlier binary checks both numbers before decoding any entry and again
+ * at the start of every transaction, including already-open writers.
+ */
+export function compatible_state_protocol(
+    protocol: number, minReader: number, maxReader: number, minWriter: number, maxWriter: number,
+): boolean {
+    const cell_versions = protocol === 1 && minReader === 2 && maxReader === 2 && minWriter === 1 && maxWriter === 1;
+    return cell_versions || (protocol >= minReader && protocol <= maxReader
+        && protocol >= minWriter && protocol <= maxWriter);
+}
 export const SQLITE_FILE_STATE_EXHAUSTION_SENTINEL = 9_007_199_254_740_991;
 export const SQLITE_FILE_STATE_MAX_COUNTER = SQLITE_FILE_STATE_EXHAUSTION_SENTINEL - 1;
 // Structural validation intentionally permits next_revision to equal the sentinel

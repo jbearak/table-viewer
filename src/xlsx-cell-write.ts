@@ -174,6 +174,8 @@ export interface XlsxCellEdit {
      * A formula keeps its cached result unless the save calculated a new one.
      */
     readonly stored?: StoredCell;
+    /** Undo of a write into a coordinate with no original cell element. */
+    readonly restore_absence?: true;
 }
 
 /** A cell's value as the file holds it, for a cut to carry. */
@@ -360,6 +362,7 @@ function build_cell_xml(
     current_date_serial?: number,
 ): string {
     const { value } = edit;
+    if (edit.restore_absence && value === '') return '';
     const ref = `${col_index_to_letter(col)}${row + 1}`;
     const q = (name: string): string => `${namespace_prefix}${name}`;
     const style_attr = xf_index !== null && xf_index !== 0 ? ` s="${xf_index}"` : '';

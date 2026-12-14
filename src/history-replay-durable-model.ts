@@ -150,6 +150,7 @@ export function entry_from_wire_overlay(
         dimension.kind === 'present' ? {
             baseFormula: base.formula,
             baseKind: base.kind,
+            baseDigest: base.baseDigest,
             valueKind: value.kind === 't' ? 't' : undefined,
             storedValue: value.restore,
             writeValue: dimension.writeValue,
@@ -161,7 +162,7 @@ export function entry_from_wire_overlay(
             formulaAnchors: dimension.formulaAnchors,
         // As `dirty_entry_from_overlay_state`: a link-only entry keeps the
         // stored kind of the text its link is attached to.
-        } : { baseFormula: base.formula, baseKind: base.kind },
+        } : { baseFormula: base.formula, baseKind: base.kind, baseDigest: base.baseDigest },
     );
     return { kind: 'entry', entry };
 }

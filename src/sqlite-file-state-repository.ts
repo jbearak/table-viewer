@@ -4,8 +4,10 @@ import {
 } from './sqlite-file-state-schema';
 import {
     sqlite_file_state_counter_error,
+    sqlite_file_state_protocol_error,
     sqlite_file_state_malformed_error,
 } from './sqlite-file-state-errors';
+import { validate_version_directory } from './cell-version-pages';
 import { state_has_pending_edits } from './state';
 import type {
     KeyedStateReadTransaction,
@@ -22,10 +24,15 @@ import type {
 } from './sqlite-runtime';
 import {
     decode_stored_per_file_state,
+    stringify_stored_per_file_state,
+    parse_stored_per_file_state,
+    stored_pending_edits_version,
     type PerFileState,
     type StoredPerFileState,
 } from './types';
 
+/** Distinguish the current lease holder from binaries which can only read v1/v2 drafts. */
+const VERSIONED_ENTRY_LEASE_PREFIX = 'cell-versions:';
 const SQLITE_MAX_INTEGER = 9_223_372_036_854_775_807n;
 const MAX_VALIDATED_RECENCY = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -103,17 +110,9 @@ interface DecodedStateJson {
 }
 
 function decode_state_json(value: unknown): DecodedStateJson {
-    const rawJson = text(value);
-    let parsed: unknown;
+    const json = text(value);
     try {
-        parsed = JSON.parse(rawJson);
-    } catch {
-        return malformed();
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return malformed();
-    try {
-        const state = decode_stored_per_file_state(parsed);
-        return { json: JSON.stringify(parsed), state };
+        return { json, state: parse_stored_per_file_state(json) };
     } catch {
         return malformed();
     }
@@ -148,22 +147,16 @@ function validate_metadata(value: PersistedKeyedStateEntryMetadata): void {
     }
 }
 
-function validate_entry(value: PersistedKeyedStateEntry): void {
+function validate_entry(value: PersistedKeyedStateEntry): StoredPerFileState {
     validate_metadata(value);
-    let parsed: unknown;
-    try {
-        parsed = JSON.parse(value.stateJson);
-    } catch {
-        return malformed();
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return malformed();
-    let state: StoredPerFileState;
-    try {
-        state = decode_stored_per_file_state(parsed);
-    } catch {
-        return malformed();
-    }
+    const { state } = decode_state_json(value.stateJson);
     if (state_has_pending_edits(state) !== value.hasPendingEdits) malformed();
+    try {
+        validate_version_directory(state);
+    } catch {
+        return malformed();
+    }
+    return state;
 }
 
 function validate_stage(stage: PersistedAuthorityStageRecord): void {
@@ -176,7 +169,7 @@ function validate_stage(stage: PersistedAuthorityStageRecord): void {
     if (stage.physicalDigest !== undefined && typeof stage.physicalDigest !== 'string') malformed();
     if (stage.nextState !== undefined) {
         try {
-            decode_stored_per_file_state(stage.nextState);
+            validate_version_directory(decode_stored_per_file_state(stage.nextState));
         } catch {
             malformed();
         }
@@ -338,6 +331,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         const decoded = decode_state_json(row.state_json);
         if (state_has_pending_edits(decoded.state) !== metadata.hasPendingEdits) malformed();
         return {
+            decodedState: decoded.state,
             entry: { ...metadata, stateJson: decoded.json },
             stages: this.read_authority_stages(path),
         };
@@ -452,7 +446,11 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
     }
 
     #write_entry_row(value: PersistedKeyedStateEntry): void {
-        validate_entry(value);
+        const state = validate_entry(value);
+        const promote = stored_pending_edits_version(state) === 3;
+        if (promote || (state as PerFileState).structuralRekeyIntent !== undefined) {
+            this.#check_legacy_writers(value.path, promote);
+        }
         const copy = value.copyProvenance;
         const result = this.#write_tx().prepare(`INSERT INTO entries (
             path, state_revision, state_json, has_pending_edits,
@@ -497,6 +495,59 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             copy?.sourceRevision ?? null,
         );
         if (this.#tx.safe_integer(result.changes, 'entry write changes') !== 1) malformed();
+    }
+
+    /**
+     * Switch the reader fence in the very transaction that installs the
+     * first v3 draft or retires the last. Only our ordinary store negotiates
+     * these profiles. Never rewrite a custom protocol range or a session.
+     */
+    #check_legacy_writers(path: string, promote: boolean): void {
+        const tx = this.#write_tx();
+        // An earlier binary that already accepted a Save has no remaining
+        // database transaction before replacing the workbook. Its coordinator
+        // keeps a lease until it has also cleared the accepted draft. The
+        // fence affects the entire database, so let every such Save finish,
+        // including on other paths. Crashed processes can leave leases behind.
+        const leases = tx.prepare(`SELECT DISTINCT s.process_id, l.current_entry_path FROM entry_leases l
+            JOIN writer_sessions s ON s.writer_session_id = l.writer_session_id
+            WHERE l.writer_session_id <> ? AND l.lease_id NOT GLOB ?`)
+            .all(this.#writerSessionId, VERSIONED_ENTRY_LEASE_PREFIX + '*');
+        let other = false;
+        for (const lease of leases) {
+            const pid = integer(tx, lease.process_id, 'lease owner', 1);
+            try {
+                process.kill(pid, 0); // Test existence only. No signal is sent.
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue;
+            }
+            if (lease.current_entry_path === path) {
+                throw sqlite_file_state_protocol_error({ operation: 'legacy-cell-writer' });
+            }
+            other = true;
+        }
+        if (!promote) return;
+        if (other) throw sqlite_file_state_protocol_error({ operation: 'legacy-database-writer' });
+        const changed = tx.prepare(`UPDATE state_meta SET min_reader_protocol = 2, max_reader_protocol = 2
+            WHERE singleton = 1 AND min_reader_protocol = max_reader_protocol AND min_reader_protocol IN (1, 2)
+            AND min_writer_protocol = 1 AND max_writer_protocol = 1`).run();
+        if (tx.safe_integer(changed.changes, 'reader fence changes') !== 1) malformed();
+    }
+
+    #release_version_reader_if_idle(): void {
+        const tx = this.#write_tx();
+        const active = tx.prepare(`SELECT 1 FROM state_meta WHERE singleton = 1
+            AND min_reader_protocol = 2 AND max_reader_protocol = 2
+            AND min_writer_protocol = 1 AND max_writer_protocol = 1`).get();
+        if (!active) return;
+        tx.prepare(`UPDATE state_meta SET min_reader_protocol = 1, max_reader_protocol = 1
+            WHERE singleton = 1 AND NOT EXISTS (
+                SELECT 1 FROM entries WHERE has_pending_edits = 1
+                    AND json_extract(state_json, '$.pendingEdits.version') = 3
+            ) AND NOT EXISTS (
+                SELECT 1 FROM authority_stages WHERE next_state_json IS NOT NULL
+                    AND json_extract(next_state_json, '$.pendingEdits.version') = 3
+            )`).run();
     }
 
     write_entry(value: PersistedCompleteKeyedStateEntry): void {
@@ -587,6 +638,10 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             expected_commit_sequence, next_state_json, physical_digest, created_at_ms
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
         for (const stage of stages) {
+            const json = stage.nextState === undefined ? null : stringify_stored_per_file_state(stage.nextState);
+            if (stage.nextState !== undefined && stored_pending_edits_version(stage.nextState) === 3) {
+                this.#check_legacy_writers(path, true);
+            }
             const result = insert.run(
                 path,
                 stage.id,
@@ -594,12 +649,13 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
                 stage.ordinal,
                 stage.expectedStateRevision,
                 stage.expectedCommitSequence,
-                stage.nextState === undefined ? null : JSON.stringify(stage.nextState),
+                json,
                 stage.physicalDigest ?? null,
                 stage.createdAt,
             );
             if (tx.safe_integer(result.changes, 'authority stage insert changes') !== 1) malformed();
         }
+        this.#release_version_reader_if_idle();
     }
 
     delete_authority_stages_before(boundary: number): readonly string[] {
@@ -617,12 +673,14 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         if (paths.length > 0) {
             tx.prepare(`DELETE FROM authority_stages INDEXED BY authority_stages_by_age
                 WHERE created_at_ms < ?`).run(safeBoundary);
+            this.#release_version_reader_if_idle();
         }
         return paths;
     }
 
     delete_entry(path: string): void {
         this.#write_tx().prepare('DELETE FROM entries WHERE path = ?').run(path);
+        this.#release_version_reader_if_idle();
     }
 
     insert_lease(lease_id: string, path: string): void {
@@ -637,7 +695,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
             lease_id, writer_session_id, current_entry_path, acquired_at_ms,
             acquired_generation
         ) VALUES (?, ?, ?, ?, ?)`).run(
-            lease_id,
+            VERSIONED_ENTRY_LEASE_PREFIX + lease_id,
             this.#writerSessionId,
             path,
             acquiredAt,
@@ -660,7 +718,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         const result = tx.prepare(`DELETE FROM entry_leases
             WHERE writer_session_id = ? AND lease_id = ?`).run(
             this.#writerSessionId,
-            lease_id,
+            VERSIONED_ENTRY_LEASE_PREFIX + lease_id,
         );
         return tx.safe_integer(result.changes, 'lease delete changes') === 1;
     }

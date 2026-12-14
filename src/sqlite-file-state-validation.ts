@@ -4,6 +4,7 @@ import {
     SQLITE_FILE_STATE_APPLICATION_ID,
     SQLITE_FILE_STATE_EXHAUSTION_SENTINEL,
     SQLITE_FILE_STATE_PROTOCOL_VERSION,
+    compatible_state_protocol,
     sqlite_file_state_schema_identity,
     type SqliteFileStateIdentity,
     type SqliteLegacySourceIdentity,
@@ -15,7 +16,8 @@ import {
     sqlite_file_state_protocol_error,
     sqlite_file_state_schema_error,
 } from './sqlite-file-state-errors';
-import { decode_stored_per_file_state, type StoredPerFileState } from './types';
+import { parse_stored_per_file_state, type StoredPerFileState } from './types';
+import { validate_version_directory } from './cell-version-pages';
 import { state_has_pending_edits } from './state';
 
 type SqliteRow = Record<string, unknown>;
@@ -235,11 +237,9 @@ function validate_integer_storage(database: DatabaseSync): void {
 function decode_state_json(value: unknown): { readonly state: StoredPerFileState } {
     if (typeof value !== 'string') throw sqlite_file_state_malformed_error();
     try {
-        const parsed = JSON.parse(value);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw sqlite_file_state_malformed_error();
-        }
-        return { state: decode_stored_per_file_state(parsed) };
+        const state = parse_stored_per_file_state(value);
+        validate_version_directory(state);
+        return { state };
     } catch {
         throw sqlite_file_state_malformed_error();
     }
@@ -343,7 +343,7 @@ function validate_identity_and_counters(
     const maxReader = safe_number(meta.max_reader_protocol) as number;
     const minWriter = safe_number(meta.min_writer_protocol) as number;
     const maxWriter = safe_number(meta.max_writer_protocol) as number;
-    if (supported < minReader || supported > maxReader || supported < minWriter || supported > maxWriter) {
+    if (!compatible_state_protocol(supported, minReader, maxReader, minWriter, maxWriter)) {
         throw sqlite_file_state_protocol_error({ protocol: supported });
     }
     const generation = safe_number(meta.coordination_generation) as number;
@@ -381,8 +381,7 @@ function validate_coordination(
     for (const session of rows(database, 'SELECT * FROM writer_sessions')) {
         const protocol = safe_number(session.negotiated_protocol) as number;
         const openedGeneration = safe_number(session.opened_generation) as number;
-        if (protocol < Math.max(minReader, minWriter)
-            || protocol > Math.min(maxReader, maxWriter)
+        if (!compatible_state_protocol(protocol, minReader, maxReader, minWriter, maxWriter)
             || openedGeneration > generation) {
             throw sqlite_file_state_protocol_error({ protocol, coordinationGeneration: openedGeneration });
         }

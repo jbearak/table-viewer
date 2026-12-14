@@ -296,6 +296,7 @@ describe('every persisted leaf is classified', () => {
         // A structural save's durable rekey intent: host bookkeeping between a
         // save's write and its post-write rekey.
         'structuralRekeyIntent',
+        'cellVersionPages',
     ] as const;
 
     it('classifies every leaf of a fully populated PerFileState', () => {
@@ -306,6 +307,7 @@ describe('every persisted leaf is classified', () => {
             activeSheetIndex: 0,
             tabOrientation: null,
             pendingEdits: sheet_edits({}),
+            cellVersionPages: [],
             transforms: [],
             columnVisibility: [],
             cellHighlights: { sourceDigest: '', sheets: [] },

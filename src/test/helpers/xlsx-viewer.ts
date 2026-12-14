@@ -56,6 +56,9 @@ export interface OpenXlsx {
     readonly warning: ReturnType<typeof vi.spyOn>;
     readonly store?: unknown;
     durable(): PerFileState;
+    capture(request: import('../../webview/copied-cell-versions').CaptureRequest):
+        Promise<import('../../webview/copied-cell-versions').CaptureResult>;
+    generation(): number;
     capability(): StructuralEditingCapability;
     basis(sheet_index: number): StructuralBasis;
     insert(request: { anchor: number; side: 'before' | 'after'; count?: number; requestId: string; sheet?: number }): Promise<{
@@ -80,6 +83,7 @@ export interface OpenXlsx {
         appendBasis?: WorksheetPendingEdits['appendBasis'];
     }>;
     settle(request_id: string, accepted: boolean): Promise<void>;
+    publish_cells(edits: Record<string, CsvDirtyEntry>, baseDigest?: string): Promise<boolean>;
     publish(sheet_index: number, changes: Partial<WorksheetPendingEdits>): Promise<boolean>;
     save(worksheets: readonly {
         sheetIndex: number;
@@ -88,6 +92,7 @@ export interface OpenXlsx {
     }[], options?: {
         /** The written cells the receipt need report, as the renderer sends them; absent asks for every one. */
         readonly storedCellKeys?: readonly { readonly sheetIndex: number; readonly keys: readonly string[] }[];
+        readonly liveCellVersions?: readonly string[];
     }): Promise<{ success: boolean; receipt?: Record<string, unknown>; rejection?: Record<string, unknown> }>;
     /**
      * Prepare and commit one history replay of cell overlays on sheet 0; the
@@ -107,6 +112,7 @@ export async function open_xlsx(
         readonly disk?: ReturnType<typeof disk>;
         /** Defaults to on. */
         readonly structuralEditingEnabled?: boolean;
+        readonly cellVersions?: boolean;
         /** Defaults to the `.xlsx` profile. */
         readonly profile?: ReturnType<typeof profile_for>;
         /** Defaults to `fake_viewer_host`. */
@@ -126,7 +132,7 @@ export async function open_xlsx(
     );
     panel.onDidDispose(() => controller.dispose());
     const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage');
-    await panel.__receive({ type: 'ready', structuralLayout: 1 });
+    await panel.__receive({ type: 'ready', structuralLayout: 1, cellVersions: options.cellVersions ?? true });
     await panel.__receive({ type: 'requestEditSession', requestId: 'edit' });
     await controller.drain();
     const messages = () => panel.__messages as Message[];
@@ -153,6 +159,13 @@ export async function open_xlsx(
         messages,
         warning,
         durable: () => state.get_state(FILE) as PerFileState,
+        generation: () => snapshot().sourceGeneration,
+        async capture(request) {
+            await panel.__receive(request);
+            await controller.drain();
+            return messages().find((message) =>
+                message.type === 'cellVersionsCaptured' && message.requestId === request.requestId) as never;
+        },
         capability: () => snapshot().capabilities.structuralEditing!,
         basis: (index) => snapshot().capabilities.structuralEditing!.sheets[index]!.basis!,
         async insert(request) {
@@ -204,6 +217,15 @@ export async function open_xlsx(
             await panel.__receive({ type: 'settleRowAdmission', requestId: request_id, editSessionId: session_id()!, accepted });
             await controller.drain();
         },
+        async publish_cells(edits, baseDigest) {
+            const at = ++sequence;
+            await panel.__receive({
+                type: 'pendingEditsChanged', editSessionId: session_id()!, sequence: at,
+                sheetIndex: 0, sheetName: sheet_name(0), edits, baseDigest,
+            });
+            await controller.drain();
+            return messages().some((message) => message.type === 'pendingEditsAcknowledged' && message.sequence === at);
+        },
         async publish(sheet_index, changes) {
             sequence += 1;
             const at = sequence;
@@ -233,6 +255,7 @@ export async function open_xlsx(
             await panel.__receive({
                 type: 'saveCsv',
                 ...(options?.storedCellKeys === undefined ? {} : { storedCellKeys: options.storedCellKeys }),
+                ...(options?.liveCellVersions === undefined ? {} : { liveCellVersions: options.liveCellVersions }),
                 operation: {
                     editSessionId: session_id()!,
                     saveRequestId: save_request_id,

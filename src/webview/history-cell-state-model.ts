@@ -41,7 +41,7 @@ import {
     type RichTextRun,
 } from '../cell-content';
 import { cell_edits_equal } from '../cell-edit-model';
-import { stored_cells_match, type StoredCell, type StoredCellRestore } from '../stored-cell';
+import { stored_cells_equal, stored_cells_match, is_cell_version, type CellImage, type StoredCellRestore } from '../stored-cell';
 import type { PendingFormulaReferenceBasis, RowIdentity } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
 import {
@@ -65,6 +65,7 @@ export type HistoryDirtyEntry = CsvDirtyEntry & { readonly base_pending?: boolea
  * edit round-trips through history in its exact legacy shape.
  */
 export interface HistoryValue {
+    readonly baseDigest?: string;
     readonly formula?: true;
     readonly text: string;
     readonly runs?: RichText;
@@ -88,7 +89,7 @@ export interface HistoryValue {
      * changed it, whatever the reader shows it as (`1.0` reads as `1`). Not
      * part of {@link history_values_equal}.
      */
-    readonly stored?: StoredCell;
+    readonly stored?: CellImage;
 }
 
 /**
@@ -98,12 +99,20 @@ export interface HistoryValue {
  * value lands in the store, so it never tells two values apart.
  */
 export function value_kinds_equal(left: HistoryValue, right: HistoryValue): boolean {
+    const a = left.restore?.cell;
+    const b = right.restore?.cell;
+    if (is_cell_version(a) || is_cell_version(b)) {
+        return is_cell_version(a) && is_cell_version(b) && stored_cells_equal(a, b);
+    }
     return (left.kind === 't') === (right.kind === 't');
 }
 
 /** `value` qualified by the kind a save stored it as, when known. */
-export function history_value_with_kind(value: HistoryValue, kind: StoredCellKind | undefined): HistoryValue {
-    return kind === undefined ? value : { ...value, kind };
+export function history_value_with_kind(
+    value: HistoryValue, kind: StoredCellKind | undefined, baseDigest?: string,
+): HistoryValue {
+    if (kind === undefined && baseDigest === undefined) return value;
+    return { ...value, ...(kind === undefined ? {} : { kind }), ...(baseDigest ? { baseDigest } : {}) };
 }
 
 /** `value` with the stored cell it puts back, when it is that restore's text. */
@@ -340,7 +349,7 @@ export function overlay_state_from_dirty_entry(
     );
     const base = history_value_with_kind(
         history_value(entry.base, entry.baseRuns, entry.baseFormula),
-        entry.baseKind,
+        entry.baseKind, entry.baseDigest,
     );
     const base_pending = entry.base_pending === true;
     const link_present = entry.link !== undefined;
@@ -408,6 +417,7 @@ export function dirty_entry_from_overlay_state(
         state.value.kind === 'present' ? {
             baseFormula: base.formula,
             baseKind: base.kind,
+            baseDigest: base.baseDigest,
             valueKind: value.kind === 't' ? 't' : undefined,
             storedValue: value.restore,
             writeValue: state.value.writeValue,
@@ -419,7 +429,7 @@ export function dirty_entry_from_overlay_state(
             formulaAnchors: state.value.formulaAnchors,
         // A link-only entry's text is still a stored value: how the file
         // stored it rides along, or a replay compares it as changed.
-        } : { baseFormula: base.formula, baseKind: base.kind },
+        } : { baseFormula: base.formula, baseKind: base.kind, baseDigest: base.baseDigest },
     );
     const base_pending = state.value.kind === 'present' && state.value.basePending;
     return base_pending ? { ...entry, base_pending: true } : entry;
@@ -786,14 +796,16 @@ export interface SavedCellContent {
      */
     readonly stored?: {
         readonly text: string;
-        readonly before: StoredCell;
-        readonly after: StoredCell;
+        readonly before: CellImage;
+        readonly after: CellImage;
     };
     /**
      * The Save wrote the value with no receipt for this worksheet (it was
      * left out, `stored-cell-receipt.ts`), so what it left there is unknown.
      */
     readonly receiptOmitted?: true;
+    /** The desired version Save consumed, even when the writer had to adapt it. */
+    readonly written?: CellImage;
 }
 
 /**
@@ -816,13 +828,17 @@ function value_restored_over_saved(
 ): HistoryValue {
     const stored = saved.stored;
     if (stored === undefined) {
-        // A Save that wrote the value without saying what it left (its
-        // receipt was left out) wrote over the cell every restore here
-        // expects: such a side is replayed by its text, as without receipts,
-        // never by a stored cell from before that Save. With a receipt, a
-        // cell the Save created or cleared leaves a restore as it is: one
-        // expecting another cell is a conflict when it is saved.
-        if (saved.receiptOmitted !== true || value.restore === undefined) return value;
+        if (!saved.receiptOmitted) return value;
+        const pinned = value.restore?.cell ?? value.stored;
+        if (is_cell_version(pinned)) {
+            // A later optional receipt cannot erase a version already in
+            // history. Bind its next write to the verified result digest
+            // when there is no new per-cell guard.
+            return saved.value?.baseDigest
+                ? { ...value, restore: { value: value.text, cell: pinned } }
+                : value;
+        }
+        if (value.restore === undefined) return value;
         const { restore: _dropped, ...text } = value;
         return text;
     }
@@ -846,7 +862,12 @@ function value_restored_over_saved(
         return history_value_with_restore(shown, { value: shown.text, cell: stored.before, over: stored.after });
     }
     const restore = value.restore;
-    if (restore?.over === undefined || !stored_cells_match(restore.over, stored.before)) return value;
+    // A pending copy has a desired version and no guard until the first
+    // Save. It may be the intermediate B of two pastes A -> B -> C.
+    if (restore === undefined
+        || (restore.over === undefined ? !is_cell_version(restore.cell) : !stored_cells_match(restore.over, stored.before))) {
+        return value;
+    }
     return { ...value, restore: { ...restore, over: stored.after } };
 }
 
@@ -989,11 +1010,13 @@ function overlay_over_saved(
         ? state.value
         : undefined;
     // A dimension the save did not write keeps its recorded membership.
+    const written = is_cell_version(saved.written) && is_cell_version(value.restore?.cell)
+        && saved.written.version === value.restore.cell.version;
     const value_present = saved.value === undefined
         ? recorded !== undefined
-        : history_values_equal(value, saved.value)
-            ? restores_other_cell(value, saved)
-            : !shows_saved_cell(value, saved);
+        : !written && (history_values_equal(value, saved.value)
+            ? restores_other_cell(value, saved) || (saved.receiptOmitted && is_cell_version(value.restore?.cell))
+            : !shows_saved_cell(value, saved));
     const link_present = saved.hyperlink === undefined
         ? link_in_overlay(state)
         : !hyperlinks_equal(link, saved.hyperlink.value);
@@ -1187,6 +1210,7 @@ function copy_value(value: HistoryValue, owner: HistoryActionOwner): HistoryValu
         text: owner.own_string(value.text),
         ...(value.formula ? { formula: value.formula } : {}),
         ...(value.kind === undefined ? {} : { kind: value.kind }),
+        ...(value.baseDigest === undefined ? {} : { baseDigest: owner.own_string(value.baseDigest) }),
         // Never mutated once built (its stored cells are the receipt's frozen ones), so shared.
         ...(value.restore === undefined ? {} : { restore: value.restore }),
         ...(value.stored === undefined ? {} : { stored: value.stored }),

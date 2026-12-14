@@ -11,6 +11,8 @@ import {
 import { translate_a1_formula } from "../../../xlsx-formula.js";
 import { MAX_HISTORY_ACTION_CELLS } from "../../../history-limits.js";
 
+import type { CopiedVersions } from "../../copied-cell-versions";
+
 export type ClipboardAction = "copy" | "cut";
 
 export interface ClipboardCellData {
@@ -58,9 +60,11 @@ const OPERATION_ID = /^[A-Za-z0-9-]{16,128}$/;
 // the grid, so this lives at module scope: a paste carrying this token is this
 // window's latest copy; any other payload, or plain text alone, is external.
 let currentClipboardOperation: string | undefined;
+let currentVersions: Promise<CopiedVersions> | undefined;
 
 /** Start a copy or cut: the token its clipboard payload carries. */
-export function beginClipboardOperation(): string {
+export function beginClipboardOperation(versions?: Promise<CopiedVersions>): string {
+    currentVersions = versions;
     currentClipboardOperation = globalThis.crypto.randomUUID();
     currentTextCopy = undefined;
     return currentClipboardOperation;
@@ -101,6 +105,13 @@ interface CopyRecord {
 
 let currentTextCopy: CopyRecord | undefined;
 
+/** Never follow worksheet identities from a previously open workbook. */
+export function forgetClipboardOperation(): void {
+    currentClipboardOperation = undefined;
+    currentVersions = undefined;
+    currentTextCopy = undefined;
+}
+
 // Platform clipboards may rewrite line endings or add one at the end.
 const normalizeLineEndings = (text: string) => text.replace(/\r\n/g, "\n");
 
@@ -117,8 +128,9 @@ export function recordTextCopy(
     columns: readonly TextCopyColumn[],
     /** Row-major: 0 not literal, 1 literal, 2 a literal string (see LiteralKind). */
     literal: Uint8Array,
+    versions?: Promise<CopiedVersions>,
 ): string {
-    const operationId = beginClipboardOperation();
+    const operationId = beginClipboardOperation(versions);
     currentTextCopy = {
         operationId,
         text: normalizeLineEndings(text),
@@ -217,9 +229,11 @@ export function resolveTextCopy(html: string | undefined, text: string | undefin
         || pasted === `${record.text}\n`
         || (record.text.endsWith("\n") && pasted === record.text.slice(0, -1));
     if (token !== record.operationId || !matches) return undefined;
-    return record.cells();
+    const buffer = record.cells();
+    if (currentVersions !== undefined) buffer.versions = currentVersions;
+    return buffer;
 }
-export type CopyBuffer = CellBuffer[][];
+export type CopyBuffer = CellBuffer[][] & { versions?: Promise<CopiedVersions> };
 export type CutSourceIdentity = CopyBuffer;
 
 const MAX_CLIPBOARD_SOURCE_LENGTH = 512;
@@ -675,6 +689,7 @@ export function verifiedCopyOrigin(
     destinationSource: string | undefined,
     /** The latest copy's token when the paste took the clipboard. */
     expectedOperationId: string | undefined,
+    versions?: CopiedVersions,
 ): PasteOrigin | undefined {
     const mark = cell.copyMark;
     if (mark === undefined || expectedOperationId === undefined || mark.operationId !== expectedOperationId) {
@@ -687,7 +702,14 @@ export function verifiedCopyOrigin(
         && destinationSource !== undefined
         && metadata.source === destinationSource;
     if (!sameSheetCell && mark.literal === undefined) return undefined;
+    const version = sameSheetCell && metadata.rowIdentity?.kind !== "pending"
+        ? versions?.get(`${metadata.rowIdentity?.sourceRow ?? metadata.location[1]}:${metadata.location[0]}`)
+        : undefined;
     return {
+        ...(version === undefined ? {} : { version }),
+        ...(version === undefined && versions?.truncated && sameSheetCell &&
+            metadata.rowIdentity?.kind !== "pending" && metadata.formula === undefined
+            ? { valueOnly: true as const } : {}),
         ...(mark.literal === undefined ? {} : { literal: mark.literal }),
         ...(sameSheetCell
             ? {

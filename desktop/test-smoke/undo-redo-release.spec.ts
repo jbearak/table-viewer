@@ -14,8 +14,10 @@ import * as path from 'path';
 import { expect, test } from '@playwright/test';
 import type { ElectronApplication, Page } from '@playwright/test';
 import { build_fixture_xlsx, cell, row } from '../../src/test/helpers/xlsx-structure-fixture';
+import { ZipPackage } from '../../src/zip-package';
 import { isolated_user_data, read_workbook } from './smoke-helpers';
 import {
+    cell_point,
     exit_app,
     grid_rows,
     install_dialog_capture,
@@ -27,6 +29,7 @@ import {
     take_dialogs,
     type_into_cell,
     wait_for_grid,
+    viewer_count,
 } from './structure-helpers';
 
 let test_root: string;
@@ -102,6 +105,125 @@ async function saved_sheet(file: string, index: number): Promise<string[] | unde
         return kept.join('|');
     });
 }
+
+// Use the grid's native copy and paste listeners with the two real flavors
+// on a private DataTransfer. This leaves the desktop clipboard alone.
+async function select_cell(page: Page, column: number): Promise<void> {
+    const selected = page.locator('#glide-cell-' + (column + 1) + '-0');
+    if (await selected.getAttribute('aria-selected') === 'true') {
+        await page.locator('[data-testid="data-grid-canvas"]').first().focus();
+    } else {
+        const position = await cell_point(page, column, 0);
+        await page.mouse.click(position.x, position.y);
+    }
+    await expect(selected).toHaveAttribute('aria-selected', 'true');
+}
+
+async function copy_cell(page: Page, column: number) {
+    await select_cell(page, column);
+    const copy = await page.evaluateHandle(() => {
+        const clipboardData = new DataTransfer();
+        document.activeElement!.dispatchEvent(new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true }));
+        return clipboardData;
+    });
+    try {
+        await expect.poll(() => copy.evaluate((data) => data.getData('text/html'))).toContain('data-tv-copy');
+        return await copy.evaluate((data) => ({ html: data.getData('text/html'), text: data.getData('text/plain') }));
+    } finally {
+        await copy.dispose();
+    }
+}
+
+async function paste_cell(page: Page, column: number, data: { html: string; text: string }): Promise<void> {
+    await select_cell(page, column);
+    await page.evaluate(({ html, text }) => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', text);
+        clipboardData.setData('text/html', html);
+        document.activeElement!.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    }, data);
+}
+
+test('copying a pending Undo keeps the stored number and style across Save and Redo', async () => {
+    test.setTimeout(120_000);
+    const { file, page } = await open_file('copy.xlsx', Buffer.from(build_fixture_xlsx({
+        sheets: [{
+            name: 'Data',
+            body: '<sheetData>' + row(1, [cell('A1', 'Left'), cell('B1', 'Right')])
+                + '<row r="2"><c r="A2" s="1"><v>7.25</v></c><c r="B2"><v>12</v></c></row>'
+                + row(3, [cell('A3', 3), cell('B3', 4)]) + '</sheetData>',
+        }],
+    })));
+    const xml = () => ZipPackage.open(new Uint8Array(fs.readFileSync(file))).read_text('/xl/worksheets/sheet1.xml');
+    const original = ['7.25|12', '3|4'];
+    await expect.poll(() => body(page)).toEqual(original);
+    await type_into_cell(page, 1, 0, '5');
+    await save_changes(page);
+    await expect_clean_and_released(page);
+    await expect.poll(xml).toContain('<c r="A2" s="1"><v>5</v></c>');
+    // The accessibility table exposes editor Markdown while editing.
+    // Clipboard text and stored XML should both carry just the number.
+    const editing = ['**7.25**|12', '3|4'];
+    await step(page, 'undo', editing);
+    const data = await copy_cell(page, 0);
+    expect(data.text).toBe('7.25');
+    await paste_cell(page, 1, data);
+    const pasted = ['**7.25**|**7.25**', '3|4'];
+    await expect.poll(() => body(page)).toEqual(pasted);
+    await save_changes(page);
+    await expect_clean_and_released(page);
+    await expect.poll(xml).toContain('<c r="A2" s="1"><v>7.25</v></c>');
+    await expect.poll(xml).toContain('<c r="B2" s="1"><v>7.25</v></c>');
+
+    await step(page, 'undo', editing);
+    await save_changes(page);
+    await expect_clean_and_released(page);
+    await expect.poll(xml).toContain('<c r="B2"><v>12</v></c>');
+    await step(page, 'redo', pasted);
+    await save_changes(page);
+    await expect.poll(xml).toContain('<c r="B2" s="1"><v>7.25</v></c>');
+    expect(await take_dialogs(app!)).toEqual([]);
+});
+
+test('a copy taken before another Save survives pasting, closing and relaunching', async () => {
+    test.setTimeout(120_000);
+    const { file, page } = await open_file('reopen.xlsx', Buffer.from(build_fixture_xlsx({
+        sheets: [{
+            name: 'Data',
+            body: '<sheetData>' + row(1, [cell('A1', 'Left'), cell('B1', 'Right')])
+                + '<row r="2"><c r="A2" t="e"><v>#DIV/0!</v></c><c r="B2"><v>12</v></c></row>'
+                + row(3, [cell('A3', 3), cell('B3', 4)]) + '</sheetData>',
+        }],
+    })));
+    await expect.poll(() => body(page)).toEqual(['#DIV/0!|12', '3|4']);
+    const data = await copy_cell(page, 0);
+    expect(data.text).toBe('#DIV/0!');
+    await type_into_cell(page, 1, 0, '5');
+    await save_changes(page);
+    await expect_clean_and_released(page);
+    await expect.poll(() => body(page)).toEqual(['5|12', '3|4']);
+    const changed = fs.readFileSync(file);
+    await paste_cell(page, 1, data);
+    const pasted = ['5|#DIV/0!', '3|4'];
+    await expect.poll(() => body(page)).toEqual(pasted);
+    expect(await take_dialogs(app!)).toEqual([]);
+    await app!.evaluate(({ BrowserWindow }) => {
+        for (const window of BrowserWindow.getAllWindows()) window.close();
+    });
+    await expect.poll(() => viewer_count(app!), { timeout: 30_000 }).toBe(0);
+    await exit_app(app!);
+    app = undefined;
+    expect(fs.readFileSync(file).equals(changed)).toBe(true);
+    const reopened = await launch_structural_viewer(path.join(test_root, 'user-data'), file);
+    app = reopened.app;
+    await install_dialog_capture(app);
+    await wait_for_grid(reopened.page);
+    await expect.poll(() => body(reopened.page)).toEqual(pasted);
+    await save_changes(reopened.page);
+    const xml = ZipPackage.open(new Uint8Array(fs.readFileSync(file))).read_text('/xl/worksheets/sheet1.xml');
+    expect(xml).toContain('<c r="B2" t="e"><v>#DIV/0!</v></c>');
+    expect(await take_dialogs(app)).toEqual([]);
+});
 
 for (const kind of ['csv', 'xlsx'] as const) {
     const fixture = () => kind === 'csv'

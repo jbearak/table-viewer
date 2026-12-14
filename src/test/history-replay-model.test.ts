@@ -100,6 +100,23 @@ function refusal_of(
 }
 
 describe('planning an undo', () => {
+    it('compares pinned identities when staged steps have the same visible value', () => {
+        const version = (id: string) => {
+            const image = { version: id.repeat(43), kind: 'n' as const };
+            return value_only_overlay({ text: '42', restore: { value: '42', cell: image } }, value('disk'));
+        };
+        const A = version('a');
+        const B = version('b');
+        const C = version('c');
+        const AB = cell(delta({ before: A, after: B }));
+        const BC = cell(delta({ before: B, after: C }));
+        const current = overlays({ '0:0:0': C });
+        expect(refusal_of([AB], 'undo', current).reason).toBe('conflict');
+        expect(refusal_of([AB, cell(delta({ before: A, after: C }))], 'undo', current).reason).toBe('conflict');
+        const undone = plan_of([AB, BC], 'undo', current);
+        expect(undone.writes.at(-1)?.entry?.storedValue?.cell).toMatchObject({ version: 'a'.repeat(43) });
+    });
+
     it('restores cut provenance when a move is redone', () => {
         const destination = delta({
             row: 2,

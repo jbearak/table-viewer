@@ -1891,6 +1891,40 @@ function read_style_write_context(zip: ZipPackage): StyleWriteContext {
 }
 
 /**
+ * One workbook revision's presentation dependencies. The order of the xfs
+ * is local to that revision. Reusing an index in another package is sound
+ * only when its referenced records still mean the same thing.
+ */
+export function xlsx_version_styles(raw: Uint8Array) {
+    const zip = ZipPackage.open(raw);
+    const context = read_style_write_context(zip);
+    const datemode = read_datemode(zip);
+    const fingerprint = create_xlsx_append_style_dependency_fingerprinter(raw);
+    const by_style = new Map<number, { dependency: string; format: import('./moved-cell-format').MovedCellFormat }>();
+    let metadata: string | undefined;
+    return (cell: StoredCell) => {
+        const index = cell.s ?? 0;
+        let style = by_style.get(index);
+        if (style === undefined) {
+            const code = context.number_format_code(index);
+            style = {
+                dependency: `${datemode}:${fingerprint([index])}`,
+                format: {
+                    ...context.cell_font_style(index),
+                    ...(code === undefined ? {} : {
+                        numberFormat: { code, ...(datemode === 1 ? { date1904: true as const } : {}) },
+                    }),
+                },
+            };
+            by_style.set(index, style);
+        }
+        if (cell.cm === undefined && cell.vm === undefined) return style;
+        metadata ??= createHash('sha256').update(read_part_bytes(zip, '/xl/metadata.xml') ?? '').digest('hex');
+        return { dependency: style.dependency + ':' + metadata, format: style.format };
+    };
+}
+
+/**
  * The workbook's date epoch, read exactly as `parse_xlsx` reads it.
  *
  * Shared for the same reason as {@link read_style_write_context}. This module's
@@ -3480,12 +3514,12 @@ function report_stored_cells(
         const index = /<(?:[\w.-]+:)?v>\s*(\d{1,10})\s*</.exec(cell.inner)?.[1];
         return index === undefined ? undefined : Number(index);
     };
-    const split = new Map<number, { row: number; col: number; before: XlsxWrittenCellXml | null; after: XlsxWrittenCellXml | undefined }[]>();
+    const split = new Map<number, { row: number; col: number; before: XlsxWrittenCellXml | null; after: XlsxWrittenCellXml | null | undefined }[]>();
     const wanted = new Set<number>();
     for (const [sheet_index, cells] of written_by_sheet) {
         const owned = cells.map(({ row, col, before, after }) => {
-            const written = split_cell_xml(after);
-            for (const cell of [before ?? undefined, written]) {
+            const written = after === '' ? null : split_cell_xml(after);
+            for (const cell of [before ?? undefined, written ?? undefined]) {
                 const index = shared_index(cell);
                 if (index !== undefined) wanted.add(index);
             }
@@ -3501,7 +3535,7 @@ function report_stored_cells(
         const by_cell = new Map<string, StoredCellWrite>();
         for (const { row, col, before, after } of cells) {
             const was = before === null ? null : stored(before);
-            const now = after === undefined ? undefined : stored(after);
+            const now = after == null ? after : stored(after);
             by_cell.set(`${row}:${col}`, {
                 sourceRow: row,
                 sourceColumn: col,

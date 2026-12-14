@@ -30,6 +30,7 @@ import {
     rekey_saved_appended_row_history,
     rekey_committed_tail_removal_history,
     install_structural_save_barrier,
+    history_after_formula_rewrite,
     type CommitOutcome,
     type HistoryAction,
     type HistoryActionSource,
@@ -171,9 +172,9 @@ export interface HistoryStore {
      * Install the same workbook-wide barrier, as `formula-rewrite-save`, after
      * an .xlsx save that moved cells. The writer rewrote formulas across the
      * workbook, so any recorded formula, in a cell or a row, may be text the
-     * save changed.
+     * save changed. Independent actions above it can remain undoable.
      */
-    install_formula_rewrite_save_barrier(): void;
+    install_formula_rewrite_save_barrier(saved?: readonly SavedHistoryCell[]): void;
 }
 
 export interface HistoryStoreOptions {
@@ -298,8 +299,8 @@ export function create_history_store(
             notify();
         },
 
-        install_formula_rewrite_save_barrier: () => {
-            state = install_structural_save_barrier(state, 'formula-rewrite-save');
+        install_formula_rewrite_save_barrier: (saved = []) => {
+            state = history_after_formula_rewrite(state, saved);
             notify();
         },
 

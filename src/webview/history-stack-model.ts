@@ -1,5 +1,5 @@
 import { hyperlinks_equal, type CellHyperlink } from '../cell-content';
-import { stored_cell_bytes, stored_cell_restore_bytes } from '../stored-cell';
+import { is_cell_version, stored_cell_bytes, stored_cell_restore_bytes } from '../stored-cell';
 import {
     MAX_HISTORY_ACTION_CELLS,
     MAX_HISTORY_ACTION_ENCODED_BYTES,
@@ -1887,11 +1887,85 @@ export function history_cell_keys(state: HistoryStackState, worksheet: Worksheet
     return keys;
 }
 
+/** The versions both directions can still reach after this Save. */
+export function history_cell_versions(state: HistoryStackState): Set<string> {
+    const versions = new Set<string>();
+    const visit = (value: HistoryValue) => {
+        for (const image of [value.stored, value.restore?.cell, value.restore?.over]) {
+            if (is_cell_version(image)) versions.add(image.version);
+        }
+    };
+    for (const entry of [...state.undoStack, ...state.redoStack]) {
+        for (const change of entry.action.changes) {
+            if (change.kind !== 'cell') continue;
+            const { value, beforeOverlay, afterOverlay } = change.delta;
+            if (value) {
+                visit(value.expected.content);
+                visit(value.desired.content);
+            }
+            for (const overlay of [beforeOverlay, afterOverlay]) {
+                if (overlay.kind === 'absent') continue;
+                if (overlay.value.kind === 'untouched') visit(overlay.value.anchor);
+                else {
+                    visit(overlay.value.value);
+                    visit(overlay.value.base);
+                }
+            }
+        }
+    }
+    return versions;
+}
+
 /** One source cell a save wrote, and the content it left there. */
 export interface SavedHistoryCell extends SavedCellContent {
     readonly worksheet: WorksheetTarget;
     readonly sourceRow: number;
     readonly sourceColumn: number;
+}
+
+function index_saved_cells(saved: readonly SavedHistoryCell[]) {
+    const by_cell = new Map<string, SavedHistoryCell[]>();
+    for (const cell of saved) {
+        const key = `${cell.sourceRow}:${cell.sourceColumn}`;
+        const cells = by_cell.get(key);
+        if (cells === undefined) by_cell.set(key, [cell]);
+        else cells.push(cell);
+    }
+    // The recorded target is the first argument: a delta names its worksheet by
+    // the strongest identity it captured, which is how a replay resolves it too.
+    return (delta: CellHistoryDelta): SavedHistoryCell | undefined =>
+        by_cell.get(`${delta.sourceRow}:${delta.sourceColumn}`)
+            ?.find((cell) => worksheet_target_matches(delta.worksheet, cell.worksheet));
+}
+
+/**
+ * A cut can have rewritten formulas anywhere, including ones in old history.
+ * Keep only the contiguous suffix of independent gestures whose two sides
+ * are ordinary, versioned cells verified by this Save. In particular no
+ * action involving a move, a formula or a link can cross the barrier.
+ */
+export function history_after_formula_rewrite(
+    state: HistoryStackState, saved: readonly SavedHistoryCell[],
+): HistoryStackState {
+    const next = install_structural_save_barrier(state, 'formula-rewrite-save');
+    const saved_for = index_saved_cells(saved);
+    let start = state.undoStack.length;
+    while (start > 0 && state.undoStack[start - 1]!.action.changes.every((change) => {
+        if (change.kind !== 'cell') return false;
+        const delta = change.delta;
+        if (!delta.value || delta.hyperlink) return false;
+        const stored = saved_for(delta)?.stored;
+        if (!is_cell_version(stored?.after) || stored.after.kind === 'f'
+            || !is_cell_version(stored.before) || stored.before.kind === 'f') return false;
+        return [delta.value.expected, delta.value.desired].every(({ content }) => {
+            const image = content.restore?.cell ?? content.stored;
+            return is_cell_version(image) && image.kind !== 'f';
+        });
+    })) start--;
+    return {
+        ...next,
+        undoStack: state.undoStack.slice(start).map((entry) => ({ ...entry, epoch: next.epoch })),
+    };
 }
 
 /**
@@ -1910,19 +1984,7 @@ export function rebase_saved_cell_history(
     bounds: HistoryBounds = DEFAULT_HISTORY_BOUNDS,
 ): HistoryStackState {
     if (saved.length === 0) return state;
-    const by_cell = new Map<string, SavedHistoryCell[]>();
-    for (const cell of saved) {
-        const key = `${cell.sourceRow}:${cell.sourceColumn}`;
-        const cells = by_cell.get(key);
-        if (cells === undefined) by_cell.set(key, [cell]);
-        else cells.push(cell);
-    }
-    // The recorded target is the first argument: a delta names its worksheet by
-    // the strongest identity it captured, which is how a replay resolves it too.
-    const saved_for = (delta: CellHistoryDelta): SavedHistoryCell | undefined =>
-        by_cell.get(`${delta.sourceRow}:${delta.sourceColumn}`)
-            ?.find((cell) => worksheet_target_matches(delta.worksheet, cell.worksheet));
-
+    const saved_for = index_saved_cells(saved);
     let changed = false;
     const rebase_stack = (
         entries: readonly HistoryEntry[],

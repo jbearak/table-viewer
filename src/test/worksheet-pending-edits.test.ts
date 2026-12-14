@@ -260,8 +260,7 @@ describe('decode_stored_per_file_state — pendingEdits migration', () => {
         // to be exactly that and nothing else — otherwise a malformed leaf could be
         // read as a wrapper and silently lose the rest of its contents.
         expect(() => decode_stored_per_file_state({ pendingEdits: { sheets: {} } })).toThrow();
-        // Versions 1 and 2 are the only envelopes; only version 2 may carry a
-        // rekey intent.
+        // A v3 envelope needs a version directory. V1 cannot carry a rekey intent.
         expect(() => decode_stored_per_file_state({
             pendingEdits: { version: 3, sheets: [{ cells: { '0:0': entry('x') } }] },
         })).toThrow();

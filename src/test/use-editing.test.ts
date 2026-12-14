@@ -848,7 +848,7 @@ describe('use_editing — markdown syntax', () => {
         ]]);
         await act(async () => { hook_result!.commit_edit(0, 0, '5'); });
         expect(hook_result!.dirty_cells.get('0:0')).toEqual({
-            value: '5', base: '7.25', baseRuns: { runs: [{ text: '7.25', style: { bold: true } }] }, formattingKnown: true,
+            value: '5', base: '7.25', baseKind: 'n', baseRuns: { runs: [{ text: '7.25', style: { bold: true } }] }, formattingKnown: true,
         });
         await act(async () => { hook_result!.commit_edit(0, 1, 'leaner'); });
         expect(hook_result!.dirty_cells.get('0:1')).toEqual({

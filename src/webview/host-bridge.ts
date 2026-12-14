@@ -1,3 +1,4 @@
+import { pack_cell_bases } from '../cell-basis';
 import {
     copy_dirty_entry,
     type CsvDirtyEntry,
@@ -137,7 +138,7 @@ function pending_edit_payload(edits: SheetPendingEditCells | null): string {
             ? entry
             : copy_dirty_entry(entry);
     }
-    return JSON.stringify(canonical);
+    return JSON.stringify(pack_cell_bases(canonical));
 }
 
 function pending_changes_payload(changes: WorksheetPendingChanges): string {
@@ -149,7 +150,7 @@ function pending_changes_payload(changes: WorksheetPendingChanges): string {
         sheetIndex: changes.sheetIndex,
         ...(changes.sheetName !== undefined ? { sheetName: changes.sheetName } : {}),
         ...(changes.worksheetId !== undefined ? { worksheetId: changes.worksheetId } : {}),
-        cells,
+        ...pack_cell_bases(cells),
         // Array order is semantic. Never sort these for dedupe.
         formatTemplates: changes.formatTemplates,
         appendedRows: pending_rows(changes),
@@ -339,10 +340,12 @@ export const pending_edit_durability = {
             structural: false,
         });
         channel.unacknowledgedSequences.add(sequence);
+        const packed = edits && pack_cell_bases(edits);
         host_bridge.postMessage({
             type: 'pendingEditsChanged',
             editSessionId,
-            edits,
+            edits: packed?.cells ?? null,
+            ...(packed?.baseDigest ? { baseDigest: packed.baseDigest } : {}),
             sequence,
             sheetIndex,
             ...(sheetName !== undefined ? { sheetName } : {}),
@@ -509,16 +512,19 @@ export const pending_changes_durability = {
             ...(structural ? { sourceGeneration } : {}),
         });
         channel.unacknowledgedSequences.add(sequence);
+        const { cells, baseDigest } = pack_cell_bases(changes.cells);
         host_bridge.postMessage(structural ? {
             type: 'pendingChangesChanged',
             editSessionId,
-            changes,
+            changes: { ...changes, cells },
+            ...(baseDigest ? { baseDigest } : {}),
             sequence,
             sourceGeneration,
         } : {
             type: 'pendingEditsChanged',
             editSessionId,
-            edits: changes.cells,
+            edits: cells,
+            ...(baseDigest ? { baseDigest } : {}),
             sequence,
             sheetIndex: changes.sheetIndex,
             ...(changes.sheetName !== undefined ? { sheetName: changes.sheetName } : {}),
