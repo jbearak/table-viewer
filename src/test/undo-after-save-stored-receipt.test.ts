@@ -163,7 +163,7 @@ describe('Undo after Save restores the stored cell exactly', () => {
         ['a boolean', { stored: '<c r="A1" t="b"><v>1</v></c>' }],
         ['a date serial with its style', { stored: '<c r="A1" s="4"><v>45078.5</v></c>', numberFormats: ['yyyy-mm-dd hh:mm'] }],
         ['a formula with its cached value', { stored: '<c r="A1"><f>B1+1</f><v>1</v></c>' }],
-        ['a text formula with its cached value', { stored: '<c r="A1" t="str"><f>"x"&amp;B1</f><v>x0</v></c>' }],
+        ['a literal = string', { stored: '<c r="A1" t="inlineStr"><is><t>=abc</t></is></c>' }],
     ])('puts back %s', async (_name, fixture) => {
         const cell = await open_cell(fixture);
         viewer = cell.viewer;
@@ -174,6 +174,74 @@ describe('Undo after Save restores the stored cell exactly', () => {
         expect(undone[cell.key]).toMatchObject({ value: cell.shown.text, base: 'abc' });
         expect(await cell.save(undone)).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe(fixture.stored);
+    }, 60_000);
+
+    it('puts back a text formula without a result this save could not confirm', async () => {
+        const cell = await open_cell({ stored: '<c r="A1" t="str"><f>"x"&amp;B1</f><v>x0</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
+        // B1 may have changed since the result was recorded: as for a typed formula, none is kept.
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1"><f>"x"&amp;B1</f></c>');
+    }, 60_000);
+
+    it('puts back a formula with the result this save calculated when an input changed with it', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><f>B1+1</f><v>1</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        undone['0:1'] = make_dirty_entry('5', '0', undefined, undefined, undefined, undefined, { formattingKnown: true });
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1"><f>B1+1</f><v>6</v></c>');
+    }, 60_000);
+
+    it('keeps no calculated result in a dependent when a restored cell reads as another type', async () => {
+        const cell = await open_cell({
+            stored: '<c r="A1" t="s"><v>1</v></c>',
+            others: '<c r="B1"><v>1</v></c><c r="C1"><f>SUM(A1:B1)</f><v>1</v></c>',
+            sharedStrings: ['first', '42'],
+        });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="s"><v>1</v></c>');
+        // The calculation reads "42" as a number; the file holds text, which SUM skips.
+        expect(saved_cell(cell.viewer.file.bytes, 'C1')).not.toMatch(/<v>/);
+    }, 60_000);
+
+    it('writes the text as typed when a restore\'s stored cell disagrees with its value', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const value = '9007199254740992';
+        // A formula cell for a value that isn't a formula.
+        const forged = make_dirty_entry(value, 'abc', undefined, undefined, undefined, undefined, {
+            formattingKnown: true,
+            storedValue: { value, cell: { f: 'B1', v: '0' } },
+        });
+        expect(await cell.save({ [cell.key]: forged })).toMatchObject({ success: true });
+        // As typed: text, which is how the writer keeps a number past double precision.
+        expect(saved_cell(cell.viewer.file.bytes, 'A1'))
+            .toBe(`<c r="A1" t="inlineStr"><is><t xml:space="preserve">${value}</t></is></c>`);
+    }, 60_000);
+
+    it('keeps the stored cell through the host\'s replay commit and its durable pending edit', async () => {
+        const cell = await open_cell({ stored: '<c r="A1" t="e"><v>#DIV/0!</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        const committed = await cell.viewer.replay('undo-saved', [{
+            ordinal: 0,
+            worksheet: SHEET,
+            sourceRow: 0,
+            sourceColumn: 0,
+            overlay: { kind: 'absent' },
+        }], [undone[cell.key]]);
+        expect(committed).toBeDefined();
+        const durable = cell.viewer.durable().pendingEdits?.[0]?.cells?.[cell.key];
+        expect(durable).toMatchObject({ value: '#DIV/0!', base: 'abc', storedValue: undone[cell.key]!.storedValue });
+        expect(await cell.save({ [cell.key]: durable as CsvDirtyEntry })).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="e"><v>#DIV/0!</v></c>');
     }, 60_000);
 
     it('Redo after the saved Undo puts back the edit as it was saved', async () => {

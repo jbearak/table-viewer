@@ -23,9 +23,9 @@ export const MAX_STORED_CELL_RECEIPT_CELLS = MAX_HISTORY_ACTION_CELLS;
 /** Most bytes one receipt may cost, by `stored_cell_bytes`: one action's bound. */
 export const MAX_STORED_CELL_RECEIPT_BYTES = MAX_HISTORY_ACTION_ENCODED_BYTES;
 
-/** What Undo says once it reaches a Save whose receipt was too large to keep. */
+/** What Undo says once it reaches a Save whose receipt of the cells it wrote is missing. */
 export const STORED_CELLS_OMITTED_BARRIER_MESSAGE =
-    "Can't undo past this save: it wrote too many cells to remember how the file stored them.";
+    "Can't undo past this save: Table Viewer couldn't record how the file stored the cells it wrote.";
 
 /** Whether a receipt of `cells` written cells, costing `bytes`, is within the bounds. */
 export function stored_cell_receipt_fits(cells: number, bytes: number): boolean {

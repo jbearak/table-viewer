@@ -1252,12 +1252,41 @@ function stored_cell_receipt(
 /**
  * The stored cell a pending entry puts back (`CsvDirtyEntry.storedValue`),
  * while it still applies: the entry's value is still the text it was
- * recorded with. An entry edited since writes its text.
+ * recorded with, and says the same thing the stored cell does about being a
+ * formula (a formula's text is `=` and the stored `<f>`). An entry edited
+ * since, or a pair that disagrees, writes its text as typed.
  */
 function restored_stored_cell(entry: CsvDirtyEntry | undefined, value: string): StoredCell | undefined {
     const restore = entry?.storedValue;
     if (restore === undefined || entry!.value !== value || restore.value !== value) return undefined;
+    const formula = xlsx_edit_writes_formula(value, entry!.valueRuns?.runs);
+    if (formula ? restore.cell.f === undefined || `=${restore.cell.f}` !== value : restore.cell.f !== undefined) {
+        return undefined;
+    }
     return restore.cell;
+}
+
+const NUMBER_LITERAL = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+
+/**
+ * Whether the save's formula calculation, which reads an edit's text as
+ * typed, reads a restored cell as what it stores: a formula, a number of that
+ * value, a matching boolean, or text that wouldn't read as anything else.
+ * Otherwise (the text "42", an error, a date) a dependent's calculated cache
+ * could disagree with the cell the save writes.
+ */
+function restore_reads_as_typed(stored: StoredCell, value: string): boolean {
+    if (stored.f !== undefined) return true;
+    const type = stored.t ?? 'n';
+    if (type === 'n') {
+        return stored.v !== undefined && NUMBER_LITERAL.test(value) && Number(value) === Number(stored.v);
+    }
+    if (type === 'b') return value.trim().toUpperCase() === (stored.v?.trim() === '1' ? 'TRUE' : 'FALSE');
+    if (type === 's' || type === 'inlineStr' || type === 'str') {
+        const text = value.trim();
+        return text !== '' && !/^[+\-.\d=#]/.test(text) && !/^(?:true|false)$/i.test(text);
+    }
+    return false;
 }
 
 /** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
@@ -2284,10 +2313,15 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         // next calculation use the rewritten formulas.
         // The stored display of a link-only cell can change during the write.
         // A calculation against the source display cannot supersede invalidation.
+        // A restored cell the calculation would read as another type (the
+        // text "42" read as a number): no calculated cache can be trusted.
+        const restores_read_otherwise = planned.some((worksheet) => worksheet.edits.some((edit) =>
+            edit.stored !== undefined && !restore_reads_as_typed(edit.stored, edit.value)));
         const calculated_results = links.length > 0
             || too_many_calculation_edits
             || moves.length > 0
             || structured_column_renames.length > 0
+            || restores_read_otherwise
             ? []
             : input.cached_formula_calculation?.(formula_request)
                 ?? calculate_workbook_formulas_bounded(src, formula_request);

@@ -350,10 +350,16 @@ function build_cell_xml(
     const q = (name: string): string => `${namespace_prefix}${name}`;
     const style_attr = xf_index !== null && xf_index !== 0 ? ` s="${xf_index}"` : '';
     if (edit.stored !== undefined) {
-        const stored = edit.stored.f !== undefined && formula_result !== undefined && formula_result !== edit.stored.v
-            // A result this save calculated is newer than the one recorded.
-            ? { ...edit.stored, t: undefined, v: formula_result }
-            : edit.stored;
+        let stored = edit.stored;
+        if (stored.f !== undefined) {
+            const formula = `=${stored.f}`;
+            assert_safe_xlsx_formula_text(formula);
+            assert_formula_delimiters_balanced(formula, ref);
+            // The recorded result is kept only when this save calculated the
+            // same one: an input may have changed since it was recorded.
+            // Otherwise this save's result, or none, as for a typed formula.
+            if (formula_result !== stored.v) stored = { ...stored, t: undefined, v: formula_result };
+        }
         return stored_cell_xml(ref, stored, namespace_prefix);
     }
     if (is_xlsx_formula_edit(edit)) {

@@ -29,6 +29,7 @@ import {
     type WorksheetCellValueSource,
     type XlsxCarriedCellContent,
     writable_worksheet_sheet_data,
+    worksheet_sheet_data_element,
     type XlsxCellEdit,
 } from './xlsx-cell-write';
 import {
@@ -1359,8 +1360,14 @@ export function xlsx_stored_cells(
     sheet_index: number,
     keys: Iterable<readonly [number, number]>,
 ): Map<string, StoredCell | null | undefined> {
+    const wanted = new Map<number, Set<number>>();
     const coordinates: { row: number; col: number }[] = [];
-    for (const [row, col] of keys) coordinates.push({ row, col });
+    for (const [row, col] of keys) {
+        coordinates.push({ row, col });
+        let cols = wanted.get(row);
+        if (cols === undefined) wanted.set(row, cols = new Set());
+        cols.add(col);
+    }
     const cells = new Map<string, StoredCell | null | undefined>();
     if (coordinates.length === 0) return cells;
     let zip: ZipPackage;
@@ -1373,12 +1380,33 @@ export function xlsx_stored_cells(
     if (!part) throw new Error('Could not locate a worksheet');
     const content = read_part_bytes(zip, `/${part.path}`);
     if (!content) throw new Error('Could not read a worksheet');
-    const sources = worksheet_cell_value_sources(worksheet_scan_input(content), coordinates);
+    // One scan of the rows, as `xlsx_stored_cell_kinds` reads them: the last
+    // `<c>` naming a cell is the one the reader shows.
+    const xml = worksheet_scan_input(content);
+    // The element only: the write itself refuses what it can't write, and a
+    // second validating scan would double this read's cost.
+    const sheet_data = worksheet_sheet_data_element(xml);
+    if (sheet_data === null) throw new Error('Could not read a worksheet');
+    const sources = new Map<string, { open: string; name: string; inner: string }>();
+    scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+        capture_cell: (row) => wanted.has(row),
+        on_cell: (row, col, cell) => {
+            if (!wanted.get(row)?.has(col)) return;
+            const open = opening_tag_text(xml, cell);
+            sources.set(`${row}:${col}`, {
+                open,
+                name: /^<([^\s/>]+)/.exec(open)?.[1] ?? 'c',
+                inner: cell.inner_end > cell.inner_start
+                    ? Buffer.from(xml.subarray(cell.inner_start, cell.inner_end)).toString('utf8')
+                    : '',
+            });
+        },
+    });
     const wanted_items = new Set<number>();
     for (const source of sources.values()) {
-        if (source.type === 's' && source.value_text !== null && /^\s*\d{1,10}\s*$/.test(source.value_text)) {
-            wanted_items.add(Number(source.value_text));
-        }
+        if (get_xml_attr(source.open, 't') !== 's') continue;
+        const index = /<(?:[\w.-]+:)?v>\s*(\d{1,10})\s*</.exec(source.inner)?.[1];
+        if (index !== undefined) wanted_items.add(Number(index));
     }
     const items = shared_string_items(zip, wanted_items);
     for (const { row, col } of coordinates) {
@@ -3397,6 +3425,20 @@ function restored_cells_for_package(
         const count = styles === null ? 1 : parse_styles(styles).xfs.length;
         if (restored.some((stored) => (stored.s ?? 0) >= Math.max(count, 1))) {
             throw new Error('A restored cell names a cell style the workbook does not have.');
+        }
+    }
+    if (restored.some((stored) => stored.cm !== undefined || stored.vm !== undefined)) {
+        // Cell and value metadata indices name records of `xl/metadata.xml`.
+        const metadata = read_part_text(zip, '/xl/metadata.xml') ?? '';
+        const records = (section: string): number => {
+            const body = new RegExp(`<(?:[\\w.-]+:)?${section}\\b[^>]*>([\\s\\S]*?)</(?:[\\w.-]+:)?${section}>`).exec(metadata);
+            return body?.[1]?.match(/<(?:[\w.-]+:)?bk\b/g)?.length ?? 0;
+        };
+        const cell_records = records('cellMetadata');
+        const value_records = records('valueMetadata');
+        if (restored.some((stored) => (stored.cm !== undefined && Number(stored.cm) > cell_records)
+            || (stored.vm !== undefined && Number(stored.vm) > value_records))) {
+            throw new Error('A restored cell names cell metadata the workbook does not have.');
         }
     }
     const wanted = new Set<number>();

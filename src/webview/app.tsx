@@ -4861,10 +4861,16 @@ export function App(): React.JSX.Element {
             // Without that, undo finds no overlay where it recorded one and
             // refuses.
             history_store_ref.current!.rebase_saved_cells(saved_cells);
-            // A Save that wrote more cells than its receipt could carry: Undo
-            // would put back text where the file stored numbers, errors or
-            // strings with runs, so it stops at this Save instead.
-            if (stored_receipt?.omitted === true) {
+            // An .xlsx Save whose receipt of the cells it wrote is missing (too
+            // large, unreadable, or never heard: its result reached this window
+            // after the lifecycle did): Undo would put back text where the file
+            // stored numbers, errors or strings with runs, so it stops here.
+            // Only an .xlsx edits with markup syntax.
+            if (
+                disposition === 'tombstone'
+                && edit_syntax_ref.current === 'markdown'
+                && (stored_receipt === undefined ? saved_cells.some((cell) => cell.value !== undefined) : stored_receipt.omitted)
+            ) {
                 history_store_ref.current!.install_stored_cells_omitted_barrier();
             }
             // An .xlsx save that moved cells retargeted formulas across the

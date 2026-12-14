@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { STORED_CELLS_OMITTED_BARRIER_MESSAGE } from '../stored-cell-receipt';
 import { readFileSync } from 'node:fs';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import React, { act } from 'react';
@@ -20268,6 +20269,116 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
             { ordinal: 0, entry: expect.objectContaining({ value: 'Alice', base: 'edited' }) },
         ]);
         expect(sent(post_message, 'showWarning')).toBeUndefined();
+    });
+
+    /**
+     * Type `abc` over an .xlsx cell that stores the number 9007199254740993
+     * (shown 9007199254740992), Save it, and deliver the Save's result: with
+     * its receipt of the cell it wrote, before or after the lifecycle reached
+     * this window another way.
+     */
+    async function save_over_stored_number(order: 'result-first' | 'lifecycle-first') {
+        const { post_message } = await render_app();
+        const meta = make_meta(['Sheet1'], false);
+        await dispatch_host_message(initial_snapshot_message(meta, {
+            capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown' },
+        }));
+        await acquire_editing_session(post_message, 'saved-edit-session');
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        const shown = '9007199254740992';
+        props.edit_session!.commit('saved-edit-session', '0:0', { value: 'abc', base: shown });
+        record_cell_edit(props.history_store!, 'abc', shown);
+        const operation: CsvSaveOperation = {
+            editSessionId: 'saved-edit-session',
+            saveRequestId: 'save-1',
+            worksheets: [{
+                sheetIndex: 0,
+                sheetName: 'Sheet1',
+                edits: { '0:0': 'abc' },
+                dirtyEdits: { '0:0': { value: 'abc', base: shown } },
+            }],
+        };
+        await dispatch_host_message({
+            type: 'saveOperationStarted',
+            lifecycle: { revision: 1, state: 'active', operation },
+        });
+        const succeeded = { revision: 2, state: 'succeeded' as const, operation };
+        if (order === 'lifecycle-first') {
+            await dispatch_host_message(workbook_snapshot_message(meta, {
+                presentation: 'refresh',
+                reason: 'other',
+                capabilities: { csvEditable: true, csvEditingSupported: true, editSyntax: 'markdown', csvSaveLifecycle: succeeded },
+            }));
+        }
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: succeeded,
+            storedCells: [{
+                sheetIndex: 0,
+                sheetName: 'Sheet1',
+                cells: [{
+                    sourceRow: 0,
+                    sourceColumn: 0,
+                    before: { v: '9007199254740993' },
+                    after: { t: 'inlineStr', is: [{ n: 't', a: [['xml:space', 'preserve']], c: ['abc'] }] },
+                }],
+            }],
+        });
+        expect(props.edit_session!.size()).toBe(0);
+        post_message.mockClear();
+        await undo_via_menu();
+        return { post_message, meta, shown };
+    }
+
+    it('undoes a saved edit to the stored cell the Save\'s receipt says it wrote over', async () => {
+        const { post_message, meta, shown } = await save_over_stored_number('result-first');
+        await vi.waitUntil(() => sent(post_message, 'requestEditSession') !== undefined);
+        await grant_replay_session(meta, 'undo-session');
+        await vi.waitUntil(() => sent(post_message, 'prepareHistoryReplay') !== undefined);
+        const prepare = sent(post_message, 'prepareHistoryReplay');
+        await dispatch_host_message({
+            type: 'historyReplayPrepared',
+            prepared: {
+                requestId: prepare.request.requestId,
+                replayId: prepare.request.replayId,
+                leaseId: 'lease-1',
+                focusSheetIndex: 0,
+                focus: prepare.request.focus,
+                cells: [{
+                    ordinal: 0,
+                    worksheet: { sheetIndex: 0, sheetName: 'Sheet1' },
+                    resolvedSheetIndex: 0,
+                    sourceRow: 0,
+                    sourceColumn: 0,
+                    overlay: { kind: 'absent' },
+                    persisted: { text: 'abc' },
+                    persistedHyperlink: null,
+                }],
+            },
+        });
+        // The entry puts back the stored number, while the file still holds what the Save wrote.
+        const commit = sent(post_message, 'commitHistoryReplay');
+        expect(commit?.request.cells).toEqual([{
+            ordinal: 0,
+            entry: expect.objectContaining({
+                value: shown,
+                base: 'abc',
+                storedValue: {
+                    value: shown,
+                    cell: { v: '9007199254740993' },
+                    over: { t: 'inlineStr', is: [{ n: 't', a: [['xml:space', 'preserve']], c: ['abc'] }] },
+                },
+            }),
+        }]);
+        expect(sent(post_message, 'showWarning')).toBeUndefined();
+    });
+
+    it('stops Undo at a saved .xlsx edit whose receipt arrived after the Save ended another way', async () => {
+        const { post_message } = await save_over_stored_number('lifecycle-first');
+        await vi.waitUntil(() => sent(post_message, 'showWarning') !== undefined);
+        expect(sent(post_message, 'showWarning').message).toBe(STORED_CELLS_OMITTED_BARRIER_MESSAGE);
+        expect(sent(post_message, 'prepareHistoryReplay')).toBeUndefined();
     });
 
     /**
