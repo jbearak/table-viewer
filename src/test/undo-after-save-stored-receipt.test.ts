@@ -52,6 +52,8 @@ interface Fixture {
     readonly numberFormats?: readonly string[];
     /** Write through a host writer, as the desktop app does off its main thread. */
     readonly offThread?: true;
+    /** Rewrites of parts the fixture builds, by path. */
+    readonly parts?: Readonly<Record<string, (text: string) => string>>;
 }
 
 /**
@@ -59,7 +61,7 @@ interface Fixture {
  * hold, and the steps the tests take on it.
  */
 async function open_cell(fixture: Fixture) {
-    const bytes = build_fixture_xlsx({
+    const built = build_fixture_xlsx({
         sheets: [{
             name: 'Data',
             body: `<sheetData><row r="1">${fixture.stored}${fixture.others ?? '<c r="B1"><v>0</v></c>'}</row><row r="2"><c r="A2"><v>1</v></c></row></sheetData>`,
@@ -67,6 +69,9 @@ async function open_cell(fixture: Fixture) {
         ...(fixture.sharedStrings === undefined ? {} : { sharedStrings: [...fixture.sharedStrings] }),
         ...(fixture.numberFormats === undefined ? {} : { numberFormats: [...fixture.numberFormats] }),
     });
+    const bytes = fixture.parts === undefined ? built : with_parts(built, Object.fromEntries(
+        Object.entries(fixture.parts).map(([path, rewrite]) => [path, rewrite(part_text(built, path)!)]),
+    ));
     const viewer = await open_xlsx(bytes, {
         state: { excelFirstRowHeaders: { Data: fixture.header ? 'on' : 'off' } },
         ...(fixture.offThread ? {
@@ -874,5 +879,54 @@ describe('Undo after Save writes a restored formula as this Save rewrites it', (
         const undone = cell.replay('undo');
         expect(await cell.save(undone)).toMatchObject({ success: true });
         expect(saved_cell(viewer.file.bytes, 'A1')).not.toContain('<f>');
+    });
+});
+
+describe('Undo after Save restores a formatted number exactly, under the workbook\'s own formats', () => {
+    let viewer: OpenXlsx | undefined;
+    afterEach(() => {
+        viewer?.dispose();
+        viewer = undefined;
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    // Style 3 takes a built-in format in place of its fill.
+    const built_in = (id: number) => ({
+        'xl/styles.xml': (text: string) => text.replace('<xf numFmtId="0" fontId="0" fillId="2"', `<xf numFmtId="${id}" fontId="0" fillId="2"`),
+    });
+    it.each<[string, Fixture]>([
+        ['a built-in date', { stored: '<c r="A1" s="3"><v>45078</v></c>', parts: built_in(14) }],
+        ['a built-in date and time', { stored: '<c r="A1" s="3"><v>45078.5</v></c>', parts: built_in(22) }],
+        ['a time of day', { stored: '<c r="A1" s="4"><v>0.75</v></c>', numberFormats: ['h:mm:ss'] }],
+        ['a date in the 1904 date system', {
+            stored: '<c r="A1" s="4"><v>43616</v></c>',
+            numberFormats: ['yyyy-mm-dd'],
+            parts: { 'xl/workbook.xml': (text: string) => text.replace('<bookViews>', '<workbookPr date1904="1"/><bookViews>') },
+        }],
+        ['a number under a date section it is not shown in', { stored: '<c r="A1" s="4"><v>45078</v></c>', numberFormats: ['[>50000]yyyy-mm-dd;0'] }],
+        ['a negative number under a multi-section format', { stored: '<c r="A1" s="4"><v>-5.25</v></c>', numberFormats: ['0.00;[Red]-0.00;"zero"'] }],
+        ['a built-in percent', { stored: '<c r="A1" s="2"><v>0.25</v></c>' }],
+        ['a currency', { stored: '<c r="A1" s="4"><v>1234.5</v></c>', numberFormats: ['"$"#,##0.00'] }],
+    ])('restores %s', async (_name, fixture) => {
+        const cell = await open_cell(fixture);
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        expect(undone[cell.key]?.storedValue?.cell).toBeDefined();
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe(fixture.stored);
+    });
+
+    it('writes the text of an acknowledged restore its style would show as another number', async () => {
+        const cell = await open_cell({ stored: '<c r="A1" s="4"><v>7</v></c>', numberFormats: ['0.00%'] });
+        viewer = cell.viewer;
+        const restored = make_dirty_entry('SKU123', cell.shown.text, undefined, cell.shown.runs, undefined, undefined, {
+            formattingKnown: true,
+            storedValue: { value: 'SKU123', cell: { s: 4, v: '5' } },
+        });
+        expect(await cell.save({ [cell.key]: restored })).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A1')).toBe('<c r="A1" s="4" t="inlineStr"><is><t xml:space="preserve">SKU123</t></is></c>');
     });
 });
