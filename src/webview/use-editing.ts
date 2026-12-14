@@ -227,6 +227,12 @@ export type EditGestureResult = 'committed' | 'noop' | 'refused';
  */
 interface PersistedCellRead {
     readonly base: ParsedCellEdit;
+    /**
+     * `base`'s runs only restate the cell's own font: the cell holds no rich
+     * text. Plain typed text then keeps that font, as Excel's typing does,
+     * rather than reading as the font's markup removed.
+     */
+    readonly cell_font_base?: true;
     /** `undefined` when the cell's page is not resident. */
     readonly history: PersistedCellHistoryState | undefined;
 }
@@ -457,7 +463,12 @@ function plan_value_write(
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
+    /** `persisted`'s runs only restate the cell's font (see `PersistedCellRead`). */
+    cell_font_base = false,
 ): PlannedOverlayWrite {
+    // Plain text typed over a cell styled only by its font keeps that font:
+    // it carries no runs, and its own text typed plain is a revert.
+    const keeps_cell_font = cell_font_base && parsed.rich === undefined && !xlsx_edit_writes_formula(parsed.text, undefined);
     // A pending link change is its own dimension: a text revert must not
     // discard it, and a text commit must carry it forward.
     const link_dimension = edit.cutLink !== undefined
@@ -524,7 +535,7 @@ function plan_value_write(
     // Semantic comparison: retyping a bold cell's own `**markup**`, however
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    if (cell_edits_equal(parsed, persisted_view)) {
+    if (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text)) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
@@ -596,7 +607,7 @@ function plan_value_write(
         make_dirty_entry(
             parsed.text,
             original.text,
-            committed_value_runs(parsed, persisted),
+            keeps_cell_font ? undefined : committed_value_runs(parsed, persisted),
             original.rich,
             link_dimension?.link, link_dimension?.baseLink,
             {
@@ -799,6 +810,9 @@ export function use_editing(
             const resident = raw !== undefined && (get_cell === undefined || cell !== undefined);
             return {
                 base,
+                ...(cell != null && base.rich !== undefined && cell.richText === undefined && cell.formula === undefined
+                    ? { cell_font_base: true as const }
+                    : {}),
                 history: resident
                     ? {
                         value: history_value(base.text, base.rich, base.formula),
@@ -1150,6 +1164,7 @@ export function use_editing(
                         formula_reference_bases_for(parsed, formula_anchors),
                         formula_anchors,
                         persisted_view,
+                        persisted.cell_font_base === true,
                     );
                 },
                 additional_mutations,

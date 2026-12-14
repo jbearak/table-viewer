@@ -549,6 +549,18 @@ function copy_text(loaded: RowWindow['rows'], row: number, col: number, show_for
     return copied_cell_text(loaded[row][col] as never, show_formatting);
 }
 
+describe('typing over a cell styled by its font', () => {
+    // The editor commit as the data editor reports it, Saved through the host.
+    it('saves a typed number as the number, in the cell\'s own bold', async () => {
+        const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19);
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{ location: [1, 17], value: { kind: 'text', data: '5' } }], 'edit');
+        });
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'B18')).toEqual({ t: 'n', s: stored(bytes, 'B18')!.s, v: '5' });
+    });
+});
+
 describe('a cut keeps the stored type and value of what it moves, and its formatting', () => {
     // [row, case]: a number, boolean or date moves as the file stores it,
     // whatever the clipboard text reads as, and takes its own style along, as

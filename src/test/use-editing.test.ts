@@ -837,6 +837,28 @@ describe('use_editing — markdown syntax', () => {
         });
     });
 
+    // A cell styled only by its own font (no rich text) keeps that font for
+    // plain typed text, as Excel's does: no runs, so Save reads a number as
+    // the number it is, in the cell's style.
+    it('typing plain text over a cell styled only by its font stores no runs', async () => {
+        // As the row loader gives a number: its text, with its stored kind beside it.
+        await render_markdown([[
+            { raw: '7.25', rawType: 'number', formatted: '7.25', bold: true, italic: false },
+            { raw: 'lean', formatted: 'lean', bold: false, italic: true },
+        ]]);
+        await act(async () => { hook_result!.commit_edit(0, 0, '5'); });
+        expect(hook_result!.dirty_cells.get('0:0')).toEqual({
+            value: '5', base: '7.25', baseRuns: { runs: [{ text: '7.25', style: { bold: true } }] }, formattingKnown: true,
+        });
+        await act(async () => { hook_result!.commit_edit(0, 1, 'leaner'); });
+        expect(hook_result!.dirty_cells.get('0:1')).toEqual({
+            value: 'leaner', base: 'lean', baseRuns: { runs: [{ text: 'lean', style: { italic: true } }] }, formattingKnown: true,
+        });
+        // Its own text, typed plain, is a revert.
+        await act(async () => { hook_result!.commit_edit(0, 1, 'lean'); });
+        expect(hook_result!.dirty_cells.has('0:1')).toBe(false);
+    });
+
     it('adding markup to a plain cell stores the plain projection plus runs', async () => {
         await render_markdown();
         await act(async () => { hook_result!.commit_edit(0, 2, '**6**'); });
