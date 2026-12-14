@@ -212,6 +212,7 @@ import { header_tooltip_size, header_tooltip_text } from './header-tooltip';
 import { browserIsOSX } from './glide-data-grid/common/browser-detect.js';
 import { count_lines, editor_cell_text, has_line_break } from './line-breaks';
 import {
+    cut_formatting_removals,
     cut_move_origin,
     use_editing,
     without_move_content,
@@ -10632,6 +10633,7 @@ export function GridShell({
             // and that value as the grid holds it (see `cut_move_origin`). Only
             // while the source still holds what was cut: if it changed between
             // Cut and Paste, the clipboard's text is what moves.
+            let cut_removals: Map<string, number> | undefined;
             const moved_origin = (
                 identity: RowIdentity | undefined,
                 source: { row: number; col: number } | undefined,
@@ -10665,6 +10667,7 @@ export function GridShell({
                         },
                         get_cell_for_source_ref.current,
                         edit_syntax,
+                        cut_removals ??= cut_formatting_removals(dirty_before),
                     );
                 }
                 const lines = (value: string): string => value.replace(/\r\n?/g, '\n');

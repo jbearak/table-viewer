@@ -613,6 +613,25 @@ describe('a cut keeps the stored type and value of what it moves, and its format
         expect(stored(viewer.file.bytes, 'B1')?.s ?? null).toBeNull();
     });
 
+    // The first cut left B18 with the default formatting; what is typed there
+    // after has it, and a second cut moves that, not B18's original bold.
+    it('moves the default a cut left, once the source is written again and cut again', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+        await cut_cell([1, 17], [2, 17], copy_text(loaded, 17, 1));
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{ location: [1, 17], value: { kind: 'text', data: '5' } }], 'edit');
+        });
+        await cut_cell([1, 17], [2, 13], '5');
+        expect(store.snapshot().get('13:2')?.movedFrom?.format).toEqual({});
+        const font = (cell: unknown) => (cell as { themeOverride?: { baseFontStyle?: string } }).themeOverride?.baseFontStyle ?? '';
+        expect(font(grid_mock.props!.getCellContent!([2, 13]))).not.toContain('600');
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C14')?.s ?? null).toBeNull();
+        expect(cell_xml(viewer.file.bytes, 'C14')).toContain('>5<');
+        expect(stored(viewer.file.bytes, 'C18')).toEqual(stored(bytes, 'B18'));
+        expect(stored(viewer.file.bytes, 'B18')?.s ?? null).toBeNull();
+    });
+
     it('shows a cut value in the formatting Save gives it', async () => {
         const { store, loaded } = await open_moves(MOVED_TYPES, 19, true);
         // The date's own format, not C6's General; C18's 0.000 and italic give way to 0.0 and bold.

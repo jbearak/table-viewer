@@ -2057,34 +2057,44 @@ function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]):
             ...(moved.format === true ? [{ row: moved.row, col: moved.col, order: moved.order ?? 0 }] : []),
         ];
     };
-    // The latest cut that took each cell's formatting away.
+    // The cuts that took each cell's formatting away, and the latest of them.
     const left = new Map<string, number>();
+    const taken = new Map<string, number[]>();
     for (const edit of edits) {
         for (const step of steps_into(edit)) {
             const key = `${step.row}:${step.col}`;
             left.set(key, Math.max(left.get(key) ?? -1, step.order));
+            const orders = taken.get(key);
+            if (orders === undefined) taken.set(key, [step.order]);
+            else orders.push(step.order);
         }
     }
-    // Where a cut at `order` from a cell got its formatting: that cell's own,
-    // unless an earlier cut had filled it. Orders fall with every hop.
-    const origin = (from: Step): Step => {
+    // Where a cut at `order` from a cell got its formatting: whichever came
+    // last before it of an earlier cut that filled the cell (followed back,
+    // orders falling with every hop) and one that took the cell's formatting
+    // away, which left the default (`null`); else the cell's own.
+    const origin = (from: Step): Step | null => {
         let at = from;
         for (;;) {
+            const key = `${at.row}:${at.col}`;
             let earlier: Step | undefined;
-            for (const step of steps_into(by_cell.get(`${at.row}:${at.col}`))) {
+            for (const step of steps_into(by_cell.get(key))) {
                 if (step.order < at.order && (earlier === undefined || step.order >= earlier.order)) earlier = step;
             }
+            let removed = -1;
+            for (const order of taken.get(key) ?? []) if (order < at.order && order > removed) removed = order;
+            if (removed > (earlier?.order ?? -1)) return null;
             if (earlier === undefined) return at;
             at = earlier;
         }
     };
-    const destinations = new Map<string, Step>();
+    const destinations = new Map<string, Step | null>();
     for (const edit of edits) {
         const moved = edit.movedFrom;
         if (moved?.format !== true) continue;
         destinations.set(`${edit.row}:${edit.col}`, origin({ row: moved.row, col: moved.col, order: moved.order ?? 0 }));
     }
-    const origins = [...destinations.values()];
+    const origins = [...destinations.values()].filter((from): from is Step => from !== null);
     const stored = worksheet_cell_value_sources(worksheet_scan_input(content), origins);
     // With no `<c>` of its own, an origin shows its row's or column's style.
     const missing = origins.filter((from) => !stored.has(`${from.row}:${from.col}`));
@@ -2094,7 +2104,7 @@ function moved_cell_styles(content: Uint8Array, edits: readonly XlsxCellEdit[]):
         const key = `${edit.row}:${edit.col}`;
         const from = destinations.get(key);
         const filled = from === undefined ? -1 : edit.movedFrom!.order ?? 0;
-        if ((left.get(key) ?? -1) > filled) styles.set(key, 0);
+        if ((left.get(key) ?? -1) > filled || from === null) styles.set(key, 0);
         else if (from !== undefined) {
             const origin = `${from.row}:${from.col}`;
             const source = stored.get(origin);

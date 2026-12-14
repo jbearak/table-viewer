@@ -353,6 +353,31 @@ export function moved_cell_format(cell: EditableSourceCell | null): MovedCellFor
 }
 
 /**
+ * The latest order at which a recorded cut took each source cell's formatting
+ * away, keyed `row:col`: Excel's Cut leaves its source with the default
+ * formatting. Cuts from Pending Rows, and cuts that moved no formatting,
+ * take nothing from a source cell.
+ */
+export function cut_formatting_removals(entries: ReadonlyMap<string, DirtyEntry>): Map<string, number> {
+    const removed = new Map<string, number>();
+    const add = (row: number, col: number, order: number): void => {
+        const key = `${row}:${col}`;
+        removed.set(key, Math.max(removed.get(key) ?? -1, order));
+    };
+    for (const entry of entries.values()) {
+        const moved = entry.movedFrom;
+        if (moved === undefined) continue;
+        if (moved.format !== undefined && moved.rowIdentity?.kind !== 'pending') add(moved.row, moved.col, moved.order);
+        for (const step of moved.previous ?? []) {
+            if (step.format === true && step.sourceRowIdentity?.kind !== 'pending') {
+                add(step.sourceRow, step.sourceCol, step.order);
+            }
+        }
+    }
+    return removed;
+}
+
+/**
  * What a cut from a source-row cell moves, read from the stores before the
  * gesture lands (so a block cut moves every cell at once): the saved cell
  * whose stored value it is (`content`) and that value as the grid holds it.
@@ -360,20 +385,28 @@ export function moved_cell_format(cell: EditableSourceCell | null): MovedCellFor
  * put there while still untouched; nothing once anything else wrote it.
  * A stored string that reads like a formula stays text: explicit plain runs
  * say so to every later step. In `.xlsx`, the source's formatting moves too
- * (`format`): the formatting an earlier cut brought there, else the loaded
- * cell's own.
+ * (`format`): whichever came last of the formatting an earlier cut brought
+ * there and the default an earlier cut of it left, else the loaded cell's own.
+ * `removals` is {@link cut_formatting_removals} of `entries`, which a caller
+ * moving many cells reads once.
  */
 export function cut_move_origin(
     entries: ReadonlyMap<string, DirtyEntry>,
     moved: { readonly source_row: number; readonly source_col: number; readonly row_identity?: RowIdentity },
     get_cell: ((row: number, col: number) => EditableSourceCell | null | undefined) | undefined,
     syntax: EditSyntax,
+    removals: ReadonlyMap<string, number> = cut_formatting_removals(entries),
 ): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit; format?: MovedCellFormat } | undefined {
     if (moved.row_identity !== undefined && moved.row_identity.kind !== 'source') return undefined;
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
     const loaded = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
-    const format = source?.movedFrom?.format
-        ?? (loaded === undefined ? undefined : moved_cell_format(loaded));
+    const brought = source?.movedFrom?.format === undefined ? -1 : source.movedFrom.order;
+    const removed = removals.get(`${moved.source_row}:${moved.source_col}`) ?? -1;
+    const format = brought > removed
+        ? source!.movedFrom!.format
+        : removed >= 0
+            ? {}
+            : loaded === undefined ? undefined : moved_cell_format(loaded);
     const with_format = <T extends object>(origin: T): T & { format?: MovedCellFormat } =>
         format === undefined ? origin : { ...origin, format };
     if (source !== undefined && dirty_entry_value_dimension_present(source)) {

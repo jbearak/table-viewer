@@ -86,6 +86,21 @@ describe('cut_move_origin', () => {
         const blank_moved: DirtyEntry = { ...blank, movedFrom: { row: 9, col: 9, order: 1, content: { row: 9, col: 9 } } };
         expect(cut_move_origin(new Map([['1:1', blank_moved]]), from(1), get_cell, 'markdown'))
             .toEqual({ content: { row: 9, col: 9 }, parsed: { text: '' }, format: {} });
+        // A cut took the cell's formatting away, then it was written again:
+        // the next cut of it moves the default, not the loaded cell's own.
+        const away: DirtyEntry = {
+            value: 'Approved Rejected', base: '',
+            movedFrom: { row: 1, col: 4, order: 1, content: { row: 1, col: 4 }, format: { bold: true } },
+        };
+        expect(cut_move_origin(new Map([['5:5', away], ['1:4', { value: '7', base: '42' }]]), from(4), get_cell, 'markdown'))
+            .toEqual({ content: null, parsed: { text: '7' }, format: {} });
+        // A cut that brought formatting there since wins over that removal.
+        const back: DirtyEntry = {
+            value: '7', base: '42',
+            movedFrom: { row: 9, col: 9, order: 2, content: null, format: { italic: true } },
+        };
+        expect(cut_move_origin(new Map([['5:5', away], ['1:4', back]]), from(4), get_cell, 'markdown')?.format)
+            .toEqual({ italic: true });
         // A source in a Pending Row was never saved.
         expect(cut_move_origin(new Map(), {
             ...from(1), row_identity: { kind: 'pending', pendingRowId: 'p1' },
