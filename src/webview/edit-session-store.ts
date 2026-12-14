@@ -1010,14 +1010,19 @@ export function create_edit_session_store(
                 // as for a kind not trusted, the next Save writes the restore
                 // over whatever the file stores.
                 const restore = adopted.storedValue;
-                if (options?.read_by_host === true && observed.kind !== undefined && restore?.over !== undefined) {
+                const restore_refused = options?.read_by_host === true && restore?.over !== undefined;
+                if (restore_refused) {
                     adopted = preserve_entry_order(key, copy_dirty_entry(adopted, {
                         storedValue: { value: restore.value, cell: restore.cell },
                         fileKindUnknown: true,
                     }));
                 }
                 next.set(key, adopted);
-                if (options?.read_by_host === true && observed.kind !== undefined && adopted.fileKindUnknown === true) {
+                if (
+                    options?.read_by_host === true
+                    && (observed.kind !== undefined || restore_refused)
+                    && adopted.fileKindUnknown === true
+                ) {
                     reported_now.set(key, adopted);
                 }
             }

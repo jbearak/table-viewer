@@ -13,7 +13,7 @@ import { cell_edit_base, type EditableSourceCell } from '../cell-edit-model';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
-import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, type CsvDirtyEntry, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
+import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, type CsvDirtyEntry, type CsvObservedFileBase, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
 import { saved_history_cells } from '../webview/csv-save-lifecycle';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import {
@@ -25,6 +25,7 @@ import {
 import { plan_history_replay } from '../webview/history-replay-model';
 import { peek_history } from '../webview/history-stack-model';
 import { create_history_store } from '../webview/history-store';
+import { create_edit_session_store } from '../webview/edit-session-store';
 import type { HistoryDirection, HistoryValue } from '../webview/history-cell-state-model';
 import { simulate_process_restart_for_tests } from '../viewer-controller';
 import * as vscode_mock from './mocks/vscode';
@@ -532,4 +533,27 @@ describe('Undo after Save restores the stored cell exactly, across other changes
             await cell.settle(since);
         }
     });
+    it('lets a restore conflict over a cell it cannot describe be acknowledged, then writes the restore', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        const saved = saved_cell(cell.viewer.file.bytes, 'A1')!;
+        const sheet = part_text(cell.viewer.file.bytes, SHEET_PATH)!;
+        // Another program leaves an attribute this version can't describe.
+        const odd = saved.replace('<c r="A1"', '<c r="A1" zz="1"');
+        await cell.viewer.change(with_parts(cell.viewer.file.bytes, { [SHEET_PATH]: sheet.replace(saved, odd) }));
+        const undone = cell.replay('undo');
+        const refused = await cell.save(undone) as { success: boolean; rejection?: { observedBases?: Record<string, CsvObservedFileBase> } };
+        expect(refused).toMatchObject({ success: false, rejection: { reason: 'baseMismatch' } });
+        // The grid adopts the host's read, and the person saves again.
+        const store = create_edit_session_store({ session_id: 's' }, undone);
+        store.observe_file_bases('s', new Map(Object.entries(refused.rejection!.observedBases!)), { read_by_host: true });
+        expect(store.get(cell.key)).toMatchObject({ fileKindUnknown: true });
+        expect(store.get(cell.key)!.storedValue?.over).toBeUndefined();
+        store.acknowledge_reported_kinds('s');
+        const again = store.get(cell.key) as CsvDirtyEntry;
+        expect(again.fileKindUnknown).toBeUndefined();
+        expect(await cell.save({ [cell.key]: again })).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1"><v>9007199254740993</v></c>');
+    }, 60_000);
 });

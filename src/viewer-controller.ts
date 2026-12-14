@@ -8326,6 +8326,7 @@ export function attach_viewer(
     function restore_rejection(
         worksheets: readonly { readonly sheetIndex: number; readonly dirtyEdits: CsvDirtyMap }[],
         current: (sheet_index: number, keys: readonly (readonly [number, number])[]) => ReadonlyMap<string, StoredCell | null | undefined>,
+        raw: Uint8Array,
         src: DataSource,
         plan: SavePlan,
     ): CsvSaveRejection | undefined {
@@ -8341,6 +8342,7 @@ export function attach_viewer(
             }
             if (keys.length === 0) continue;
             let cells: ReadonlyMap<string, StoredCell | null | undefined>;
+            let undescribed_kinds: ReadonlyMap<string, string> | undefined;
             try {
                 cells = current(worksheet.sheetIndex, keys);
             } catch (error) {
@@ -8358,10 +8360,22 @@ export function attach_viewer(
                     ? (source_row, col) => plan.observed_links?.[index]?.get(`${source_row}:${col}`)
                     : undefined,
                 // The conflict reports the file's kind, so the notice can say
-                // the stored type couldn't be confirmed.
+                // the stored type couldn't be confirmed and the person can
+                // acknowledge it: for a cell the stored shape can't describe,
+                // read from the bytes (only on this conflict's way out).
                 (source_row, col) => {
-                    const cell = cells.get(`${source_row}:${col}`);
-                    return cell === undefined ? undefined : cell === null ? 'x' : stored_cell_kind_of(cell);
+                    const key = `${source_row}:${col}`;
+                    const cell = cells.get(key);
+                    if (cell === null) return 'x';
+                    if (cell !== undefined) return stored_cell_kind_of(cell);
+                    try {
+                        undescribed_kinds ??= xlsx_stored_cell_kinds(raw, worksheet.sheetIndex, keys);
+                    } catch (error) {
+                        log_sanitized_failure('Could not read the stored kinds of cells a restore writes over', error);
+                        undescribed_kinds = new Map();
+                    }
+                    const kind = undescribed_kinds.get(key);
+                    return is_stored_cell_kind(kind) ? kind : 'x';
                 },
                 (source_row, col) => {
                     const key = `${source_row}:${col}`;
@@ -14137,7 +14151,7 @@ export function attach_viewer(
                     before.set(`${cell.sourceRow}:${cell.sourceColumn}`, cell.before);
                 }
                 return before;
-            }, src, plan);
+            }, current_raw, src, plan);
             if (restore_conflict !== undefined) {
                 finish_save_failure(operation, undefined, undefined, restore_conflict);
                 return;
