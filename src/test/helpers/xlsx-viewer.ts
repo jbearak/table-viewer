@@ -87,7 +87,7 @@ export interface OpenXlsx {
     flush(): Promise<void>;
     receive(message: import('../../types').WebviewMessage): Promise<void>;
     publish_cells(edits: Record<string, CsvDirtyEntry>, baseDigest?: string): Promise<boolean>;
-    publish(sheet_index: number, changes: Partial<WorksheetPendingEdits>): Promise<boolean>;
+    publish(sheet_index: number, changes: Partial<WorksheetPendingEdits>, sourceGeneration?: number): Promise<boolean>;
     save(worksheets: readonly {
         sheetIndex: number;
         structural?: Partial<WorksheetPendingEdits>;
@@ -242,14 +242,14 @@ export async function open_xlsx(
             await controller.drain();
             return messages().some((message) => message.type === 'pendingEditsAcknowledged' && message.sequence === at);
         },
-        async publish(sheet_index, changes) {
+        async publish(sheet_index, changes, sourceGeneration = snapshot().sourceGeneration) {
             sequence += 1;
             const at = sequence;
             await panel.__receive({
                 type: 'pendingChangesChanged',
                 editSessionId: session_id()!,
                 sequence: at,
-                sourceGeneration: snapshot().sourceGeneration,
+                sourceGeneration,
                 changes: {
                     sheetIndex: sheet_index,
                     sheetName: sheet_name(sheet_index),

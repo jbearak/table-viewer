@@ -5357,21 +5357,29 @@ export function attach_viewer(
     // A publication replaces only one worksheet. A later sequence on
     // another sheet cannot make a failed recovery write safe to close.
     const failed_sheet_posts = new Map<string, number>();
-    let failed_sheet_session: string | undefined;
+    function start_publication_session(id: string): void {
+        if (id === pending_edit_sequence_session_id) return;
+        pending_edit_sequence_session_id = id;
+        highest_pending_edit_sequence = 0;
+        highest_acknowledged_edit_sequence = 0;
+        failed_sheet_posts.clear();
+        refused_edit_publication = undefined;
+    }
+
     function failed_through(id: string, sequence: number): boolean {
-        if (id !== failed_sheet_session) return false;
+        if (id !== pending_edit_sequence_session_id) return false;
         for (const failed of failed_sheet_posts.values()) if (failed <= sequence) return true;
         return false;
     }
 
     function failed_post(id: string, target: WorksheetTarget, sequence: number): boolean {
-        return failed_sheet_session === id && failed_sheet_posts.get(
+        return pending_edit_sequence_session_id === id && failed_sheet_posts.get(
             worksheet_target_key(canonical_worksheet_target(target) ?? target),
         ) === sequence;
     }
 
     function settle_sheet_post(id: string, target: WorksheetTarget, sequence: number): void {
-        if (id !== failed_sheet_session || !failed_sheet_posts.size) return;
+        if (id !== pending_edit_sequence_session_id || !failed_sheet_posts.size) return;
         const key = worksheet_target_key(canonical_worksheet_target(target) ?? target);
         const failed = failed_sheet_posts.get(key);
         if (failed !== undefined && failed <= sequence) failed_sheet_posts.delete(key);
@@ -5398,11 +5406,20 @@ export function attach_viewer(
     const refused_publication_error = () =>
         new Error('The viewer refused the pending changes a flush was waiting for.');
 
-    function refuse_pending_edit_ack(edit_session_id: string, sequence: number): void {
-        if (!Number.isSafeInteger(sequence)) return;
-        refused_edit_publication = { editSessionId: edit_session_id, sequence };
+    function refuse_pending_edit_ack(id: string, sequence: number, target: WorksheetTarget): void {
+        if (!Number.isSafeInteger(sequence) || sequence < 1) return;
+        if (id === active_edit_session_id && Number.isSafeInteger(target?.sheetIndex)) {
+            start_publication_session(id);
+            const canonical = canonical_worksheet_target(target) ?? target;
+            // A rejected replay of an already durable post cannot make
+            // that sheet dirty again. Another sheet's success proves nothing.
+            if (sequence <= highest_acknowledged_edit_sequence && sequence <= last_published_sequence(id, canonical)) return;
+            const key = worksheet_target_key(canonical);
+            failed_sheet_posts.set(key, Math.max(failed_sheet_posts.get(key) ?? 0, sequence));
+        }
+        refused_edit_publication = { editSessionId: id, sequence };
         for (const waiter of pending_edit_ack_waiters) {
-            if (waiter.editSessionId !== edit_session_id || waiter.sequence !== sequence) continue;
+            if (waiter.editSessionId !== id || waiter.sequence !== sequence) continue;
             pending_edit_ack_waiters.delete(waiter);
             waiter.reject(refused_publication_error());
         }
@@ -13872,14 +13889,18 @@ export function attach_viewer(
     let copy_capture: Promise<void> = Promise.resolve();
     let clipboard_versions = new Set<string>();
 
-    async function read_copy_source(): Promise<Uint8Array> {
-        // The watcher may not have adopted a replacement yet. Apply the
-        // same admission check as Open before buffering, then verify the read.
-        const limit = host.config.max_file_size_mib();
-        assert_safe_file_size((await host.fs.stat(uri)).size, limit);
+    async function read_copy_source(digest: string): Promise<Uint8Array> {
+        // Open Anyway admitted the adopted file. Do not spend that
+        // allowance on a replacement the watcher has not adopted yet.
+        const observed = source_observation;
+        const stat = await host.fs.stat(uri);
+        if (observed?.digest !== digest || observed.fingerprint !== `${stat.mtime}:${stat.size}`
+            || observed.byteLength !== stat.size) {
+            assert_safe_file_size(stat.size, host.config.max_file_size_mib());
+        }
         const bytes = await host.fs.read_file(uri);
-        assert_safe_file_size(bytes.byteLength, limit);
-        return bytes;
+        if (bytes.byteLength !== stat.size) throw new Error('The workbook changed size during Copy.');
+        return bytes; // The capture checks the digest before reading cells.
     }
 
     async function capture_copy(msg: Extract<WebviewMessage, { type: 'captureCellVersions' }>): Promise<void> {
@@ -13897,7 +13918,7 @@ export function attach_viewer(
             && sheetIndex < (source?.meta().sheets.length ?? 0) && session.acknowledged_current()) {
             const previous = copy_capture;
             const read = copy_read?.digest === digest ? copy_read
-                : copy_read = { digest, raw: read_copy_source(), users: 0 };
+                : copy_read = { digest, raw: read_copy_source(digest), users: 0 };
             read.users++;
             try {
                 const raw = await read.raw;
@@ -14269,8 +14290,14 @@ export function attach_viewer(
             });
         };
         let accepted_sequences: readonly number[] = [];
+        let refused_at_save: ReadonlyMap<string, number> | undefined;
         try {
             await pending_edit_writes.catch(() => {});
+            // A rejected post does not replace a durable draft. Keep it
+            // separate from the sequences used to retire accepted payloads.
+            if (identity.editSessionId === pending_edit_sequence_session_id && failed_sheet_posts.size) {
+                refused_at_save = new Map(failed_sheet_posts);
+            }
             if (versioned) await copy_capture;
             await save_append_authority.ready;
             if (!save_may_continue(operation)) return;
@@ -15017,18 +15044,19 @@ export function attach_viewer(
             }
         }
 
-        // Atomically prevent every attachment from claiming or projecting edits
-        // until the durable pending-state clear finishes.
-        // A direct Save can be the first durable acknowledgement for
-        // this sheet. Only the accepted worksheets crossed that boundary.
-        if (identity.editSessionId === pending_edit_sequence_session_id) {
-            operation.durableTargets.forEach((target, index) => {
-                const accepted = accepted_sequences[index] ?? 0;
-                settle_sheet_post(identity.editSessionId, target, accepted);
-                highest_acknowledged_edit_sequence = Math.max(highest_acknowledged_edit_sequence, accepted);
-            });
+        // Direct Save can be the first durable acknowledgement of the
+        // submitted worksheets. It cannot settle a later refusal.
+        if (refused_at_save && identity.editSessionId === pending_edit_sequence_session_id) {
+            for (const target of operation.durableTargets) {
+                const failed = refused_at_save.get(worksheet_target_key(target));
+                if (failed === undefined) continue;
+                settle_sheet_post(identity.editSessionId, target, failed);
+                highest_acknowledged_edit_sequence = Math.max(highest_acknowledged_edit_sequence, failed);
+            }
             resolve_pending_edit_ack_waiters();
         }
+        // Atomically prevent every attachment from claiming or projecting edits
+        // until the durable pending-state clear finishes.
         const succeeded_lifecycle = finish_save_lifecycle(identity, 'succeeded');
         const cleanup_scope: EditCleanupScope = version_write
             ? { type: 'cellSave' }
@@ -15260,21 +15288,7 @@ export function attach_viewer(
 
     let warned_pending_session: string | undefined;
     function report_pending_failure(id: string, sequence: number, target: WorksheetTarget, error?: unknown): void {
-        if (id === active_edit_session_id && Number.isSafeInteger(sequence) && Number.isSafeInteger(target?.sheetIndex)) {
-            if (id !== failed_sheet_session) {
-                failed_sheet_posts.clear();
-                failed_sheet_session = id;
-            }
-            const canonical = canonical_worksheet_target(target) ?? target;
-            const key = worksheet_target_key(canonical);
-            failed_sheet_posts.set(key, Math.max(failed_sheet_posts.get(key) ?? 0, sequence));
-            // A malformed wire post can be refused before ordinary admission.
-            // A later Save of this sheet can still settle that sequence.
-            if (sequence > last_published_sequence(id, canonical)) {
-                last_published_sequences.set(append_ledger_key(id, canonical), sequence);
-            }
-        }
-        refuse_pending_edit_ack(id, sequence);
+        refuse_pending_edit_ack(id, sequence, target);
         if (disposed || id !== active_edit_session_id || warned_pending_session === id) return;
         warned_pending_session = id;
         show_owner_warning(legacy_cell_writer(error)
@@ -17519,7 +17533,7 @@ export function attach_viewer(
                     // A replayed sequence whose first write is still queued is
                     // that write's to acknowledge or refuse.
                     if (reason !== 'sequence-claimed-but-unacknowledged') {
-                        refuse_pending_edit_ack(msg.editSessionId, msg.sequence);
+                        refuse_pending_edit_ack(msg.editSessionId, msg.sequence, msg.changes);
                     }
                 };
                 if (
@@ -17572,11 +17586,7 @@ export function attach_viewer(
                     });
                     return;
                 }
-                if (pending_edit_sequence_session_id !== msg.editSessionId) {
-                    pending_edit_sequence_session_id = msg.editSessionId;
-                    highest_pending_edit_sequence = 0;
-                    highest_acknowledged_edit_sequence = 0;
-                }
+                start_publication_session(msg.editSessionId);
                 if (!Number.isSafeInteger(msg.sequence) || msg.sequence <= 0) {
                     drop_publication('invalid-sequence');
                     return;
@@ -17966,11 +17976,7 @@ export function attach_viewer(
                         ))
                     )
                 ) return;
-                if (pending_edit_sequence_session_id !== msg.editSessionId) {
-                    pending_edit_sequence_session_id = msg.editSessionId;
-                    highest_pending_edit_sequence = 0;
-                    highest_acknowledged_edit_sequence = 0;
-                }
+                start_publication_session(msg.editSessionId);
                 // Older in-process tests and pre-upgrade renderers may omit the
                 // sequence. Admit those through the same serialized legacy path while
                 // every current renderer supplies an explicit webview-monotonic value.
@@ -18163,9 +18169,12 @@ export function attach_viewer(
                             editSessionId: sanitized_edit_session_suffix(edit_session_id),
                             sequence,
                         });
+                        refuse_pending_edit_ack(edit_session_id, sequence, posted_target);
                         return;
                     }
-                    if (result.type !== 'aborted') {
+                    if (result.type === 'aborted') {
+                        refuse_pending_edit_ack(edit_session_id, sequence, posted_target);
+                    } else {
                         retire_pending_edit_target(
                             edit_session_id,
                             posted_target,

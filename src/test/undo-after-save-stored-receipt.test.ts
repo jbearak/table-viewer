@@ -127,10 +127,11 @@ async function open_cell(fixture: Fixture) {
             dirtyEdits: cells,
         };
         const stored = stored_cell_writes_for(
-            own_saved_stored_cells(options?.omitReceipt ? undefined : (result as { storedCells?: unknown }).storedCells),
+            own_saved_stored_cells((result as { storedCells?: unknown }).storedCells),
             SHEET,
         );
-        const saved = saved_history_cells(operation, SHEET, undefined, 'markdown', stored,
+        if (options?.omitReceipt) expect(stored?.get(key)).toBeDefined();
+        const saved = saved_history_cells(operation, SHEET, undefined, 'markdown', options?.omitReceipt ? undefined : stored,
             (result as { xlsxDigest?: string }).xlsxDigest);
         history.rebase_saved_cells(saved);
         if (Object.values(cells).some((entry) => entry.movedFrom !== undefined)) {
@@ -509,6 +510,70 @@ describe('Undo after Save restores the stored cell exactly', () => {
         }
         expect(viewer.durable().pendingEdits?.[1]).toEqual(winner.pendingEdits![1]);
         expect(viewer.durable().cellVersionPages).toEqual(winner.cellVersionPages);
+    });
+
+    it('does not close over a stale structural edit just because another worksheet is durable', async () => {
+        const book = (value: string) => build_fixture_xlsx({ sheets: ['Data', 'Other'].map(name => ({
+            name, body: '<sheetData><row r="1"><c r="A1"><v>' + value + '</v></c></row></sheetData>',
+        })) });
+        viewer = await open_xlsx(book('1'), { state: { excelFirstRowHeaders: { Data: 'off', Other: 'off' } } });
+        const initial = viewer.generation();
+        await viewer.change(book('2'));
+        expect(viewer.generation()).not.toBe(initial);
+        const changes = { cells: { '0:0': { base: '1', value: '8' } } };
+        expect(await viewer.publish(1, changes, initial)).toBe(false);
+        expect(await viewer.publish_cells({ '0:0': { base: '2', value: '7' } })).toBe(true);
+        expect(viewer.durable().pendingEdits?.[1]).toBeUndefined();
+        await expect(viewer.flush()).rejects.toThrow(/refused the pending changes/);
+        expect(await viewer.publish(1, changes)).toBe(true);
+        await viewer.flush();
+        expect(viewer.durable().pendingEdits?.[1]?.cells).toEqual(changes.cells);
+    });
+
+    it('retires the accepted draft even if its worksheet is reposted during the file write', async () => {
+        viewer = (await open_cell({ stored: '<c r="A1"><v>1</v></c>' })).viewer;
+        const file = viewer.file;
+        const cells = { '0:0': { value: '5', base: '1', baseDigest: content_digest(file.bytes) } };
+        expect(await viewer.publish(0, { cells })).toBe(true);
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        file.write = async bytes => { await held; file.bytes = bytes; file.mtime++; };
+        const save = viewer.save([{ sheetIndex: 0, cells }]);
+        await vi.waitFor(() => expect(file.writes).toHaveLength(1));
+        const dropped = vi.spyOn(console, 'warn');
+        const duplicate = viewer.publish(0, { cells });
+        try {
+            await vi.waitFor(() => expect(dropped).toHaveBeenCalledWith(
+                'Dropped a pending structural publication', expect.objectContaining({ reason: 'save-owns-target' }),
+            ));
+        } finally {
+            release();
+        }
+        expect((await save).success).toBe(true);
+        expect(await duplicate).toBe(false);
+        expect(viewer.durable().pendingEdits).toBeUndefined();
+        expect(saved_cell(file.bytes, 'A1')).toContain('<v>5</v>');
+    });
+
+    it('copies the exact revision admitted through Open Anyway but does not extend admission to replacements', async () => {
+        const raw = build_fixture_xlsx({ sheets: [{ name: 'Data', body:
+            '<sheetData><row r="1"><c r="A1"><v>1.50</v></c></row></sheetData>' }] });
+        const open = vi.fn(async () => 'openAnyway' as const);
+        const read = vi.fn(fake_viewer_host.fs.read_file);
+        viewer = await open_xlsx(raw, { host: {
+            ...fake_viewer_host,
+            fs: { ...fake_viewer_host.fs, read_file: read },
+            config: { ...fake_viewer_host.config, max_file_size_mib: () => 0.001 },
+            ui: { ...fake_viewer_host.ui, show_file_size_limit_dialog: open },
+        } });
+        expect(open).toHaveBeenCalledOnce();
+        const request = { type: 'captureCellVersions' as const, requestId: 'admitted',
+            sourceGeneration: viewer.generation(), sheetIndex: 0, keys: ['0:0'] };
+        expect((await viewer.capture(request)).cells['0:0']).toMatchObject({ kind: 'n' });
+        read.mockClear();
+        viewer.file.mtime++;
+        expect((await viewer.capture({ ...request, requestId: 'replacement' })).cells).toEqual({});
+        expect(read).not.toHaveBeenCalled();
     });
 
     it('does not read an oversized replacement when capturing a copy', async () => {
@@ -1294,11 +1359,13 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(await cell.save(undone)).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe(original);
     }, 60_000);
-    it.each([false, true])('keeps a pinned number when a later Save requests no cells (omit receipt %s)', async (omitReceipt) => {
+    it.each([false, true])('keeps a pinned number when a later Save has no receipt (omit a real receipt %s)', async (omitReceipt) => {
         const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
         viewer = cell.viewer;
         await cell.edit_and_save('abc');
-        await cell.edit_and_save('xyz', 0, { storedCellKeys: [{ sheetIndex: 0, keys: [] }], omitReceipt });
+        await cell.edit_and_save('xyz', 0, {
+            storedCellKeys: [{ sheetIndex: 0, keys: omitReceipt ? [cell.key] : [] }], omitReceipt,
+        });
         const revision = cell.physical_revision();
         expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">abc</t></is></c>');
