@@ -62,17 +62,22 @@ function page_end(text: string, start: number): number {
 export function split_draft(json: string) {
     const contents = new Map<string, string>();
     const pages: string[] = [];
+    // Hash each part so Node only needs to encode one page as UTF-8 at a time.
+    const hash = createHash('sha256');
+    let bytes = 0;
     for (let start = 0; start < json.length;) {
         const end = page_end(json, start);
         const part = json.slice(start, end);
         const id = digest(part);
         contents.set(id, part);
         pages.push(id);
+        hash.update(part);
+        bytes += Buffer.byteLength(part);
         start = end;
     }
-    const checksum = digest(json);
+    const checksum = hash.digest('base64url');
     const manifest = JSON.stringify({
-        pendingEdits: { version: 4, bytes: Buffer.byteLength(json), digest: checksum, pages },
+        pendingEdits: { version: 4, bytes, digest: checksum, pages },
     });
     return { manifest, contents, digest: checksum };
 }
