@@ -1034,6 +1034,8 @@ export function history_replay_proposal_digest(
                         move.order,
                         move.sourceRowIdentity ?? null,
                         move.destinationRowIdentity ?? null,
+                        // Appended only when present, as `content` below.
+                        ...(move.format === true ? ['format'] : []),
                     ]),
                     // Appended only when present, so entries without it
                     // keep the digest they had before it existed.
@@ -1042,6 +1044,9 @@ export function history_replay_proposal_digest(
                             write.entry.movedFrom.content.row,
                             write.entry.movedFrom.content.col,
                         ],
+                    ]),
+                    ...(write.entry.movedFrom.format === undefined ? [] : [
+                        ['format', write.entry.movedFrom.format],
                     ]),
                 ],
                 write.entry.valueEditOrder ?? null,
@@ -1053,6 +1058,7 @@ export function history_replay_proposal_digest(
                     ? []
                     : [['kinds', write.entry.baseKind ?? null, write.entry.observedBase?.kind ?? null]]),
                 ...(write.entry.fileKindUnknown === true ? [['kind-unknown']] : []),
+                ...(write.entry.valueKind === undefined ? [] : [['value-kind', write.entry.valueKind]]),
             ],
         ]);
     const highlights = [...request.highlights]

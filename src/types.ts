@@ -8,7 +8,7 @@ import type {
     PackedPendingFormulaCells,
 } from './data-source/interface';
 import type { CompareRowStatus } from './diff-compare/compare-source';
-import type { XlsxCellFormatFields } from './spreadsheet-format';
+import type { XlsxCellFormatFields, XlsxNumberFormat } from './spreadsheet-format';
 import type {
     SnapshotDisposition,
     WorkbookSnapshot,
@@ -2218,6 +2218,14 @@ export interface CsvDirtyEntry {
      */
     readonly fileKindUnknown?: true;
     /**
+     * How `.xlsx` Save stores `value`, when the edit itself says: `t`, text,
+     * for the app's own copy or cut of a cell that held a string, so `1e3`,
+     * ` 123 ` or `2024-03-15` stays the text it was rather than being read as
+     * typed input. Absent leaves `value` to that reading. Only a write of the
+     * value sets it, and any other write of the value drops it.
+     */
+    readonly valueKind?: 't';
+    /**
      * Pending whole-cell hyperlink, when the user changed it: a link to write,
      * or `null` to clear. ABSENT means "no link change" — the value dimension
      * alone is dirty and the save leaves the cell's link untouched. A
@@ -2279,6 +2287,14 @@ export interface CsvDirtyEntry {
          * Save writes that stored value, runs, reading and picture included.
          */
         readonly content?: { readonly row: number; readonly col: number } | null;
+        /**
+         * How the cut's origin cell presented its value, taken at the cut.
+         * Present when the cut moves the origin's formatting, as Excel's does:
+         * `.xlsx` Save writes the origin's style on this cell and clears the
+         * source's, and the grid shows the value this way until then. Kept
+         * when the value is written over: the cell keeps that formatting.
+         */
+        readonly format?: MovedCellFormat;
     };
     /** Order of the last explicit value edit to this cell. */
     readonly valueEditOrder?: number;
@@ -2365,6 +2381,8 @@ export interface CellMoveIntent {
     readonly order: number;
     readonly sourceRowIdentity?: RowIdentity;
     readonly destinationRowIdentity?: RowIdentity;
+    /** That cut moved its source's formatting (see `movedFrom.format`). */
+    readonly format?: true;
 }
 
 interface DirtyMoveIndex {
@@ -2551,7 +2569,8 @@ function sanitized_cell_move_intent(value: unknown): CellMoveIntent | undefined 
         || (value.sourceRowIdentity !== undefined
             && sanitized_move_row_identity(value.sourceRowIdentity) === undefined)
         || (value.destinationRowIdentity !== undefined
-            && sanitized_move_row_identity(value.destinationRowIdentity) === undefined)) return undefined;
+            && sanitized_move_row_identity(value.destinationRowIdentity) === undefined)
+        || (value.format !== undefined && value.format !== true)) return undefined;
     return {
         sourceRow: value.sourceRow as number,
         sourceCol: value.sourceCol as number,
@@ -2564,6 +2583,7 @@ function sanitized_cell_move_intent(value: unknown): CellMoveIntent | undefined 
         ...(value.destinationRowIdentity === undefined ? {} : {
             destinationRowIdentity: sanitized_move_row_identity(value.destinationRowIdentity)!,
         }),
+        ...(value.format === true ? { format: true as const } : {}),
     };
 }
 
@@ -2582,11 +2602,52 @@ function is_valid_move_provenance(
             || sanitized_move_row_identity(value.rowIdentity) !== undefined)
         && (value.content === undefined || value.content === null
             || sanitized_move_content(value.content) !== undefined)
+        && (value.format === undefined || sanitized_moved_cell_format(value.format) !== undefined)
         && (
             value.previous === undefined
             || Array.isArray(value.previous)
                 && value.previous.every((move) => sanitized_cell_move_intent(move) !== undefined)
         );
+}
+
+/** The presentation a cut moves with its value (see `CsvDirtyEntry.movedFrom.format`). */
+export interface MovedCellFormat {
+    readonly numberFormat?: XlsxNumberFormat;
+    readonly bold?: true;
+    readonly italic?: true;
+    readonly underline?: true;
+    readonly strikethrough?: true;
+}
+
+const MOVED_FORMAT_FLAGS = ['bold', 'italic', 'underline', 'strikethrough'] as const;
+/** Excel's own limit on a number format code is 255 characters. */
+const MAX_MOVED_NUMBER_FORMAT_LENGTH = 1024;
+
+/** A move's `format`, validated and owned, or undefined. */
+export function sanitized_moved_cell_format(value: unknown): MovedCellFormat | undefined {
+    if (!is_plain_record(value)) return undefined;
+    const out: { -readonly [K in keyof MovedCellFormat]: MovedCellFormat[K] } = {};
+    for (const [key, field] of Object.entries(value)) {
+        if (key === 'numberFormat') {
+            if (!is_plain_record(field) || typeof field.code !== 'string'
+                || field.code.length > MAX_MOVED_NUMBER_FORMAT_LENGTH
+                || (field.date1904 !== undefined && field.date1904 !== true)
+                || Object.keys(field).some((name) => name !== 'code' && name !== 'date1904')) return undefined;
+            out.numberFormat = field.date1904 === true ? { code: field.code, date1904: true } : { code: field.code };
+        } else if ((MOVED_FORMAT_FLAGS as readonly string[]).includes(key) && field === true) {
+            out[key as typeof MOVED_FORMAT_FLAGS[number]] = true;
+        } else {
+            return undefined;
+        }
+    }
+    return out;
+}
+
+function moved_cell_formats_equal(left: MovedCellFormat | undefined, right: MovedCellFormat | undefined): boolean {
+    if (left === undefined || right === undefined) return left === right;
+    return left.numberFormat?.code === right.numberFormat?.code
+        && left.numberFormat?.date1904 === right.numberFormat?.date1904
+        && MOVED_FORMAT_FLAGS.every((flag) => left[flag] === right[flag]);
 }
 
 /** A move's `content` cell, validated, or undefined. */
@@ -2615,7 +2676,8 @@ export function move_provenance_equal(
         || (left?.content === null) !== (right?.content === null)
         || (left?.content === undefined) !== (right?.content === undefined)
         || left?.content?.row !== right?.content?.row
-        || left?.content?.col !== right?.content?.col) return false;
+        || left?.content?.col !== right?.content?.col
+        || !moved_cell_formats_equal(left?.format, right?.format)) return false;
     const left_previous = left?.previous ?? [];
     const right_previous = right?.previous ?? [];
     return left_previous.length === right_previous.length && left_previous.every((move, index) => {
@@ -2626,7 +2688,8 @@ export function move_provenance_equal(
             && JSON.stringify(move.sourceRowIdentity)
                 === JSON.stringify(other.sourceRowIdentity)
             && JSON.stringify(move.destinationRowIdentity)
-                === JSON.stringify(other.destinationRowIdentity);
+                === JSON.stringify(other.destinationRowIdentity)
+            && move.format === other.format;
     });
 }
 
@@ -2636,6 +2699,7 @@ export interface DirtyEntryOptions {
     readonly baseFormula?: true;
     readonly baseKind?: StoredCellKind;
     readonly fileKindUnknown?: true;
+    readonly valueKind?: 't';
     readonly observedBase?: CsvObservedFileBase;
     readonly writeValue?: true;
     readonly retainValue?: true;
@@ -2670,6 +2734,7 @@ export function make_dirty_entry(
         ...(options.baseFormula === true ? { baseFormula: true as const } : {}),
         ...(options.baseKind !== undefined ? { baseKind: options.baseKind } : {}),
         ...(options.fileKindUnknown === true ? { fileKindUnknown: true as const } : {}),
+        ...(options.valueKind === 't' ? { valueKind: 't' as const } : {}),
         ...(link !== undefined ? { link } : {}),
         ...(baseLink !== undefined ? { baseLink } : {}),
         ...(options.observedBase !== undefined ? { observedBase: options.observedBase } : {}),
@@ -2714,6 +2779,7 @@ export function copy_dirty_entry(
             baseFormula: merged.baseFormula,
             baseKind: merged.baseKind,
             fileKindUnknown: merged.fileKindUnknown,
+            valueKind: merged.valueKind,
             writeValue: merged.writeValue,
             retainValue: merged.retainValue,
             formattingKnown: merged.formattingKnown,
@@ -2919,6 +2985,7 @@ export function sanitized_dirty_entry(entry: {
     readonly baseFormula?: unknown;
     readonly baseKind?: unknown;
     readonly fileKindUnknown?: unknown;
+    readonly valueKind?: unknown;
     readonly link?: unknown;
     readonly baseLink?: unknown;
     readonly observedBase?: unknown;
@@ -2981,6 +3048,8 @@ export function sanitized_dirty_entry(entry: {
         && previous_moves.every((move) => move !== undefined)
         && (entry.movedFrom.content === undefined || entry.movedFrom.content === null
             || sanitized_move_content(entry.movedFrom.content) !== undefined)
+        && (entry.movedFrom.format === undefined
+            || sanitized_moved_cell_format(entry.movedFrom.format) !== undefined)
         ? {
             row: entry.movedFrom.row as number,
             col: entry.movedFrom.col as number,
@@ -2993,6 +3062,9 @@ export function sanitized_dirty_entry(entry: {
                 content: entry.movedFrom.content === null
                     ? null
                     : sanitized_move_content(entry.movedFrom.content)!,
+            }),
+            ...(entry.movedFrom.format === undefined ? {} : {
+                format: sanitized_moved_cell_format(entry.movedFrom.format)!,
             }),
         }
         : undefined;
@@ -3018,6 +3090,7 @@ export function sanitized_dirty_entry(entry: {
                 && is_xlsx_formula_text(entry.base) ? true : undefined,
             baseKind: is_stored_cell_kind(entry.baseKind) ? entry.baseKind : undefined,
             fileKindUnknown: entry.fileKindUnknown === true ? true : undefined,
+            valueKind: entry.valueKind === 't' ? 't' : undefined,
             writeValue: entry.writeValue === true ? true : undefined,
             retainValue: entry.retainValue === true ? true : undefined,
             formattingKnown: entry.formattingKnown === true ? true : undefined,
@@ -3107,6 +3180,7 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
     )) return false;
     if (value.baseKind !== undefined && !is_stored_cell_kind(value.baseKind)) return false;
     if (value.fileKindUnknown !== undefined && value.fileKindUnknown !== true) return false;
+    if (value.valueKind !== undefined && value.valueKind !== 't') return false;
     if (value.formattingKnown !== undefined && value.formattingKnown !== true) return false;
     if (value.movedFrom !== undefined && !is_valid_move_provenance(value.movedFrom)) return false;
     if (value.valueEditOrder !== undefined && !is_valid_value_edit_order(value.valueEditOrder)) {
@@ -3201,6 +3275,7 @@ export function dirty_entries_equal(
         && left.baseFormula === right.baseFormula
         && left.baseKind === right.baseKind
         && left.fileKindUnknown === right.fileKindUnknown
+        && left.valueKind === right.valueKind
         && optional_runs_equal(left.baseRuns, right.baseRuns)
         && optional_links_equal(left.link, right.link)
         && optional_links_equal(left.baseLink, right.baseLink)
@@ -3838,6 +3913,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'baseFormula',
     'baseKind',
     'fileKindUnknown',
+    'valueKind',
     'link',
     'baseLink',
     'observedBase',

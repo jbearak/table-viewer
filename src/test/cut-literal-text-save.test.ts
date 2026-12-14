@@ -18,6 +18,7 @@ import { build_source_from_buffer } from '../data-source/from-buffer';
 import { create_edit_session_store, type EditSessionStore } from '../webview/edit-session-store';
 import { create_pending_row_store, type PendingRowStore } from '../webview/pending-row-store';
 import { collect_save_payload } from '../webview/csv-save-model';
+import { copied_cell_text } from '../webview/grid-copy-model';
 import { parse_xlsx } from '../parse-xlsx';
 import { csv_table_profile, simulate_process_restart_for_tests } from '../viewer-controller';
 import { build_fixture_xlsx, cell, row } from './helpers/xlsx-structure-fixture';
@@ -132,7 +133,8 @@ vi.mock('../webview/use-row-loader', () => {
             get_compare_base: () => undefined,
             get_page_size: () => 100,
             resident_row_ranges: () => [{ start: 0, end: grid_mock.rows.length }],
-            sample_loaded_rows: () => [],
+            sample_loaded_rows: (max: number) => grid_mock.rows.slice(0, max)
+                .map((cells, row) => ({ cells, source_row: row })),
             present_saved_cells: vi.fn(),
             restore_saved_cells: () => false,
             saved_cells_active: () => false,
@@ -186,6 +188,7 @@ async function render_grid(
     rows: RowWindow['rows'],
     column_count: number,
     stores: { edit_session: EditSessionStore; pending_row_store?: PendingRowStore },
+    show_formatting = false,
 ) {
     grid_mock.rows = rows.map((cells) => [...cells]);
     vi.resetModules();
@@ -211,7 +214,7 @@ async function render_grid(
         sheet_index: 0,
         generation: 1,
         source_generation: 1,
-        show_formatting: false,
+        show_formatting,
         edit_activation_id: 1,
         column_projection: {
             visible_to_source: columns,
@@ -503,4 +506,289 @@ it('keeps a blank-to-blank move in the saved rectangle of rules', async () => {
     expect(xml).toContain('<conditionalFormatting sqref="B7:D9">');
     expect(xml).toContain('<formula>B7="red"</formula>');
     expect(xml).toContain('<dataValidation sqref="B7:D9"');
+});
+
+// openpyxl wrote each case's source in column B and gave column C (blank)
+// the destination's number format: see fixtures/move-stored-type/generate.py.
+// Rows 15-17 have no B cell; a one-cell link supplies the label.
+const MOVED_TYPES = 'src/test/fixtures/move-stored-type/moved-types.xlsx';
+const MOVED_ISO = 'src/test/fixtures/move-stored-type/moved-iso.xlsx';
+
+/** The `t` (`n` when absent), `s` and `<v>` of a saved cell, or null where it has no `<c>`. */
+function stored(bytes: Uint8Array, ref: string): { t: string | null; s: string | null; v: string | null } | null {
+    const xml = cell_xml(bytes, ref);
+    if (xml === undefined) return null;
+    const open = /^<c\b[^>]*>/.exec(xml)![0];
+    return {
+        t: / t="([^"]*)"/.exec(open)?.[1] ?? 'n',
+        s: / s="([^"]*)"/.exec(open)?.[1] ?? null,
+        v: /<v>([^<]*)<\/v>/.exec(xml)?.[1] ?? null,
+    };
+}
+
+/** Open `path`, show its first `rows` rows, and hand back the viewer and store. */
+async function open_moves(path: string, rows: number, show_formatting = false) {
+    const bytes = new Uint8Array(readFileSync(path));
+    const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+    const source = await build_source_from_buffer(bytes, 'moves.xlsx');
+    const loaded = source.read_rows(0, 0, rows).rows;
+    const store = create_edit_session_store({ session_id: SESSION });
+    await render_grid(loaded, 3, { edit_session: store }, show_formatting);
+    return { bytes, viewer, store, loaded };
+}
+
+async function save_store(viewer: Awaited<ReturnType<typeof open_xlsx>>, store: EditSessionStore) {
+    const payload = collect_save_payload(store.snapshot());
+    if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+    expect(await viewer.save([{ sheetIndex: 0, cells: payload.dirtyEdits as never }]))
+        .toMatchObject({ success: true });
+}
+
+/** The text Copy puts on the clipboard for a loaded cell. */
+function copy_text(loaded: RowWindow['rows'], row: number, col: number, show_formatting = false): string {
+    return copied_cell_text(loaded[row][col] as never, show_formatting);
+}
+
+describe('typing over a cell styled by its font', () => {
+    // The editor commit as the data editor reports it, Saved through the host.
+    it('saves a typed number as the number, in the cell\'s own bold', async () => {
+        const { bytes, viewer, store } = await open_moves(MOVED_TYPES, 19);
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{ location: [1, 17], value: { kind: 'text', data: '5' } }], 'edit');
+        });
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'B18')).toEqual({ t: 'n', s: stored(bytes, 'B18')!.s, v: '5' });
+    });
+});
+
+describe('a cut keeps the stored type and value of what it moves, and its formatting', () => {
+    // [row, case]: a number, boolean or date moves as the file stores it,
+    // whatever the clipboard text reads as, and takes its own style along, as
+    // Excel's Cut does: the destination's style is replaced and the source's
+    // goes back to the default.
+    it.each([
+        [1, 'a percentage'],
+        [2, 'sixteen digits'],
+        [3, 'a decimal past fifteen digits'],
+        [4, 'TRUE'],
+        [5, 'FALSE'],
+        [6, 'a date into a General cell'],
+        [7, 'serial 60, Excel\'s 1900-02-29'],
+        [8, 'a date with sub-millisecond time'],
+        [9, 'a number into a text-format cell'],
+        // Already kept as the number before: the clipboard text reads as it.
+        [14, 'a plain number'],
+        [18, 'a bold, filled, bordered number into an italic cell'],
+    ].flatMap(([row, name]) => [[row, name, false], [row, name, true]] as [number, string, boolean][]))(
+        'row %i: %s, Formatting on: %s', async (row, _case, show_formatting) => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, show_formatting);
+        // With Formatting on the clipboard holds what the cell shows: 33.33%, 2024-03-15.
+        await cut_cell([1, row - 1], [2, row - 1], copy_text(loaded, row - 1, 1, show_formatting));
+        await save_store(viewer, store);
+        const before = stored(bytes, `B${row}`)!;
+        expect(stored(viewer.file.bytes, `C${row}`)).toEqual(before);
+        expect(stored(viewer.file.bytes, `B${row}`)).toMatchObject({ s: null, v: null });
+    });
+
+    it('moves a formula with its formatting', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+        await cut_cell([1, 18], [2, 18], loaded[18][1]!.formula!);
+        await save_store(viewer, store);
+        expect(cell_xml(viewer.file.bytes, 'C19')).toContain('<f>B14*2</f>');
+        expect(stored(viewer.file.bytes, 'C19')?.s).toBe(stored(bytes, 'B19')!.s);
+        expect(stored(viewer.file.bytes, 'B19')?.s ?? null).toBeNull();
+    });
+
+    it('moves a stored ISO date as the date it is', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_ISO, 1);
+        await cut_cell([1, 0], [2, 0], copy_text(loaded, 0, 1));
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C1')).toEqual(stored(bytes, 'B1'));
+    });
+
+    it('moves only the formatting of a styled cell with no value', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+        expect(copy_text(loaded, 12, 1)).toBe('');
+        await cut_cell([1, 12], [2, 12], '');
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C13')).toEqual({ ...stored(bytes, 'B13')!, v: null });
+        expect(stored(viewer.file.bytes, 'B13')?.s ?? null).toBeNull();
+    });
+
+    // A cut that an earlier cut filled moves the formatting it brought.
+    it('moves the formatting a chain of cuts brought', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+        await cut_cell([1, 0], [2, 0], copy_text(loaded, 0, 1));
+        await cut_cell([2, 0], [2, 13], copy_text(loaded, 0, 1));
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C14')).toEqual(stored(bytes, 'B1'));
+        expect(stored(viewer.file.bytes, 'C1')?.s ?? null).toBeNull();
+        expect(stored(viewer.file.bytes, 'B1')?.s ?? null).toBeNull();
+    });
+
+    // The first cut left B18 with the default formatting; what is typed there
+    // after has it, and a second cut moves that, not B18's original bold.
+    it('moves the default a cut left, once the source is written again and cut again', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+        await cut_cell([1, 17], [2, 17], copy_text(loaded, 17, 1));
+        await act(async () => {
+            grid_mock.props!.onCellsEdited!([{ location: [1, 17], value: { kind: 'text', data: '5' } }], 'edit');
+        });
+        await cut_cell([1, 17], [2, 13], '5');
+        expect(store.snapshot().get('13:2')?.movedFrom?.format).toEqual({});
+        const font = (cell: unknown) => (cell as { themeOverride?: { baseFontStyle?: string } }).themeOverride?.baseFontStyle ?? '';
+        expect(font(grid_mock.props!.getCellContent!([2, 13]))).not.toContain('600');
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'C14')?.s ?? null).toBeNull();
+        expect(cell_xml(viewer.file.bytes, 'C14')).toContain('>5<');
+        expect(stored(viewer.file.bytes, 'C18')).toEqual(stored(bytes, 'B18'));
+        expect(stored(viewer.file.bytes, 'B18')?.s ?? null).toBeNull();
+    });
+
+    it('fits a column to a cut value in the font the cut moved with it', async () => {
+        // A canvas whose bold glyphs are far wider than its plain ones.
+        const context = {
+            font: '',
+            measureText(text: string) { return { width: text.length * (/\b600\b/.test(this.font) ? 30 : 7) }; },
+        };
+        const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+            .mockReturnValue(context as unknown as CanvasRenderingContext2D);
+        try {
+            const bytes = new Uint8Array(readFileSync(MOVED_TYPES));
+            const source = await build_source_from_buffer(bytes, 'moves.xlsx');
+            const loaded = source.read_rows(0, 0, 19).rows;
+            const store = create_edit_session_store({ session_id: SESSION });
+            const auto_fit_ref: { current: (() => Record<number, number> | null) | null } = { current: null };
+            await render_grid(loaded, 3, { edit_session: store, auto_fit_ref } as never, true);
+            // B18 is bold; C18, where it lands, is italic and not bold.
+            await cut_cell([1, 17], [2, 17], copy_text(loaded, 17, 1, true));
+            expect(painted(2, 17)).toBe('7.3');
+            expect(auto_fit_ref.current!()![2]).toBe('7.3'.length * 30 + 16);
+        } finally {
+            canvas.mockRestore();
+        }
+    });
+
+    it('shows a cut value in the formatting Save gives it', async () => {
+        const { store, loaded } = await open_moves(MOVED_TYPES, 19, true);
+        // The date's own format, not C6's General; C18's 0.000 and italic give way to 0.0 and bold.
+        await cut_cell([1, 5], [2, 5], copy_text(loaded, 5, 1, true));
+        expect(painted(2, 5)).toBe('2024-03-15');
+        await cut_cell([1, 17], [2, 17], copy_text(loaded, 17, 1, true));
+        expect(painted(2, 17)).toBe('7.3');
+        const font = (col: number, row: number) => {
+            const cell = grid_mock.props!.getCellContent!([col, row]) as { themeOverride?: { baseFontStyle?: string } };
+            return cell.themeOverride?.baseFontStyle ?? '';
+        };
+        expect(font(2, 17)).toContain('600');
+        expect(font(2, 17)).not.toContain('italic');
+        expect(store.snapshot().get('17:2')?.movedFrom?.format)
+            .toEqual({ numberFormat: { code: '0.0' }, bold: true });
+    });
+
+    // A draft cut from before cuts moved formatting keeps its source's style
+    // when a newer cut lands on its destination: only the newer cut moves any.
+    it('leaves an older draft cut\'s source style alone when a new cut lands on its destination', async () => {
+        const { bytes, viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
+        await cut_cell([1, 0], [2, 0], copy_text(loaded, 0, 1, true));
+        const previous = store.get('0:2')!;
+        const { format: _format, ...legacy_move } = previous.movedFrom!;
+        await act(async () => {
+            store.install({ session_id: SESSION }, {
+                ...Object.fromEntries(store.snapshot()),
+                '0:2': { ...previous, movedFrom: legacy_move },
+            });
+        });
+        expect(store.get('0:2')?.movedFrom?.format).toBeUndefined();
+        await cut_cell([1, 17], [2, 0], copy_text(loaded, 17, 1, true));
+        expect(store.get('0:2')?.movedFrom?.previous?.[0]?.format).toBeUndefined();
+        await save_store(viewer, store);
+        expect(stored(viewer.file.bytes, 'B1')).toMatchObject({ s: stored(bytes, 'B1')?.s, v: null });
+        // The new cut still moves its own source's style and clears it.
+        expect(stored(viewer.file.bytes, 'C1')).toEqual(stored(bytes, 'B18'));
+        expect(stored(viewer.file.bytes, 'B18')?.s ?? null).toBeNull();
+    });
+
+    // A link with no cell of its own shows its display text, which a cut
+    // moves as that text with the link, not as the number it reads as.
+    it.each([[15, 'B15', '1e3'], [16, 'B16:B16', '1e3'], [17, 'B17', '123']])(
+        'row %i: the label of a one-cell link %s',
+        async (row, _ref, label) => {
+            const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 19);
+            expect(copy_text(loaded, row - 1, 1)).toBe(label);
+            await cut_cell([1, row - 1], [2, row - 1], label);
+            await save_store(viewer, store);
+            const saved = stored(viewer.file.bytes, `C${row}`);
+            expect(saved?.t).toBe('inlineStr');
+            await expect_saved_text(viewer.file.bytes, `C${row}`, row - 1, 2, label);
+            const reopened = (await parse_xlsx(viewer.file.bytes)).data.sheets[0].rows[row - 1];
+            expect(reopened[2]?.hyperlink).toMatchObject({ location: 'Data!A1' });
+            expect(reopened[1]?.hyperlink).toBeUndefined();
+        },
+    );
+});
+
+/** Paste `text` into a cell as the data editor reports a paste: from this app's copy when `literal` is given. */
+async function paste_cell(to: [number, number], text: string, literal?: true | 'string', source: 'paste' | 'edit' = 'paste') {
+    const destination = clipboard_data(...to);
+    await act(async () => {
+        expect(grid_mock.props!.onCellsEdited!([{
+            location: destination.gridLocation,
+            value: { kind: 'text', data: text },
+            ...(literal === undefined ? {} : { copiedFrom: { literal } }),
+            targetRowIdentity: destination.rowIdentity,
+            targetSourceColumn: destination.location[0],
+        }], source)).not.toBe('refused');
+    });
+}
+
+/** What the grid paints for a cell: its display text. */
+function painted(col: number, display_row: number): string | undefined {
+    return (grid_mock.props!.getCellContent!([col, display_row]) as { displayData?: string }).displayData;
+}
+
+describe('a cut string stays the string it was, before Save too', () => {
+    it('shows a cut string as its text before Save, Formatting on', async () => {
+        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
+        await cut_cell([1, 9], [2, 9], copy_text(loaded, 9, 1));
+        expect(painted(2, 9)).toBe('1e3');
+        await cut_cell([1, 10], [2, 10], copy_text(loaded, 10, 1));
+        expect(painted(2, 10)).toBe(' 123 ');
+        await cut_cell([1, 11], [2, 11], copy_text(loaded, 11, 1));
+        expect(painted(2, 11)).toBe('2024-03-15');
+        await save_store(viewer, store);
+        for (const [ref, row, text] of [['C10', 9, '1e3'], ['C11', 10, ' 123 '], ['C12', 11, '2024-03-15']] as const) {
+            await expect_saved_text(viewer.file.bytes, ref, row, 2, text);
+        }
+    });
+
+    it('shows a cut string as text when it lands on a cell showing the same text', async () => {
+        const bytes = build_fixture_xlsx({
+            sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>1e3</t></is></c>'
+                + '<c r="B1" t="inlineStr"><is><t>1e3</t></is></c></row></sheetData>' }],
+        });
+        const viewer = await open_xlsx(bytes, { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        const source = await build_source_from_buffer(bytes, 'cut-same-text.xlsx');
+        const store = create_edit_session_store({ session_id: SESSION });
+        await render_grid(source.read_rows(0, 0, 1).rows, 2, { edit_session: store }, true);
+        await cut_cell([0, 0], [1, 0], '1e3');
+        expect(store.get('0:1')?.valueKind).toBe('t');
+        expect(painted(1, 0)).toBe('1e3');
+        await save_store(viewer, store);
+        await expect_saved_text(viewer.file.bytes, 'B1', 0, 1, '1e3');
+    });
+
+    it('reads typed or outside text as typed input, as before', async () => {
+        const { viewer, store, loaded } = await open_moves(MOVED_TYPES, 19, true);
+        // A cut string retyped by hand, and text from another program.
+        await cut_cell([1, 9], [2, 9], copy_text(loaded, 9, 1));
+        await paste_cell([2, 9], '1e3', undefined, 'edit');
+        expect(store.snapshot().get('9:2')?.valueKind).toBeUndefined();
+        expect(painted(2, 9)).toBe('1000');
+        await paste_cell([2, 10], '1e3');
+        await save_store(viewer, store);
+        // The number 1000, spelled as typed.
+        expect(stored(viewer.file.bytes, 'C10')).toMatchObject({ t: 'n', v: '1e3' });
+        expect(stored(viewer.file.bytes, 'C11')).toMatchObject({ t: 'n', v: '1e3' });
+    });
 });

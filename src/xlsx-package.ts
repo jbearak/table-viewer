@@ -74,6 +74,7 @@ import {
     iter_elements,
     iter_elements_markup,
 } from './ooxml-xml';
+import { shallow_tree } from './ooxml-element-tree';
 import { font_to_style, parse_xlsx_string_item } from './xlsx-rich-text';
 import { xlsx_runs_require_inline_string } from './xlsx-cell-value';
 import type { CellTextStyle } from './cell-content';
@@ -96,6 +97,7 @@ import {
 import {
     remove_hyperlink_relationships,
     replay_worksheet_links,
+    shown_link_labels,
     type XlsxHyperlinkEdit,
 } from './xlsx-hyperlink-write';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
@@ -1990,6 +1992,143 @@ export interface XlsxWorkbookWriteOptions {
 }
 
 /**
+ * The style index each cell takes from the cuts in `edits` that move their
+ * origin's formatting, keyed `row:col`: the style of the saved cell its value
+ * came from, following a cut of a cell an earlier cut filled back to that
+ * cell, or 0 where a later cut took the formatting away.
+ */
+/**
+ * The style an empty cell with no `<c>` shows, keyed `row:col`: its row's,
+ * where the row carries a custom format, else its column's, else the default.
+ */
+function default_cell_styles(
+    xml: Uint8Array,
+    cells: readonly { readonly row: number; readonly col: number }[],
+): Map<string, number> {
+    const wanted_rows = new Set(cells.map(({ row }) => row + 1));
+    const cols: { min: number; max: number; style: number }[] = [];
+    const row_styles = new Map<number, number>();
+    const index = (text: string | null | undefined): number | undefined =>
+        text !== null && text !== undefined && /^\s*\d{1,9}\s*$/.test(text) ? Number(text) : undefined;
+    let row_number = 0;
+    shallow_tree(xml, 3, {
+        keep: (local, namespace, depth, parent, tag) => {
+            if (!SPREADSHEETML_MAIN_NAMESPACES.has(namespace)) return false;
+            if (depth === 1) return local === 'worksheet';
+            if (depth === 2) return local === 'cols' || local === 'sheetData';
+            if (parent?.local === 'cols' && local === 'col') {
+                const text = tag();
+                const min = index(get_xml_attr(text, 'min'));
+                const max = index(get_xml_attr(text, 'max'));
+                const style = index(get_xml_attr(text, 'style'));
+                if (min !== undefined && max !== undefined && style !== undefined) cols.push({ min, max, style });
+            } else if (parent?.local === 'sheetData' && local === 'row') {
+                // A row without `r` follows the one before it.
+                const text = tag();
+                row_number = index(get_xml_attr(text, 'r')) ?? row_number + 1;
+                if (wanted_rows.has(row_number) && /^(1|true)$/.test(get_xml_attr(text, 'customFormat') ?? '')) {
+                    row_styles.set(row_number, index(get_xml_attr(text, 's')) ?? 0);
+                }
+            }
+            return false;
+        },
+    });
+    const styles = new Map<string, number>();
+    for (const { row, col } of cells) {
+        const style = row_styles.get(row + 1)
+            ?? cols.find(({ min, max }) => min <= col + 1 && col + 1 <= max)?.style;
+        if (style !== undefined) styles.set(`${row}:${col}`, style);
+    }
+    return styles;
+}
+
+function moved_cell_styles(
+    content: Uint8Array,
+    edits: readonly XlsxCellEdit[],
+): { styles: Map<string, number>; emptied: { row: number; col: number }[] } {
+    type Step = { readonly row: number; readonly col: number; readonly order: number };
+    const by_cell = new Map(edits.map((edit) => [`${edit.row}:${edit.col}`, edit]));
+    // The cuts that filled a cell, newest last: each takes its source's formatting.
+    // Each cut says for itself whether it moved formatting: a draft cut from
+    // before cuts did keeps its source's style.
+    const steps_into = (edit: XlsxCellEdit | undefined): Step[] => {
+        const moved = edit?.movedFrom;
+        if (moved === undefined) return [];
+        return [
+            ...(moved.previous ?? []).filter((step) => step.format === true)
+                .map((step) => ({ row: step.sourceRow, col: step.sourceCol, order: step.order })),
+            ...(moved.format === true ? [{ row: moved.row, col: moved.col, order: moved.order ?? 0 }] : []),
+        ];
+    };
+    // The cuts that took each cell's formatting away, and the latest of them.
+    const left = new Map<string, number>();
+    const taken = new Map<string, number[]>();
+    for (const edit of edits) {
+        for (const step of steps_into(edit)) {
+            const key = `${step.row}:${step.col}`;
+            left.set(key, Math.max(left.get(key) ?? -1, step.order));
+            const orders = taken.get(key);
+            if (orders === undefined) taken.set(key, [step.order]);
+            else orders.push(step.order);
+        }
+    }
+    // Where a cut at `order` from a cell got its formatting: whichever came
+    // last before it of an earlier cut that filled the cell (followed back,
+    // orders falling with every hop) and one that took the cell's formatting
+    // away, which left the default (`null`); else the cell's own.
+    const origin = (from: Step): Step | null => {
+        let at = from;
+        for (;;) {
+            const key = `${at.row}:${at.col}`;
+            let earlier: Step | undefined;
+            for (const step of steps_into(by_cell.get(key))) {
+                if (step.order < at.order && (earlier === undefined || step.order >= earlier.order)) earlier = step;
+            }
+            let removed = -1;
+            for (const order of taken.get(key) ?? []) if (order < at.order && order > removed) removed = order;
+            if (removed > (earlier?.order ?? -1)) return null;
+            if (earlier === undefined) return at;
+            at = earlier;
+        }
+    };
+    const destinations = new Map<string, Step | null>();
+    for (const edit of edits) {
+        const moved = edit.movedFrom;
+        if (moved?.format !== true) continue;
+        destinations.set(`${edit.row}:${edit.col}`, origin({ row: moved.row, col: moved.col, order: moved.order ?? 0 }));
+    }
+    const origins = [...destinations.values()].filter((from): from is Step => from !== null);
+    const stored = worksheet_cell_value_sources(worksheet_scan_input(content), origins);
+    // With no `<c>` of its own, an origin shows its row's or column's style.
+    const missing = origins.filter((from) => !stored.has(`${from.row}:${from.col}`));
+    const defaults = missing.length === 0 ? undefined : default_cell_styles(content, missing);
+    const styles = new Map<string, number>();
+    for (const edit of edits) {
+        const key = `${edit.row}:${edit.col}`;
+        const from = destinations.get(key);
+        const filled = from === undefined ? -1 : edit.movedFrom!.order ?? 0;
+        if ((left.get(key) ?? -1) > filled || from === null) styles.set(key, 0);
+        else if (from !== undefined) {
+            const origin = `${from.row}:${from.col}`;
+            const source = stored.get(origin);
+            styles.set(key, source !== undefined ? source.style ?? 0 : defaults?.get(origin) ?? 0);
+        }
+    }
+    // A cut source with no `<c>` and no edit of its own (nothing filled it
+    // since) still shows its row's or column's style: it needs a cell of its
+    // own in the default style, as Excel's Cut leaves it.
+    const bare = [...left.keys()].filter((key) => !by_cell.has(key)).map((key) => {
+        const [row, col] = key.split(':').map(Number) as [number, number];
+        return { row, col };
+    });
+    const stored_bare = bare.length === 0 ? new Map() : worksheet_cell_value_sources(worksheet_scan_input(content), bare);
+    const unstored = bare.filter(({ row, col }) => !stored_bare.has(`${row}:${col}`));
+    const shown = unstored.length === 0 ? new Map<string, number>() : default_cell_styles(content, unstored);
+    const emptied = unstored.filter(({ row, col }) => (shown.get(`${row}:${col}`) ?? 0) !== 0);
+    return { styles, emptied };
+}
+
+/**
  * Rewrite several worksheets inside one .xlsx package and serialize it once.
  *
  * Every worksheet replacement is computed before the package is mutated. A bad
@@ -2006,9 +2145,13 @@ export function write_xlsx_workbook_cell_edits(
             || (link_edits?.length ?? 0) > 0
             || (row_changes?.removeRows.length ?? 0) > 0
             || (row_changes?.appendRows.length ?? 0) > 0,
-    ).map((worksheet) => worksheet.edits.some((edit) => edit.carried !== undefined)
-        // Carried content is read from the file below, never taken from a caller.
-        ? { ...worksheet, edits: worksheet.edits.map(({ carried: _carried, ...edit }) => edit) }
+    ).map((worksheet) => worksheet.edits.some((edit) => edit.carried !== undefined || edit.moved_style !== undefined)
+        // Carried content and moved styles are read from the file below, never
+        // taken from a caller.
+        ? {
+            ...worksheet,
+            edits: worksheet.edits.map(({ carried: _carried, moved_style: _moved_style, ...edit }) => edit),
+        }
         : worksheet);
     const structure = options?.structure;
     if (active.length === 0 && structure === undefined) return raw;
@@ -2215,6 +2358,10 @@ export function write_xlsx_workbook_cell_edits(
         }
         const content_sources = new Set<string>();
         const blank_sources = new Set<string>();
+        // Each stored cell a cut carries, across the Save, and the bytes of
+        // every carry after a cell's first: a real cut moves each cell once.
+        const carried_origins = new Set<string>();
+        let repeated_carry_bytes = 0;
 
         for (const move of moves) {
             const sheet_moves = moves_by_sheet.get(move.sheetIndex) ?? [];
@@ -2281,13 +2428,21 @@ export function write_xlsx_workbook_cell_edits(
             }
             // A cut carries the stored value, which a rewrite from the grid's
             // text would lose: a string's runs and phonetic reading, a picture
-            // placed in the cell (`vm`), cell metadata (`cm`). Only while the
-            // moved text is still what that cell shows: an edit made after the
-            // cut (`content: null`), or a source changed since, is written as
-            // its text.
+            // placed in the cell (`vm`), cell metadata (`cm`), and the type and
+            // exact value of a number, date or boolean, which the clipboard
+            // text would be read back as typed input (1/3 as the text
+            // "0.3333333333333333", serial 60 as the 59 its date reads as).
+            // Only while the moved text is still what that cell shows: an edit
+            // made after the cut (`content: null`), or a source changed since,
+            // is written as its text.
             const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
             const carried_by_cell = new Map<string, XlsxCarriedCellContent>();
             const carried: Array<{ edit: XlsxCellEdit; source: WorksheetCellValueSource }> = [];
+            // Moves of a cell with no `<c>`, whose one-cell link's display is
+            // the text the grid showed: written as that text, as Excel holds
+            // it, not as the number `1e3` reads as.
+            const labelled = new Set<string>();
+            let labels: Map<string, string | null> | undefined;
             const legacy_formatted = (worksheet?.edits ?? []).filter((edit) =>
                 edit.movedFrom !== undefined && edit.movedFrom.content === undefined && edit.runs !== undefined);
             const destinations = legacy_formatted.length === 0
@@ -2310,21 +2465,32 @@ export function write_xlsx_workbook_cell_edits(
                     )) continue;
                 }
                 const source = stored.get(`${from.row}:${from.col}`);
-                if (source === undefined) continue;
+                if (source === undefined) {
+                    if (edit.movedFrom?.content == null || edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
+                    const part = parts[sheet_index];
+                    labels ??= shown_link_labels(
+                        worksheet_scan_input(content),
+                        part === undefined ? null : read_rels_text(`/${rels_path_for_part(part.path)}`),
+                    );
+                    const label = labels.get(`${from.row}:${from.col}`);
+                    if (label != null && lines(label) === lines(edit.value)) labelled.add(`${edit.row}:${edit.col}`);
+                    continue;
+                }
                 // A formula moves through the formula path: its text is
                 // retargeted and Excel recalculates its result, picture included.
                 if (source.formula) continue;
                 const metadata = source.vm !== null || source.cm !== null || source.ph !== null;
-                // Numbers, dates and booleans keep the writer's own reading:
-                // the destination's style decides how they show. A Header Row
-                // name is written as the name the rename checks used.
-                if (!metadata && source.type !== 's' && source.type !== 'inlineStr') continue;
-                // The grid planned a formula's calculation before Save.
+                const string = source.type === 's' || source.type === 'inlineStr';
+                // A number, date or boolean with no value (a styled blank
+                // cell) moves nothing. The destination's style decides how
+                // what does move shows.
+                if (!metadata && !string && (source.value_text ?? '').trim() === '') continue;
+                // A Header Row name is written as the name the rename checks
+                // used. The grid planned a formula's calculation before Save.
                 if (edit.force_text === true || is_xlsx_formula_edit(edit)) continue;
                 const text = shown(source);
                 if (text === null) continue;
-                const string = source.type === 's' || source.type === 'inlineStr';
-                // A number, date or error with metadata reads in the grid as its
+                // A number, date, boolean or error reads in the grid as its
                 // format shows it, not as the stored `<v>`: with the cut's own
                 // record, the record is enough. A move recorded before the
                 // record existed must still match, as a number when it is one.
@@ -2337,6 +2503,20 @@ export function write_xlsx_workbook_cell_edits(
                         && Number(text) === Number(edit.value.trim()))
                     || (source.type === 'b' && (text.trim() === '1' ? typed === 'true' : typed === 'false'));
                 if (!matches) continue;
+                // A move message that names one stored cell as the value of
+                // many cuts would write that cell's whole `<c>` once for each.
+                const origin = `${sheet_index}:${from.row}:${from.col}`;
+                if (carried_origins.has(origin)) {
+                    repeated_carry_bytes += Buffer.byteLength(source.attributes, 'utf8')
+                        + Buffer.byteLength(source.inner, 'utf8');
+                    if (repeated_carry_bytes > MAX_REPEATED_CARRY_BYTES) {
+                        throw new Error(
+                            'This Save moves more cell content than Table Viewer can write at once: '
+                            + 'several moved cells name the same original cell. Nothing was saved.',
+                        );
+                    }
+                }
+                carried_origins.add(origin);
                 carried.push({ edit, source });
             }
             // Written with the source cell's own name. Bindings it or its
@@ -2361,13 +2541,16 @@ export function write_xlsx_workbook_cell_edits(
                     inner: source.inner,
                 });
             }
-            if (carried_by_cell.size > 0) {
+            if (carried_by_cell.size > 0 || labelled.size > 0) {
                 active = active.map((entry) => entry.sheetIndex !== sheet_index ? entry : {
                     ...entry,
                     edits: entry.edits.map((edit) => {
-                        const carried = carried_by_cell.get(`${edit.row}:${edit.col}`);
-                        // Carried content is the stored value: never a formula, date or number.
-                        return carried === undefined ? edit : { ...edit, carried, force_text: true, runs: undefined };
+                        const key = `${edit.row}:${edit.col}`;
+                        const carried = carried_by_cell.get(key);
+                        // Carried content is the stored value, written as it
+                        // is: never read as a formula, or as typed input.
+                        if (carried !== undefined) return { ...edit, carried, force_text: true, runs: undefined };
+                        return labelled.has(key) ? { ...edit, force_text: true, runs: undefined } : edit;
                     }),
                 });
             }
@@ -2406,6 +2589,27 @@ export function write_xlsx_workbook_cell_edits(
         if (blank_clears.size) active = active.map(sheet => {
             const clears = blank_clears.get(sheet.sheetIndex);
             return clears ? { ...sheet, edits: [...sheet.edits, ...clears] } : sheet;
+        });
+        // Excel's Cut moves a cell's formatting with its value: the moved cell
+        // takes its origin's style (number format, font, fill, borders) in
+        // place of its own, and the cell it left goes back to the default.
+        active = active.map((sheet) => {
+            if (!moves_by_sheet.has(sheet.sheetIndex)
+                || !sheet.edits.some((edit) => edit.movedFrom?.format === true)) return sheet;
+            const { styles, emptied } = moved_cell_styles(
+                read_worksheet_bytes(sheet.sheetIndex, 'Could not read a worksheet to move a cell\'s style'),
+                sheet.edits,
+            );
+            return styles.size === 0 && emptied.length === 0 ? sheet : {
+                ...sheet,
+                edits: [
+                    ...sheet.edits.map((edit) => {
+                        const style = styles.get(`${edit.row}:${edit.col}`);
+                        return style === undefined ? edit : { ...edit, moved_style: style };
+                    }),
+                    ...emptied.map(({ row, col }) => ({ row, col, value: '', moved_style: 0 })),
+                ],
+            };
         });
         // Excel moves a note with its cell. Structural edits are refused on
         // sheets with notes, so these are the moves' own coordinates.
@@ -3091,6 +3295,14 @@ function excel_table_name(open: string): string {
 }
 
 const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * How much stored cell content one Save may carry into cut destinations
+ * beyond each original cell's first carry. A real cut moves each cell once, so
+ * it never reaches this; only a move message that names one stored cell for
+ * many destinations does.
+ */
+export const MAX_REPEATED_CARRY_BYTES = 16 * 1024 * 1024;
 
 /** The text of a `<si>` or `<is>` item, as the reader shows it. */
 function string_item_text(inner: string): string {

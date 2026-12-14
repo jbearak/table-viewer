@@ -69,10 +69,21 @@ export interface HistoryValue {
     readonly runs?: RichText;
     /**
      * How a save stored this content, when a receipt said so: the `baseKind`
-     * a replayed entry carries. Not part of {@link history_values_equal}:
-     * it qualifies what the file held, not what the user saw or did.
+     * a replayed entry carries. On a pending value, how Save will store it
+     * (`valueKind`). Not part of {@link history_values_equal}: it qualifies
+     * what the file holds, not what the user saw.
      */
     readonly kind?: StoredCellKind;
+}
+
+/**
+ * Whether two pending values say alike how Save stores them. Only text (`t`)
+ * says anything a dirty entry keeps (`valueKind`): any other kind a value
+ * carries (the file's number under a rebased anchor, say) is dropped when the
+ * value lands in the store, so it never tells two values apart.
+ */
+export function value_kinds_equal(left: HistoryValue, right: HistoryValue): boolean {
+    return (left.kind === 't') === (right.kind === 't');
 }
 
 /** `value` qualified by the kind a save stored it as, when known. */
@@ -302,7 +313,7 @@ export function overlay_state_from_dirty_entry(
     entry: HistoryDirtyEntry,
     value_intent: ValueDimensionIntent = 'infer',
 ): PresentCellOverlayState {
-    const value = history_value(entry.value, entry.valueRuns);
+    const value = history_value_with_kind(history_value(entry.value, entry.valueRuns), entry.valueKind);
     const base = history_value_with_kind(
         history_value(entry.base, entry.baseRuns, entry.baseFormula),
         entry.baseKind,
@@ -373,6 +384,7 @@ export function dirty_entry_from_overlay_state(
         state.value.kind === 'present' ? {
             baseFormula: base.formula,
             baseKind: base.kind,
+            valueKind: value.kind === 't' ? 't' : undefined,
             writeValue: state.value.writeValue,
             retainValue: state.value.retainValue,
             formattingKnown: state.value.formattingKnown,
@@ -415,6 +427,7 @@ function value_dimensions_equal(
         && JSON.stringify(left.formulaAnchors ?? null)
             === JSON.stringify(right.formulaAnchors ?? null)
         && history_values_equal(left.value, right.value)
+        && value_kinds_equal(left.value, right.value)
         && history_values_equal(left.base, right.base);
 }
 
@@ -639,6 +652,7 @@ function value_metadata_moved(before: CellOverlayState, after: CellOverlayState)
         || left.writeValue !== right.writeValue
         || left.retainValue !== right.retainValue
         || left.formattingKnown !== right.formattingKnown
+        || !value_kinds_equal(left.value, right.value)
         || !move_provenance_equal(left.movedFrom, right.movedFrom)
         || left.valueEditOrder !== right.valueEditOrder
         || JSON.stringify(left.formulaReferenceBases ?? [])
@@ -1179,6 +1193,9 @@ function copy_overlay(
                     }),
                     ...(value.movedFrom.content === undefined ? {} : {
                         content: value.movedFrom.content === null ? null : { ...value.movedFrom.content },
+                    }),
+                    ...(value.movedFrom.format === undefined ? {} : {
+                        format: structuredClone(value.movedFrom.format),
                     }),
                 },
             }),

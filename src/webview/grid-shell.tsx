@@ -49,6 +49,7 @@ import {
     type CsvSaveOperation,
     type DisplayRowInterval,
     MAX_PERSISTED_ROW_HEIGHTS,
+    type MovedCellFormat,
     type HostMessage,
     type MergeRange,
     type ScrollPosition,
@@ -211,6 +212,7 @@ import { header_tooltip_size, header_tooltip_text } from './header-tooltip';
 import { browserIsOSX } from './glide-data-grid/common/browser-detect.js';
 import { count_lines, editor_cell_text, has_line_break } from './line-breaks';
 import {
+    cut_formatting_removals,
     cut_move_origin,
     use_editing,
     without_move_content,
@@ -472,6 +474,69 @@ const GENERAL_NUMBER_FORMAT: XlsxNumberFormat = Object.freeze({ code: 'General' 
 /** An `.xlsx` cell with no value and no style, for an edit of a cell that has neither. */
 const BLANK_XLSX_CELL: RenderedCell = Object.freeze({ raw: null, formatted: '', bold: false, italic: false });
 
+/**
+ * Source cells a cut moved its formatting away from (`movedFrom.format`),
+ * keyed `row:col`, by the order of the latest such cut.
+ */
+function format_move_source_orders(
+    entries: Iterable<readonly [string, CsvDirtyEntry]>,
+): ReadonlyMap<string, number> {
+    const latest = new Map<string, number>();
+    for (const [, entry] of entries) {
+        const moved = entry.movedFrom;
+        if (moved === undefined) continue;
+        // Each cut says for itself whether it moved formatting.
+        for (const [key, order] of [
+            ...(moved.format === undefined || moved.rowIdentity?.kind === 'pending'
+                ? []
+                : [[`${moved.row}:${moved.col}`, moved.order] as const]),
+            ...(moved.previous ?? []).filter((step) => step.format === true && step.sourceRowIdentity?.kind !== 'pending')
+                .map((step) => [`${step.sourceRow}:${step.sourceCol}`, step.order] as const),
+        ]) {
+            if (order > (latest.get(key) ?? -1)) latest.set(key, order);
+        }
+    }
+    return latest;
+}
+
+const PLAIN_MOVED_FORMAT: MovedCellFormat = Object.freeze({});
+const moved_presentation_cache = new WeakMap<MovedCellFormat, WeakMap<RenderedCell, RenderedCell>>();
+
+/**
+ * A cell as Save will format it after a cut. Excel's Cut moves the origin's
+ * formatting with its value and leaves the source plain, which Save writes
+ * (`moved_cell_styles` in xlsx-package.ts); the grid shows the number format
+ * and font of it. `moved_away` is the order of the latest cut that took this
+ * cell's formatting away, if any.
+ */
+function moved_presentation_cell(
+    cell: RenderedCell | null | undefined,
+    dirty: CsvDirtyEntry | undefined,
+    moved_away: number | undefined,
+): RenderedCell | null | undefined {
+    const moved = dirty?.movedFrom?.format !== undefined && dirty.movedFrom.rowIdentity?.kind !== 'pending'
+        ? dirty.movedFrom
+        : undefined;
+    const format = (moved_away ?? -1) > (moved?.order ?? -1) ? PLAIN_MOVED_FORMAT : moved?.format;
+    if (format === undefined) return cell;
+    const base = cell ?? BLANK_XLSX_CELL;
+    let by_cell = moved_presentation_cache.get(format);
+    if (by_cell === undefined) moved_presentation_cache.set(format, by_cell = new WeakMap());
+    const cached = by_cell.get(base);
+    if (cached !== undefined) return cached;
+    const { numberFormat: _own_format, ...rest } = base;
+    const presented: RenderedCell = {
+        ...rest,
+        ...(format.numberFormat === undefined ? {} : { numberFormat: format.numberFormat }),
+        bold: format.bold === true,
+        italic: format.italic === true,
+        underline: format.underline === true,
+        strikethrough: format.strikethrough === true,
+    };
+    by_cell.set(base, presented);
+    return presented;
+}
+
 function dirty_requires_rich_text(
     dirty: DirtyEntry,
     cell: RenderedCell | null | undefined,
@@ -506,7 +571,8 @@ function cached_dirty_presentation(
         ? format_xlsx_edit_preview(dirty.value, number_format, {
             was_boolean: cell.rawType === 'boolean',
             was_iso_date: cell.xlsxIsoDate,
-            force_text: requires_rich,
+            // A copy or cut of a string shows as the text Save keeps.
+            force_text: requires_rich || dirty.valueKind === 't',
             current_date_serial: cell_date_serial(cell),
         })
         : undefined;
@@ -2640,11 +2706,13 @@ export function GridShell({
         });
         if (refusal !== undefined || worksheet === undefined) return false;
         const patches = new Map<number, Map<number, SavedCellPatch>>();
+        const moved_away = format_move_source_orders(Object.entries(worksheet.dirtyEdits));
         for (const [key, dirty] of Object.entries(worksheet.dirtyEdits)) {
             const [row, column] = key.split(':').map(Number) as [number, number];
             let columns = patches.get(row);
             if (columns === undefined) patches.set(row, columns = new Map());
-            columns.set(column, (original) => {
+            columns.set(column, (loaded) => {
+                const original = moved_presentation_cell(loaded, dirty, moved_away.get(key));
                 // As the dirty overlay showed it with formatting on, which is
                 // how the reload will show it; the raw value is what was typed.
                 const overlay = dirty_value_overlay_fields(
@@ -3963,6 +4031,15 @@ export function GridShell({
                 : formula_display_for(cell.formula, undefined);
         return display?.kind === 'unrenderable' ? display : undefined;
     }, [formula_display_for, formula_workbook]);
+    // Cells a cut took the formatting away from, read by the paint callback
+    // through a ref as conflicts are: a cut also writes an entry at every
+    // source, so the repaint that tints it repaints it plain.
+    const moved_away = useMemo(
+        () => edit_syntax === 'markdown' ? format_move_source_orders(dirty_cells) : new Map<string, number>(),
+        [dirty_cells, edit_syntax],
+    );
+    const moved_away_ref = useRef(moved_away);
+    moved_away_ref.current = moved_away;
     const value_overlay_for_cell = useCallback((
         source_row: number,
         source_column: number,
@@ -3974,6 +4051,8 @@ export function GridShell({
         'dirty_value' | 'dirty_display' | 'dirty_rich' | 'diff_base'
             | 'formula_result_pending' | 'formula_result'
     > | undefined => {
+        // A cut's value shows in the formatting the cut moved with it.
+        if (edit_syntax === 'markdown') cell = moved_presentation_cell(cell, dirty, moved_away_ref.current.get(key));
         const unrenderable = unrenderable_formula_for_cell(cell, dirty);
         const formula_is_affected = unrenderable !== undefined
             || pending_formula_impact_ref.current?.has(source_row, source_column) === true;
@@ -9647,12 +9726,18 @@ export function GridShell({
                 if (!formula && dirty === undefined) continue;
                 const overlay = value_overlay_for_cell(source_row, source_column, key, loaded, dirty);
                 if (overlay === undefined) continue;
+                // A cut's value paints in the number format and font the cut
+                // moved with it, not the cell's own.
+                const presented = edit_syntax === 'markdown'
+                    ? moved_presentation_cell(loaded, dirty, moved_away_ref.current.get(key))
+                    : loaded;
+                const font = presented === loaded ? measurable : measurable_from_rendered(presented ?? null, show_formatting);
                 // What the cell paints: an edit through its number format, or
                 // a recalculated result after the value it replaces.
                 visible_cells[source_column] = {
-                    text: displayed_text(loaded, show_formatting, { editable: false, ...overlay }),
-                    bold: measurable?.bold ?? false,
-                    italic: measurable?.italic ?? false,
+                    text: displayed_text(presented, show_formatting, { editable: false, ...overlay }),
+                    bold: font?.bold ?? false,
+                    italic: font?.italic ?? false,
                     ...(show_formatting && overlay.dirty_rich !== undefined ? { runs: overlay.dirty_rich.runs } : {}),
                 };
             }
@@ -9698,6 +9783,7 @@ export function GridShell({
     }, [
         has_visible_columns,
         show_formatting,
+        edit_syntax,
         font_family,
         font_size_px,
         pending_display_row_by_physical,
@@ -10213,9 +10299,16 @@ export function GridShell({
                     anchor.cell, show_formatting, overlay, font_size_px, diff_colors, git_compare,
                 );
             }
+            // A cut's value shows in the font the cut moved with it.
+            const presented_cell = edit_syntax === 'markdown' && key !== undefined
+                ? moved_presentation_cell(loaded_cell, dirty, moved_away_ref.current.get(key))
+                : loaded_cell;
+            const presented_row = presented_cell === loaded_cell || presented_cell == null || loaded_row === undefined
+                ? loaded_row
+                : Object.assign([...loaded_row], { [source_column]: presented_cell });
             const grid_cell = build_grid_cell(
                 source_column,
-                loaded_row,
+                presented_row,
                 show_formatting,
                 overlay,
                 font_size_px,
@@ -10547,6 +10640,7 @@ export function GridShell({
             // and that value as the grid holds it (see `cut_move_origin`). Only
             // while the source still holds what was cut: if it changed between
             // Cut and Paste, the clipboard's text is what moves.
+            let cut_removals: Map<string, number> | undefined;
             const moved_origin = (
                 identity: RowIdentity | undefined,
                 source: { row: number; col: number } | undefined,
@@ -10580,10 +10674,14 @@ export function GridShell({
                         },
                         get_cell_for_source_ref.current,
                         edit_syntax,
+                        cut_removals ??= cut_formatting_removals(dirty_before),
                     );
                 }
                 const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
-                if (origin?.parsed !== undefined && lines(origin.parsed.text) !== lines(text)) return undefined;
+                // Text that isn't the source's moves as typed, with its formatting.
+                if (origin?.parsed !== undefined && lines(origin.parsed.text) !== lines(text)) {
+                    return origin.format === undefined ? undefined : { content: null, format: origin.format };
+                }
                 return origin;
             };
             const pending_cell_edits: Array<{
@@ -10882,6 +10980,7 @@ export function GridShell({
                                 // No origin: the moved value isn't a stored one (null, not a
                                 // pre-`content` move, which Save would try to recover).
                                 content: origin?.content ?? null,
+                                ...(origin?.format === undefined ? {} : { format: origin.format }),
                             },
                             ...(origin?.parsed === undefined ? {} : { parsed: origin.parsed }),
                         };

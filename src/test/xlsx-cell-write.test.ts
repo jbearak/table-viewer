@@ -2782,6 +2782,123 @@ describe('write_xlsx_cell_edits', () => {
         expect(saved({ row: 1, col: 1, content: null }, '1.50')).not.toContain('vm=');
     });
 
+    it('moves a number, boolean or date as the file stores it, in the destination style', () => {
+        // D2 is the serial 45306 under a date style; C2 is TRUE. E5 has no cell.
+        const sheet = (edits: XlsxCellEdit[]): string => part(
+            write_xlsx_workbook_cell_edits(patched_basic([]), [{ sheetIndex: 0, edits }]),
+            '/xl/worksheets/sheet1.xml',
+        )!.toString('utf8');
+        const moved = (col: number, value: string, content: boolean | null = true): XlsxCellEdit[] => [
+            { row: 1, col, value: '' },
+            { row: 4, col: 4, value, movedFrom: {
+                row: 1, col, ...(content === null ? { content: null } : content ? { content: { row: 1, col } } : {}),
+            } },
+        ];
+        const e5 = (xml: string): string => /<c r="E5"[^>]*?(?:\/>|>.*?<\/c>)/.exec(xml)?.[0] ?? '';
+        // The clipboard's ISO text would read as text in E5's General style.
+        expect(e5(sheet(moved(3, '2024-01-15T00:00:00.000Z')))).toBe('<c r="E5"><v>45306</v></c>');
+        expect(e5(sheet(moved(2, 'true')))).toBe('<c r="E5" t="b"><v>1</v></c>');
+        // Written over after the cut: the text, read as typed input.
+        expect(e5(sheet(moved(3, '2024-01-15T00:00:00.000Z', null)))).not.toContain('45306');
+        // A move from a draft saved before the record existed carries the
+        // number only while its text still reads as it.
+        expect(e5(sheet(moved(1, '30', false)))).toBe('<c r="E5"><v>30</v></c>');
+        expect(e5(sheet(moved(3, '2024-01-15T00:00:00.000Z', false)))).not.toContain('45306');
+        // A styled cell with no value moves nothing.
+        const blank = patched_basic([['/xl/worksheets/sheet1.xml', '<c r="B2"><v>30</v></c>', '<c r="B2" s="1"/>']]);
+        expect(e5(part(write_xlsx_workbook_cell_edits(blank, [{ sheetIndex: 0, edits: moved(1, '') }]),
+            '/xl/worksheets/sheet1.xml')!.toString('utf8'))).not.toContain('<v>');
+    });
+
+    it('moves an empty cell\'s row or column style, as Excel shows it, when it has no <c>', () => {
+        // Column F has style 1; row 3 has style 1 as its custom format. F2 and
+        // G3 have no cell of their own; B2 has one with no style.
+        const styled = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<sheetData>',
+                '<cols><col min="6" max="6" width="9" style="1" customWidth="1"/></cols><sheetData>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3" spans="1:4"', '<row r="3" spans="1:4" s="1" customFormat="1"'],
+        ]);
+        const moved = (row: number, col: number, order: number) => ({ row, col, order, content: { row, col }, format: true as const });
+        const xml = part(write_xlsx_workbook_cell_edits(styled, [{ sheetIndex: 0, edits: [
+            { row: 4, col: 4, value: '', movedFrom: moved(1, 5, 1) },
+            { row: 5, col: 4, value: '', movedFrom: moved(2, 6, 2) },
+            { row: 1, col: 1, value: '' },
+            { row: 6, col: 4, value: '30', movedFrom: moved(1, 1, 3) },
+        ] }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        const open_tag = (ref: string) => new RegExp(`<c r="${ref}"[^>]*>`).exec(xml)?.[0] ?? '';
+        expect(open_tag('E5')).toContain(' s="1"');
+        expect(open_tag('E6')).toContain(' s="1"');
+        // A cell of its own with no style keeps the default style.
+        expect(open_tag('E7')).not.toContain(' s=');
+    });
+
+    it('leaves a cut source with no <c> the default style, over its row\'s or column\'s', () => {
+        // Column F has style 1; row 3 has style 1 as its custom format. F2,
+        // G3 and H2 have no cell of their own; H2's style is the default.
+        const styled = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<sheetData>',
+                '<cols><col min="6" max="6" width="9" style="1" customWidth="1"/></cols><sheetData>'],
+            ['/xl/worksheets/sheet1.xml', '<row r="3" spans="1:4"', '<row r="3" spans="1:4" s="1" customFormat="1"'],
+        ]);
+        const moved = (row: number, col: number, order: number) => ({ row, col, order, content: { row, col }, format: true as const });
+        const xml = part(write_xlsx_workbook_cell_edits(styled, [{ sheetIndex: 0, edits: [
+            { row: 4, col: 4, value: '', movedFrom: moved(1, 5, 1) },
+            { row: 5, col: 4, value: '', movedFrom: moved(2, 6, 2) },
+            { row: 6, col: 4, value: '', movedFrom: moved(1, 7, 3) },
+        ] }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        const open_tag = (ref: string) => new RegExp(`<c r="${ref}"[^>]*>`).exec(xml)?.[0];
+        // Each source shows the default style: a cell of its own, with no s.
+        expect(open_tag('F2')).toBeDefined();
+        expect(open_tag('F2')).not.toContain(' s=');
+        expect(open_tag('G3')).toBeDefined();
+        expect(open_tag('G3')).not.toContain(' s=');
+        // A source that already showed the default needs no cell.
+        expect(open_tag('H2')).toBeUndefined();
+        expect(open_tag('E5')).toContain(' s="1"');
+    });
+
+    it('keeps the style a later cut brought to a cut source with no <c>', () => {
+        const styled = patched_basic([
+            ['/xl/worksheets/sheet1.xml', '<sheetData>',
+                '<cols><col min="6" max="6" width="9" style="1" customWidth="1"/></cols><sheetData>'],
+        ]);
+        const moved = (row: number, col: number, order: number) => ({ row, col, order, content: { row, col }, format: true as const });
+        // F2 → E5, then G2 (default style, no cell) → F2: F2 holds G2's
+        // default through its own edit, written once.
+        const xml = part(write_xlsx_workbook_cell_edits(styled, [{ sheetIndex: 0, edits: [
+            { row: 4, col: 4, value: '', movedFrom: moved(1, 5, 1) },
+            { row: 1, col: 5, value: '', movedFrom: moved(1, 6, 2) },
+        ] }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+        const open_tag = (ref: string) => new RegExp(`<c r="${ref}"[^>]*>`).exec(xml)?.[0];
+        expect(open_tag('E5')).toContain(' s="1"');
+        expect(open_tag('F2')).not.toContain(' s=');
+        expect(xml.match(/<c r="F2"/g)).toHaveLength(1);
+    });
+
+    it('moves a link label as the text it shows', () => {
+        // F2 has no cell: the first one-cell link the reader accepts there
+        // gives its text. `B4:B4`-style refs count; a later link does not.
+        const linked = patched_basic([['/xl/worksheets/sheet1.xml', '<pageMargins',
+            '<hyperlinks><hyperlink ref="F2:F2" location="People!A1" display="1e3"/>'
+            + '<hyperlink ref="F2" location="People!A1" display="2e3"/>'
+            + '<hyperlink ref="G2" location="People!A1"/></hyperlinks><pageMargins']]);
+        const e5 = (col: number, value: string, content: boolean | null = true): string => {
+            const xml = part(write_xlsx_workbook_cell_edits(linked, [{ sheetIndex: 0, edits: [{
+                row: 4, col: 4, value, movedFrom: {
+                    row: 1, col, ...(content === null ? { content: null } : content ? { content: { row: 1, col } } : {}),
+                },
+            }] }]), '/xl/worksheets/sheet1.xml')!.toString('utf8');
+            return /<c r="E5"[^>]*?(?:\/>|>.*?<\/c>)/.exec(xml)?.[0] ?? '';
+        };
+        expect(e5(5, '1e3')).toBe('<c r="E5" t="inlineStr"><is><t xml:space="preserve">1e3</t></is></c>');
+        // Not the label it showed, or written over since: read as typed input.
+        expect(e5(5, '2e3')).toBe('<c r="E5"><v>2e3</v></c>');
+        expect(e5(5, '1e3', null)).toBe('<c r="E5"><v>1e3</v></c>');
+        expect(e5(5, '1e3', false)).toBe('<c r="E5"><v>1e3</v></c>');
+        // A link with no display gives no label.
+        expect(e5(6, '7')).toBe('<c r="E5"><v>7</v></c>');
+    });
+
     it('moves formatted text and phonetic readings with a cut', () => {
         // A2 is shared string 4 ("Alice"); A3 becomes an inline string with a reading.
         const formatted = patched_basic([
@@ -2847,7 +2964,7 @@ describe('write_xlsx_cell_edits', () => {
         ]);
         expect(cell(block, 'A3')).toMatch(/ t="s"><v>4<\/v><\/c>$/);
         expect(cell(block, 'A4')).toContain('<rPh sb="0" eb="3"><t>ボブ</t></rPh>');
-        // Numbers keep the writer's own reading of the text.
+        // A number moves as the file stores it.
         expect(cell(sheet([
             { row: 1, col: 1, value: '' },
             { row: 5, col: 4, value: '30', movedFrom: { row: 1, col: 1, content: { row: 1, col: 1 } } },

@@ -22,6 +22,7 @@ import {
     make_dirty_entry,
     make_observed_file_base,
     type CsvDirtyEntry,
+    type MovedCellFormat,
     type CsvObservedFileBase,
     type KnownFileKind,
     type StoredCellKind,
@@ -185,7 +186,11 @@ export interface CellValueEdit {
     readonly source_row: number;
     readonly source_col: number;
     readonly value: string;
-    /** `value` is literal text, not editor markup (the app's own copy of a plain cell). */
+    /**
+     * `value` is literal text, not editor markup (the app's own copy of a
+     * plain cell); `'string'` when that cell held a string, which Save then
+     * keeps a string (`valueKind`) when it is a cut.
+     */
     readonly literal?: true | 'string';
     /** Editor text shown when this commit began. Distinguishes an unchanged
      * close from deliberately choosing a pre-move formula again. */
@@ -201,6 +206,8 @@ export interface CellValueEdit {
         readonly row_identity?: RowIdentity;
         /** Set by the commit from the pre-gesture store: see `PendingCellMoveProvenance.content`. */
         readonly content?: { readonly row: number; readonly col: number } | null;
+        /** The origin's presentation, when the cut moves its formatting: see `CsvDirtyEntry.movedFrom.format`. */
+        readonly format?: MovedCellFormat;
     };
     /** Explicit persisted side for a canonical cell outside display-row space. */
     readonly persistedCell?: EditableSourceCell | null;
@@ -220,6 +227,12 @@ export type EditGestureResult = 'committed' | 'noop' | 'refused';
  */
 interface PersistedCellRead {
     readonly base: ParsedCellEdit;
+    /**
+     * `base`'s runs only restate the cell's own font: the cell holds no rich
+     * text. Plain typed text then keeps that font, as Excel's typing does,
+     * rather than reading as the font's markup removed.
+     */
+    readonly cell_font_base?: true;
     /** `undefined` when the cell's page is not resident. */
     readonly history: PersistedCellHistoryState | undefined;
 }
@@ -330,6 +343,46 @@ export function without_move_content<M extends { readonly content?: unknown }>(m
     return moved.content === null ? moved : { ...moved, content: null };
 }
 
+/** How a loaded cell presents its value: what a cut of it moves (see `MovedCellFormat`). */
+export function moved_cell_format(cell: EditableSourceCell | null): MovedCellFormat {
+    return {
+        ...(cell?.numberFormat === undefined ? {} : {
+            numberFormat: cell.numberFormat.date1904 === true
+                ? { code: cell.numberFormat.code, date1904: true as const }
+                : { code: cell.numberFormat.code },
+        }),
+        ...(cell?.bold ? { bold: true as const } : {}),
+        ...(cell?.italic ? { italic: true as const } : {}),
+        ...(cell?.underline ? { underline: true as const } : {}),
+        ...(cell?.strikethrough ? { strikethrough: true as const } : {}),
+    };
+}
+
+/**
+ * The latest order at which a recorded cut took each source cell's formatting
+ * away, keyed `row:col`: Excel's Cut leaves its source with the default
+ * formatting. Cuts from Pending Rows, and cuts that moved no formatting,
+ * take nothing from a source cell.
+ */
+export function cut_formatting_removals(entries: ReadonlyMap<string, DirtyEntry>): Map<string, number> {
+    const removed = new Map<string, number>();
+    const add = (row: number, col: number, order: number): void => {
+        const key = `${row}:${col}`;
+        removed.set(key, Math.max(removed.get(key) ?? -1, order));
+    };
+    for (const entry of entries.values()) {
+        const moved = entry.movedFrom;
+        if (moved === undefined) continue;
+        if (moved.format !== undefined && moved.rowIdentity?.kind !== 'pending') add(moved.row, moved.col, moved.order);
+        for (const step of moved.previous ?? []) {
+            if (step.format === true && step.sourceRowIdentity?.kind !== 'pending') {
+                add(step.sourceRow, step.sourceCol, step.order);
+            }
+        }
+    }
+    return removed;
+}
+
 /**
  * What a cut from a source-row cell moves, read from the stores before the
  * gesture lands (so a block cut moves every cell at once): the saved cell
@@ -337,40 +390,59 @@ export function without_move_content<M extends { readonly content?: unknown }>(m
  * The source itself while its value is the file's; whatever an earlier cut
  * put there while still untouched; nothing once anything else wrote it.
  * A stored string that reads like a formula stays text: explicit plain runs
- * say so to every later step.
+ * say so to every later step. In `.xlsx`, the source's formatting moves too
+ * (`format`): whichever came last of the formatting an earlier cut brought
+ * there and the default an earlier cut of it left, else the loaded cell's own.
+ * `removals` is {@link cut_formatting_removals} of `entries`, which a caller
+ * moving many cells reads once.
  */
 export function cut_move_origin(
     entries: ReadonlyMap<string, DirtyEntry>,
     moved: { readonly source_row: number; readonly source_col: number; readonly row_identity?: RowIdentity },
     get_cell: ((row: number, col: number) => EditableSourceCell | null | undefined) | undefined,
     syntax: EditSyntax,
-): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit } | undefined {
+    removals: ReadonlyMap<string, number> = cut_formatting_removals(entries),
+): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit; format?: MovedCellFormat } | undefined {
     if (moved.row_identity !== undefined && moved.row_identity.kind !== 'source') return undefined;
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
+    const loaded = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
+    const brought = source?.movedFrom?.format === undefined ? -1 : source.movedFrom.order;
+    const removed = removals.get(`${moved.source_row}:${moved.source_col}`) ?? -1;
+    const format = brought > removed
+        ? source!.movedFrom!.format
+        : removed >= 0
+            ? {}
+            : loaded === undefined ? undefined : moved_cell_format(loaded);
+    const with_format = <T extends object>(origin: T): T & { format?: MovedCellFormat } =>
+        format === undefined ? origin : { ...origin, format };
     if (source !== undefined && dirty_entry_value_dimension_present(source)) {
         // A pending value moves as the grid holds it, runs included; it is a
         // stored value only while an earlier cut's record says so.
         const content = source.movedFrom?.content ?? null;
-        // A blank pending value moves nothing.
-        if (content === null && source.value === '' && source.valueRuns === undefined) return undefined;
+        // A blank pending value moves nothing but its formatting.
+        if (content === null && source.value === '' && source.valueRuns === undefined) {
+            return format === undefined ? undefined : { content: null, format };
+        }
         // A formula moves as the text the clipboard holds, as any cut does.
         if (xlsx_edit_writes_formula(source.value, source.valueRuns?.runs)) {
-            return content === null ? undefined : { content };
+            return content === null
+                ? format === undefined ? undefined : { content: null, format }
+                : with_format({ content });
         }
-        return {
+        return with_format({
             content,
             parsed: { text: source.value, ...(source.valueRuns === undefined ? {} : { rich: source.valueRuns }) },
-        };
+        });
     }
     const content = { row: moved.source_row, col: moved.source_col };
-    const cell = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
+    const cell = loaded;
     // Only text moves as the grid holds it. A number, date or boolean keeps
     // the clipboard's reading, and the destination's font, as before.
     // The row loader gives every value as text, with its stored kind beside it.
     const kind = cell?.rawType;
     if (cell == null || cell.formula !== undefined
-        || (kind !== undefined ? kind !== 'string' : typeof cell.raw !== 'string')) return { content };
-    return { content, parsed: cell_edit_base(cell) };
+        || (kind !== undefined ? kind !== 'string' : typeof cell.raw !== 'string')) return with_format({ content });
+    return with_format({ content, parsed: cell_edit_base(cell) });
 }
 
 /**
@@ -391,7 +463,12 @@ function plan_value_write(
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
     persisted_view: ParsedCellEdit = persisted,
+    /** `persisted`'s runs only restate the cell's font (see `PersistedCellRead`). */
+    cell_font_base = false,
 ): PlannedOverlayWrite {
+    // Plain text typed over a cell styled only by its font keeps that font:
+    // it carries no runs, and its own text typed plain is a revert.
+    const keeps_cell_font = cell_font_base && parsed.rich === undefined && !xlsx_edit_writes_formula(parsed.text, undefined);
     // A pending link change is its own dimension: a text revert must not
     // discard it, and a text commit must carry it forward.
     const link_dimension = edit.cutLink !== undefined
@@ -411,6 +488,7 @@ function plan_value_write(
                 rowIdentity: edit.movedFrom.row_identity,
             }),
             ...(edit.movedFrom.content === undefined ? {} : { content: edit.movedFrom.content }),
+            ...(edit.movedFrom.format === undefined ? {} : { format: edit.movedFrom.format }),
             ...(before_entry?.movedFrom === undefined ? {} : {
                 previous: [
                     ...(before_entry.movedFrom.previous ?? []),
@@ -427,6 +505,9 @@ function plan_value_write(
                             kind: 'source' as const,
                             sourceRow: edit.source_row,
                         },
+                        // Whether that cut moved its source's formatting: a
+                        // draft cut from before it could does not.
+                        ...(before_entry.movedFrom.format === undefined ? {} : { format: true as const }),
                     },
                 ],
             }),
@@ -454,7 +535,7 @@ function plan_value_write(
     // Semantic comparison: retyping a bold cell's own `**markup**`, however
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
-    if (cell_edits_equal(parsed, persisted_view)) {
+    if (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text)) {
         if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
@@ -474,6 +555,10 @@ function plan_value_write(
                     // Back at the base the entry already had: how the file
                     // stored it is still known.
                     baseKind: before_entry?.base === persisted.text ? before_entry.baseKind : undefined,
+                    // A cut string onto a cell showing the same text is still
+                    // the string it was.
+                    valueKind: edit.literal === 'string' && edit.movedFrom !== undefined
+                        && moved_from?.content !== undefined && kept.text !== '' ? 't' : undefined,
                     formattingKnown: persisted_formatting_known
                         && (moved_from !== undefined || value_edit_order !== undefined)
                         ? true
@@ -522,11 +607,14 @@ function plan_value_write(
         make_dirty_entry(
             parsed.text,
             original.text,
-            committed_value_runs(parsed, persisted),
+            keeps_cell_font ? undefined : committed_value_runs(parsed, persisted),
             original.rich,
             link_dimension?.link, link_dimension?.baseLink,
             {
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
+                // A cut of a string stays the text it was, not the number or
+                // date it reads as, as Save writes it. Any other write drops it.
+                valueKind: edit.literal === 'string' && edit.movedFrom !== undefined && parsed.text !== '' ? 't' : undefined,
                 baseFormula: original.formula,
                 // The base is the entry's own, so is how the file stored it:
                 // without it Save compares text alone, and another program's
@@ -722,6 +810,9 @@ export function use_editing(
             const resident = raw !== undefined && (get_cell === undefined || cell !== undefined);
             return {
                 base,
+                ...(cell != null && base.rich !== undefined && cell.richText === undefined && cell.formula === undefined
+                    ? { cell_font_base: true as const }
+                    : {}),
                 history: resident
                     ? {
                         value: history_value(base.text, base.rich, base.formula),
@@ -1073,6 +1164,7 @@ export function use_editing(
                         formula_reference_bases_for(parsed, formula_anchors),
                         formula_anchors,
                         persisted_view,
+                        persisted.cell_font_base === true,
                     );
                 },
                 additional_mutations,

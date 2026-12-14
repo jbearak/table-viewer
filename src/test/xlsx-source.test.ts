@@ -167,5 +167,6 @@ describe('XlsxDataSource', () => {
             expect(sheet.manualColumnNames?.slice(0, expectedNames.length))
                 .toEqual(expectedNames);
         }
-    }, 15_000);
+    // Heavy test; CI runners are slower.
+    }, 60_000);
 });

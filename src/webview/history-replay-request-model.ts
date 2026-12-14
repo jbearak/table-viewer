@@ -417,6 +417,7 @@ export function wire_entry_for_destination(
         && entry.writeValue === undefined
         && entry.retainValue === undefined
         && entry.formattingKnown === undefined
+        && entry.valueKind === undefined
         && entry.movedFrom === undefined
         && entry.valueEditOrder === undefined
         && entry.formulaReferenceBases === undefined

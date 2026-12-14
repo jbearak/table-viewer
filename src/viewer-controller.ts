@@ -1539,6 +1539,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     destinationRow,
                     destinationCol: step.destinationCol,
                     order: step.order,
+                    ...(step.format === true && step.sourceRowIdentity?.kind !== 'pending' ? { format: true as const } : {}),
                 };
             });
             return {
@@ -1547,6 +1548,11 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 order: moved.order,
                 ...(previous === undefined ? {} : { previous }),
                 ...(moved.content === undefined ? {} : { content: moved.content }),
+                // From a source row only: a Pending Row's cells take their
+                // formatting from its template.
+                ...(moved.format === undefined || moved.rowIdentity?.kind === 'pending'
+                    ? {}
+                    : { format: true as const }),
             };
         };
         const templates = new Map(structural.formatTemplates.map(
@@ -1604,6 +1610,12 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             const value_edit_order = dirty_edits?.[key]?.valueEditOrder;
             const header_edit = sheet_meta?.excelFirstRowHeader?.active === true
                 && row === header_row;
+            // A copy or cut of a string is written as that text, not the number
+            // or date it reads as. A cut still showing its source's stored
+            // value carries that value instead (see the package writer).
+            const kept_text = dirty_edits?.[key]?.valueKind === 't'
+                && dirty_edits[key].value === value
+                && (moved_from?.content === undefined || moved_from.content === null);
             if (header_edit) {
                 // Typed, though written as text the file holds (`force_text`), so
                 // the writer leaves its length to this check.
@@ -1623,7 +1635,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                         { rowIdentity: { kind: 'source', sourceRow: row }, sourceColumn: col },
                         runs,
                     ),
-                ...(header_edit ? { force_text: true } : {}),
+                ...(header_edit || kept_text ? { force_text: true } : {}),
                 ...(!header_edit && runs && runs.length > 0 ? { runs } : {}),
                 ...(moved_from === undefined ? {} : { movedFrom: moved_from }),
                 ...(value_edit_order === undefined ? {} : { valueEditOrder: value_edit_order }),

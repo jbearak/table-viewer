@@ -124,6 +124,7 @@ export function entry_from_wire_overlay(
             && dimension.writeValue === undefined
             && dimension.retainValue === undefined
             && dimension.formattingKnown === undefined
+            && dimension.value.kind === undefined
             && dimension.movedFrom === undefined
             && dimension.valueEditOrder === undefined
             && dimension.formulaReferenceBases === undefined
@@ -149,6 +150,7 @@ export function entry_from_wire_overlay(
         dimension.kind === 'present' ? {
             baseFormula: base.formula,
             baseKind: base.kind,
+            valueKind: value.kind === 't' ? 't' : undefined,
             writeValue: dimension.writeValue,
             retainValue: dimension.retainValue,
             formattingKnown: dimension.formattingKnown,

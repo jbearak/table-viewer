@@ -837,6 +837,28 @@ describe('use_editing — markdown syntax', () => {
         });
     });
 
+    // A cell styled only by its own font (no rich text) keeps that font for
+    // plain typed text, as Excel's does: no runs, so Save reads a number as
+    // the number it is, in the cell's style.
+    it('typing plain text over a cell styled only by its font stores no runs', async () => {
+        // As the row loader gives a number: its text, with its stored kind beside it.
+        await render_markdown([[
+            { raw: '7.25', rawType: 'number', formatted: '7.25', bold: true, italic: false },
+            { raw: 'lean', formatted: 'lean', bold: false, italic: true },
+        ]]);
+        await act(async () => { hook_result!.commit_edit(0, 0, '5'); });
+        expect(hook_result!.dirty_cells.get('0:0')).toEqual({
+            value: '5', base: '7.25', baseRuns: { runs: [{ text: '7.25', style: { bold: true } }] }, formattingKnown: true,
+        });
+        await act(async () => { hook_result!.commit_edit(0, 1, 'leaner'); });
+        expect(hook_result!.dirty_cells.get('0:1')).toEqual({
+            value: 'leaner', base: 'lean', baseRuns: { runs: [{ text: 'lean', style: { italic: true } }] }, formattingKnown: true,
+        });
+        // Its own text, typed plain, is a revert.
+        await act(async () => { hook_result!.commit_edit(0, 1, 'lean'); });
+        expect(hook_result!.dirty_cells.has('0:1')).toBe(false);
+    });
+
     it('adding markup to a plain cell stores the plain projection plus runs', async () => {
         await render_markdown();
         await act(async () => { hook_result!.commit_edit(0, 2, '**6**'); });
@@ -1680,6 +1702,51 @@ describe('use_editing — hyperlink capture', () => {
         replay('redo');
         expect(entries.get('0:0')?.link).toBeUndefined();
         expect(entries.get('0:1')).toMatchObject({ value: 'site', link: null, baseLink: null });
+    });
+
+    it('keeps a cut string\'s text kind through undo and redo, and drops it on a retype', async () => {
+        await render_linked();
+        await act(async () => {
+            hook_result!.commit_edits([
+                { source_row: 0, source_col: 0, value: '', editOrder: 2, cutLink: {} },
+                {
+                    source_row: 0, source_col: 1, value: '1e3', literal: 'string', editOrder: 2,
+                    movedFrom: { source_row: 0, source_col: 0 }, cutLink: { link: null },
+                },
+            ]);
+        });
+        const pasted = link_store!.get('0:1');
+        expect(pasted).toMatchObject({ value: '1e3', base: 'plain', valueKind: 't' });
+        expect(is_strict_wire_dirty_entry(pasted)).toBe(true);
+        const payload = collect_save_payload(link_store!.snapshot());
+        if (payload.status !== 'ready') throw new Error('Save payload was blocked.');
+        expect(payload.dirtyEdits['0:1']).toMatchObject({ valueKind: 't' });
+        const action = history!.snapshot().undoStack.at(-1)!.action;
+        const entries = new Map(link_store!.snapshot());
+        const replay = (direction: 'undo' | 'redo') => {
+            const plan = plan_history_replay(action, direction, (_, row, column) => {
+                const entry = entries.get(row + ':' + column);
+                return {
+                    overlay: entry === undefined ? { kind: 'absent' } : overlay_state_from_dirty_entry(entry),
+                    persisted: history_value(column === 0 ? 'site' : 'plain'),
+                    persistedHyperlink: column === 0 ? site : null,
+                };
+            });
+            if (plan.kind !== 'plan') throw new Error('could not ' + direction);
+            for (const { key, entry } of plan.writes) {
+                if (entry === undefined) entries.delete(key);
+                else entries.set(key, entry);
+            }
+        };
+        replay('undo');
+        expect(entries.has('0:1')).toBe(false);
+        replay('redo');
+        expect(entries.get('0:1')).toMatchObject({ value: '1e3', valueKind: 't' });
+
+        // The same text typed over it is typed input again: a change history records.
+        await act(async () => { hook_result!.commit_edit(0, 1, '1e3'); });
+        expect(link_store!.get('0:1')?.valueKind).toBeUndefined();
+        expect(history!.snapshot().undoStack).toHaveLength(2);
     });
 
     it('records a link attached to an unedited cell without touching its value', async () => {
