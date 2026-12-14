@@ -184,10 +184,12 @@ I reran the distinct-value case against [#501](https://github.com/jbearak/table-
 | Measure | Inline draft at 742ca0d4 | Paged draft |
 | --- | ---: | ---: |
 | Payload sent to SQLite | 36,708,696 bytes | 76,926 bytes |
-| State replacement | 2.54 s | 1.48 s |
-| Time from acquiring the write lock to starting commit | 1.54 s | 0.10 s |
-| Peak process memory through that edit | 1,138 MiB | 762 MiB |
+| State replacement | 2.54 s | 1.44 s |
+| Time from acquiring the write lock to starting commit | 1.54 s | 0.09 s |
+| Peak process memory through that edit | 1,138 MiB | 763 MiB |
 
 Replacing the first numeric restore then sent 335,324 bytes. The amount depends on the edit. For example, mixing workbook revisions can force many cells to encode their base digests individually. A live older writer can also keep a draft inline so it can finish saving.
 
-In a separate controller run I saved 120,000 distinct edits, undid them, reopened the draft, added a number and saved again. Publishing that extra edit took 3.24 s, down from 4.81 s. Peak process memory over the full run fell from 3,720 to 3,325 MiB. The final worksheet retained the error, the last decimal's stored precision and the new number. Large edits remain expensive because the app still builds the next draft in memory and verifies all the old bytes before replacing it.
+I also measured how much memory stays live between edits. The host used to retain up to 32 complete snapshots for late acknowledgments, including ones the panel had already applied. In a controller run with 12,000 restored cells, I edited a single cell 36 times, cleared the test transport's log of old snapshots and requested garbage collection after each edit. On #501 the JavaScript heap grew from 114 to 274 MiB and leveled off. Releasing each applied snapshot from the delivery ledger kept the heap at 110 MiB throughout the run. Deliveries still awaiting acknowledgment keep their original retry behavior.
+
+In a separate controller run I saved 120,000 distinct edits, undid them, reopened the draft, added a number and saved again. Publishing that extra edit took 3.20 s, down from 4.81 s. Peak process memory over the full run fell from 3,720 to 3,338 MiB. The final worksheet retained the error, the last decimal's stored precision and the new number. Large edits remain expensive because the app still builds the next draft in memory and verifies all the old bytes before replacing it.

@@ -103,7 +103,7 @@ function malformed(): never {
 }
 
 /** Before returning any v3 bytes, check membership, individual pages and order. */
-export function read_draft_pages(db: PageReader, path: string, json: string, checked?: string) {
+export function read_draft_pages(db: PageReader, path: string, json: string, checked?: ReadonlySet<string>) {
     const count = Number(db.prepare('SELECT count(*) AS n FROM draft_pages WHERE entry_path = ?').get(path)?.n);
     if (!count) return undefined; // Inline. The ordinary decoder rejects a manifest with no pages.
     if (count > MAX_PAGES || json.length > 256 + MAX_PAGES * 46) malformed();
@@ -119,7 +119,7 @@ export function read_draft_pages(db: PageReader, path: string, json: string, che
     const read = db.prepare('SELECT payload FROM draft_pages WHERE entry_path = ? AND digest = ?');
     // A state replacement only needs to verify its old input. Stream
     // the checks even for a known digest, but don't retain the payload.
-    const parts: string[] | undefined = checked === expected ? undefined : [];
+    const parts: string[] | undefined = checked?.has(expected) ? undefined : [];
     const hash = createHash('sha256');
     let units = 0;
     let total = 0;

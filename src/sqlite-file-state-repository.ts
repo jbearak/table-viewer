@@ -46,8 +46,8 @@ type SqliteRow = Record<string, unknown>;
 export interface SqliteFileStateRepositoryOptions {
     readonly writerSessionId: string;
     readonly now?: () => number;
-    /** Only the hash of the last logically checked paged input. No state is shared. */
-    readonly verified?: { digest?: string };
+    /** Only hashes of recently validated page collections. No state is shared. */
+    readonly verified?: Set<string>;
 }
 
 function malformed(): never {
@@ -116,10 +116,12 @@ interface DecodedStateJson {
     readonly state: StoredPerFileState;
 }
 
-function decode_state_json(value: unknown): DecodedStateJson {
+function decode_state_json(value: unknown, check_versions = false): DecodedStateJson {
     const json = text(value);
     try {
-        return { json, state: parse_stored_per_file_state(json) };
+        const state = parse_stored_per_file_state(json);
+        if (check_versions) validate_version_directory(state);
+        return { json, state };
     } catch {
         return malformed();
     }
@@ -156,38 +158,29 @@ function validate_metadata(value: PersistedKeyedStateEntryMetadata): void {
 
 function validate_entry(value: PersistedKeyedStateEntry): StoredPerFileState {
     validate_metadata(value);
-    const { state } = decode_state_json(value.stateJson);
+    const { state } = decode_state_json(value.stateJson, true);
     if (state_has_pending_edits(state) !== value.hasPendingEdits) malformed();
-    try {
-        validate_version_directory(state);
-    } catch {
-        return malformed();
-    }
     return state;
 }
 
-/** Capture and validate the large proposal before waiting for the SQLite
- * writer. Only the exact JSON captured here can use these private pages. */
-export class SqliteStateProposal extends CapturedFileState {
-    readonly #pages?: ReturnType<typeof split_draft>;
+// Only the repository can see the validated page map. A public proposal
+// exposes the isolated state and its immutable serialization, never the map.
+const prepared_pages = new WeakMap<CapturedFileState, ReturnType<typeof split_draft>>();
 
-    constructor(input: PerFileState) {
-        super(input);
-        if (stored_pending_edits_version(this.state) !== 3 || Buffer.byteLength(this.json) < KEEP_PAGED_AT_BYTES) return;
-        try {
-            validate_version_directory(this.state);
-        } catch {
-            // Defer the error to the normal validation path. An outdated
-            // proposal must return the winning state before validating a write.
-            return;
-        }
-        this.#pages = split_draft(this.json);
-        Object.freeze(this);
+/** Split and check the large proposal before waiting for the SQLite writer. */
+export function capture_sqlite_state(input: PerFileState): CapturedFileState {
+    const proposal = new CapturedFileState(input);
+    if (stored_pending_edits_version(proposal.state) !== 3
+        || Buffer.byteLength(proposal.json) < KEEP_PAGED_AT_BYTES) return proposal;
+    try {
+        validate_version_directory(proposal.state);
+    } catch {
+        // Defer the error to the normal validation path. An outdated
+        // proposal must return the winning state before validating a write.
+        return proposal;
     }
-
-    pages_for(entry: PersistedKeyedStateEntry) {
-        return entry.stateJson === this.json && entry.hasPendingEdits ? this.#pages : undefined;
-    }
+    prepared_pages.set(proposal, split_draft(proposal.json));
+    return Object.freeze(proposal);
 }
 
 function validate_stage(stage: PersistedAuthorityStageRecord): void {
@@ -326,7 +319,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
     readonly #tx: SqliteReadTransactionContext | SqliteWriteTransactionContext;
     readonly #writerSessionId: string;
     readonly #now: () => number;
-    readonly #verified: { digest?: string };
+    readonly #verified: Set<string>;
     #check_retirement = false;
 
     constructor(
@@ -338,7 +331,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         }
         this.#tx = tx;
         this.#writerSessionId = options.writerSessionId;
-        this.#verified = options.verified ?? {};
+        this.#verified = options.verified ?? new Set();
         this.#now = options.now ?? Date.now;
     }
 
@@ -372,18 +365,29 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         return row === undefined ? undefined : metadata_from_row(this.#tx, row);
     }
 
+    // Keep alternate windows from evicting one another's validation on
+    // every keystroke. A match still requires hashing every stored page.
+    #remember_verified(digest: string): void {
+        this.#verified.delete(digest);
+        this.#verified.add(digest);
+        if (this.#verified.size > 8) this.#verified.delete(this.#verified.values().next().value!);
+    }
+
     read_entry(path: string): PersistedCompleteKeyedStateEntry | undefined {
         const row = this.#tx.prepare(`SELECT ${COMPLETE_ENTRY_COLUMNS}
             FROM entries e WHERE e.path = ?`).get(path);
         if (!row) return undefined;
         const metadata = metadata_from_row(this.#tx, row);
-        const paged = metadata.hasPendingEdits && pages_active(this.#tx)
+        const paged = pages_active(this.#tx)
             ? read_draft_pages(this.#tx, path, text(row.state_json))
             : undefined;
-        const decoded = decode_state_json(paged?.json ?? row.state_json);
+        // A live reader needs the same recoverable versions as a fresh
+        // opener. Reuse a prior check only for the same verified bytes.
+        const decoded = decode_state_json(paged?.json ?? row.state_json,
+            paged !== undefined && !this.#verified.has(paged.digest));
         if (paged && stored_pending_edits_version(decoded.state) !== 3) malformed();
         if (state_has_pending_edits(decoded.state) !== metadata.hasPendingEdits) malformed();
-        if (paged) this.#verified.digest = paged.digest;
+        if (paged) this.#remember_verified(paged.digest);
         return {
             decodedState: decoded.state,
             entry: { ...metadata, stateJson: decoded.json },
@@ -506,11 +510,11 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         const prior = tx.prepare('SELECT state_json, has_pending_edits FROM entries WHERE path = ?').get(value.path);
         if (prior) {
             const json = text(prior.state_json);
-            const paged = pages_active(tx) ? read_draft_pages(tx, value.path, json, this.#verified.digest) : undefined;
+            const paged = pages_active(tx) ? read_draft_pages(tx, value.path, json, this.#verified) : undefined;
             const pending = integer(tx, prior.has_pending_edits, 'pending edits', 0, 1) === 1;
             if (paged && !pending) malformed();
             if (!paged || paged.json !== undefined) {
-                const current = decode_state_json(paged?.json ?? json).state;
+                const current = decode_state_json(paged?.json ?? json, paged !== undefined).state;
                 if (state_has_pending_edits(current) !== pending
                     || (paged && stored_pending_edits_version(current) !== 3)) malformed();
             }
@@ -519,7 +523,8 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
     }
 
     #write_entry_row(value: PersistedKeyedStateEntry, proposal?: CapturedFileState): boolean {
-        const prepared = proposal instanceof SqliteStateProposal ? proposal.pages_for(value) : undefined;
+        const prepared = proposal && value.hasPendingEdits && value.stateJson === proposal.json
+            ? prepared_pages.get(proposal) : undefined;
         if (prepared) validate_metadata(value);
         const state = prepared ? undefined : validate_entry(value);
         const promote = state === undefined || stored_pending_edits_version(state) === 3;
@@ -580,7 +585,7 @@ export class SqliteFileStateRepository implements KeyedStateWriteTransaction {
         // The entry must exist before its pages. Foreign keys cascade on delete.
         if (paged) {
             replace_draft_pages(tx, value.path, paged.contents);
-            this.#verified.digest = paged.digest;
+            this.#remember_verified(paged.digest);
         } else if (active) {
             const removed = tx.prepare('DELETE FROM draft_pages WHERE entry_path = ?').run(value.path);
             if (Number(removed.changes)) this.#check_retirement = true;

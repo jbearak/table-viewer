@@ -11,11 +11,13 @@
 // wait polls the accessibility table, the session attribute, or the file.
 import * as fs from 'fs';
 import * as path from 'path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, test } from '@playwright/test';
 import type { ElectronApplication, Page } from '@playwright/test';
 import { build_fixture_xlsx, cell, row } from '../../src/test/helpers/xlsx-structure-fixture';
 import { ZipPackage } from '../../src/zip-package';
-import { isolated_user_data, read_workbook } from './smoke-helpers';
+import { a1_column_letters } from '../../src/xlsx-formula';
+import { isolated_user_data, read_workbook, state_database_path } from './smoke-helpers';
 import {
     cell_point,
     exit_app,
@@ -185,6 +187,61 @@ test('copying a pending Undo keeps the stored number and style across Save and R
     expect(await take_dialogs(app!)).toEqual([]);
 });
 
+async function close_viewer(): Promise<void> {
+    await app!.evaluate(({ BrowserWindow }) => {
+        for (const window of BrowserWindow.getAllWindows()) window.close();
+    });
+    await expect.poll(() => viewer_count(app!), { timeout: 30_000 }).toBe(0);
+    await exit_app(app!);
+    app = undefined;
+}
+
+test('a large saved Undo survives reopening, editing another cell and saving again', async () => {
+    test.setTimeout(120_000);
+    const width = 40;
+    const height = 100;
+    const columns = Array.from({ length: width }, (_, i) => a1_column_letters(i + 1));
+    const header = row(1, columns.map((column) => cell(column + '1', 'Value ' + column)));
+    const rows = Array.from({ length: height }, (_, i) => row(i + 2, columns.map((column, j) => {
+        const n = i * width + j;
+        return n === 0 ? '<c r="A2" t="e"><v>#DIV/0!</v></c>'
+            : `<c r="${column}${i + 2}"><v>${n}.50</v></c>`;
+    })));
+    const { file, page } = await open_file('draft.xlsx', Buffer.from(build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData>' + header + rows.join('') + '</sheetData>' }],
+    })));
+    const xml = () => ZipPackage.open(new Uint8Array(fs.readFileSync(file))).read_text('/xl/worksheets/sheet1.xml');
+    const last = columns[width - 1] + (height + 1);
+    await expect(page.locator('#glide-cell-1-0')).toHaveText('#DIV/0!');
+    const line = Array(width).fill('0').join('\t');
+    await paste_cell(page, 0, { text: Array(height).fill(line).join('\n'), html: '' });
+    await save_changes(page);
+    await expect_clean_and_released(page);
+    expect(xml()).toContain(`<c r="${last}"><v>0</v></c>`);
+    await history(page, 'undo');
+    await expect(save_button(page)).toHaveClass(/has-unsaved/);
+    await close_viewer();
+
+    // Check the closed database so this test never blocks the app's writer.
+    const directory = path.join(test_root, 'user-data');
+    const database = new DatabaseSync(state_database_path(directory), { readOnly: true });
+    try {
+        expect(database.prepare('SELECT count(*) AS n FROM draft_pages').get()?.n).toBeGreaterThan(1);
+    } finally { database.close(); }
+    const reopened = await launch_structural_viewer(directory, file);
+    app = reopened.app;
+    await install_dialog_capture(app);
+    await wait_for_grid(reopened.page);
+    await expect(reopened.page.locator('#glide-cell-1-0')).toHaveText('#DIV/0!');
+    await type_into_cell(reopened.page, 2, 0, '7623');
+    await save_changes(reopened.page);
+    const saved = xml();
+    expect(saved).toContain('<c r="A2" t="e"><v>#DIV/0!</v></c>');
+    expect(saved).toContain('<c r="B2"><v>7623</v></c>');
+    expect(saved).toContain(`<c r="${last}"><v>${width * height - 1}.50</v></c>`);
+    expect(await take_dialogs(app)).toEqual([]);
+});
+
 test('a copy taken before another Save survives pasting, closing and relaunching', async () => {
     test.setTimeout(120_000);
     const { file, page } = await open_file('reopen.xlsx', Buffer.from(build_fixture_xlsx({
@@ -209,12 +266,7 @@ test('a copy taken before another Save survives pasting, closing and relaunching
     const pasted = ['5|#DIV/0!', '3|4'];
     await expect.poll(() => body(page)).toEqual(pasted);
     expect(await take_dialogs(app!)).toEqual([]);
-    await app!.evaluate(({ BrowserWindow }) => {
-        for (const window of BrowserWindow.getAllWindows()) window.close();
-    });
-    await expect.poll(() => viewer_count(app!), { timeout: 30_000 }).toBe(0);
-    await exit_app(app!);
-    app = undefined;
+    await close_viewer();
     expect(fs.readFileSync(file).equals(changed)).toBe(true);
     const reopened = await launch_structural_viewer(path.join(test_root, 'user-data'), file);
     app = reopened.app;

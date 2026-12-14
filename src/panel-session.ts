@@ -583,8 +583,14 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         this.invalidate_transport();
         issued.status = 'acked';
         this.acknowledged = issued;
-        // A duplicate was not applied: the renderer acted on no marker.
-        if (disposition === 'applied') this.delivery_applied(issued);
+        // Only unsettled deliveries need to be found by a late ACK. The
+        // current ACK stays in acknowledged for source reuse. Retaining
+        // it here too would keep a full draft for every subsequent edit.
+        // A duplicate can still be followed by the original applied ACK.
+        if (disposition === 'applied') {
+            this.ledger.delete(issued.deliveryId);
+            this.delivery_applied(issued);
+        }
         this.receiver_baseline_file_id = issued.adoption.material.canonicalFileId;
         if (issued.commandResult !== undefined) {
             const retained = this.retained_results.get(issued.commandResult.requestId);

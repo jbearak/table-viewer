@@ -217,6 +217,27 @@ describe('PanelSession lifecycle and reliable snapshot transport', () => {
         expect(snapshot(posted).savedRequest).toBeUndefined();
     });
 
+    it('retires an applied delivery before another edit, even if its ACK arrives again', async () => {
+        const applied = vi.fn();
+        const { session, posted } = make_session({ onDeliveryApplied: applied });
+        session.replace_adoption(adoption({ savedRequest: 'save-1' }));
+        session.ready();
+        await settle();
+        const first = snapshot(posted);
+        ack(session, first);
+        expect(session.acknowledged_current()).toBe(true);
+        expect(session.deliver_current_material()).toBe(true);
+        await settle();
+        const next = snapshot(posted);
+        expect(next.savedRequest).toBeUndefined();
+        ack(session, first);
+        expect(applied).toHaveBeenCalledOnce();
+        expect(session.acknowledged_current()).toBe(false);
+        ack(session, next);
+        expect(applied).toHaveBeenCalledTimes(2);
+        expect(session.acknowledged_current()).toBe(true);
+    });
+
     it('spends no marker on a late applied ACK from the receiver before a reload', async () => {
         const applied = vi.fn();
         const { session, posted } = make_session({ onDeliveryApplied: applied });

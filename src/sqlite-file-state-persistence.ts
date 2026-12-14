@@ -24,7 +24,7 @@ import {
     type SqliteRuntimeHooks,
 } from './sqlite-runtime';
 import {
-    SqliteStateProposal,
+    capture_sqlite_state,
     create_sqlite_file_state_read_repository,
     create_sqlite_file_state_write_repository,
 } from './sqlite-file-state-repository';
@@ -79,9 +79,9 @@ export function create_sqlite_file_state_persistence_from_runtime(
 ): KeyedFileStatePersistence {
     let closePromise: Promise<void> | undefined;
     const now = options.now ?? Date.now;
-    const verified = {};
+    const verified = new Set<string>();
     const persistence: KeyedFileStatePersistence = {
-        capture_state: state => new SqliteStateProposal(state),
+        capture_state: capture_sqlite_state,
         runtime_key: runtime.runtime_key,
         canonicalization_revision_policy: 'allocate-revision-when-target-absent',
         supports_recovery_records: options.supportsRecoveryRecords ?? false,

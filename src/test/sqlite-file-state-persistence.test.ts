@@ -18,7 +18,8 @@ import {
 import { SqliteFileStateError } from '../sqlite-file-state-errors';
 import { inspect_sqlite_recovery_gate } from '../sqlite-open-recovery';
 import { file_state_store_contract } from './file-state-store-contract';
-import type { PerFileState } from '../types';
+import { stringify_stored_per_file_state, type PerFileState } from '../types';
+import { split_draft } from '../sqlite-draft-pages';
 import { XlsxCellVersions } from '../xlsx-cell-versions';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { SqliteTestDatabase } from './helpers/sqlite-test-database';
@@ -256,7 +257,7 @@ describe('SQLite file-state persistence', () => {
         } finally { direct.close(); await opened.close(); }
     });
 
-    it.each(['lost', 'changed', 'extra', 'reordered'])('refuses to read or overwrite a draft with %s pages', async (damage) => {
+    it.each(['lost', 'changed', 'extra', 'reordered', 'detached', 'incomplete'])('refuses to read or overwrite a draft with %s pages', async (damage) => {
         const database = freshDatabase();
         const opened = await open_sqlite_file_state_store(database.databasePath, database.options);
         const direct = new DatabaseSync(database.databasePath);
@@ -276,6 +277,16 @@ describe('SQLite file-state persistence', () => {
                 direct.prepare("UPDATE draft_pages SET payload='!' || substr(payload, 2) WHERE digest=?").run(pages[1]);
             }
             if (damage === 'extra') direct.prepare("INSERT INTO draft_pages VALUES (?, ?, 'wrong')").run(file, 'z'.repeat(43));
+            if (damage === 'detached') direct.exec("UPDATE entries SET state_json = '{}', has_pending_edits = 0");
+            if (damage === 'incomplete') {
+                // All page hashes match, but the cell references can no longer be resolved.
+                const { cellVersionPages: _versions, ...incomplete } = large_draft();
+                const broken = split_draft(stringify_stored_per_file_state(incomplete));
+                direct.prepare('UPDATE entries SET state_json=?').run(broken.manifest);
+                direct.exec('DELETE FROM draft_pages');
+                const insert = direct.prepare('INSERT INTO draft_pages VALUES (?, ?, ?)');
+                for (const [id, text] of broken.contents) insert.run(file, id, text);
+            }
             if (damage === 'reordered') {
                 [pages[0], pages[1]] = [pages[1], pages[0]];
                 direct.prepare('UPDATE entries SET state_json=?').run(JSON.stringify(manifest));
@@ -491,7 +502,16 @@ describe('SQLite file-state persistence', () => {
 
         const options = { ...database.options, supportedProtocol: 7 };
         const opened = await open_sqlite_file_state_store(database.databasePath, options);
-        await opened.close();
+        try {
+            // A custom protocol has no negotiated reader for versioned drafts.
+            await expect(opened.store.compare_and_set('/large.xlsx', 0, large_draft()))
+                .rejects.toMatchObject({ category: 'malformed-state' });
+            const reader = new DatabaseSync(database.databasePath);
+            try {
+                expect(reader_protocol(reader)).toBe(7);
+                expect(reader.prepare("SELECT 1 FROM sqlite_schema WHERE name='draft_pages'").get()).toBeUndefined();
+            } finally { reader.close(); }
+        } finally { await opened.close(); }
         await expect(recover_stale_sqlite_coordination(
             database.databasePath,
             options,
