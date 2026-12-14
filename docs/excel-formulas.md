@@ -48,7 +48,7 @@ Within Table Viewer:
 
 Cutting cells and then switching worksheets is not supported. Table Viewer refuses the paste before changing either worksheet. Cross-worksheet moves are tracked in [issue #289](https://github.com/jbearak/table-viewer/issues/289).
 
-Formula-aware copying is also limited to the worksheet and table layout where the copy began. Pasting after switching worksheets or changing that layout uses the copied displayed values, not formula source.
+Formula-aware copying is also limited to the worksheet and table layout where the copy began. After you switch worksheets or change that layout, Paste uses the copied values. Numeric results retain the digits that formatting hides.
 
 Changing a sort, filter, hidden-column layout, or promoted header after cutting also invalidates the cut location. Cut the cells again in the current view before pasting.
 
@@ -56,6 +56,6 @@ Undo a move before saving if you need to reverse it. After the workbook is saved
 
 ## Clipboard interoperability
 
-For cells read from the workbook, Table Viewer puts the displayed values on the standard plain-text and HTML clipboard formats. A newly entered or unsaved formula may instead appear there as its `=` formula text because it has no trustworthy calculated value yet.
+For cells read from an `.xlsx` workbook, Copy puts the unrounded number in both the plain-text and HTML clipboard formats. This includes numeric formula results. For example, a result of `0.125` displayed as `13%` copies as `0.125`. Dates still follow the Formatting setting. A newly entered or unsaved formula may appear as its `=` formula text because it has no trustworthy calculated value yet.
 
 Formula-aware copy and move semantics use Table Viewer-specific attributes in the HTML clipboard payload. Other applications ignore those attributes. Excel's standard HTML clipboard data exposes cached values rather than formula source, so formulas copied from Excel into Table Viewer paste as values. Another application receives the public value or unsaved formula text described above.

@@ -146,6 +146,45 @@ async function paste_cell(page: Page, column: number, data: { html: string; text
     }, data);
 }
 
+test('Copy sends unrounded Excel numbers to another worksheet', async () => {
+    const { file, page } = await open_file('decimal.xlsx', Buffer.from(build_fixture_xlsx({
+        numberFormats: ['0.00'],
+        sheets: [{
+            name: 'Source',
+            body: '<sheetData>' + row(1, [cell('A1', 'Amount'), cell('B1', 'Label')])
+                + row(2, [cell('A2', 1.2345, 4), cell('B2', 'First')])
+                + row(3, [cell('A3', 2), cell('B3', 'Next')]) + '</sheetData>',
+        }, sheet('Target', [['Value', 'Name'], [0, 'Left'], [3, 'Right']])],
+    })));
+    await expect.poll(() => body(page)).toEqual(['1.2345|First', '2|Next']);
+    await select_cell(page, 0);
+    // Use the desktop Edit menu's Copy path. Capture both standard formats
+    // in this window only, without writing to the system clipboard.
+    const data = await page.evaluate(() => new Promise<{ html: string; text: string }>((resolve) => {
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                async write([item]: ClipboardItem[]) {
+                    const text = await (await item.getType('text/plain')).text();
+                    const html = await (await item.getType('text/html')).text();
+                    resolve({ html, text });
+                },
+                async writeText(text: string) { resolve({ html: '', text }); },
+            },
+        });
+        window.postMessage({ type: 'editCommand', command: 'copy' }, '*');
+    }));
+    expect(data.text).toBe('1.2345');
+    expect(data.html).toContain('1.2345');
+    await page.locator('.sheet-tab', { hasText: 'Target' }).click();
+    await expect.poll(() => body(page)).toEqual(['0|Left', '3|Right']);
+    await paste_cell(page, 0, data);
+    await save_changes(page);
+    await expect.poll(() => ZipPackage.open(new Uint8Array(fs.readFileSync(file)))
+        .read_text('/xl/worksheets/sheet2.xml')).toContain('<c r="A2"><v>1.2345</v></c>');
+    expect(await take_dialogs(app!)).toEqual([]);
+});
+
 test('copying a pending Undo keeps the stored number and style across Save and Redo', async () => {
     test.setTimeout(120_000);
     const { file, page } = await open_file('copy.xlsx', Buffer.from(build_fixture_xlsx({

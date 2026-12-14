@@ -58,6 +58,7 @@ export interface ExcelHeaderPlanningSheet {
     readonly estimatedRowBytes?: number;
     readonly merges: readonly Readonly<MergeRange>[];
     readonly hasFormatting: boolean;
+    readonly copyRawNumbers?: true;
     readonly formulaDependencies?: PackedFormulaDependencies;
     readonly optionalFormulaDependencies?: PackedFormulaDependencies;
     readonly formulaCache?: import('../xlsx-formula-cache').FormulaCacheDependencies;
@@ -271,6 +272,7 @@ export class ExcelHeaderDataSource implements DataSource {
                         sheet.physical.merges.map((merge) => Object.freeze({ ...merge })),
                     ),
                     hasFormatting: sheet.physical.hasFormatting,
+                    copyRawNumbers: sheet.physical.copyRawNumbers,
                     formulaDependencies: sheet.physical.formulaDependencies,
                     formulaCache: sheet.physical.formulaCache,
                     optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
@@ -609,6 +611,7 @@ function project_sheet(
         estimatedRowBytes: sheet.physical.estimatedRowBytes,
         merges: sheet.physical.merges,
         hasFormatting: sheet.physical.hasFormatting,
+        copyRawNumbers: sheet.physical.copyRawNumbers,
         formulaDependencies: sheet.physical.formulaDependencies,
         formulaCache: sheet.physical.formulaCache,
         optionalFormulaDependencies: sheet.physical.optionalFormulaDependencies,
@@ -673,6 +676,7 @@ export function project_excel_header_sheet(
             ? project_header_merges(sheet.merges, header_row)
             : sheet.merges.map((merge) => ({ ...merge })),
         hasFormatting: sheet.hasFormatting,
+        ...(sheet.copyRawNumbers ? { copyRawNumbers: true as const } : {}),
         ...(sheet.hyperlinkRanges?.length ? { hyperlinkRanges: sheet.hyperlinkRanges } : {}),
         ...(sheet.formulaDependencies?.length
             ? { formulaDependencies: sheet.formulaDependencies }

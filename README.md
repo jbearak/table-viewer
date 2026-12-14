@@ -127,6 +127,7 @@ It also removes other friction from reading tables:
 - Click, drag, or shift-click to select cells
 - Arrow keys to navigate. In read-only files (`.xls`, `.dta`, Parquet, comparisons, previews), `h`/`j`/`k`/`l` navigate too; in a file you can edit, typing a letter starts editing the selected cell
 - `Ctrl+C` / `Cmd+C` to copy selected cells as tab-separated text
+- In `.xlsx` workbooks, Copy keeps the unrounded number. For example, a value of `1.2345` displayed as `1.23` copies as `1.2345`, and `50%` copies as `0.5`
 - Right-click context menus for copying, selecting or hiding rows and columns, and choosing an Excel row as the header
 
 **Cell highlights**

@@ -194,13 +194,15 @@ export function copy_truncation_message(
     return `Copied data was clipped: ${clauses.join('; ')}.`;
 }
 
-/**
- * The text Copy writes for a loaded cell: what it displays with Formatting on,
- * its raw value with Formatting off. A paste compares against this to tell
- * the cell's own copied text from a new value (see GridShell's paste path).
- */
-export function copied_cell_text(cell: RenderedCell, show_formatting: boolean): string {
-    return show_formatting ? cell.formatted : get_raw_cell_text(cell.raw);
+/** XLSX keeps numeric precision even with Formatting on. Other formats
+ * can have labels for numeric codes, so keep their usual display setting. */
+type CopyFormatting = boolean | 'exceptNumbers';
+
+export function copied_cell_text(cell: RenderedCell, formatting: CopyFormatting): string {
+    if (!formatting || (formatting === 'exceptNumbers' && cell.rawType === 'number')) {
+        return get_raw_cell_text(cell.raw);
+    }
+    return cell.formatted;
 }
 
 /**
@@ -252,7 +254,7 @@ export function format_selection_tsv(
     selection: CopySelection,
     get_row: (row: number) => (RenderedCell | null)[] | undefined,
     merge_index: MergeIndex,
-    show_formatting: boolean,
+    formatting: CopyFormatting,
     max_rows: number = DEFAULT_MAX_ROWS,
     /** Each emitted row's display row and cell texts, as they are joined. */
     on_row?: (display_row: number, cells: readonly string[]) => void,
@@ -298,7 +300,7 @@ export function format_selection_tsv(
                 cells.push('');
                 continue;
             }
-            cells.push(copied_cell_text(cell, show_formatting));
+            cells.push(copied_cell_text(cell, formatting));
         }
         if (limits.max_bytes !== undefined) {
             const line_bytes = tsv_line_bytes(cells, lines.length > 0);

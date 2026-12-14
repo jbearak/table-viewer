@@ -340,6 +340,20 @@ describe('CompareDataSource', () => {
         expect(meta(undefined, undefined)).toBeUndefined();
     });
 
+    it('keeps display labels when a compared worksheet includes deleted rows from a labeled source', () => {
+        const numeric = (rows: string[][]) => {
+            const source = new FixtureSource([{ name: 'Sheet1', rows }]);
+            const meta = source.meta();
+            meta.sheets[0].copyRawNumbers = true;
+            source.meta = () => meta;
+            return source;
+        };
+        const modified = numeric([['a']]);
+        const original = new FixtureSource([{ name: 'Sheet1', rows: [['a'], ['b']] }]);
+        expect(new CompareDataSource(modified, original).meta().sheets[0].copyRawNumbers).toBeUndefined();
+        expect(new CompareDataSource(modified, numeric([['a'], ['b']])).meta().sheets[0].copyRawNumbers).toBe(true);
+    });
+
     it('leaves the modified meta untouched when it is already the larger side', () => {
         const source = compare([['a']], [['a'], ['b']]);
         expect(source.meta().sheets[0].rowCount).toBe(2);

@@ -198,6 +198,8 @@ export interface SheetMeta {
     readsFileOnDemand?: true;
     merges: MergeRange[];             // from types.ts (rowSpan + colSpan)
     hasFormatting: boolean;
+    /** Copy numeric scalars without display rounding, even in a read-only view. */
+    copyRawNumbers?: true;
     /** Workbook-resolved A1 references used to invalidate cached formula results. */
     formulaDependencies?: PackedFormulaDependencies;
     /**

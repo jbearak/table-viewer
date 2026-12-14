@@ -79,6 +79,7 @@ export class XlsxDataSource implements DataSource {
                 merges: s.merges,
                 ...(s.hyperlinkRanges?.length ? { hyperlinkRanges: s.hyperlinkRanges } : {}),
                 hasFormatting: s.hasFormatting,
+                copyRawNumbers: true as const,
                 ...(s.formulaDependencies?.length
                     ? { formulaDependencies: s.formulaDependencies }
                     : {}),

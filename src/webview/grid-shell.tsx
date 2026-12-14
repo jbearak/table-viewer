@@ -237,12 +237,13 @@ import {
     type ParsedCellEdit,
     type EqualsIntent,
 } from '../cell-edit-model';
-import { cell_date_serial, format_xlsx_edit_preview, type XlsxNumberFormat } from '../spreadsheet-format';
+import { cell_date_serial, format_xlsx_edit_preview, number_format_is_date, type XlsxNumberFormat } from '../spreadsheet-format';
 import { MAX_SHEET_ROWS } from '../spreadsheet-safety';
 import type { CopiedCellVersions } from './copied-cell-versions';
 import { recordTextCopy, type TextCopyRow } from './glide-data-grid/data-editor/copy-paste';
 import { joinSelectionRanges } from './glide-data-grid/data-editor/data-editor-fns';
 import {
+    is_text_number_format,
     xlsx_edit_writes_formula,
     xlsx_runs_require_inline_string,
     xlsx_number_read_back,
@@ -741,6 +742,12 @@ function pending_rendered_cell(
         && xlsx_edit_writes_formula(raw, cell?.valueRuns?.runs)
         ? raw
         : undefined;
+    // Newly inserted rows have editor text instead of a loaded scalar.
+    // Give Copy the same numeric distinction it gets after Save.
+    const numeric = format.kind === 'xlsx' && cell?.valueRuns === undefined
+        && !is_text_number_format(number_format?.code) ? xlsx_number_read_back(raw) : undefined;
+    const is_number = numeric !== undefined
+        && !(number_format && number_format_is_date(number_format, Number(numeric)));
     return {
         raw: formula === undefined ? raw : '',
         // A number with no number format displays through General once saved.
@@ -755,7 +762,7 @@ function pending_rendered_cell(
         ...(number_format === undefined ? {} : { numberFormat: number_format }),
         bold: font_style?.bold ?? false,
         italic: font_style?.italic ?? false,
-        rawType: raw === '' ? 'empty' : 'string',
+        rawType: raw === '' ? 'empty' : is_number ? 'number' : 'string',
     };
 }
 
@@ -10400,16 +10407,13 @@ export function GridShell({
         ],
     );
 
+    const copy_formatting = show_formatting && sheet_meta.copyRawNumbers ? 'exceptNumbers' : show_formatting;
+
     /**
-     * Whether pasted text is what Copy writes for this source cell, so the
-     * paste puts back the value the cell already holds.
-     *
-     * Copy writes a cell's display text, and a paste reads it back as typed
-     * text: `6/1/23` in a date cell, `50%`, a rounded `3.14` or a formula's
-     * result would each replace the value it was copied from, as typing them
-     * would. A cell that shows exactly the pasted text, with no pending
-     * value edit (a pending link alone is not one), keeps its value. Formula text is a formula decision even when it
-     * matches (see `formula_gesture`), so it still pastes.
+     * Pasting a cell's own copied value back should leave the cell alone.
+     * Treating it as typed text could turn a date into a string or replace
+     * a formula with its result. Formula source still goes through
+     * `formula_gesture`.
      *
      * Asked only of a verified copy returning to the cell it was copied from
      * (`copiedFrom`). Other text that merely looks the same, such as `6` over
@@ -10427,9 +10431,9 @@ export function GridShell({
             ) return false;
             if (edit_syntax === 'markdown' && xlsx_edit_writes_formula(text, undefined)) return false;
             const cell = get_cell_for_source_ref.current(source_row, source_column);
-            return cell != null && copied_cell_text(cell, show_formatting) === text;
+            return cell != null && copied_cell_text(cell, copy_formatting) === text;
         },
-        [edit_syntax, show_formatting, store],
+        [copy_formatting, edit_syntax, store],
     );
 
     /**
@@ -12774,7 +12778,7 @@ export function GridShell({
                 return row_cells_read;
             },
             merge_index,
-            show_formatting,
+            copy_formatting,
             max_rows,
             (display_row, texts) => {
                 const projected = pending_projection.row_at(display_row);
@@ -12862,7 +12866,7 @@ export function GridShell({
         sheet_meta.columnCount,
         sheet_meta.columnNamesShortened,
         sheet_meta.pagedByMeasuredText,
-        show_formatting,
+        copy_formatting,
         safe_write_to_clipboard,
         store,
     ]);
@@ -13095,9 +13099,9 @@ export function GridShell({
         const cells = get_row(projected?.kind === 'source' ? projected.sourceDisplayRow : display_row);
         return tsv_line_bytes(copy_columns.map((column) => {
             const cell = cells?.[column];
-            return cell == null ? '' : copied_cell_text(cell, show_formatting);
+            return cell == null ? '' : copied_cell_text(cell, copy_formatting);
         }), has_previous);
-    }, [copy_columns, get_row, pending_projection, show_formatting]);
+    }, [copy_columns, copy_formatting, get_row, pending_projection]);
     const copy_sheet = useCallback(async () => {
         if (row_count === 0 || display_column_count === 0) return;
         // A page carries every source column even when most are hidden, so the

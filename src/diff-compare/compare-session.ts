@@ -525,6 +525,11 @@ export class CompareDataSource implements DataSource {
                 // actually happened.
                 const alignment = this.alignments.get(sheet_index)!;
                 const row_count = alignment.rows.length;
+                // Deleted rows come from the original. In a mixed-format
+                // comparison they may use labels for numeric codes.
+                if (alignment.deletedRows && sheet.copyRawNumbers && !original_sheet.copyRawNumbers) {
+                    sheet = { ...sheet, copyRawNumbers: undefined };
+                }
                 const column_count = Math.max(sheet.columnCount, original_sheet.columnCount);
                 const merges = project_merges(sheet.merges, alignment.rows);
                 const has_formatting = sheet.hasFormatting || original_sheet.hasFormatting;

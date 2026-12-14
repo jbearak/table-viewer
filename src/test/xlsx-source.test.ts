@@ -109,6 +109,7 @@ describe('XlsxDataSource', () => {
         const people = ds.meta().sheets[0];
         const inventory = ds.meta().sheets[1];
         expect(people.columnNames).toEqual(['Name', 'Age', 'Active', 'Joined']);
+        expect(people.copyRawNumbers).toBe(true);
         expect(people.rowCount).toBe(2);
         expect(inventory.columnNames).toEqual(['Product', 'Price', 'Quantity']);
         expect(ds.read_rows(0, 0, 1).rows[0][0]?.raw).toBe('Alice');
@@ -117,6 +118,7 @@ describe('XlsxDataSource', () => {
             .toEqual([ds.read_rows(0, 0, 1).rows[0][3]?.raw, 'Alice']);
 
         ds.set_override('People', 'off');
+        expect(ds.meta().sheets[0].copyRawNumbers).toBe(true);
         expect(ds.meta().sheets[0].rowCount).toBe(3);
         expect(ds.read_rows(0, 0, 1).rows[0][0]?.raw).toBe('Name');
     });

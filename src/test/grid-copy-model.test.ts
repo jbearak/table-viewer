@@ -49,6 +49,26 @@ describe('display_row_indices', () => {
 });
 
 describe('format_selection_tsv', () => {
+    it('copies unrounded XLSX numbers and counts the text actually copied', () => {
+        const row: RenderedCell[] = [
+            { ...cell('1.2345', '1.23'), rawType: 'number' },
+            { ...cell('0.125', '13%'), rawType: 'number', formula: '=1/8' },
+            { ...cell('2023-06-01', '6/1/23'), rawType: 'date', numericRaw: 45078 },
+            { ...cell('001'), rawType: 'string' },
+            { ...cell('#DIV/0!'), rawType: 'error' },
+        ];
+        const selection = { y: 0, height: 2, source_columns: [0, 1, 2, 3, 4] };
+        const get_row = loader({ 0: row, 1: row });
+        const line = '1.2345\t0.125\t6/1/23\t001\t#DIV/0!';
+        const budget = { max_bytes: utf8_length(line) * 2 };
+        const result = format_selection_tsv(selection, get_row, NO_MERGES, 'exceptNumbers', 2, undefined, budget);
+        expect(result.text).toBe(line);
+        expect(result.rowCapped).toBe(true);
+        // Other formats can use a number's display text for a label.
+        const labeled = format_selection_tsv(selection, get_row, NO_MERGES, true, 2, undefined, budget);
+        expect(labeled.text.split('\n')).toEqual(Array(2).fill('1.23\t13%\t6/1/23\t001\t#DIV/0!'));
+    });
+
     it('copies a single cell', () => {
         const get_row = loader({ 0: [cell('a'), cell('b')] });
         const out = format_selection_tsv(
