@@ -92,6 +92,13 @@ const MAX_STORED_STRING = 1 << 20;
 const MAX_STORED_NODES = 100_000;
 const MAX_STORED_DEPTH = 4;
 const MAX_STORED_ATTRIBUTES = 32;
+/**
+ * Most characters one stored cell may hold in all, text, attributes, formula
+ * and value together: a bound on what a webview can hand the host, far past
+ * any cell a spreadsheet program writes. A string over Excel's 32,767
+ * characters is still the file's own content, so it is kept whole, never cut.
+ */
+const MAX_STORED_CELL_CHARACTERS = 4 << 20;
 
 const CELL_TYPES: ReadonlySet<string> = new Set(['n', 's', 'str', 'b', 'e', 'inlineStr', 'd']);
 
@@ -106,9 +113,22 @@ const ALLOWED_CHILDREN: Readonly<Record<string, ReadonlySet<string>>> = {
     ]),
 };
 
-const ATTRIBUTE_NAME = /^(?:xml:space|[A-Za-z][A-Za-z0-9]*)$/;
+/** The attributes each string-item element may carry, as SpreadsheetML defines them. */
+const ALLOWED_ATTRIBUTES: Readonly<Record<string, ReadonlySet<string>>> = (() => {
+    const val = new Set(['val']);
+    return {
+        t: new Set(['xml:space']),
+        rPh: new Set(['sb', 'eb']),
+        phoneticPr: new Set(['fontId', 'type', 'alignment']),
+        b: val, i: val, strike: val, condense: val, extend: val, outline: val, shadow: val,
+        u: val, vertAlign: val, sz: val, rFont: val, family: val, charset: val, scheme: val,
+        color: new Set(['auto', 'indexed', 'rgb', 'theme', 'tint']),
+    };
+})();
 const NUMBER_TEXT = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
 const DIGITS = /^\d{1,10}$/;
+/** A 1-based record index (`cm`, `vm`). */
+const RECORD_INDEX = /^[1-9]\d{0,9}$/;
 const ERROR_LITERALS: ReadonlySet<string> = new Set([
     '#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A', '#GETTING_DATA',
     '#SPILL!', '#CALC!', '#FIELD!', '#BLOCKED!', '#CONNECT!', '#BUSY!', '#UNKNOWN!', '#PYTHON!',
@@ -129,16 +149,20 @@ function is_stored_string(value: unknown): value is string {
     return typeof value === 'string' && value.length <= MAX_STORED_STRING;
 }
 
+/** Characters left in one stored cell's budget (`MAX_STORED_CELL_CHARACTERS`). */
+interface StoredBudget { characters: number }
+
 /** An owned, frozen copy of a string item's children, or undefined when invalid. */
-function own_stored_xml(value: unknown): readonly StoredXmlContent[] | undefined {
+function own_stored_xml(value: unknown, budget: StoredBudget): readonly StoredXmlContent[] | undefined {
     let nodes = 0;
+    const spend = (text: string): boolean => (budget.characters -= text.length) >= 0;
     const walk = (children: unknown, parent: string, depth: number): StoredXmlContent[] | undefined => {
         if (!Array.isArray(children) || depth > MAX_STORED_DEPTH) return undefined;
         const out: StoredXmlContent[] = [];
         for (const child of children as unknown[]) {
             if (++nodes > MAX_STORED_NODES) return undefined;
             if (typeof child === 'string') {
-                if (!is_stored_string(child)) return undefined;
+                if (!is_stored_string(child) || !spend(child)) return undefined;
                 // Only `t` holds text; elsewhere only the whitespace between tags.
                 if (parent !== 't' && child.trim() !== '') return undefined;
                 out.push(child);
@@ -156,8 +180,10 @@ function own_stored_xml(value: unknown): readonly StoredXmlContent[] | undefined
                 for (const pair of child.a as unknown[]) {
                     if (!Array.isArray(pair) || pair.length !== 2) return undefined;
                     const [name, text] = pair as unknown[];
-                    if (typeof name !== 'string' || !ATTRIBUTE_NAME.test(name) || seen.has(name)) return undefined;
-                    if (!is_stored_string(text)) return undefined;
+                    if (typeof name !== 'string' || seen.has(name)) return undefined;
+                    // Never a namespace declaration or any name the element doesn't define.
+                    if (!(ALLOWED_ATTRIBUTES[child.n]?.has(name) ?? false)) return undefined;
+                    if (!is_stored_string(text) || !spend(text)) return undefined;
                     seen.add(name);
                     attributes.push(Object.freeze([name, text] as const));
                 }
@@ -196,15 +222,19 @@ export function own_stored_cell(value: unknown): StoredCell | undefined {
     if (s !== undefined && (typeof s !== 'number' || !Number.isSafeInteger(s) || s < 0 || s > 0xffff_ffff)) {
         return undefined;
     }
-    for (const digits of [cm, vm]) {
-        if (digits !== undefined && (typeof digits !== 'string' || !DIGITS.test(digits))) return undefined;
+    for (const index of [cm, vm]) {
+        if (index !== undefined && (typeof index !== 'string' || !RECORD_INDEX.test(index))) return undefined;
     }
     if (ph !== undefined && ph !== '0' && ph !== '1' && ph !== 'true' && ph !== 'false') return undefined;
     if (f !== undefined && !is_stored_string(f)) return undefined;
     if (v !== undefined && !is_stored_string(v)) return undefined;
+    const budget: StoredBudget = {
+        characters: MAX_STORED_CELL_CHARACTERS - ((f as string | undefined)?.length ?? 0) - ((v as string | undefined)?.length ?? 0),
+    };
+    if (budget.characters < 0) return undefined;
     const type = (t ?? 'n') as StoredCellType;
-    const is = value.is === undefined ? undefined : own_stored_xml(value.is);
-    const si = value.si === undefined ? undefined : own_stored_xml(value.si);
+    const is = value.is === undefined ? undefined : own_stored_xml(value.is, budget);
+    const si = value.si === undefined ? undefined : own_stored_xml(value.si, budget);
     if ((value.is !== undefined && is === undefined) || (value.si !== undefined && si === undefined)) return undefined;
     if (is !== undefined && type !== 'inlineStr') return undefined;
     if (si !== undefined && (type !== 's' || f !== undefined)) return undefined;

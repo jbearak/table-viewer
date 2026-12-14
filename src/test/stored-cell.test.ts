@@ -31,8 +31,25 @@ describe('own_stored_cell', () => {
         ['an attribute name that is not one', { t: 'inlineStr', is: [{ n: 't', a: [['a"b', 'x']], c: ['a'] }] }],
         ['a style that is not an index', { s: -1, v: '1' }],
         ['an unknown field', { v: '1', r: 'A1' }],
+        ['a namespace declaration', { t: 'inlineStr', is: [{ n: 't', a: [['xmlns', 'urn:x']], c: ['a'] }] }],
+        ['a prefixed namespace declaration', { t: 'inlineStr', is: [{ n: 't', a: [['xmlns:x', 'urn:x']], c: ['a'] }] }],
+        ['an attribute its element does not define', { t: 'inlineStr', is: [{ n: 'r', a: [['val', '1']], c: [{ n: 't', c: ['a'] }] }] }],
+        ['cell metadata record 0', { v: '1', cm: '0' }],
+        ['value metadata record 0', { v: '1', vm: '0' }],
+        ['more than a cell could hold, shared or not', {
+            t: 'inlineStr', is: Array.from({ length: 8 }, () => ({ n: 'r', c: [{ n: 't', c: ['x'.repeat(1 << 20)] }] })),
+        }],
     ])('refuses %s', (_name, value) => {
         expect(own_stored_cell(value)).toBeUndefined();
+    });
+
+    it('keeps text past a cell\'s 32,767 characters whole: it is the file\'s own', () => {
+        const long = 'y'.repeat(40_000);
+        expect(own_stored_cell({ t: 'inlineStr', is: [{ n: 't', c: [long] }] })?.is).toEqual([{ n: 't', c: [long] }]);
+        expect(own_stored_cell({ t: 'inlineStr', is: [{ n: 'r', c: [
+            { n: 'rPr', c: [{ n: 'color', a: [['rgb', 'FFFF0000']] }, { n: 'sz', a: [['val', '11']] }] },
+            { n: 't', a: [['xml:space', 'preserve']], c: ['a'] },
+        ] }] })).toBeDefined();
     });
 
     it('refuses a restore of other text than its own', () => {
