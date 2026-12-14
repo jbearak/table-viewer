@@ -30,6 +30,8 @@ import {
     has_pending_structural_changes,
     assert_pending_changes_encoded_bound,
     assert_pending_user_changes_encoded_bound,
+    assert_json_encoded_bound,
+    MAX_PENDING_USER_CHANGES_ENCODED_BYTES,
     is_valid_hyperlink,
     MAX_PENDING_APPENDED_ROWS,
     own_pending_structural_changes,
@@ -3400,6 +3402,9 @@ export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
     return changed_from_original;
 }
 
+/** Room `save_restores_exceed_durable_bound` leaves for the empty structural fields the host adds. */
+const DURABLE_SLOT_FIELDS_HEADROOM_BYTES = 1024;
+
 /**
  * Whether the restores (`CsvDirtyEntry.storedValue`) in a Save's worksheets
  * take any worksheet's durable copy of the Save past its encoded-byte bound,
@@ -3410,14 +3415,29 @@ export function dirty_entry_value_changed(entry: CsvDirtyEntry): boolean {
  * the host's reserved conflict bytes stand in for it.
  */
 export function save_restores_exceed_durable_bound(
-    worksheets: readonly { readonly dirtyEdits: Readonly<Record<string, CsvDirtyEntry>>; readonly structuralChanges?: unknown }[],
+    worksheets: readonly {
+        readonly target?: WorksheetTarget;
+        readonly dirtyEdits: Readonly<Record<string, CsvDirtyEntry>>;
+        readonly structuralChanges?: unknown;
+    }[],
 ): boolean {
-    const fits = (dirty_edits: Readonly<Record<string, CsvDirtyEntry>>, structural: unknown): boolean => {
+    // Measured as the host measures the worksheet's pending state, its target
+    // fields included, less room for the structural fields it fills in empty
+    // (`formatTemplates`, `appendedRows`, `tailRemovals`, `conflicts`, about
+    // 100 bytes), so no Save keeps restores the host's bound then refuses.
+    const fits = (
+        worksheet: (typeof worksheets)[number],
+        dirty_edits: Readonly<Record<string, CsvDirtyEntry>>,
+        headroom: number,
+    ): boolean => {
         try {
-            assert_pending_user_changes_encoded_bound({
+            assert_json_encoded_bound({
+                ...(worksheet.target ?? {}),
                 cells: dirty_edits,
-                ...(structural !== null && typeof structural === 'object' ? structural : {}),
-            });
+                ...(worksheet.structuralChanges !== null && typeof worksheet.structuralChanges === 'object'
+                    ? worksheet.structuralChanges
+                    : {}),
+            }, MAX_PENDING_USER_CHANGES_ENCODED_BYTES - headroom);
             return true;
         } catch {
             return false;
@@ -3427,11 +3447,12 @@ export function save_restores_exceed_durable_bound(
     for (const worksheet of worksheets) {
         const entries = Object.entries(worksheet.dirtyEdits);
         if (!entries.some(([, entry]) => entry.storedValue !== undefined)) continue;
-        if (fits(worksheet.dirtyEdits, worksheet.structuralChanges)) continue;
-        // Too large even as text: left to fail as it would.
+        if (fits(worksheet, worksheet.dirtyEdits, DURABLE_SLOT_FIELDS_HEADROOM_BYTES)) continue;
+        // Too large even as text, by the host's own bound less nothing: left
+        // to fail as it would.
         const typed = Object.fromEntries(entries.map(([key, entry]) =>
             [key, entry.storedValue === undefined ? entry : copy_dirty_entry(entry, { storedValue: undefined })]));
-        if (fits(typed, worksheet.structuralChanges)) exceeds = true;
+        if (fits(worksheet, typed, 0)) exceeds = true;
     }
     return exceeds;
 }

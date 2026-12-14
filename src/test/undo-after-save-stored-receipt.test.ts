@@ -13,8 +13,9 @@ import { cell_edit_base, type EditableSourceCell } from '../cell-edit-model';
 import { cell_key } from '../cell-key';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { MAX_STORED_CELL_RECEIPT_CELLS, own_saved_stored_cells, stored_cell_writes_for } from '../stored-cell-receipt';
-import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, save_restores_exceed_durable_bound, type CsvDirtyEntry, type CsvObservedFileBase, type CsvSaveOperation, type TerminalCsvSaveLifecycle, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
+import { copy_dirty_entry, dirty_entry_writes_value, make_dirty_entry, own_wire_pending_changes, save_restores_exceed_durable_bound, type CsvDirtyEntry, type CsvObservedFileBase, type CsvSaveOperation, type TerminalCsvSaveLifecycle, type CsvSaveWorksheetOperation, type WorksheetTarget } from '../types';
 import { csv_save_operations_equal, saved_history_cells, terminal_csv_save_settles_operation } from '../webview/csv-save-lifecycle';
+import { assert_pending_user_changes_encoded_bound, MAX_PENDING_USER_CHANGES_ENCODED_BYTES } from '../pending-changes';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import {
     absent_overlay,
@@ -1178,6 +1179,60 @@ describe('Undo after Save of more restores than the Save\'s durable copy holds',
             const sheet = part_text(viewer.file.bytes, SHEET_PATH)!;
             expect(sheet).toContain('<c r="A1"><v>0.5</v></c>');
             expect(sheet).toContain(`<c r="A${count}"><v>${count - 1}.5</v></c>`);
+        } finally {
+            viewer.dispose();
+        }
+    }, 120_000);
+
+    it('drops them for a Save that fits the cells alone but not the host\'s pending state for the worksheet', async () => {
+        // Restores, then one cell of text sized so that the cells alone just
+        // fit the bound: the host also counts the worksheet's name and the
+        // structural fields it fills in empty, and drops the renderer's
+        // publication of them as malformed.
+        // As many restores as leave about 15 KB of the bound for the text,
+        // which stays within a cell's 32,767 characters.
+        const size = (n: number) => JSON.stringify({ cells: restores(n) }).length;
+        const per_cell = (size(51_000) - size(50_000)) / 1_000;
+        const count = 50_000 + Math.floor((MAX_PENDING_USER_CHANGES_ENCODED_BYTES - 15_000 - size(50_000)) / per_cell);
+        const cells = restores(count);
+        const fits_alone = (length: number): boolean => {
+            try {
+                assert_pending_user_changes_encoded_bound({ cells: { ...cells, [`${count}:1`]: make_dirty_entry('x'.repeat(length), '') } });
+                return true;
+            } catch {
+                return false;
+            }
+        };
+        let low = 0;
+        let high = 32_767;
+        while (low < high) {
+            const middle = Math.ceil((low + high) / 2);
+            if (fits_alone(middle)) low = middle;
+            else high = middle - 1;
+        }
+        expect(low).toBeGreaterThan(0);
+        expect(low).toBeLessThan(32_767);
+        cells[`${count}:1`] = make_dirty_entry('x'.repeat(low), '');
+        const target = { sheetIndex: 0, sheetName: 'Data' };
+        const publication = (dirty: Record<string, CsvDirtyEntry>) => ({
+            ...target, cells: dirty, formatTemplates: [], appendedRows: [], tailRemovals: [], conflicts: [],
+        });
+        expect(own_wire_pending_changes(publication(cells))).toBeUndefined();
+        expect(save_restores_exceed_durable_bound([{ target, dirtyEdits: cells }])).toBe(true);
+        const store = create_edit_session_store({ session_id: 's' }, cells);
+        store.drop_restores('s');
+        const typed = Object.fromEntries(store.snapshot()) as Record<string, CsvDirtyEntry>;
+        expect(own_wire_pending_changes(publication(typed))).toBeDefined();
+
+        const viewer = await open_xlsx(workbook(count + 1), { state: { excelFirstRowHeaders: { Data: 'off' } } });
+        try {
+            const result = await viewer.save([{ sheetIndex: 0, cells: typed }], { storedCellKeys: [{ sheetIndex: 0, keys: [] }] }) as {
+                success: boolean;
+                lifecycle: TerminalCsvSaveLifecycle;
+            };
+            expect(result).toMatchObject({ success: true });
+            const echoed = (result.lifecycle as { readonly operation: CsvSaveOperation }).operation;
+            expect(terminal_csv_save_settles_operation(result.lifecycle, sent(echoed, typed))).toBe(true);
         } finally {
             viewer.dispose();
         }
