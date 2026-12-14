@@ -800,8 +800,9 @@ export interface SavedCellContent {
  * there, while the file still holds the one the Save left. A side that
  * already restores a stored cell from an earlier Save follows this one when
  * this Save wrote over exactly the cell that restore expects, so a chain of
- * Saves on one cell still puts back the first cell. Anything else is left as
- * it is: a restore expecting another cell is a conflict when it is saved.
+ * Saves on one cell still puts back the first cell, and drops it when this
+ * Save's receipt was left out. Anything else is left as it is: a restore
+ * expecting another cell is a conflict when it is saved.
  */
 function value_restored_over_saved(
     state: CellOverlayState,
@@ -809,7 +810,15 @@ function value_restored_over_saved(
     saved: SavedCellContent,
 ): HistoryValue {
     const stored = saved.stored;
-    if (stored === undefined) return value;
+    if (stored === undefined) {
+        // A Save that wrote the value without saying what it left (its
+        // receipt was left out) wrote over the cell every restore here
+        // expects: such a side is replayed by its text, as without receipts,
+        // never by a stored cell from before that Save.
+        if (saved.value === undefined || value.restore === undefined) return value;
+        const { restore: _dropped, ...text } = value;
+        return text;
+    }
     if (!value_in_overlay(state)) {
         // Only a value the Save wrote over has an earlier stored cell to restore.
         if (saved.value === undefined || value.restore !== undefined) return value;

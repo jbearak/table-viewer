@@ -621,7 +621,25 @@ describe('Undo after Save restores the stored cell exactly, across other changes
         expect(await cell.save(undone)).toMatchObject({ success: true });
         expect(saved_cell(cell.viewer.file.bytes, 'A1'))
             .toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">9007199254740992</t></is></c>');
-    }, 60_000);});
+    }, 60_000);    it('replays by text a restore an earlier receipt recorded, across a Save whose receipt was left out', async () => {
+        const cell = await open_cell({ stored: '<c r="A1"><v>9007199254740993</v></c>' });
+        viewer = cell.viewer;
+        await cell.edit_and_save('abc');
+        await cell.edit_and_save('xyz', 0, { storedCellKeys: [{ sheetIndex: 0, keys: ['not a key'] }] });
+        const revision = cell.physical_revision();
+        expect(await cell.save(cell.replay('undo'))).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">abc</t></is></c>');
+        await cell.settle(revision);
+        // The first Save's receipt recorded the number, but the second Save
+        // wrote over the cell without saying what it left: Undo writes text.
+        const undone = cell.replay('undo');
+        expect(undone[cell.key]).toMatchObject({ value: cell.shown.text });
+        expect(undone[cell.key]!.storedValue).toBeUndefined();
+        expect(await cell.save(undone)).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1'))
+            .toBe('<c r="A1" t="inlineStr"><is><t xml:space="preserve">9007199254740992</t></is></c>');
+    }, 60_000);
+});
 
 describe('Undo after Save restores the stored cell exactly, through the host\'s refresh', () => {
     let viewer: OpenXlsx | undefined;
