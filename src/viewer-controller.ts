@@ -1792,30 +1792,33 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 assert_safe_xlsx_cell_text_length(committed_column_name(value).length);
                 header_edits.push({ col, value: committed_column_name(value) });
             }
+            const written = header_edit
+                ? committed_column_name(value)
+                : saved_formula_text(
+                    value,
+                    dirty_edits?.[key]?.value === value ? dirty_edits[key].formulaAnchors : undefined,
+                    sheet_index,
+                    worksheet_operation_index,
+                    structural,
+                    { rowIdentity: { kind: 'source', sourceRow: row }, sourceColumn: col },
+                    runs,
+                );
+            // The stored cell an Undo or Redo puts back, written exactly: a
+            // Header Row name too, though the rename checks read its committed
+            // name. A layout change that moves the cell moves the stored cell
+            // with it, and a formula it retargets is written as retargeted,
+            // without the result recorded for the old references.
+            const stored = moved_from === undefined && (header_edit || written === value)
+                ? restored_stored_cell(dirty_edits?.[key], value)
+                : undefined;
             cell_edits.push({
                 ...prospective_cell(row, col),
-                value: header_edit
-                    ? committed_column_name(value)
-                    : saved_formula_text(
-                        value,
-                        dirty_edits?.[key]?.value === value ? dirty_edits[key].formulaAnchors : undefined,
-                        sheet_index,
-                        worksheet_operation_index,
-                        structural,
-                        { rowIdentity: { kind: 'source', sourceRow: row }, sourceColumn: col },
-                        runs,
-                    ),
+                value: stored === undefined ? written : value,
                 ...(header_edit || kept_text ? { force_text: true } : {}),
                 ...(!header_edit && runs && runs.length > 0 ? { runs } : {}),
                 ...(moved_from === undefined ? {} : { movedFrom: moved_from }),
                 ...(value_edit_order === undefined ? {} : { valueEditOrder: value_edit_order }),
-                // A Header Row cell takes its stored cell back only when its
-                // name is the text as typed: the rename checks read that name.
-                // A layout change moves the cell; the stored cell moves with it.
-                ...(moved_from !== undefined || (header_edit && committed_column_name(value) !== value) ? {} : (() => {
-                    const stored = restored_stored_cell(dirty_edits?.[key], value);
-                    return stored === undefined ? {} : { stored };
-                })()),
+                ...(stored === undefined ? {} : { stored }),
             });
         }
         // Link edits come from the exact dirty entries, not `edits`: a

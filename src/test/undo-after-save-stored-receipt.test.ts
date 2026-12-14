@@ -709,3 +709,66 @@ describe('Undo after Save restores the stored cell exactly, or reports a conflic
         else expect(result).toMatchObject({ rejection: { reason: 'baseMismatch' } });
     });
 });
+
+it('restores a stored header with significant whitespace', async () => {
+    const original = '<c r="A1" t="inlineStr"><is><t xml:space="preserve">  Some   Name  </t></is></c>';
+    const cell = await open_cell({ stored: original, header: true });
+    try {
+        expect(cell.shown.text).toBe('  Some   Name  ');
+        await cell.edit_and_save('abc');
+        const undo = cell.replay('undo');
+        expect(undo[cell.key]?.storedValue?.cell).toBeDefined();
+        expect(await cell.save(undo)).toMatchObject({ success: true });
+        expect(saved_cell(cell.viewer.file.bytes, 'A1')).toBe(original);
+    } finally {
+        cell.viewer.dispose();
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    }
+});
+
+it('retargets a restored formula through a row insertion in the same Save', async () => {
+    const cell = await open_cell({ stored: '<c r="A1"><f>A2</f><v>1</v></c>' });
+    const { viewer } = cell;
+    try {
+        await cell.edit_and_save('abc');
+        const undone = cell.replay('undo');
+        expect(undone[cell.key]?.storedValue?.cell.f).toBe('A2');
+        const insert = await viewer.insert({ requestId: 'insert', anchor: 0, side: 'after' });
+        expect(insert).toMatchObject({ granted: true });
+        await viewer.settle('insert', true);
+        const id = insert.rowIds![0]!;
+        const result = await viewer.save([{
+            sheetIndex: 0,
+            cells: undone,
+            structural: {
+                formatTemplates: [insert.formatTemplate!],
+                appendedRows: [{
+                    id, origin: 'insert', cells: { 0: { value: '200' } },
+                    createdOrder: 1, formatTemplateId: insert.formatTemplate!.id,
+                }],
+                appendBasis: insert.appendBasis!,
+                rowLayout: {
+                    runs: [
+                        { kind: 'source', start: 0, count: 1 },
+                        { kind: 'pending', ids: [id] },
+                        { kind: 'source', start: 1, count: 1 },
+                    ],
+                    removedSourceRows: [],
+                    discardedPendingRows: [],
+                },
+                structuralBasis: viewer.basis(0),
+            },
+        }]);
+        expect(result).toMatchObject({ success: true });
+        expect(saved_cell(viewer.file.bytes, 'A2')).toContain('<v>200</v>');
+        expect(saved_cell(viewer.file.bytes, 'A3')).toContain('<v>1</v>');
+        expect(saved_cell(viewer.file.bytes, 'A1')).toContain('<f>A3</f>');
+    } finally {
+        viewer.dispose();
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    }
+});
