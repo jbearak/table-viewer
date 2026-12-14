@@ -370,9 +370,12 @@ function build_cell_xml(
             assert_safe_xlsx_formula_text(formula);
             assert_formula_delimiters_balanced(formula, ref);
             // The recorded result is kept only when this save calculated the
-            // same one: an input may have changed since it was recorded.
-            // Otherwise this save's result, or none, as for a typed formula.
-            if (formula_result !== stored.v) stored = { ...stored, t: undefined, v: formula_result };
+            // same number: an input may have changed since it was recorded,
+            // and a calculated result is a number, whatever type the recorded
+            // one had (`t="b"` with `<v>1</v>` is TRUE, not 1). Otherwise this
+            // save's result, or none, as for a typed formula.
+            const recorded_number = stored.t === undefined || stored.t === 'n';
+            if (!recorded_number || formula_result !== stored.v) stored = { ...stored, t: undefined, v: formula_result };
         }
         return stored_cell_xml(ref, stored, namespace_prefix);
     }
