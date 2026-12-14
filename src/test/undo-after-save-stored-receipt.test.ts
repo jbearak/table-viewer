@@ -1116,3 +1116,39 @@ describe('Undo after Save over a cell the refresh shows as other text than was t
         }
     }, 60_000);
 });
+
+describe('Undo after Save of more restores than the Save\'s durable copy holds', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        vscode_mock.__reset();
+        simulate_process_restart_for_tests();
+    });
+
+    it('saves them as the typed text, with no receipt, as a Save without receipts does', async () => {
+        // 60,000 restores take the durable copy past its 8 MiB; as typed text
+        // they fit, as they do without receipts.
+        const count = 60_000;
+        const body = `<sheetData>${Array.from({ length: count }, (_, row) => `<row r="${row + 1}"><c r="A${row + 1}"><v>${row}</v></c></row>`).join('')}</sheetData>`;
+        const viewer = await open_xlsx(build_fixture_xlsx({ sheets: [{ name: 'Data', body }] }), {
+            state: { excelFirstRowHeaders: { Data: 'off' } },
+        });
+        try {
+            const cells: Record<string, CsvDirtyEntry> = {};
+            for (let row = 0; row < count; row += 1) {
+                const value = `${row}.5`;
+                cells[`${row}:0`] = make_dirty_entry(value, String(row), undefined, undefined, undefined, undefined, {
+                    formattingKnown: true,
+                    storedValue: { value, cell: { v: `${row}.50` }, over: { v: String(row) } },
+                });
+            }
+            const result = await viewer.save([{ sheetIndex: 0, cells }], { storedCellKeys: [] });
+            expect(result).toMatchObject({ success: true });
+            expect(result).not.toHaveProperty('storedCells');
+            const sheet = part_text(viewer.file.bytes, SHEET_PATH)!;
+            expect(sheet).toContain('<c r="A1"><v>0.5</v></c>');
+            expect(sheet).toContain(`<c r="A${count}"><v>${count - 1}.5</v></c>`);
+        } finally {
+            viewer.dispose();
+        }
+    }, 120_000);
+});
