@@ -223,6 +223,7 @@ describe('saved_presentation_refusal', () => {
             '4:1': { value: 'x', base: 'x', link: null, baseLink: { url: 'https://example.com' } as never },
         } }],
         ['moved', { dirtyEdits: { '3:1': { value: 'new', base: 'old', movedFrom: { row: 1, column: 1 } as never } } }],
+        ['cloned', { dirtyEdits: { '3:1': { value: 'new', base: 'old', clonedFrom: { row: 1, col: 1 } as never } } }],
         ['formula', { dirtyEdits: { '3:1': { value: '=A1*2', base: 'old' } } }],
         ['nothing-saved', { dirtyEdits: {} }],
         ['bad-key', { dirtyEdits: { 'three:one': { value: 'new', base: 'old' } } }],

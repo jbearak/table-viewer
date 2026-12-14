@@ -1,4 +1,5 @@
 import { spill_formula, table_owner } from '../xlsx-formula-cache';
+import { create_own_save_transitions, own_save_transition, type OwnSaveTransitions } from './own-save-transitions';
 import { own_saved_stored_cells, stored_cell_writes_for, type WorksheetStoredCellWrites } from '../stored-cell-receipt';
 import { cell_key, parse_cell_key } from '../cell-key';
 import { perf_mark } from './perf-marks';
@@ -77,6 +78,7 @@ import {
     type PerFileState,
     type ScrollPosition,
     type SheetPendingEditCells,
+    type SavedCellsReceipt,
     type HistoryMenuProjection,
     type HostMessage,
     type SheetTransformState,
@@ -3451,6 +3453,12 @@ export function App(): React.JSX.Element {
         INITIAL_CSV_SAVE_PROJECTION,
     );
     const processed_save_receipts_ref = useRef(new Set<string>());
+    // What each `.xlsx` Save did to the stored cells, by save request, until
+    // history is rebased over that Save (see `saved_history_cells`).
+    const save_cells_ref = useRef(new Map<string, SavedCellsReceipt>());
+    // The Saves this window made, for copies and history from before them.
+    const own_save_transitions_ref = useRef<OwnSaveTransitions | null>(null);
+    own_save_transitions_ref.current ??= create_own_save_transitions();
     /**
      * The overwritten-cell receipt of the Save whose result just arrived
      * (`stored-cell-receipt.ts`), for its tombstone to rebase history with.
@@ -3654,6 +3662,9 @@ export function App(): React.JSX.Element {
     const restore_abandoned_ref = useRef<boolean[]>([]);
     const generation_ref = useRef(1);
     const source_generation_ref = useRef(1);
+    // The digest of the file shown: state, so a delivery that changes only
+    // it still reaches the grid, whose copies record it.
+    const [source_digest, set_source_digest] = useState<string | undefined>(undefined);
     // Metadata is cloned into every host delivery, but formula topology changes
     // only when the adopted source changes. Key the compiled graph to that fact,
     // plus the document epoch that disambiguates a new file restarting counters.
@@ -4842,6 +4853,10 @@ export function App(): React.JSX.Element {
                 resolved.push([sheet_index, worksheet]);
             }
             const saved_cells: SavedHistoryCell[] = [];
+            const saved_receipt = disposition === 'tombstone'
+                ? save_cells_ref.current.get(operation.saveRequestId)
+                : undefined;
+            save_cells_ref.current.delete(operation.saveRequestId);
             const stored_receipt = disposition === 'tombstone'
                 && saved_stored_cells_ref.current?.editSessionId === operation.editSessionId
                 && saved_stored_cells_ref.current.saveRequestId === operation.saveRequestId
@@ -4870,11 +4885,19 @@ export function App(): React.JSX.Element {
                     const sheet = meta_ref.current?.sheets[sheet_index];
                     // One at a time: a save can write more cells than a
                     // spread may pass as arguments.
+                    const receipt_sheet = saved_receipt?.worksheets.find((entry) =>
+                        worksheet_target_index(meta_ref.current?.sheets ?? [], entry) === sheet_index);
                     for (const cell of saved_history_cells(worksheet, {
                         sheetIndex: sheet_index,
                         sheetName: sheet?.name ?? worksheet.sheetName,
                         worksheetId: sheet?.worksheetId ?? worksheet.worksheetId,
-                    }, hydrated, edit_syntax_ref.current, stored_cell_writes_for(stored_receipt?.cells, worksheet))) {
+                    }, hydrated, edit_syntax_ref.current, stored_cell_writes_for(stored_receipt?.cells, worksheet),
+                    receipt_sheet === undefined ? undefined : {
+                        before: saved_receipt!.before,
+                        after: saved_receipt!.after,
+                        sheet: receipt_sheet,
+                        ...(saved_receipt!.styles === undefined ? {} : { styles: saved_receipt!.styles }),
+                    })) {
                         saved_cells.push(cell);
                     }
                 }
@@ -4897,11 +4920,25 @@ export function App(): React.JSX.Element {
             // over the saved content here, in the same step that drops them.
             // Without that, undo finds no overlay where it recorded one and
             // refuses.
-            history_store_ref.current!.rebase_saved_cells(saved_cells);
-            // Without a receipt for a cell (one left out past its bounds, or a
-            // result that reached this window after the lifecycle did), its
-            // history is rebased by text, as before receipts: Undo still works,
-            // and writes the text the grid showed.
+            // Clones recorded on cells it did not write still clone in the
+            // file it wrote, where it left their cells alone.
+            // Cells still pending keep the file they were pasted in.
+            // Without a receipt of how a cell was stored (one left out past
+            // its bounds, or a result that reached this window after the
+            // lifecycle did), its history is rebased by text, as before
+            // receipts: Undo still works, and writes the text the grid showed.
+            const transition = own_save_transition(
+                saved_receipt,
+                resolved.map(([, worksheet]) => worksheet),
+                (target) => worksheet_target_index(meta_ref.current?.sheets ?? [], target),
+            );
+            history_store_ref.current!.rebase_saved_cells(saved_cells, undefined, transition === undefined ? undefined : {
+                ...transition,
+                pending: new Map(resolved.map(([index]) => [
+                    index,
+                    new Set(edit_session_registry_ref.current!.for_sheet(index).snapshot().keys()),
+                ])),
+            });
             // An .xlsx save that moved cells retargeted formulas across the
             // workbook, so any recorded formula may be text from before it:
             // Undo and Redo stop at this save, as after a structural one.
@@ -6668,6 +6705,7 @@ export function App(): React.JSX.Element {
                     set_generation(snapshot.generation);
                     generation_ref.current = snapshot.generation;
                     source_generation_ref.current = snapshot.sourceGeneration;
+                    set_source_digest(snapshot.sourceDigest);
                     if (snapshot.presentation === 'initial') {
                         set_highlight_status('');
                         set_highlight_selection_available(false);
@@ -13061,6 +13099,33 @@ export function App(): React.JSX.Element {
             } else if (msg.type === 'toolbarAnnouncement') {
                 set_excel_header_status(msg.message);
             } else if (msg.type === 'saveResult') {
+                // Read when the Save's cells are rebased, which this result's
+                // lifecycle may do just below.
+                const restyled_request = save_lifecycle_correlation(msg.lifecycle)?.saveRequestId;
+                const saved_operation = msg.success && msg.lifecycle.state === 'succeeded'
+                    ? msg.lifecycle.operation
+                    : undefined;
+                // A Save that changed no rows or columns, and rewrote only the
+                // cells its receipt lists: copies and history from before it
+                // still hold elsewhere.
+                if (saved_operation !== undefined
+                    && saved_operation.worksheets.every((worksheet) => worksheet.structuralChanges === undefined)) {
+                    const sheets = meta_ref.current?.sheets ?? [];
+                    const transition = own_save_transition(
+                        msg.cells,
+                        saved_operation.worksheets,
+                        (target) => worksheet_target_index(sheets, target),
+                    );
+                    if (transition !== undefined) own_save_transitions_ref.current!.record(transition);
+                }
+                if (msg.success && msg.cells !== undefined && restyled_request !== undefined) {
+                    save_cells_ref.current.set(restyled_request, msg.cells);
+                    while (save_cells_ref.current.size > 16) {
+                        const oldest = save_cells_ref.current.keys().next().value;
+                        if (oldest === undefined) break;
+                        save_cells_ref.current.delete(oldest);
+                    }
+                }
                 if (msg.lifecycle.state === 'succeeded') {
                     // Checked here, on arrival; one that fails the check is
                     // treated as absent, and history rebases by text.
@@ -15690,6 +15755,8 @@ export function App(): React.JSX.Element {
             formula_results_prospective={prospective_formula_state !== undefined}
             generation={generation}
             source_generation={source_generation_ref.current}
+            source_digest={source_digest}
+            own_save_transitions={own_save_transitions_ref.current!}
             row_count={effective_row_count}
             show_formatting={show_formatting}
             auto_fit_active={auto_fit_active[active_sheet_index] ?? false}

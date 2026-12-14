@@ -138,6 +138,8 @@ export interface HistoryStore {
     rebase_saved_cells(
         cells: readonly SavedHistoryCell[],
         bounds?: HistoryBounds,
+        /** See `rebase_saved_cell_history`. */
+        transition?: Parameters<typeof rebase_saved_cell_history>[3],
     ): HistoryRekeyOutcome;
     /**
      * Turn tail removals written by Save into host-admitted row restorations,
@@ -263,9 +265,9 @@ export function create_history_store(
                 : { kind: 'rekeyed', changed: true };
         },
 
-        rebase_saved_cells: (cells, bounds = DEFAULT_HISTORY_BOUNDS) => {
+        rebase_saved_cells: (cells, bounds = DEFAULT_HISTORY_BOUNDS, transition) => {
             const previous = state;
-            const next = rebase_saved_cell_history(previous, cells, bounds);
+            const next = rebase_saved_cell_history(previous, cells, bounds, transition);
             if (next === previous) return { kind: 'rekeyed', changed: false };
             state = next;
             notify();

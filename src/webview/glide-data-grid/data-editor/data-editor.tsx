@@ -4215,10 +4215,14 @@ const DataEditorImpl: React.ForwardRefRenderFunction<DataEditorRef, DataEditorPr
                                 let newVal = pasteToCell(cellData, index, rawValue, dataItem.formatted);
                                 // Fork addition: renderers report pasting a cell's own
                                 // text as no change, but a cut still moves onto it — onto
-                                // itself, or onto a cell that happens to read the same.
+                                // itself, or onto a cell that happens to read the same —
+                                // and the app's own copy still clones the copied cell.
                                 if (
                                     newVal === undefined
-                                    && cutSources !== undefined
+                                    && (cutSources !== undefined || (
+                                        dataItem.copyMark?.clone !== undefined
+                                        && dataItem.copyMark.operationId === expectedOperation
+                                    ))
                                     && !isInnerOnlyCell(cellData)
                                     && isReadWriteCell(cellData)
                                     && cellData.readonly !== true

@@ -83,6 +83,7 @@ import { sanitize_cell_highlight_color } from './cell-highlights';
 import {
     is_strict_wire_dirty_entry,
     copy_dirty_entry,
+    sanitized_cloned_origin,
     sanitized_wire_dirty_entry,
     sanitized_wire_worksheet_target,
     is_stored_cell_kind,
@@ -141,6 +142,7 @@ export interface WirePresentValueDimension {
     readonly valueEditOrder?: number;
     readonly formulaReferenceBases?: CsvDirtyEntry['formulaReferenceBases'];
     readonly formulaAnchors?: CsvDirtyEntry['formulaAnchors'];
+    readonly clonedFrom?: CsvDirtyEntry['clonedFrom'];
 }
 
 export interface WireUntouchedHyperlinkDimension {
@@ -575,6 +577,8 @@ function sanitized_wire_value_dimension(
         ? undefined
         : own_formula_anchors(value.formulaAnchors, present.text) ?? null;
     if (formula_anchors === null) return undefined;
+    const cloned_from = value.clonedFrom === undefined ? undefined : sanitized_cloned_origin(value.clonedFrom) ?? null;
+    if (cloned_from === null) return undefined;
     return Object.freeze({
         kind: 'present' as const,
         value: present,
@@ -588,6 +592,7 @@ function sanitized_wire_value_dimension(
         ...(formula_reference_bases === undefined ? {} : { formulaReferenceBases:
             formula_reference_bases }),
         ...(formula_anchors === undefined ? {} : { formulaAnchors: formula_anchors }),
+        ...(cloned_from === undefined ? {} : { clonedFrom: cloned_from }),
     });
 }
 
@@ -1069,6 +1074,7 @@ export function history_replay_proposal_digest(
                     : [['kinds', write.entry.baseKind ?? null, write.entry.observedBase?.kind ?? null]]),
                 ...(write.entry.fileKindUnknown === true ? [['kind-unknown']] : []),
                 ...(write.entry.valueKind === undefined ? [] : [['value-kind', write.entry.valueKind]]),
+                ...(write.entry.clonedFrom === undefined ? [] : [['cloned-from', write.entry.clonedFrom]]),
                 ...(write.entry.storedValue === undefined ? [] : [['stored', write.entry.storedValue]]),
             ],
         ]);

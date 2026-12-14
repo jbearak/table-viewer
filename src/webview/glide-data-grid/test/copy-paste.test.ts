@@ -998,6 +998,36 @@ describe("text copy record", () => {
         return { text, html };
     };
 
+    test("carries what a paste clones to the app's own paste on the same sheet only, never into the HTML", () => {
+        const clone = {
+            row: 0, col: 0, content: { row: 0, col: 0 }, revision: "digest-of-the-file",
+            format: { numberFormat: { code: "0.00%" } }, shown: "33.33%", parsed: { text: "0.3333333333333333" },
+        };
+        const html = recordTextCopy(
+            "33.33%",
+            "sheet-a",
+            [["33.33%"]],
+            [{ displayRow: 0, rowIdentity: { kind: "source" as const, sourceRow: 0 }, locationRow: 0 }],
+            [{ displayColumn: 0, sourceColumn: 0 }],
+            Uint8Array.from([1]),
+            [clone],
+        );
+        expect(html).not.toContain("0.3333333333333333");
+        expect(html).not.toContain("digest-of-the-file");
+        const cells = resolveTextCopy(html, "33.33%")!;
+        const token = currentClipboardOperationId();
+        // With the text the clipboard holds for the cell.
+        expect(verifiedCopyOrigin(cells[0][0], "sheet-a", token)).toEqual({
+            literal: true,
+            clone: { ...clone, clipboard: "33.33%" },
+            cell: { sourceColumn: 0, rowIdentity: { kind: "source", sourceRow: 0 } },
+        });
+        // Another sheet's paste is a paste of the text.
+        expect(verifiedCopyOrigin(cells[0][0], "sheet-b", token)).toEqual({ literal: true });
+        // Someone else's clipboard HTML carries nothing.
+        expect(decodeHTML(html)?.[0][0].copyMark?.clone).toBeUndefined();
+    });
+
     test("gives back the exact copied cells when the token and the text both match", () => {
         // A bare CR and a leading quote survive: nothing is parsed from text.
         const { text, html } = record([["=1+1", "a\rb"], ['"review', "Ready"]]);

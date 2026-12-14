@@ -2097,8 +2097,9 @@ export interface XlsxWorkbookWriteOptions {
     readonly formulaWritePlan?: XlsxFormulaWritePlan;
     readonly structuredColumnRenames?: readonly StructuredFormulaColumnRename[];
     /**
-     * Told how many cut destinations were written as their values, not their
-     * original cells' stored content, past `MAX_REPEATED_CARRY_BYTES`.
+     * Told how many cut destinations (past `MAX_REPEATED_CARRY_BYTES`) and
+     * pasted clones (past `MAX_CARRIED_CELL_BYTES`) were written as their
+     * values, not their original cells' stored content.
      */
     readonly onCellsAsValues?: (counts: CellsWrittenAsValues) => void;
     /**
@@ -2122,6 +2123,63 @@ export interface XlsxWorkbookWriteOptions {
  * came from, following a cut of a cell an earlier cut filled back to that
  * cell, or 0 where a later cut took the formatting away.
  */
+/**
+ * How each style index presents a value (its number format and font), as
+ * the grid reads a cell's: what a restore of a cell in that style shows
+ * until Save writes it.
+ */
+export function xlsx_style_formats(
+    raw: Uint8Array,
+    indexes: readonly number[],
+): Map<number, {
+    readonly numberFormat?: { readonly code: string; readonly date1904?: true };
+    readonly bold?: true;
+    readonly italic?: true;
+    readonly underline?: true;
+    readonly strikethrough?: true;
+}> {
+    const zip = ZipPackage.open(raw);
+    const bytes = read_part_bytes(zip, '/xl/styles.xml');
+    const text = bytes === null ? null : Buffer.from(bytes).toString('utf8');
+    const { fonts, xfs, format_map } = text === null ? { fonts: [], xfs: [], format_map: new Map<number, string>() } : parse_styles(text);
+    const resolve = create_number_format_resolver(xfs, format_map, read_datemode(zip));
+    const formats = new Map<number, ReturnType<typeof xlsx_style_formats> extends Map<number, infer F> ? F : never>();
+    for (const index of indexes) {
+        if (formats.has(index) || !Number.isSafeInteger(index) || index < 0 || index > 65_535) continue;
+        const font = get_style(index, xfs, fonts);
+        const number_format = resolve(index);
+        formats.set(index, {
+            ...(number_format === undefined ? {} : {
+                numberFormat: number_format.date1904 === true
+                    ? { code: number_format.code, date1904: true as const }
+                    : { code: number_format.code },
+            }),
+            ...(font.bold ? { bold: true as const } : {}),
+            ...(font.italic ? { italic: true as const } : {}),
+            ...(font.underline ? { underline: true as const } : {}),
+            ...(font.strikethrough ? { strikethrough: true as const } : {}),
+        });
+    }
+    return formats;
+}
+
+/**
+ * The style each of `cells` with no `<c>` shows on a worksheet, keyed
+ * `row:col` (see `default_cell_styles`); 0 where none applies.
+ */
+export function xlsx_empty_cell_styles(
+    raw: Uint8Array,
+    sheet_index: number,
+    cells: readonly { readonly row: number; readonly col: number }[],
+): Map<string, number> {
+    if (cells.length === 0) return new Map();
+    const zip = ZipPackage.open(raw);
+    const part = worksheet_part_entries_from_package(zip)[sheet_index];
+    const content = part === undefined ? null : read_part_bytes(zip, `/${part.path}`);
+    if (content === null) throw new Error('Could not read a worksheet');
+    return default_cell_styles(content, cells);
+}
+
 /**
  * The style an empty cell with no `<c>` shows, keyed `row:col`: its row's,
  * where the row carries a custom format, else its column's, else the default.
@@ -2254,6 +2312,21 @@ function moved_cell_styles(
 }
 
 /**
+ * The most stored cell content a Save copies from cells pasted as clones of
+ * them, sixteen times what pending pastes hold (8 MB). A clone's stored cell
+ * can still be far larger than its entry (runs whose fonts the grid doesn't
+ * hold), and entries no paste made can name one large cell over and over:
+ * past it, clones are written as their values (`onUncarriedClones`).
+ */
+export const MAX_CARRIED_CELL_BYTES = 128 * 1024 * 1024;
+
+/** Cut destinations and pasted clones a Save wrote as their values (`onCellsAsValues`). */
+export interface CellsWrittenAsValues {
+    readonly moved: number;
+    readonly pasted: number;
+}
+
+/**
  * Rewrite several worksheets inside one .xlsx package and serialize it once.
  *
  * Every worksheet replacement is computed before the package is mutated. A bad
@@ -2265,6 +2338,9 @@ export function write_xlsx_workbook_cell_edits(
     worksheets: readonly XlsxWorksheetCellEdits[],
     options?: XlsxWorkbookWriteOptions,
 ): Uint8Array {
+    // Cut destinations and pasted clones written as their values, past the
+    // budgets for stored content copied as it is (`carry_budget`).
+    let moved_as_values = 0;
     let active = worksheets.filter(
         ({ edits, link_edits, row_changes }) => edits.length > 0
             || (link_edits?.length ?? 0) > 0
@@ -2692,7 +2768,7 @@ export function write_xlsx_workbook_cell_edits(
                 });
             }
         }
-        if (repeats.declined > 0) options?.onCellsAsValues?.({ moved: repeats.declined });
+        moved_as_values += repeats.declined;
         const blank_clears = new Map<number, XlsxCellEdit[]>();
         const destinations_by_operation = new Set(moves.map((move) =>
             `${move.order ?? 0}:${move.sheetIndex}:${move.destinationRow}:${move.destinationColumn}`));
@@ -2961,6 +3037,109 @@ export function write_xlsx_workbook_cell_edits(
         active = [...active_by_index.values()].sort(
             (left, right) => left.sheetIndex - right.sheetIndex,
         );
+    }
+    // A paste of the app's own copy clones the copied cell, as Excel's paste
+    // does: its stored value written as the file holds it (type, exact
+    // value, runs, error, ISO date), and its style. Both are read from the
+    // file as it was before this Save, where the copy's coordinates hold.
+    // What they copy together is bounded (`MAX_CARRIED_CELL_BYTES`); the
+    // rest are written as their values, and the count goes back to say so.
+    const clone_carries = carry_budget(MAX_CARRIED_CELL_BYTES);
+    active = active.map((sheet) => {
+        if (!sheet.edits.some((edit) => edit.cloned !== undefined)) return sheet;
+        const part = parts[sheet.sheetIndex];
+        if (part === undefined) return sheet;
+        const original = read_part_bytes(zip, `/${part.path}`);
+        if (original === null) throw new Error('Could not read a worksheet to paste a copy');
+        const clones = sheet.edits.filter((edit) => edit.cloned !== undefined);
+        for (const edit of clones) {
+            const cloned = edit.cloned!;
+            if (!Number.isSafeInteger(cloned.row) || cloned.row < 0 || cloned.row >= 1_048_576
+                || !Number.isSafeInteger(cloned.col) || cloned.col < 0 || cloned.col >= 16_384
+                || !Number.isSafeInteger(cloned.order) || cloned.order < 0
+                || (cloned.content !== null && (
+                    !Number.isSafeInteger(cloned.content.row) || cloned.content.row < 0 || cloned.content.row >= 1_048_576
+                    || !Number.isSafeInteger(cloned.content.col) || cloned.content.col < 0 || cloned.content.col >= 16_384
+                ))) throw new Error('Invalid pasted copy coordinates');
+        }
+        const by_cell = (edit: XlsxCellEdit): boolean => edit.cloned!.plain !== true;
+        const stored = worksheet_cell_value_sources(original, clones.flatMap((edit) => [
+            ...(by_cell(edit) ? [{ row: edit.cloned!.row, col: edit.cloned!.col }] : []),
+            ...(edit.cloned!.content === null ? [] : [edit.cloned!.content]),
+        ]));
+        const missing = clones.filter((edit) => by_cell(edit)
+            && !stored.has(`${edit.cloned!.row}:${edit.cloned!.col}`)).map((edit) => edit.cloned!);
+        const defaults = missing.length === 0 ? undefined : default_cell_styles(original, missing);
+        // The latest cut that took each cell's formatting away.
+        const left = new Map<string, number>();
+        for (const edit of sheet.edits) {
+            const moved = edit.movedFrom;
+            if (moved === undefined) continue;
+            for (const step of [
+                ...(moved.format === true ? [{ row: moved.row, col: moved.col, order: moved.order ?? 0 }] : []),
+                ...(moved.previous ?? []).filter((previous) => previous.format === true)
+                    .map((previous) => ({ row: previous.sourceRow, col: previous.sourceCol, order: previous.order })),
+            ]) {
+                const key = `${step.row}:${step.col}`;
+                left.set(key, Math.max(left.get(key) ?? -1, step.order));
+            }
+        }
+        const scopes = worksheet_cell_scopes(
+            worksheet_scan_input(read_worksheet_bytes(sheet.sheetIndex, 'Could not read a worksheet to save')),
+            clones,
+        );
+        return { ...sheet, edits: sheet.edits.map((edit) => {
+            const cloned = edit.cloned;
+            if (cloned === undefined) return edit;
+            const key = `${edit.row}:${edit.col}`;
+            // A later cut moves its own formatting in, or takes it away.
+            const cut = edit.movedFrom?.format === true ? edit.movedFrom.order ?? 0 : -1;
+            if (cut > cloned.order || (left.get(key) ?? -1) > cloned.order) return edit;
+            const style = cloned.plain === true
+                ? 0
+                : stored.get(`${cloned.row}:${cloned.col}`)?.style
+                    ?? defaults?.get(`${cloned.row}:${cloned.col}`) ?? 0;
+            const source = cloned.content === null ? undefined : stored.get(`${cloned.content.row}:${cloned.content.col}`);
+            // A formula pastes through the formula path, its references
+            // shifted; a styled blank cell brings only its style.
+            const carries = source !== undefined && !source.formula && !is_xlsx_formula_edit(edit)
+                && (source.vm !== null || source.cm !== null || source.ph !== null
+                    || source.type === 's' || source.type === 'inlineStr'
+                    || (source.value_text ?? '').trim() !== '');
+            if (!carries) {
+                // A link's label on a cell with no `<c>` is the text it shows.
+                const label = cloned.content !== null && source === undefined && edit.value !== '' && !is_xlsx_formula_edit(edit);
+                return { ...edit, moved_style: style, ...(label ? { force_text: true, runs: undefined } : {}) };
+            }
+            // Past the budget, a clone is written as its value, in its style,
+            // of the kind it is: a string as that text, a number, boolean,
+            // error or date as its stored `<v>`.
+            let { attributes, inner } = source;
+            if (!clone_carries.take(attributes, inner)) {
+                const string = source.type === 's' || source.type === 'inlineStr' || source.type === 'str';
+                const value = string ? undefined : stored_value_only(source);
+                if (value === undefined) return { ...edit, moved_style: style, ...(string ? { force_text: true } : {}) };
+                ({ attributes, inner } = value);
+            }
+            const scope = scopes.cells.get(key) ?? scopes.sheet;
+            const markup = `<${source.name}>${inner}`;
+            const declared = [...source.bindings].filter(([name, binding]) => {
+                if (scope.get(name) === binding) return false;
+                if (name === 'xmlns') return /<(?![!?/])[A-Za-z_][\w.-]*[\s/>]/.test(markup);
+                const prefix = name.slice('xmlns:'.length).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                return new RegExp(`[<\\s/]${prefix}:`).test(markup);
+            }).map(([, binding]) => ` ${binding}`).join('');
+            return {
+                ...edit,
+                carried: { name: source.name, attributes: `${declared}${attributes}`, inner },
+                force_text: true,
+                runs: undefined,
+                moved_style: style,
+            };
+        }) };
+    });
+    if (moved_as_values > 0 || clone_carries.declined > 0) {
+        options?.onCellsAsValues?.({ moved: moved_as_values, pasted: clone_carries.declined });
     }
     const structured_renames = options?.structuredColumnRenames ?? [];
     if (structured_renames.length > 0) {
@@ -3653,11 +3832,6 @@ const NUMERIC_LITERAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
  * many destinations does.
  */
 export const MAX_REPEATED_CARRY_BYTES = 16 * 1024 * 1024;
-
-/** Cut destinations a Save wrote as their values, past the carry budget (`onCellsAsValues`). */
-export interface CellsWrittenAsValues {
-    readonly moved: number;
-}
 
 /**
  * The longest stored `<v>` a move past the carry budget still writes as its

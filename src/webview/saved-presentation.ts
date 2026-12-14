@@ -58,6 +58,7 @@ export type SavedPresentationRefusal =
     | 'link'
     | 'formula'
     | 'moved'
+    | 'cloned'
     | 'header-row'
     | 'not-a-value-edit'
     | 'bad-key'
@@ -101,6 +102,9 @@ export function saved_presentation_refusal(
         if (coordinates === undefined) return 'bad-key';
         if (entry.link !== undefined) return 'link';
         if (entry.movedFrom !== undefined) return 'moved';
+        // Save wrote the copied cell's own value and style, which the grid
+        // does not hold: the reload shows it.
+        if (entry.clonedFrom !== undefined) return 'cloned';
         if (!dirty_entry_value_dimension_present(entry)) return 'not-a-value-edit';
         if (
             input.xlsx_editing

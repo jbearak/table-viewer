@@ -8,6 +8,8 @@ import React, { act } from 'react';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { CsvDataSource } from '../data-source/csv-source';
+import { XlsxDataSource } from '../data-source/xlsx-source';
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { create_edit_session_store } from '../webview/edit-session-store';
 import { create_history_store } from '../webview/history-store';
 import { plan_pending_row_history_replay } from '../webview/pending-row-history';
@@ -152,13 +154,16 @@ async function mount(options: {
     readonly columns?: number;
     /** Not editable yet: a gesture asks for the edit session, which waits for `grant`. */
     readonly ungranted?: boolean;
+    /** A workbook in place of the CSV: every column shown, edited as `.xlsx` is. */
+    readonly workbook?: XlsxDataSource;
 } = {}) {
     const total = options.rows ?? ROWS;
     const columns = options.columns;
     const csv = columns === undefined ? csv_of(total)
         : Array.from({ length: columns }, (_, i) => `c${i}`).join(',') + '\n'
             + Array.from({ length: total }, (_, i) => Array(columns).fill(`v${i}`).join(',')).join('\n');
-    const source = new CsvDataSource(Buffer.from(csv), ',', total, { firstRowIsHeader: true });
+    const source = options.workbook
+        ?? new CsvDataSource(Buffer.from(csv), ',', total, { firstRowIsHeader: true });
     let source_row = (display: number) => options.sorted ? total - 1 - display : display;
     ctx.answer = (start, count) => {
         if (options.unavailable?.has(start)) return { unavailable: true };
@@ -209,13 +214,16 @@ async function mount(options: {
         source_generation: 1,
         show_formatting: false,
         edit_activation_id: 0,
-        column_projection: columns === undefined
+        column_projection: options.workbook
+            ? { visible_to_source: [0, 1, 2], source_to_visible: [0, 1, 2], hidden_count: 0 }
+            : columns === undefined
             ? { visible_to_source: [0, 2], source_to_visible: [0, undefined, 1], hidden_count: 1 }
             : {
                 visible_to_source: Array.from({ length: columns }, (_, i) => i),
                 source_to_visible: Array.from({ length: columns }, (_, i) => i),
                 hidden_count: 0,
             },
+        ...(options.workbook ? { edit_syntax: 'markdown', source_digest: 'workbook-digest' } : {}),
         column_widths: { 0: 100, 1: 150, 2: 200 },
         on_columns_resized: vi.fn(),
         row_heights: {},
@@ -2165,4 +2173,132 @@ it('stops, whole, a paste whose destination column was deleted while it waited f
         appended: view.pending.snapshot().appendedRows.length,
         warnings: ctx.warnings,
     }).toEqual({ values: ['v49', 'v49'], edits: 0, appended: 0, warnings: [NATIVE_PASTE_LAYOUT_CHANGED_MESSAGE] });
+});
+
+it('pastes the app\'s own copy of a bold number onto a bold value as a clone of the copied cell', async () => {
+    const workbook = await XlsxDataSource.create(build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" s="1"><v>42</v></c><c r="B1" s="1"><v>7</v></c><c r="C1"><v>9</v></c></row></sheetData>' }],
+    }));
+    const view = await mount({ workbook, rows: 1 });
+    await view.take('copy', 1);
+    await (await view.start_paste(0, true, 1))();
+    // Its value as the cell holds it, not the bold destination's runs: Save
+    // writes the copied cell's own `<c>`.
+    expect(view.store.get('0:1')).toMatchObject({
+        value: '42',
+        clonedFrom: { row: 0, col: 0, content: { row: 0, col: 0 }, revision: 'workbook-digest', format: { bold: true } },
+    });
+    expect(view.store.get('0:1')?.valueRuns).toBeUndefined();
+});
+
+it('pastes the app\'s own copy of a bold string that reads as a number as that string', async () => {
+    const workbook = await XlsxDataSource.create(build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" s="1" t="inlineStr"><is><t>1e3</t></is></c><c r="B1"><v>7</v></c><c r="C1"><v>9</v></c></row></sheetData>' }],
+    }));
+    const view = await mount({ workbook, rows: 1 });
+    await view.take('copy', 1);
+    await (await view.start_paste(0, true, 1))();
+    expect(view.store.get('0:1')).toMatchObject({ value: '1e3', valueKind: 't', clonedFrom: { content: { row: 0, col: 0 } } });
+});
+
+it('pastes the app\'s own copy onto a cell with the same text as a clone of the copied cell', async () => {
+    const workbook = await XlsxDataSource.create(build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" s="1"><v>42</v></c><c r="B1"><v>42</v></c><c r="C1"><v>9</v></c></row></sheetData>' }],
+    }));
+    const view = await mount({ workbook, rows: 1 });
+    await view.take('copy', 1);
+    await (await view.start_paste(0, true, 1))();
+    expect(view.store.get('0:1')?.clonedFrom).toMatchObject({ row: 0, col: 0, format: { bold: true } });
+    // Onto itself it is still nothing.
+    await view.take('copy', 1);
+    await (await view.start_paste(0, true, 0))();
+    expect(view.store.get('0:0')).toBeUndefined();
+});
+
+it('pastes a formula copied before the file changed as its clipboard text, never the formula, and says so', async () => {
+    const bytes = build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" s="1"><f>C1+1</f><v>11</v></c><c r="B1"><v>7</v></c><c r="C1"><v>10</v></c></row></sheetData>' }],
+    });
+    const workbook = await XlsxDataSource.create(bytes);
+    const view = await mount({ workbook, rows: 1 });
+    await view.take('copy', 1);
+    expect(view.clipboard.get('text/plain')).toBe('11');
+    await view.rerender({ source_digest: 'another-digest' });
+    await (await view.start_paste(0, true, 1))();
+    await vi.waitFor(() => expect(ctx.warnings).toContainEqual(expect.stringContaining('pasted as text')));
+    // Text from another program, in the cell's own style: the number 11.
+    expect(view.store.get('0:1')).toMatchObject({ value: '11' });
+    expect(view.store.get('0:1')?.clonedFrom).toBeUndefined();
+    const { write_xlsx_workbook_cell_edits } = await import('../xlsx-package');
+    const { open_xlsx, part_text } = await import('./helpers/xlsx-viewer');
+    const host = await open_xlsx(write_xlsx_workbook_cell_edits(bytes,
+        [{ sheetIndex: 0, edits: [{ row: 0, col: 2, value: '12' }] }]),
+        { state: { excelFirstRowHeaders: { Data: 'off' } } });
+    expect((await host.save([{ sheetIndex: 0, cells: Object.fromEntries(view.store.snapshot()) as never }])).success).toBe(true);
+    expect(part_text(host.file.bytes, 'xl/worksheets/sheet1.xml')).toMatch(/<c r="B1"(?: t="n")?><v>11<\/v><\/c>/);
+});
+
+it('copies a pasted copy that no longer clones as the text it shows, by keys and by the menu', async () => {
+    const workbook = await XlsxDataSource.create(build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1" s="2"><v>0.5</v></c><c r="B1"><v>7</v></c><c r="C1"><v>9</v></c></row></sheetData>' }],
+    }));
+    const grid_actions_ref = React.createRef<import('../webview/grid-shell').GridActionsHandle>();
+    const view = await mount({ workbook, rows: 1, extra_props: { grid_actions_ref } });
+    // A1 copied with Formatting on (the clipboard held 50%), pasted on B1,
+    // then the file changed: B1 is 50% pasted from another program.
+    await act(async () => view.store.install({ session_id: 's' }, { '0:1': {
+        value: '0.5', base: '7', formattingKnown: true,
+        clonedFrom: { row: 0, col: 0, order: 1, revision: 'an-earlier-digest', format: { numberFormat: { code: '0%' } },
+            content: { row: 0, col: 0 }, clip: '50%' },
+    } }));
+    await view.show(0);
+    expect(view.text(1, 0)).toBe('50%');
+    await view.select(1, 0, 1);
+    view.clipboard.clear();
+    fireEvent.copy(window, { clipboardData: { types: [], setData: (t: string, v: string) => view.clipboard.set(t, v) } });
+    expect(view.clipboard.get('text/plain')).toBe('50%');
+    const write = vi.fn(async () => {});
+    vi.stubGlobal('ClipboardItem', class { constructor(readonly items: Record<string, Blob>) {} });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), write } });
+    await act(async () => grid_actions_ref.current!.copy_selection());
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    const items = (write.mock.calls as unknown as [{ items: Record<string, Blob> }[]][])[0][0][0].items;
+    const read = (blob: Blob) => new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(blob);
+    });
+    expect(await read(items['text/plain'])).toBe('50%');
+});
+
+it('copies a merge from the menu without the hidden contents of the cells it covers', async () => {
+    const workbook = await XlsxDataSource.create(build_fixture_xlsx({
+        sheets: [{ name: 'Data', body: '<sheetData><row r="1"><c r="A1"><v>10</v></c><c r="B1" s="1"><v>42</v></c></row>'
+            + '<row r="2"><c r="A2"><v>7</v></c><c r="B2"><v>9</v></c></row></sheetData>'
+            + '<mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>' }],
+    }));
+    const grid_actions_ref = React.createRef<import('../webview/grid-shell').GridActionsHandle>();
+    const view = await mount({
+        workbook, rows: 2, merges: [{ startRow: 0, endRow: 0, startCol: 0, endCol: 1 }],
+        extra_props: { grid_actions_ref },
+    });
+    const write = vi.fn(async () => {});
+    vi.stubGlobal('ClipboardItem', class { constructor(readonly items: Record<string, Blob>) {} });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), write } });
+    await view.show(0);
+    await view.select(0, 0, 1, 2);
+    await act(async () => grid_actions_ref.current!.copy_selection());
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    const entries = (write.mock.calls as unknown as [{ items: Record<string, Blob> }[]][])[0][0][0].items;
+    const read = (blob: Blob) => new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(blob);
+    });
+    for (const [type, blob] of Object.entries(entries)) view.clipboard.set(type, await read(blob));
+    expect(view.clipboard.get('text/plain')).toBe('10\t');
+    await (await view.start_paste(1, true, 0))();
+    expect(view.store.get('1:1')?.value).toBe('');
 });

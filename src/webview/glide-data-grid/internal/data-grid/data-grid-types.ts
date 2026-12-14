@@ -308,6 +308,46 @@ export type CellActiviationBehavior = "double-click" | "single-click" | "second-
 /** A literal copied value: `true`, or `"string"` when the cell holds a string. */
 export type LiteralKind = true | "string";
 
+/**
+ * How a copied cell presented its value (the app's `MovedCellFormat`).
+ */
+export interface CopyCellFormat {
+    readonly numberFormat?: { readonly code: string; readonly date1904?: true };
+    readonly bold?: true;
+    readonly italic?: true;
+    readonly underline?: true;
+    readonly strikethrough?: true;
+}
+
+/**
+ * The app's own copy of an `.xlsx` cell, which its paste on the same sheet
+ * clones as Excel's paste does (the app's `ClonedCellOrigin`, resolved when
+ * the copy was taken): the saved cell whose style it brings (`plain`: the
+ * default style), the saved cell whose stored value Save writes as it is
+ * (`content`), the file it was taken from (`revision`), and the copied value
+ * as the grid held it (`parsed`), which the paste writes in place of the
+ * clipboard text. Held in this window's own record only.
+ */
+export interface CopyClone {
+    readonly row: number;
+    readonly col: number;
+    readonly plain?: true;
+    /** The style index itself, in place of `row` and `col`'s. */
+    readonly style?: number;
+    readonly content: { readonly row: number; readonly col: number } | null;
+    readonly revision: string;
+    readonly format: CopyCellFormat;
+    readonly shown?: string;
+    readonly parsed?: { readonly text: string; readonly rich?: unknown };
+    /** `parsed` is a string, which stays text whatever it reads as. */
+    readonly text?: true;
+    /**
+     * The text the clipboard holds for the cell, which the paste writes as
+     * text from another program where it no longer clones. Set by the paste.
+     */
+    readonly clipboard?: string;
+}
+
 export type ClipboardRowIdentity =
     | { readonly kind: "source"; readonly sourceRow: number }
     | { readonly kind: "pending"; readonly pendingRowId: string };
@@ -344,6 +384,8 @@ export interface BaseGridCell {
          * cell held a string (not yet used to save the paste as text).
          */
         readonly literal?: LiteralKind;
+        /** What the app's own paste of the cell on this sheet clones. */
+        readonly clone?: CopyClone;
     };
     /**
      * The copied text is a literal value, for a cell with no clipboard
@@ -541,6 +583,10 @@ export type EditListItem = {
 export type PasteOrigin = {
     /** The copied text is a literal value (see `clipboardData.literal`). */
     readonly literal?: LiteralKind;
+    /** What the paste clones (see `clipboardData.clone`), only with `cell`. */
+    readonly clone?: CopyClone;
+    /** The app's own copy of a string cell that no longer clones: it stays that string. Set by the app. */
+    readonly keepsString?: true;
     /** The cell it was copied from, when that is on the destination's worksheet. */
     readonly cell?: {
         readonly sourceColumn: number;

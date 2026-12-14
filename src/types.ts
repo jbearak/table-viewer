@@ -2321,6 +2321,11 @@ export interface CsvDirtyEntry {
      * anchors leave out.
      */
     readonly formulaAnchors?: FormulaAnchors;
+    /**
+     * This value is a paste of the app's own copy of a cell, a clone of it as
+     * Excel's paste makes one (see {@link ClonedCellOrigin}). `.xlsx` only.
+     */
+    readonly clonedFrom?: ClonedCellOrigin;
 }
 
 /**
@@ -2663,6 +2668,244 @@ function moved_cell_formats_equal(left: MovedCellFormat | undefined, right: Move
         && MOVED_FORMAT_FLAGS.every((flag) => left[flag] === right[flag]);
 }
 
+/**
+ * Where a paste of the app's own copy of a cell takes what it writes, as
+ * Excel's paste clones the copied cell: resolved when the copy was taken, so
+ * no later gesture on the copied cell changes it.
+ *
+ * `row`/`col`: the saved cell whose style it brings (the copied cell, or the
+ * cell a cut or copy brought the copied cell's formatting from), or with
+ * `plain` the default style, a cut having taken the copied cell's away.
+ * `content`: the saved cell whose stored value (`<c>`, verbatim) Save writes,
+ * while the value is still that; null once it is written over, and for a copy
+ * of a pending value, which carries its own text. The style stays with the
+ * cell through later writes until a later cut (a later `order`) replaces it.
+ *
+ * Save writes either only into the file the copy was taken from (`revision`,
+ * its content digest); in another, the value is written as typed text in
+ * the cell's own style. `format` and `shown` are how the copied cell
+ * presented its value, which the grid shows until then.
+ *
+ * `clip`: the text the clipboard held for the copied cell, where it is not
+ * the entry's value; null once the value was written over. Where the clone
+ * no longer holds (`clone_fallback_entry`), the paste is that text as text
+ * from another program pastes, in the cell's own style.
+ */
+export interface ClonedCellOrigin {
+    readonly row: number;
+    readonly col: number;
+    readonly order: number;
+    readonly revision: string;
+    readonly format: MovedCellFormat;
+    readonly plain?: true;
+    readonly content?: { readonly row: number; readonly col: number } | null;
+    /** What the copied cell showed with Formatting on, while `content` holds. */
+    readonly shown?: string;
+    readonly clip?: string | null;
+    /** The copied cell held a string: where the clone no longer holds, its text stays that string. */
+    readonly string?: true;
+}
+
+/**
+ * Whether Save writes a pasted clone as the clone it is: only into the file
+ * the copy was taken from (`digest`, the file Save reads).
+ */
+export function clone_is_current(cloned: ClonedCellOrigin, digest: string | undefined): boolean {
+    return cloned.revision === digest;
+}
+
+/** Whether two clones bring the same style: the same paste's, wherever its value went since. */
+export function same_clone_style(left: ClonedCellOrigin | undefined, right: ClonedCellOrigin | undefined): boolean {
+    if (left === undefined || right === undefined) return left === right;
+    return left.row === right.row && left.col === right.col && left.order === right.order
+        && left.revision === right.revision && left.plain === right.plain;
+}
+
+const MAX_CLONE_REVISION_LENGTH = 256;
+const MAX_CLONE_SHOWN_LENGTH = 32_767;
+/** A cell's text, at most Excel's 32,767 characters, with room for Markdown markup. */
+const MAX_CLONE_CLIP_LENGTH = 131_072;
+
+/** A `clonedFrom`, validated and owned, or undefined. */
+export function sanitized_cloned_origin(value: unknown): ClonedCellOrigin | undefined {
+    if (!is_plain_record(value)
+        || Object.keys(value).some((key) => ![
+            'row', 'col', 'order', 'revision', 'format', 'plain', 'content', 'shown', 'clip', 'string',
+        ].includes(key))
+        || !Number.isSafeInteger(value.row) || (value.row as number) < 0 || (value.row as number) >= 1_048_576
+        || !Number.isSafeInteger(value.col) || (value.col as number) < 0 || (value.col as number) >= 16_384
+        || !is_valid_value_edit_order(value.order)
+        || typeof value.revision !== 'string' || value.revision === '' || value.revision.length > MAX_CLONE_REVISION_LENGTH
+        || (value.plain !== undefined && value.plain !== true)
+        || (value.string !== undefined && value.string !== true)
+        || (value.shown !== undefined && (typeof value.shown !== 'string' || value.shown.length > MAX_CLONE_SHOWN_LENGTH))
+        || (value.clip !== undefined && value.clip !== null
+            && (typeof value.clip !== 'string' || value.clip.length > MAX_CLONE_CLIP_LENGTH))
+        || (value.content !== undefined && value.content !== null && sanitized_move_content(value.content) === undefined)) {
+        return undefined;
+    }
+    const format = sanitized_moved_cell_format(value.format);
+    if (format === undefined) return undefined;
+    return {
+        row: value.row as number,
+        col: value.col as number,
+        order: value.order as number,
+        revision: value.revision,
+        format,
+        ...(value.plain === true ? { plain: true as const } : {}),
+        ...(value.content === undefined ? {} : {
+            content: value.content === null ? null : sanitized_move_content(value.content)!,
+        }),
+        ...(value.shown === undefined ? {} : { shown: value.shown as string }),
+        ...(value.clip === undefined ? {} : { clip: value.clip as string | null }),
+        ...(value.string === true ? { string: true as const } : {}),
+    };
+}
+
+export function cloned_origins_equal(
+    left: ClonedCellOrigin | undefined,
+    right: ClonedCellOrigin | undefined,
+): boolean {
+    if (left === undefined || right === undefined) return left === right;
+    return left.row === right.row && left.col === right.col && left.order === right.order
+        && left.revision === right.revision && left.plain === right.plain && left.shown === right.shown
+        && (left.content === null) === (right.content === null)
+        && (left.content === undefined) === (right.content === undefined)
+        && left.content?.row === right.content?.row && left.content?.col === right.content?.col
+        && left.clip === right.clip && left.string === right.string
+        && moved_cell_formats_equal(left.format, right.format);
+}
+
+/**
+ * A clone whose value was written over: its style stays; its stored value
+ * and the clipboard text it was pasted from no longer apply.
+ */
+export function without_clone_content(cloned: ClonedCellOrigin): ClonedCellOrigin {
+    if (cloned.content === null && cloned.clip === null) return cloned;
+    const { shown: _shown, ...rest } = cloned;
+    return { ...rest, content: null, clip: null };
+}
+
+/**
+ * The newer of a cell's cut-in formatting (`movedFrom.format`) and a
+ * clone's, by order: which one the cell shows and Save writes. A clone
+ * carried along by a cut has the cut's order and wins the tie.
+ */
+export function clone_wins(entry: Pick<CsvDirtyEntry, 'movedFrom' | 'clonedFrom'> | undefined): boolean {
+    const cloned = entry?.clonedFrom;
+    if (cloned === undefined) return false;
+    const moved = entry?.movedFrom;
+    return moved?.format === undefined || moved.rowIdentity?.kind === 'pending' || cloned.order >= moved.order;
+}
+
+const cut_away_orders = new WeakMap<ReadonlyMap<string, CsvDirtyEntry>, Map<string, number[]>>();
+
+/**
+ * Where a copy of the cell at `row`/`col` takes what its paste clones, as
+ * the pending changes stand now (see {@link ClonedCellOrigin}): the saved
+ * cell whose style the cell shows (null: the default, a cut having taken it
+ * away), and the saved cell whose stored value it still shows (null: a
+ * value written since, or a formula, which pastes as its text).
+ */
+export function resolve_copy_clone(
+    entries: ReadonlyMap<string, CsvDirtyEntry>,
+    row: number,
+    col: number,
+    formula: boolean,
+): {
+    readonly style: { readonly row: number; readonly col: number } | null;
+    readonly content: { readonly row: number; readonly col: number } | null;
+    /**
+     * The files the pasted clones it goes through were copied from: the copy
+     * clones only in the file all of them name.
+     */
+    readonly revisions: readonly string[];
+} {
+    const revisions: string[] = [];
+    const through = (cloned: ClonedCellOrigin): void => {
+        if (!revisions.includes(cloned.revision)) revisions.push(cloned.revision);
+    };
+    // When each cell's formatting was cut away, from the cuts' destinations:
+    // built once per store snapshot.
+    let left = cut_away_orders.get(entries);
+    const left_before = (key: string, order: number): number | undefined => {
+        if (left === undefined) {
+            left = new Map();
+            cut_away_orders.set(entries, left);
+            for (const entry of entries.values()) {
+                const moved = entry.movedFrom;
+                if (moved === undefined) continue;
+                for (const step of [
+                    ...(moved.format === undefined || moved.rowIdentity?.kind === 'pending'
+                        ? []
+                        : [{ key: `${moved.row}:${moved.col}`, order: moved.order }]),
+                    ...(moved.previous ?? []).filter((move) => move.format === true && move.sourceRowIdentity?.kind !== 'pending')
+                        .map((move) => ({ key: `${move.sourceRow}:${move.sourceCol}`, order: move.order })),
+                ]) {
+                    const orders = left.get(step.key);
+                    if (orders === undefined) left.set(step.key, [step.order]);
+                    else orders.push(step.order);
+                }
+            }
+        }
+        let latest: number | undefined;
+        for (const at of left.get(key) ?? []) if (at < order && (latest === undefined || at > latest)) latest = at;
+        return latest;
+    };
+    const style = ((): { row: number; col: number; index?: number; fingerprint?: string } | null => {
+        let at = { row, col, order: Number.POSITIVE_INFINITY };
+        // Orders fall with every hop.
+        for (;;) {
+            const key = `${at.row}:${at.col}`;
+            const entry = entries.get(key);
+            type Fill = { row: number; col: number; order: number; clone?: ClonedCellOrigin };
+            const fills: Fill[] = [];
+            const moved = entry?.movedFrom;
+            if (moved?.format !== undefined && moved.rowIdentity?.kind !== 'pending') {
+                fills.push({ row: moved.row, col: moved.col, order: moved.order });
+            }
+            for (const step of moved?.previous ?? []) {
+                if (step.format === true && step.sourceRowIdentity?.kind !== 'pending') {
+                    fills.push({ row: step.sourceRow, col: step.sourceCol, order: step.order });
+                }
+            }
+            let latest: Fill | undefined;
+            for (const fill of fills) {
+                if (fill.order < at.order && (latest === undefined || fill.order > latest.order)) latest = fill;
+            }
+            // A clone was resolved when it was copied; it wins a tie with
+            // the cut that carried it.
+            const cloned = entry?.clonedFrom;
+            if (cloned !== undefined && cloned.order < at.order && (latest === undefined || cloned.order >= latest.order)) {
+                latest = { row: cloned.row, col: cloned.col, order: cloned.order, clone: cloned };
+            }
+            const cut_away = left_before(key, at.order);
+            if (cut_away !== undefined && (latest === undefined || cut_away > latest.order)) return null;
+            if (latest === undefined) return { row: at.row, col: at.col };
+            if (latest.clone !== undefined) {
+                through(latest.clone);
+                if (latest.clone.plain === true) return null;
+                return { row: latest.row, col: latest.col };
+            }
+            at = latest;
+        }
+    })();
+    const entry = entries.get(`${row}:${col}`);
+    const content = ((): { row: number; col: number } | null => {
+        if (entry === undefined || !dirty_entry_value_dimension_present(entry)) {
+            return formula ? null : { row, col };
+        }
+        const moved = entry.movedFrom?.rowIdentity?.kind === 'pending' ? undefined : entry.movedFrom;
+        const cloned = entry.clonedFrom;
+        const moved_content = moved?.content ?? null;
+        const cloned_content = cloned?.content ?? null;
+        const from_clone = cloned_content !== null && (moved_content === null || cloned!.order >= moved!.order);
+        if (from_clone) through(cloned!);
+        return from_clone ? cloned_content : moved_content;
+    })();
+    return { style, content, revisions };
+}
+
 /** A move's `content` cell, validated, or undefined. */
 export function sanitized_move_content(
     value: unknown,
@@ -2722,6 +2965,7 @@ export interface DirtyEntryOptions {
     readonly valueEditOrder?: number;
     readonly formulaReferenceBases?: readonly PendingFormulaReferenceBasis[];
     readonly formulaAnchors?: FormulaAnchors;
+    readonly clonedFrom?: ClonedCellOrigin;
 }
 
 /**
@@ -2749,7 +2993,10 @@ export function make_dirty_entry(
         ...(options.baseKind !== undefined ? { baseKind: options.baseKind } : {}),
         ...(options.fileKindUnknown === true ? { fileKindUnknown: true as const } : {}),
         ...(options.valueKind === 't' ? { valueKind: 't' as const } : {}),
-        ...(options.storedValue !== undefined && options.storedValue.value === value
+        // A paste of the app's own copy writes the copied cell, not a stored
+        // cell an earlier Undo or Redo would have put back, whatever text the
+        // two show.
+        ...(options.storedValue !== undefined && options.storedValue.value === value && options.clonedFrom === undefined
             ? { storedValue: options.storedValue }
             : {}),
         ...(link !== undefined ? { link } : {}),
@@ -2766,6 +3013,7 @@ export function make_dirty_entry(
             ? { formulaReferenceBases: options.formulaReferenceBases }
             : {}),
         ...(options.formulaAnchors !== undefined ? { formulaAnchors: options.formulaAnchors } : {}),
+        ...(options.clonedFrom !== undefined ? { clonedFrom: options.clonedFrom } : {}),
     };
 }
 
@@ -2810,6 +3058,7 @@ export function copy_dirty_entry(
             valueEditOrder: merged.valueEditOrder,
             formulaReferenceBases: merged.formulaReferenceBases,
             formulaAnchors: merged.formulaAnchors,
+            clonedFrom: merged.clonedFrom,
         },
     );
 }
@@ -3020,6 +3269,7 @@ export function sanitized_dirty_entry(entry: {
     readonly valueEditOrder?: unknown;
     readonly formulaReferenceBases?: unknown;
     readonly formulaAnchors?: unknown;
+    readonly clonedFrom?: unknown;
 }): CsvDirtyEntry {
     const keep = (runs: unknown, text: string): RichText | undefined => (
         is_matching_rich_text(runs, text) ? runs : undefined
@@ -3123,6 +3373,7 @@ export function sanitized_dirty_entry(entry: {
             valueEditOrder: value_edit_order,
             formulaReferenceBases: formula_reference_bases,
             formulaAnchors: formula_anchors,
+            clonedFrom: sanitized_cloned_origin(entry.clonedFrom),
         },
     );
 }
@@ -3213,6 +3464,7 @@ export function is_strict_wire_dirty_entry(value: unknown): value is CsvDirtyEnt
     }
     if (value.formattingKnown !== undefined && value.formattingKnown !== true) return false;
     if (value.movedFrom !== undefined && !is_valid_move_provenance(value.movedFrom)) return false;
+    if (value.clonedFrom !== undefined && sanitized_cloned_origin(value.clonedFrom) === undefined) return false;
     if (value.valueEditOrder !== undefined && !is_valid_value_edit_order(value.valueEditOrder)) {
         return false;
     }
@@ -3319,7 +3571,8 @@ export function dirty_entries_equal(
         && JSON.stringify(left.formulaReferenceBases ?? [])
             === JSON.stringify(right.formulaReferenceBases ?? [])
         && JSON.stringify(left.formulaAnchors ?? null)
-            === JSON.stringify(right.formulaAnchors ?? null);
+            === JSON.stringify(right.formulaAnchors ?? null)
+        && cloned_origins_equal(left.clonedFrom, right.clonedFrom);
 }
 
 export function observed_file_bases_equal(
@@ -3345,6 +3598,7 @@ export function dirty_entry_value_dimension_present(entry: CsvDirtyEntry): boole
         || entry.retainValue === true
         || entry.writeValue === true
         || entry.movedFrom !== undefined
+        || entry.clonedFrom !== undefined
         || entry.valueEditOrder !== undefined
         || changed_from_original;
 }
@@ -3460,7 +3714,10 @@ export function save_restores_exceed_durable_bound(
 /** The save payload includes ordered writes even when the text is unchanged.
  * A cut of an empty linked cell still needs its move replayed and settled. */
 export function dirty_entry_writes_value(entry: CsvDirtyEntry): boolean {
+    // A pasted clone writes the copied cell's stored value and style, though
+    // its text reads the same as the cell's own.
     return entry.movedFrom !== undefined || entry.valueEditOrder !== undefined
+        || entry.clonedFrom !== undefined
         || dirty_entry_value_changed(entry);
 }
 
@@ -3650,6 +3907,36 @@ export interface WorksheetStructureReceipt extends WorksheetTarget {
     readonly columnMap: readonly (number | null)[];
     readonly insertedRows: readonly { readonly pendingRowId: string; readonly sourceRow: number }[];
     readonly insertedColumns: readonly { readonly pendingColumnId: string; readonly column: number }[];
+}
+
+/**
+ * The cells of a worksheet a Save may have changed the stored `<c>` of: every
+ * cell it wrote a value to, and every cut's origin. `exact`: no other cell on
+ * any sheet changed its value, formula or style (no cut moved one, no column
+ * was renamed); a formula's cached result may still have.
+ */
+export interface SavedWorksheetCells extends WorksheetTarget {
+    readonly changed: readonly { readonly row: number; readonly col: number }[];
+    readonly exact: boolean;
+}
+
+/**
+ * What an `.xlsx` Save that changed no rows or columns may have done to the
+ * stored cells (see the `saveResult` message): the file it read and the one
+ * it wrote, and per worksheet, the cells it may have changed. A worksheet it
+ * gave too many cells to list is left out. How each written cell was stored
+ * before and after is the separate `storedCells` receipt.
+ */
+export interface SavedCellsReceipt {
+    readonly before: string;
+    readonly after: string;
+    readonly worksheets: readonly SavedWorksheetCells[];
+    /**
+     * How each style a written cell had before or after the Save presents a
+     * value, where the Save changed the style (`storedCells`): what Undo or
+     * Redo of it shows until it is saved.
+     */
+    readonly styles?: readonly { readonly index: number; readonly format: MovedCellFormat }[];
 }
 
 export interface PendingChangesSaveReceipt {
@@ -4021,6 +4308,7 @@ const STRICT_DIRTY_ENTRY_KEYS = new Set([
     'valueEditOrder',
     'formulaReferenceBases',
     'formulaAnchors',
+    'clonedFrom',
 ]);
 
 /**
@@ -4329,6 +4617,12 @@ export type HostMessage =
         /** The host reached and passed dirty-base validation before this result. */
         basesValidated?: true;
         receipt?: PendingChangesSaveReceipt;
+        /**
+         * For an `.xlsx` Save that changed no rows or columns: the files it
+         * read and wrote, and every cell it may have changed, which copies and
+         * history from before it read (`own-save-transitions.ts`).
+         */
+        cells?: SavedCellsReceipt;
         /**
          * How each cell an `.xlsx` Save wrote was stored before and after it
          * (`stored-cell-receipt.ts`), for Undo across the Save to put back.

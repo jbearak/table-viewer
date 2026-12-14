@@ -41,11 +41,13 @@ import {
     type RichTextRun,
 } from '../cell-content';
 import { cell_edits_equal } from '../cell-edit-model';
-import { stored_cells_match, type StoredCell, type StoredCellRestore } from '../stored-cell';
+import { stored_cells_match, type StoredCell, type StoredCellFormat, type StoredCellRestore } from '../stored-cell';
 import type { PendingFormulaReferenceBasis, RowIdentity } from '../pending-changes';
 import type { FormulaAnchors } from '../formula-anchors';
 import {
     dirty_entry_value_dimension_present,
+    cloned_origins_equal,
+    type ClonedCellOrigin,
     make_dirty_entry,
     move_provenance_equal,
     worksheet_target_matches,
@@ -161,6 +163,7 @@ export interface PresentValueDimension {
     readonly valueEditOrder?: number;
     readonly formulaReferenceBases?: readonly PendingFormulaReferenceBasis[];
     readonly formulaAnchors?: FormulaAnchors;
+    readonly clonedFrom?: ClonedCellOrigin;
 }
 
 export type OverlayValueDimension = UntouchedValueDimension | PresentValueDimension;
@@ -231,6 +234,7 @@ export function value_only_overlay(
     value_edit_order?: number,
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
+    cloned_from?: ClonedCellOrigin,
 ): PresentCellOverlayState {
     return {
         kind: 'present',
@@ -248,6 +252,7 @@ export function value_only_overlay(
                 ? {}
                 : { formulaReferenceBases: formula_reference_bases }),
             ...(formula_anchors === undefined ? {} : { formulaAnchors: formula_anchors }),
+            ...(cloned_from === undefined ? {} : { clonedFrom: cloned_from }),
         },
         hyperlink: { kind: 'untouched' },
     };
@@ -278,6 +283,7 @@ export function combined_overlay(
     value_edit_order?: number,
     formula_reference_bases?: readonly PendingFormulaReferenceBasis[],
     formula_anchors?: FormulaAnchors,
+    cloned_from?: ClonedCellOrigin,
 ): PresentCellOverlayState {
     return {
         kind: 'present',
@@ -295,6 +301,7 @@ export function combined_overlay(
                 ? {}
                 : { formulaReferenceBases: formula_reference_bases }),
             ...(formula_anchors === undefined ? {} : { formulaAnchors: formula_anchors }),
+            ...(cloned_from === undefined ? {} : { clonedFrom: cloned_from }),
         },
         hyperlink: { kind: 'present', value: hyperlink, base: base_hyperlink },
     };
@@ -351,6 +358,7 @@ export function overlay_state_from_dirty_entry(
         && value_intent !== 'in-overlay'
         && entry.retainValue !== true
         && entry.movedFrom === undefined
+        && entry.clonedFrom === undefined
         && entry.valueEditOrder === undefined
         && entry.formulaReferenceBases === undefined
         && entry.formulaAnchors === undefined
@@ -376,6 +384,7 @@ export function overlay_state_from_dirty_entry(
             entry.valueEditOrder,
             entry.formulaReferenceBases,
             entry.formulaAnchors,
+            entry.clonedFrom,
         );
     }
     return value_only_overlay(
@@ -389,6 +398,7 @@ export function overlay_state_from_dirty_entry(
         entry.valueEditOrder,
         entry.formulaReferenceBases,
         entry.formulaAnchors,
+        entry.clonedFrom,
     );
 }
 
@@ -417,6 +427,7 @@ export function dirty_entry_from_overlay_state(
             valueEditOrder: state.value.valueEditOrder,
             formulaReferenceBases: state.value.formulaReferenceBases,
             formulaAnchors: state.value.formulaAnchors,
+            clonedFrom: state.value.clonedFrom,
         // A link-only entry's text is still a stored value: how the file
         // stored it rides along, or a replay compares it as changed.
         } : { baseFormula: base.formula, baseKind: base.kind },
@@ -451,6 +462,7 @@ function value_dimensions_equal(
             === JSON.stringify(right.formulaReferenceBases ?? [])
         && JSON.stringify(left.formulaAnchors ?? null)
             === JSON.stringify(right.formulaAnchors ?? null)
+        && cloned_origins_equal(left.clonedFrom, right.clonedFrom)
         && history_values_equal(left.value, right.value)
         && value_kinds_equal(left.value, right.value)
         && history_values_equal(left.base, right.base);
@@ -684,6 +696,7 @@ function value_metadata_moved(before: CellOverlayState, after: CellOverlayState)
             !== JSON.stringify(right.formulaReferenceBases ?? [])
         || JSON.stringify(left.formulaAnchors ?? null)
             !== JSON.stringify(right.formulaAnchors ?? null)
+        || !cloned_origins_equal(left.clonedFrom, right.clonedFrom)
         || !history_values_equal(left.base, right.base);
 }
 
@@ -780,6 +793,18 @@ export interface SavedCellContent {
         readonly base: CellHyperlink | null;
     };
     /**
+     * The pending entry the save wrote, when it wrote the value, as recorded
+     * states hold it: its value as the grid held it, and the clone it carried.
+     * A state with this value, kind and clone is the saved state, whatever
+     * the file stores for it (a clone of a changed file saves as its text).
+     */
+    readonly entry?: { readonly value: HistoryValue; readonly clone?: ClonedCellOrigin };
+    /**
+     * For an `.xlsx` save that changed no layout: the files it read and wrote,
+     * and the cells it may have changed (`SavedCellsReceipt`).
+     */
+    readonly receipt?: SavedCellReceipt;
+    /**
      * From the Save's receipt: the stored cell the file held before the Save,
      * which showed as `text`, and the one the Save left there
      * (`stored-cell.ts`).
@@ -788,12 +813,53 @@ export interface SavedCellContent {
         readonly text: string;
         readonly before: StoredCell;
         readonly after: StoredCell;
+        /**
+         * How `before`'s style presents a value, where the Save changed the
+         * cell's style: what a restore of it shows until it is saved.
+         */
+        readonly format?: StoredCellFormat;
     };
     /**
      * The Save wrote the value with no receipt for this worksheet (it was
      * left out, `stored-cell-receipt.ts`), so what it left there is unknown.
      */
     readonly receiptOmitted?: true;
+}
+
+/** An `.xlsx` save's files and the cells it may have changed, for one of the cells it wrote. */
+export interface SavedCellReceipt {
+    /** The file the save read, and the one it wrote. */
+    readonly from: string;
+    readonly to: string;
+    /** The cells of this worksheet whose stored `<c>` the save may have changed. */
+    readonly written: ReadonlySet<string>;
+    /** No other cell on any sheet changed its value, formula or style. */
+    readonly exact: boolean;
+}
+
+/**
+ * The clone a state recorded before a save carries, over the file the save
+ * wrote: the same clone in that file where the save provably left the cells
+ * it names alone, or `null` where it may have written one, so the state can
+ * no longer be shown exactly. One already of an earlier file stays as it
+ * was: it showed, and saves, as its clipboard text. Undefined for a state
+ * with no clone, or with the one the save wrote, which the cell now has.
+ */
+function clone_over_saved(
+    recorded: PresentValueDimension | undefined,
+    saved: SavedCellContent,
+): ClonedCellOrigin | null | undefined {
+    const cloned = recorded?.clonedFrom;
+    if (cloned === undefined || cloned_origins_equal(cloned, saved.entry?.clone)) return undefined;
+    const receipt = saved.receipt;
+    if (receipt === undefined) return null;
+    if (cloned.revision !== receipt.from) return cloned;
+    if (!receipt.exact) return null;
+    const cells = [
+        ...(cloned.plain === true ? [] : [`${cloned.row}:${cloned.col}`]),
+        ...(cloned.content == null ? [] : [`${cloned.content.row}:${cloned.content.col}`]),
+    ];
+    return cells.some((cell) => receipt.written.has(cell)) ? null : { ...cloned, revision: receipt.to };
 }
 
 /**
@@ -843,11 +909,48 @@ function value_restored_over_saved(
         const shown = value.text === stored.text || value.runs !== undefined || value.formula === true
             ? value
             : { ...value, text: stored.text };
-        return history_value_with_restore(shown, { value: shown.text, cell: stored.before, over: stored.after });
+        return history_value_with_restore(shown, {
+            value: shown.text,
+            cell: stored.before,
+            over: stored.after,
+            ...(stored.format === undefined ? {} : { format: stored.format }),
+        });
     }
     const restore = value.restore;
     if (restore?.over === undefined || !stored_cells_match(restore.over, stored.before)) return value;
     return { ...value, restore: { ...restore, over: stored.after } };
+}
+
+/**
+ * A delta on a cell a save did not write, over the file it wrote: a clone a
+ * recorded state carries, of the file the save read, still clones in the one
+ * it wrote when the save left the cells it names as they were (`transition`,
+ * the cells it changed on the delta's worksheet). Otherwise unchanged: such a
+ * clone saves as its text, as a copy from before the save pastes.
+ */
+export function restamp_unsaved_cell_delta(
+    delta: CellHistoryDelta,
+    transition: { readonly before: string; readonly after: string; readonly written: ReadonlySet<string> },
+): CellHistoryDelta {
+    const restamp = (state: CellOverlayState): CellOverlayState => {
+        const cloned = present_value(state)?.clonedFrom;
+        if (cloned === undefined || cloned.revision !== transition.before) return state;
+        const cells = [
+            ...(cloned.plain === true ? [] : [`${cloned.row}:${cloned.col}`]),
+            ...(cloned.content == null ? [] : [`${cloned.content.row}:${cloned.content.col}`]),
+        ];
+        if (cells.some((cell) => transition.written.has(cell))) return state;
+        const present = state as PresentCellOverlayState;
+        return {
+            ...present,
+            value: { ...(present.value as PresentValueDimension), clonedFrom: { ...cloned, revision: transition.after } },
+        };
+    };
+    const before = restamp(delta.beforeOverlay);
+    const after = restamp(delta.afterOverlay);
+    return before === delta.beforeOverlay && after === delta.afterOverlay
+        ? delta
+        : { ...delta, beforeOverlay: before, afterOverlay: after };
 }
 
 /**
@@ -882,11 +985,18 @@ export function rebase_saved_cell_delta(
     const after = delta.afterOverlay;
     if (!overlay_is_plain_content(before) || !overlay_is_plain_content(after)) return delta;
 
+    // A state with a clone the save may have taken the cells of cannot be
+    // shown again exactly: its replay stays refused rather than guessed at.
+    if (clone_over_saved(present_value(before), saved) === null
+        || clone_over_saved(present_value(after), saved) === null) return delta;
+    // Nor can the cell a saved clone replaced, when the Save's receipt does
+    // not say how it was stored: its text alone would keep the clone's style.
+    if (saved.value !== undefined && saved.entry?.clone !== undefined && saved.stored === undefined) return delta;
+
     const before_value = value_restored_over_saved(before, recorded_value_content(delta, 'undo'), saved);
     const after_value = value_restored_over_saved(after, recorded_value_content(delta, 'redo'), saved);
     const before_link = recorded_link_content(delta, 'undo', saved);
     const after_link = recorded_link_content(delta, 'redo', saved);
-
     return build_cell_history_delta({
         worksheet: delta.worksheet,
         sourceRow: delta.sourceRow,
@@ -956,6 +1066,10 @@ function recorded_link_content(
     return saved.hyperlink?.base ?? null;
 }
 
+function present_value(state: CellOverlayState): PresentValueDimension | undefined {
+    return state.kind === 'present' && state.value.kind === 'present' ? state.value : undefined;
+}
+
 /**
  * Whether `value` is the very cell the save left, though the reader shows it
  * as other text (a stored `1e3` reads as `1000`): it restores that stored
@@ -985,15 +1099,30 @@ function overlay_over_saved(
     link: CellHyperlink | null,
     saved: SavedCellContent,
 ): CellOverlayState {
-    const recorded = state.kind === 'present' && state.value.kind === 'present'
-        ? state.value
-        : undefined;
+    const recorded = present_value(state);
+    // A clone of its own, other than the one the save wrote, in the file the
+    // save wrote where it can be (`clone_over_saved`).
+    const clone = clone_over_saved(recorded, saved) ?? undefined;
+    // The saved state: with the entry the save wrote, the one that holds it
+    // (a clone's value reads back as other text than its entry held);
+    // otherwise the one that shows the saved content.
+    const is_saved_entry = recorded !== undefined && saved.entry !== undefined
+        && history_values_equal(value, saved.entry.value)
+        && (recorded.value.kind === 't') === (saved.entry.value.kind === 't')
+        && cloned_origins_equal(recorded.clonedFrom, saved.entry.clone);
     // A dimension the save did not write keeps its recorded membership.
     const value_present = saved.value === undefined
         ? recorded !== undefined
-        : history_values_equal(value, saved.value)
+        : is_saved_entry
             ? restores_other_cell(value, saved)
-            : !shows_saved_cell(value, saved);
+            // A state with a clone that is not the one saved, or another
+            // state where a clone was saved, is another cell however alike
+            // the text reads.
+            : recorded !== undefined && (recorded.clonedFrom !== undefined || saved.entry?.clone !== undefined)
+                ? true
+                : history_values_equal(value, saved.value)
+                    ? restores_other_cell(value, saved)
+                    : !shows_saved_cell(value, saved);
     const link_present = saved.hyperlink === undefined
         ? link_in_overlay(state)
         : !hyperlinks_equal(link, saved.hyperlink.value);
@@ -1022,12 +1151,12 @@ function overlay_over_saved(
         ? combined_overlay(
             value, base, link, link_base, false,
             write_value, retain_value, formatting_known,
-            undefined, recorded?.valueEditOrder, recorded?.formulaReferenceBases,
+            undefined, recorded?.valueEditOrder, recorded?.formulaReferenceBases, undefined, clone,
         )
         : value_only_overlay(
             value, base, false,
             write_value, retain_value, formatting_known,
-            undefined, recorded?.valueEditOrder, recorded?.formulaReferenceBases,
+            undefined, recorded?.valueEditOrder, recorded?.formulaReferenceBases, undefined, clone,
         );
 }
 
@@ -1327,6 +1456,7 @@ function copy_overlay(
             ...(value.formulaAnchors === undefined ? {} : {
                 formulaAnchors: structuredClone(value.formulaAnchors),
             }),
+            ...(value.clonedFrom === undefined ? {} : { clonedFrom: structuredClone(value.clonedFrom) }),
         }
         : { kind: 'untouched', anchor: value_of(value.anchor) };
     const copied_link_dimension: OverlayHyperlinkDimension = hyperlink.kind === 'present'

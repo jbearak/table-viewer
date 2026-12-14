@@ -22,7 +22,14 @@ import {
     type TerminalCsvSaveLifecycle,
     type WorksheetPendingEdits,
     type WorksheetTarget,
+    type SavedWorksheetCells,
+    type SavedCellsReceipt,
+    type MovedCellFormat,
+    sanitized_moved_cell_format,
+    type CsvDirtyEntry,
+    clone_is_current,
 } from '../types';
+import { clone_fallback_entry } from '../clone-fallback';
 import {
     EMPTY_PENDING_STRUCTURAL_CHANGES,
     pending_changes_carry_layout,
@@ -33,11 +40,12 @@ import {
 
 export { save_lifecycle_correlation } from '../types';
 import { is_plain_record } from '../plain-record';
+import { rich_text_from_plain } from '../cell-content';
 import { cell_edits_equal, type EditSyntax } from '../cell-edit-model';
 import { xlsx_edit_writes_formula } from '../xlsx-cell-value';
 import { parse_cell_key } from '../cell-key';
 import type { StoredCellWrite } from '../stored-cell';
-import { history_value } from './history-cell-state-model';
+import { history_value, history_value_with_kind } from './history-cell-state-model';
 import type { SavedHistoryCell } from './history-stack-model';
 
 export interface CsvSaveProjection {
@@ -471,8 +479,20 @@ export function saved_history_cells(
     syntax: EditSyntax = 'plain',
     /** The Save's receipt of the cells it wrote in this worksheet, by cell key (`stored-cell-receipt.ts`). */
     stored?: ReadonlyMap<string, StoredCellWrite>,
+    /**
+     * For an `.xlsx` Save that changed no layout, the files it read and wrote
+     * and the cells it may have changed here (`SavedCellsReceipt`).
+     */
+    receipt?: {
+        readonly before: string;
+        readonly after: string;
+        readonly sheet: SavedWorksheetCells;
+        /** How each style the Save changed a cell between presents a value (`SavedCellsReceipt.styles`). */
+        readonly styles?: SavedCellsReceipt['styles'];
+    },
 ): SavedHistoryCell[] {
     if (!is_plain_record(worksheet.dirtyEdits)) return [];
+    const written = new Set((receipt?.sheet.changed ?? []).map((change) => `${change.row}:${change.col}`));
     const cells: SavedHistoryCell[] = [];
     for (const [key, owned] of Object.entries(worksheet.dirtyEdits)) {
         if (retained !== undefined && Object.prototype.hasOwnProperty.call(retained, key)) continue;
@@ -480,29 +500,74 @@ export function saved_history_cells(
         if (coordinates === undefined || !is_strict_wire_dirty_entry(owned)) continue;
         const wrote_value = Object.prototype.hasOwnProperty.call(worksheet.edits, key);
         if (!wrote_value && owned.link === undefined) continue;
-        const formula = syntax === 'markdown' && xlsx_edit_writes_formula(owned.value, owned.valueRuns?.runs);
+        const formula = (entry: CsvDirtyEntry) => (
+            syntax === 'markdown' && xlsx_edit_writes_formula(entry.value, entry.valueRuns?.runs) ? true : undefined
+        );
+        // A clone of a file changed since the copy was saved as its fallback
+        // (`clone_fallback_entry`): that is what the file holds now.
+        const written_entry = owned.clonedFrom !== undefined && receipt !== undefined && worksheet.edits[key] === owned.value
+            && !clone_is_current(owned.clonedFrom, receipt.before)
+            ? clone_fallback_entry(owned)
+            : owned;
+        // A clone's value reads back in the font of the style it brought, as
+        // the host reads the cell's base; its own runs are a string's.
+        const cloned = written_entry.clonedFrom;
+        const font = cloned === undefined || written_entry.valueRuns !== undefined || formula(written_entry)
+            || written_entry.value === ''
+            ? undefined
+            : {
+                ...(cloned.format.bold ? { bold: true as const } : {}),
+                ...(cloned.format.italic ? { italic: true as const } : {}),
+                ...(cloned.format.underline ? { underline: true as const } : {}),
+                ...(cloned.format.strikethrough ? { strikethrough: true as const } : {}),
+            };
+        const file_runs = font === undefined || Object.keys(font).length === 0
+            ? written_entry.valueRuns
+            : rich_text_from_plain(written_entry.value, font);
         // A link-only write can rewrite the stored cell too (a link's display
         // text on an empty cell): a restore expecting the cell from before it
         // follows it, though nothing restores to what it left.
         const write = stored?.get(key);
+        const saved_value = history_value(written_entry.value, file_runs, formula(written_entry));
         cells.push({
             worksheet: target,
             ...coordinates,
             // The content the Save left, with the stored cell it left when the
             // receipt says (`HistoryValue.stored`).
-            ...(wrote_value ? {
-                value: write?.after
-                    ? { ...history_value(owned.value, owned.valueRuns, formula ? true : undefined), stored: write.after }
-                    : history_value(owned.value, owned.valueRuns, formula ? true : undefined),
+            ...(wrote_value ? { value: write?.after ? { ...saved_value, stored: write.after } : saved_value } : {}),
+            // The entry the Save wrote, which recorded states compare with: a
+            // clone's value reads back as other text than its entry held.
+            ...(wrote_value && (receipt !== undefined || owned.clonedFrom !== undefined) ? {
+                entry: {
+                    value: history_value_with_kind(history_value(owned.value, owned.valueRuns, formula(owned)), owned.valueKind),
+                    ...(owned.clonedFrom === undefined ? {} : { clone: owned.clonedFrom }),
+                },
             } : {}),
             // What the file stored before, which showed as the text the Save
             // validated against, and what the Save left there.
             ...(write?.before && write.after
-                ? { stored: { text: dirty_entry_observed_base(owned).value, before: write.before, after: write.after } }
+                ? { stored: {
+                    text: dirty_entry_observed_base(owned).value,
+                    before: write.before,
+                    after: write.after,
+                    // Where the Save changed the style, how the one before presents a value.
+                    ...((): { format?: MovedCellFormat } => {
+                        if ((write.before!.s ?? 0) === (write.after!.s ?? 0)) return {};
+                        const format = sanitized_moved_cell_format(
+                            receipt?.styles?.find((style) => style.index === (write.before!.s ?? 0))?.format,
+                        );
+                        return format === undefined ? {} : { format };
+                    })(),
+                } }
                 : {}),
             // An XLSX Save with no receipt for this worksheet: what it left is
             // unknown. (A CSV Save has none, and nothing restores a stored cell.)
             ...(wrote_value && stored === undefined && syntax === 'markdown' ? { receiptOmitted: true as const } : {}),
+            // The files the Save read and wrote, and the cells it may have
+            // changed, for clones recorded here (`clone_over_saved`).
+            ...(receipt === undefined ? {} : {
+                receipt: { from: receipt.before, to: receipt.after, written, exact: receipt.sheet.exact },
+            }),
             ...(owned.link === undefined
                 ? {}
                 : { hyperlink: { value: owned.link, base: owned.baseLink ?? null } }),

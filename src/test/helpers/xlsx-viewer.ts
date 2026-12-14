@@ -94,7 +94,13 @@ export interface OpenXlsx {
      * committed message, or undefined when the host refused it. `entries`
      * are the entries the replay leaves, by ordinal; none removes the cell's.
      */
+    /** Prepare and commit a history replay of `cells`, writing `entries` (none: clear). */
     replay(id: string, cells: readonly unknown[], entries?: readonly unknown[]): Promise<Record<string, unknown> | undefined>;
+    /**
+     * Apply the latest snapshot, as the webview does once it shows it, and
+     * take up editing again, as it does after a Save.
+     */
+    acknowledge(): Promise<void>;
     /** Acquire a new edit session, as the renderer does after a Save ended one. */
     renew_session(): Promise<void>;
 }
@@ -140,6 +146,7 @@ export async function open_xlsx(
     const sheet_name = (index: number) => snapshot().meta.sheets[index]!.name;
     let sequence = 0;
     let save_sequence = 0;
+    let acknowledged = 0;
     return {
         file,
         store: state,
@@ -263,6 +270,13 @@ export async function open_xlsx(
                     ?.operation?.saveRequestId === save_request_id);
             if (result === undefined) throw new Error(`No saveResult arrived for ${save_request_id}.`);
             return result as never;
+        },
+        async acknowledge() {
+            const latest = last<{ snapshot: { identity: unknown } }>('workbookSnapshot');
+            await panel.__receive({ type: 'snapshotApplied', identity: latest.snapshot.identity, disposition: 'applied' });
+            acknowledged += 1;
+            await panel.__receive({ type: 'requestEditSession', requestId: `edit-${acknowledged}` });
+            await controller.drain();
         },
         async renew_session() {
             await panel.__receive({ type: 'requestEditSession', requestId: `edit-${save_sequence}` });

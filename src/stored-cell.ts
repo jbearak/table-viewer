@@ -84,6 +84,53 @@ export interface StoredCellRestore {
     readonly value: string;
     readonly cell: StoredCell;
     readonly over?: StoredCell;
+    /**
+     * How `cell`'s style presents a value, where a Save changed the cell's
+     * style (a pasted copy brought its own): what the grid shows until the
+     * restore is saved.
+     */
+    readonly format?: StoredCellFormat;
+}
+
+/** A style's number format and font, as the grid presents a value in it. */
+export interface StoredCellFormat {
+    readonly numberFormat?: { readonly code: string; readonly date1904?: true };
+    readonly bold?: true;
+    readonly italic?: true;
+    readonly underline?: true;
+    readonly strikethrough?: true;
+}
+
+const FORMAT_FLAGS = ['bold', 'italic', 'underline', 'strikethrough'] as const;
+/** Excel's own limit on a number format code is 255 characters. */
+const MAX_FORMAT_CODE_LENGTH = 1024;
+
+/** An owned, frozen {@link StoredCellFormat}, or undefined when invalid. */
+function own_stored_cell_format(value: unknown): StoredCellFormat | undefined {
+    if (!is_plain_object(value)) return undefined;
+    const out: { -readonly [K in keyof StoredCellFormat]: StoredCellFormat[K] } = {};
+    for (const [key, field] of Object.entries(value)) {
+        if (key === 'numberFormat') {
+            if (!is_plain_object(field) || typeof field.code !== 'string' || field.code.length > MAX_FORMAT_CODE_LENGTH
+                || (field.date1904 !== undefined && field.date1904 !== true)
+                || Object.keys(field).some((name) => name !== 'code' && name !== 'date1904')) return undefined;
+            out.numberFormat = Object.freeze(field.date1904 === true
+                ? { code: field.code, date1904: true as const }
+                : { code: field.code });
+        } else if ((FORMAT_FLAGS as readonly string[]).includes(key) && field === true) {
+            out[key as typeof FORMAT_FLAGS[number]] = true;
+        } else {
+            return undefined;
+        }
+    }
+    return Object.freeze(out);
+}
+
+function stored_cell_formats_equal(left: StoredCellFormat | undefined, right: StoredCellFormat | undefined): boolean {
+    if (left === undefined || right === undefined) return left === right;
+    return left.numberFormat?.code === right.numberFormat?.code
+        && left.numberFormat?.date1904 === right.numberFormat?.date1904
+        && FORMAT_FLAGS.every((flag) => left[flag] === right[flag]);
 }
 
 /** Longest string one field may hold: well past Excel's 32,767-character cell. */
@@ -263,7 +310,7 @@ export function own_stored_cell(value: unknown): StoredCell | undefined {
     });
 }
 
-const RESTORE_KEYS: ReadonlySet<string> = new Set(['value', 'cell', 'over']);
+const RESTORE_KEYS: ReadonlySet<string> = new Set(['value', 'cell', 'over', 'format']);
 
 /** An owned, frozen {@link StoredCellRestore}, or undefined when invalid. */
 export function own_stored_cell_restore(value: unknown): StoredCellRestore | undefined {
@@ -274,7 +321,14 @@ export function own_stored_cell_restore(value: unknown): StoredCellRestore | und
     if (cell === undefined) return undefined;
     const over = value.over === undefined ? undefined : own_stored_cell(value.over);
     if (value.over !== undefined && over === undefined) return undefined;
-    return Object.freeze({ value: value.value, cell, ...(over === undefined ? {} : { over }) });
+    const format = value.format === undefined ? undefined : own_stored_cell_format(value.format);
+    if (value.format !== undefined && format === undefined) return undefined;
+    return Object.freeze({
+        value: value.value,
+        cell,
+        ...(over === undefined ? {} : { over }),
+        ...(format === undefined ? {} : { format }),
+    });
 }
 
 export function stored_xml_equal(
@@ -401,7 +455,8 @@ export function stored_cell_restores_equal(
         && stored_cells_equal(left.cell, right.cell)
         && (left.over === undefined || right.over === undefined
             ? left.over === right.over
-            : stored_cells_equal(left.over, right.over));
+            : stored_cells_equal(left.over, right.over))
+        && stored_cell_formats_equal(left.format, right.format);
 }
 
 /** UTF-16 code units of a string item, roughly as a retained copy costs. */
@@ -428,5 +483,6 @@ export function stored_cell_bytes(cell: StoredCell | null | undefined): number {
 
 export function stored_cell_restore_bytes(restore: StoredCellRestore | undefined): number {
     if (restore === undefined) return 0;
-    return 2 * restore.value.length + stored_cell_bytes(restore.cell) + stored_cell_bytes(restore.over);
+    return 2 * restore.value.length + stored_cell_bytes(restore.cell) + stored_cell_bytes(restore.over)
+        + (restore.format === undefined ? 0 : 64 + 2 * (restore.format.numberFormat?.code.length ?? 0));
 }

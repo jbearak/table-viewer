@@ -7,6 +7,7 @@ import {
     BooleanIndeterminate,
     type LiteralKind,
     type PasteOrigin,
+    type CopyClone,
 } from "../internal/data-grid/data-grid-types.js";
 import { translate_a1_formula } from "../../../xlsx-formula.js";
 import { MAX_HISTORY_ACTION_CELLS } from "../../../history-limits.js";
@@ -45,6 +46,11 @@ type BasicCellBuffer = {
 export interface CopyMark {
     readonly operationId: string;
     readonly literal?: LiteralKind;
+    /**
+     * What the app's own paste of the cell clones. Held in this window's own
+     * record only, never written to the clipboard's HTML.
+     */
+    readonly clone?: CopyClone;
 }
 
 export type CellBuffer = (StringArrayCellBuffer | BasicCellBuffer) & {
@@ -117,12 +123,14 @@ export function recordTextCopy(
     columns: readonly TextCopyColumn[],
     /** Row-major: 0 not literal, 1 literal, 2 a literal string (see LiteralKind). */
     literal: Uint8Array,
+    /** Row-major: what a paste of each cell clones, where it does (see `CopyMark.clone`). */
+    clones: readonly (CopyClone | undefined)[] = [],
 ): string {
     const operationId = beginClipboardOperation();
     currentTextCopy = {
         operationId,
         text: normalizeLineEndings(text),
-        cells: () => textCopyCells(operationId, source, values, rows, columns, literal),
+        cells: () => textCopyCells(operationId, source, values, rows, columns, literal, clones),
     };
     const lines = [HTML_TABLE_STYLE, `<table data-tv-copy="${operationId}"><tbody>`];
     for (const row of values) {
@@ -139,12 +147,14 @@ function textCopyCells(
     rows: readonly TextCopyRow[],
     columns: readonly TextCopyColumn[],
     literal: Uint8Array,
+    clones: readonly (CopyClone | undefined)[],
 ): CopyBuffer {
     const width = columns.length;
     return values.map((row, r) => row.map((value, c) => {
         const { displayRow, rowIdentity, locationRow } = rows[r] ?? { displayRow: 0 };
         const { displayColumn, sourceColumn } = columns[c] ?? { displayColumn: c };
         const kind = literal[r * width + c];
+        const clone = clones[r * width + c];
         return {
             rawValue: value,
             formatted: value,
@@ -152,6 +162,7 @@ function textCopyCells(
             copyMark: {
                 operationId,
                 ...(kind === 1 ? { literal: true as const } : kind === 2 ? { literal: "string" as const } : {}),
+                ...(clone === undefined ? {} : { clone }),
             },
             ...(rowIdentity === undefined || locationRow === undefined || sourceColumn === undefined
                 ? {}
@@ -269,7 +280,7 @@ function convertCellToBuffer(
     operationId?: string,
 ): CellBuffer {
     const withClipboardData = <T extends CellBuffer>(buffer: T): T => {
-        const { literal, ...identity } = cell.clipboardData ?? {};
+        const { literal, clone, ...identity } = cell.clipboardData ?? {};
         const clipboardData = cell.clipboardData === undefined
             ? undefined
             : {
@@ -284,6 +295,7 @@ function convertCellToBuffer(
                 ...(literal !== undefined
                     ? { literal }
                     : cell.copyLiteral !== undefined ? { literal: cell.copyLiteral } : {}),
+                ...(clone === undefined ? {} : { clone }),
             };
         return {
             ...buffer,
@@ -386,7 +398,7 @@ function createBufferFromGridCells(
     const copyBuffer: CopyBuffer = cells.map(row => {
         return row.map((cell, cellIndex) => {
             if (cell.span !== undefined && cell.span[0] !== columnIndexes[cellIndex]) {
-                const { literal: _literal, ...identity } = cell.clipboardData ?? {};
+                const { literal: _literal, clone: _clone, ...identity } = cell.clipboardData ?? {};
                 const clipboardData = cell.clipboardData === undefined
                     ? undefined
                     : {
@@ -689,6 +701,14 @@ export function verifiedCopyOrigin(
     if (!sameSheetCell && mark.literal === undefined) return undefined;
     return {
         ...(mark.literal === undefined ? {} : { literal: mark.literal }),
+        // With the text the clipboard holds for the cell, which the paste
+        // writes where the clone no longer holds.
+        ...(sameSheetCell && mark.clone !== undefined ? {
+            clone: {
+                ...mark.clone,
+                clipboard: typeof cell.formatted === "string" ? cell.formatted : cell.formatted.join("\n"),
+            },
+        } : {}),
         ...(sameSheetCell
             ? {
                 cell: {

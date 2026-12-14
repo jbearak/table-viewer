@@ -1032,3 +1032,48 @@ describe('appending many .xlsx rows', () => {
         expect(await worksheet_reads_for_save(40)).toBe(await worksheet_reads_for_save(1));
     });
 });
+
+describe('a paste of a copied cell in a structural save', () => {
+    // Date's row (source row 4, Excel row 5) is filled (style 3); Fig's (source
+    // row 6) is not; every price in column C has style 2. The save removes
+    // Banana (source row 2), so Fig's row is Excel row 6 once it is written.
+    // A copy's cells are where they were in the file it was copied from.
+    const cloned = (value: string, row: number, col: number, content: { row: number; col: number } | null) => ({
+        value,
+        base: '13',
+        formattingKnown: true,
+        clonedFrom: {
+            row, col, order: 1, revision: content_digest(representative_workbook()), format: {}, content,
+        },
+    });
+
+    it('takes the copied cell\'s style from the file as it was before the layout change', async () => {
+        const viewer = await open_xlsx(representative_workbook(), { state: HEADER_ON });
+        const result = await viewer.save([{
+            sheetIndex: 0,
+            structural: removal(viewer),
+            cells: { '6:1': cloned('9', 4, 1, null) as never },
+        }]);
+        expect(result.rejection).toBeUndefined();
+        expect(result).toMatchObject({ success: true });
+        const xml = part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')!;
+        expect(/<c r="B6"[^>]*>/.exec(xml)?.[0]).toContain(' s="3"');
+        expect(/<c r="B6"[^>]*>.*?<\/c>/.exec(xml)?.[0]).toContain('<v>9</v>');
+    });
+
+    it('clones a copied cell the save removes, value and style, as it was when copied', async () => {
+        const viewer = await open_xlsx(representative_workbook(), { state: HEADER_ON });
+        // Banana's price (C3), whose row the save removes.
+        const result = await viewer.save([{
+            sheetIndex: 0,
+            structural: removal(viewer),
+            cells: { '6:1': cloned('0.25', 2, 2, { row: 2, col: 2 }) as never },
+        }]);
+        expect(result).toMatchObject({ success: true });
+        const xml = part_text(viewer.file.bytes, 'xl/worksheets/sheet1.xml')!;
+        expect(/<c r="B6"[^>]*>/.exec(xml)?.[0]).toContain(' s="2"');
+        expect(/<c r="B6"[^>]*>.*?<\/c>/.exec(xml)?.[0]).toContain('<v>0.25</v>');
+        // Banana's row is gone: Cherry's is the third.
+        expect(/<c r="A3"[^>]*>.*?<\/c>/.exec(xml)?.[0]).toContain('Cherry');
+    });
+});

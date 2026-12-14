@@ -167,6 +167,21 @@ export interface XlsxCellEdit {
      */
     readonly moved_style?: number;
     /**
+     * A paste of the app's own copy of a cell, which Excel's paste clones
+     * (`CsvDirtyEntry.clonedFrom`), in the file being saved: the saved cell
+     * whose style it takes (`plain`: the default), and the saved cell whose
+     * stored value it writes as it is, while it still holds that value
+     * (`content`). Both are read from the file as it was before this Save;
+     * `order` ranks it among the cuts.
+     */
+    readonly cloned?: {
+        readonly row: number;
+        readonly col: number;
+        readonly order: number;
+        readonly plain?: true;
+        readonly content: { readonly row: number; readonly col: number } | null;
+    };
+    /**
      * The stored cell to write here exactly, in place of `value`: a Save
      * receipt's record of what the cell held before a Save wrote over it,
      * put back by Undo or Redo (`CsvDirtyEntry.storedValue`). Validated by

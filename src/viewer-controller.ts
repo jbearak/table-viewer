@@ -76,6 +76,8 @@ import {
     xlsx_append_style_dependency_fingerprint,
     xlsx_stored_cell_kinds,
     xlsx_stored_cells,
+    xlsx_empty_cell_styles,
+    xlsx_style_formats,
     xlsx_restores_not_writable,
     XlsxStructuralRefusalError,
     type XlsxFormulaWritePlan,
@@ -107,6 +109,7 @@ import {
     validate_dirty_bases,
 } from './csv-base-validation';
 import { cell_edit_base, type EditSyntax } from './cell-edit-model';
+import { clone_fallback_entry } from './clone-fallback';
 import { get_raw_cell_text } from './cell-display';
 import { cell_key, parse_cell_key } from './cell-key';
 import type { CellHyperlink, RichText, RichTextRun } from './cell-content';
@@ -213,6 +216,7 @@ import {
     type StoredCellKind,
     dirty_entry_link_changed,
     dirty_entry_writes_value,
+    clone_is_current,
     is_wire_save_correlation,
     sanitized_wire_dirty_entry,
     sanitized_wire_save_maps,
@@ -503,6 +507,12 @@ export interface SavePlanInput {
     ) => readonly FormulaCalculationResult[] | undefined;
     /** Where an xlsx plan writes the workbook; absent writes on this thread. */
     readonly xlsx_workbook_writer?: XlsxWorkbookWriterPort;
+    /**
+     * The content digest of the file the plan writes into: a paste of the
+     * app's own copy taken from it is written as a clone of the copied cell
+     * (see `ClonedCellOrigin.revision`).
+     */
+    readonly source_digest?: string;
 }
 
 export interface SavePlan {
@@ -523,13 +533,32 @@ export interface SavePlan {
      * verifiably has no link" from "the cell was never observed".
      */
     readonly observed_links?: readonly ReadonlyMap<string, CellHyperlink | null>[];
-    /**
-     * Set once the plan's bytes are produced: how many cut destinations were
-     * written as their values, past the most a Save copies of stored cells.
-     */
-    readonly cells_as_values?: { readonly counts?: import('./xlsx-package').CellsWrittenAsValues };
     /** Canonical identity transition committed by the bytes this plan produces. */
     readonly receipt?: import('./types').PendingChangesSaveReceipt;
+    /**
+     * Pastes of the app's own copy taken from an earlier version of the file,
+     * written as their text in the cell's own style, not as a clone.
+     */
+    readonly stale_clones?: number;
+    /**
+     * Set once the plan's bytes are produced: how many cut destinations and
+     * pasted clones were written as their values, past the most a Save
+     * copies of stored cells.
+     */
+    readonly cells_as_values?: { readonly counts?: import('./xlsx-package').CellsWrittenAsValues };
+    /**
+     * The cells, per worksheet, the Save writes a value to or cuts from,
+     * where it changes no layout and they are few enough to list: they go
+     * back with the result as the cells it may have changed
+     * (`SavedCellsReceipt`). `exact`: no other cell changes.
+     */
+    readonly receipt_cells?: {
+        readonly exact: boolean;
+        readonly worksheets: readonly {
+            readonly sheet_index: number;
+            readonly cells: readonly { readonly row: number; readonly col: number }[];
+        }[];
+    };
     /**
      * The bytes to write, given the file's current bytes.
      *
@@ -928,6 +957,11 @@ function display_intervals_contain(
 }
 const COMPARE_DIFF_INCOMPLETE_WARNING =
     'Table Viewer could not compare some visible cells. Unhighlighted cells may still differ.';
+/**
+ * The most cells a Save lists in its receipt of stored cells; past it, history
+ * and copies from before it cannot rely on what it left alone.
+ */
+const MAX_SAVE_RECEIPT_CELLS = 100_000;
 const MAX_SAVED_APPEND_AUTHORITIES = 100_000;
 const MAX_SAVED_APPEND_AUTHORITY_BYTES = 256 * 1024 * 1024;
 const MAX_ACTIONABLE_STRUCTURAL_CONFLICT_ROW_IDS = 16;
@@ -1252,6 +1286,40 @@ function stored_cell_receipt(
 }
 
 /**
+ * In `written`, a pasted clone's cell that had no `<c>` before the Save as a
+ * cell with no value in the style it showed (its row's or column's): what
+ * Undo puts back, which the clone's own style would otherwise outlast. Only
+ * for the receipt: the restore guard reads the cell as it was.
+ */
+function stored_cell_receipt_of_clones(
+    worksheets: readonly CsvSaveWorksheetOperation[],
+    written: Map<number, readonly StoredCellWrite[]>,
+    raw: Uint8Array,
+): void {
+    for (const worksheet of worksheets) {
+        const cells = written.get(worksheet.sheetIndex);
+        if (cells === undefined) continue;
+        const empty = cells.filter((cell) => cell.before === null
+            && worksheet.dirtyEdits[`${cell.sourceRow}:${cell.sourceColumn}`]?.clonedFrom !== undefined);
+        if (empty.length === 0) continue;
+        let styles: Map<string, number>;
+        try {
+            styles = xlsx_empty_cell_styles(raw, worksheet.sheetIndex,
+                empty.map((cell) => ({ row: cell.sourceRow, col: cell.sourceColumn })));
+        } catch (error) {
+            log_sanitized_failure('Could not read the style of a cell a clone was pasted onto', error);
+            continue;
+        }
+        const filled = new Set(empty);
+        written.set(worksheet.sheetIndex, cells.map((cell) => {
+            if (!filled.has(cell)) return cell;
+            const s = styles.get(`${cell.sourceRow}:${cell.sourceColumn}`) ?? 0;
+            return { ...cell, before: s === 0 ? {} : { s } };
+        }));
+    }
+}
+
+/**
  * The stored cell a pending entry puts back (`CsvDirtyEntry.storedValue`),
  * while it still applies: the entry's value is still the text it was
  * recorded with, and says the same thing the stored cell does about being a
@@ -1351,7 +1419,9 @@ function writes_restore(worksheet: CsvSaveWorksheetOperation, key: string, entry
 
 /** The stored cell the file must still hold for `entry`'s restore to be written, if any. */
 function restore_guard(entry: CsvDirtyEntry): StoredCell | undefined {
-    if (entry.movedFrom !== undefined || restored_stored_cell(entry, entry.value) === undefined) return undefined;
+    // A paste of the app's own copy writes the copy, never a restore.
+    if (entry.movedFrom !== undefined || entry.clonedFrom !== undefined
+        || restored_stored_cell(entry, entry.value) === undefined) return undefined;
     return entry.storedValue!.over;
 }
 
@@ -1507,6 +1577,10 @@ function materialize_replay_cells(
  */
 function plan_xlsx_save(input: SavePlanInput): SavePlan {
     const { source: src } = input;
+    let stale_clones = 0;
+    const receipt_cells: { sheet_index: number; cells: { row: number; col: number }[] }[] = [];
+    let receipt_cell_count = 0;
+    let receipt_exact = true;
     const cells_as_values: { counts?: import('./xlsx-package').CellsWrittenAsValues } = {};
     // A pending formula with stored anchors is written as it renders for the
     // layout the save produces, never as its stored text: discarding an
@@ -1767,9 +1841,23 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         };
         /** Header cells the save writes, by source column, for the rename checks. */
         const header_edits: { readonly col: number; readonly value: string }[] = [];
-        for (const [key, value] of Object.entries(edits)) {
+        for (const [key, edited] of Object.entries(edits)) {
             const [row, col] = key.split(':').map(Number);
             if (!Number.isInteger(row) || !Number.isInteger(col)) continue;
+            const header_edit = sheet_meta?.excelFirstRowHeader?.active === true
+                && row === header_row;
+            // A paste of the app's own copy clones the copied cell, only into
+            // the file the copy was taken from: in another, the copy's cells
+            // may hold something else, and the paste is the text the
+            // clipboard held, as text from another program pastes, in the
+            // cell's own style (`clone_fallback_entry`), which the grid shows.
+            const cloned = header_edit ? undefined : dirty_edits?.[key]?.clonedFrom;
+            const clone_current = cloned !== undefined && clone_is_current(cloned, input.source_digest);
+            if (cloned !== undefined && !clone_current) stale_clones += 1;
+            const dirty = cloned !== undefined && !clone_current && dirty_edits![key].value === edited
+                ? clone_fallback_entry(dirty_edits![key])
+                : dirty_edits?.[key];
+            const value = dirty !== dirty_edits?.[key] ? dirty!.value : edited;
             if (
                 structural.tailRemovals.length > 0
                 && row >= retained_row_count
@@ -1781,19 +1869,17 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             // `validate_edit_cells` already required the runs' concatenated text
             // to equal `value`, so the plain projection and the rich form cannot
             // disagree by the time they get here.
-            const runs = dirty_edits?.[key]?.valueRuns?.runs;
+            const runs = dirty?.valueRuns?.runs;
             const moved_from = resolved_move(dirty_edits?.[key]?.movedFrom, {
                 rowIdentity: { kind: 'source', sourceRow: row },
                 sourceColumn: col,
             });
             const value_edit_order = dirty_edits?.[key]?.valueEditOrder;
-            const header_edit = sheet_meta?.excelFirstRowHeader?.active === true
-                && row === header_row;
             // A copy or cut of a string is written as that text, not the number
             // or date it reads as. A cut still showing its source's stored
             // value carries that value instead (see the package writer).
-            const kept_text = dirty_edits?.[key]?.valueKind === 't'
-                && dirty_edits[key].value === value
+            const kept_text = dirty?.valueKind === 't'
+                && dirty.value === value
                 && (moved_from?.content === undefined || moved_from.content === null);
             if (header_edit) {
                 // Typed, though written as text the file holds (`force_text`), so
@@ -1805,7 +1891,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 ? committed_column_name(value)
                 : saved_formula_text(
                     value,
-                    dirty_edits?.[key]?.value === value ? dirty_edits[key].formulaAnchors : undefined,
+                    dirty?.value === value ? dirty.formulaAnchors : undefined,
                     sheet_index,
                     worksheet_operation_index,
                     structural,
@@ -1820,7 +1906,9 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
             // and a formula it retargets is written as retargeted, without the
             // result recorded for the old references (as is one a cut or
             // rename retargets: see the writer).
-            const restored = moved_from === undefined && written === value
+            // A paste of the app's own copy writes the copied cell instead,
+            // or, stale, its clipboard text: never a restore.
+            const restored = cloned === undefined && moved_from === undefined && written === value
                 ? restored_stored_cell(dirty_edits?.[key], value)
                 : undefined;
             // A Header Row name is written as text (`force_text`), which no
@@ -1833,8 +1921,44 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 ...(!header_edit && runs && runs.length > 0 ? { runs } : {}),
                 ...(moved_from === undefined ? {} : { movedFrom: moved_from }),
                 ...(value_edit_order === undefined ? {} : { valueEditOrder: value_edit_order }),
+                ...(!clone_current ? {} : {
+                    cloned: {
+                        row: cloned.row,
+                        col: cloned.col,
+                        order: cloned.order,
+                        ...(cloned.plain === true ? { plain: true as const } : {}),
+                        // Its stored value, while the cell still holds it.
+                        content: dirty_edits![key].value === value ? cloned.content ?? null : null,
+                    },
+                }),
                 ...(stored === undefined ? {} : { stored }),
             });
+        }
+        // The cells this Save is given, which its result lists as the ones it
+        // may have changed: every entry's, and every cut's origin. A cut or a
+        // renamed column also rewrites formulas elsewhere, which it does not
+        // list (`SavedWorksheetCells.exact`).
+        if (structure === undefined && receipt_cell_count <= MAX_SAVE_RECEIPT_CELLS) {
+            // A link alone leaves the `<c>` as it was.
+            const listed = new Set<string>(Object.keys(edits));
+            for (const entry of Object.values(dirty_edits ?? {})) {
+                const moved = entry.movedFrom;
+                if (moved === undefined) continue;
+                receipt_exact = false;
+                if (moved.rowIdentity?.kind !== 'pending') listed.add(`${moved.row}:${moved.col}`);
+                for (const step of moved.previous ?? []) {
+                    if (step.sourceRowIdentity?.kind !== 'pending') listed.add(`${step.sourceRow}:${step.sourceCol}`);
+                }
+            }
+            if (header_edits.length > 0) receipt_exact = false;
+            const cells = [...listed].flatMap((key) => {
+                const [row, col] = key.split(':').map(Number);
+                return Number.isSafeInteger(row) && Number.isSafeInteger(col) ? [{ row, col }] : [];
+            });
+            receipt_cell_count += cells.length;
+            receipt_cells.push({ sheet_index, cells });
+        } else {
+            receipt_exact = false;
         }
         // Link edits come from the exact dirty entries, not `edits`: a
         // link-only change carries no text edit at all (see
@@ -2407,7 +2531,11 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         observed_bases: planned.map(({ observed_bases }) => observed_bases),
         observed_rich: planned.map(({ observed_rich }) => observed_rich),
         observed_links: planned.map(({ observed_links }) => observed_links),
+        ...(stale_clones === 0 ? {} : { stale_clones }),
         cells_as_values,
+        ...(receipt_cell_count > MAX_SAVE_RECEIPT_CELLS ? {} : {
+            receipt_cells: { exact: receipt_exact, worksheets: receipt_cells },
+        }),
         produce: (raw, on_stored_cells, stored_cell_keys) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
@@ -2459,8 +2587,8 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     );
                 }
             }
-            // A host writer may run on another thread, so it gets only plain data.
-            // It gives back what the write reports with the bytes.
+            // A host writer may run on another thread, so it gets only plain
+            // data, and gives back what the write reports with the bytes.
             const write = (
                 options?: Parameters<typeof xlsx_workbook_write_job>[2],
                 stored?: typeof on_stored_cells,
@@ -13959,6 +14087,7 @@ export function attach_viewer(
                 ...(host.xlsxWorkbookWriter === undefined
                     ? {}
                     : { xlsx_workbook_writer: host.xlsxWorkbookWriter }),
+                source_digest: expected_digest,
                 worksheets: identity.worksheets.map((worksheet) => ({
                     sheet_index: worksheet.sheetIndex,
                     edits: worksheet.edits,
@@ -14085,6 +14214,7 @@ export function attach_viewer(
         // Definitely assigned on every path that reaches the success tail: the
         // normal one, and recovery after a completed write.
         let saved_digest!: string;
+        let saved_cells: import('./types').SavedCellsReceipt | undefined;
         let save_receipt = plan.receipt;
         /** What each written cell stored before and after this Save (`stored-cell-receipt.ts`). */
         let stored_cell_writes: readonly WorksheetStoredCellWrites[] | undefined;
@@ -14268,6 +14398,7 @@ export function attach_viewer(
                 return;
             }
             if (captures_stored_cells) {
+                stored_cell_receipt_of_clones(identity.worksheets, written_cells, current_raw);
                 stored_cell_writes = stored_cell_receipt(identity.worksheets, durable_targets, written_cells);
             }
             if (
@@ -14356,6 +14487,47 @@ export function attach_viewer(
                 }
             }
             saved_digest = content_digest(saved_bytes);
+            // The cells the Save may have changed, for copies and history from
+            // before it. Not across a layout change, which neither crosses.
+            if (plan.receipt_cells !== undefined && file_format.id === 'xlsx' && !receipt_has_structure(save_receipt)) {
+                const sheets = src.meta().sheets;
+                const worksheets: import('./types').SavedWorksheetCells[] = [];
+                for (const { sheet_index, cells } of plan.receipt_cells.worksheets) {
+                    const sheet = sheets[sheet_index];
+                    if (sheet === undefined) continue;
+                    worksheets.push({
+                        sheetIndex: sheet_index,
+                        sheetName: sheet.name,
+                        ...(sheet.worksheetId === undefined ? {} : { worksheetId: sheet.worksheetId }),
+                        changed: cells,
+                        exact: plan.receipt_cells.exact,
+                    });
+                }
+                // How each style a Save changed a cell from or to presents a
+                // value: what a restore of either shows until it is saved.
+                const restyled = new Set<number>();
+                for (const worksheet of stored_cell_writes ?? []) {
+                    for (const cell of worksheet.cells) {
+                        if (!cell.before || !cell.after || (cell.before.s ?? 0) === (cell.after.s ?? 0)) continue;
+                        restyled.add(cell.before.s ?? 0);
+                        restyled.add(cell.after.s ?? 0);
+                    }
+                }
+                let styles: import('./types').SavedCellsReceipt['styles'];
+                if (restyled.size > 0) {
+                    try {
+                        styles = [...xlsx_style_formats(saved_bytes, [...restyled])].map(([index, format]) => ({ index, format }));
+                    } catch (error) {
+                        log_sanitized_failure('Could not read the styles a Save changed cells between', error);
+                    }
+                }
+                saved_cells = {
+                    before: expected_digest,
+                    after: content_digest(saved_bytes),
+                    worksheets,
+                    ...(styles === undefined ? {} : { styles }),
+                };
+            }
 
             // Step 3: a save that writes any live layout change records how it
             // renumbers rows and columns before the file changes, in its own
@@ -14779,15 +14951,33 @@ export function attach_viewer(
             success: true,
             lifecycle: succeeded_lifecycle,
             ...(save_receipt === undefined ? {} : { receipt: save_receipt }),
+            ...(saved_cells === undefined ? {} : { cells: saved_cells }),
             ...(stored_cell_writes === undefined ? {} : { storedCells: stored_cell_writes }),
         });
         notify_edit_state();
-        const moved_as_values = plan.cells_as_values?.counts?.moved ?? 0;
-        if (moved_as_values > 0) {
+        const as_values = plan.cells_as_values?.counts;
+        if ((as_values?.moved ?? 0) > 0) {
+            const moved = as_values!.moved;
             show_owner_warning(
-                `${moved_as_values === 1 ? '1 moved cell was' : `${moved_as_values.toLocaleString()} moved cells were`} saved as `
-                + `${moved_as_values === 1 ? 'its value, not as the cell it was' : 'their values, not as the cell they were'} cut from: several moved cells `
+                `${moved === 1 ? '1 moved cell was' : `${moved.toLocaleString()} moved cells were`} saved as `
+                + `${moved === 1 ? 'its value, not as the cell it was' : 'their values, not as the cell they were'} cut from: several moved cells `
                 + 'name the same original cell, and copying it for each would have written more than 16 MB of cell content in one Save.',
+            );
+        }
+        if ((as_values?.pasted ?? 0) > 0) {
+            const pasted = as_values!.pasted;
+            show_owner_warning(
+                `${pasted === 1 ? '1 pasted cell was' : `${pasted.toLocaleString()} pasted cells were`} saved as `
+                + `${pasted === 1 ? 'its value, not as a copy of the cell it was' : 'their values, not as a copy of the cell they were'} copied from: `
+                + 'copying the cells as stored would have written more than 128 MB of cell content in one Save.',
+            );
+        }
+        if ((plan.stale_clones ?? 0) > 0) {
+            const count = plan.stale_clones!;
+            show_owner_warning(
+                `${count === 1 ? 'A pasted cell was' : `${count.toLocaleString()} pasted cells were`} copied from `
+                + 'an earlier version of this file, so Table Viewer saved what '
+                + `${count === 1 ? 'it' : 'they'} showed, as it saves text pasted from another program, not a copy of the cell.`,
             );
         }
 

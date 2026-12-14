@@ -23,6 +23,9 @@ import {
     make_observed_file_base,
     type CsvDirtyEntry,
     type MovedCellFormat,
+    type ClonedCellOrigin,
+    clone_wins,
+    without_clone_content,
     type CsvObservedFileBase,
     type KnownFileKind,
     type StoredCellKind,
@@ -208,7 +211,22 @@ export interface CellValueEdit {
         readonly content?: { readonly row: number; readonly col: number } | null;
         /** The origin's presentation, when the cut moves its formatting: see `CsvDirtyEntry.movedFrom.format`. */
         readonly format?: MovedCellFormat;
+        /**
+         * The clone a paste of the app's own copy left at the origin, when it
+         * is what the origin shows: the cut moves it on, as the cell it is.
+         */
+        readonly clone?: ClonedCellOrigin;
     };
+    /**
+     * A paste of the app's own copy of a saved cell: what it clones (see
+     * `CsvDirtyEntry.clonedFrom`). `parsed` is then the copied value.
+     */
+    readonly clonedFrom?: ClonedCellOrigin;
+    /**
+     * With `literal: 'string'`: the app's own copy of a string cell that no
+     * longer clones, which stays that string (`valueKind`).
+     */
+    readonly keepsString?: true;
     /** Explicit persisted side for a canonical cell outside display-row space. */
     readonly persistedCell?: EditableSourceCell | null;
     /**
@@ -402,31 +420,46 @@ export function cut_move_origin(
     get_cell: ((row: number, col: number) => EditableSourceCell | null | undefined) | undefined,
     syntax: EditSyntax,
     removals: ReadonlyMap<string, number> = cut_formatting_removals(entries),
-): { content: { row: number; col: number } | null; parsed?: ParsedCellEdit; format?: MovedCellFormat } | undefined {
+): {
+    content: { row: number; col: number } | null;
+    parsed?: ParsedCellEdit;
+    format?: MovedCellFormat;
+    clone?: ClonedCellOrigin;
+} | undefined {
     if (moved.row_identity !== undefined && moved.row_identity.kind !== 'source') return undefined;
     const source = entries.get(`${moved.source_row}:${moved.source_col}`);
     const loaded = syntax === 'markdown' ? get_cell?.(moved.source_row, moved.source_col) : undefined;
     const brought = source?.movedFrom?.format === undefined ? -1 : source.movedFrom.order;
     const removed = removals.get(`${moved.source_row}:${moved.source_col}`) ?? -1;
-    const format = brought > removed
-        ? source!.movedFrom!.format
-        : removed >= 0
-            ? {}
-            : loaded === undefined ? undefined : moved_cell_format(loaded);
-    const with_format = <T extends object>(origin: T): T & { format?: MovedCellFormat } =>
-        format === undefined ? origin : { ...origin, format };
+    // A clone the source shows moves on with it, style and stored value,
+    // unless a later cut took the cell's formatting away.
+    const clone = syntax === 'markdown' && clone_wins(source) && source!.clonedFrom!.order > removed
+        ? source!.clonedFrom
+        : undefined;
+    const format = clone !== undefined
+        ? clone.format
+        : brought > removed
+            ? source!.movedFrom!.format
+            : removed >= 0
+                ? {}
+                : loaded === undefined ? undefined : moved_cell_format(loaded);
+    const with_format = <T extends object>(origin: T): T & { format?: MovedCellFormat; clone?: ClonedCellOrigin } => ({
+        ...origin,
+        ...(format === undefined ? {} : { format }),
+        ...(clone === undefined ? {} : { clone }),
+    });
     if (source !== undefined && dirty_entry_value_dimension_present(source)) {
         // A pending value moves as the grid holds it, runs included; it is a
         // stored value only while an earlier cut's record says so.
         const content = source.movedFrom?.content ?? null;
         // A blank pending value moves nothing but its formatting.
         if (content === null && source.value === '' && source.valueRuns === undefined) {
-            return format === undefined ? undefined : { content: null, format };
+            return format === undefined ? undefined : with_format({ content: null });
         }
         // A formula moves as the text the clipboard holds, as any cut does.
         if (xlsx_edit_writes_formula(source.value, source.valueRuns?.runs)) {
             return content === null
-                ? format === undefined ? undefined : { content: null, format }
+                ? format === undefined ? undefined : with_format({ content: null })
                 : with_format({ content });
         }
         return with_format({
@@ -521,6 +554,14 @@ function plan_value_write(
     // everything the stored value holds (a phonetic reading, superscript).
     // An editor closed unchanged never gets here.
     if (edit.movedFrom === undefined && moved_from !== undefined) moved_from = without_move_content(moved_from);
+    // A paste of the app's own copy clones the copied cell; a cut moves on the
+    // clone its source showed, in the cut's order. Any other write keeps the
+    // clone's style, as Excel keeps a cell's format when it is retyped, and
+    // drops its stored value; a cut onto the cell replaces both.
+    const cloned_from: ClonedCellOrigin | undefined = edit.movedFrom !== undefined && edit.editOrder !== undefined
+        ? edit.movedFrom.clone === undefined ? undefined : { ...edit.movedFrom.clone, order: edit.editOrder }
+        : edit.clonedFrom
+            ?? (before_entry?.clonedFrom === undefined ? undefined : without_clone_content(before_entry.clonedFrom));
     // A new ordinary edit replaces formula-order metadata. Keep the old order
     // only when the commit leaves the pending value itself unchanged; otherwise
     // a formula followed by a plain-text revert can survive as a phantom edit
@@ -536,7 +577,8 @@ function plan_value_write(
     // spelled, is a revert; deleting the `**` is an edit. A formula compares
     // as the editor showed it, rendered for the current layouts.
     if (cell_edits_equal(parsed, persisted_view) || (keeps_cell_font && parsed.text === persisted_view.text)) {
-        if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined) {
+        if (link_dimension === undefined && moved_from === undefined && value_edit_order === undefined
+            && cloned_from === undefined) {
             return { entry: undefined, overlay: absent_overlay() };
         }
         // Text reverted, link still pending: the entry survives as link-only,
@@ -545,7 +587,8 @@ function plan_value_write(
         // ambiguous `{value: A, base: A, link}` shape.
         // A cut keeps its own value's kind: a stored `=1+1` string arriving on
         // a cell showing the same text is still text.
-        const kept = edit.movedFrom !== undefined && moved_from?.content !== undefined ? parsed : persisted;
+        const kept = (edit.movedFrom !== undefined && moved_from?.content !== undefined)
+            || (edit.clonedFrom !== undefined && edit.parsed !== undefined) ? parsed : persisted;
         return planned(with_current_file_side(
             make_dirty_entry(
                 kept.text, persisted.text, kept.rich, persisted.rich,
@@ -557,14 +600,17 @@ function plan_value_write(
                     baseKind: before_entry?.base === persisted.text ? before_entry.baseKind : undefined,
                     // A cut string onto a cell showing the same text is still
                     // the string it was.
-                    valueKind: edit.literal === 'string' && edit.movedFrom !== undefined
-                        && moved_from?.content !== undefined && kept.text !== '' ? 't' : undefined,
+                    valueKind: edit.literal === 'string' && kept.text !== ''
+                        && ((edit.movedFrom !== undefined && moved_from?.content !== undefined) || edit.clonedFrom !== undefined
+                            || edit.keepsString === true)
+                        ? 't' : undefined,
                     formattingKnown: persisted_formatting_known
-                        && (moved_from !== undefined || value_edit_order !== undefined)
+                        && (moved_from !== undefined || value_edit_order !== undefined || cloned_from !== undefined)
                         ? true
                         : undefined,
                     movedFrom: moved_from,
                     valueEditOrder: value_edit_order,
+                    clonedFrom: cloned_from,
                 },
             ),
             persisted,
@@ -572,6 +618,7 @@ function plan_value_write(
             before_entry,
         ),
             link_dimension === undefined || moved_from !== undefined || value_edit_order !== undefined
+                || cloned_from !== undefined
                 ? 'in-overlay' : 'link-only',
         );
     }
@@ -607,14 +654,19 @@ function plan_value_write(
         make_dirty_entry(
             parsed.text,
             original.text,
-            keeps_cell_font ? undefined : committed_value_runs(parsed, persisted),
+            // A clone's value is the copied cell's, runs and all.
+            edit.clonedFrom !== undefined && edit.parsed !== undefined
+                ? parsed.rich
+                : keeps_cell_font ? undefined : committed_value_runs(parsed, persisted),
             original.rich,
             link_dimension?.link, link_dimension?.baseLink,
             {
                 writeValue: cell_edits_equal(parsed, original) ? true : undefined,
                 // A cut of a string stays the text it was, not the number or
                 // date it reads as, as Save writes it. Any other write drops it.
-                valueKind: edit.literal === 'string' && edit.movedFrom !== undefined && parsed.text !== '' ? 't' : undefined,
+                valueKind: edit.literal === 'string'
+                    && (edit.movedFrom !== undefined || edit.clonedFrom !== undefined || edit.keepsString === true)
+                    && parsed.text !== '' ? 't' : undefined,
                 baseFormula: original.formula,
                 // The base is the entry's own, so is how the file stored it:
                 // without it Save compares text alone, and another program's
@@ -625,6 +677,7 @@ function plan_value_write(
                 valueEditOrder: value_edit_order,
                 formulaReferenceBases: formula_reference_bases,
                 formulaAnchors: formula_anchors,
+                clonedFrom: cloned_from,
             },
         ),
         persisted,

@@ -385,6 +385,7 @@ export function transform_read_values(
         if (!(
             dirty_entry_value_changed(entry)
             || entry.movedFrom !== undefined
+            || entry.clonedFrom !== undefined
             || entry.valueEditOrder !== undefined
         )) continue;
         const separator = key.indexOf(':');

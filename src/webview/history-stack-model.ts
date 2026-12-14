@@ -50,6 +50,7 @@ import {
     history_values_equal,
     hyperlink_only_overlay,
     rebase_saved_cell_delta,
+    restamp_unsaved_cell_delta,
     value_only_overlay,
     type HistoryActionOwner,
     type CellHistoryDelta,
@@ -1908,8 +1909,23 @@ export function rebase_saved_cell_history(
     state: HistoryStackState,
     saved: readonly SavedHistoryCell[],
     bounds: HistoryBounds = DEFAULT_HISTORY_BOUNDS,
+    /**
+     * A Save that rewrote only cells its receipt lists, by worksheet index:
+     * clones recorded on cells it did not write move to the file it wrote
+     * (`restamp_unsaved_cell_delta`).
+     */
+    transition?: {
+        readonly before: string;
+        readonly after: string;
+        readonly written: ReadonlyMap<number, ReadonlySet<string>>;
+        /**
+         * Cells still pending after the Save, by worksheet index: their
+         * entries keep the file they were pasted in, and so do their deltas.
+         */
+        readonly pending?: ReadonlyMap<number, ReadonlySet<string>>;
+    },
 ): HistoryStackState {
-    if (saved.length === 0) return state;
+    if (saved.length === 0 && transition === undefined) return state;
     const by_cell = new Map<string, SavedHistoryCell[]>();
     for (const cell of saved) {
         const key = `${cell.sourceRow}:${cell.sourceColumn}`;
@@ -1933,6 +1949,20 @@ export function rebase_saved_cell_history(
             const changes: HistoryChange[] = [];
             for (const change of entry.action.changes) {
                 const cell = change.kind === 'cell' ? saved_for(change.delta) : undefined;
+                if (change.kind === 'cell' && cell === undefined && transition !== undefined) {
+                    const sheet = change.delta.worksheet.sheetIndex;
+                    const written = transition.written.get(sheet);
+                    const held = transition.pending?.get(sheet)?.has(`${change.delta.sourceRow}:${change.delta.sourceColumn}`) !== false;
+                    // Only on a worksheet the Save wrote, whose pending cells are known.
+                    const delta = written === undefined || held ? change.delta : restamp_unsaved_cell_delta(change.delta, {
+                        before: transition.before,
+                        after: transition.after,
+                        written,
+                    });
+                    if (delta !== change.delta) entry_changed = true;
+                    changes.push(delta === change.delta ? change : { kind: 'cell', delta });
+                    continue;
+                }
                 if (change.kind !== 'cell' || cell === undefined) {
                     changes.push(change);
                     continue;

@@ -88,6 +88,7 @@ export function wire_overlay_from_cell_overlay_state(
             ...(state.value.formulaAnchors === undefined
                 ? {}
                 : { formulaAnchors: state.value.formulaAnchors }),
+            ...(state.value.clonedFrom === undefined ? {} : { clonedFrom: state.value.clonedFrom }),
         };
     const link = state.hyperlink;
     const hyperlink = link.kind === 'untouched'
@@ -144,6 +145,7 @@ export function cell_overlay_state_from_wire(
             dimension.valueEditOrder,
             dimension.formulaReferenceBases,
             dimension.formulaAnchors,
+            dimension.clonedFrom,
         );
     }
     return combined_overlay(
@@ -159,6 +161,7 @@ export function cell_overlay_state_from_wire(
         dimension.valueEditOrder,
         dimension.formulaReferenceBases,
         dimension.formulaAnchors,
+        dimension.clonedFrom,
     );
 }
 

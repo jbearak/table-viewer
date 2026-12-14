@@ -34889,3 +34889,118 @@ describe('a Save conflict over a stored type that could not be trusted (r26 revi
         expect(store().get(key)).toEqual(unknown ? unconfirmed : pending);
     });
 });
+
+describe('Undo after Save of a pasted copy of a cell', () => {
+    it('rebases the paste so Undo puts back the style the Save replaced with the value', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['People'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true },
+        }));
+        await acquire_editing_session(post_message);
+        const props = grid_shell_mock.latest_props as unknown as GridShellProps;
+        const { build_cell_history_delta, overlay_state_from_dirty_entry, history_value } = await import(
+            '../webview/history-cell-state-model'
+        );
+        const worksheet = { sheetIndex: 0, sheetName: 'People' };
+        const clone = {
+            row: 1, col: 0, order: 5, revision: 'digest-before', format: { bold: true as const },
+            content: { row: 1, col: 0 },
+        };
+        const entry = { value: '42', base: 'base', formattingKnown: true as const, clonedFrom: clone };
+        const stored_before = { t: 'inlineStr' as const, s: 4, is: [{ n: 't', c: ['base'] }] };
+        const stored_after = { s: 7, v: '42' };
+        props.edit_session!.commit('test-edit-session', '3:0', entry);
+        const record = props.history_store!.stage_record({
+            label: 'Paste',
+            changes: [{
+                kind: 'cell',
+                delta: build_cell_history_delta({
+                    worksheet, sourceRow: 3, sourceColumn: 0,
+                    before: absent_overlay(), after: overlay_state_from_dirty_entry(entry),
+                    persistedValue: history_value('base'), persistedHyperlink: null,
+                })!,
+            }],
+        });
+        expect(record.commit()).toBe(true);
+        record.notify();
+        const operation: CsvSaveOperation = {
+            editSessionId: 'test-edit-session',
+            saveRequestId: 'save-clone',
+            worksheets: [{ ...worksheet, edits: { '3:0': '42' }, dirtyEdits: { '3:0': entry } }],
+        };
+        await dispatch_host_message({ type: 'saveOperationStarted', lifecycle: { revision: 1, state: 'active', operation } });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 2, state: 'succeeded', operation },
+            cells: {
+                before: 'digest-before',
+                after: 'digest-after',
+                worksheets: [{ ...worksheet, changed: [{ row: 3, col: 0 }], exact: true }],
+            },
+            storedCells: [{
+                ...worksheet,
+                cells: [{ sourceRow: 3, sourceColumn: 0, before: stored_before, after: stored_after }],
+            }],
+        });
+        const [paste] = props.history_store!.snapshot().undoStack;
+        const change = paste.action.changes[0] as { delta: { beforeOverlay: unknown; afterOverlay: unknown } };
+        // The string the cell held, in the style it had: the stored cell
+        // itself, put back while the file holds the one the Save left.
+        expect(change.delta.beforeOverlay).toMatchObject({
+            kind: 'present',
+            value: { value: { text: 'base', restore: { value: 'base', cell: stored_before, over: stored_after } } },
+        });
+        expect((change.delta.beforeOverlay as { value: { clonedFrom?: unknown } }).value.clonedFrom).toBeUndefined();
+        // Redo is the saved cell.
+        expect(change.delta.afterOverlay).toEqual({ kind: 'absent' });
+    });
+});
+
+describe('the digest of the file shown', () => {
+    it('gives the grid the digest of each delivery, which a copy records', async () => {
+        await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['People'], false), { sourceDigest: 'digest-1' }));
+        expect(grid_shell_mock.latest_props?.source_digest).toBe('digest-1');
+        await dispatch_host_message(refresh_snapshot_message(make_meta(['People'], false), { sourceDigest: 'digest-2' }));
+        expect(grid_shell_mock.latest_props?.source_digest).toBe('digest-2');
+        // A delivery that changes nothing else.
+        await dispatch_host_message(refresh_snapshot_message(make_meta(['People'], false), {
+            sourceDigest: 'digest-3', reason: 'other',
+        }));
+        expect(grid_shell_mock.latest_props?.source_digest).toBe('digest-3');
+    });
+});
+
+describe('the Saves this window made', () => {
+    it('records each Save that changed no rows or columns, with the cells it changed, for the grid', async () => {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(make_meta(['People'], false), {
+            capabilities: { csvEditable: true, csvEditingSupported: true }, sourceDigest: 'digest-before',
+        }));
+        await acquire_editing_session(post_message);
+        const worksheet = { sheetIndex: 0, sheetName: 'People' };
+        const entry = { value: 'x', base: 'y' };
+        const operation: CsvSaveOperation = {
+            editSessionId: 'test-edit-session',
+            saveRequestId: 'save-own',
+            worksheets: [{ ...worksheet, edits: { '3:0': 'x' }, dirtyEdits: { '3:0': entry } }],
+        };
+        await dispatch_host_message({ type: 'saveOperationStarted', lifecycle: { revision: 1, state: 'active', operation } });
+        await dispatch_host_message({
+            type: 'saveResult',
+            success: true,
+            lifecycle: { revision: 2, state: 'succeeded', operation },
+            cells: {
+                before: 'digest-before',
+                after: 'digest-after',
+                worksheets: [{ ...worksheet, changed: [{ row: 3, col: 0 }], exact: true }],
+            },
+        });
+        const transitions = (grid_shell_mock.latest_props as unknown as GridShellProps).own_save_transitions!;
+        const chain = transitions.chain('digest-before', 'digest-after');
+        expect(chain).toHaveLength(1);
+        expect([...chain![0].written.get(0)!]).toEqual(['3:0']);
+        expect(transitions.chain('digest-other', 'digest-after')).toBeUndefined();
+    });
+});

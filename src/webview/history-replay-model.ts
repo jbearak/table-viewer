@@ -49,6 +49,7 @@ import {
     is_unknown_file_kind,
     make_observed_file_base,
     move_provenance_equal,
+    cloned_origins_equal,
     type CsvObservedFileBase,
     type KnownFileKind,
     type WorksheetTarget,
@@ -380,6 +381,7 @@ function value_dimension_matches(
             === JSON.stringify(recorded.formulaReferenceBases ?? [])
         && JSON.stringify(current.formulaAnchors ?? null)
             === JSON.stringify(recorded.formulaAnchors ?? null)
+        && cloned_origins_equal(current.clonedFrom, recorded.clonedFrom)
         && history_values_equal(current.value, recorded.value)
         && value_kinds_equal(current.value, recorded.value)
         && history_values_equal(current.base, recorded.base);

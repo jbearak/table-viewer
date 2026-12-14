@@ -304,6 +304,12 @@ export interface WorkbookSnapshot {
     readonly identity: WorkbookSnapshotIdentity;
     readonly generation: number;
     readonly sourceGeneration: number;
+    /**
+     * The content digest of the file this delivery shows, where the host has
+     * one: what a copy of a cell records, so Save can tell the file the copy
+     * was taken from (see `ClonedCellOrigin.revision`).
+     */
+    readonly sourceDigest?: string;
     readonly presentation: 'initial' | 'refresh';
     readonly reason: WorkbookSnapshotReason;
     /**
@@ -524,6 +530,7 @@ export function build_workbook_snapshot<Meta extends WorkbookMeta>(
         },
         generation: input.core.generation,
         sourceGeneration: input.core.sourceGeneration,
+        ...(authority.physicalDigest === undefined ? {} : { sourceDigest: authority.physicalDigest }),
         presentation: input.presentation,
         reason: input.reason,
         ...(input.savedRequest === undefined ? {} : { savedRequest: input.savedRequest }),

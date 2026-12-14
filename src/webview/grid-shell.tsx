@@ -50,6 +50,10 @@ import {
     type DisplayRowInterval,
     MAX_PERSISTED_ROW_HEIGHTS,
     type MovedCellFormat,
+    type ClonedCellOrigin,
+    clone_wins,
+    resolve_copy_clone,
+    without_clone_content,
     type HostMessage,
     type MergeRange,
     type ScrollPosition,
@@ -214,6 +218,7 @@ import { count_lines, editor_cell_text, has_line_break } from './line-breaks';
 import {
     cut_formatting_removals,
     cut_move_origin,
+    moved_cell_format,
     use_editing,
     without_move_content,
     type CellValueEdit,
@@ -225,6 +230,7 @@ import type { HistoryChange } from './history-stack-model';
 import { tail_removals_after_cancellation } from './pending-row-history';
 import { commit_staged_transaction, type StagedMutation } from './staged-mutation';
 import {
+    cell_edit_base,
     cell_edit_text,
     cell_whole_style,
     dirty_value_edit_text,
@@ -233,10 +239,15 @@ import {
     parse_cell_edit,
     type EditSyntax,
     type EqualsIntent,
+    type ParsedCellEdit,
 } from '../cell-edit-model';
 import { cell_date_serial, format_xlsx_edit_preview, type XlsxNumberFormat } from '../spreadsheet-format';
+import { get_raw_cell_text } from '../cell-display';
+import { clone_clipboard_text_literal, clone_fallback_entry } from '../clone-fallback';
 import { MAX_SHEET_ROWS } from '../spreadsheet-safety';
 import { recordTextCopy, type TextCopyRow } from './glide-data-grid/data-editor/copy-paste';
+import type { CopyClone } from './glide-data-grid/internal/data-grid/data-grid-types';
+import { chain_leaves_cells, type OwnSaveTransitions } from './own-save-transitions';
 import { joinSelectionRanges } from './glide-data-grid/data-editor/data-editor-fns';
 import {
     xlsx_edit_writes_formula,
@@ -469,6 +480,14 @@ interface DirtyPresentation {
 const dirty_presentation_cache
     = new WeakMap<DirtyEntry, WeakMap<RenderedCell, DirtyPresentation>>();
 
+/** Said when a paste of the app's own copy is too large to keep as clones of the copied cells. */
+export const LARGE_PASTE_VALUES_MESSAGE = "Formatting wasn't copied for this large paste: "
+    + 'its cells were pasted as values, as text from another program is.';
+
+/** Said when a paste of the app's own copy pastes its text alone. */
+export const STALE_COPY_PASTE_MESSAGE = 'The file changed after this copy was taken, so it pasted as text, '
+    + 'as text from another program does, not as a copy of the cells.';
+
 /** What a loaded number with no number format displays through. */
 const GENERAL_NUMBER_FORMAT: XlsxNumberFormat = Object.freeze({ code: 'General' });
 /** An `.xlsx` cell with no value and no style, for an edit of a cell that has neither. */
@@ -503,21 +522,54 @@ const PLAIN_MOVED_FORMAT: MovedCellFormat = Object.freeze({});
 const moved_presentation_cache = new WeakMap<MovedCellFormat, WeakMap<RenderedCell, RenderedCell>>();
 
 /**
- * A cell as Save will format it after a cut. Excel's Cut moves the origin's
- * formatting with its value and leaves the source plain, which Save writes
- * (`moved_cell_styles` in xlsx-package.ts); the grid shows the number format
- * and font of it. `moved_away` is the order of the latest cut that took this
- * cell's formatting away, if any.
+ * A paste's clone of a copied cell, while Save writes it: in the file it was
+ * copied from (`digest`, the file shown). In another, Save writes the value as
+ * typed text in the cell's own style, and the grid shows that.
+ */
+function live_clone(dirty: CsvDirtyEntry | undefined, digest: string | undefined): ClonedCellOrigin | undefined {
+    const cloned = dirty?.clonedFrom;
+    return cloned !== undefined && cloned.revision === digest ? cloned : undefined;
+}
+
+const clone_fallbacks = new WeakMap<CsvDirtyEntry, CsvDirtyEntry>();
+
+/**
+ * The entry the grid shows for a pending value, as Save writes it: a pasted
+ * clone that no longer clones (`live_clone`) is its clipboard text pasted from
+ * another program, in the cell's own style (`clone_fallback_entry`).
+ */
+function shown_entry<T extends CsvDirtyEntry | undefined>(dirty: T, digest: string | undefined): T {
+    if (dirty?.clonedFrom === undefined || live_clone(dirty, digest) !== undefined) return dirty;
+    let fallback = clone_fallbacks.get(dirty);
+    if (fallback === undefined) clone_fallbacks.set(dirty, fallback = clone_fallback_entry(dirty));
+    return fallback as T;
+}
+
+/**
+ * A cell as Save will format it after a cut or a paste of the app's own copy.
+ * Excel's Cut moves the origin's formatting with its value and leaves the
+ * source plain, and its paste brings the copied cell's, which Save writes
+ * (`moved_cell_styles` and the clone pass in xlsx-package.ts); the grid shows
+ * the number format and font of it. `moved_away` is the order of the latest
+ * cut that took this cell's formatting away, if any.
  */
 function moved_presentation_cell(
     cell: RenderedCell | null | undefined,
     dirty: CsvDirtyEntry | undefined,
     moved_away: number | undefined,
+    digest: string | undefined,
 ): RenderedCell | null | undefined {
     const moved = dirty?.movedFrom?.format !== undefined && dirty.movedFrom.rowIdentity?.kind !== 'pending'
         ? dirty.movedFrom
         : undefined;
-    const format = (moved_away ?? -1) > (moved?.order ?? -1) ? PLAIN_MOVED_FORMAT : moved?.format;
+    const cloned = live_clone(dirty, digest) !== undefined && clone_wins(dirty) ? dirty!.clonedFrom : undefined;
+    const brought = cloned ?? moved;
+    // A stored cell Undo or Redo puts back, in a style a Save changed it from,
+    // shows as that style presents it (`StoredCellRestore.format`).
+    const restore = dirty?.storedValue;
+    const restored = restore !== undefined && restore.value === dirty!.value ? restore.format : undefined;
+    const format = restored
+        ?? ((moved_away ?? -1) > (brought?.order ?? -1) ? PLAIN_MOVED_FORMAT : brought?.format);
     if (format === undefined) return cell;
     const base = cell ?? BLANK_XLSX_CELL;
     let by_cell = moved_presentation_cache.get(format);
@@ -671,6 +723,10 @@ function dirty_value_overlay_fields(
         | 'formula_result_pending' | 'formula_result'
 > | undefined {
     if (!dirty_entry_value_dimension_present(dirty)) return undefined;
+    // A clone of a saved cell shows what that cell showed, which Save writes
+    // (one that no longer clones comes here as its fallback: `shown_entry`).
+    const cloned = xlsx_editing && dirty.clonedFrom?.content != null ? dirty.clonedFrom : undefined;
+    const shown = show_formatting && !diff_mode ? cloned?.shown : undefined;
     const dirty_runs = dirty.valueRuns?.runs;
     const retained_runs = dirty_runs && dirty_runs.length > 0 ? dirty_runs : undefined;
     const formula_edit = xlsx_editing
@@ -691,7 +747,9 @@ function dirty_value_overlay_fields(
             ? { formula_result: calculated_formula_result }
             : {}),
         ...(formula_result_pending ? { formula_result_pending: true as const } : {}),
-        ...(presentation?.display !== undefined ? { dirty_display: presentation.display } : {}),
+        ...(shown !== undefined
+            ? { dirty_display: shown }
+            : presentation?.display !== undefined ? { dirty_display: presentation.display } : {}),
         ...(requires_rich ? { dirty_rich: dirty.valueRuns } : {}),
         ...(diff_mode && !dirty.base_pending
             ? { diff_base: dirty.observedBase?.value ?? dirty.base }
@@ -1849,6 +1907,14 @@ export interface GridShellProps {
     /** Source revision the pending structural overlay was derived from. */
     source_generation: number;
     /**
+     * The content digest of the file shown (`WorkbookSnapshot.sourceDigest`):
+     * what a copy of an `.xlsx` cell records, so its paste clones the cell
+     * only into the file it was taken from.
+     */
+    source_digest?: string;
+    /** This window's Saves, through which a copy from before one still holds. */
+    own_save_transitions?: OwnSaveTransitions;
+    /**
      * Effective displayed row count (may be filtered).
      *
      * There is deliberately no `transformed` beside it any more, and the absence is worth
@@ -2257,6 +2323,8 @@ export function GridShell({
     formula_anchor_references,
     generation,
     source_generation,
+    source_digest,
+    own_save_transitions,
     row_count: source_row_count = sheet_meta.rowCount,
     show_formatting,
     auto_fit_active = false,
@@ -2432,6 +2500,10 @@ export function GridShell({
     // workbook, just as it folds Glide's cell overlay through read_live_edit.
     const hyperlink_dialog_ref = useRef<HyperlinkDialogHandle | null>(null);
     const hyperlink_dialog_pin_ref = useRef<symbol | null>(null);
+    // The file shown, which a copy records and a paste's clone is checked
+    // against; read through a ref by callbacks that outlive a render.
+    const source_digest_ref = useRef(source_digest);
+    source_digest_ref.current = source_digest;
     const hyperlink_focus_restore_epoch_ref = useRef(0);
     const grid_root_ref = useRef<HTMLDivElement | null>(null);
     const row_resize_ref = useRef<RowResizeOverlayHandle | null>(null);
@@ -2712,12 +2784,10 @@ export function GridShell({
             let columns = patches.get(row);
             if (columns === undefined) patches.set(row, columns = new Map());
             columns.set(column, (loaded) => {
-                const original = moved_presentation_cell(loaded, dirty, moved_away.get(key));
+                const original = moved_presentation_cell(loaded, dirty, moved_away.get(key), source_digest_ref.current);
                 // As the dirty overlay showed it with formatting on, which is
                 // how the reload will show it; the raw value is what was typed.
-                const overlay = dirty_value_overlay_fields(
-                    dirty, false, true, original, xlsx_editing,
-                );
+                const overlay = dirty_value_overlay_fields(dirty, false, true, original, xlsx_editing);
                 // A number reads back in its own form (`1e3` as `1000`), and
                 // Formatting off shows the raw value. Styled text that needs
                 // its runs is written as text and keeps its spelling.
@@ -4040,6 +4110,73 @@ export function GridShell({
     );
     const moved_away_ref = useRef(moved_away);
     moved_away_ref.current = moved_away;
+    /**
+     * What a paste of the app's own copy of a saved cell clones, resolved as
+     * the copy is taken, as Excel's paste clones the copied cell: its style
+     * and stored value, by the saved cells they are, and its value as the
+     * grid holds it (see `ClonedCellOrigin`). An `.xlsx` cell only.
+     */
+    const copy_clone = (
+        entries: ReadonlyMap<string, CsvDirtyEntry>,
+        source_row: number,
+        column: number,
+    ): CopyClone | undefined => {
+        const digest = source_digest_ref.current;
+        if (edit_syntax !== 'markdown' || digest === undefined || column >= sheet_meta.columnCount) return undefined;
+        const key = cell_key(source_row, column);
+        const loaded = get_cell_for_source_ref.current(source_row, column);
+        if (loaded === undefined) return undefined;
+        const dirty = entries.get(key);
+        const value_dirty = dirty !== undefined && dirty_entry_value_dimension_present(dirty) ? dirty : undefined;
+        const formula = value_dirty === undefined
+            ? loaded?.formula !== undefined
+            : xlsx_edit_writes_formula(value_dirty.value, value_dirty.valueRuns?.runs);
+        const { style, content, revisions } = resolve_copy_clone(entries, source_row, column, formula);
+        // A copy of a pasted copy clones only in the file that one was copied
+        // from: in another, it pastes as its text (`clone_fallback_entry`).
+        const stale = revisions.find((revision) => revision !== digest);
+        const format = moved_cell_format(
+            moved_presentation_cell(loaded, dirty, moved_away_ref.current.get(key), digest) ?? null,
+        );
+        // The value as the grid holds it: a saved string as its editor base,
+        // runs included; a number, date or boolean as its raw value, which
+        // Formatting off shows. A formula pastes as its clipboard text.
+        const string = value_dirty !== undefined
+            ? value_dirty.valueKind === 't' || value_dirty.valueRuns !== undefined
+            : loaded != null && (loaded.rawType === 'string' || (loaded.rawType === undefined && typeof loaded.raw === 'string'));
+        const parsed = formula
+            ? undefined
+            : value_dirty !== undefined
+                ? { text: value_dirty.value, ...(value_dirty.valueRuns === undefined ? {} : { rich: value_dirty.valueRuns }) }
+                : loaded == null
+                    ? { text: '' }
+                    : string
+                        ? cell_edit_base(loaded)
+                        : { text: get_raw_cell_text(loaded.raw) };
+        return {
+            row: style?.row ?? source_row,
+            col: style?.col ?? column,
+            ...(style === null ? { plain: true as const } : {}),
+            content,
+            revision: stale ?? digest,
+            format,
+            // What the cell it clones showed, which Save writes again; a
+            // string shows as its own text.
+            ...((): { shown?: string } => {
+                if (content === null) return {};
+                if (value_dirty === undefined) {
+                    return loaded == null || (string && loaded.formatted === parsed?.text) ? {} : { shown: loaded.formatted };
+                }
+                const cloned = value_dirty.clonedFrom;
+                return cloned?.shown !== undefined && cloned.content?.row === content.row
+                    && cloned.content.col === content.col ? { shown: cloned.shown } : {};
+            })(),
+            ...(parsed === undefined ? {} : { parsed }),
+            ...(parsed !== undefined && string && parsed.text !== '' ? { text: true as const } : {}),
+        };
+    };
+    const copy_clone_ref = useRef(copy_clone);
+    copy_clone_ref.current = copy_clone;
     const value_overlay_for_cell = useCallback((
         source_row: number,
         source_column: number,
@@ -4051,8 +4188,12 @@ export function GridShell({
         'dirty_value' | 'dirty_display' | 'dirty_rich' | 'diff_base'
             | 'formula_result_pending' | 'formula_result'
     > | undefined => {
-        // A cut's value shows in the formatting the cut moved with it.
-        if (edit_syntax === 'markdown') cell = moved_presentation_cell(cell, dirty, moved_away_ref.current.get(key));
+        // A cut's value shows in the formatting the cut moved with it; a
+        // pasted copy that no longer clones, as Save writes it.
+        if (edit_syntax === 'markdown') {
+            dirty = shown_entry(dirty, source_digest_ref.current);
+            cell = moved_presentation_cell(cell, dirty, moved_away_ref.current.get(key), source_digest_ref.current);
+        }
         const unrenderable = unrenderable_formula_for_cell(cell, dirty);
         const formula_is_affected = unrenderable !== undefined
             || pending_formula_impact_ref.current?.has(source_row, source_column) === true;
@@ -8458,7 +8599,7 @@ export function GridShell({
         // untouched bold cell as uncommitted the moment its editor opened.
         const key = cell_key(source_row, source_column);
         let original: string;
-        const dirty = store.get(key);
+        const dirty = edit_syntax === 'markdown' ? shown_entry(store.get(key), source_digest_ref.current) : store.get(key);
         const cell = dirty !== undefined || edit_syntax === 'plain' ? undefined
             : get_cell_for_source_ref.current(source_row, source_column);
         if (dirty) {
@@ -9312,7 +9453,11 @@ export function GridShell({
             const key = source_row === undefined
                 ? undefined
                 : cell_key(source_row, source_column);
-            const dirty = key === undefined ? undefined : store.get(key);
+            // A pasted copy that no longer clones shows, and edits, as Save
+            // writes it (`shown_entry`).
+            const dirty = key === undefined ? undefined : edit_syntax === 'markdown'
+                ? shown_entry(store.get(key), source_digest_ref.current)
+                : store.get(key);
 
             // Merged blocks need no special case: the grid's hover hit-test
             // reports the anchor's coordinates for any covered cell, so this is
@@ -9729,7 +9874,12 @@ export function GridShell({
                 // A cut's value paints in the number format and font the cut
                 // moved with it, not the cell's own.
                 const presented = edit_syntax === 'markdown'
-                    ? moved_presentation_cell(loaded, dirty, moved_away_ref.current.get(key))
+                    ? moved_presentation_cell(
+                        loaded,
+                        shown_entry(dirty, source_digest_ref.current),
+                        moved_away_ref.current.get(key),
+                        source_digest_ref.current,
+                    )
                     : loaded;
                 const font = presented === loaded ? measurable : measurable_from_rendered(presented ?? null, show_formatting);
                 // What the cell paints: an edit through its number format, or
@@ -10141,7 +10291,11 @@ export function GridShell({
             const key = source_row === undefined
                 ? undefined
                 : cell_key(source_row, source_column);
-            const dirty = key === undefined ? undefined : store.get(key);
+            // A pasted copy that no longer clones shows, and edits, as Save
+            // writes it (`shown_entry`).
+            const dirty = key === undefined ? undefined : edit_syntax === 'markdown'
+                ? shown_entry(store.get(key), source_digest_ref.current)
+                : store.get(key);
             const highlight_bg = source_row === undefined
                 ? undefined
                 : get_highlight_background(source_row, source_column);
@@ -10301,7 +10455,7 @@ export function GridShell({
             }
             // A cut's value shows in the font the cut moved with it.
             const presented_cell = edit_syntax === 'markdown' && key !== undefined
-                ? moved_presentation_cell(loaded_cell, dirty, moved_away_ref.current.get(key))
+                ? moved_presentation_cell(loaded_cell, dirty, moved_away_ref.current.get(key), source_digest_ref.current)
                 : loaded_cell;
             const presented_row = presented_cell === loaded_cell || presented_cell == null || loaded_row === undefined
                 ? loaded_row
@@ -10364,6 +10518,14 @@ export function GridShell({
                             : undefined;
                         return literal === undefined ? {} : { literal };
                     })(),
+                    // Resolved when a copy reads it, not on every paint.
+                    ...(edit_syntax === 'markdown' && source_digest_ref.current !== undefined
+                        ? {
+                            get clone(): CopyClone | undefined {
+                                return copy_clone_ref.current(store.snapshot(), source_row, source_column);
+                            },
+                        }
+                        : {}),
                 },
             };
         },
@@ -10595,6 +10757,40 @@ export function GridShell({
             const literal_paste = (copied_from: EditListItem['copiedFrom']): true | 'string' | undefined => (
                 edit_syntax === 'markdown' ? copied_from?.literal : undefined
             );
+            // A copy of an earlier version of the file may name cells that
+            // hold something else now: it pastes as the text the clipboard
+            // holds, as text from another program does. Through this
+            // window's own Saves that left its cells alone, it still clones,
+            // in the file shown.
+            let stale_copy = false;
+            if (edit_syntax === 'markdown') {
+                const digest = source_digest_ref.current;
+                items = items.map((item) => {
+                    const copied = item.copiedFrom?.clone;
+                    if (copied === undefined || item.movedFrom !== undefined) return item;
+                    if (copied.style !== undefined || copied.revision === digest) return item;
+                    const chain = digest === undefined ? undefined : own_save_transitions?.chain(copied.revision, digest);
+                    const cells = [
+                        ...(copied.plain === true ? [] : [cell_key(copied.row, copied.col)]),
+                        ...(copied.content === null ? [] : [cell_key(copied.content.row, copied.content.col)]),
+                    ];
+                    if (chain !== undefined && chain_leaves_cells(chain, sheet_index, cells)) {
+                        return { ...item, copiedFrom: { ...item.copiedFrom, clone: { ...copied, revision: digest! } } };
+                    }
+                    stale_copy = true;
+                    const text = copied.clipboard ?? item_text(item.value);
+                    const { copiedFrom: _copied, ...outside } = item;
+                    // The copy of a string cell stays that string, and text no
+                    // formula can be that text, as at Save.
+                    const string = copied.text === true && copied.parsed !== undefined;
+                    return {
+                        ...outside,
+                        value: { kind: GridCellKind.Text, data: text, displayData: text, allowOverlay: true },
+                        ...(string ? { copiedFrom: { literal: 'string' as const, keepsString: true as const } }
+                            : clone_clipboard_text_literal(text) ? { copiedFrom: { literal: true as const } } : {}),
+                    };
+                });
+            }
             const column_edits: PendingColumnTextEdit[] = [];
             const rest: EditListItem[] = [];
             for (const item of items) {
@@ -10679,8 +10875,15 @@ export function GridShell({
                 }
                 const lines = (value: string): string => value.replace(/\r\n?/g, '\n');
                 // Text that isn't the source's moves as typed, with its formatting.
-                if (origin?.parsed !== undefined && lines(origin.parsed.text) !== lines(text)) {
-                    return origin.format === undefined ? undefined : { content: null, format: origin.format };
+                // A clone's text is also what its copied cell showed.
+                if (origin?.parsed !== undefined && lines(origin.parsed.text) !== lines(text)
+                    && (origin.clone?.shown === undefined || origin.clone.content === null
+                        || lines(origin.clone.shown) !== lines(text))) {
+                    return origin.format === undefined ? undefined : {
+                        content: null,
+                        format: origin.format,
+                        ...(origin.clone === undefined ? {} : { clone: without_clone_content(origin.clone) }),
+                    };
                 }
                 return origin;
             };
@@ -10706,6 +10909,12 @@ export function GridShell({
                 ? issue_value_edit_order()
                 : undefined;
             let pending_gesture_order = explicit_gesture_order;
+            // One order for the clones a paste of the app's own copy writes,
+            // so a later cut onto those cells replaces their style.
+            let clone_order: number | undefined;
+            // The order a paste as values gives a formula its text reads as.
+            let values_order: number | undefined;
+            const pasted_as_values = new Map<CellValueEdit, CellValueEdit>();
             const cut_sources: { row: number; col: number }[] = [];
             // The file link travels via move provenance. Only the source's
             // unsaved override travels as an explicit link edit.
@@ -10932,11 +11141,47 @@ export function GridShell({
                         formula_gesture
                         && xlsx_edit_writes_formula(text, undefined)
                     );
-                edits.push({
+                // The app's own copy of a saved cell on this sheet pastes as
+                // a clone of it, as Excel's paste does: its stored value and
+                // its style, which Save writes as the file holds them, and its
+                // value as the grid held it when copied. A cut moves instead.
+                const copied_clone = edit_syntax === 'markdown' && movedFrom === undefined
+                    && copiedFrom?.cell?.rowIdentity.kind === 'source'
+                    ? copiedFrom.clone
+                    : undefined;
+                // One of an earlier version of the file pastes as text (above).
+                const clone = copied_clone;
+                const pasted: CellValueEdit = {
                     source_row,
                     source_col: source_column,
                     value: text,
-                    ...(literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
+                    ...(clone === undefined ? {} : {
+                        clonedFrom: {
+                            row: clone.row,
+                            col: clone.col,
+                            order: clone_order ??= issue_value_edit_order(),
+                            revision: clone.revision,
+                            format: clone.format,
+                            ...(clone.plain === true ? { plain: true as const } : {}),
+                            ...(clone.style === undefined ? {} : { style: clone.style }),
+                            content: clone.content,
+                            ...(clone.shown === undefined ? {} : { shown: clone.shown }),
+                            // The clipboard's text, where it isn't the value
+                            // written: what the paste is where it can't clone.
+                            ...(clone.clipboard === undefined
+                                || (clone.parsed !== undefined && clone.clipboard === clone.parsed.text)
+                                ? {}
+                                : { clip: clone.clipboard }),
+                            ...(clone.parsed !== undefined && clone.text === true ? { string: true as const } : {}),
+                        },
+                        ...(clone.parsed === undefined ? {} : {
+                            parsed: clone.parsed as ParsedCellEdit,
+                        }),
+                    }),
+                    ...(clone?.parsed !== undefined && clone.text === true
+                        ? { literal: 'string' as const }
+                        : literal_paste(copiedFrom) === undefined ? {} : { literal: literal_paste(copiedFrom) }),
+                    ...(copiedFrom?.keepsString === true ? { keepsString: true as const } : {}),
                     equalsIntent: source === 'edit' ? equals_at(location) : undefined,
                     ...(captured_matches && captured.opened_value !== undefined
                         ? { openedValue: captured.opened_value }
@@ -10981,11 +11226,34 @@ export function GridShell({
                                 // pre-`content` move, which Save would try to recover).
                                 content: origin?.content ?? null,
                                 ...(origin?.format === undefined ? {} : { format: origin.format }),
+                                ...(origin?.clone === undefined ? {} : { clone: origin.clone }),
                             },
                             ...(origin?.parsed === undefined ? {} : { parsed: origin.parsed }),
                         };
                     })()),
-                });
+                };
+                edits.push(pasted);
+                if (clone !== undefined) {
+                    // The same paste as values, for a paste too large to keep
+                    // as clones: the clipboard's text, as text from another
+                    // program pastes (see `clone_fallback_entry`).
+                    const {
+                        clonedFrom: _cloned, parsed: _parsed, literal: _literal, editOrder: _order, ...plain
+                    } = pasted;
+                    const clipboard = clone.clipboard ?? text;
+                    pasted_as_values.set(pasted, {
+                        ...plain,
+                        value: clipboard,
+                        // The copy of a string cell stays that string.
+                        ...(clone.parsed !== undefined && clone.text === true
+                            ? { literal: 'string' as const, keepsString: true as const }
+                            : clone_clipboard_text_literal(clipboard)
+                            ? { literal: true as const }
+                            : xlsx_edit_writes_formula(clipboard, undefined)
+                                ? { editOrder: values_order ??= explicit_gesture_order ?? issue_value_edit_order() }
+                                : {}),
+                    });
+                }
 
                 // Auto-grow the row to fit hard line breaks (Shift+Alt+Enter),
                 // mirroring the old renderer. Only ever grows a row, never
@@ -11197,17 +11465,38 @@ export function GridShell({
                 pending_history_rows,
                 column_change === undefined ? [] : [column_change],
             );
-            const source_result = edits.length > 0
-                ? commit_edits_result(
-                    edits,
-                    label,
-                    structural_history_changes,
-                    formula_conflict_staging === undefined
-                        ? []
-                        : [formula_conflict_staging.mutation],
-                )
-                : 'noop' as const;
+            const commit_source = (gesture: readonly CellValueEdit[]) => commit_edits_result(
+                gesture,
+                label,
+                structural_history_changes,
+                formula_conflict_staging === undefined
+                    ? []
+                    : [formula_conflict_staging.mutation],
+            );
+            const refusals_before_commit = envelope_refusal_sequence_ref.current;
+            let source_result = edits.length > 0 ? commit_source(edits) : 'noop' as const;
+            // Clones are larger than values: a paste whose clones would not
+            // fit the pending changes is pasted as values instead, never
+            // refused for them.
+            let absorbed_refusals = 0;
+            let pasted_values = false;
+            if (source_result === 'refused' && pasted_as_values.size > 0
+                && envelope_refusal_sequence_ref.current !== refusals_before_commit) {
+                const refusals = envelope_refusal_sequence_ref.current - refusals_before_commit;
+                const retried = commit_source(edits.map((edit) => pasted_as_values.get(edit) ?? edit));
+                if (retried !== 'refused') {
+                    source_result = retried;
+                    absorbed_refusals = refusals;
+                    pasted_values = true;
+                }
+            }
             const source_committed = source_result === 'committed';
+            if (source_committed && stale_copy) {
+                host_bridge.postMessage({ type: 'showWarning', message: STALE_COPY_PASTE_MESSAGE });
+            }
+            if (source_committed && pasted_values) {
+                host_bridge.postMessage({ type: 'showWarning', message: LARGE_PASTE_VALUES_MESSAGE });
+            }
             if (source_result === 'refused') {
                 if (pending_changed || deferred_paste !== null) {
                     const rollback = pending_store.stage_replace(
@@ -11231,7 +11520,7 @@ export function GridShell({
                 }
                 return 'refused' as const;
             }
-            if (envelope_refusal_sequence_ref.current !== envelope_refusal_before) {
+            if (envelope_refusal_sequence_ref.current - absorbed_refusals !== envelope_refusal_before) {
                 if (pending_changed || deferred_paste !== null) {
                     const current = pending_store.snapshot();
                     const rollback = pending_store.stage_replace(
@@ -12553,8 +12842,11 @@ export function GridShell({
         // resident before edits are overlaid: one known dirty cell must not make an
         // otherwise-unloaded row look complete or suppress the nonresident warning.
         const dirty = store.snapshot();
-        const value_entry = (entry: DirtyEntry | undefined) =>
-            entry !== undefined && dirty_entry_value_dimension_present(entry) ? entry : undefined;
+        // A pasted copy that no longer clones copies as it shows (`shown_entry`).
+        const value_entry = (stored: DirtyEntry | undefined) => {
+            const entry = edit_syntax === 'markdown' ? shown_entry(stored, source_digest_ref.current) : stored;
+            return entry !== undefined && dirty_entry_value_dimension_present(entry) ? entry : undefined;
+        };
         const live = read_live_edit();
         // Pending Columns copy through virtual indexes past the source width
         // (`copy_column_index`); each row reads them by its identity key.
@@ -12701,17 +12993,33 @@ export function GridShell({
             if (live?.kind === 'source' && live.key === key) return 0;
             return kind(copied_literal(row_cells?.[column], value_entry(dirty.get(key))));
         };
+        // What a paste of a saved cell's copy clones (see `copy_clone`).
+        const clone_cell = (
+            projected: ReturnType<typeof pending_projection.row_at>,
+            source_row: number | undefined,
+            column: number,
+        ): CopyClone | undefined => {
+            if (edit_syntax !== 'markdown' || copy_virtual_column(column) !== undefined
+                || projected?.kind === 'pending' || projected?.kind === 'replacement'
+                || source_row === undefined) return undefined;
+            if (live?.kind === 'source' && live.key === cell_key(source_row, column)) return undefined;
+            return copy_clone_ref.current(dirty, source_row, column);
+        };
         // A shortened name is not the column's name: copy the cells alone.
         const header_left_out = include_header && sheet_meta.columnNamesShortened === true;
         const header_cells = include_header ? copy_header(selection.source_columns) : undefined;
         const copied_values: (readonly string[])[] = [];
         const copied_rows: TextCopyRow[] = [];
         const literal: number[] = [];
+        const clones: (CopyClone | undefined)[] = [];
         if (header_cells !== undefined) {
             copied_values.push(header_cells);
             copied_rows.push({ displayRow: -1 });
             // A column name is plain text.
-            for (const _ of header_cells) literal.push(edit_syntax === 'markdown' ? 1 : 0);
+            for (const _ of header_cells) {
+                literal.push(edit_syntax === 'markdown' ? 1 : 0);
+                clones.push(undefined);
+            }
         }
         let row_cells_read: (RenderedCell | null)[] | undefined;
         const result = format_selection_tsv(
@@ -12749,6 +13057,7 @@ export function GridShell({
                 );
                 for (const column of selection.source_columns) {
                     literal.push(literal_cell(display_row, projected, source_row, row_cells_read, column));
+                    clones.push(clone_cell(projected, source_row, column));
                 }
             },
             // A Parquet or .dta sheet's row weight can lag its text (rows that
@@ -12784,6 +13093,7 @@ export function GridShell({
                 ...(column < sheet_meta.columnCount ? { sourceColumn: column } : {}),
             })),
             Uint8Array.from(literal),
+            clones,
         );
         void safe_write_to_clipboard(text, html);
     }, [
