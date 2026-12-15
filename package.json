@@ -284,12 +284,12 @@
     "ssf": "^0.11.2"
   },
   "overrides": {
+    "@electron/asar@^3": "4.3.4",
     "brace-expansion": "5.0.12",
-    "glob@^13": "14.0.6",
-    "glob@^10": "14.0.6",
     "diff": ">=8.0.3",
+    "glob": "14.0.9",
     "js-yaml": "4.3.2",
-    "minimatch": "11.0.9",
+    "minimatch": "11.0.13",
     "serialize-javascript": "7.1.4",
     "tar": "8.1.0"
   },
@@ -304,7 +304,7 @@
     "@types/vscode": "^1.125.0",
     "@vscode/test-cli": "^0.0.15",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^3.9.2",
+    "@vscode/vsce": "^4.1.1",
     "dta-parser-1.1": "npm:@jbearak/dta-parser@1.1.0",
     "electron": "43.8.13",
     "electron-builder": "^26.18.0",
