@@ -6,11 +6,10 @@
     "node": "26.5.1"
   },
   "dependencies": {
-    "@vscode/vsce": "3.9.2",
-    "ovsx": "0.10.9"
+    "@vscode/vsce": "4.1.1",
+    "ovsx": "1.5.0"
   },
   "overrides": {
-    "glob": "14.0.6",
-    "minimatch": "11.0.9"
+    "minimatch": "11.0.13"
   }
 }
