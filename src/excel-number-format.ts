@@ -5,7 +5,7 @@
 // https://github.com/jbearak/manuscript-markdown, src/excel-number-format.ts at
 // 732f42f2, with this repo's naming. Left out: text sections, and digits and
 // marks other than the format's own. Added: is_elapsed, no date for a section
-// with an @, and a + on a condition's number. A fix to one likely belongs in
+// with an @, a + on a condition's number, and elapsed times past 9999 from 1904. A fix to one likely belongs in
 // the other.
 //
 // The rules are ECMA-376 Part 1 §18.8.30's (numFmt) and MS-OI29500 §2.1.712's.
@@ -453,7 +453,7 @@ function date_of(day: number): [year: number, month: number, date: number] {
 
 /** Writes a date and time to a section's tokens; false of one Excel shows
  *  none of, before 1900, or past 9999 */
-function write_date(out: string[], { tokens }: FormatSection, value: number, date1904: boolean): boolean {
+function write_date(out: string[], { tokens, is_elapsed }: FormatSection, value: number, date1904: boolean): boolean {
     if (!(value >= 0)) return false;
     // The digits after a second's point, to which the time is rounded, up to
     // the next day; and what each m is of, a minute after an hour, or before a
@@ -493,8 +493,10 @@ function write_date(out: string[], { tokens }: FormatSection, value: number, dat
         day++;
     }
     const elapsed = day * 86400 + Math.floor(time / unit);
-    if (date1904) day += DAYS_TO_1904;
     if (day >= PAST_LAST_DAY) return false;
+    // An elapsed time is the same from either year
+    if (date1904) day += DAYS_TO_1904;
+    if (day >= PAST_LAST_DAY && !is_elapsed) return false;
     const [year, month, date] = date_of(day);
     const second = Math.floor(time / unit), hour = Math.floor(second / 3600);
     const two = (n: number, text: string) => String(n).padStart(Math.min(text.length, 2), '0');

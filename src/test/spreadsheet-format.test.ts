@@ -138,7 +138,7 @@ describe('dirty XLSX number-format preview', () => {
     it('shows every built-in ID as before, and as General where there is none', () => {
         for (let id = 0; id <= 400; id += 1) {
             const xfs = [{ font_index: 0, format_index: id }];
-            for (const value of [1234.25, -1234.25, 0, 0.75]) {
+            for (const value of [1234.25, -1234.25, 0, 0.75, 45000.6, 1234567.891]) {
                 expect([id, value, format_value(value, 0, xfs, new Map(), 0)])
                     .toEqual([id, value, SSF.format(id, value)]);
             }
@@ -160,6 +160,11 @@ describe('dirty XLSX number-format preview', () => {
         expect(number_format_is_date({ code: '[h]:mm' }, 1.5)).toBe(false);
         expect(number_format_is_date({ code: '[h]:mm' })).toBe(false);
         expect(format_number_value(1.5, { code: '[h]:mm' })).toBe('36:00');
+        // Past the last date of the 1904 system, but not past the last of a duration.
+        const format = { code: '[h]:mm:ss', date1904: true as const };
+        expect(format_number_value(2957004, format)).toBe('70968096:00:00');
+        expect(format_number_value(2958466, format)).toBe('');
+        expect(format_number_value(2957004, { ...format, code: 'yyyy-mm-dd' })).toBe('');
     });
 
     it('selects conditional sections without splitting quoted semicolons', () => {
