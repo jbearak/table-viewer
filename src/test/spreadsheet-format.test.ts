@@ -1,6 +1,9 @@
+import SSF from 'ssf';
 import { describe, it, expect } from 'vitest';
 import {
     display_date_to_serial,
+    format_number_value,
+    format_value,
     format_xlsx_edit_preview,
     is_valid_excel_date_serial,
     number_format_is_date,
@@ -119,7 +122,7 @@ describe('dirty XLSX number-format preview', () => {
         expect(resolve_number_format(3, xfs, formats, 0)).toBeUndefined();
     });
 
-    it('resolves built-in formats through the same fallbacks SSF uses', () => {
+    it('resolves built-in formats through their fallbacks', () => {
         const xfs = [5, 41, 27].map((format_index) => ({ font_index: 0, format_index }));
         const currency = resolve_number_format(0, xfs, new Map(), 0);
         const accounting = resolve_number_format(1, xfs, new Map(), 0);
@@ -132,13 +135,48 @@ describe('dirty XLSX number-format preview', () => {
         expect(format_xlsx_edit_preview('2024-01-15', locale_date!)).toBe('1/15/24');
     });
 
+    it('shows every built-in ID as before, and as General where there is none', () => {
+        for (let id = 0; id <= 400; id += 1) {
+            const xfs = [{ font_index: 0, format_index: id }];
+            for (const value of [1234.25, -1234.25, 0, 0.75, 45000.6, 1234567.891]) {
+                expect([id, value, format_value(value, 0, xfs, new Map(), 0)])
+                    .toEqual([id, value, SSF.format(id, value)]);
+            }
+        }
+    });
+
+    it('reads a date in either date system, and shows nothing past the dates Excel has', () => {
+        const shown = (code: string, value: number, date1904?: true) =>
+            format_number_value(value, { code, ...(date1904 ? { date1904 } : {}) });
+        expect(shown('dd.mm.yyyy', 45306)).toBe('15.01.2024');
+        expect(shown('dd.mm.yyyy', 43844, true)).toBe('15.01.2024');
+        expect(shown('yyyy-mm-dd', 60)).toBe('1900-02-29');
+        expect(shown('yyyy-mm-dd', 2958465)).toBe('9999-12-31');
+        expect(shown('yyyy-mm-dd', 2958466)).toBe('');
+        expect(shown('yyyy-mm-dd', -1)).toBe('');
+    });
+
+    it('treats an elapsed time as a number, not a date', () => {
+        expect(number_format_is_date({ code: '[h]:mm' }, 1.5)).toBe(false);
+        expect(number_format_is_date({ code: '[h]:mm' })).toBe(false);
+        expect(format_number_value(1.5, { code: '[h]:mm' })).toBe('36:00');
+        // Past the last date of the 1904 system, but not past the last of a duration.
+        const format = { code: '[h]:mm:ss', date1904: true as const };
+        expect(format_number_value(2957004, format)).toBe('70968096:00:00');
+        expect(format_number_value(2958466, format)).toBe('');
+        expect(format_number_value(2957004.5, { ...format, code: 'h:mm' })).toBe('12:00');
+        for (const code of ['yyyy-mm-dd', 'yyyy-mm-dd [h]:mm:ss', 'mmm h:mm']) {
+            expect([code, format_number_value(2957004, { ...format, code })]).toEqual([code, '']);
+        }
+    });
+
     it('selects conditional sections without splitting quoted semicolons', () => {
         const code = '[Red][>10]"high;value";[<=10]0.00;"fallback"';
         expect(number_format_section_for_value(code, 11)).toContain('high;value');
         expect(number_format_section_for_value(code, 10)).toBe('[<=10]0.00');
     });
 
-    it('matches SSF conditional-section precedence and fallbacks', () => {
+    it('picks a section by its condition, or the first where none holds', () => {
         const condition_second = { code: '0;[>40000]yyyy-mm-dd' };
         const two_conditions = { code: '[>50000]yyyy-mm-dd;[<0]0' };
         expect(number_format_is_date(condition_second, 45306)).toBe(true);
@@ -155,10 +193,13 @@ describe('dirty XLSX number-format preview', () => {
         expect(number_format_section_for_value(format.code, 0)).toBe('yyyy-mm-dd');
     });
 
-    it('does not accept condition spellings that SSF does not parse', () => {
-        const format = { code: '[>4.5e4]0;yyyy-mm-dd' };
-        expect(number_format_is_date(format, 45306)).toBe(true);
-        expect(number_format_section_for_value(format.code, 45306)).toBe('yyyy-mm-dd');
+    it('reads a condition with an exponent', () => {
+        // Excel's grammar for a condition's number has one (MS-OI29500 §2.1.712, NFPartCondNum).
+        const format = { code: '[>4.5E+4]0;yyyy-mm-dd' };
+        expect(number_format_is_date(format, 45306)).toBe(false);
+        expect(number_format_section_for_value(format.code, 45306)).toBe('[>4.5E+4]0');
+        expect(format_number_value(45306, format)).toBe('45306');
+        expect(format_number_value(44927, format)).toBe('2023-01-01');
     });
 
     it('does not split on a semicolon consumed by an underscore token', () => {

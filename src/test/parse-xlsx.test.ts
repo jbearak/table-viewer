@@ -664,7 +664,7 @@ describe('parse_xlsx', () => {
             expect(diagnostics.fallback_count).toBe(4);
         });
 
-        it('applies number formatting via SSF', async () => {
+        it('applies number formatting', async () => {
             const { data } = await parse_xlsx(read_fixture('formatted.xlsx'));
             const sheet = data.sheets[0];
             // Currency format
@@ -698,7 +698,7 @@ describe('parse_xlsx', () => {
             });
         });
 
-        it('uses SSF precedence when only the second section is conditional', async () => {
+        it('picks a section when only the second section is conditional', async () => {
             const styles = `<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <numFmts count="1"><numFmt numFmtId="164" formatCode="0;[&gt;40000]yyyy-mm-dd"/></numFmts>

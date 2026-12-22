@@ -1,4 +1,4 @@
-import SSF from 'ssf';
+import { format_number, format_sections, section_index } from './excel-number-format';
 import { classify_xlsx_cell_value, is_text_number_format, iso_to_serial } from './xlsx-cell-value';
 
 export interface FontEntry {
@@ -77,13 +77,21 @@ export function serial_to_iso(serial: number, datemode: DateMode): string {
     return new Date(ms).toISOString();
 }
 
-/** Elapsed-time formats use bracketed hour/minute/second tokens like [h], [mm], [ss]. */
-const ELAPSED_TIME_RE = /\[[hms]+\]/i;
-const BUILTIN_FORMATS = SSF.get_table();
+/** Excel's formats for the US that a workbook names by ID without listing them. */
+const BUILTIN_FORMATS: Readonly<Record<number, string>> = {
+    0: 'General', 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00',
+    9: '0%', 10: '0.00%', 11: '0.00E+00', 12: '# ?/?', 13: '# ??/??',
+    14: 'm/d/yy', 15: 'd-mmm-yy', 16: 'd-mmm', 17: 'mmm-yy',
+    18: 'h:mm AM/PM', 19: 'h:mm:ss AM/PM', 20: 'h:mm', 21: 'h:mm:ss', 22: 'm/d/yy h:mm',
+    37: '#,##0 ;(#,##0)', 38: '#,##0 ;[Red](#,##0)',
+    39: '#,##0.00;(#,##0.00)', 40: '#,##0.00;[Red](#,##0.00)',
+    45: 'mm:ss', 46: '[h]:mm:ss', 47: 'mmss.0', 48: '##0.0E+0', 49: '@',
+    56: '"上午/下午 "hh"時"mm"分"ss"秒 "',
+};
 
-/** Effective fallback code SSF uses when an OOXML built-in ID has no table entry. */
+/** A built-in ID's code, or that of the format shown in place of one the table lacks. */
 function builtin_format_code(id: number): string | undefined {
-    const direct = BUILTIN_FORMATS?.[id];
+    const direct = BUILTIN_FORMATS[id];
     if (direct !== undefined) return direct;
 
     let mapped: number | undefined;
@@ -95,7 +103,7 @@ function builtin_format_code(id: number): string | undefined {
     else if (id >= 72 && id <= 75) mapped = id - 58;
     else if (id >= 76 && id <= 78) mapped = id - 56;
     else if (id >= 79 && id <= 81) mapped = id - 34;
-    if (mapped !== undefined) return BUILTIN_FORMATS?.[mapped];
+    if (mapped !== undefined) return BUILTIN_FORMATS[mapped];
 
     switch (id) {
         case 41: return '_(* #,##0_);_(* \\(#,##0\\);_(* "-"_);_(@_)';
@@ -142,140 +150,24 @@ export function create_number_format_resolver(
     };
 }
 
-/** Split a number format without treating quoted/escaped/bracketed semicolons as separators. */
-function format_sections(code: string): string[] {
-    const out: string[] = [];
-    let quoted = false;
-    let bracket = 0;
-    let start = 0;
-    for (let i = 0; i < code.length; i += 1) {
-        const ch = code[i];
-        if (ch === '\\') { i += 1; continue; }
-        if (ch === '"') { quoted = !quoted; continue; }
-        if (quoted) continue;
-        // `_` consumes the following padding character. In particular, `_;`
-        // does not introduce a new format section.
-        if (ch === '_') { i += 1; continue; }
-        if (ch === '[') bracket += 1;
-        else if (ch === ']') bracket = Math.max(0, bracket - 1);
-        else if (ch === ';' && bracket === 0) {
-            out.push(code.slice(start, i));
-            start = i + 1;
-        }
-    }
-    out.push(code.slice(start));
-    return out;
-}
-
-// Keep these in sync with SSF's choose_fmt grammar and precedence. Date
-// classification must select the same section that SSF.format will render.
-const CONDITION_MARKER_RE = /\[[=<>]/;
-const CONDITION_RE = /\[(=|>[=]?|<[>=]?)(-?\d+(?:\.\d*)?)\]/;
-
-type NumberFormatCondition = readonly [operator: string, bound: number];
-
-interface CompiledNumberFormatSection {
-    readonly code: string;
-    readonly condition?: NumberFormatCondition;
-    readonly hasConditionMarker: boolean;
-    readonly isDate: boolean;
-}
-
-interface CompiledNumberFormatSections {
-    readonly sections: readonly CompiledNumberFormatSection[];
-    readonly normalized?: readonly [
-        positive: CompiledNumberFormatSection,
-        negative: CompiledNumberFormatSection,
-        zero: CompiledNumberFormatSection,
-    ];
-}
-
-function parse_number_format_condition(section: string): NumberFormatCondition | undefined {
-    const match = CONDITION_RE.exec(section);
-    return match ? [match[1], Number(match[2])] : undefined;
-}
-
-function condition_holds(condition: NumberFormatCondition | undefined, value: number): boolean {
-    if (!condition) return false;
-    const [operator, bound] = condition;
-    switch (operator) {
-        case '<': return value < bound;
-        case '>': return value > bound;
-        case '<=': return value <= bound;
-        case '>=': return value >= bound;
-        case '=': return value === bound;
-        default: return value !== bound;
-    }
-}
-
-function normalize_numeric_sections(
-    sections: readonly CompiledNumberFormatSection[],
-): CompiledNumberFormatSections['normalized'] {
-    const last = sections[sections.length - 1];
-    const has_text_section = sections.length < 4 && last?.code.includes('@');
-    switch (sections.length) {
-        case 1:
-            return has_text_section ? undefined : [sections[0], sections[0], sections[0]];
-        case 2:
-            return has_text_section
-                ? [sections[0], sections[0], sections[0]]
-                : [sections[0], sections[1], sections[0]];
-        case 3:
-            return has_text_section
-                ? [sections[0], sections[1], sections[0]]
-                : [sections[0], sections[1], sections[2]];
-        case 4:
-            return [sections[0], sections[1], sections[2]];
-        default:
-            return undefined;
-    }
-}
-
-function compile_number_format_sections(code: string): CompiledNumberFormatSections {
-    const sections = format_sections(code).map((section) => ({
-        code: section,
-        condition: parse_number_format_condition(section),
-        hasConditionMarker: CONDITION_MARKER_RE.test(section),
-        isDate: SSF.is_date(section) && !ELAPSED_TIME_RE.test(section),
-    }));
-    return {
-        sections,
-        normalized: normalize_numeric_sections(sections),
-    };
-}
-
-function number_format_section_from(
-    compiled: CompiledNumberFormatSections,
-    value: number,
-): CompiledNumberFormatSection {
-    const normalized = compiled.normalized;
-    if (!normalized) return compiled.sections[0];
-    const [positive, negative, zero] = normalized;
-    if (!positive.hasConditionMarker && !negative.hasConditionMarker) {
-        return value > 0 ? positive : value < 0 ? negative : zero;
-    }
-    if (condition_holds(positive.condition, value)) return positive;
-    if (condition_holds(negative.condition, value)) return negative;
-    return positive.condition && negative.condition ? zero : negative;
-}
-
 /** The numeric section Excel will use for a candidate value. */
 export function number_format_section_for_value(code: string, value: number): string {
-    return number_format_section_from(compile_number_format_sections(code), value).code;
+    const sections = format_sections(code);
+    return sections[section_index(sections, value)].code;
 }
 
-const NUMBER_FORMAT_SECTIONS = new WeakMap<XlsxNumberFormat, CompiledNumberFormatSections>();
-
+/**
+ * Whether the format shows `value` as a date or time of day; without a value,
+ * whether any of its sections does. An elapsed time (`[h]:mm`) is not a date.
+ */
 export function number_format_is_date(format: XlsxNumberFormat, value?: number): boolean {
+    const sections = format_sections(format.code);
     if (value === undefined) {
-        return SSF.is_date(format.code) && !ELAPSED_TIME_RE.test(format.code);
+        return sections.some((section) => section.is_date)
+            && !sections.some((section) => section.is_elapsed);
     }
-    let compiled = NUMBER_FORMAT_SECTIONS.get(format);
-    if (!compiled) {
-        compiled = compile_number_format_sections(format.code);
-        NUMBER_FORMAT_SECTIONS.set(format, compiled);
-    }
-    return number_format_section_from(compiled, value).isDate;
+    const section = sections[section_index(sections, value)];
+    return section.is_date && !section.is_elapsed;
 }
 
 /** Excel refuses custom number format codes longer than this. */
@@ -300,12 +192,10 @@ export function is_date_format(xf_index: number, xfs: XfEntry[], format_map: Map
 }
 
 export function format_number_value(raw: number, format: XlsxNumberFormat): string {
-    try {
-        return SSF.format(format.code, raw, { date1904: format.date1904 === true });
-    } catch {
-        return String(raw);
-    }
+    return format_number(format_sections(format.code), raw, format.date1904 === true);
 }
+
+const GENERAL: XlsxNumberFormat = { code: 'General' };
 
 export function format_value(
     raw: number,
@@ -315,15 +205,7 @@ export function format_value(
     datemode: DateMode
 ): string {
     if (!Number.isInteger(xf_index) || xf_index < 0 || xf_index >= xfs.length) return String(raw);
-    const format = resolve_number_format(xf_index, xfs, format_map, datemode);
-    if (!format) {
-        try {
-            return SSF.format(xfs[xf_index]?.format_index ?? 0, raw);
-        } catch {
-            return String(raw);
-        }
-    }
-    return format_number_value(raw, format);
+    return format_number_value(raw, resolve_number_format(xf_index, xfs, format_map, datemode) ?? GENERAL);
 }
 
 type DatePart = 'y' | 'm' | 'd';
@@ -539,7 +421,7 @@ export function display_date_to_serial(
     defaults: DisplayDateDefaults = {},
 ): number | null {
     const trimmed = text.trim();
-    for (const section of format_sections(code)) {
+    for (const { code: section } of format_sections(code)) {
         const pattern = display_date_pattern(section);
         const match = pattern?.re.exec(trimmed);
         if (!pattern || !match) continue;
