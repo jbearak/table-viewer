@@ -1853,7 +1853,7 @@ function read_style_write_context(zip: ZipPackage): StyleWriteContext {
     const number_format_for = create_number_format_resolver(xfs, format_map, 0);
 
     // Narrowed to the section the serial about to be written will be *displayed*
-    // by. `SSF.is_date` says true if any section of a format is a date, so
+    // by. A format as a whole counts as a date if any of its sections is, so
     // `0;0;yyyy-mm-dd` counted and a typed date was stored as a serial the cell
     // then showed as `45306`. Which section applies depends on the value — plain
     // formats split positive/negative/zero, and a conditional one

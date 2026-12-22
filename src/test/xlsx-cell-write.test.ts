@@ -3692,7 +3692,7 @@ describe('write_xlsx_cell_edits', () => {
     it('reads a format code as it means, not as it is escaped', async () => {
         // `formatCode` is an XML attribute, so an ordinary custom format that
         // happens to contain a quote or an ampersand — `0 "&"` — is stored escaped.
-        // `SSF.is_date` answers *true* for the escaped text and false for what it
+        // Date detection answers *true* for the escaped text and false for what it
         // means, so a cell under that format took a typed date as a serial and
         // showed the user a five-digit number under a format that is not a date.
         const raw = readFileSync(FORMATTED);
@@ -3718,7 +3718,7 @@ describe('write_xlsx_cell_edits', () => {
 
     it('does not treat a date section other than the first as a date cell', async () => {
         // `0;0;yyyy-mm-dd` displays positives as plain numbers and only *zero* as a
-        // date, but `SSF.is_date` is true for the whole code. Storing a typed date
+        // date, but the code as a whole has a date section. Storing a typed date
         // as a serial under it showed the user `45306` — the format's own positive
         // section rendering the serial it was just given.
         const raw = readFileSync(FORMATTED);
