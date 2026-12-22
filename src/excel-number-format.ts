@@ -5,7 +5,8 @@
 // https://github.com/jbearak/manuscript-markdown, src/excel-number-format.ts at
 // 732f42f2, with this repo's naming. Left out: text sections, and digits and
 // marks other than the format's own. Added: is_elapsed, no date for a section
-// with an @, a + on a condition's number, and times past 9999 from 1904. A fix to one likely belongs in
+// with an @, a + on a condition's number, times past 9999 from 1904,
+// General beside a date, and a half of a fixed denominator rounded by its digits. A fix to one likely belongs in
 // the other.
 //
 // The rules are ECMA-376 Part 1 §18.8.30's (numFmt) and MS-OI29500 §2.1.712's.
@@ -351,13 +352,21 @@ function nearest_fraction(value: number, most: number): [numerator: number, deno
     }
 }
 
+/** How many `fixed`ths a number has past its whole `units`, a half rounded up
+ *  on the number's decimal digits, as 1.15 has 2 tenths past 1 */
+function fixed_numerator(value: number, units: number, fixed: number): number {
+    const scaled = value * fixed;
+    if (scaled < 1e15) return Math.round(Number(scaled.toPrecision(15))) - units * fixed;
+    // As many eighths of 1e308 in ?/8 are past the most a number can be
+    return Math.round(Math.min(Number.MAX_VALUE, (value - units) * fixed));
+}
+
 function write_fraction_of(out: string[], tokens: readonly FormatToken[], places: FractionPlaces, value: number): boolean {
     const { whole, numerator, slash, denominator, fixed } = places;
     const mixed = whole.length > 0;
     let units = mixed ? Math.floor(value) : 0;
-    // As many eighths of 1e308 in ?/8 are past the most a number can be
     const [n, d] = fixed
-        ? [Math.round(Math.min(Number.MAX_VALUE, (value - units) * fixed)), fixed]
+        ? [fixed_numerator(value, units, fixed), fixed]
         : nearest_fraction(value - units, 10 ** Math.min(denominator.length, 7) - 1);
     const none = mixed && (n === 0 || n === d);
     if (none && n) units++;
@@ -600,7 +609,11 @@ export function format_number(sections: readonly FormatSection[], value: number,
     const fraction = fraction_of(section);
     const { tokens } = section;
     const out = tokens.map(token => token.value);
-    if (section.is_date) return write_date(out, section, value, date1904) ? out.join('') : '';
+    if (section.is_date) {
+        if (!write_date(out, section, value, date1904)) return '';
+        tokens.forEach(({ type }, k) => { if (type === 'general') out[k] = general(value); });
+        return out.join('');
+    }
     const size = Math.abs(value);
     const minus = value < 0 && !writes_own_minus(sections, index);
     let shows = false;
