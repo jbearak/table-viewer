@@ -355,10 +355,14 @@ function nearest_fraction(value: number, most: number): [numerator: number, deno
 /** How many `fixed`ths a number has past its whole `units`, a half rounded up
  *  on the number's decimal digits, as 1.15 has 2 tenths past 1 */
 function fixed_numerator(value: number, units: number, fixed: number): number {
-    const scaled = value * fixed;
-    if (scaled < 1e15) return Math.round(Number(scaled.toPrecision(15))) - units * fixed;
     // As many eighths of 1e308 in ?/8 are past the most a number can be
-    return Math.round(Math.min(Number.MAX_VALUE, (value - units) * fixed));
+    if (value >= 1e15) return Math.round(Math.min(Number.MAX_VALUE, (value - units) * fixed));
+    // Multiplied exactly, so it's rounded once
+    const { digits, point } = decimal_of(value);
+    const unit = 10n ** BigInt(Math.max(0, digits.length - point));
+    const scaled = BigInt(digits) * 10n ** BigInt(Math.max(0, point - digits.length)) * BigInt(fixed);
+    const past = (2n * scaled + unit) / (2n * unit) - BigInt(units) * BigInt(fixed);
+    return Math.min(Number.MAX_VALUE, Number(past));
 }
 
 function write_fraction_of(out: string[], tokens: readonly FormatToken[], places: FractionPlaces, value: number): boolean {
