@@ -465,7 +465,7 @@ function write_date(out: string[], { tokens }: FormatSection, value: number, dat
     tokens.forEach(({ type, text }, k) => {
         if (type === 'ampm') timed = twelve = true;
         if (type !== 'date' && type !== 'elapsed') return;
-        const letter = text.replace('[', '')[0].toLowerCase();
+        const letter = text[type === 'elapsed' ? 1 : 0].toLowerCase();
         if (letter === 'm' && type === 'date') {
             if (previous === 'h') minute_at.add(k);
             else month_at = k;
