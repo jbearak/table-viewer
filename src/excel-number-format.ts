@@ -6,8 +6,8 @@
 // 732f42f2, with this repo's naming. Left out: text sections, and digits and
 // marks other than the format's own. Added: is_elapsed, no date for a section
 // with an @, a + on a condition's number, times past 9999 from 1904,
-// General beside a date, and a half of a fixed denominator rounded by its digits. A fix to one likely belongs in
-// the other.
+// General beside a date, and a fixed denominator's half rounded on its digits. A
+// fix to one likely belongs in the other.
 //
 // The rules are ECMA-376 Part 1 §18.8.30's (numFmt) and MS-OI29500 §2.1.712's.
 // excel-number-format.test.ts checks them against SheetJS's formatter, and
