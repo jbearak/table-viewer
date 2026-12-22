@@ -164,7 +164,10 @@ describe('dirty XLSX number-format preview', () => {
         const format = { code: '[h]:mm:ss', date1904: true as const };
         expect(format_number_value(2957004, format)).toBe('70968096:00:00');
         expect(format_number_value(2958466, format)).toBe('');
-        expect(format_number_value(2957004, { ...format, code: 'yyyy-mm-dd' })).toBe('');
+        expect(format_number_value(2957004.5, { ...format, code: 'h:mm' })).toBe('12:00');
+        for (const code of ['yyyy-mm-dd', 'yyyy-mm-dd [h]:mm:ss', 'mmm h:mm']) {
+            expect([code, format_number_value(2957004, { ...format, code })]).toEqual([code, '']);
+        }
     });
 
     it('selects conditional sections without splitting quoted semicolons', () => {
