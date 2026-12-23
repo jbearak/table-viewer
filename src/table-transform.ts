@@ -37,6 +37,8 @@ const SORT_CHUNK_ROWS = 2048;
 const SORT_OPERATIONS_PER_CHECKPOINT = 4096;
 /** A decimal spelled in this many characters or fewer has at most this many digits. */
 const EXACT_IN_DOUBLE_LENGTH = 15;
+/** How many spellings share their exact key between rows. */
+const SHARED_EXACT_KEY_LIMIT = 1024;
 const COLLATOR = new Intl.Collator(undefined, {
     sensitivity: 'variant',
     numeric: true,
@@ -484,6 +486,8 @@ interface NumericColumnKeys {
     readonly rowPositions?: Uint32Array;
     /** Exact keys by slot, each built the first time a tie needs it. */
     exact?: (NumericSortKey | undefined)[];
+    /** The exact keys of the first spellings built, for rows that repeat them. */
+    readonly shared: Map<string, NumericSortKey>;
 }
 
 async function prepare_numeric_column_keys(
@@ -501,6 +505,7 @@ async function prepare_numeric_column_keys(
         rowPositions: compact
             ? allocate_index_buffer(row_count, instrumentation)
             : undefined,
+        shared: new Map(),
     };
     if (instrumentation) {
         instrumentation.numericSortKeySlots =
@@ -617,12 +622,14 @@ function compare_equal_doubles(
     ) return 0;
     const exact = keys.exact ??= new Array<NumericSortKey | undefined>(keys.doubles.length);
     const key_at = (slot: number, raw: string): NumericSortKey => {
-        const known = exact[slot];
+        const known = exact[slot] ??= keys.shared.get(raw);
         if (known !== undefined) return known;
         if (instrumentation) {
             instrumentation.exactSortKeyBuilds = (instrumentation.exactSortKeyBuilds ?? 0) + 1;
         }
-        return exact[slot] = build_numeric_sort_key(raw);
+        const built = exact[slot] = build_numeric_sort_key(raw);
+        if (keys.shared.size < SHARED_EXACT_KEY_LIMIT) keys.shared.set(raw, built);
+        return built;
     };
     return compare_numeric_sort_keys(key_at(a_slot, a_raw), key_at(b_slot, b_raw));
 }

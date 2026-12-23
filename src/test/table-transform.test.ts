@@ -955,6 +955,26 @@ describe('table transforms', () => {
         expect(instrumentation.exactSortKeyBuilds).toBeLessThanOrEqual(8);
     });
 
+    it('shares one exact key between the rows that repeat a spelling', async () => {
+        const instrumentation: TransformSortInstrumentation = {
+            numericSortKeyBuilds: 0,
+            numericSortComparisons: 0,
+        };
+        const spellings = ['1e2', '100', '1E2', '100.0'];
+        const size = 4_000;
+        const source = new Source(Array.from({ length: size }, (_, row) => [cell(spellings[row % 4])]));
+
+        const result = await compute_transform(
+            source, 0, { sort: [{ colIndex: 0, direction: 'asc' }], filters: [] }, undefined, instrumentation,
+        );
+
+        // All one value, so the rows keep their order.
+        expect([...result.indices ?? Array.from({ length: size }, (_, row) => row)])
+            .toEqual(Array.from({ length: size }, (_, row) => row));
+        expect(instrumentation.exactSortKeyBuilds).toBeGreaterThan(0);
+        expect(instrumentation.exactSortKeyBuilds).toBeLessThanOrEqual(spellings.length);
+    });
+
     it('keeps mixed canonical and number-fallback keys transitive near 2^53', async () => {
         const values = [
             cell('9007199254740992'),
