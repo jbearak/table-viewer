@@ -305,10 +305,7 @@ export class RowLoader {
         this.viewport = intervals.map(({ start, end }) => ({ start, end }));
         this.viewport_set = true;
         // The new view may show pages that landed unannounced.
-        if (this.change_deferred) {
-            this.change_deferred = false;
-            this.on_change();
-        }
+        if (this.change_deferred) this.notify();
         if (!this.enabled || this.row_count <= 0) return;
         this.pump_requests();
     }
@@ -505,7 +502,7 @@ export class RowLoader {
             const waiters = this.load_waiters;
             this.load_waiters = [];
             for (const waiter of waiters) waiter.resolve(false);
-            this.on_change();
+            this.notify();
             return true;
         }
         if (!Array.isArray(msg.rows) || !Array.isArray(msg.sourceRows)) return false;
@@ -530,7 +527,7 @@ export class RowLoader {
         // Otherwise take just the wanted cells without disturbing the LRU.
         if (this.anchor_requests.has(msg.requestId) && !this.protected_pages().has(start)) {
             this.capture_anchors(start, page);
-            if (this.anchors.needs(start)) this.on_change();
+            if (this.anchors.needs(start)) this.notify();
             this.pump_requests();
             return true;
         }
@@ -570,12 +567,19 @@ export class RowLoader {
      * announced at once.
      */
     private announce(start: number, completes_load: boolean): void {
-        this.change_deferred = !completes_load
+        const deferred = !completes_load
             && this.load_waiters.length > 0
             && !this.anchors.needs(start)
             && !this.viewport.some((interval) =>
                 start <= interval.end && start + this.page_size > interval.start);
-        if (!this.change_deferred) this.on_change();
+        if (deferred) this.change_deferred = true;
+        else this.notify();
+    }
+
+    /** Call `on_change`, which shows every page landed so far. */
+    private notify(): void {
+        this.change_deferred = false;
+        this.on_change();
     }
 
     /**
@@ -602,7 +606,7 @@ export class RowLoader {
             // Same pages; the cache and copy limits read the new weight.
             this.evict();
         }
-        this.on_change();
+        this.notify();
         this.pump_requests();
         return true;
     }
@@ -805,7 +809,7 @@ export class RowLoader {
         if (this.saved_cells !== undefined) this.unpatch_pages();
         this.saved_cells = patches;
         for (const page of this.pages.values()) this.patch_page(page, patches);
-        this.on_change();
+        this.notify();
     }
 
     /** Whether saved cells are shown. */
@@ -821,7 +825,7 @@ export class RowLoader {
         if (this.saved_cells === undefined) return false;
         this.unpatch_pages();
         this.saved_cells = undefined;
-        this.on_change();
+        this.notify();
         return true;
     }
 

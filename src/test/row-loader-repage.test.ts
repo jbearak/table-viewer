@@ -264,4 +264,18 @@ describe('RowLoader change notifications during a bulk load', () => {
         loader.ensure_rows(200, 241);
         expect(on_change).toHaveBeenCalledTimes(2);
     });
+
+    it('does not announce again pages a later re-render already showed', () => {
+        const { loader, requests, reply, page_size, on_change } = harness();
+        loader.ensure_rows(0, 40);
+        loader.on_row_data(reply(requests.shift()!));
+        void loader.ensure_rows_loaded(200, 599, 'abandon');
+        loader.on_row_data(reply(requests.shift()!));
+        expect(on_change).toHaveBeenCalledTimes(1);
+        // Smaller pages re-render the grid, and so show what had landed.
+        page_size(requests.shift()!, 20);
+        expect(on_change).toHaveBeenCalledTimes(2);
+        loader.ensure_rows(0, 41);
+        expect(on_change).toHaveBeenCalledTimes(2);
+    });
 });

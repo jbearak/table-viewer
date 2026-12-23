@@ -6,6 +6,7 @@ import type {
     RowWindow,
     WorkbookMeta,
 } from '../data-source/interface';
+import { CsvDataSource } from '../data-source/csv-source';
 import { serialize_csv } from '../serialize-csv';
 import { build_csv_source, plan_csv_save, type SavePlanInput } from '../viewer-controller';
 
@@ -391,10 +392,13 @@ describe('plan_csv_save copies windows no edit touches', () => {
     });
 
     it('never hands back the source\'s own bytes', async () => {
-        const bytes = Buffer.from('a,b\n1,2\n', 'utf8');
-        const source = await build_csv_source(bytes, 'small.csv');
-        const written = await plan_csv_save({ ...save_input(source), file_path: 'small.csv' }).produce(new Uint8Array());
-        bytes.fill(0x7a);
-        expect(Buffer.from(written).toString('utf8')).toBe('a,b\n1,2\n');
+        // Without a header the output is that one window.
+        for (const headed of [true, false]) {
+            const bytes = Buffer.from('a,b\n1,2\n', 'utf8');
+            const source = headed ? await build_csv_source(bytes, 'small.csv') : new CsvDataSource(bytes, ',', 10);
+            const written = await plan_csv_save({ ...save_input(source), file_path: 'small.csv' }).produce(new Uint8Array());
+            bytes.fill(0x7a);
+            expect(Buffer.from(written).toString('utf8')).toBe('a,b\n1,2\n');
+        }
     });
 });

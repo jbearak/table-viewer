@@ -221,7 +221,8 @@ function records_by_row(
     row_count: number,
     col_count: number,
 ): { row_start: Int32Array; order: Int32Array | null } {
-    const inside = (at: number) => table.row(at) < row_count && table.col(at) < col_count;
+    // A link to `A0` adds a record at row -1.
+    const inside = (at: number) => table.row(at) >= 0 && table.row(at) < row_count && table.col(at) < col_count;
     const row_start = new Int32Array(row_count + 1);
     let all_inside = true;
     for (let at = 0; at < table.length; at++) {

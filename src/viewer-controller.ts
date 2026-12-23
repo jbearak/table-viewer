@@ -2903,7 +2903,8 @@ function declared_csv_separator(bytes: Uint8Array): string | undefined {
 function concatenate_csv_chunks(chunks: readonly Uint8Array[]): Uint8Array {
     if (chunks.length === 0) return new Uint8Array();
     // A chunk can be a view of the source's own bytes: the output never is.
-    if (chunks.length === 1) return chunks[0].slice();
+    // Not `slice`, which on a Buffer makes another view.
+    if (chunks.length === 1) return new Uint8Array(chunks[0]);
     const concatenated = Buffer.concat(chunks);
     return new Uint8Array(
         concatenated.buffer,
