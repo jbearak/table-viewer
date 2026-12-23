@@ -289,6 +289,7 @@
     "glob": "14.0.9",
     "js-yaml": "4.3.2",
     "minimatch": "11.0.13",
+    "semver@~7.7.3": "7.8.6",
     "serialize-javascript": "7.1.4",
     "tar": "8.1.0"
   },
