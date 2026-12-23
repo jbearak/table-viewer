@@ -25,7 +25,7 @@ export class OoxmlRefusalError extends Error {
     constructor(code: OoxmlRefusalCode, coordinate?: string) {
         super(
             `Cannot edit this worksheet: it uses ${REFUSAL_DESCRIPTIONS[code]}, `
-            + 'which Table Viewer cannot edit safely. Re-saving the file in Excel '
+            + 'which Frames cannot edit safely. Re-saving the file in Excel '
             + 'will normally fix it.',
         );
         this.name = 'OoxmlRefusalError';

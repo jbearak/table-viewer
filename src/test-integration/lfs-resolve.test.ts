@@ -50,7 +50,7 @@ describe('git-lfs resolve visibility through the VS Code filesystem', () => {
         git(
             src,
             '-c', 'user.email=table-viewer-test@example.invalid',
-            '-c', 'user.name=Table Viewer Test',
+            '-c', 'user.name=Frames Test',
             'commit', '-qm', 'fixture',
         );
         git(src, 'push', '-q', 'origin', 'HEAD:refs/heads/main');

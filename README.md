@@ -1,27 +1,29 @@
-# Table Viewer
+# Frames
 
 Review and compare spreadsheets, tables, and datasets, with editing for common formats.
 
-![Table Viewer comparing two recipe tables, with added, deleted, moved, and changed rows](docs/images/app-recipe-diff.png)
+![Frames comparing two recipe tables, with added, deleted, moved, and changed rows](docs/images/app-recipe-diff.png)
 
-Table Viewer supports editing modern Excel (`.xlsx`), `.csv`, and `.tsv` files, plus read-only viewing and diffing of legacy Excel (`.xls`) workbooks, Stata (`.dta`) datasets, and Parquet (`.parquet`) files. It is built for reviewing, exploring, comparing, and annotating tables. Available as a standalone desktop app and a VS Code extension.
+Frames supports editing modern Excel (`.xlsx`), `.csv`, and `.tsv` files, plus read-only viewing and diffing of legacy Excel (`.xls`) workbooks, Stata (`.dta`) datasets, and Parquet (`.parquet`) files. It is built for reviewing, exploring, comparing, and annotating tables. Available as a standalone desktop app and a VS Code extension.
 
-What you do while reviewing a table — sorting, filtering, hiding columns, resizing, highlighting cells — is stored alongside the file rather than inside it, so the file on disk is untouched and your sorts, filters, and highlights are still there the next time you open it, even if the file was regenerated in the meantime. Table Viewer also reloads on its own when the file changes on disk.
+Frames was called Table Viewer before version 1.0. The repository, extension ID, setting names, and download files still use `table-viewer` or `tableViewer`.
 
-<img src="docs/images/app-column-header-menu-hero.png" alt="The Roast column's context menu in Table Viewer, with sorting, filtering, copying, and hiding actions" width="751">
+What you do while reviewing a table — sorting, filtering, hiding columns, resizing, highlighting cells — is stored alongside the file rather than inside it, so the file on disk is untouched and your sorts, filters, and highlights are still there the next time you open it, even if the file was regenerated in the meantime. Frames also reloads on its own when the file changes on disk.
 
-Follow the [setup and 10-minute try-out guide](docs/setup-guide.md) to choose the standalone app or VS Code extension, install it, try two sample workbooks, and see Table Viewer preserve a saved view when a file is replaced.
+<img src="docs/images/app-column-header-menu-hero.png" alt="The Roast column's context menu in Frames, with sorting, filtering, copying, and hiding actions" width="751">
+
+Follow the [setup and 10-minute try-out guide](docs/setup-guide.md) to choose the standalone app or VS Code extension, install it, try two sample workbooks, and see Frames preserve a saved view when a file is replaced.
 
 ## Installation
 
 ### Visual Studio Code extension
 
-Install Table Viewer from the extension registry used by your editor:
+Install Frames from the extension registry used by your editor:
 
-- **Visual Studio Code:** open [Table Viewer in the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=jbearak.table-viewer) and click **Install**.
-- **Editors that use Open VSX:** open [Table Viewer on Open VSX](https://open-vsx.org/extension/jbearak/table-viewer) and click **Install**.
+- **Visual Studio Code:** open [Frames in the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=jbearak.table-viewer) and click **Install**.
+- **Editors that use Open VSX:** open [Frames on Open VSX](https://open-vsx.org/extension/jbearak/table-viewer) and click **Install**.
 
-You can also open your editor's **Extensions** view and search for the exact extension ID `jbearak.table-viewer`. After installation, open an `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, or `.parquet` file; Table Viewer registers itself as an editor for those file types.
+You can also open your editor's **Extensions** view and search for the exact extension ID `jbearak.table-viewer`. After installation, open an `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, or `.parquet` file; Frames registers itself as an editor for those file types.
 
 ### macOS desktop app
 
@@ -35,7 +37,7 @@ Or install it from a disk image:
 
 1. Open the [latest release](https://github.com/jbearak/table-viewer/releases/latest) and expand **Assets**.
 2. Download `table-viewer-<version>-arm64.dmg`. This is the macOS installer; the similarly named `.zip` and `latest-mac.yml` files are used by the automatic updater.
-3. Open the DMG and drag **Table Viewer** into **Applications**, then launch it from Applications or Spotlight.
+3. Open the DMG and drag **Frames** into **Applications**, then launch it from Applications or Spotlight.
 
 ### Windows desktop app
 
@@ -46,31 +48,31 @@ The desktop app requires Windows 10 or 11. Open the [latest release](https://git
 | Most Intel or AMD PCs | `table-viewer-<version>-x64-setup.exe` | `table-viewer-<version>-x64-portable.exe` |
 | Arm-based PCs, such as Snapdragon laptops | `table-viewer-<version>-arm64-setup.exe` | `table-viewer-<version>-arm64-portable.exe` |
 
-Choose the `setup.exe` unless you specifically need the no-install version. The setup wizard creates a Start Menu entry, registers **Open with** handlers, and defaults to a per-user installation that does not require administrator access. The no-install `.exe` creates no Start Menu or uninstaller entry, although it does store your Table Viewer settings and register per-user **Open with** handlers. If you are unsure which architecture you have, open **Settings → System → About** and check **System type**.
+Choose the `setup.exe` unless you specifically need the no-install version. The setup wizard creates a Start Menu entry, registers **Open with** handlers, and defaults to a per-user installation that does not require administrator access. The no-install `.exe` creates no Start Menu or uninstaller entry, although it does store your Frames settings and register per-user **Open with** handlers. If you are unsure which architecture you have, open **Settings → System → About** and check **System type**.
 
-Run the downloaded `.exe`. Windows builds are unsigned, so SmartScreen may show **Windows protected your PC** the first time; click **More info**, confirm that the app is Table Viewer, then click **Run anyway**. The `.blockmap` and `.yml` assets on the release are updater metadata, not installers. The `.sha256` files are optional checksums for verifying downloads.
+Run the downloaded `.exe`. Windows builds are unsigned, so SmartScreen may show **Windows protected your PC** the first time; click **More info**, confirm that the app is Frames, then click **Run anyway**. The `.blockmap` and `.yml` assets on the release are updater metadata, not installers. The `.sha256` files are optional checksums for verifying downloads.
 
 ## Why
 
 When I make tables, I make them in code — R, Stata, Python — and refine them by rerunning the script. The rest of my time with tables is spent reading them: reviewing output that I or colleagues generate programmatically, or sheets someone sent me. Excel and Numbers are built for authoring spreadsheets by hand, and for both of these workflows they add friction at every step.
 
-The original reason I created Table Viewer was to make iteration on a generated workbook less painful. In Excel or Numbers, every rerun means closing the file, reopening it, finding your place again, and redoing highlights, column widths, and the rest. Table Viewer opens fast, reloads the file automatically when it changes, and keeps your scroll position, column widths, hidden columns, sorts, filters, and active sheet across reloads and sessions.
+The original reason I created Frames was to make iteration on a generated workbook less painful. In Excel or Numbers, every rerun means closing the file, reopening it, finding your place again, and redoing highlights, column widths, and the rest. Frames opens fast, reloads the file automatically when it changes, and keeps your scroll position, column widths, hidden columns, sorts, filters, and active sheet across reloads and sessions.
 
 It also removes other friction from reading tables:
 
-- **CSV and TSV files can exceed Excel's 1,048,576-row worksheet limit.** Table Viewer shows up to one million rows by default; when a file has more, you can raise the limit or choose **Load all rows** for that file. It indexes the file once and parses rows for the grid on demand.
-- **Sorting, filtering, and hiding modify the worksheet.** When you're reviewing output, the last thing you want is to change it. In Table Viewer these are view-only transforms: the file on disk is never touched, and there's no extra step to turn a range into a sortable/filterable list — every column already is one.
-- **Exported reports often put titles and notes above the real table.** Right-click the actual header row — even several rows down — and choose **Use row as header**. Table Viewer hides the preamble, promotes that row, remembers the choice, and handles common two-row vertically merged header labels.
-- **You can't easily control how files open.** Typeface, font size, colors — Table Viewer lets you set all of these in Preferences once, and every sheet you ever open respects them, so files are legible the moment they open.
+- **CSV and TSV files can exceed Excel's 1,048,576-row worksheet limit.** Frames shows up to one million rows by default; when a file has more, you can raise the limit or choose **Load all rows** for that file. It indexes the file once and parses rows for the grid on demand.
+- **Sorting, filtering, and hiding modify the worksheet.** When you're reviewing output, the last thing you want is to change it. In Frames these are view-only transforms: the file on disk is never touched, and there's no extra step to turn a range into a sortable/filterable list — every column already is one.
+- **Exported reports often put titles and notes above the real table.** Right-click the actual header row — even several rows down — and choose **Use row as header**. Frames hides the preamble, promotes that row, remembers the choice, and handles common two-row vertically merged header labels.
+- **You can't easily control how files open.** Typeface, font size, colors — Frames lets you set all of these in Preferences once, and every sheet you ever open respects them, so files are legible the moment they open.
 - **Formatting can obscure the value you're auditing.** Switch between the workbook's formatted display and the underlying raw cell values without changing the workbook.
-- **Overflowing cells mean resizing rows and columns**, often in ways that make the table awkward. Table Viewer shows the full displayed value in a tooltip on hover.
+- **Overflowing cells mean resizing rows and columns**, often in ways that make the table awkward. Frames shows the full displayed value in a tooltip on hover.
 - **Highlighting a cell takes a trip through formatting menus.** Here you right-click a cell and pick a color. Highlights are annotations, not formatting: they survive saves, reloads, and file replacement.
-- **Many-sheet workbooks are painful**: when tabs overflow Excel's bottom bar you can't even scroll — you click left/right buttons to expose tabs. Table Viewer's sheet tabs scroll, and can be laid out vertically.
-- **Remote files must be downloaded first.** As a VS Code extension, Table Viewer works the same over SSH as locally, and uses your editor's theme and font.
-- **Diffing a spreadsheet in Git shows you a wall of text.** Click a changed `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, or `.parquet` file in VS Code's Source Control or Timeline view and Table Viewer opens the comparison as a table: added and deleted rows banded, changed cells showing before and after in place. The desktop app also compares any two files.
-- **Comparing a Git LFS file shows you the pointer, not the table.** An LFS-tracked file is stored in Git as a small pointer naming the real object, so the version you want to compare against is often not on your machine at all. Table Viewer recognizes the pointer on either side of a comparison and offers to download the object.
+- **Many-sheet workbooks are painful**: when tabs overflow Excel's bottom bar you can't even scroll — you click left/right buttons to expose tabs. Frames' sheet tabs scroll, and can be laid out vertically.
+- **Remote files must be downloaded first.** As a VS Code extension, Frames works the same over SSH as locally, and uses your editor's theme and font.
+- **Diffing a spreadsheet in Git shows you a wall of text.** Click a changed `.xlsx`, `.xls`, `.csv`, `.tsv`, `.dta`, or `.parquet` file in VS Code's Source Control or Timeline view and Frames opens the comparison as a table: added and deleted rows banded, changed cells showing before and after in place. The desktop app also compares any two files.
+- **Comparing a Git LFS file shows you the pointer, not the table.** An LFS-tracked file is stored in Git as a small pointer naming the real object, so the version you want to compare against is often not on your machine at all. Frames recognizes the pointer on either side of a comparison and offers to download the object.
 
-**Limitations:** Table Viewer is *not* a full spreadsheet editor. You can't create files or sheets. You can insert, delete, and move rows and columns in `.xlsx`, CSV, and TSV worksheets, but an `.xlsx` sheet with an Excel table, a chart, notes, a PivotTable, or an array formula can't be restructured; see [Inserting, deleting, and moving rows and columns](docs/rows-and-columns.md). Formula editing and recalculation intentionally support a documented subset of Excel; see [Excel formula support](docs/excel-formulas.md).
+**Limitations:** Frames is *not* a full spreadsheet editor. You can't create files or sheets. You can insert, delete, and move rows and columns in `.xlsx`, CSV, and TSV worksheets, but an `.xlsx` sheet with an Excel table, a chart, notes, a PivotTable, or an array formula can't be restructured; see [Inserting, deleting, and moving rows and columns](docs/rows-and-columns.md). Formula editing and recalculation intentionally support a documented subset of Excel; see [Excel formula support](docs/excel-formulas.md).
 
 ## Features
 
@@ -199,42 +201,42 @@ It also removes other friction from reading tables:
 - Unsaved changes are cached, so you won't lose your work if you close the tab, window, or app
 - If a cell changes in the file while you have a pending edit for that cell, an informational banner appears and the cell gets a neutral blue highlight. **Review changes** shows the original file value, the current file value, and your pending edit. You can go to the cell, dismiss the notice without changing anything, or discard that pending edit individually
 
-**Before downgrading Table Viewer**, save any edits you want to keep and discard any remaining drafts in the newer version. A pending Excel draft can temporarily prevent an older version from opening the shared settings database, even for other files. If the older version offers to set the database aside, quit and reopen it with the newer version. Setting it aside moves the drafts out of view.
+**Before downgrading Frames**, save any edits you want to keep and discard any remaining drafts in the newer version. A pending Excel draft can temporarily prevent an older version from opening the shared settings database, even for other files. If the older version offers to set the database aside, quit and reopen it with the newer version. Setting it aside moves the drafts out of view.
 
 **Diffing**
 
 In the desktop app, choose **File → Compare Files…** and select an original (before) file and a modified (after) file. The comparison is read-only and neither file is changed.
 
-In VS Code, click a changed Excel, Stata, Parquet, CSV, or TSV file in the Source Control or Timeline view and Table Viewer opens the comparison.
+In VS Code, click a changed Excel, Stata, Parquet, CSV, or TSV file in the Source Control or Timeline view and Frames opens the comparison.
 
 Added rows are banded in green, deleted rows in red, and moved rows in purple. Within a changed row, each changed cell shows its original value in red and the new value in green. The green and red follow your theme's Git decoration colors, so they match the added and deleted files in the Source Control view.
 
 ## Usage
 
-**Excel files** open automatically in Table Viewer when you open an `.xlsx` or `.xls` file. Modern `.xlsx` workbooks are editable; legacy `.xls` workbooks are read-only. When the first row strongly resembles column names, it is promoted automatically. Use the per-sheet **Header Row** toolbar toggle to override the detected choice; enabling it promotes the first non-hidden row.
+**Excel files** open automatically in Frames when you open an `.xlsx` or `.xls` file. Modern `.xlsx` workbooks are editable; legacy `.xls` workbooks are read-only. When the first row strongly resembles column names, it is promoted automatically. Use the per-sheet **Header Row** toolbar toggle to override the detected choice; enabling it promotes the first non-hidden row.
 
-To choose a different header row, right-click its row number and select **Use row as header**. Table Viewer hides the rows above it, preserves any hidden rows below it, and promotes the chosen row to column names in one step. The action is available only when no sort or enabled filter is changing the displayed row order. In a workbook with more than one worksheet, with a cell or row selected, the **Header Row** button's menu offers the same as **Use row N as header**, and **Use row N as header on all sheets** makes row N of the file the header row on every worksheet that has one (also while a sort or filter orders the rows), showing again any rows that were hidden only because they sat above a header row further down. Header choices and hidden rows are remembered for that file and worksheet.
+To choose a different header row, right-click its row number and select **Use row as header**. Frames hides the rows above it, preserves any hidden rows below it, and promotes the chosen row to column names in one step. The action is available only when no sort or enabled filter is changing the displayed row order. In a workbook with more than one worksheet, with a cell or row selected, the **Header Row** button's menu offers the same as **Use row N as header**, and **Use row N as header on all sheets** makes row N of the file the header row on every worksheet that has one (also while a sort or filter orders the rows), showing again any rows that were hidden only because they sat above a header row further down. Header choices and hidden rows are remembered for that file and worksheet.
 
-You can change the header row while you have unsaved changes. Your edits stay in their cells, deleted rows stay deleted, and appended rows stay at the end. Table Viewer won't change it while the row that would become the header, or the row that is the header now, has unsaved edits, while new columns are unsaved, or while inserted or moved rows would end up under hidden rows. In those cases it says so, and nothing changes until you save.
+You can change the header row while you have unsaved changes. Your edits stay in their cells, deleted rows stay deleted, and appended rows stay at the end. Frames won't change it while the row that would become the header, or the row that is the header now, has unsaved edits, while new columns are unsaved, or while inserted or moved rows would end up under hidden rows. In those cases it says so, and nothing changes until you save.
 
-**CSV/TSV files** open automatically in Table Viewer as an editable table. An **"Open in Text Editor"** button in the title bar takes you to VS Code's built-in text editor. When a CSV/TSV file is open there, two Table Viewer buttons appear in the editor title bar:
+**CSV/TSV files** open automatically in Frames as an editable table. An **"Open in Text Editor"** button in the title bar takes you to VS Code's built-in text editor. When a CSV/TSV file is open there, two Frames buttons appear in the editor title bar:
 
 - The **preview icon** opens a read-only synced side-by-side preview (alt-click opens it in the same tab)
 - The **table icon** opens the file again as an editable table view
 
 **Stata files** open automatically as single read-only tables. Hovering over a column header shows the variable's label, storage type, display format, and value label set.
 
-**Parquet files** open automatically as single read-only tables, with dates, times, time zones, and 64-bit integers shown as they are stored. Columns Table Viewer cannot show, such as lists and structs, are left out with a warning naming them. See [Parquet files](docs/parquet-files.md).
+**Parquet files** open automatically as single read-only tables, with dates, times, time zones, and 64-bit integers shown as they are stored. Columns Frames cannot show, such as lists and structs, are left out with a warning naming them. See [Parquet files](docs/parquet-files.md).
 
 ## Default editor behavior
 
-Table Viewer registers as the default editor for Excel (`.xlsx`, `.xls`), Stata (`.dta`), Parquet (`.parquet`), CSV, and TSV files. `.xlsx`, CSV, and TSV files are editable; legacy `.xls` workbooks, `.dta` datasets, and `.parquet` files are read-only. If another viewer is registered for one of these formats, VS Code may ask which editor you'd like to use.
+Frames registers as the default editor for Excel (`.xlsx`, `.xls`), Stata (`.dta`), Parquet (`.parquet`), CSV, and TSV files. `.xlsx`, CSV, and TSV files are editable; legacy `.xls` workbooks, `.dta` datasets, and `.parquet` files are read-only. If another viewer is registered for one of these formats, VS Code may ask which editor you'd like to use.
 
 To open a CSV/TSV file as plain text, use **Open in Text Editor** in the table editor's title bar, or right-click its tab and choose **Reopen Editor With… → Text Editor**. To change the default for a file type, choose **Configure Default Editor** from the same editor picker.
 
 ## Settings
 
-Table Viewer uses VS Code's editor font (`editor.fontFamily` and `editor.fontSize`) by default. Set `tableViewer.fontFamily` to a CSS font-family value such as `Hack, monospace`, or `tableViewer.fontSize` to a pixel size, if you want tables to differ from the editor.
+Frames uses VS Code's editor font (`editor.fontFamily` and `editor.fontSize`) by default. Set `tableViewer.fontFamily` to a CSS font-family value such as `Hack, monospace`, or `tableViewer.fontSize` to a pixel size, if you want tables to differ from the editor.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
@@ -244,11 +246,11 @@ Table Viewer uses VS Code's editor font (`editor.fontFamily` and `editor.fontSiz
 | `tableViewer.diffOnByDefault` | `false` | Turn the **Diff** toggle on when you start editing, so each edited cell shows the file value it would replace beside the pending edit. If that cell changes in the file, Diff updates to the current file value. The setting can be overridden per viewer from the toolbar. |
 | `tableViewer.maxStoredFiles` | `10000` | Maximum number of files whose layout state is remembered. Least recently used entries are evicted first. |
 | `tableViewer.csvMaxRows` | `1000000` | Rows to display by default for CSV/TSV files. A banner on larger files lets you change the limit or load all rows for that view. |
-| `tableViewer.maxFileSizeMiB` | `256` | File-size threshold in MiB. Above it, Table Viewer asks before opening the file and offers **Open Anyway**. For xls files, it applies to the file size or estimated memory. |
+| `tableViewer.maxFileSizeMiB` | `256` | File-size threshold in MiB. Above it, Frames asks before opening the file and offers **Open Anyway**. For xls files, it applies to the file size or estimated memory. |
 
 ## Standalone desktop app
 
-Table Viewer also runs as a standalone Electron desktop app that reuses the same viewer, grid, and persistence code — no VS Code required. See [desktop/README.md](desktop/README.md) for build, run, packaging, and testing instructions.
+Frames also runs as a standalone Electron desktop app that reuses the same viewer, grid, and persistence code — no VS Code required. See [desktop/README.md](desktop/README.md) for build, run, packaging, and testing instructions.
 
 See [Installation](#installation) above for the exact macOS and Windows downloads. The [desktop setup guide](docs/setup-guide-desktop-app.md) has a longer walkthrough, update behavior, checksum verification, and troubleshooting. Release maintainers can find the Homebrew tap and release plumbing in the [Homebrew tap guide](docs/homebrew-tap.md).
 

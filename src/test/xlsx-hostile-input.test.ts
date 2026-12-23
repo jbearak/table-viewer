@@ -1408,7 +1408,7 @@ describe('Header Row renames beside an Excel table', () => {
             edits: [{ row: 3, col: 0, value: 'note' }],
         }], { structuredColumnRenames: [{ sheetIndex: 0, oldName: old_name, newName: 'Renamed' }] });
         expect(() => rename_only('Amount')).toThrow(
-            /worksheet "Rates" contains an Excel table Table Viewer cannot read, so it cannot tell which formulas belong to the table/,
+            /worksheet "Rates" contains an Excel table Frames cannot read, so it cannot tell which formulas belong to the table/,
         );
         // No formula names Team, so the unreadable table does not matter.
         expect(() => rename_only('Team')).not.toThrow();

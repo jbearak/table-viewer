@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare a checked-out jbearak/homebrew-table-viewer repository for the
-# current Table Viewer release. The placeholder repository is seeded from the
+# current Frames release. The placeholder repository is seeded from the
 # tracked scaffold; an initialized tap is updated through its own guarded
 # cask updater.
 set -euo pipefail
@@ -22,8 +22,6 @@ VERSION="${VERSION#v}"
   || { echo "ERROR: dmg filename does not match version $VERSION: $(basename "$DMG")" >&2; exit 1; }
 git -C "$TAP_DIR" rev-parse --is-inside-work-tree >/dev/null
 
-# Update mode intentionally changes only release metadata. Keep descriptive
-# cask fields in the checked-out tap synchronized with .github/homebrew-tap.
 MODE=update
 if [[ ! -f "$TAP_DIR/Casks/table-viewer.rb" ]]; then
   # The known pre-seed repository contains only its placeholder README. Refuse
@@ -38,6 +36,21 @@ if [[ ! -f "$TAP_DIR/Casks/table-viewer.rb" ]]; then
 
   cp -R "$TEMPLATE/." "$TAP_DIR/"
   MODE=seed
+else
+  # Bring the rest of the tap up to date with the scaffold in the same change as
+  # the version: a release that renames the app needs the cask's `app` stanza and
+  # the tap's install test to change with it. Put the released version and
+  # checksum back so the updater below still refuses to downgrade.
+  CASK="$TAP_DIR/Casks/table-viewer.rb"
+  CURRENT_VERSION="$(sed -nE 's/^  version "([^"]+)"$/\1/p' "$CASK")"
+  CURRENT_SHA256="$(sed -nE 's/^  sha256 "([0-9a-f]{64})"$/\1/p' "$CASK")"
+  [[ -n "$CURRENT_VERSION" && -n "$CURRENT_SHA256" ]] \
+    || { echo "ERROR: could not read the current cask version and checksum" >&2; exit 1; }
+  cp -R "$TEMPLATE/." "$TAP_DIR/"
+  CURRENT_VERSION="$CURRENT_VERSION" CURRENT_SHA256="$CURRENT_SHA256" perl -pi -e '
+    s/^  version "[^"]+"$/  version "$ENV{CURRENT_VERSION}"/;
+    s/^  sha256 "[0-9a-f]{64}"$/  sha256 "$ENV{CURRENT_SHA256}"/;
+  ' "$CASK"
 fi
 
 [[ -x "$TAP_DIR/bin/update-cask.sh" ]] \
@@ -47,4 +60,4 @@ fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   echo "mode=$MODE" >> "$GITHUB_OUTPUT"
 fi
-echo "Prepared Homebrew tap in $MODE mode for Table Viewer $VERSION."
+echo "Prepared Homebrew tap in $MODE mode for Frames $VERSION."

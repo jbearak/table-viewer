@@ -71,7 +71,7 @@ function render(state: AppUpdateWindowState): void {
 
     if (state.kind === 'available') {
         icon.textContent = '↓';
-        set_text(heading, `Table Viewer ${state.version} is available`);
+        set_text(heading, `Frames ${state.version} is available`);
         detail.textContent = state.installUpdates
             ? 'Download the update now and keep working while it finishes.'
             : 'Download the latest release from GitHub, then replace this app manually.';
@@ -84,7 +84,7 @@ function render(state: AppUpdateWindowState): void {
         icon.textContent = '↓';
         // The heading is the major-state live region. Do not replace its text
         // node for each progress event or screen readers may re-announce it.
-        set_text(heading, `Downloading Table Viewer ${state.version}`);
+        set_text(heading, `Downloading Frames ${state.version}`);
         detail.textContent = 'You can keep working. We’ll ask before restarting the app.';
         const current = state.progress;
         if (!current || current.total <= 0) {
@@ -101,7 +101,7 @@ function render(state: AppUpdateWindowState): void {
     }
     icon.textContent = '✓';
     set_text(heading, 'Update ready to install');
-    detail.textContent = `Restart Table Viewer to finish installing version ${state.version}.`;
+    detail.textContent = `Restart Frames to finish installing version ${state.version}.`;
     secondary.textContent = 'Later';
     primary.textContent = 'Restart and install';
 }

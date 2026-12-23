@@ -252,7 +252,7 @@ function invalid_reference(xml: Uint8Array, value: AttributeValueSpan, start: nu
  *
  * SpreadsheetML coordinates are canonical uppercase letters followed by a
  * one-based row with no leading zeroes. The format itself ends at XFD1048576;
- * these are format limits, distinct from Table Viewer's smaller product caps.
+ * these are format limits, distinct from Frames' smaller product caps.
  */
 function resolve_cell_reference_bytes(
     xml: Uint8Array,
@@ -734,7 +734,7 @@ export const WORKSHEET_CHILD_LIMITS: ReadonlyMap<string, number> = new Map([
 /** The message for a section holding more than its limit of `name` children. */
 export function too_many_children_message(name: string, limit: number): string {
     return `This worksheet has more than ${limit.toLocaleString('en-US')} <${name}> elements, `
-        + 'more than Table Viewer can handle safely.';
+        + 'more than Frames can handle safely.';
 }
 
 /**

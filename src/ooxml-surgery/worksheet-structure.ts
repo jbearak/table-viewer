@@ -245,13 +245,13 @@ export class WorksheetStructureRefusalError extends Error {
 function refuse(code: WorksheetStructureRefusalCode, detail?: string): never {
     const messages: Record<WorksheetStructureRefusalCode, string> = {
         'unsupported-worksheet-content':
-            `Can't restructure this sheet: it contains ${detail}, which Table Viewer can't shift yet.`,
+            `Can't restructure this sheet: it contains ${detail}, which Frames can't shift yet.`,
         'missing-row-reference':
             "Can't restructure this sheet: a row's position is implied rather than written.",
         'invalid-row-reference':
             `Can't restructure this sheet: a row has an invalid number (${detail}).`,
         'invalid-structure-reference':
-            `Can't restructure this sheet: ${detail} has a cell reference Table Viewer can't read.`,
+            `Can't restructure this sheet: ${detail} has a cell reference Frames can't read.`,
         'grouped-formula':
             `Can't restructure this sheet: cell ${detail} has an array formula or a data table.`,
         'non-rectangular-merge':
@@ -950,7 +950,7 @@ function assert_trivia(xml: Uint8Array, from: number, to: number, owner: string)
         }
         break;
     }
-    if (at < to) refuse('unsupported-worksheet-content', `content Table Viewer can't read inside <${owner}>`);
+    if (at < to) refuse('unsupported-worksheet-content', `content Frames can't read inside <${owner}>`);
 }
 
 // ---------------------------------------------------------------------------

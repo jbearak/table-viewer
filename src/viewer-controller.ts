@@ -475,7 +475,7 @@ export function has_parked_pending_drafts(
 const UNRESOLVED_STRUCTURAL_SAVE_EDIT_MESSAGE =
     "Choose whether your last save finished before editing this file.";
 const FOREIGN_STRUCTURAL_SAVE_EDIT_MESSAGE =
-    'Another Table Viewer window is saving this file. Try again when it finishes.';
+    'Another Frames window is saving this file. Try again when it finishes.';
 
 /**
  * What a profile needs to turn one worksheet's edits into bytes.
@@ -935,7 +935,7 @@ function display_intervals_contain(
     return false;
 }
 const COMPARE_DIFF_INCOMPLETE_WARNING =
-    'Table Viewer could not compare some visible cells. Unhighlighted cells may still differ.';
+    'Frames could not compare some visible cells. Unhighlighted cells may still differ.';
 const MAX_SAVED_APPEND_AUTHORITIES = 100_000;
 const MAX_SAVED_APPEND_AUTHORITY_BYTES = 256 * 1024 * 1024;
 const MAX_ACTIONABLE_STRUCTURAL_CONFLICT_ROW_IDS = 16;
@@ -2426,7 +2426,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                         worksheet.structural,
                         older ? 'savedRowUnverifiable' : 'savedSuffixChanged',
                         older
-                            ? 'A saved appended row was saved by an older version of Table Viewer, '
+                            ? 'A saved appended row was saved by an older version of Frames, '
                                 + "and what it recorded can't show that the row is safe to remove."
                             : 'A saved appended row changed after it was saved.',
                         {
@@ -2941,7 +2941,7 @@ export function plan_csv_save(
     if (src instanceof CsvDataSource && !isUtf8(src.file_bytes())) {
         throw new Error(
             'Cannot save this file: it is not UTF-8 text, and saving would replace '
-            + 'every character Table Viewer could not read. The file was left unchanged.',
+            + 'every character Frames could not read. The file was left unchanged.',
         );
     }
     // UTF-16 text without a byte-order mark passes that check when it is
@@ -2952,7 +2952,7 @@ export function plan_csv_save(
     if (src instanceof CsvDataSource && src.file_bytes().indexOf(0) !== -1) {
         throw new Error(
             'Cannot save this file: it contains NUL bytes, as UTF-16 text does, and '
-            + 'Table Viewer saves only UTF-8. The file was left unchanged.',
+            + 'Frames saves only UTF-8. The file was left unchanged.',
         );
     }
     // ISO-2022-JP and its kin are seven-bit, so they pass both checks above,
@@ -2963,7 +2963,7 @@ export function plan_csv_save(
     if (src instanceof CsvDataSource && src.file_bytes().indexOf(0x1b) !== -1) {
         throw new Error(
             'Cannot save this file: it contains ESC bytes, as ISO-2022-JP text does, and '
-            + 'Table Viewer saves only UTF-8. The file was left unchanged.',
+            + 'Frames saves only UTF-8. The file was left unchanged.',
         );
     }
     // A closing quote followed by more text (`"Hello" she said`) is read as
@@ -2977,14 +2977,14 @@ export function plan_csv_save(
         );
     }
     // Excel's `sep=;` first line names the separator. Saving re-quotes every
-    // record for the delimiter Table Viewer chose, which wraps a quoted
+    // record for the delimiter Frames chose, which wraps a quoted
     // `"a; b"` into its neighbours' field and merges columns for Excel.
     if (src instanceof CsvDataSource) {
         const declared = declared_csv_separator(src.file_bytes());
         if (declared !== undefined && declared !== get_delimiter(input.file_path)) {
             throw new Error(
                 `Cannot save this file: its first line says it is separated by "${declared}", `
-                + 'and Table Viewer would rewrite it with a different separator. The file was left unchanged.',
+                + 'and Frames would rewrite it with a different separator. The file was left unchanged.',
             );
         }
     }
@@ -5671,7 +5671,7 @@ export function attach_viewer(
             void post_to_receiver({ type: 'selectSheet', sheetIndex: sheet_index })
                 .then((posted) => {
                     if (posted) request.resolve(true);
-                    else request.reject(new Error('The Table Viewer renderer is unavailable.'));
+                    else request.reject(new Error('The Frames renderer is unavailable.'));
                 });
         }
     }
@@ -6818,7 +6818,7 @@ export function attach_viewer(
         const sheets = source?.meta().sheets ?? [];
         return intent === undefined ? null : {
             saveId: intent.saveId,
-            message: `Table Viewer can't tell whether your last save of ${display_file_name()} finished, `
+            message: `Frames can't tell whether your last save of ${display_file_name()} finished, `
                 + 'because the file has changed since.',
             suggestion: structural_receipt_shape_matches(
                 intent.receipt,
@@ -10102,8 +10102,8 @@ export function attach_viewer(
                 // Nothing will be adopted, so a header result waiting on this
                 // reload is settled now, as a failed reload settles it.
                 settle_header_on_failure(error.estimatedOpenBytes === undefined
-                    ? 'The file is larger than the file size limit, so Table Viewer did not reload it.'
-                    : 'Opening the file may take more memory than the file size limit, so Table Viewer did not reload it.');
+                    ? 'The file is larger than the file size limit, so Frames did not reload it.'
+                    : 'Opening the file may take more memory than the file size limit, so Frames did not reload it.');
             }
             return { type: 'stopped' };
         }
@@ -11259,14 +11259,14 @@ export function attach_viewer(
         }
         log_sanitized_failure('Failed to reload table viewer data', error);
         const message = is_file_not_found_error(error)
-            ? 'The file was deleted or moved, so Table Viewer could not reload it.'
+            ? 'The file was deleted or moved, so Frames could not reload it.'
             : `Failed to reload: ${error instanceof Error ? error.message : String(error)}`;
         if (load_is_current(request.seq, request.refreshEvent)) {
             settle_header_on_failure(message);
         }
         if (post_save) {
             host.ui.show_warning(
-                `The file was saved, but Table Viewer could not refresh the table view. ${message}`);
+                `The file was saved, but Frames could not refresh the table view. ${message}`);
         } else {
             void host.ui.show_error(message);
         }
@@ -15163,7 +15163,7 @@ export function attach_viewer(
             if (disposed) return;
             log_sanitized_failure('Post-save refresh request failed (file was written)', error);
             show_owner_warning(
-                'The file was saved, but Table Viewer could not refresh the table view.',
+                'The file was saved, but Frames could not refresh the table view.',
             );
         });
 
@@ -15175,7 +15175,7 @@ export function attach_viewer(
             if (disposed) return;
             log_sanitized_failure('CSV save succeeded but pending-edit cleanup failed', error);
             show_owner_warning(
-                'The file was saved, but Table Viewer could not clear its saved edit state. Editing remains disabled for this file.',
+                'The file was saved, but Frames could not clear its saved edit state. Editing remains disabled for this file.',
             );
         });
     }
@@ -15329,12 +15329,12 @@ export function attach_viewer(
     function direct_save_reason(error: unknown): string | undefined {
         if (error instanceof VersionDirectoryFullError) return 'The recovery draft is too large.';
         return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-database-writer'
-            ? 'An older version of Table Viewer has another file open.' : undefined;
+            ? 'An older version of Frames, then called Table Viewer, has another file open.' : undefined;
     }
 
     function legacy_cell_writer(error: unknown): string | undefined {
         return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-cell-writer'
-            ? 'This workbook is open in an older version of Table Viewer. Finish saving and close it there, then save here.'
+            ? 'This workbook is open in an older version of Frames, then called Table Viewer. Finish saving and close it there, then save here.'
             : undefined;
     }
 
@@ -15636,7 +15636,7 @@ export function attach_viewer(
                             );
                         }
                         console.error(
-                            'Table viewer state kept changing during ready; using retained state',
+                            'Frames state kept changing during ready; using retained state',
                         );
                     }
                 } finally {
@@ -16511,7 +16511,7 @@ export function attach_viewer(
                         'Editing is temporarily unavailable while saved edit state is being cleared.');
                 } else if (denied_by_owner) {
                     show_owner_warning(
-                        'This file is already being edited in another Table Viewer tab.');
+                        'This file is already being edited in another Frames tab.');
                 } else if (denied_by_transform) {
                     show_owner_warning(
                         'Wait for sorting and filtering to finish before editing.');
@@ -16645,7 +16645,7 @@ export function attach_viewer(
                             requestId: msg.requestId,
                             sourceGeneration: msg.sourceGeneration,
                             granted: false,
-                            reason: 'Table Viewer could not prepare the appended rows.',
+                            reason: 'Frames could not prepare the appended rows.',
                         }, receiver_epoch);
                     }
                 });
@@ -16681,7 +16681,7 @@ export function attach_viewer(
                             requestId: msg.requestId,
                             sourceGeneration: msg.sourceGeneration,
                             granted: false,
-                            reason: 'Table Viewer could not prepare the inserted rows.',
+                            reason: 'Frames could not prepare the inserted rows.',
                         }, receiver_epoch);
                     }
                 });
@@ -16735,7 +16735,7 @@ export function attach_viewer(
                             requestId: msg.requestId,
                             sourceGeneration: msg.sourceGeneration,
                             granted: false,
-                            reason: 'Table Viewer could not restore the saved rows.',
+                            reason: 'Frames could not restore the saved rows.',
                         }, receiver_epoch);
                     }
                 });
@@ -17307,7 +17307,7 @@ export function attach_viewer(
                         acknowledge(false);
                         log_sanitized_failure('Failed to clear discarded CSV edits', error);
                         show_owner_warning(
-                            'Table Viewer could not clear the discarded edit state. Editing remains disabled for this file.');
+                            'Frames could not clear the discarded edit state. Editing remains disabled for this file.');
                     }
                 }
                 return;
@@ -17327,7 +17327,7 @@ export function attach_viewer(
                 const url = parse_http_external_url(msg.url);
                 if (url === null) {
                     host.ui.show_warning(
-                        'Table Viewer blocked a link that is not a valid http(s) URL.');
+                        'Frames blocked a link that is not a valid http(s) URL.');
                     return;
                 }
                 host.ui.open_external(url);

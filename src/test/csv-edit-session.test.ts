@@ -5642,7 +5642,7 @@ describe('CSV edit sessions', () => {
         expect(cleanup_commits).toBe(17);
         expect(versioned.get_state(file_path).transforms).toEqual([invalid]);
         expect(error).toHaveBeenCalledWith(
-            'Table viewer state kept changing during ready; using retained state',
+            'Frames state kept changing during ready; using retained state',
         );
     });
 
@@ -10133,7 +10133,7 @@ describe('CSV edit sessions', () => {
             { type: 'editSessionResult', sheetIndex: 0, granted: false },
         ]);
         expect(warning_spy).not.toHaveBeenCalledWith(
-            'This file is already being edited in another Table Viewer tab.'
+            'This file is already being edited in another Frames tab.'
         );
     });
 });

@@ -171,7 +171,7 @@ export function mount_state_inspector(
     const explanation = element(
         'p',
         'explanation',
-        'Table Viewer remembers how you were viewing each file: sorts, filters, '
+        'Frames remembers how you were viewing each file: sorts, filters, '
         + 'column widths, scroll positions, and any unsaved edits. This window '
         + 'shows that record and lets you prune it. Clearing an entry never '
         + 'deletes, moves, or changes the file on disk.',
@@ -389,7 +389,7 @@ export function mount_state_inspector(
                 state.inventory === undefined
                     ? 'Loading…'
                     : state.inventory.totalEntryCount === 0
-                        ? 'Table Viewer has not stored state for any files yet.'
+                        ? 'Frames has not stored state for any files yet.'
                         : 'No entries match this filter.',
             ));
             return;
@@ -475,8 +475,8 @@ export function mount_state_inspector(
             // Named on the row, so the bulk action acts on something the user
             // can already see rather than on an invisible criterion. "Not on
             // disk" rather than "missing" because that is exactly what was
-            // checked — a stat that found nothing — and it does not imply Table
-            // Viewer lost anything or that the file was deleted rather than
+            // checked — a stat that found nothing — and it does not imply
+            // Frames lost anything or that the file was deleted rather than
             // moved or on an unmounted volume.
             if (entry.isMissing) status.append(element('span', 'badge absent', 'Not on disk'));
 

@@ -271,7 +271,7 @@ describe('stored kinds on dirty entries', () => {
     });
 
     it('gives a reason for a conflict whose file side shows nothing that changed', () => {
-        const reason = 'Table Viewer can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.';
+        const reason = 'Frames can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.';
         expect(unconfirmed_stored_kind_detail({ base: '42', baseKind: 'n' }, { value: '42', kind: 'n' })).toBe(reason);
         expect(unconfirmed_stored_kind_detail({ base: '42' }, { value: '42', kind: 't' })).toBe(reason);
         // Something it can name, or no kind read: not this line.

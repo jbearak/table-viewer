@@ -102,7 +102,7 @@ An insert, delete, or move needs no notice: the tints show it. A notice appears 
   Restore the column, or undo, to keep them working.
   ```
 
-  Table Viewer calculates only arithmetic, `SUM`, and `AVERAGE`. A formula that uses a broken result through another function, such as `ROUND`, is counted separately: it might show an error and might not. A formula that reads every cell inside a function that catches errors isn't counted. Those functions are `IFERROR`, in its first argument only, `ERROR.TYPE`, and the IS functions that return TRUE or FALSE: `ISBLANK`, `ISERR`, `ISERROR`, `ISLOGICAL`, `ISNA`, `ISNONTEXT`, `ISNUMBER`, `ISREF`, and `ISTEXT`. `IFNA` isn't one of them, since it catches only `#N/A`. If `D6` is a broken total, `=IFNA(D6,0)` and `=IFERROR(B2,0)+D6` are counted as formulas that might show an error.
+  Frames calculates only arithmetic, `SUM`, and `AVERAGE`. A formula that uses a broken result through another function, such as `ROUND`, is counted separately: it might show an error and might not. A formula that reads every cell inside a function that catches errors isn't counted. Those functions are `IFERROR`, in its first argument only, `ERROR.TYPE`, and the IS functions that return TRUE or FALSE: `ISBLANK`, `ISERR`, `ISERROR`, `ISLOGICAL`, `ISNA`, `ISNONTEXT`, `ISNUMBER`, `ISREF`, and `ISTEXT`. `IFNA` isn't one of them, since it catches only `#N/A`. If `D6` is a broken total, `=IFNA(D6,0)` and `=IFERROR(B2,0)+D6` are counted as formulas that might show an error.
 
   A formula that uses the deleted row or column inside such a function, like `=IFERROR(C2*2,0)` after you delete column C, won't show `#REF!`. Excel shows its fallback value instead. Save still writes `#REF!` into it, so the notice lists it and counts it on its own:
 
@@ -114,7 +114,7 @@ An insert, delete, or move needs no notice: the tints show it. A notice appears 
 
   That holds only when every `#REF!` Save writes into the formula sits inside such a function. `=IFERROR(A2,0)+C2` will show `#REF!`, and the notice counts it with the others.
 
-- A move or delete changed a formula's range in a way Excel might not. Table Viewer adjusts a range from the final arrangement of rows and columns, while Excel adjusts it one change at a time, so moving the first or last row of a range, or inserting next to a deleted one, can give a different range:
+- A move or delete changed a formula's range in a way Excel might not. Frames adjusts a range from the final arrangement of rows and columns, while Excel adjusts it one change at a time, so moving the first or last row of a range, or inserting next to a deleted one, can give a different range:
 
   ```text
   Moving rows changed the range in 1 formula.
@@ -134,20 +134,20 @@ Unsaved changes survive closing the tab, the window, or the app. When you open t
 
 ### CSV and TSV files
 
-A saved CSV or TSV file keeps the file's delimiter and line endings. If you only inserted, deleted, or moved rows, the header line is copied as it was. Once you change the columns, Table Viewer rewrites the header from the file's own header fields, so quoting survives, and pads short rows to the new width.
+A saved CSV or TSV file keeps the file's delimiter and line endings. If you only inserted, deleted, or moved rows, the header line is copied as it was. Once you change the columns, Frames rewrites the header from the file's own header fields, so quoting survives, and pads short rows to the new width.
 
 ## Changes to the file on disk
 
-If another program changes the file while you have unsaved row or column changes, Table Viewer checks whether it can still place them.
+If another program changes the file while you have unsaved row or column changes, Frames checks whether it can still place them.
 
 - A CSV or TSV file that only gained rows at the end keeps your changes. The new rows join after the file's last row, before any rows you appended.
 - Any other change to a CSV or TSV file, and any change to the parts of an `.xlsx` workbook that describe the sheet, stops the save. Excel rewrites those parts on nearly every save, so an Excel save always lands here.
 
-Table Viewer then shows a notice, and Save is refused until you choose:
+Frames then shows a notice, and Save is refused until you choose:
 
 ```text
 Sales changed on disk after you inserted, deleted, or moved rows or columns.
-Table Viewer can't tell where those changes belong in the new version.
+Frames can't tell where those changes belong in the new version.
 ```
 
 The notice offers three actions.
@@ -166,15 +166,15 @@ Discard row and column changes on Sales: 1 formula will show #REF! and 1 will sh
 
 ## `.xlsx` workbooks
 
-While row or column changes are unsaved, Table Viewer recalculates the formulas it can. A cell whose result changes shows the old value struck through beside the new one, such as `24 → 34` for a total that gained a row. Formulas whose results stay the same look as they did. A formula that referred to a row or column you deleted shows `?? (invalid reference)`, and Save writes `#REF!` in its place, as Excel does. A formula that uses such a result, like a total over those cells, shows `?? (invalid reference)` too. A notice under the grid counts all of these before you save, including ones on other sheets. Restore the row or column, or undo, to get the formula back.
+While row or column changes are unsaved, Frames recalculates the formulas it can. A cell whose result changes shows the old value struck through beside the new one, such as `24 → 34` for a total that gained a row. Formulas whose results stay the same look as they did. A formula that referred to a row or column you deleted shows `?? (invalid reference)`, and Save writes `#REF!` in its place, as Excel does. A formula that uses such a result, like a total over those cells, shows `?? (invalid reference)` too. A notice under the grid counts all of these before you save, including ones on other sheets. Restore the row or column, or undo, to get the formula back.
 
 A range's first and last rows move with their rows, and so do its first and last columns. If `B7` is `=SUM(B2:B5)` and you move row 5 above row 3, the range ends where row 5 now is: `=SUM(B2:B3)`, and the rows that were rows 3 and 4 drop out of the total. The same happens to formulas on other sheets that refer to the range. Excel moves the end of a range the same way when you cut that cell; LibreOffice keeps the range as it was. Because spreadsheet programs disagree here, a notice under the grid lists every formula whose range has a first or last row or column that a move carried, as Save will write it and as it was, with **Go to cell** (see [Before you save](#before-you-save)). Check those before you save.
 
-Table Viewer moves the parts of a worksheet it understands along with the rows and columns: cell formulas on every sheet, defined names, merged cells, conditional formatting, data validation, hyperlinks, the AutoFilter range, column widths, page breaks, and the frozen-pane position. A new row copies the formatting of the row above it, or of the row below it when it is first under the header. A new column copies the formatting of the column to its left, or to its right when it is first. New rows and columns don't copy values, formulas, links, or validation.
+Frames moves the parts of a worksheet it understands along with the rows and columns: cell formulas on every sheet, defined names, merged cells, conditional formatting, data validation, hyperlinks, the AutoFilter range, column widths, page breaks, and the frozen-pane position. A new row copies the formatting of the row above it, or of the row below it when it is first under the header. A new column copies the formatting of the column to its left, or to its right when it is first. New rows and columns don't copy values, formulas, links, or validation.
 
-### Sheets Table Viewer can't restructure
+### Sheets Frames can't restructure
 
-A sheet that contains something Table Viewer can't shift keeps its row or column items in the menus, disabled, with the reason as the tooltip. Insert, Delete, and Restore say:
+A sheet that contains something Frames can't shift keeps its row or column items in the menus, disabled, with the reason as the tooltip. Insert, Delete, and Restore say:
 
 ```text
 Can't insert or delete rows on this sheet: it contains an Excel table.
@@ -195,7 +195,7 @@ These are the reasons you are most likely to see:
 - conditional formatting, data validation, or sparklines stored as Excel extensions
 - custom views, protected ranges, scenarios, or a data consolidation
 - an array formula or a data table, including the single-cell dynamic-array formulas Excel writes for `FILTER`, `SORT`, `UNIQUE`, and `XLOOKUP`, for example "Can't move rows on this sheet: cell D2 has an array formula."
-- a formula Table Viewer can't read well enough to adjust
+- a formula Frames can't read well enough to adjust
 
 ### Merged cells
 
@@ -211,7 +211,7 @@ A column move that would carry a filtered column outside the sheet's AutoFilter 
 
 ### Conditional formatting and data validation
 
-A rule whose formula points at other cells applies to each cell relative to its own position. After a move, a single rule sometimes can't keep every cell's meaning, so Table Viewer splits it into as many rules as it needs. It does this rather than let some cells silently change their formatting or validation. Excel keeps one rule instead.
+A rule whose formula points at other cells applies to each cell relative to its own position. After a move, a single rule sometimes can't keep every cell's meaning, so Frames splits it into as many rules as it needs. It does this rather than let some cells silently change their formatting or validation. Excel keeps one rule instead.
 
 One rule may split into at most 64 rules. Past that, a notice appears under the grid before you save, and Save refuses the change:
 

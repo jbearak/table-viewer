@@ -9172,7 +9172,7 @@ describe('xlsx edit sessions', () => {
                     conflicts: { worksheetKey: 'People', items: pending.snapshot().conflicts, columnValuesLost: 0 },
                 });
                 expect(notice.sentences).toEqual([
-                    'A row to be removed was saved by an older version of Table Viewer, '
+                    'A row to be removed was saved by an older version of Frames, '
                         + "and what it recorded can't show that the row is safe to remove.",
                 ]);
                 const cancel = notice.actions.find((action) => action.label === 'Cancel affected row removals')?.intent;

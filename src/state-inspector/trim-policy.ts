@@ -52,7 +52,7 @@ export function trim_confirmation(preview: StateInspectorPreview): TrimConfirmat
             plural(preview.targetPaths.length, 'file')
         }, freeing about ${format_bytes(preview.totalSizeBytes)}.`,
         'The files on disk are not deleted, moved, or changed — this only prunes'
-            + ' what Table Viewer remembers about them: sorts, filters, column'
+            + ' what Frames remembers about them: sorts, filters, column'
             + ' widths, and scroll positions.',
     ];
     if (preview.protectedPaths.length > 0) {
@@ -91,7 +91,7 @@ export function pending_edit_confirmation(
         message: [
             `${
                 affected.length === 1 ? 'This file has' : 'These files have'
-            } edits that were never saved back to disk. Table Viewer is holding the only copy.`,
+            } edits that were never saved back to disk. Frames is holding the only copy.`,
             'Clearing the stored state discards those edits permanently. This cannot be undone.',
         ].join('\n\n'),
         confirmLabel: affected.length === 1

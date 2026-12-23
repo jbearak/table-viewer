@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Table Viewer Setup Script
+# Frames Setup Script
 # Builds the VSIX package and installs it to supported editors, and (on macOS)
 # builds the standalone desktop app and installs it to /Applications.
 #
@@ -65,7 +65,7 @@ if ! command -v npm &> /dev/null; then
     exit 1
 fi
 
-echo "=== Table Viewer Setup ==="
+echo "=== Frames Setup ==="
 echo ""
 
 # Colors for output
@@ -156,7 +156,7 @@ if [ $DESKTOP -eq 1 ]; then
         APP_MATCHES=()
         while IFS= read -r match; do
             APP_MATCHES+=("$match")
-        done < <(find dist/desktop-packages -maxdepth 2 -name "Table Viewer.app" -type d)
+        done < <(find dist/desktop-packages -maxdepth 2 -name "Frames.app" -type d)
 
         if [ ${#APP_MATCHES[@]} -eq 0 ]; then
             echo -e "${RED}Error: built app not found under dist/desktop-packages${NC}"
@@ -171,9 +171,12 @@ if [ $DESKTOP -eq 1 ]; then
         APP_SRC="${APP_MATCHES[0]}"
         echo "Built: $APP_SRC"
 
-        APP_DEST="/Applications/Table Viewer.app"
-        if pgrep -f "$APP_DEST/Contents/MacOS/Table Viewer" >/dev/null 2>&1; then
-            echo -e "${RED}Error: Table Viewer is running. Quit it, then re-run setup.${NC}"
+        APP_DEST="/Applications/Frames.app"
+        # The app's name before 1.0. Replace that install too: both copies share
+        # one bundle ID and one settings folder.
+        OLD_APP="/Applications/Table Viewer.app"
+        if pgrep -f "($APP_DEST/Contents/MacOS/|$OLD_APP/Contents/MacOS/)" >/dev/null 2>&1; then
+            echo -e "${RED}Error: Frames is running. Quit it, then re-run setup.${NC}"
             exit 1
         fi
         echo "Installing desktop app to $APP_DEST..."
@@ -182,6 +185,10 @@ if [ $DESKTOP -eq 1 ]; then
             rm -rf "$APP_DEST"
         fi
         cp -R "$APP_SRC" "$APP_DEST"
+        if [ -e "$OLD_APP" ]; then
+            echo "  removing $OLD_APP (the app's old name)"
+            rm -rf "$OLD_APP"
+        fi
         # Unsigned build: clear the quarantine flag so Gatekeeper doesn't block launch.
         xattr -dr com.apple.quarantine "$APP_DEST" 2>/dev/null || true
         echo -e "${GREEN}✓ Desktop app installed${NC}"

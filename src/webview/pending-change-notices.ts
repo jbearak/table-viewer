@@ -1,5 +1,5 @@
 /**
- * Pending-change notices: what Table Viewer says before Save about Pending
+ * Pending-change notices: what Frames says before Save about Pending
  * Changes the grid cannot show (ADR 0006). The grid's tints already record
  * every inserted, deleted, and moved row and column, so a plain structural
  * change gets no notice. A notice appears, without a click, only when Save
@@ -223,7 +223,7 @@ const PENDING_ROW_CONFLICT_TEXT: Readonly<Record<string, string>> = Object.freez
     rowLimitExceeded: 'The worksheet no longer has room for every pending row.',
     templateChanged: 'The row-format template changed.',
     savedSuffixChanged: 'The saved worksheet suffix changed.',
-    savedRowUnverifiable: 'A row to be removed was saved by an older version of Table Viewer, '
+    savedRowUnverifiable: 'A row to be removed was saved by an older version of Frames, '
         + "and what it recorded can't show that the row is safe to remove.",
 });
 
@@ -276,13 +276,13 @@ function layout_conflict_notice(
     if (basis_changed) {
         sentences.push(
             `${name} changed on disk after you inserted, deleted, or moved rows or columns.`,
-            "Table Viewer can't tell where those changes belong in the new version.",
+            "Frames can't tell where those changes belong in the new version.",
         );
     }
     for (const conflict of layout) {
         if (conflict.reason !== 'unsupportedStructure') continue;
         sentences.push(`${name}: ${conflict.message
-            ?? "Can't save these row and column changes: the worksheet has a structure Table Viewer can't shift."}`);
+            ?? "Can't save these row and column changes: the worksheet has a structure Frames can't shift."}`);
     }
     if (basis_changed && conflicts.columnValuesLost > 0) {
         sentences.push(`Values typed in ${count(conflicts.columnValuesLost, 'new column', 'new columns')} will be discarded.`);
@@ -538,8 +538,8 @@ const CAUGHT_NOTE = 'Shows its fallback value';
 
 /**
  * The formulas that use the broken ones' results, after the first sentence:
- * "2 more formulas use their results and will show #REF! too." and "Table
- * Viewer can't calculate 1 more formula that uses their results, so it might
+ * "2 more formulas use their results and will show #REF! too." and
+ * "Frames can't calculate 1 more formula that uses their results, so it might
  * show an error too."
  */
 function dependent_sentences(direct: number, ref: number, unchecked: number): string[] {
@@ -549,7 +549,7 @@ function dependent_sentences(direct: number, ref: number, unchecked: number): st
         sentences.push(`${count(ref, 'more formula uses', 'more formulas use')} ${results} and will show #REF! too.`);
     }
     if (unchecked > 0) {
-        sentences.push(`Table Viewer can't calculate ${count(unchecked, 'more formula that uses', 'more formulas that use')} `
+        sentences.push(`Frames can't calculate ${count(unchecked, 'more formula that uses', 'more formulas that use')} `
             + `${results}, so ${unchecked === 1 ? 'it might show an error' : 'they might show errors'} too.`);
     }
     return sentences;
@@ -722,7 +722,7 @@ function save_refusal_notice(input: PendingChangeNoticeInput): PendingChangeNoti
     if (total > 0) {
         const pronoun = total === 1 ? 'it' : 'them';
         sentences.push(
-            `Table Viewer can't adjust ${count(total, 'formula', 'formulas')} for these row and column changes, `
+            `Frames can't adjust ${count(total, 'formula', 'formulas')} for these row and column changes, `
                 + `so Save will refuse ${pronoun}. Undo the change, or edit ${pronoun}.`,
         );
     }
@@ -744,8 +744,8 @@ function formula_check_failed_notice(input: PendingChangeNoticeInput): PendingCh
         kind: 'formulaCheckFailed',
         role: 'status',
         severity: 'info',
-        label: "Formulas Table Viewer couldn't check",
-        sentences: ["Table Viewer couldn't check what these row and column changes do to formulas."],
+        label: "Formulas Frames couldn't check",
+        sentences: ["Frames couldn't check what these row and column changes do to formulas."],
         actions: [{ label: 'Dismiss', intent: { kind: 'dismiss', key: dismissKey } }],
         dismissKey,
     };

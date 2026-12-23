@@ -13,6 +13,9 @@ const manifest = JSON.parse(readFileSync(
     resolve(__dirname, '../../package.json'),
     'utf8',
 )) as {
+    name?: unknown;
+    displayName?: unknown;
+    publisher?: unknown;
     version?: unknown;
     contributes?: {
         customEditors?: CustomEditorContribution[];
@@ -58,6 +61,11 @@ describe('extension runtime manifest', () => {
         expect(manifest.devDependencies?.['@types/node']).toBe('26.1.2');
     });
 
+    it('is named Frames without changing the IDs installs and settings depend on', () => {
+        expect(manifest.displayName).toMatch(/^Frames\b/u);
+        expect(`${manifest.publisher}.${manifest.name}`).toBe('jbearak.table-viewer');
+    });
+
     it('excludes build and integration artifacts from the VSIX', () => {
         expect(vscodeignore).toEqual(expect.arrayContaining([
             'out/**',
@@ -78,7 +86,7 @@ describe('extension runtime manifest', () => {
             type: 'number',
             default: 256,
             minimum: 1,
-            description: 'File-size threshold in MiB above which Table Viewer asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, or dta file. For xls files, it applies to the file size or estimated memory.',
+            description: 'File-size threshold in MiB above which Frames asks for confirmation before opening an xlsx, xls, csv, tsv, parquet, or dta file. For xls files, it applies to the file size or estimated memory.',
         });
     });
 

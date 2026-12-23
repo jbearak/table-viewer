@@ -44,7 +44,7 @@ export const STRUCTURE_NOT_AVAILABLE_YET = 'Not available yet';
 
 /** An `.xlsx` package whose structure the host could not read. */
 export const XLSX_STRUCTURE_UNREADABLE_MESSAGE =
-    "Can't insert, delete, or move rows or columns: Table Viewer couldn't read this workbook's structure.";
+    "Can't insert, delete, or move rows or columns: Frames couldn't read this workbook's structure.";
 
 /** The physical observation a basis is computed from: what save verification checks. */
 export interface StructuralBasisObservation {

@@ -93,7 +93,7 @@ export const TOO_MANY_LIVE_COLUMNS_MESSAGE =
 export const TOO_MANY_COLUMN_ENTRIES_MESSAGE =
     "Can't insert columns here without saving first: this sheet has too many column changes.";
 export const TOO_WIDE_TO_RESTRUCTURE_MESSAGE =
-    'This file has more columns than Table Viewer can restructure.';
+    'This file has more columns than Frames can restructure.';
 
 export type EntryStatus = 'live' | 'removed' | 'discarded';
 

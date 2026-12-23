@@ -801,7 +801,7 @@ describe('viewer window close protocol', () => {
     // explicit state machine. `close()` destroys the window and *then* throws:
     // `closed` has already fired, so the fence has already settled `true` and the
     // close really did succeed — but the `catch` re-raised unconditionally, so
-    // `start_lifecycle` also showed "Table Viewer could not safely close this
+    // `start_lifecycle` also showed "Frames could not safely close this
     // window." One invocation, two terminal outcomes that contradict each other,
     // and a user told a successful close had failed. A retry would then re-fence
     // an already-destroyed window.

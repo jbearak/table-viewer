@@ -24,7 +24,7 @@ describe('VS Code host UI port', () => {
             'This file exceeds the configured file-size threshold.',
             {
                 modal: true,
-                detail: 'The file is 784.9 MiB. Table Viewer is configured to ask before opening files larger than 256 MiB. Opening it may use significant memory or take some time, depending on your computer and the file.',
+                detail: 'The file is 784.9 MiB. Frames is configured to ask before opening files larger than 256 MiB. Opening it may use significant memory or take some time, depending on your computer and the file.',
             },
             'Open Anyway',
             'Change Limit',

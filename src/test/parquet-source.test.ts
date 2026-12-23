@@ -86,7 +86,7 @@ function utc_text(count: bigint, unit: string): string {
 
 /**
  * A count of `unit` since 1970 as ISO text in `zone`, with its offset and the
- * unit's fraction digits, by Temporal (Node's own), not by Table Viewer's code.
+ * unit's fraction digits, by Temporal (Node's own), not by Frames' code.
  */
 function zoned_text(count: bigint, unit: string, zone: string): string {
     const temporal = (globalThis as unknown as {
@@ -126,7 +126,7 @@ async function check_column(
         if (Array.isArray(value)) {
             const bytes = value.map((byte) => Number((byte as { number: string }).number));
             if (ENUM_COLUMNS.has(`${fixture}:${column.name}`)) {
-                // An ENUM: pyarrow reads bytes, Table Viewer the text they hold.
+                // An ENUM: pyarrow reads bytes, Frames the text they hold.
                 const text = Buffer.from(bytes).toString('utf8');
                 expect(cell, where).toMatchObject({ raw: text, rawType: 'string', formatted: text });
                 continue;
@@ -246,7 +246,7 @@ describe('Parquet files from other libraries', () => {
     });
 });
 
-describe('Parquet files Table Viewer cannot show in full', () => {
+describe('Parquet files Frames cannot show in full', () => {
     it('names the row of an INT96 timestamp after 2262 rather than show a wrong date', async () => {
         // Spark writes 9999-12-31 so; nanoseconds since 1970 hold only 1677 to 2262.
         const source = await FileParquetDataSource.open(path.join(FIXTURES, 'parquet-testing', 'int96_from_spark.parquet'));

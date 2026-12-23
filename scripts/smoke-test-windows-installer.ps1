@@ -114,8 +114,8 @@ $runRoot = Join-Path ([System.IO.Path]::GetTempPath()) "table-viewer-installer-s
 $installDirectory = Join-Path $runRoot 'table-viewer'
 $userDataDirectory = Join-Path $runRoot 'user-data'
 $fixture = Join-Path $runRoot 'installer-smoke.csv'
-$appExecutable = Join-Path $installDirectory 'Table Viewer.exe'
-$uninstaller = Join-Path $installDirectory 'Uninstall Table Viewer.exe'
+$appExecutable = Join-Path $installDirectory 'Frames.exe'
+$uninstaller = Join-Path $installDirectory 'Uninstall Frames.exe'
 $csvKey = 'Software\Classes\.csv'
 $csvOpenWithKey = "$csvKey\OpenWithProgids"
 $csvProgId = 'TableViewer.csv'
@@ -144,7 +144,7 @@ try {
         throw 'Installer changed the current default CSV handler.'
     }
     if (-not (Test-RegistryValueName $csvOpenWithKey $csvProgId)) {
-        throw 'Installer did not add Table Viewer to the CSV Open with list.'
+        throw 'Installer did not add Frames to the CSV Open with list.'
     }
     $expectedCommand = '"{0}" "%1"' -f $appExecutable
     if ((Get-RegistryDefaultValue $csvCommandKey) -ne $expectedCommand) {
@@ -185,10 +185,10 @@ try {
     $uninstalled = $true
 
     if (Test-RegistryValueName $csvOpenWithKey $csvProgId) {
-        throw 'Uninstaller left Table Viewer in the CSV Open with list.'
+        throw 'Uninstaller left Frames in the CSV Open with list.'
     }
     if (Test-RegistryKey $csvProgIdKey) {
-        throw 'Uninstaller left the Table Viewer CSV ProgID behind.'
+        throw 'Uninstaller left the Frames CSV ProgID behind.'
     }
     if ((Get-RegistryDefaultValue $csvKey) -ne $originalCsvDefault) {
         throw 'Uninstaller changed the current default CSV handler.'
