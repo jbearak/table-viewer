@@ -2902,7 +2902,9 @@ function declared_csv_separator(bytes: Uint8Array): string | undefined {
 
 function concatenate_csv_chunks(chunks: readonly Uint8Array[]): Uint8Array {
     if (chunks.length === 0) return new Uint8Array();
-    if (chunks.length === 1) return chunks[0];
+    // A chunk can be a view of the source's own bytes: the output never is.
+    // Not `slice`, which on a Buffer makes another view.
+    if (chunks.length === 1) return new Uint8Array(chunks[0]);
     const concatenated = Buffer.concat(chunks);
     return new Uint8Array(
         concatenated.buffer,
@@ -2921,7 +2923,9 @@ function fixed_csv_bytes_producer(bytes: Uint8Array): SavePlan['produce'] {
  * The walk visits every row (a million is a real case), so the base harvest
  * rides along with serialization rather than making a second pass. Each source
  * window is serialized and encoded before the next is read; only encoded chunks
- * survive the loop, and they are copied once into the final write buffer.
+ * survive the loop, and they are copied once into the final write buffer. A
+ * window no edit touches is taken from the source's bytes instead, where that
+ * is exactly what serializing it would write (see `verbatim_rows`).
  */
 export function plan_csv_save(
     input: SavePlanInput,
@@ -3170,6 +3174,47 @@ export function plan_csv_save(
         }
     };
 
+    // The rows an edit or a wanted base names, ascending: a window holding one
+    // is read and serialized.
+    const touched_row_set = new Set<number>(wanted_columns.keys());
+    for (const key in edits) {
+        const coordinates = parse_cell_key(key);
+        if (coordinates) touched_row_set.add(coordinates.sourceRow);
+    }
+    const touched_rows = Float64Array.from(touched_row_set).sort();
+    const window_is_touched = (start: number, end: number): boolean => {
+        let low = 0;
+        let high = touched_rows.length;
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            if (touched_rows[middle] < start) low = middle + 1;
+            else high = middle;
+        }
+        return low < touched_rows.length && touched_rows[low] < end;
+    };
+    /** Write every row before `end_row` as the source has it, but for the edits. */
+    const emit_unmoved_rows = (end_row: number, bounded: boolean): void => {
+        if (!(src instanceof CsvDataSource)) {
+            stream_source_rows(0, end_row, bounded, emit_rows);
+            return;
+        }
+        let start = 0;
+        while (start < end_row) {
+            const end = Math.min(start + SAVE_WINDOW, end_row);
+            const verbatim = !window_is_touched(start, end)
+                ? src.verbatim_rows(start, end - start, delimiter, line_ending)
+                : undefined;
+            if (verbatim === undefined) {
+                stream_source_rows(start, end, bounded || end < end_row, emit_rows);
+            } else {
+                if (pending_prefix.length > 0) chunks.push(encoder.encode(pending_prefix));
+                pending_prefix = '';
+                chunks.push(verbatim);
+            }
+            start = end;
+        }
+    };
+
     // A live layout change writes the prospective body (row and column
     // structure design, "CSV and TSV"). Without one the body is written
     // exactly as before, so a save that carries no layout, or a layout that
@@ -3242,7 +3287,7 @@ export function plan_csv_save(
     };
     let live_body_rows = retained_row_count;
     if (layout === undefined) {
-        stream_source_rows(0, retained_row_count, structural.tailRemovals.length > 0, emit_rows);
+        emit_unmoved_rows(retained_row_count, structural.tailRemovals.length > 0);
     } else {
         live_body_rows = 0;
         const inserted = new Map(inserted_rows(structural).map((row) => [row.id, row]));
@@ -7012,7 +7057,7 @@ export function attach_viewer(
         if (sheets === undefined || sheets.length === 0) return 'unresolved';
         let digest: string;
         try {
-            digest = content_digest(await host.fs.read_file(uri));
+            digest = (await read_file_digest(uri)).digest;
         } catch (error) {
             log_sanitized_failure('Could not read the file to resolve a structural save', error);
             return 'unresolved';
@@ -10064,6 +10109,15 @@ export function attach_viewer(
         }
     }
 
+    /** A file's digest now, for a check that does not need its bytes. */
+    async function read_file_digest(
+        resource: typeof uri,
+    ): Promise<{ readonly digest: string; readonly byteLength: number }> {
+        if (host.fs.read_digest !== undefined) return host.fs.read_digest(resource);
+        const raw = await host.fs.read_file(resource);
+        return { digest: content_digest(raw), byteLength: raw.byteLength };
+    }
+
     async function built_source_currency(
         seq: number,
         candidate: SourceCandidate,
@@ -10079,12 +10133,12 @@ export function attach_viewer(
             return 'stale';
         }
         if (candidate.observation.verification !== 'bracketedDigest') {
-            const raw = await host.fs.read_file(uri);
+            const verified = await read_file_digest(uri);
             const verified_stat = await host.fs.stat(uri);
             if (
                 !load_is_current(seq, refresh_event)
                 || `${verified_stat.mtime}:${verified_stat.size}` !== fingerprint
-                || content_digest(raw) !== digest
+                || verified.digest !== digest
             ) {
                 return 'stale';
             }
@@ -10099,12 +10153,12 @@ export function attach_viewer(
             if (`${comparison_stat.mtime}:${comparison_stat.size}` !== comparison_fingerprint) {
                 return 'comparison-stale';
             }
-            const comparison_raw = await host.fs.read_file(compare_original_uri);
+            const verified_comparison = await read_file_digest(compare_original_uri);
             const verified_comparison_stat = await host.fs.stat(compare_original_uri);
             if (!load_is_current(seq, refresh_event)) return 'stale';
             return `${verified_comparison_stat.mtime}:${verified_comparison_stat.size}`
                 === comparison_fingerprint
-                && content_digest(comparison_raw) === comparison_digest
+                && verified_comparison.digest === comparison_digest
                 ? 'current'
                 : 'comparison-stale';
         } catch {
@@ -11680,12 +11734,12 @@ export function attach_viewer(
             ) return false;
             // Past the size limit the build refuses before reading, so this
             // must not read it either; the refresh it falls back to refuses.
-            // As in the build, the bytes read are checked again before they
-            // are hashed: a file replaced after the stat may be larger.
+            // As in the build, the size read is checked again: a file replaced
+            // after the stat may be larger.
             assert_safe_file_size(stat.size, host.config.max_file_size_mib());
-            const raw = await host.fs.read_file(uri);
-            assert_safe_file_size(raw.byteLength, host.config.max_file_size_mib());
-            return content_digest(raw) === digest;
+            const read = await read_file_digest(uri);
+            assert_safe_file_size(read.byteLength, host.config.max_file_size_mib());
+            return read.digest === digest;
         } catch {
             return false;
         }
@@ -20122,11 +20176,11 @@ export function attach_viewer(
                     && expected_authority
                         === file_coordinator.authority().authorityRevision;
             }
-            const raw = await host.fs.read_file(uri);
+            const read = await read_file_digest(uri);
             const after = await host.fs.stat(uri);
             return before.mtime === after.mtime
                 && before.size === after.size
-                && content_digest(raw) === expected_digest
+                && read.digest === expected_digest
                 && source_authority.authorityRevision === expected_authority
                 && expected_authority === file_coordinator.authority().authorityRevision;
         } catch {

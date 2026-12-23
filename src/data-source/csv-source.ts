@@ -31,7 +31,7 @@ import { MAX_CSV_COLUMNS, MAX_CSV_FIELD_BYTES } from '../spreadsheet-safety';
 export class CsvDataSource implements DataSource {
     readonly truncationMessage?: string;
     /** Per-row field counts before padding, capped to kept rows (save path). */
-    readonly originalColumnCounts: number[];
+    readonly originalColumnCounts: Int32Array;
     /**
      * Fields in the shortest record, the header line included: a structural
      * save writes every record at the prospective width, so the Save button's description
@@ -136,11 +136,9 @@ export class CsvDataSource implements DataSource {
         // colCount spans the header row (when present) and the kept data rows, so a
         // header wider than every data row still shows all of its columns.
         let colCount = header ? this.index.fieldCountOf(0) : 0;
-        const originalColumnCounts: number[] = new Array(kept);
+        const originalColumnCounts = this.index.fieldCountsFrom(this._dataStart, kept);
         for (let i = 0; i < kept; i++) {
-            const len = this.index.fieldCountOf(i + this._dataStart);
-            originalColumnCounts[i] = len;
-            if (len > colCount) colCount = len;
+            if (originalColumnCounts[i] > colCount) colCount = originalColumnCounts[i];
         }
         if (colCount > MAX_CSV_COLUMNS) {
             // Every row read materializes one slot per column, so a single
@@ -152,7 +150,9 @@ export class CsvDataSource implements DataSource {
         this._colCount = colCount;
         this.originalColumnCounts = originalColumnCounts;
         let shortest = header ? this.index.fieldCountOf(0) : colCount;
-        for (const count of originalColumnCounts) if (count < shortest) shortest = count;
+        for (let i = 0; i < kept; i++) {
+            if (originalColumnCounts[i] < shortest) shortest = originalColumnCounts[i];
+        }
         this.shortestRecordWidth = shortest;
         this.lineEnding = detect_line_ending(this.buf, delimiter.charCodeAt(0));
 
@@ -195,6 +195,43 @@ export class CsvDataSource implements DataSource {
      */
     file_bytes(): Uint8Array {
         return this.fileBytes;
+    }
+
+    /**
+     * The source bytes of `count` data rows from `start_row` when serializing
+     * those rows, unedited, writes exactly these bytes; undefined when it might
+     * not. Without a `"`, each field is its own source text and never needs
+     * quoting, so only the record terminators are left to check: each must be
+     * `line_ending`, the last one included. The caller has checked that the
+     * file is UTF-8. No copy.
+     */
+    verbatim_rows(
+        start_row: number,
+        count: number,
+        delimiter: string,
+        line_ending: '\r\n' | '\r' | '\n',
+    ): Uint8Array | undefined {
+        if (delimiter !== this.delimiter || count <= 0 || start_row < 0 || start_row + count > this._rowCount) {
+            return undefined;
+        }
+        const first = start_row + this._dataStart;
+        const bytes = this.buf.subarray(this.index.offsetOf(first), this.index.endOffsetOf(first + count - 1));
+        if (bytes.length === 0 || bytes.indexOf(QUOTE) !== -1) return undefined;
+        // Every CR and LF outside quotes ends a record, so with one kind of
+        // terminator the other byte never appears.
+        if (line_ending === '\n') {
+            return bytes[bytes.length - 1] === LF && bytes.indexOf(CR) === -1 ? bytes : undefined;
+        }
+        if (line_ending === '\r') {
+            return bytes[bytes.length - 1] === CR && bytes.indexOf(LF) === -1 ? bytes : undefined;
+        }
+        for (let row = first; row < first + count; row++) {
+            const end = this.index.endOffsetOf(row);
+            if (end - this.index.offsetOf(row) < 2 || this.buf[end - 1] !== LF || this.buf[end - 2] !== CR) {
+                return undefined;
+            }
+        }
+        return bytes;
     }
 
     record_is_blank_line(row: number): boolean {

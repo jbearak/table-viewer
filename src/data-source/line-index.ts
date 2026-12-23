@@ -18,6 +18,8 @@ export interface LineIndex {
      * just to learn the sheet's shape.
      */
     fieldCountOf(r: number): number;
+    /** `fieldCountOf` for the retained rows from `first` on. Not a copy. */
+    fieldCountsFrom(first: number, count: number): Int32Array;
     /**
      * True when the text ends inside a quoted field that never closes (the
      * whole file is `id,"note`, say). The parsers read such a field to the end
@@ -38,6 +40,23 @@ export interface LineIndex {
      * closes makes the rest of the file a single field.
      */
     longestFieldBytes: number;
+}
+
+/** Room made at first for rows averaging this many bytes; shorter ones grow it. */
+const EXPECTED_ROW_BYTES = 64;
+
+const grown_rows = (rows: number): number => rows * 2;
+
+/** The first `size` entries: `rows` itself when nearly full, else a copy that frees the rest. */
+function trimmed<T extends Uint32Array | Int32Array | Float64Array>(rows: T, size: number): T {
+    return (size >= rows.length * 0.75 ? rows.subarray(0, size) : rows.slice(0, size)) as T;
+}
+
+/** A copy of `rows` with room for `size` entries. */
+function resized<T extends Uint32Array | Int32Array | Float64Array>(rows: T, size: number): T {
+    const made = new (rows.constructor as new (length: number) => T)(size);
+    made.set(rows);
+    return made;
 }
 
 /**
@@ -68,16 +87,24 @@ export function build_line_index(
     delimiter: number = COMMA,
     retain_rows: number = Number.POSITIVE_INFINITY,
 ): LineIndex {
-    const offsets: number[] = [];
+    // Both are typed arrays from the start and grown in place of being pushed to:
+    // a number[] of a million rows cost 8 MB more, dropped at the end, and up to
+    // twice that while it grew. Offsets fit 32 bits below 4 GiB.
+    const expected_rows = Math.max(16, Math.min(Math.ceil(buf.length / EXPECTED_ROW_BYTES), retain_rows + 1));
+    let offsets: Uint32Array | Float64Array = buf.length < 2 ** 32
+        ? new Uint32Array(expected_rows)
+        : new Float64Array(expected_rows);
+    let offset_count = 0;
     let row_count = 0;
     if (buf.length > 0) {
-        offsets.push(0);
+        offset_count = 1;
         row_count = 1;
     }
     // Field count for each row (unquoted delimiters + 1), pushed when a row ends.
     // Stays length-aligned with `offsets`: each row contributes one offset (at its
     // start) and one field count (at its end), so both arrays equal rowCount.
-    const field_counts: number[] = [];
+    let field_counts: Int32Array = new Int32Array(expected_rows);
+    let count_count = 0;
     let fields = 1;
 
     let in_quotes = false;
@@ -125,11 +152,17 @@ export function build_line_index(
             if (b === CR && next < buf.length && buf[next] === LF) next++;
             // The row that just ended contributes its field count here; the next
             // row (if any) resets the running tally to a single field.
-            if (field_counts.length < retain_rows) field_counts.push(fields);
+            if (count_count < retain_rows) {
+                if (count_count === field_counts.length) field_counts = resized(field_counts, grown_rows(count_count));
+                field_counts[count_count++] = fields;
+            }
             fields = 1;
             // A boundary at end-of-buffer does not start a new (empty) row.
             if (next < buf.length) {
-                if (row_count <= retain_rows) offsets.push(next);
+                if (row_count <= retain_rows) {
+                    if (offset_count === offsets.length) offsets = resized(offsets, grown_rows(offset_count));
+                    offsets[offset_count++] = next;
+                }
                 row_count++;
             }
             i = next - 1;
@@ -141,15 +174,16 @@ export function build_line_index(
     }
     if (buf.length - field_begin > longest_field) longest_field = buf.length - field_begin;
     // No trailing newline: the final row never hit a boundary, so flush its count.
-    if (field_counts.length < Math.min(row_count, retain_rows)) field_counts.push(fields);
+    if (count_count < Math.min(row_count, retain_rows)) {
+        if (count_count === field_counts.length) field_counts = resized(field_counts, count_count + 1);
+        field_counts[count_count++] = fields;
+    }
 
-    // Use a typed array for memory; Float64Array (8 bytes/row) -> ~8 MB per 1M rows.
-    // Float64Array is required because byte offsets can exceed the signed 32-bit max (~2 GB).
-    const arr = Float64Array.from(offsets);
-    // Per-row field counts in an Int32Array (4 bytes/row, ~4 MB per 1M rows). A
-    // row's field count is bounded by the buffer length, which a 32-bit signed
-    // int holds for any file the host will open.
-    const counts = Int32Array.from(field_counts);
+    // 4 bytes per row each (~8 MB per 1M rows); offsets take 8 in a file of
+    // 4 GiB or more. A row's field count is bounded by the buffer length,
+    // which a 32-bit signed int holds for any file the host will open.
+    const arr = trimmed(offsets, offset_count);
+    const counts = trimmed(field_counts, count_count);
     const retained = (r: number, stored: number): number => {
         if (r >= stored && r < row_count) {
             throw new RangeError(`row ${r} is past the ${stored.toLocaleString('en-US')} rows the line index retained`);
@@ -161,6 +195,10 @@ export function build_line_index(
         offsetOf: (r) => arr[retained(r, arr.length)],
         endOffsetOf: (r) => (r + 1 < row_count ? arr[retained(r + 1, arr.length)] : buf.length),
         fieldCountOf: (r) => counts[retained(r, counts.length)],
+        fieldCountsFrom: (first, count) => {
+            if (count > 0) retained(first + count - 1, counts.length);
+            return counts.subarray(first, first + count);
+        },
         endsInsideQuotedField: in_quotes,
         textAfterClosingQuote: text_after_close,
         longestFieldBytes: longest_field,

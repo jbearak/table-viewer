@@ -8,6 +8,9 @@ const EQUALS = 0x3d;
 const DOUBLE_QUOTE = 0x22;
 const SINGLE_QUOTE = 0x27;
 const AMPERSAND = 0x26;
+const COLON = 0x3a;
+const EXCLAMATION = 0x21;
+const QUESTION = 0x3f;
 const ROW_NUMBER_RE = /^\d+$/;
 const MAX_WORKSHEET_ROWS = 1_048_576;
 const MAX_WORKSHEET_COLUMNS = 16_384;
@@ -23,7 +26,10 @@ export function worksheet_scan_input(content: Uint8Array): Uint8Array {
 
 /** Decode only the byte range a caller actually consumes. */
 export function utf8_text(xml: Uint8Array, from = 0, to = xml.length): string {
-    return Buffer.from(xml.buffer, xml.byteOffset + from, to - from).toString('utf8');
+    // Most per-cell attribute values are one ASCII character (`t="s"`, `s="2"`),
+    // which JS reads for less than the native decode's fixed cost.
+    if (to - from === 1 && xml[from] < 0x80) return String.fromCharCode(xml[from]);
+    return bytes_view(xml).toString('utf8', from, to);
 }
 
 /**
@@ -415,8 +421,26 @@ function index_of_opener(xml: Uint8Array, open: string, from: number, to: number
     }
 }
 
+/** The answer for every range that holds no comment, CDATA section or instruction. Never appended to. */
+const NO_IGNORABLE_RANGES: IgnorableRangeIndex = new CompactIgnorableRanges();
+
+/** The longest range checked for `<!` and `<?` in JS before setting up native searches. */
+const JS_IGNORABLE_RANGE = 256;
+
+function may_hold_ignorable(xml: Uint8Array, from: number, to: number): boolean {
+    if (to - from > JS_IGNORABLE_RANGE) return true;
+    for (let i = from; i + 1 < to; i++) {
+        if (xml[i] !== LESS_THAN) continue;
+        const next = xml[i + 1];
+        if (next === EXCLAMATION || next === QUESTION) return true;
+    }
+    return false;
+}
+
 /** Ranges inside `[from, to)` whose contents are text rather than markup. */
 export function ignorable_ranges(xml: Uint8Array, from: number, to: number): IgnorableRangeIndex {
+    // Asked for once or more per cell, nearly always of a few plain bytes.
+    if (!may_hold_ignorable(xml, from, to)) return NO_IGNORABLE_RANGES;
     const cursors = [
         { open: '<!--', close: '-->', start: index_of_opener(xml, '<!--', from, to) },
         { open: '<![CDATA[', close: ']]>', start: index_of_opener(xml, '<![CDATA[', from, to) },
@@ -544,6 +568,18 @@ export function* live_tags_in(xml: Uint8Array, name: string): Generator<OpeningT
     yield* live_tags(xml, name, 0, xml.length, ignorable_ranges(xml, 0, xml.length));
 }
 
+/** The last end-tag opener built: one scan asks for the same few names again and again. */
+let end_tag_opener_name = '';
+let end_tag_opener = '</';
+
+function end_tag_opener_for(name: string): string {
+    if (name !== end_tag_opener_name) {
+        end_tag_opener = `</${name}`;
+        end_tag_opener_name = name;
+    }
+    return end_tag_opener;
+}
+
 /**
  * The span of the first live `</name>` end tag at or after `from`, as
  * `[start, end)`, or null if there is none.
@@ -561,9 +597,10 @@ export function end_tag_after(
     ranges: IgnorableRangeIndex,
     to = xml.length,
 ): [number, number] | null {
+    const opener = end_tag_opener_for(name);
     let pos = from;
     while (pos < to) {
-        const at = indexOf_live(xml, `</${name}`, pos, ranges, to);
+        const at = indexOf_live(xml, opener, pos, ranges, to);
         if (at === -1) return null;
         // Only whitespace may sit between the name and `>`, so the look-ahead
         // stops at the first other byte. Scanning on to the next `>` made each
@@ -701,6 +738,28 @@ export function too_many_children_message(name: string, limit: number): string {
 }
 
 /**
+ * The qualified name spelled by `[from, to)` when its local part is the ASCII
+ * `local_name`, else undefined. Compares bytes, so the names a scan passes over
+ * (every one but the one it wants) are never decoded.
+ */
+function qualified_name_with_local(
+    xml: Uint8Array,
+    from: number,
+    to: number,
+    local_name: string,
+): string | undefined {
+    const local_start = to - local_name.length;
+    if (local_start < from) return undefined;
+    for (let i = 0; i < local_name.length; i++) {
+        if (xml[local_start + i] !== local_name.charCodeAt(i)) return undefined;
+    }
+    if (local_start === from) return local_name;
+    // `:c` has an empty prefix, which names nothing.
+    if (xml[local_start - 1] !== COLON || local_start - 1 === from) return undefined;
+    return utf8_text(xml, from, to);
+}
+
+/**
  * The first live element whose qualified name has `local_name` as its local
  * part. Worksheet parts may use either the default spreadsheet namespace or an
  * explicit prefix, and opener-shaped text in comments/CDATA is not markup.
@@ -732,9 +791,8 @@ export function find_first_element_by_local_name(
             start = name_end - 1;
             continue;
         }
-        const name = utf8_text(xml, start + 1, name_end);
-        const colon = name.lastIndexOf(':');
-        if (name.slice(colon + 1) !== local_name || (colon === 0)) continue;
+        const name = qualified_name_with_local(xml, start + 1, name_end, local_name);
+        if (name === undefined) continue;
         const tag_end = find_tag_end(xml, name_end, to);
         if (tag_end === -1) return null;
         if (is_self_closing(xml, start, tag_end)) {
@@ -832,9 +890,8 @@ function next_element_start_by_local_name(
             i = name_end - 1;
             continue;
         }
-        const name = utf8_text(xml, i + 1, name_end);
-        const colon = name.lastIndexOf(':');
-        if (colon !== 0 && name.slice(colon + 1) === local_name) return { start: i, name };
+        const name = qualified_name_with_local(xml, i + 1, name_end, local_name);
+        if (name !== undefined) return { start: i, name };
     }
     return null;
 }

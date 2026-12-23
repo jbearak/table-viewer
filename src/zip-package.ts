@@ -7,6 +7,8 @@ const MAX_EOCD_SEARCH = 0xffff + 22;
 const MAX_INFLATED_ENTRY_BYTES = 256 * 1024 * 1024;
 const MAX_TOTAL_INFLATED_BYTES = 512 * 1024 * 1024;
 const INFLATE_CHUNK_BYTES = 1024 * 1024;
+/** Worksheet XML deflates to a fifth or a tenth of its size; 32 leaves room. */
+const TRUSTED_INFLATE_RATIO = 32;
 // Changed entries of 4 MiB or more use DEFLATE level 3; smaller ones keep level 5.
 // On Electron 43's zlib, level 3 took about two thirds of level 5's time on
 // worksheet XML (121 ms against 181 ms for the 57 MiB worksheet in the UN DESA
@@ -108,13 +110,19 @@ function concat(parts: readonly Uint8Array[], total_length: number): Uint8Array 
 }
 
 function inflate_into_sized_buffer(compressed: Uint8Array, size: number): Uint8Array {
-    // Incremental fixed-size chunks ensure an attacker-controlled declared size
-    // never becomes an up-front allocation. maxOutputLength remains the hard
+    // Fixed-size chunks are all held until they are joined, so a part costs twice
+    // its size. One chunk avoids that (a byte longer than the part, or zlib
+    // starts a second), but makes the declared size an up-front allocation, so
+    // only when the compressed bytes present could plausibly fill it: an
+    // attacker-controlled size gets chunks. maxOutputLength remains the hard
     // bound, and read() independently enforces per-entry and package budgets.
+    const chunk_bytes = size <= compressed.length * TRUSTED_INFLATE_RATIO
+        ? Math.max(64, size + 1)
+        : INFLATE_CHUNK_BYTES;
     let result: { buffer: Uint8Array; engine: { bytesWritten: number } };
     try {
         result = inflateRawSync(compressed, {
-            chunkSize: INFLATE_CHUNK_BYTES,
+            chunkSize: chunk_bytes,
             info: true,
             maxOutputLength: Math.max(1, size),
         }) as unknown as { buffer: Uint8Array; engine: { bytesWritten: number } };

@@ -21,9 +21,9 @@ export function weighed_sheet_store(sheet: StreamingSheet): {
         sheet.fill_present ? blank_row_weight(sheet.columnCount) : 0,
     );
     const weigh = <S extends CellSink>(inner: S) => ({
-        set(r: number, c: number, cell: RenderedCell | null): void {
+        set(r: number, c: number, cell: RenderedCell | null, number?: number): void {
             weights.add(r, cell);
-            inner.set(r, c, cell);
+            inner.set(r, c, cell, number);
         },
     });
     let store: SheetStore;

@@ -24,6 +24,37 @@ describe('ColumnarStore', () => {
         const store = b.build();
         expect(store.poolSize).toBe(2); // "" sentinel + "x"
     });
+    it('keeps a number it is told of as a number, not as text in the pool', () => {
+        const numbers = [0, -0, 7, 9_999, 10_000, -3, 0.1 + 0.2, 1e21, 5e-324, 123456789.25, Number.MAX_SAFE_INTEGER];
+        const b = new ColumnarStore.Builder(numbers.length + 1, 1);
+        numbers.forEach((number, row) => {
+            const raw = String(number);
+            b.set(row, 0, { raw, formatted: row % 2 ? `${raw} kg` : raw, bold: false, italic: false, rawType: 'number' }, number);
+        });
+        b.set(numbers.length, 0, { raw: 'text', formatted: 'text', bold: false, italic: false });
+        const store = b.build();
+        expect(store.read_window(0, numbers.length + 1).map((row) => [row[0]?.raw, row[0]?.formatted])).toEqual([
+            ...numbers.map((number, row) => [String(number), row % 2 ? `${number} kg`.replace('-0 ', '0 ') : String(number)]),
+            ['text', 'text'],
+        ]);
+
+        const many = new ColumnarStore.Builder(1_000, 1);
+        for (let row = 0; row < 1_000; row++) {
+            const raw = String(row + 0.5);
+            many.set(row, 0, { raw, formatted: raw, bold: false, italic: false }, row + 0.5);
+        }
+        expect(many.build().poolSize).toBe(1);
+    });
+    it('replaces a number with text, and text with a number', () => {
+        const b = new ColumnarStore.Builder(2, 1);
+        const plain = (raw: string) => ({ raw, formatted: raw, bold: false, italic: false });
+        b.set(0, 0, { ...plain('0.5'), formatted: '50%' }, 0.5);
+        b.set(0, 0, plain('half'));
+        b.set(1, 0, { ...plain('half'), formatted: 'Half' });
+        b.set(1, 0, plain('0.5'), 0.5);
+        expect(b.build().read_window(0, 2).map((row) => [row[0]?.raw, row[0]?.formatted]))
+            .toEqual([['half', 'half'], ['0.5', '0.5']]);
+    });
     it('window past end returns only existing rows', () => {
         const b = new ColumnarStore.Builder(2, 1);
         b.set(0, 0, { raw: 'a', formatted: 'a', bold: false, italic: false });

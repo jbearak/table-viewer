@@ -149,6 +149,8 @@ export class RowLoader {
      * the same) until the reload brings a new generation.
      */
     private unavailable_generation: number | undefined;
+    /** Pages landed that `on_change` has not been told of (see {@link announce}). */
+    private change_deferred = false;
     // Outstanding bulk-copy loads: each holds its own range's pages resident
     // until that range is fully cached and the promise settles.
     private load_waiters: Array<{
@@ -302,6 +304,8 @@ export class RowLoader {
         this.anchors.set_view(anchors, this.page_size, this.row_count);
         this.viewport = intervals.map(({ start, end }) => ({ start, end }));
         this.viewport_set = true;
+        // The new view may show pages that landed unannounced.
+        if (this.change_deferred) this.notify();
         if (!this.enabled || this.row_count <= 0) return;
         this.pump_requests();
     }
@@ -498,7 +502,7 @@ export class RowLoader {
             const waiters = this.load_waiters;
             this.load_waiters = [];
             for (const waiter of waiters) waiter.resolve(false);
-            this.on_change();
+            this.notify();
             return true;
         }
         if (!Array.isArray(msg.rows) || !Array.isArray(msg.sourceRows)) return false;
@@ -523,7 +527,7 @@ export class RowLoader {
         // Otherwise take just the wanted cells without disturbing the LRU.
         if (this.anchor_requests.has(msg.requestId) && !this.protected_pages().has(start)) {
             this.capture_anchors(start, page);
-            if (this.anchors.needs(start)) this.on_change();
+            if (this.anchors.needs(start)) this.notify();
             this.pump_requests();
             return true;
         }
@@ -548,10 +552,34 @@ export class RowLoader {
         // Index before evicting so `evict` (which retracts what it drops) sees a
         // map consistent with `pages`.
         this.evict();
-        this.on_change();
-        this.settle_load_waiters();
+        this.announce(start, this.settle_load_waiters());
         this.pump_requests();
         return true;
+    }
+
+    /**
+     * Tell the grid that page `start` changed, now or with a later page.
+     *
+     * Every `on_change` re-renders the grid and repaints its whole viewport. A
+     * bulk load (Find, Auto-fit Rows, Copy) lands hundreds of pages the grid
+     * is not showing, so those wait for the page that completes a load, and
+     * are announced together. A page in view, or one no load asked for, is
+     * announced at once.
+     */
+    private announce(start: number, completes_load: boolean): void {
+        const deferred = !completes_load
+            && this.load_waiters.length > 0
+            && !this.anchors.needs(start)
+            && !this.viewport.some((interval) =>
+                start <= interval.end && start + this.page_size > interval.start);
+        if (deferred) this.change_deferred = true;
+        else this.notify();
+    }
+
+    /** Call `on_change`, which shows every page landed so far. */
+    private notify(): void {
+        this.change_deferred = false;
+        this.on_change();
     }
 
     /**
@@ -578,7 +606,7 @@ export class RowLoader {
             // Same pages; the cache and copy limits read the new weight.
             this.evict();
         }
-        this.on_change();
+        this.notify();
         this.pump_requests();
         return true;
     }
@@ -638,7 +666,7 @@ export class RowLoader {
         }
         if (page) page.compare_rows = records;
         else this.anchors.compare(msg.startRow, msg.requestId, records);
-        this.on_change();
+        this.announce(msg.startRow, false);
         return true;
     }
 
@@ -666,14 +694,17 @@ export class RowLoader {
      * Resolve any bulk-copy waiters whose range is now fully resident. Runs after
      * `evict()` — which still sees the waiter, so the just-loaded pages are kept.
      * Once serialization finishes, the caller explicitly invokes {@link trim}.
+     * Answers whether any load completed.
      */
-    private settle_load_waiters(): void {
-        if (this.load_waiters.length === 0) return;
+    private settle_load_waiters(): boolean {
+        const outstanding = this.load_waiters.length;
+        if (outstanding === 0) return false;
         this.load_waiters = this.load_waiters.filter((waiter) => {
             if (!this.range_resident(waiter.start, waiter.end)) return true;
             waiter.resolve(true);
             return false;
         });
+        return this.load_waiters.length < outstanding;
     }
 
     /**
@@ -778,7 +809,7 @@ export class RowLoader {
         if (this.saved_cells !== undefined) this.unpatch_pages();
         this.saved_cells = patches;
         for (const page of this.pages.values()) this.patch_page(page, patches);
-        this.on_change();
+        this.notify();
     }
 
     /** Whether saved cells are shown. */
@@ -794,7 +825,7 @@ export class RowLoader {
         if (this.saved_cells === undefined) return false;
         this.unpatch_pages();
         this.saved_cells = undefined;
-        this.on_change();
+        this.notify();
         return true;
     }
 
@@ -834,6 +865,7 @@ export class RowLoader {
     }
 
     clear(): void {
+        this.change_deferred = false;
         this.saved_cells = undefined;
         this.anchors.reset(this.page_size, this.row_count);
         this.pages.clear();

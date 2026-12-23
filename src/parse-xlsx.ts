@@ -3,6 +3,7 @@ import { defined_name_collector, type DefinedNameCollector } from './xlsx-define
 import type { FormulaCacheDependencies } from './xlsx-formula-cache';
 import { TableDependencies } from './xlsx-table-dependencies';
 import { collect_group, group_cache_value, group_context, type GroupContext } from './xlsx-formula-groups';
+import { release_bytes } from './release-bytes';
 import { ZipPackage, ZipPackageError } from './zip-package';
 import {
     assert_safe_sheet_count,
@@ -28,30 +29,30 @@ import {
 import {
     densify,
     make_streaming_sheet,
-    working_has_formatting,
-    type WorkingSet,
+    packed_has_formatting,
+    packed_to_working,
+    visit_live_records,
+    type PackedSheet,
     type StreamingSheet,
     type StreamingWorkbook,
 } from './data-source/cell-fill';
 import {
     bounded_number_format_code,
-    serial_to_iso,
-    create_number_format_resolver,
-    is_valid_excel_date_serial,
-    format_number_value,
-    format_value,
-    get_style,
-    number_format_is_date,
 } from './spreadsheet-format';
+import {
+    XLSX_CELL_BLANK,
+    XLSX_CELL_BOOLEAN,
+    XLSX_CELL_NUMBER,
+    XLSX_CELL_SHARED,
+    XlsxCellTable,
+} from './xlsx-cell-table';
 import { iso_to_serial } from './xlsx-cell-value';
 import type { FontEntry, XfEntry, DateMode } from './spreadsheet-format';
 import type { WorkbookData, SheetData, CellData, MergeRange } from './types';
 import { worksheet_identity_key } from './worksheet-identity';
 import type { CellHyperlink, RichText } from './cell-content';
 import {
-    font_style_bits,
     font_to_style,
-    FONT_STYLE_BITS_RANGE,
     parse_font_properties,
     parse_xlsx_string_item,
     resolve_rich_text_runs,
@@ -650,12 +651,13 @@ function parse_dimension(xml: Uint8Array): { row_count: number; col_count: numbe
 }
 
 /**
- * The sparse working set for one parsed worksheet, before densification.
- * Extends the shared {@link WorkingSet} shape (cells / merged_cells / dims) with
+ * The packed cells of one parsed worksheet.
+ * Extends the shared {@link PackedSheet} shape (table / merged_cells / dims) with
  * the per-sheet normalized merge ranges. The null/blank resolution rule, the
  * fill seam and the hasFormatting computation all live in `./data-source/cell-fill`.
  */
-interface WorksheetWorking extends WorkingSet {
+interface WorksheetWorking extends PackedSheet {
+    table: XlsxCellTable;
     merges: MergeRange[];
     formula_dependencies: number[];
     /** Records read through 3D references; see `optionalFormulaDependencies`. */
@@ -680,9 +682,11 @@ export interface Utf8NumberParseDiagnostics {
 export function parse_finite_number_utf8(
     value: Uint8Array,
     diagnostics?: Utf8NumberParseDiagnostics,
+    from = 0,
+    to = value.length,
 ): number | null {
-    let start = 0;
-    let end = value.length;
+    let start = from;
+    let end = to;
     const ascii_space = (code: number): boolean => (
         code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
     );
@@ -711,7 +715,7 @@ export function parse_finite_number_utf8(
         }
         i++;
     }
-    if (value[i] === 0x2e) {
+    if (i < end && value[i] === 0x2e) {
         i++;
         while (i < end && value[i] >= 0x30 && value[i] <= 0x39) {
             const digit = value[i] - 0x30;
@@ -738,7 +742,7 @@ export function parse_finite_number_utf8(
             exponent = Math.min(10_000, exponent * 10 + value[i] - 0x30);
             i++;
         }
-        if (i === exponent_start) return number_fallback(value, diagnostics);
+        if (i === exponent_start) return number_fallback(value.subarray(from, to), diagnostics);
         if (exponent_negative) exponent = -exponent;
     }
     const scale = exponent - fractional_digits;
@@ -746,7 +750,7 @@ export function parse_finite_number_utf8(
     // a decimal scale within the powers Number can apply without a second-rounding
     // disagreement with decimal-to-binary conversion. Wider values use Number().
     if (!saw_digit || i !== end || significant_digits > 15 || scale < -22 || scale > 22) {
-        return number_fallback(value, diagnostics);
+        return number_fallback(value.subarray(from, to), diagnostics);
     }
     if (!saw_nonzero) return negative ? -0 : 0;
     const parsed = scale < 0 ? coefficient / (10 ** -scale) : coefficient * (10 ** scale);
@@ -764,6 +768,11 @@ function number_fallback(
     return text.trim() === '' || !Number.isFinite(parsed) ? null : parsed;
 }
 
+/** Columns a cell reference can name, so `row * span + column` is one cell's number. */
+const SHEET_COLUMN_SPAN = 16_384;
+/** The shortest markup a cell with a value takes: `<c r="A1"><v>1</v></c>`. */
+const MIN_CELL_MARKUP_BYTES = 23;
+
 function parse_worksheet_core(
     xml: Uint8Array,
     sst: ParsedXlsxString[],
@@ -777,23 +786,6 @@ function parse_worksheet_core(
     sheet_names: readonly string[],
     tables: TableDependencies, groups: GroupContext, names?: DefinedNameCollector, layout?: LayoutFormulaGraph,
 ): WorksheetWorking {
-    // Rich-run resolution cache: one shared string may be referenced by many
-    // cells, but binding (run inheritance) depends only on the cell font, so
-    // (sst index, font-style bits) fully determines the resolved RichText.
-    // Cache hits also mean referencing cells share ONE RichText by reference,
-    // which the columnar store's sparse extras map preserves. `null` marks a
-    // cached "resolves to plain" so misses need a single get().
-    const rich_cache = new Map<number, RichText | null>();
-    const resolve_shared_rich = (idx: number, font: FontEntry): RichText | undefined => {
-        const parsed = sst[idx];
-        if (typeof parsed === 'string') return undefined;
-        const key = idx * FONT_STYLE_BITS_RANGE + font_style_bits(font);
-        const cached = rich_cache.get(key);
-        if (cached !== undefined) return cached ?? undefined;
-        const rich = resolve_rich_text_runs(parsed, font_to_style(font));
-        rich_cache.set(key, rich ?? null);
-        return rich;
-    };
     // The dimension only widens the sheet (trailing blank rows and columns stay
     // visible). One past the sheet caps is ignored rather than refused: Excel
     // opens such files, and the cells present still decide the extent, so a
@@ -827,8 +819,18 @@ function parse_worksheet_core(
     }
 
     // Parse cells
-    const cells = new Map<string, CellData>();
-    const opaque_formula_cells = new Set<string>();
+    const sheet_data = worksheet_sheet_data_element(xml);
+    // The declared extent says how many cells to make room for, unless the
+    // cell markup present is too short to hold that many.
+    const cells = new XlsxCellTable(
+        { sst, xfs, fonts, format_map, datemode },
+        Math.min(
+            dim ? dim.row_count * dim.col_count : 1 << 16,
+            sheet_data ? (sheet_data.inner_end - sheet_data.inner_start) / MIN_CELL_MARKUP_BYTES : 0,
+        ),
+    );
+    /** Data table cells, as `row * SHEET_COLUMN_SPAN + column`. */
+    const opaque_formula_cells = new Set<number>();
     const formula_dependencies: number[] = [];
     const three_d_formula_dependencies: number[] = [];
     const formula_cache: FormulaCacheDependencies = { onEdit: [], outputs: [] };
@@ -841,9 +843,6 @@ function parse_worksheet_core(
     let max_row = 0;
     let max_col = 0;
 
-    const number_format_for = create_number_format_resolver(xfs, format_map, datemode);
-
-    const sheet_data = worksheet_sheet_data_element(xml);
     if (sheet_data) {
         const shared_formulas = new Map<
             string,
@@ -914,20 +913,24 @@ function parse_worksheet_core(
             }
             charge_shared_formula_expansion(budget, expansion);
         }
-        const live_cell_starts: number[] = [];
+        // Where each row element that holds a cell begins, ascending.
+        const filled_owners: number[] = [];
         const physical_rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
             on_cell: (row, col, cell_span, owner) => {
-                live_cell_starts.push(cell_span.start);
+                if (filled_owners[filled_owners.length - 1] !== owner.inner_start) {
+                    filled_owners.push(owner.inner_start);
+                }
                 if (row + 1 > max_row) max_row = row + 1;
                 if (col + 1 > max_col) max_col = col + 1;
 
                 const t = get_tag_attr(xml, cell_span.start, cell_span.inner_start, 't');
                 const s = get_tag_attr(xml, cell_span.start, cell_span.inner_start, 's');
                 const xf_index = s ? parseInt(s, 10) : 0;
-                const style = get_style(xf_index, xfs, fonts);
-                const number_format = number_format_for(xf_index);
+                const slot = cells.style_slot(xf_index);
 
                 let raw: string | number | boolean | null = null;
+                /** The number a numeric cell stores, read once. */
+                let num: number | null = null;
                 let formatted = '';
                 let rawType: CellData['rawType'];
                 let richText: RichText | undefined;
@@ -937,12 +940,17 @@ function parse_worksheet_core(
                 let data_table_inputs: string[] = [];
                 let formula_is_data_table = false;
                 let formula_result_pending = false;
+                // How the cell is packed when it is no more than a value and a style.
+                let packed_kind = XLSX_CELL_BLANK;
+                let packed_value = 0;
+                let whole_cell = false;
 
                 const found = read_formula(cell_span, owner);
                 const formula = found?.formula;
                 const value = found ? (formula ? found.cache : found.value)
                     : find_first_element(xml, 'v', cell_span.inner_start, cell_span.inner_end) ?? undefined;
-                const v_bytes = value ? xml.subarray(value.inner_start, value.inner_end) : null;
+                const v_start = value ? value.inner_start : 0;
+                const v_end = value ? value.inner_end : 0;
                 const type = formula ? get_tag_attr(xml, formula.start, formula.inner_start, 't') : null;
                 const cached = group_cache_value(xml, value, t, type === 'array');
                 if (formula) {
@@ -980,7 +988,7 @@ function parse_worksheet_core(
                         key => get_tag_attr(xml, formula.start, formula.inner_start, key), groups);
                     if (type === 'dataTable') {
                         formula_is_data_table = true;
-                        opaque_formula_cells.add(`${row}:${col}`);
+                        opaque_formula_cells.add(row * SHEET_COLUMN_SPAN + col);
                         data_table_inputs = ['r1', 'r2'].flatMap((attribute) => {
                             const input = get_tag_attr(
                                 xml,
@@ -995,31 +1003,38 @@ function parse_worksheet_core(
 
                 if (t === 's') {
                     // Shared string (already decoded during SST parsing)
-                    const idx = v_bytes !== null ? parseInt(utf8_text(v_bytes), 10) : -1;
+                    const idx = value ? parseInt(utf8_text(xml, v_start, v_end), 10) : -1;
                     if (idx >= 0 && idx < sst.length) {
                         const entry = sst[idx];
                         raw = typeof entry === 'string' ? entry : entry.text;
-                        richText = resolve_shared_rich(idx, style);
+                        packed_kind = XLSX_CELL_SHARED;
+                        packed_value = idx;
+                        if (effective_formula !== undefined) {
+                            richText = cells.shared_rich(idx, cells.font(slot));
+                        }
                     }
                     formatted = raw !== null ? String(raw) : '';
                 } else if (t === 'b') {
                     // Boolean
                     if (
-                        v_bytes?.length === 1
-                        && (v_bytes[0] === 0x30 || v_bytes[0] === 0x31)
+                        v_end - v_start === 1
+                        && (xml[v_start] === 0x30 || xml[v_start] === 0x31)
                     ) {
-                        raw = v_bytes[0] === 0x31;
+                        raw = xml[v_start] === 0x31;
+                        packed_kind = XLSX_CELL_BOOLEAN;
+                        packed_value = raw ? 1 : 0;
                         formatted = raw ? 'TRUE' : 'FALSE';
                     }
                 } else if (t === 'e') {
                     // Error
+                    whole_cell = true;
                     raw = cached ?? null;
                     formatted = raw !== null ? String(raw) : '';
                     rawType = 'error';
                 } else if (t === 'str') {
                     // Inline formula string result: an ST_Xstring, escaped
                     // as shared and inline string text is.
-                    raw = v_bytes !== null ? decode_xstring(decode_xml(utf8_text(v_bytes))) : null;
+                    raw = value ? decode_xstring(decode_xml(utf8_text(xml, v_start, v_end))) : null;
                     formatted = raw !== null ? String(raw) : '';
                 } else if (t === 'inlineStr') {
                     // Inline string — same rich-run parsing as shared strings.
@@ -1038,33 +1053,31 @@ function parse_worksheet_core(
                             raw = parsed;
                         } else {
                             raw = parsed.text;
-                            richText = resolve_rich_text_runs(parsed, font_to_style(style));
+                            richText = resolve_rich_text_runs(parsed, font_to_style(cells.font(slot)));
                         }
                     }
                     formatted = raw !== null ? String(raw) : '';
                 } else if (t === 'd') {
                     // ISO 8601 date cell
-                    if (v_bytes !== null && v_bytes.length > 0) {
-                        const value = utf8_text(v_bytes);
-                        raw = value;
-                        formatted = value;
+                    whole_cell = true;
+                    if (v_end > v_start) {
+                        const text = utf8_text(xml, v_start, v_end);
+                        raw = text;
+                        formatted = text;
                         rawType = 'date';
                     }
                 } else {
                     // Numeric (default) — includes dates, formulas with numeric results
-                    const num = v_bytes === null ? null : parse_finite_number_utf8(v_bytes);
+                    num = value ? parse_finite_number_utf8(xml, undefined, v_start, v_end) : null;
                     if (num !== null) {
-                        if (number_format && number_format_is_date(number_format, num)) {
-                            raw = is_valid_excel_date_serial(num, datemode)
-                                ? serial_to_iso(num, datemode)
-                                : num;
-                            if (typeof raw === 'string') rawType = 'date';
-                        } else {
-                            raw = num;
+                        packed_kind = XLSX_CELL_NUMBER;
+                        packed_value = num;
+                        // Formatted when its row is stored, unless it is a
+                        // formula's cell, which is held whole.
+                        raw = num;
+                        if (effective_formula !== undefined) {
+                            ({ raw, formatted, rawType } = cells.numeric_cell(num, slot));
                         }
-                        formatted = number_format
-                            ? format_number_value(num, number_format)
-                            : format_value(num, xf_index, xfs, format_map, datemode);
                     }
                 }
 
@@ -1115,17 +1128,41 @@ function parse_worksheet_core(
                         }
                     }
                 }
+                if (cells.length >= MAX_WORKBOOK_CELLS) {
+                    // Bounds the packed cells during the scan so a single
+                    // pathological sheet can't exhaust memory before the
+                    // cumulative budget is enforced below. A lone sheet can
+                    // never legitimately exceed the whole-workbook cell cap;
+                    // the real budget is assert_safe_sheet_shape() below.
+                    throw new Error(
+                        `Spreadsheet has too many cells to open safely (max ${MAX_WORKBOOK_CELLS.toLocaleString()})`
+                    );
+                }
+                if (effective_formula === undefined && !whole_cell && !richText) {
+                    if (typeof raw === 'string' && packed_kind === XLSX_CELL_BLANK) {
+                        cells.add_text(row, col, slot, raw);
+                    } else {
+                        cells.add(row, col, packed_kind, slot, packed_value);
+                    }
+                    return;
+                }
+                const number_format = cells.number_format(slot);
+                // Built without spreads: this runs once per formula of a sheet.
+                const style = cells.font(slot);
                 const cell: CellData = {
                     raw,
                     formatted,
                     rawType,
-                    ...(effective_formula !== undefined ? { formula: effective_formula } : {}),
-                    ...(formula_result_pending ? { formulaResultPending: true as const } : {}),
-                    ...style,
+                    bold: style.bold,
+                    italic: style.italic,
                 };
-                if (rawType === 'date' && v_bytes !== null) {
-                    const parsed_number = parse_finite_number_utf8(v_bytes);
-                    const date_number = parsed_number
+                if (effective_formula !== undefined) cell.formula = effective_formula;
+                if (formula_result_pending) cell.formulaResultPending = true;
+                if (style.underline) cell.underline = true;
+                if (style.strikethrough) cell.strikethrough = true;
+                if (rawType === 'date' && value) {
+                    const date_number = num
+                        ?? parse_finite_number_utf8(xml, undefined, v_start, v_end)
                         ?? (typeof raw === 'string' ? iso_to_serial(raw, datemode) : null);
                     if (date_number !== null) cell.numericRaw = date_number;
                 }
@@ -1133,40 +1170,24 @@ function parse_worksheet_core(
                 if (number_format) cell.numberFormat = number_format;
                 if (t === 'd') cell.xlsxIsoDate = true;
                 if (richText) cell.richText = richText;
-                cells.set(`${row}:${col}`, cell);
-                // Defensive pre-check: bound the in-progress cell map during
-                // streaming parse so a single pathological sheet can't exhaust
-                // memory before the cumulative budget is enforced below. A lone
-                // sheet can never legitimately exceed the whole-workbook cell
-                // cap, so MAX_WORKBOOK_CELLS is the correct ceiling here; the
-                // real per-workbook budget is assert_safe_sheet_shape() (line ~406).
-                if (cells.size > MAX_WORKBOOK_CELLS) {
-                    throw new Error(
-                        `Spreadsheet has too many cells to open safely (max ${MAX_WORKBOOK_CELLS.toLocaleString()})`
-                    );
-                }
+                cells.add_object(row, col, slot, cell);
             },
         });
         // Numbered empty rows are structural worksheet rows. They have no cell
         // callback, but an appended blank row must survive reload and continue
         // to define the physical tail of a non-zero-width worksheet.
-        const lower_bound_cell = (wanted: number): number => {
+        const holds_cell = (owner: { readonly inner_start: number }): boolean => {
             let low = 0;
-            let high = live_cell_starts.length;
+            let high = filled_owners.length;
             while (low < high) {
                 const middle = (low + high) >>> 1;
-                if (live_cell_starts[middle] < wanted) low = middle + 1;
+                if (filled_owners[middle] < owner.inner_start) low = middle + 1;
                 else high = middle;
             }
-            return low;
+            return filled_owners[low] === owner.inner_start;
         };
         for (const [row, owners] of physical_rows) {
-            const has_blank_owner = owners.some((owner) => {
-                const first = lower_bound_cell(owner.inner_start);
-                return first >= live_cell_starts.length
-                    || live_cell_starts[first] >= owner.inner_end;
-            });
-            if (has_blank_owner && row + 1 > max_row) max_row = row + 1;
+            if (row + 1 > max_row && !owners.every(holds_cell)) max_row = row + 1;
         }
     }
 
@@ -1179,9 +1200,31 @@ function parse_worksheet_core(
     // a link Excel does not — and, worse, disagree with the writer, which
     // locates the live section the same way. The section is small, unlike the
     // `<sheetData>` bodies iter_elements usually walks, so this is free here.
-    for (const scanned_link of scan_worksheet_hyperlinks(xml)) {
+    const links: { scanned: ReturnType<typeof scan_worksheet_hyperlinks>[number]; cell_ref: ReturnType<typeof parse_cell_ref> }[] = [];
+    // The record of each cell a link may name, found in one pass over the cells.
+    const linked_rows = new Map<number, Map<number, number>>();
+    for (const scanned of scan_worksheet_hyperlinks(xml)) {
+        const cell_ref = parse_cell_ref(scanned.ref);
+        links.push({ scanned, cell_ref });
+        const range = cell_ref ? null : parse_link_ref(scanned.ref);
+        const row = cell_ref?.row ?? range?.firstRow;
+        if (row !== undefined && !linked_rows.has(row)) linked_rows.set(row, new Map());
+    }
+    if (linked_rows.size > 0) {
+        let seen_row = -1;
+        let records: Map<number, number> | undefined;
+        for (let at = 0; at < cells.length; at++) {
+            const row = cells.row(at);
+            if (row !== seen_row) {
+                seen_row = row;
+                records = linked_rows.get(row);
+            }
+            // A cell written twice is the later record's.
+            records?.set(cells.col(at), at);
+        }
+    }
+    for (const { scanned: scanned_link, cell_ref } of links) {
             const ref = scanned_link.ref;
-            const cell_ref = parse_cell_ref(ref);
             const range = cell_ref ? null : parse_link_ref(ref);
             const hyperlink = scanned_link_target(scanned_link, sheet_rels);
             if (hyperlink === null) continue;
@@ -1202,12 +1245,13 @@ function parse_worksheet_core(
                 target = { row: range.firstRow, col: range.firstColumn };
             }
             const { row, col } = target!;
-            const key = `${row}:${col}`;
-            let cell = cells.get(key);
+            const records = linked_rows.get(row)!;
+            const at = records.get(col);
+            let cell = at === undefined ? undefined : cells.own_object(at);
             if (!cell) {
                 // Same in-progress ceiling as the cell loop above — hyperlink
                 // refs are attacker-controlled and must not bypass it.
-                if (cells.size >= MAX_WORKBOOK_CELLS) {
+                if (cells.length >= MAX_WORKBOOK_CELLS) {
                     throw new Error(
                         `Spreadsheet has too many cells to open safely (max ${MAX_WORKBOOK_CELLS.toLocaleString()})`
                     );
@@ -1218,7 +1262,8 @@ function parse_worksheet_core(
                 cell = display !== null && display !== ''
                     ? { raw: display, formatted: display, bold: false, italic: false }
                     : { raw: null, formatted: '', bold: false, italic: false };
-                cells.set(key, cell);
+                records.set(col, cells.length);
+                cells.add_object(row, col, cells.style_slot(0), cell);
                 if (row + 1 > max_row) max_row = row + 1;
                 if (col + 1 > max_col) max_col = col + 1;
             }
@@ -1226,20 +1271,9 @@ function parse_worksheet_core(
             if (range_offset) cell.hyperlinkRangeOffset = range_offset;
     }
 
-    const sorted_formula_cells: number[] = [];
-    for (const [key, cell] of cells) {
-        if (cell.formula === undefined && !opaque_formula_cells.has(key)) continue;
-        const [row, column] = key.split(':').map(Number);
-        sorted_formula_cells.push(row * 16_384 + column);
-    }
-    sorted_formula_cells.sort((left, right) => left - right);
-    for (const number of sorted_formula_cells) {
-        formula_cells.push(Math.floor(number / 16_384), number % 16_384);
-    }
-
     // A dimension alone does not create rows, but numbered blank `<row>` elements
     // do. Columns still follow the dimension when a cell-free sheet declares one.
-    const has_physical_rows = cells.size > 0 || max_row > 0;
+    const has_physical_rows = cells.length > 0 || max_row > 0;
     let row_count = !has_physical_rows
         ? 0
         : dim && dim.row_count > 0 ? Math.max(dim.row_count, max_row) : max_row;
@@ -1258,6 +1292,18 @@ function parse_worksheet_core(
 
     // Validate final shape (catches cells beyond the caps and merge count)
     assert_safe_sheet_shape(budget, row_count, col_count, merges.length);
+
+    // Every formula's cell and every data table cell, in row-major order. Listed
+    // once the shape is known to hold every cell.
+    const sorted_formula_cells = new Set<number>(opaque_formula_cells);
+    if (cells.holds_formulas) {
+        visit_live_records(cells, row_count, col_count, (at, row, col) => {
+            if (cells.has_formula(at)) sorted_formula_cells.add(row * SHEET_COLUMN_SPAN + col);
+        });
+    }
+    for (const number of Float64Array.from(sorted_formula_cells).sort()) {
+        formula_cells.push(Math.floor(number / SHEET_COLUMN_SPAN), number % SHEET_COLUMN_SPAN);
+    }
 
     // Clamp merges to the validated bounds. They stay ranges: covered cells
     // are answered by a range lookup, never expanded one by one.
@@ -1287,7 +1333,7 @@ function parse_worksheet_core(
     const merged_cells = new MergeIndex(normalized_merges);
 
     return {
-        cells,
+        table: cells,
         merged_cells,
         merges: normalized_merges,
         hyperlinkRanges,
@@ -1441,7 +1487,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
         sheets.push({
             name: entry.name,
             worksheetId: entry.worksheetId,
-            rows: densify(working),
+            rows: densify(packed_to_working(working)),
             merges: working.merges,
             columnCount: working.col_count,
             rowCount: working.row_count,
@@ -1477,7 +1523,7 @@ export async function parse_xlsx(buffer: Uint8Array): Promise<{ data: WorkbookDa
         if (layout) first.layout = layout.inputs;
         if (names) first.names = names.graph;
     }
-    return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: [] };
+    return { data: { sheets, hasFormatting: packed_has_formatting(workings) }, warnings: [] };
 }
 
 // The streaming and dense readers publish the same optional records.
@@ -1533,7 +1579,9 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
             worksheet_scan_input(ws_content), sst, xfs, fonts, format_map, datemode, budget,
             worksheet_rels(zip, sheet_path), sheet_index, sheet_names, tables, groups, names, layout,
         );
-        has_formatting ||= working_has_formatting([working]);
+        // The working set holds packed values and decoded text, no view of the part.
+        release_bytes(ws_content);
+        has_formatting ||= packed_has_formatting([working]);
         three_d.push(working.three_d_formula_dependencies);
         on_edit.push(working.formula_cache.onEdit);
         const sheet = make_streaming_sheet(

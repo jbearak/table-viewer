@@ -23,6 +23,13 @@ export interface FileStat {
 export interface FileSystemPort {
     stat(resource: ResourceUriLike): Promise<FileStat>;
     read_file(resource: ResourceUriLike): Promise<Uint8Array>;
+    /**
+     * The `content_digest` of what `read_file` would return, and its length,
+     * without holding the file in memory: a caller that only checks whether a
+     * file is unchanged already holds one copy. Absent where the host can only
+     * read a file whole.
+     */
+    read_digest?(resource: ResourceUriLike): Promise<{ readonly digest: string; readonly byteLength: number }>;
     /** Viewer saves use the host's ordinary filesystem write after conflict checks. */
     write_file(resource: ResourceUriLike, content: Uint8Array): Promise<void>;
 }

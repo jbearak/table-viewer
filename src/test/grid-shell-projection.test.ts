@@ -328,6 +328,7 @@ vi.mock('../webview/use-row-loader', () => ({
                 }),
             ),
             get_page_size: () => grid_mock.page_size,
+            get_max_resident_pages: () => 50,
             resident_row_ranges: () => grid_mock.resident_row_ranges,
             present_saved_cells: () => {},
             restore_saved_cells: () => false,
@@ -11816,6 +11817,20 @@ describe('GridShell find', () => {
         expect(await find(ref, 'needle')).toEqual({ kind: 'stopped' });
         expect(selected_cell()).toBeUndefined();
         expect(grid_mock.unpin_rows).toHaveBeenCalled();
+    });
+
+    it('loads neighbouring pages as one range, in larger chunks once the search goes on', async () => {
+        rows_of([]);
+        const ref = await render_find({}, 5_000);
+        grid_mock.ensure_rows_loaded.mockClear();
+        expect(await find(ref, 'zzz')).toEqual({ kind: 'none' });
+        const size = grid_mock.page_size;
+        const chunks: [number, number, string][] = [[0, 8 * size - 1, 'abandon']];
+        for (let start = 8 * size; start < 5_000; start += 16 * size) {
+            chunks.push([start, Math.min(5_000, start + 16 * size) - 1, 'abandon']);
+        }
+        expect(chunks.length).toBeGreaterThan(3);
+        expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual(chunks);
     });
 
     it('a Pending Row edit during a scan stops it rather than reporting stale text', async () => {

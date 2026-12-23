@@ -2,10 +2,18 @@ import type { CellHyperlink, RichText } from '../cell-content';
 import type { RenderedCell } from './interface';
 
 const NULL_IDX = -1;
+/** The raw text is that of the number in the column's `numbers`. */
+const NUMBER_IDX = -2;
+/** Whole numbers below this repeat, so their text is pooled like any other:
+ *  that reads faster than making it again, and needs no `numbers`. */
+const POOLED_NUMBER_LIMIT = 10_000;
 const BOLD = 1, ITALIC = 2, UNDERLINE = 4, STRIKETHROUGH = 8, HAS_EXTRAS = 16;
 const FORMULA_RESULT_PENDING = 32, DATE_1904 = 64, XLSX_ISO_DATE = 128;
 const TYPE_STRING = 1, TYPE_NUMBER = 2, TYPE_BOOLEAN = 3, TYPE_EMPTY = 4, TYPE_DATE = 5,
     TYPE_ERROR = 6;
+/** The `rawType` each TYPE_* stands for; 0 is a cell given none. */
+const DECODED_TYPES: readonly RenderedCell['rawType'][]
+    = [undefined, 'string', 'number', 'boolean', 'empty', 'date', 'error'];
 
 /** Sparse per-cell metadata that only exceptional cells carry. Immutable
  *  objects supplied by the parser are stored by reference and shared with
@@ -17,16 +25,28 @@ interface CellExtras {
     formula?: string;
 }
 
+/** One column's values by row. Most columns need only `rawIdx`, so the rest are
+ *  allocated for a column when one of its cells first uses them. */
+interface StoredColumn {
+    /** Pool index of the raw text, NUMBER_IDX, or NULL_IDX for a null cell. */
+    readonly rawIdx: Int32Array;
+    /** Numbers whose raw text is `String(number)`: 8 bytes, where the text of
+     *  a number seen once costs a string and a pool entry. */
+    numbers?: Float64Array;
+    /** Pool index of a display text that differs from the raw text, else NULL_IDX. */
+    fmtIdx?: Int32Array;
+    numberFormatIdx?: Int32Array;
+    /** For display-text cells with an underlying scalar, else NaN. */
+    numericRaw?: Float64Array;
+}
+
 export class ColumnarStore {
     private constructor(
         private readonly rows: number,
         private readonly cols: number,
         private readonly pool: string[],
-        private readonly rawIdx: Int32Array,
-        private readonly fmtIdx: Int32Array,
-        private readonly numberFormatIdx: Int32Array | undefined,
-        /** Lazily allocated for display-text cells with an underlying scalar. */
-        private readonly numericRaw: Float64Array | undefined,
+        private readonly columns: readonly StoredColumn[],
+        /** Keyed, like `types`, by linear cell index (row * cols + col). */
         private readonly flags: Uint8Array,
         private readonly types: Uint8Array,
         /** Keyed by linear cell index (row * cols + col). */
@@ -93,19 +113,23 @@ export class ColumnarStore {
     }
 
     private read_cell(row: number, column: number): RenderedCell | null {
+        const stored = this.columns[column];
+        const raw_index = stored.rawIdx[row];
+        if (raw_index === NULL_IDX) return null;
         const index = row * this.cols + column;
-        if (this.rawIdx[index] === NULL_IDX) return null;
         const flags = this.flags[index];
+        const format_text_index = stored.fmtIdx === undefined ? NULL_IDX : stored.fmtIdx[row];
+        const raw = raw_index === NUMBER_IDX ? String(stored.numbers![row]) : this.pool[raw_index];
         const cell: RenderedCell = {
-            raw: this.pool[this.rawIdx[index]],
-            formatted: this.pool[this.fmtIdx[index]],
+            raw,
+            formatted: format_text_index === NULL_IDX ? raw : this.pool[format_text_index],
             bold: (flags & BOLD) !== 0,
             italic: (flags & ITALIC) !== 0,
-            rawType: decode_type(this.types[index]),
+            rawType: DECODED_TYPES[this.types[index]],
         };
         if ((flags & UNDERLINE) !== 0) cell.underline = true;
         if ((flags & STRIKETHROUGH) !== 0) cell.strikethrough = true;
-        const format_index = this.numberFormatIdx?.[index] ?? NULL_IDX;
+        const format_index = stored.numberFormatIdx === undefined ? NULL_IDX : stored.numberFormatIdx[row];
         if (format_index !== NULL_IDX) {
             cell.numberFormat = {
                 code: this.pool[format_index],
@@ -114,8 +138,9 @@ export class ColumnarStore {
         }
         if ((flags & XLSX_ISO_DATE) !== 0) cell.xlsxIsoDate = true;
         if ((flags & FORMULA_RESULT_PENDING) !== 0) cell.formulaResultPending = true;
-        const numeric_raw = this.numericRaw?.[index] ?? Number.NaN;
-        if (!Number.isNaN(numeric_raw)) cell.numericRaw = numeric_raw;
+        if (stored.numericRaw !== undefined && !Number.isNaN(stored.numericRaw[row])) {
+            cell.numericRaw = stored.numericRaw[row];
+        }
         // The HAS_EXTRAS bit keeps plain-cell reads off the map entirely, so
         // one linked cell doesn't turn every read into a hash probe.
         if ((flags & HAS_EXTRAS) !== 0) {
@@ -131,18 +156,22 @@ export class ColumnarStore {
     static Builder = class {
         private readonly pool: string[] = [''];           // index 0 = ""
         private readonly poolMap = new Map<string, number>([['', 0]]);
-        private readonly rawIdx: Int32Array;
-        private readonly fmtIdx: Int32Array;
-        private numberFormatIdx: Int32Array | undefined;
-        private numericRaw: Float64Array | undefined;
+        private readonly columns: StoredColumn[] = [];
         private readonly flags: Uint8Array;
         private readonly types: Uint8Array;
         private readonly extras = new Map<number, CellExtras>();
 
         constructor(private readonly rows: number, private readonly cols: number) {
             const n = rows * cols;
-            this.rawIdx = new Int32Array(n).fill(NULL_IDX);
-            this.fmtIdx = new Int32Array(n).fill(NULL_IDX);
+            for (let c = 0; c < cols; c++) {
+                this.columns.push({
+                    rawIdx: new Int32Array(rows).fill(NULL_IDX),
+                    numbers: undefined,
+                    fmtIdx: undefined,
+                    numberFormatIdx: undefined,
+                    numericRaw: undefined,
+                });
+            }
             this.flags = new Uint8Array(n);
             this.types = new Uint8Array(n);
         }
@@ -153,7 +182,8 @@ export class ColumnarStore {
             return idx;
         }
 
-        set(r: number, c: number, cell: RenderedCell | null): void {
+        /** `number`: the number `cell.raw` is the `String` of, when it is one. */
+        set(r: number, c: number, cell: RenderedCell | null, number?: number): void {
             const i = r * this.cols + c;
             if (r < 0 || r >= this.rows || c < 0 || c >= this.cols) {
                 throw new RangeError(`cell (${r},${c}) out of bounds for ${this.rows}x${this.cols} store`);
@@ -161,28 +191,37 @@ export class ColumnarStore {
             // Overwrites are rare (fills write each index once), so only pay
             // the sparse cleanup when this index actually held optional data.
             if ((this.flags[i] & HAS_EXTRAS) !== 0) this.extras.delete(i);
-            if (this.numberFormatIdx) this.numberFormatIdx[i] = NULL_IDX;
-            if (this.numericRaw) this.numericRaw[i] = Number.NaN;
+            const column = this.columns[c];
+            if (column.fmtIdx) column.fmtIdx[r] = NULL_IDX;
+            if (column.numberFormatIdx) column.numberFormatIdx[r] = NULL_IDX;
+            if (column.numericRaw) column.numericRaw[r] = Number.NaN;
             if (cell === null) {
-                this.rawIdx[i] = NULL_IDX;
-                this.fmtIdx[i] = NULL_IDX;
+                column.rawIdx[r] = NULL_IDX;
                 this.flags[i] = 0;
                 return;
             }
             // raw === null normalised to '' — consistent with interface's null = empty cell semantics
             const raw = cell.raw ?? '';
-            this.rawIdx[i] = this.intern(raw);
-            // Most cells show their raw text; one pool lookup serves both.
-            this.fmtIdx[i] = cell.formatted === raw ? this.rawIdx[i] : this.intern(cell.formatted);
+            if (number === undefined
+                || (number >= 0 && number < POOLED_NUMBER_LIMIT && Number.isInteger(number))) {
+                column.rawIdx[r] = this.intern(raw);
+            } else {
+                column.numbers ??= new Float64Array(this.rows);
+                column.numbers[r] = number;
+                column.rawIdx[r] = NUMBER_IDX;
+            }
+            // Most cells show their raw text and need no second index.
+            if (cell.formatted !== raw) {
+                column.fmtIdx ??= new Int32Array(this.rows).fill(NULL_IDX);
+                column.fmtIdx[r] = this.intern(cell.formatted);
+            }
             let flags = (cell.bold ? BOLD : 0)
                 | (cell.italic ? ITALIC : 0)
                 | (cell.underline ? UNDERLINE : 0)
                 | (cell.strikethrough ? STRIKETHROUGH : 0);
             if (cell.numberFormat) {
-                if (!this.numberFormatIdx) {
-                    this.numberFormatIdx = new Int32Array(this.rawIdx.length).fill(NULL_IDX);
-                }
-                this.numberFormatIdx[i] = this.intern(cell.numberFormat.code);
+                column.numberFormatIdx ??= new Int32Array(this.rows).fill(NULL_IDX);
+                column.numberFormatIdx[r] = this.intern(cell.numberFormat.code);
                 if (cell.numberFormat.date1904) flags |= DATE_1904;
             }
             if (cell.xlsxIsoDate) flags |= XLSX_ISO_DATE;
@@ -191,10 +230,8 @@ export class ColumnarStore {
                 if (!Number.isFinite(cell.numericRaw)) {
                     throw new Error('numericRaw must be finite');
                 }
-                if (!this.numericRaw) {
-                    this.numericRaw = new Float64Array(this.rawIdx.length).fill(Number.NaN);
-                }
-                this.numericRaw[i] = cell.numericRaw;
+                column.numericRaw ??= new Float64Array(this.rows).fill(Number.NaN);
+                column.numericRaw[r] = cell.numericRaw;
             }
             this.types[i] = encode_type(cell.rawType);
             if (cell.richText || cell.hyperlink || cell.formula) {
@@ -213,9 +250,9 @@ export class ColumnarStore {
 
         build(): ColumnarStore {
             return new ColumnarStore(
-                this.rows, this.cols, this.pool,
-                this.rawIdx, this.fmtIdx, this.numberFormatIdx, this.numericRaw,
-                this.flags, this.types, this.extras,
+                // Copied to its own length: a pushed array keeps room to grow.
+                this.rows, this.cols, this.pool.slice(),
+                this.columns, this.flags, this.types, this.extras,
             );
         }
     };
@@ -230,17 +267,5 @@ function encode_type(type: RenderedCell['rawType']): number {
         case 'error': return TYPE_ERROR;
         case 'empty': return TYPE_EMPTY;
         default: return 0;
-    }
-}
-
-function decode_type(type: number): RenderedCell['rawType'] {
-    switch (type) {
-        case TYPE_STRING: return 'string';
-        case TYPE_NUMBER: return 'number';
-        case TYPE_BOOLEAN: return 'boolean';
-        case TYPE_DATE: return 'date';
-        case TYPE_ERROR: return 'error';
-        case TYPE_EMPTY: return 'empty';
-        default: return undefined;
     }
 }

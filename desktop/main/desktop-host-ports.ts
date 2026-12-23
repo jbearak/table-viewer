@@ -12,6 +12,7 @@ import type {
 } from '../../src/host-ports';
 import type { ResourceUriLike } from '../../src/resource-identity';
 import { write_file_atomic } from '../../src/atomic-file-write';
+import { incremental_content_digest } from '../../src/content-digest';
 
 function file_path_of(resource: ResourceUriLike): string {
     if (resource.scheme.toLowerCase() !== 'file') {
@@ -35,6 +36,9 @@ function assert_regular_file(stat: fs.Stats): void {
 /** Non-blocking where the platform has it, so opening a FIFO returns at once. */
 const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
 
+/** What a digest read holds of the file at once. */
+const DIGEST_CHUNK_BYTES = 1024 * 1024;
+
 export const node_file_system_port: FileSystemPort = {
     async stat(resource) {
         const stat = await fs.promises.stat(file_path_of(resource));
@@ -46,6 +50,23 @@ export const node_file_system_port: FileSystemPort = {
         try {
             assert_regular_file(await handle.stat());
             return await handle.readFile();
+        } finally {
+            await handle.close();
+        }
+    },
+    async read_digest(resource) {
+        const handle = await fs.promises.open(file_path_of(resource), READ_FLAGS);
+        try {
+            assert_regular_file(await handle.stat());
+            const hash = incremental_content_digest();
+            const chunk = Buffer.allocUnsafe(DIGEST_CHUNK_BYTES);
+            let byteLength = 0;
+            for (;;) {
+                const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+                if (bytesRead === 0) return { digest: hash.digest(), byteLength };
+                hash.update(chunk.subarray(0, bytesRead));
+                byteLength += bytesRead;
+            }
         } finally {
             await handle.close();
         }

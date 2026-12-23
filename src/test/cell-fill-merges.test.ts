@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { make_streaming_sheet, working_has_formatting } from '../data-source/cell-fill';
+import { make_streaming_sheet, packed_has_formatting } from '../data-source/cell-fill';
 import { MergeIndex } from '../webview/merge-index';
 import type { CellData, MergeRange } from '../types';
+import { packed_table } from './helpers/packed-cells';
 
 function fastest_ms(run: () => unknown, repeats = 3): number {
     let best = Infinity;
@@ -21,16 +22,17 @@ function fastest_ms(run: () => unknown, repeats = 3): number {
 function sheet(rows: number, columns: number, full = false) {
     const merges: MergeRange[] = [];
     for (let c = 1; c < columns; c++) merges.push({ startRow: 0, startCol: c, endRow: rows - 1, endCol: c });
-    const cells = new Map<string, CellData>();
+    const cells: [number, number, CellData][] = [];
     for (let r = 0; r < rows; r++) {
         for (let c = 0; c < (full ? columns : 1); c++) {
-            cells.set(`${r}:${c}`, { raw: r, formatted: String(r), bold: false, italic: false });
+            cells.push([r, c, { raw: r, formatted: String(r), bold: false, italic: false }]);
         }
     }
+    const table = packed_table(cells);
     return () => {
         let covered = 0;
         make_streaming_sheet('S', {
-            cells,
+            table,
             merged_cells: new MergeIndex(merges),
             row_count: rows,
             col_count: columns,
@@ -64,14 +66,14 @@ describe('formatting scan over many merges', () => {
     function scan(rows: number, columns: number, bold: boolean) {
         const merges: MergeRange[] = [];
         for (let c = 1; c < columns; c++) merges.push({ startRow: 0, startCol: c, endRow: rows - 1, endCol: c });
-        const cells = new Map<string, CellData>();
+        const cells: [number, number, CellData][] = [];
         for (let r = 0; r < rows; r++) {
             for (let c = 0; c < columns; c++) {
-                cells.set(`${r}:${c}`, { raw: r, formatted: String(r), bold: bold && r > 0 && c > 0, italic: false });
+                cells.push([r, c, { raw: r, formatted: String(r), bold: bold && r > 0 && c > 0, italic: false }]);
             }
         }
-        const working = { cells, merged_cells: new MergeIndex(merges), row_count: rows, col_count: columns };
-        return () => working_has_formatting([working]);
+        const working = { table: packed_table(cells), merged_cells: new MergeIndex(merges), row_count: rows, col_count: columns };
+        return () => packed_has_formatting([working]);
     }
 
     it('does not walk every merge on a row for each stored cell', () => {

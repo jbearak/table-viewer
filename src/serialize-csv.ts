@@ -6,7 +6,7 @@ import { MAX_CSV_FIELD_BYTES } from './spreadsheet-safety';
 export interface CsvSerializationOptions {
     readonly delimiter: ',' | '\t';
     readonly edits?: Readonly<Record<string, string>>;
-    readonly originalColumnCounts?: readonly number[];
+    readonly originalColumnCounts?: ArrayLike<number>;
     readonly lineEnding?: '\r\n' | '\r' | '\n';
     readonly headerLine?: string;
     /** Whether untouched data row `row` was a bare blank line in the source
@@ -68,10 +68,12 @@ export function prepare_csv_serializer(
         }
         let edited = false;
         for (let c = 0; c < col_count; c++) {
-            const key = `${r}:${c}`;
-            const has_edit = edits !== undefined && Object.prototype.hasOwnProperty.call(edits, key);
+            // A key is built only in a row that holds an edit: most rows of a
+            // large file hold none.
+            const key = max_edit_column === undefined ? undefined : `${r}:${c}`;
+            const has_edit = key !== undefined && Object.prototype.hasOwnProperty.call(edits, key);
             if (has_edit) edited = true;
-            const value = has_edit ? edits[key] : get_raw_cell_text(row[c]?.raw ?? null);
+            const value = has_edit ? edits![key] : get_raw_cell_text(row[c]?.raw ?? null);
             fields.push(quote_field(value, delimiter));
         }
         if (
@@ -129,7 +131,7 @@ export function serialize_csv(
     rows: Iterable<(CellData | null)[]>,
     delimiter: ',' | '\t',
     edits?: Record<string, string>,
-    original_column_counts?: number[],
+    original_column_counts?: ArrayLike<number>,
     line_ending: '\r\n' | '\r' | '\n' = '\n',
     header_line?: string,
 ): string {

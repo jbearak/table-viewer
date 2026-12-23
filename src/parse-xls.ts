@@ -1,3 +1,4 @@
+import { release_bytes } from './release-bytes';
 import { randomBytes } from 'node:crypto';
 import { read_compound_file_stream } from './ole-compound-file';
 import { MergeIndex } from './webview/merge-index';
@@ -11,15 +12,12 @@ import {
     type WorkbookBudget,
 } from './spreadsheet-safety';
 import {
-    BLANK_CELL,
-    cell_has_formatting,
     densify,
     make_streaming_sheet,
-    render_cell,
-    working_has_formatting,
-    type CellSink,
-    type SparseCellSink,
-    type WorkingSet,
+    packed_has_formatting,
+    packed_to_working,
+    type PackedCellTable,
+    type PackedSheet,
     type StreamingSheet,
     type StreamingWorkbook,
 } from './data-source/cell-fill';
@@ -854,17 +852,6 @@ function get_raw_numeric_cell_value(
 
 // --- Layer 2: Sheet Parser ---
 
-/**
- * The sparse working set for one parsed .xls worksheet, before densification.
- * Extends the shared {@link WorkingSet} shape (cells / merged_cells / dims) with
- * the per-sheet normalized merge ranges, mirroring the .xlsx parser. The
- * null/blank rule, fill seam, densification and hasFormatting computation all
- * live in `./data-source/cell-fill`.
- */
-interface SheetWorking extends WorkingSet {
-    merges: MergeRange[];
-}
-
 const CELL_NUMBER = 1;
 const CELL_SST = 2;
 const CELL_TEXT = 3;
@@ -897,8 +884,9 @@ interface XlsCellContext {
  * A cell written twice keeps both records; the later one wins, as when the
  * records were set into a map one by one.
  */
-class XlsCellTable {
+class XlsCellTable implements PackedCellTable {
     length = 0;
+    ascending = true;
     private rows: Uint16Array;
     private cols: Uint16Array;
     private kinds: Uint8Array;
@@ -924,6 +912,9 @@ class XlsCellTable {
     add(row: number, col: number, kind: number, xf_index: number, value: number): void {
         if (this.length === this.rows.length) this.grow();
         const at = this.length++;
+        if (at > 0 && (row < this.rows[at - 1] || (row === this.rows[at - 1] && col <= this.cols[at - 1]))) {
+            this.ascending = false;
+        }
         this.rows[at] = row;
         this.cols[at] = col;
         this.kinds[at] = kind;
@@ -980,6 +971,11 @@ class XlsCellTable {
         }
     }
 
+    release(): void {
+        for (const array of [this.rows, this.cols, this.kinds, this.xf_indexes, this.values]) release_bytes(array);
+        this.length = 0;
+    }
+
     private grow(): void {
         const size = this.rows.length * 2;
         const grown = <T extends Uint8Array | Uint16Array | Float64Array>(old: T, made: T): T => {
@@ -995,156 +991,8 @@ class XlsCellTable {
 }
 
 /** One parsed .xls worksheet: its packed cells, merges and dimensions. */
-interface PackedSheetWorking {
-    table: XlsCellTable;
-    merged_cells: MergeIndex;
+interface PackedSheetWorking extends PackedSheet {
     merges: MergeRange[];
-    row_count: number;
-    col_count: number;
-}
-
-/**
- * The records of `table` grouped by row, in record order within a row, for
- * rows below `row_count` (and columns below `col_count`): row r's records are
- * `order[row_start[r]] .. order[row_start[r + 1] - 1]`.
- */
-function records_by_row(
-    table: XlsCellTable,
-    row_count: number,
-    col_count: number,
-): { row_start: Int32Array; order: Int32Array } {
-    const inside = (at: number) => table.row(at) < row_count && table.col(at) < col_count;
-    const row_start = new Int32Array(row_count + 1);
-    for (let at = 0; at < table.length; at++) if (inside(at)) row_start[table.row(at) + 1]++;
-    for (let r = 0; r < row_count; r++) row_start[r + 1] += row_start[r];
-    const next = row_start.slice(0, row_count);
-    const order = new Int32Array(row_start[row_count]);
-    for (let at = 0; at < table.length; at++) if (inside(at)) order[next[table.row(at)]++] = at;
-    return { row_start, order };
-}
-
-/**
- * Marks, among one row's records `order[from] .. order[to - 1]`, each that a
- * later record of the same cell replaces: `last[col]` is left holding the
- * position of the record that wins each column.
- */
-function last_record_per_column(
-    table: XlsCellTable,
-    order: Int32Array,
-    from: number,
-    to: number,
-    last: Int32Array,
-): void {
-    for (let at = from; at < to; at++) last[table.col(order[at])] = at;
-}
-
-/** The Map working set the densifying parser and `fill` read. */
-function packed_to_working(packed: PackedSheetWorking): SheetWorking {
-    const cells = new Map<string, CellData>();
-    const { table } = packed;
-    for (let at = 0; at < table.length; at++) {
-        cells.set(`${table.row(at)}:${table.col(at)}`, table.cell(at));
-    }
-    return {
-        cells,
-        merged_cells: packed.merged_cells,
-        merges: packed.merges,
-        row_count: packed.row_count,
-        col_count: packed.col_count,
-    };
-}
-
-/**
- * `working_has_formatting` for packed sheets: whether any cell's last record,
- * where no merge covers it, carries formatting. Like the map version, it
- * counts cells outside the declared extent.
- */
-function packed_has_formatting(sheets: readonly PackedSheetWorking[]): boolean {
-    const last = new Int32Array(MAX_XLS_COLUMNS);
-    for (const { table, merged_cells } of sheets) {
-        const { row_start, order } = records_by_row(table, MAX_XLS_ROWS, MAX_XLS_COLUMNS);
-        for (let r = 0; r < MAX_XLS_ROWS; r++) {
-            const from = row_start[r];
-            const to = row_start[r + 1];
-            if (from === to) continue;
-            last_record_per_column(table, order, from, to, last);
-            let covered: ((col: number) => boolean) | undefined;
-            for (let at = from; at < to; at++) {
-                const col = table.col(order[at]);
-                if (last[col] !== at) continue;
-                if (!cell_has_formatting(table.cell(order[at]))) continue;
-                covered ??= merged_cells.row_lookup(r);
-                if (!covered(col)) return true;
-            }
-        }
-    }
-    return false;
-}
-
-/**
- * `fill_present` for a packed sheet: each populated row's cells (the last
- * record of each), then the blank or covered remainder of the row, one `set`
- * per cell, exactly as the map working set fills.
- */
-function fill_present_packed(packed: PackedSheetWorking, sink: SparseCellSink): void {
-    const { table, row_count, col_count, merged_cells } = packed;
-    const { row_start, order } = records_by_row(table, row_count, col_count);
-    // A row is populated when it holds a cell no merge covers.
-    const populated_rows: number[] = [];
-    for (let r = 0; r < row_count; r++) {
-        if (row_start[r] === row_start[r + 1]) continue;
-        const covered = merged_cells.row_lookup(r);
-        for (let at = row_start[r]; at < row_start[r + 1]; at++) {
-            if (covered(table.col(order[at]))) continue;
-            populated_rows.push(r);
-            break;
-        }
-    }
-    const populated = Int32Array.from(populated_rows);
-    sink.rows(populated);
-    const last = new Int32Array(col_count);
-    const written = new Uint8Array(col_count);
-    for (const r of populated) {
-        written.fill(0);
-        const from = row_start[r];
-        const to = row_start[r + 1];
-        last_record_per_column(table, order, from, to, last);
-        const covered = merged_cells.row_lookup(r);
-        for (let at = from; at < to; at++) {
-            const col = table.col(order[at]);
-            if (last[col] !== at || covered(col)) continue;
-            sink.set(r, col, render_cell(table.cell(order[at])));
-            written[col] = 1;
-        }
-        for (let c = 0; c < col_count; c++) {
-            if (written[c] === 1) continue;
-            sink.set(r, c, covered(c) ? null : render_cell(BLANK_CELL));
-        }
-    }
-}
-
-/** The streaming seam for a packed sheet; its working set is released once filled. */
-function make_packed_streaming_sheet(name: string, packed: PackedSheetWorking): StreamingSheet {
-    let pending: PackedSheetWorking | null = packed;
-    const take = (): PackedSheetWorking => {
-        if (!pending) throw new Error('StreamingSheet.fill called after its working-set was released');
-        const taken = pending;
-        pending = null;
-        return taken;
-    };
-    return {
-        name,
-        rowCount: packed.row_count,
-        columnCount: packed.col_count,
-        merges: packed.merges,
-        fill(sink: CellSink): void {
-            const taken = take();
-            make_streaming_sheet(name, packed_to_working(taken), taken.merges).fill(sink);
-        },
-        fill_present(sink: SparseCellSink): void {
-            fill_present_packed(take(), sink);
-        },
-    };
 }
 
 /**
@@ -1405,12 +1253,10 @@ export function parse_sheet_records(
     datemode: DateMode,
     budget: WorkbookBudget,
 ): SheetData {
-    const working = packed_to_working(
-        parse_sheet_working(records, { sst, xfs, fonts, format_map, datemode }, budget),
-    );
+    const working = parse_sheet_working(records, { sst, xfs, fonts, format_map, datemode }, budget);
     return {
         name: '',
-        rows: densify(working),
+        rows: densify(packed_to_working(working)),
         merges: working.merges,
         columnCount: working.col_count,
         rowCount: working.row_count,
@@ -1845,27 +1691,27 @@ export function parse_xls(buffer: Buffer): ParseResult {
     const context = cell_context(wb);
 
     const sheets: SheetData[] = [];
-    const workings: SheetWorking[] = [];
+    const workings: PackedSheetWorking[] = [];
     for (const slice of wb.sheets) {
         if (slice.range === null) {
             sheets.push({ name: slice.name, rows: [], merges: [], columnCount: 0, rowCount: 0 });
             continue;
         }
-        const working = packed_to_working(parse_sheet_working(
+        const working = parse_sheet_working(
             wb.records.range(slice.range.start, slice.range.end), context, wb.budget,
             wb.records.cell_capacity(slice.range.start, slice.range.end),
-        ));
+        );
         workings.push(working);
         sheets.push({
             name: slice.name,
-            rows: densify(working),
+            rows: densify(packed_to_working(working)),
             merges: working.merges,
             columnCount: working.col_count,
             rowCount: working.row_count,
         });
     }
 
-    return { data: { sheets, hasFormatting: working_has_formatting(workings) }, warnings: wb.warnings };
+    return { data: { sheets, hasFormatting: packed_has_formatting(workings, MAX_XLS_ROWS, MAX_XLS_COLUMNS) }, warnings: wb.warnings };
 }
 
 // --- Streaming API (direct-to-builder; no densified intermediate) ---
@@ -1906,8 +1752,8 @@ export function parse_xls_streaming(
             wb.records.cell_capacity(slice.range.start, slice.range.end),
         );
         workings.push(working);
-        sheets.push(make_packed_streaming_sheet(slice.name, working));
+        sheets.push(make_streaming_sheet(slice.name, working, working.merges));
     }
 
-    return { sheets, hasFormatting: packed_has_formatting(workings), warnings: wb.warnings };
+    return { sheets, hasFormatting: packed_has_formatting(workings, MAX_XLS_ROWS, MAX_XLS_COLUMNS), warnings: wb.warnings };
 }
