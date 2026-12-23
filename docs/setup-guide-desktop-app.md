@@ -26,6 +26,10 @@ Install Frames one of two ways:
 
 Then open **Frames** from the Applications folder or Spotlight.
 
+If you have a version from before 1.0, it was called **Table Viewer**. Move that app to the Trash after installing from the disk image. Your settings and saved views carry over.
+
+If `brew upgrade` reports that `/Applications/Table Viewer.app` is missing, the app already updated itself. Run `brew upgrade --cask --force jbearak/table-viewer/table-viewer` once.
+
 ### Windows
 
 Open the [latest Frames release](https://github.com/jbearak/table-viewer/releases/latest) and download the file for your computer:

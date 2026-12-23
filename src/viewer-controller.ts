@@ -15636,7 +15636,7 @@ export function attach_viewer(
                             );
                         }
                         console.error(
-                            'Table viewer state kept changing during ready; using retained state',
+                            'Frames state kept changing during ready; using retained state',
                         );
                     }
                 } finally {

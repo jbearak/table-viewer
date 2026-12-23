@@ -90,8 +90,9 @@ carried a dmg would have meant a red tap CI pointing at a 404.
    a secret on this repository's `release` environment. It should be a GitHub
    fine-grained PAT restricted to
    `jbearak/homebrew-table-viewer` with **Contents: write**, **Pull requests:
-   write**, and **Workflows: write**. The workflow permission is needed only
-   because the initial seed installs the tap's test workflow.
+   write**, and **Workflows: write**. The workflow permission is needed
+   because the initial seed and later bump PRs can both change the tap's test
+   workflow.
 
    ```sh
    gh secret set HOMEBREW_TAP_TOKEN -R jbearak/table-viewer --env release

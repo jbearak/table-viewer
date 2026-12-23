@@ -101,7 +101,7 @@ You can repeat the replacement while keeping the file open—handy when a script
 
 **The revised data appears as a separate view.** Check that it replaced the working file at exactly the same folder and filename. Saved views are tied to the file path.
 
-**You want to remove Frames.** Open Extensions, find **Frames**, open its gear menu, and choose **Uninstall**. Removing the extension does not affect any workbook.
+**You want to remove Frames.** Open Extensions, find **Frames: Tables, Spreadsheets & Datasets**, open its gear menu, and choose **Uninstall**. Removing the extension does not affect any workbook.
 
 ## What feedback would be most helpful?
 

@@ -420,7 +420,8 @@ jobs:
       #   gh secret   set HOMEBREW_TAP_TOKEN   -R jbearak/table-viewer --env release
       # HOMEBREW_TAP_TOKEN: a fine-grained PAT scoped to
       # jbearak/homebrew-table-viewer with Contents:write,
-      # Pull requests:write, and Workflows:write (needed for the initial seed).
+      # Pull requests:write, and Workflows:write (the seed and bump PRs can change
+      # the tap's test workflow).
       - name: Revalidate release tag before Homebrew publish
         if: steps.artifacts.outputs.desktop == 'true'
         shell: bash

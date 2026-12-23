@@ -5642,7 +5642,7 @@ describe('CSV edit sessions', () => {
         expect(cleanup_commits).toBe(17);
         expect(versioned.get_state(file_path).transforms).toEqual([invalid]);
         expect(error).toHaveBeenCalledWith(
-            'Table viewer state kept changing during ready; using retained state',
+            'Frames state kept changing during ready; using retained state',
         );
     });
 

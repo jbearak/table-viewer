@@ -1099,11 +1099,13 @@ function build_menu(): void {
                     { type: 'separator' as const },
                     { role: 'services' as const },
                     { type: 'separator' as const },
-                    { role: 'hide' as const },
+                    // Labelled because the default labels use `app.name`, which is the
+                    // package name. Renaming that would move the userData folder.
+                    { role: 'hide' as const, label: 'Hide Frames' },
                     { role: 'hideOthers' as const },
                     { role: 'unhide' as const },
                     { type: 'separator' as const },
-                    { role: 'quit' as const },
+                    { role: 'quit' as const, label: 'Quit Frames' },
                 ],
             }]
             : []),
