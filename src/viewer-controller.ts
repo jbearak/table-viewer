@@ -15329,12 +15329,12 @@ export function attach_viewer(
     function direct_save_reason(error: unknown): string | undefined {
         if (error instanceof VersionDirectoryFullError) return 'The recovery draft is too large.';
         return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-database-writer'
-            ? 'An older version of Frames has another file open.' : undefined;
+            ? 'An older version of Frames, then called Table Viewer, has another file open.' : undefined;
     }
 
     function legacy_cell_writer(error: unknown): string | undefined {
         return error instanceof SqliteFileStateError && error.metadata.operation === 'legacy-cell-writer'
-            ? 'This workbook is open in an older version of Frames. Finish saving and close it there, then save here.'
+            ? 'This workbook is open in an older version of Frames, then called Table Viewer. Finish saving and close it there, then save here.'
             : undefined;
     }
 
