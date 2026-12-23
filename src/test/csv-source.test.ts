@@ -210,11 +210,11 @@ describe('CsvDataSource', () => {
     });
     it('exposes originalColumnCounts (per-row, pre-padding) for the save path', () => {
         const ds = new CsvDataSource(enc('a,b,c\n1\n2,3\n'), ',', 10000);
-        expect(ds.originalColumnCounts).toEqual([3, 1, 2]);
+        expect([...ds.originalColumnCounts]).toEqual([3, 1, 2]);
     });
     it('caps originalColumnCounts to max_rows', () => {
         const ds = new CsvDataSource(enc('a,b\n1\n2,3,4\n'), ',', 2);
-        expect(ds.originalColumnCounts).toEqual([2, 1]);
+        expect([...ds.originalColumnCounts]).toEqual([2, 1]);
     });
     it('detects lineEnding for the save path', () => {
         expect(new CsvDataSource(enc('a\r\nb\r\n'), ',', 10000).lineEnding).toBe('\r\n');
@@ -314,7 +314,7 @@ describe('CsvDataSource', () => {
 
         it('originalColumnCounts describes the data rows only', () => {
             const ds = new CsvDataSource(enc('a,b,c\n1\n2,3\n'), ',', 10000, opts);
-            expect(ds.originalColumnCounts).toEqual([1, 2]);
+            expect([...ds.originalColumnCounts]).toEqual([1, 2]);
         });
 
         it('truncation counts data rows, excluding the header', () => {

@@ -7012,7 +7012,7 @@ export function attach_viewer(
         if (sheets === undefined || sheets.length === 0) return 'unresolved';
         let digest: string;
         try {
-            digest = content_digest(await host.fs.read_file(uri));
+            digest = (await read_file_digest(uri)).digest;
         } catch (error) {
             log_sanitized_failure('Could not read the file to resolve a structural save', error);
             return 'unresolved';
@@ -10064,6 +10064,15 @@ export function attach_viewer(
         }
     }
 
+    /** A file's digest now, for a check that does not need its bytes. */
+    async function read_file_digest(
+        resource: typeof uri,
+    ): Promise<{ readonly digest: string; readonly byteLength: number }> {
+        if (host.fs.read_digest !== undefined) return host.fs.read_digest(resource);
+        const raw = await host.fs.read_file(resource);
+        return { digest: content_digest(raw), byteLength: raw.byteLength };
+    }
+
     async function built_source_currency(
         seq: number,
         candidate: SourceCandidate,
@@ -10079,12 +10088,12 @@ export function attach_viewer(
             return 'stale';
         }
         if (candidate.observation.verification !== 'bracketedDigest') {
-            const raw = await host.fs.read_file(uri);
+            const verified = await read_file_digest(uri);
             const verified_stat = await host.fs.stat(uri);
             if (
                 !load_is_current(seq, refresh_event)
                 || `${verified_stat.mtime}:${verified_stat.size}` !== fingerprint
-                || content_digest(raw) !== digest
+                || verified.digest !== digest
             ) {
                 return 'stale';
             }
@@ -10099,12 +10108,12 @@ export function attach_viewer(
             if (`${comparison_stat.mtime}:${comparison_stat.size}` !== comparison_fingerprint) {
                 return 'comparison-stale';
             }
-            const comparison_raw = await host.fs.read_file(compare_original_uri);
+            const verified_comparison = await read_file_digest(compare_original_uri);
             const verified_comparison_stat = await host.fs.stat(compare_original_uri);
             if (!load_is_current(seq, refresh_event)) return 'stale';
             return `${verified_comparison_stat.mtime}:${verified_comparison_stat.size}`
                 === comparison_fingerprint
-                && content_digest(comparison_raw) === comparison_digest
+                && verified_comparison.digest === comparison_digest
                 ? 'current'
                 : 'comparison-stale';
         } catch {
@@ -11680,12 +11689,12 @@ export function attach_viewer(
             ) return false;
             // Past the size limit the build refuses before reading, so this
             // must not read it either; the refresh it falls back to refuses.
-            // As in the build, the bytes read are checked again before they
-            // are hashed: a file replaced after the stat may be larger.
+            // As in the build, the size read is checked again: a file replaced
+            // after the stat may be larger.
             assert_safe_file_size(stat.size, host.config.max_file_size_mib());
-            const raw = await host.fs.read_file(uri);
-            assert_safe_file_size(raw.byteLength, host.config.max_file_size_mib());
-            return content_digest(raw) === digest;
+            const read = await read_file_digest(uri);
+            assert_safe_file_size(read.byteLength, host.config.max_file_size_mib());
+            return read.digest === digest;
         } catch {
             return false;
         }
@@ -20122,11 +20131,11 @@ export function attach_viewer(
                     && expected_authority
                         === file_coordinator.authority().authorityRevision;
             }
-            const raw = await host.fs.read_file(uri);
+            const read = await read_file_digest(uri);
             const after = await host.fs.stat(uri);
             return before.mtime === after.mtime
                 && before.size === after.size
-                && content_digest(raw) === expected_digest
+                && read.digest === expected_digest
                 && source_authority.authorityRevision === expected_authority
                 && expected_authority === file_coordinator.authority().authorityRevision;
         } catch {

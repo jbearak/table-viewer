@@ -29,6 +29,7 @@ import {
     type FormulaAnchorabilityCheck,
     type WorksheetStructuralSupport,
 } from './xlsx-structural-support';
+import { release_bytes } from './release-bytes';
 import { ZipPackage } from './zip-package';
 
 export const XLSX_WORKBOOK_PART = 'xl/workbook.xml';
@@ -61,7 +62,10 @@ export const formula_is_anchorable: FormulaAnchorabilityCheck = (formula) => {
 
 function part_digest(zip: ZipPackage, path: string): string | null {
     const bytes = zip.read(`/${path}`);
-    return bytes === null ? null : content_digest(bytes);
+    if (bytes === null) return null;
+    const digest = content_digest(bytes);
+    release_bytes(bytes);
+    return digest;
 }
 
 /** Per-part digests of a package, or undefined when it is not a readable workbook. */

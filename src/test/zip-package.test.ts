@@ -184,6 +184,20 @@ describe('lazy XLSX ZIP packages', () => {
             .toThrow('Not a valid .xlsx file');
     });
 
+    it('inflates a part into one buffer its own size, whatever its ratio', () => {
+        const varied = Buffer.alloc(3 * 1024 * 1024);
+        for (let at = 0; at < varied.length; at += 4) varied.writeUInt32LE(Math.imul(at, 2_654_435_761) >>> 0, at);
+        // Zeros deflate about a thousandfold, past what is taken on trust.
+        for (const content of [varied, Buffer.alloc(3 * 1024 * 1024), Buffer.from('x')]) {
+            const file = CFB.utils.cfb_new();
+            CFB.utils.cfb_add(file, '/part.bin', content);
+            const written = CFB.write(file, { type: 'buffer', fileType: 'zip', compression: true }) as Buffer;
+            const read = ZipPackage.open(new Uint8Array(written)).read('/part.bin')!;
+            expect(Buffer.compare(read, content)).toBe(0);
+            if (content.length > 1) expect(read.buffer.byteLength - content.length).toBeLessThanOrEqual(1);
+        }
+    });
+
     it('uses the inflater actual length rather than trusting a declared size', () => {
         const corrupt = Buffer.from(readFileSync('src/test/fixtures/basic.xlsx'));
         const { central, local } = zip_member(corrupt, 'xl/workbook.xml');

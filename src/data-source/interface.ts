@@ -387,7 +387,7 @@ export interface DataSource {
     /** Parse-time warnings to surface to the user (xlsx/xls). */
     warnings?: string[];
     /** CSV save path: per-row field counts before padding, capped to kept rows. */
-    originalColumnCounts?: number[];
+    originalColumnCounts?: ArrayLike<number>;
     /** CSV save path: the verbatim first line (header), terminator stripped, when
      *  the source consumed row 0 as column names. The save path re-prepends it so
      *  the header survives a round-trip even though it is not a grid data row. */

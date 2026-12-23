@@ -31,7 +31,7 @@ import { MAX_CSV_COLUMNS, MAX_CSV_FIELD_BYTES } from '../spreadsheet-safety';
 export class CsvDataSource implements DataSource {
     readonly truncationMessage?: string;
     /** Per-row field counts before padding, capped to kept rows (save path). */
-    readonly originalColumnCounts: number[];
+    readonly originalColumnCounts: Int32Array;
     /**
      * Fields in the shortest record, the header line included: a structural
      * save writes every record at the prospective width, so the Save button's description
@@ -136,11 +136,9 @@ export class CsvDataSource implements DataSource {
         // colCount spans the header row (when present) and the kept data rows, so a
         // header wider than every data row still shows all of its columns.
         let colCount = header ? this.index.fieldCountOf(0) : 0;
-        const originalColumnCounts: number[] = new Array(kept);
+        const originalColumnCounts = this.index.fieldCountsFrom(this._dataStart, kept);
         for (let i = 0; i < kept; i++) {
-            const len = this.index.fieldCountOf(i + this._dataStart);
-            originalColumnCounts[i] = len;
-            if (len > colCount) colCount = len;
+            if (originalColumnCounts[i] > colCount) colCount = originalColumnCounts[i];
         }
         if (colCount > MAX_CSV_COLUMNS) {
             // Every row read materializes one slot per column, so a single
@@ -152,7 +150,9 @@ export class CsvDataSource implements DataSource {
         this._colCount = colCount;
         this.originalColumnCounts = originalColumnCounts;
         let shortest = header ? this.index.fieldCountOf(0) : colCount;
-        for (const count of originalColumnCounts) if (count < shortest) shortest = count;
+        for (let i = 0; i < kept; i++) {
+            if (originalColumnCounts[i] < shortest) shortest = originalColumnCounts[i];
+        }
         this.shortestRecordWidth = shortest;
         this.lineEnding = detect_line_ending(this.buf, delimiter.charCodeAt(0));
 

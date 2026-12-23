@@ -6,7 +6,7 @@ import { MAX_CSV_FIELD_BYTES } from './spreadsheet-safety';
 export interface CsvSerializationOptions {
     readonly delimiter: ',' | '\t';
     readonly edits?: Readonly<Record<string, string>>;
-    readonly originalColumnCounts?: readonly number[];
+    readonly originalColumnCounts?: ArrayLike<number>;
     readonly lineEnding?: '\r\n' | '\r' | '\n';
     readonly headerLine?: string;
     /** Whether untouched data row `row` was a bare blank line in the source
@@ -129,7 +129,7 @@ export function serialize_csv(
     rows: Iterable<(CellData | null)[]>,
     delimiter: ',' | '\t',
     edits?: Record<string, string>,
-    original_column_counts?: number[],
+    original_column_counts?: ArrayLike<number>,
     line_ending: '\r\n' | '\r' | '\n' = '\n',
     header_line?: string,
 ): string {

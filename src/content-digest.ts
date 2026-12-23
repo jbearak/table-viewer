@@ -9,3 +9,15 @@ import { createHash } from 'node:crypto';
 export function content_digest(bytes: Uint8Array): string {
     return createHash('sha256').update(bytes).digest('hex');
 }
+
+/** {@link content_digest} of content given a piece at a time, in order. */
+export function incremental_content_digest(): {
+    update(bytes: Uint8Array): void;
+    digest(): string;
+} {
+    const hash = createHash('sha256');
+    return {
+        update: (bytes) => { hash.update(bytes); },
+        digest: () => hash.digest('hex'),
+    };
+}

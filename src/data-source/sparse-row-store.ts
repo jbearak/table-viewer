@@ -128,12 +128,12 @@ export class SparseRowStoreBuilder implements SparseCellSink {
         this.inner = new ColumnarStore.Builder(populated.length, this.col_count);
     }
 
-    set(r: number, c: number, cell: RenderedCell | null): void {
+    set(r: number, c: number, cell: RenderedCell | null, number?: number): void {
         const slot = this.row_slot?.[r] ?? -1;
         if (slot === -1 || !this.inner) {
             throw new RangeError(`row ${r} was not declared populated`);
         }
-        this.inner.set(slot, c, cell);
+        this.inner.set(slot, c, cell, number);
     }
 
     build(merges: readonly MergeRange[]): SparseRowStore {

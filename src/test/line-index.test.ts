@@ -290,3 +290,32 @@ describe('build_line_index retain_rows', () => {
         }
     });
 });
+
+describe('build_line_index storage', () => {
+    it('keeps every row when they are shorter than it made room for', () => {
+        // Two to five bytes a row, so both arrays grow several times.
+        const lines = Array.from({ length: 5_000 }, (_unused, r) => (r % 3 === 0 ? 'a' : r % 3 === 1 ? 'b,c' : ''));
+        for (const ending of ['', '\n']) {
+            const text = lines.join('\n') + 'z' + ending;
+            const index = build_line_index(new TextEncoder().encode(text));
+            expect(index.rowCount).toBe(lines.length);
+            let offset = 0;
+            lines.forEach((line, r) => {
+                if (index.offsetOf(r) !== offset || index.fieldCountOf(r) !== line.split(',').length) {
+                    throw new Error(`row ${r}`);
+                }
+                offset += line.length + 1;
+            });
+            expect(index.fieldCountsFrom(4_990, 10)).toEqual(
+                Int32Array.from({ length: 10 }, (_unused, r) => index.fieldCountOf(4_990 + r)),
+            );
+        }
+    });
+
+    it('refuses field counts past the retained rows', () => {
+        const index = build_line_index(new TextEncoder().encode('a\nb\nc\n'), 0x2c, 2);
+        expect([...index.fieldCountsFrom(0, 2)]).toEqual([1, 1]);
+        expect(() => index.fieldCountsFrom(1, 2)).toThrow(RangeError);
+        expect([...index.fieldCountsFrom(0, 0)]).toEqual([]);
+    });
+});

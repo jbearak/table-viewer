@@ -69,6 +69,7 @@ import {
 import { formula_targets, type FormulaTargets } from './formula-targets';
 export { formula_targets, type FormulaTargets };
 import { sheet_name_key } from './sheet-name-key';
+import { release_bytes } from './release-bytes';
 import { ZipPackage, ZipPackageError } from './zip-package';
 
 // ---------------------------------------------------------------------------
@@ -1039,20 +1040,36 @@ function worksheet_relationship_refusal(
     return undefined;
 }
 
+function unreadable_worksheet(name: string, path: string): ScannedWorksheet {
+    return {
+        name, path, merges: [], relativeRules: [], cellFormulas: [], otherFormulas: [], foreignReferences: [],
+        readable: false, ownRefusal: { code: 'unreadable-worksheet' },
+    };
+}
+
 function scan_worksheet(
     zip: ZipPackage,
     name: string,
     path: string,
 ): ScannedWorksheet {
-    const empty = {
-        name, path, merges: [], relativeRules: [], cellFormulas: [], otherFormulas: [], foreignReferences: [],
-    };
     const raw = read_bytes(zip, path);
     if (raw === null) {
-        return { ...empty, readable: false, ownRefusal: { code: 'unreadable-worksheet' } };
+        return unreadable_worksheet(name, path);
     }
-    const xml = worksheet_scan_input(raw);
+    try {
+        return scan_worksheet_xml(zip, name, path, worksheet_scan_input(raw));
+    } finally {
+        // The scan keeps only text it decoded, never a view of the part.
+        release_bytes(raw);
+    }
+}
 
+function scan_worksheet_xml(
+    zip: ZipPackage,
+    name: string,
+    path: string,
+    xml: Uint8Array,
+): ScannedWorksheet {
     let own: StructuralRefusalReason | undefined;
     const consider = (reason: StructuralRefusalReason | undefined): void => {
         if (own === undefined && reason !== undefined) own = reason;
@@ -1229,7 +1246,7 @@ function scan_worksheet(
     const sheet_data = worksheet_sheet_data_element(xml);
     const cell_formulas = sheet_data === null ? [] : scan_cell_formulas(xml, sheet_data);
     if (cell_formulas === null) {
-        return { ...empty, readable: false, ownRefusal: { code: 'unreadable-worksheet' } };
+        return unreadable_worksheet(name, path);
     }
     return {
         name,
@@ -2116,6 +2133,7 @@ function unclassified_references(
                 }
             }
         });
+        release_bytes(raw);
         if (!parsed) record(every_index, part);
     }
     return found;
