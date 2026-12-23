@@ -50,7 +50,7 @@ export function path_error(state: ComparePathState): string | undefined {
         case 'missing':
             return 'That file does not exist.';
         case 'unsupported':
-            return 'Table Viewer cannot open that kind of file.';
+            return 'Frames cannot open that kind of file.';
         default:
             return undefined;
     }

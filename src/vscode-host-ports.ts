@@ -146,7 +146,7 @@ async function confirm_git_trust(directory: string): Promise<boolean> {
             detail: `Downloading the contents runs Git in ${directory}, `
                 + 'using the settings of the repository that contains it. '
                 + 'Those settings can run programs on your computer, so continue only if you trust where this folder came from. '
-                + 'Table Viewer will not ask again about this folder until the window reloads.',
+                + 'Frames will not ask again about this folder until the window reloads.',
         },
         'Run Git',
     );

@@ -12,7 +12,7 @@ and [`raven`](https://github.com/jbearak/raven): the tool's own repo builds the
 artifact and pushes a bump PR to a tap repo that holds nothing but the
 cask/formula and its CI.
 
-A cask rather than a formula because Table Viewer is a GUI app: casks install a
+A cask rather than a formula because Frames is a GUI app: casks install a
 prebuilt `.app` into `/Applications` and handle upgrade, uninstall, and `zap`
 (settings cleanup). A formula would have to hide the bundle in the keg and can't
 manage `/Applications`. Building from source in a formula was also ruled out —
@@ -27,6 +27,10 @@ pinned to one version, which a packaged app can't be repointed at).
 | `release-build.yml`, `desktop` job | Runs `npm run desktop:package:release` on a macOS runner, producing `table-viewer-<version>-arm64.dmg` + `.zip` and their `.sha256` files as the `desktop-<tag>` artifact. |
 | `release-publish.yml` | Downloads that artifact, verifies the checksums, attaches the dmg/zip to the GitHub Release, seeds a placeholder tap when necessary, then opens cask bump PRs for later releases. |
 | `jbearak/homebrew-table-viewer` | `Casks/table-viewer.rb`, `bin/update-cask.sh` (the single source of truth for the cask edit), and CI that audits + installs the cask on an Apple Silicon runner. |
+
+Every bump PR also brings the rest of the tap up to date with the scaffold in
+`.github/homebrew-tap/`, so edit the scaffold here, not the tap: the next release
+overwrites changes made directly there.
 
 The version and checksum in the cask are only ever written by
 `bin/update-cask.sh`. Release CI copies the tracked scaffold on the first run
@@ -43,7 +47,7 @@ intentionally out of scope, matching `sight` and `raven`.
 
 The application inside an official desktop artifact is Developer ID signed.
 When all three notarytool credentials are available it is also notarized and
-stapled, so Gatekeeper accepts the installed `Table Viewer.app` as a Notarized
+stapled, so Gatekeeper accepts the installed `Frames.app` as a Notarized
 Developer ID application. With incomplete notarytool credentials the workflow
 ships a signed-but-not-notarized app instead and Gatekeeper may warn. The outer
 DMG container is signed but is not separately notarized/stapled, which does not
@@ -150,7 +154,7 @@ into a scratch appdir so you don't clobber an app already in `/Applications`
 ```sh
 HOMEBREW_CASK_OPTS="--appdir=/tmp/tv-appdir" \
   brew install --cask jbearak/table-viewer/table-viewer
-xattr -dr com.apple.quarantine "/tmp/tv-appdir/Table Viewer.app"   # if you want to launch it
+xattr -dr com.apple.quarantine "/tmp/tv-appdir/Frames.app"   # if you want to launch it
 ```
 
 Don't reach for `--no-quarantine` here. Homebrew 6 removed it from the command

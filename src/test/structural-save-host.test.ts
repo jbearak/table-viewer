@@ -560,7 +560,7 @@ describe('a structural write that fails', () => {
         expect(await viewer.save(REMOVAL)).toMatchObject({ success: false });
         await vi.waitFor(() => expect(viewer.last<{ notice: unknown }>('structuralSaveUnresolved')?.notice)
             .toMatchObject({
-                message: "Table Viewer can't tell whether your last save of structural-save-host.csv finished, "
+                message: "Frames can't tell whether your last save of structural-save-host.csv finished, "
                     + 'because the file has changed since.',
                 suggestion: 'notFinished',
             }));
@@ -827,7 +827,7 @@ describe('rekey intent ownership across processes', () => {
         expect(viewer.durable().structuralRekeyIntent?.saveId).toBe('elsewhere');
         expect(viewer.session()).toMatchObject({ granted: false });
         expect(viewer.warning).toHaveBeenCalledWith(
-            'Another Table Viewer window is saving this file. Try again when it finishes.');
+            'Another Frames window is saving this file. Try again when it finishes.');
         expect(viewer.last<{ notice: unknown } | undefined>('structuralSaveUnresolved')?.notice ?? null).toBeNull();
         await viewer.dispose();
     });
@@ -870,7 +870,7 @@ describe('rekey intent ownership across processes', () => {
         // This window saves a different payload (cell 2:0).
         expect(await viewer.save(REMOVAL, { '2:0': { value: 'second', base: 'c' } })).toMatchObject({ success: false });
         expect(viewer.warning).toHaveBeenCalledWith(
-            'Another Table Viewer window is saving this file. Try again when it finishes.');
+            'Another Frames window is saving this file. Try again when it finishes.');
         expect(drive.file.writes).toHaveLength(0);
         expect(viewer.durable().structuralRekeyIntent?.saveId).toBe('elsewhere');
         expect(viewer.durable().pendingEdits).toEqual(first_payload);

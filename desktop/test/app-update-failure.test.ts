@@ -50,7 +50,7 @@ describe('desktop app update failures', () => {
         ).kind).toBe('release-metadata-missing');
     });
 
-    it('recognizes only a missing Table Viewer GitHub release download', () => {
+    it('recognizes only a missing Frames GitHub release download', () => {
         for (const status of [404, 410]) {
             const missing = `Cannot download "${REPOSITORY_URL}/releases/download/v2.0.0/table-viewer-2.0.0-arm64.zip", status ${status}: Not Found`;
             expect(classify_app_update_failure(

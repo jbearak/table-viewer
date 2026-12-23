@@ -44,7 +44,7 @@ Pass `--soffice PATH` to use another installation, `--out PATH` to write
 elsewhere, and `--only TEXT` to print the cases whose name contains TEXT
 instead of writing the fixture.
 
-`--check-saved SPEC` checks workbooks Table Viewer saved instead. SPEC is a
+`--check-saved SPEC` checks workbooks Frames saved instead. SPEC is a
 JSON list of `{"name", "original", "saved", "gestures"}`, where gestures are
 the ones above plus `{"op": "set", "sheet", "cell": "B3", "value": 70}` for a
 cell edit (a string starting with `=` is a formula in Excel syntax). For each

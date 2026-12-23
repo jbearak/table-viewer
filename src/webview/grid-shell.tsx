@@ -11607,7 +11607,7 @@ export function GridShell({
             );
         }
         if (unrenderable?.kind !== 'unrenderable') return;
-        refuse_formula(`Table Viewer ${unrenderable.reason} while rows or columns are being inserted, `
+        refuse_formula(`Frames ${unrenderable.reason} while rows or columns are being inserted, `
             + 'deleted, or moved, so this formula can\'t be edited.');
     }, [
         commit_source_row,
@@ -15455,7 +15455,7 @@ export function GridShell({
                 }}
                 // Do not expose Glide's drag-to-fill affordance. It is easy to
                 // trigger accidentally and duplicates values rather than helping
-                // with Table Viewer's viewing and lightweight editing workflow.
+                // with Frames' viewing and lightweight editing workflow.
                 fillHandle={false}
                 onCellClicked={on_cell_clicked}
                 customRenderers={custom_renderers}

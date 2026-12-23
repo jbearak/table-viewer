@@ -1,9 +1,9 @@
 # Parquet files
 
-Table Viewer opens `.parquet` files as read-only tables, in the VS Code
+Frames opens `.parquet` files as read-only tables, in the VS Code
 extension and in the desktop app. You can sort, filter, hide columns,
-highlight cells, and compare two files, as with any other table. Table
-Viewer never writes to a Parquet file.
+highlight cells, and compare two files, as with any other table.
+Frames never writes to a Parquet file.
 
 ## What you see
 
@@ -67,8 +67,8 @@ row, rather than a wrong date.
 
 ## Large files
 
-Opening reads the file's footer, then hashes the file once so Table
-Viewer can tell later whether it changed. Scrolling reads only the pages
+Opening reads the file's footer, then hashes the file once so
+Frames can tell later whether it changed. Scrolling reads only the pages
 the visible rows need. Sorting, filtering, and comparing read whole
 columns, in chunks you can cancel between.
 

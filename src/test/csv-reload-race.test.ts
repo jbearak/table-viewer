@@ -804,7 +804,7 @@ describe('CSV reload races', () => {
             expect(refresh_snapshots(panel)).toHaveLength(0);
             expect(error_spy).toHaveBeenCalledTimes(1);
             expect(error_spy).toHaveBeenCalledWith(
-                'The file was deleted or moved, so Table Viewer could not reload it.',
+                'The file was deleted or moved, so Frames could not reload it.',
             );
 
             deleted = false;

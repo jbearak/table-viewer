@@ -73,14 +73,14 @@ export function vscode_state_open_failure_message(
         // A first launch interrupted while creating the database leaves only
         // its leftovers beside the path, which block every later open. There
         // is no file to move, so name the folder that holds them.
-        return `Table Viewer could not create its state database at ${databasePath}: ${detail}. `
+        return `Frames could not create its state database at ${databasePath}: ${detail}. `
             + 'Close any other windows using it and reload. If the problem persists, move '
             + `the folder ${path.dirname(databasePath)} aside and reload to start with fresh `
-            + 'state. Table Viewer will not modify or delete it for you.';
+            + 'state. Frames will not modify or delete it for you.';
     }
-    return `Table Viewer could not open its state database at ${databasePath}: ${detail}. `
+    return `Frames could not open its state database at ${databasePath}: ${detail}. `
         + 'Close any other windows using it and reload. If the problem persists, move '
-        + 'that file aside and reload to start with fresh state. Table Viewer will not '
+        + 'that file aside and reload to start with fresh state. Frames will not '
         + 'modify or delete it for you.';
 }
 

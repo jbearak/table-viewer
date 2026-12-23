@@ -524,12 +524,12 @@ jobs:
           # from HEAD and force-push. No remote-tracking ref / pre-fetch needed,
           # so reruns can't fail on a stale lease.
           git checkout -B "$BRANCH"
-          git add Casks/table-viewer.rb
+          git add Casks README.md bin .github
           git commit -m "table-viewer $VERSION"
           git -c http.extraheader="$AUTH_HEADER" push --force origin "HEAD:$BRANCH"
           if ! gh pr create --base main --head "$BRANCH" \
                 --title "table-viewer $VERSION" \
-                --body "Automated cask bump for [Table Viewer $VERSION](https://github.com/jbearak/table-viewer/releases/tag/$THE_TAG). Checksum recomputed from the release artifact."; then
+                --body "Automated cask bump for [Frames $VERSION](https://github.com/jbearak/table-viewer/releases/tag/$THE_TAG). Checksum recomputed from the release artifact."; then
             if gh pr view "$BRANCH" --json url >/dev/null 2>&1; then
               echo "PR for $BRANCH already exists; the force-push updated it."
             else

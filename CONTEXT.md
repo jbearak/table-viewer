@@ -1,6 +1,6 @@
-# Table Viewer
+# Frames
 
-Table Viewer presents workbook data as reviewable tables while preserving the workbook's own worksheet structure.
+Frames presents workbook data as reviewable tables while preserving the workbook's own worksheet structure.
 
 ## Language
 
@@ -8,11 +8,11 @@ Table Viewer presents workbook data as reviewable tables while preserving the wo
 A spreadsheet file containing one or more worksheets.
 
 **Table format**:
-A file type Table Viewer opens: CSV, TSV, XLSX, XLS, Parquet, or Stata. A single-table format holds one table, compared as one unnamed sheet; a workbook format holds worksheets. Only CSV, TSV, and XLSX are editable.
+A file type Frames opens: CSV, TSV, XLSX, XLS, Parquet, or Stata. A single-table format holds one table, compared as one unnamed sheet; a workbook format holds worksheets. Only CSV, TSV, and XLSX are editable.
 _Avoid_: File type, extension (an extension names a format; it is not one)
 
 **Worksheet**:
-One grid within a workbook. A worksheet whose Header Row is active forms one logical table in Table Viewer.
+One grid within a workbook. A worksheet whose Header Row is active forms one logical table in Frames.
 _Avoid_: Sheet, Excel table
 
 **Header Row**:
@@ -91,5 +91,5 @@ A change to the workbook's actual header cell that preserves the column's identi
 _Avoid_: Column alias, header label override
 
 **Unknown formula result**:
-A formula result Table Viewer cannot calculate safely, displayed as `??` together with the reason.
+A formula result Frames cannot calculate safely, displayed as `??` together with the reason.
 _Avoid_: Formula error

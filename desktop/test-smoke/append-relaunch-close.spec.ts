@@ -4,7 +4,7 @@
 // process to a force quit, relaunch, and close the window without touching
 // anything. The durable pending rows are rehydrated on relaunch, the close
 // fence republishes them for acknowledgment, and any silent drop on that
-// republication path times the fence out into "Table Viewer could not safely
+// republication path times the fence out into "Frames could not safely
 // close this window" — forever, because the durable rows come back on every
 // launch. This spec pins the whole seam: persist → SIGKILL → hydrate → close.
 //

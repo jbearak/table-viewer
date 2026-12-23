@@ -216,7 +216,7 @@ export function app_update_failure_dialog(
         case 'update-service-unavailable':
             return external_action_dialog(
                 message,
-                'Table Viewer could not reach GitHub’s update service. Your general internet connection may still be working. Try again later, or check GitHub Releases in your browser.',
+                'Frames could not reach GitHub’s update service. Your general internet connection may still be working. Try again later, or check GitHub Releases in your browser.',
             );
         case 'release-metadata-missing':
             return external_action_dialog(
@@ -231,17 +231,17 @@ export function app_update_failure_dialog(
         case 'production-release-missing':
             return external_action_dialog(
                 message,
-                'GitHub does not currently have a published production release for Table Viewer. Check GitHub Releases for available downloads.',
+                'GitHub does not currently have a published production release for Frames. Check GitHub Releases for available downloads.',
             );
         case 'release-information-invalid':
             return external_action_dialog(
                 message,
-                'The latest release’s update information is incomplete or invalid, so Table Viewer refused to use it. You can check the release page for a manual download.',
+                'The latest release’s update information is incomplete or invalid, so Frames refused to use it. You can check the release page for a manual download.',
             );
         case 'unknown':
             return external_action_dialog(
                 message,
-                'Table Viewer encountered an unexpected update problem. This does not necessarily mean your internet connection or GitHub is unavailable. Try again later, or check GitHub Releases in your browser.',
+                'Frames encountered an unexpected update problem. This does not necessarily mean your internet connection or GitHub is unavailable. Try again later, or check GitHub Releases in your browser.',
             );
     }
 }

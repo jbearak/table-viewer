@@ -22,9 +22,9 @@ function run_git(directory: string, args: readonly string[]): void {
         cwd: directory,
         env: {
             ...process.env,
-            GIT_AUTHOR_NAME: 'Table Viewer Integration',
+            GIT_AUTHOR_NAME: 'Frames Integration',
             GIT_AUTHOR_EMAIL: 'integration@example.invalid',
-            GIT_COMMITTER_NAME: 'Table Viewer Integration',
+            GIT_COMMITTER_NAME: 'Frames Integration',
             GIT_COMMITTER_EMAIL: 'integration@example.invalid',
         },
         stdio: 'pipe',

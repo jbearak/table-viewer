@@ -1,4 +1,4 @@
-# electron-builder configuration for the standalone Table Viewer app.
+# electron-builder configuration for the standalone Frames app.
 #
 # Build with: npm run desktop:package (macOS dmg + zip), npm run
 # desktop:package:dir (unpacked .app for quick local verification), or npm run
@@ -17,15 +17,15 @@
 # needs a certificate. See .github/workflows/release-build.yml for the
 # signed/notarized path.
 appId: com.jbearak.table-viewer
-productName: Table Viewer
+productName: Frames
 directories:
   output: dist/desktop-packages
 publish:
   provider: github
   owner: jbearak
   repo: table-viewer
-# productName has a space, which would land in the release URL the Homebrew
-# cask downloads; name the artifacts after the slug instead.
+# The release URL the Homebrew cask downloads and the updaters' file names are
+# built from the slug, so name the artifacts after it rather than productName.
 artifactName: table-viewer-${version}-${arch}.${ext}
 # The desktop bundles are self-contained (esbuild); no node_modules ship.
 files:
@@ -154,7 +154,7 @@ nsis:
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
-  shortcutName: Table Viewer
+  shortcutName: Frames
   # File-type registration, hand-written because electron-builder's generated
   # associations would hijack the user's default handler for .csv/.xlsx. See
   # the file for the full explanation.

@@ -79,7 +79,7 @@ export type StateRecoveryChoice = 'retry' | 'open-diagnostics' | 'quit' | 'prese
  *                 *impossible* here rather than merely unhelpful: the move
  *                 inventories that same name and fails on it identically — see
  *                 `can_preserve`.
- * - `coordination-residue` the private folder Table Viewer uses to coordinate
+ * - `coordination-residue` the private folder Frames uses to coordinate
  *                 its own windows holds an entry it does not recognize, so it
  *                 will not guess whether a window still has the settings open.
  *                 Again no move was attempted; the preserve action sets the
@@ -185,14 +185,14 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
     switch (kind) {
         case 'transient':
             return {
-                message: 'Table Viewer could not open its saved view settings right now.',
-                detail: 'Another Table Viewer window or process is probably still using them.'
-                    + ' Close any other Table Viewer window and try again. Nothing is wrong'
+                message: 'Frames could not open its saved view settings right now.',
+                detail: 'Another Frames window or process is probably still using them.'
+                    + ' Close any other Frames window and try again. Nothing is wrong'
                     + ' with the saved data.',
             };
         case 'environment':
             return {
-                message: 'Table Viewer cannot reach the place it keeps its saved view settings.',
+                message: 'Frames cannot reach the place it keeps its saved view settings.',
                 detail: 'The location is unreadable, unwritable, or not currently available —'
                     + ' for example on a disconnected network volume, or under permissions that'
                     + ' no longer allow writing. The saved data itself is intact, so there is'
@@ -200,7 +200,7 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
             };
         case 'capacity':
             return {
-                message: 'There is not enough free storage for Table Viewer to open its saved'
+                message: 'There is not enough free storage for Frames to open its saved'
                     + ' view settings.',
                 detail: 'The change it was making has been rolled back, so nothing was saved'
                     + ' and nothing was lost. Free some space and try again.',
@@ -210,17 +210,17 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
             // about the device, and naming it corruption would push the user
             // toward discarding data that is very likely still intact.
             return {
-                message: 'The disk reported an error while Table Viewer was reading its saved'
+                message: 'The disk reported an error while Frames was reading its saved'
                     + ' view settings.',
                 detail: 'This is a problem with the storage device or its connection, not'
-                    + ' necessarily with the saved data. Table Viewer has stopped rather than'
+                    + ' necessarily with the saved data. Frames has stopped rather than'
                     + ' write anything further. Check the drive, then try again.',
             };
         case 'corrupt':
             return {
-                message: 'Table Viewer’s saved view settings are damaged and cannot be read.',
+                message: 'Frames’ saved view settings are damaged and cannot be read.',
                 detail: 'The file is no longer a well-formed database. If you continue by'
-                    + ' setting it aside, Table Viewer keeps the damaged copy for'
+                    + ' setting it aside, Frames keeps the damaged copy for'
                     + ' troubleshooting and starts a new empty one — but any unsaved CSV edits'
                     + ' it was holding would not carry over. Your CSV, TSV, and spreadsheet'
                     + ' files on disk are untouched either way.',
@@ -230,10 +230,10 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
             // simply belong to another product or a newer build, so this arm must
             // not borrow the `corrupt` story either.
             return {
-                message: 'This copy of Table Viewer cannot use the saved view settings it found.',
-                detail: 'The saved settings use a format this version of Table Viewer does not'
+                message: 'This copy of Frames cannot use the saved view settings it found.',
+                detail: 'The saved settings use a format this version of Frames does not'
                     + ' recognize, so it has no safe way to read or write them. They are not'
-                    + ' damaged. Updating Table Viewer may restore access; setting these aside'
+                    + ' damaged. Updating Frames may restore access; setting these aside'
                     + ' could keep the version that created them from finding them.',
             };
         case 'unsupported-platform':
@@ -248,10 +248,10 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
             // location: nowhere on this system answers differently, so that advice
             // would send the user after a fix that does not exist.
             return {
-                message: 'This build of Table Viewer cannot store its view settings on this'
+                message: 'This build of Frames cannot store its view settings on this'
                     + ' system.',
                 detail: 'Saving them safely needs a guarantee from the operating system that'
-                    + ' this build cannot get here, and Table Viewer will not save settings it'
+                    + ' this build cannot get here, and Frames will not save settings it'
                     + ' cannot promise to keep. Nothing is wrong with any of your data, and'
                     + ' nothing has been changed or moved. Support for viewing on this system is'
                     + ' still being completed. Your CSV, TSV, and spreadsheet files are'
@@ -267,21 +267,21 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
             // there: the move runs through the exclusive recovery gate, which
             // needs the very flush that is unavailable at this location.
             return {
-                message: 'Table Viewer cannot safely keep its saved view settings where they'
+                message: 'Frames cannot safely keep its saved view settings where they'
                     + ' are being stored.',
                 detail: 'The place they are kept — often a network drive or an unusual disk'
-                    + ' format — cannot give Table Viewer the guarantee it needs that a saved'
+                    + ' format — cannot give Frames the guarantee it needs that a saved'
                     + ' setting has really reached the disk, and it will not save settings it'
                     + ' cannot promise to keep. Nothing is wrong with any of your data, and'
-                    + ' nothing has been changed or moved. Running Table Viewer with its settings'
+                    + ' nothing has been changed or moved. Running Frames with its settings'
                     + ' kept on an ordinary local disk resolves this. Your CSV, TSV, and'
                     + ' spreadsheet files are unaffected.',
             };
         case 'interrupted':
             return {
-                message: 'A previous attempt to set Table Viewer’s saved view settings aside'
+                message: 'A previous attempt to set Frames’ saved view settings aside'
                     + ' did not finish.',
-                detail: 'Table Viewer will not guess which half is current, so it has stopped'
+                detail: 'Frames will not guess which half is current, so it has stopped'
                     + ' instead. Continuing resumes that unfinished move rather than starting a'
                     + ' new one. Any unsaved CSV edits the settings were holding may not carry'
                     + ' over; your files on disk are untouched.',
@@ -293,10 +293,10 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
             // the same fresh preserve, and its member set includes the leftover
             // setup files, so this arm says exactly that instead.
             return {
-                message: 'Table Viewer did not finish setting up its saved view settings the'
+                message: 'Frames did not finish setting up its saved view settings the'
                     + ' first time it ran.',
                 detail: 'Some setup files were left behind with no finished settings beside'
-                    + ' them, so Table Viewer has stopped rather than read a half-built set.'
+                    + ' them, so Frames has stopped rather than read a half-built set.'
                     + ' Continuing sets the leftover files aside — keeping them for'
                     + ' troubleshooting, never deleting them — and starts a fresh set. There'
                     + ' were no saved settings to lose, and your files on disk are untouched.',
@@ -309,37 +309,37 @@ export function state_recovery_wording(kind: StateRecoveryKind): StateRecoveryWo
             // was introduced to eliminate), and the `corrupt` story would claim
             // damage to settings that may not even exist. Naming the obstruction
             // is both honest and the only thing the user can act on, since the
-            // one action Table Viewer could take here is the one it must not: it
+            // one action Frames could take here is the one it must not: it
             // will not move or delete something it did not create.
             return {
-                message: 'Something other than Table Viewer’s saved view settings is in the'
+                message: 'Something other than Frames’ saved view settings is in the'
                     + ' place they belong.',
-                detail: 'A folder or other item is using the name Table Viewer needs, so it has'
+                detail: 'A folder or other item is using the name Frames needs, so it has'
                     + ' stopped rather than touch something it did not create. Nothing of yours'
                     + ' has been changed or moved, and your files are not damaged. Open the'
                     + ' diagnostics folder to see what is there and move it somewhere else'
                     + ' yourself, then try again.',
             };
         case 'coordination-residue':
-            // The gate directory beside the database, which Table Viewer uses to
+            // The gate directory beside the database, which Frames uses to
             // tell whether another of its own windows holds the settings open.
             // An entry it cannot recognize there is not damage to the settings
             // and not an interrupted move: it is a refusal to guess about a live
             // window, and the preserve action can now set the unrecognized entry
             // aside (see `quarantine_unparseable_reader_tokens`).
             return {
-                message: 'Table Viewer cannot tell whether another of its windows still has the'
+                message: 'Frames cannot tell whether another of its windows still has the'
                     + ' saved view settings open.',
                 detail: 'The private folder it uses to keep its own windows in step holds an'
                     + ' entry it does not recognize, and it will not guess. The settings'
                     + ' themselves are not damaged and nothing has been moved. After you have'
-                    + ' closed every other Table Viewer window, continuing sets the unrecognized'
+                    + ' closed every other Frames window, continuing sets the unrecognized'
                     + ' entry aside — keeping it for troubleshooting, never deleting it — along'
                     + ' with the existing settings, and starts a fresh set.',
             };
         case 'unknown':
             return {
-                message: 'Table Viewer could not make sense of its saved view settings.',
+                message: 'Frames could not make sense of its saved view settings.',
                 detail: 'The cause could not be identified, so nothing has been changed. If you'
                     + ' continue by setting them aside, the existing copy is kept for'
                     + ' troubleshooting and a new empty one is started — but any unsaved CSV'
@@ -375,7 +375,7 @@ export function state_recovery_button_layout(can_preserve: boolean): StateRecove
         buttons.push('Set Aside and Start Fresh…');
     }
     choices.push('quit');
-    buttons.push('Quit Table Viewer');
+    buttons.push('Quit Frames');
     return {
         buttons,
         choices,
@@ -622,7 +622,7 @@ function can_preserve(kind: StateRecoveryKind): boolean {
     // `inventory-member-type` from there before it can move anything, so every
     // attempt fails identically and the offer would be a dialog loop whose only
     // exit is Quit. The one thing that would clear it — removing whatever occupies
-    // the name — is something Table Viewer must not do, because it did not create
+    // the name — is something Frames must not do, because it did not create
     // it; so the prose points the user at the diagnostics folder instead.
     return kind !== 'environment' && kind !== 'capacity'
         && kind !== 'unsupported-platform' && kind !== 'unsupported-location'

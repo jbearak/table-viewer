@@ -238,7 +238,7 @@ function resolve_worksheet_parts(
                 ? `"${other}"`
                 : `"${other}" and "${sheet.name}" (sheet names ignore case)`;
             throw new Error(
-                `This workbook has two sheets named ${named}, so Table Viewer cannot open it safely.`,
+                `This workbook has two sheets named ${named}, so Frames cannot open it safely.`,
             );
         }
         names.set(key, sheet.name);
@@ -256,7 +256,7 @@ function resolve_worksheet_parts(
         if (other !== undefined) {
             throw new Error(
                 `Sheets "${other}" and "${entry.name}" point at the same worksheet part, `
-                + 'so Table Viewer cannot open this workbook safely.',
+                + 'so Frames cannot open this workbook safely.',
             );
         }
         owners.set(key, entry.name);
@@ -285,7 +285,7 @@ function assert_unprefixed_root(xml: string, part: string): void {
         if (xml.slice(at + 1, end).includes(':')) {
             throw new Error(
                 `This workbook writes its ${part} part with a namespace prefix on every `
-                + 'element, which Table Viewer cannot read. Re-saving the file in Excel '
+                + 'element, which Frames cannot read. Re-saving the file in Excel '
                 + 'will normally fix it.',
             );
         }
@@ -328,7 +328,7 @@ function parse_shared_strings(xml: string, compressed_bytes: number): ParsedXlsx
         if (sst.length >= most) {
             throw new Error(
                 `This workbook's shared strings list more than ${most.toLocaleString()} `
-                + 'entries, more than a file its size can hold, so Table Viewer cannot open it safely.',
+                + 'entries, more than a file its size can hold, so Frames cannot open it safely.',
             );
         }
         sst.push(parse_xlsx_string_item(inner));
@@ -351,7 +351,7 @@ export function style_element_counter(what: string): () => void {
         if (count > MAX_STYLE_ELEMENTS) {
             throw new Error(
                 `This workbook's styles list more than ${MAX_STYLE_ELEMENTS.toLocaleString()} `
-                + `${what}, more than Excel allows, so Table Viewer cannot open it safely.`,
+                + `${what}, more than Excel allows, so Frames cannot open it safely.`,
             );
         }
     };

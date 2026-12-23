@@ -531,7 +531,7 @@ describe('VS Code activation', () => {
         });
     });
 
-    it('ignores Open File outside a Table Viewer comparison document', async () => {
+    it('ignores Open File outside a Frames comparison document', async () => {
         await activate(context());
 
         await vscode_mock.commands.executeCommand(
@@ -558,7 +558,7 @@ describe('VS Code activation', () => {
             original: git_uri('/repo/data.csv', 'd'.repeat(40)),
             modified: git_uri('/repo/data.csv', 'e'.repeat(40)),
         },
-    ])('replaces a native $name diff tab with one Table Viewer comparison', async ({
+    ])('replaces a native $name diff tab with one Frames comparison', async ({
         original,
         modified,
     }) => {
@@ -815,7 +815,7 @@ describe('VS Code activation', () => {
         // must fail where VS Code will show it rather than come up with authority
         // the user cannot see the loss of.
         seams.openError = new Error(
-            'Table Viewer could not open its state database at /global-storage/state/'
+            'Frames could not open its state database at /global-storage/state/'
             + 'file-state.sqlite3: database is locked.',
         );
         const shown: unknown[] = [];

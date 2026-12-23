@@ -393,7 +393,7 @@ function refusal_reason(
         ? 'rows and columns'
         : worksheet.rows.hasLiveChange ? 'rows' : 'columns';
     const where = index === context.formulaWorksheet ? 'this sheet' : worksheet.name;
-    return `Table Viewer can't adjust the reference \`${text.slice(issue.start, issue.end)}\``
+    return `Frames can't adjust the reference \`${text.slice(issue.start, issue.end)}\``
         + ` while ${what} on ${where} are being inserted, deleted, or moved.`;
 }
 

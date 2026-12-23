@@ -82,7 +82,7 @@ function fire_native(event_type: 'change' | 'rename', file_path: string): void {
 describe('Node file refresh watcher when the native watcher loses events', () => {
     it('notices an external rewrite that the native watcher never reports', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Table Viewer');
+        await fs.promises.writeFile(target, 'saved by Frames');
         const events = watch(target);
         expect(native.listeners).toHaveLength(1);
 
@@ -93,7 +93,7 @@ describe('Node file refresh watcher when the native watcher loses events', () =>
 
     it('notices a change made the moment watching starts, before the poll first looks', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        fs.writeFileSync(target, 'saved by Table Viewer');
+        fs.writeFileSync(target, 'saved by Frames');
         // The change lands in the same tick the watcher starts, so a poll that
         // takes its own first sample afterwards would sample the changed file
         // and never see a difference. The watcher's stamp from when it started
@@ -111,7 +111,7 @@ describe('Node file refresh watcher when the native watcher loses events', () =>
 
     it('notices a replacement that the native watcher never reports', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Table Viewer');
+        await fs.promises.writeFile(target, 'saved by Frames');
         const events = watch(target);
 
         // `git checkout` and `git reset` unlink the file and create a new one.
@@ -123,7 +123,7 @@ describe('Node file refresh watcher when the native watcher loses events', () =>
 
     it('notices the end of a write the native watcher reported only partway through', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Table Viewer');
+        await fs.promises.writeFile(target, 'saved by Frames');
         const events = watch(target);
 
         // The only native event lands while the writer is mid-file, so a reload
@@ -139,7 +139,7 @@ describe('Node file refresh watcher when the native watcher loses events', () =>
 
     it('does not report a change again once the native watcher reported it', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Table Viewer');
+        await fs.promises.writeFile(target, 'saved by Frames');
         const events = watch(target);
 
         fs.writeFileSync(target, 'first external change');
@@ -155,7 +155,7 @@ describe('Node file refresh watcher when the native watcher loses events', () =>
 
     it('stops reconciling after dispose', async () => {
         const target = path.join(temp_dir, 'book.xlsx');
-        await fs.promises.writeFile(target, 'saved by Table Viewer');
+        await fs.promises.writeFile(target, 'saved by Frames');
         const disposed_events: string[] = [];
         const disposed = new NodeFileRefreshWatcherFactory({ poll_interval_ms: POLL_MS })
             .create(file_refresh_watch_identity(target));

@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   test:
-    # Table Viewer and its cask are intentionally Apple Silicon only.
+    # Frames and its cask are intentionally Apple Silicon only.
     runs-on: macos-latest
     steps:
       - name: Checkout tap
@@ -28,9 +28,9 @@ jobs:
       - name: Verify installed app
         run: |
           set -euo pipefail
-          APP="/Applications/Table Viewer.app"
+          APP="/Applications/Frames.app"
           test -d "$APP"
-          test -x "$APP/Contents/MacOS/Table Viewer"
+          test -x "$APP/Contents/MacOS/Frames"
           EXPECTED=$(brew info --cask --json=v2 jbearak/table-viewer/table-viewer \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["casks"][0]["version"])')
           ACTUAL=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")

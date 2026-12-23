@@ -1,8 +1,8 @@
-# Make VS Code comfortable for Table Viewer
+# Make VS Code comfortable for Frames
 
-You do not need to become a programmer or set up a project to use Table Viewer. VS Code can simply be the app that opens your spreadsheet files.
+You do not need to become a programmer or set up a project to use Frames. VS Code can simply be the app that opens your spreadsheet files.
 
-This page is optional. The default VS Code layout works with Table Viewer, and every change below is reversible. Pick only the changes that make the window feel more comfortable.
+This page is optional. The default VS Code layout works with Frames, and every change below is reversible. Pick only the changes that make the window feel more comfortable.
 
 ## Why I use VS Code
 
@@ -12,13 +12,13 @@ The [**Remote - SSH** extension](https://marketplace.visualstudio.com/items?item
 
 VS Code also supports **language servers**: extensions that understand a programming language as you type. They can flag errors, suggest completions, jump to definitions, and follow relationships across files. This extension model is common in modern code editors, but it is not the model used by RStudio or Stata's built-in editor.
 
-My [**Sight**](https://marketplace.visualstudio.com/items?itemName=jbearak.sight) and [**Raven**](https://marketplace.visualstudio.com/items?itemName=jbearak.raven-r) extensions bring that kind of assistance to Stata and R, including cross-file understanding beyond those programs' built-in editing tools. Their data viewers also share some code with Table Viewer, deliberately giving you a similar grid and familiar controls whether you open an Excel file with Table Viewer, inspect a Stata dataset with Sight, or look at an R data frame with Raven.
+My [**Sight**](https://marketplace.visualstudio.com/items?itemName=jbearak.sight) and [**Raven**](https://marketplace.visualstudio.com/items?itemName=jbearak.raven-r) extensions bring that kind of assistance to Stata and R, including cross-file understanding beyond those programs' built-in editing tools. Their data viewers also share some code with Frames, deliberately giving you a similar grid and familiar controls whether you open an Excel file with Frames, inspect a Stata dataset with Sight, or look at an R data frame with Raven.
 
 ## The few parts you need
 
 VS Code is normally used with a folder open as a **workspace**. That is why its left side includes tools for browsing a project's files, searching across them, tracking code changes, and running programs.
 
-For Table Viewer, the important parts are much simpler:
+For Frames, the important parts are much simpler:
 
 - The large **editor area** is where each workbook opens in a tab.
 - The **Activity Bar** is a strip of shortcuts along one edge of the VS Code window.
@@ -37,9 +37,9 @@ Use whichever route feels most familiar:
 - Drag the file from Finder or File Explorer onto an empty VS Code window.
 
 > [!NOTE]
-> Supported table files open directly in Table Viewer by default.
+> Supported table files open directly in Frames by default.
 >
-> Table Viewer shows an Excel workbook's worksheets, merged cells, number and date formats, and bold or italic text. `.csv` and `.tsv` files are single unformatted tables; in exchange, you can reopen one in VS Code's text editor and use Table Viewer's synchronized side-by-side preview.
+> Frames shows an Excel workbook's worksheets, merged cells, number and date formats, and bold or italic text. `.csv` and `.tsv` files are single unformatted tables; in exchange, you can reopen one in VS Code's text editor and use Frames' synchronized side-by-side preview.
 >
 > `.xlsx`, `.csv`, and `.tsv` files are editable. Legacy `.xls` workbooks, `.dta` datasets, and `.parquet` files are read-only.
 
@@ -92,14 +92,14 @@ This hides built-in Chat and inline AI suggestions and disables the GitHub Copil
 
 ## Choose a comfortable font
 
-Table Viewer uses the same font as VS Code's text editor by default. This keeps tables and source files visually consistent, and means that changing VS Code's editor font changes both.
+Frames uses the same font as VS Code's text editor by default. This keeps tables and source files visually consistent, and means that changing VS Code's editor font changes both.
 
-You can change the font in both places or give Table Viewer its own font:
+You can change the font in both places or give Frames its own font:
 
-- **Change the editor and Table Viewer together:** Open **Settings**, search for `editor font family`, and set **Editor: Font Family**. Because `tableViewer.fontFamily` is empty by default, Table Viewer follows this setting.
-- **Change only Table Viewer:** Open **Settings**, search for `table viewer font family`, and set **Table Viewer: Font Family**. The text editor keeps its existing font.
+- **Change the editor and Frames together:** Open **Settings**, search for `editor font family`, and set **Editor: Font Family**. Because `tableViewer.fontFamily` is empty by default, Frames follows this setting.
+- **Change only Frames:** Open **Settings**, search for `table viewer font family`, and set **Table Viewer: Font Family**. The text editor keeps its existing font. VS Code builds these labels from the setting names, which still start with `tableViewer`.
 
-Clear **Table Viewer: Font Family** at any time to make Table Viewer follow **Editor: Font Family** again. If a newly installed font does not appear immediately, restart VS Code after installing it.
+Clear **Table Viewer: Font Family** at any time to make Frames follow **Editor: Font Family** again. If a newly installed font does not appear immediately, restart VS Code after installing it.
 
 Text size works the same way. **Editor: Font Size** sets the size for both, and **Table Viewer: Font Size** overrides it for tables only. Set **Table Viewer: Font Size** back to `0` to follow the editor again.
 
@@ -125,8 +125,8 @@ VS Code also includes several themes out of the box. You can preview them from t
 - [**Solarized Light**](https://github.com/microsoft/vscode/tree/main/extensions/theme-solarized-light) (`vscode.theme-solarized-light`) and [**Solarized Dark**](https://github.com/microsoft/vscode/tree/main/extensions/theme-solarized-dark) (`vscode.theme-solarized-dark`) are built into VS Code, so there is nothing extra to install.
 - [**Gruvbox Theme**](https://marketplace.visualstudio.com/items?itemName=jdinhlife.gruvbox) (`jdinhlife.gruvbox`) is a Marketplace extension with light and dark variants at several contrast levels.
 
-## Continue with Table Viewer
+## Continue with Frames
 
-Once the window feels comfortable, return to the [VS Code extension setup and 10-minute try-out guide](setup-guide-vscode-extension.md) to install Table Viewer and open the sample workbook.
+Once the window feels comfortable, return to the [VS Code extension setup and 10-minute try-out guide](setup-guide-vscode-extension.md) to install Frames and open the sample workbook.
 
 For more detail, VS Code's official documentation explains its [user interface](https://code.visualstudio.com/docs/editing/userinterface), [layout controls](https://code.visualstudio.com/docs/configure/custom-layout), [AI settings](https://code.visualstudio.com/docs/agents/reference/ai-settings), and [color themes](https://code.visualstudio.com/docs/configure/themes).

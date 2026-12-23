@@ -2,7 +2,7 @@
 // cell once, so the file's own size bounds what a Save carries. A move message
 // that names one stored cell as the value of many cuts would write that cell
 // once per destination: 20,000 entries naming one 20 KB cell wrote a 400 MB
-// worksheet from a 2 MB message, which Table Viewer then could not reopen.
+// worksheet from a 2 MB message, which Frames then could not reopen.
 // Past a budget the repeats are written as their values, and the Save says
 // how many.
 

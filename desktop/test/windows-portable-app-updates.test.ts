@@ -16,7 +16,7 @@ afterEach(async () => {
 async function fixture() {
     const root = await fs.mkdtemp(join(tmpdir(), 'table-viewer-portable-update-'));
     cleanup.push(root);
-    const portable = join(root, 'Table Viewer Portable.exe');
+    const portable = join(root, 'Frames Portable.exe');
     const resources = join(root, 'resources');
     const user_data = join(root, 'user-data');
     await fs.mkdir(resources);

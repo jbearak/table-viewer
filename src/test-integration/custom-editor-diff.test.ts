@@ -38,7 +38,7 @@ async function git_api(): Promise<GitApi> {
 
 function initialize_repository(directory: string): vscode.Uri {
     execFileSync('git', ['init', '-q', directory]);
-    execFileSync('git', ['-C', directory, 'config', 'user.name', 'Table Viewer Test']);
+    execFileSync('git', ['-C', directory, 'config', 'user.name', 'Frames Test']);
     execFileSync('git', ['-C', directory, 'config', 'user.email', 'test@example.com']);
     const file = vscode.Uri.file(path.join(directory, 'data.csv'));
     fs.writeFileSync(file.fsPath, 'value\n1\n');
@@ -52,7 +52,7 @@ async function read_text(uri: vscode.Uri): Promise<string> {
 }
 
 /**
- * Whether this tab holds a Table Viewer comparison.
+ * Whether this tab holds a Frames comparison.
  *
  * The scheme cannot answer this. A comparison document is deliberately a `file:`
  * URI so VS Code's file-scoped services (Git Timeline) recognize it, so a
@@ -108,7 +108,7 @@ describe('custom editor diffs', () => {
         assert.strictEqual(
             settled,
             true,
-            `expected one Table Viewer comparison tab; tabs=${tab_diagnostics()}`,
+            `expected one Frames comparison tab; tabs=${tab_diagnostics()}`,
         );
         assert.strictEqual(all_tabs().length, 1);
         assert.strictEqual(
@@ -118,7 +118,7 @@ describe('custom editor diffs', () => {
         );
     }
 
-    it('replaces an unstaged Git diff with one Table Viewer comparison', async () => {
+    it('replaces an unstaged Git diff with one Frames comparison', async () => {
         const { file, api } = await prepare_repository();
         fs.writeFileSync(file.fsPath, 'value\n2\n');
         const original = api.toGitUri(file, '~');
@@ -169,7 +169,7 @@ describe('custom editor diffs', () => {
         );
     });
 
-    it('replaces a staged Git diff with one Table Viewer comparison', async () => {
+    it('replaces a staged Git diff with one Frames comparison', async () => {
         const { file, api } = await prepare_repository();
         fs.writeFileSync(file.fsPath, 'value\n2\n');
         execFileSync('git', ['-C', temporary_directory!, 'add', 'data.csv']);
@@ -208,7 +208,7 @@ describe('custom editor diffs', () => {
         assert.ok(all_tabs().includes(comparison_tab));
     });
 
-    it('replaces a Source Control Graph commit change with one Table Viewer comparison', async () => {
+    it('replaces a Source Control Graph commit change with one Frames comparison', async () => {
         const { file, api } = await prepare_repository();
         const parent = execFileSync(
             'git',

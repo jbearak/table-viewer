@@ -178,7 +178,7 @@ describe('legacy note readers', () => {
             + '<v:shape><x:ClientData ObjectType="Note"><x:Row>1</x:Row><x:Column>2</x:Column></x:ClientData></v:shape></xml>',
         ))).toEqual([]);
         expect(scan_vml_notes(vml(`<!-- </v:shape> -->${note('<x:Row>1</x:Row><x:Column>2</x:Column>')}`))).toHaveLength(1);
-        // A comments part with a ref Table Viewer can't read.
+        // A comments part with a ref Frames can't read.
         expect(scan_comment_refs(Buffer.from(
             '<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><commentList>'
             + '<comment ref="nope"/></commentList></comments>',
@@ -443,7 +443,7 @@ describe('a cut moves its notes', () => {
         const external = patched('/xl/worksheets/_rels/sheet1.xml.rels', '</Relationships>',
             '<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" '
             + 'Target="https://example.invalid/t.xml" TargetMode="External"/></Relationships>');
-        expect(() => save(cut([1, 1], [9, 2], 'hello'), external)).toThrow(/B2 on "Notes" has an external threaded-comment link that Table Viewer can't read/);
+        expect(() => save(cut([1, 1], [9, 2], 'hello'), external)).toThrow(/B2 on "Notes" has an external threaded-comment link that Frames can't read/);
         const declarations = Array.from({ length: 3_500 }, (_, index) => ` xmlns:q${index}="urn:q${index}"`).join('');
         const sheet = ZipPackage.open(raw);
         const xml = text(sheet, '/xl/worksheets/sheet1.xml');

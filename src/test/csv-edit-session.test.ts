@@ -10133,7 +10133,7 @@ describe('CSV edit sessions', () => {
             { type: 'editSessionResult', sheetIndex: 0, granted: false },
         ]);
         expect(warning_spy).not.toHaveBeenCalledWith(
-            'This file is already being edited in another Table Viewer tab.'
+            'This file is already being edited in another Frames tab.'
         );
     });
 });
