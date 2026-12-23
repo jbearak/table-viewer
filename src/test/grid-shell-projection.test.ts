@@ -328,6 +328,7 @@ vi.mock('../webview/use-row-loader', () => ({
                 }),
             ),
             get_page_size: () => grid_mock.page_size,
+            get_max_resident_pages: () => 50,
             resident_row_ranges: () => grid_mock.resident_row_ranges,
             present_saved_cells: () => {},
             restore_saved_cells: () => false,

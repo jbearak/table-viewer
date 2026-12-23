@@ -197,6 +197,43 @@ export class CsvDataSource implements DataSource {
         return this.fileBytes;
     }
 
+    /**
+     * The source bytes of `count` data rows from `start_row` when serializing
+     * those rows, unedited, writes exactly these bytes; undefined when it might
+     * not. Without a `"`, each field is its own source text and never needs
+     * quoting, so only the record terminators are left to check: each must be
+     * `line_ending`, the last one included. The caller has checked that the
+     * file is UTF-8. No copy.
+     */
+    verbatim_rows(
+        start_row: number,
+        count: number,
+        delimiter: string,
+        line_ending: '\r\n' | '\r' | '\n',
+    ): Uint8Array | undefined {
+        if (delimiter !== this.delimiter || count <= 0 || start_row < 0 || start_row + count > this._rowCount) {
+            return undefined;
+        }
+        const first = start_row + this._dataStart;
+        const bytes = this.buf.subarray(this.index.offsetOf(first), this.index.endOffsetOf(first + count - 1));
+        if (bytes.length === 0 || bytes.indexOf(QUOTE) !== -1) return undefined;
+        // Every CR and LF outside quotes ends a record, so with one kind of
+        // terminator the other byte never appears.
+        if (line_ending === '\n') {
+            return bytes[bytes.length - 1] === LF && bytes.indexOf(CR) === -1 ? bytes : undefined;
+        }
+        if (line_ending === '\r') {
+            return bytes[bytes.length - 1] === CR && bytes.indexOf(LF) === -1 ? bytes : undefined;
+        }
+        for (let row = first; row < first + count; row++) {
+            const end = this.index.endOffsetOf(row);
+            if (end - this.index.offsetOf(row) < 2 || this.buf[end - 1] !== LF || this.buf[end - 2] !== CR) {
+                return undefined;
+            }
+        }
+        return bytes;
+    }
+
     record_is_blank_line(row: number): boolean {
         const end = this.index.endOffsetOf(row + this._dataStart);
         for (let at = this.index.offsetOf(row + this._dataStart); at < end; at++) {

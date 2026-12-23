@@ -901,7 +901,7 @@ describe('table transforms', () => {
         expect([...result.indices!]).toEqual([2, 4, 1, 5, 0, 3]);
     });
 
-    it('reuses repeated numeric keys with a bounded request-local table', async () => {
+    it('orders ordinary numbers without building exact keys, equal spellings included', async () => {
         const size = 4096;
         const instrumentation: TransformSortInstrumentation = {
             numericSortKeyBuilds: 0,
@@ -909,10 +909,10 @@ describe('table transforms', () => {
         };
         const source = new Source(Array.from(
             { length: size },
-            (_, index) => [cell(String(index % 16))],
+            (_, index) => [cell(index % 32 < 16 ? String(index % 16) : `${index % 16}.0`)],
         ));
 
-        await compute_transform(
+        const result = await compute_transform(
             source,
             0,
             { sort: [{ colIndex: 0, direction: 'asc' }], filters: [] },
@@ -920,33 +920,39 @@ describe('table transforms', () => {
             instrumentation,
         );
 
-        expect(instrumentation.numericSortKeyBuilds).toBe(16);
-        expect(instrumentation.numericSortKeyReuses).toBe(size - 16);
-        expect(instrumentation.numericSortKeyInternPeakEntries).toBe(16);
+        expect([...result.indices!]).toEqual(Array.from(
+            { length: size },
+            (_, position) => Math.floor(position / (size / 16)) + (position % (size / 16)) * 16,
+        ));
+        expect(instrumentation.exactSortKeyBuilds ?? 0).toBe(0);
     });
 
-    it('bounds numeric-key interning for all-unique inputs', async () => {
-        const size = 2048;
+    it('builds each exact key once, and only for values that share a double', async () => {
         const instrumentation: TransformSortInstrumentation = {
             numericSortKeyBuilds: 0,
             numericSortComparisons: 0,
         };
-        const source = new Source(Array.from(
-            { length: size },
-            (_, index) => [cell(String(index + 1))],
-        ));
+        const values = [
+            '9007199254740993', '5', '9007199254740992', '1e2', '100', '100.0',
+            '0.10000000000000001', '0.1', '-3', '9007199254740992.0', '-0', '0',
+        ];
+        const source = new Source(values.map((value) => [cell(value)]));
 
-        await compute_transform(
+        const result = await compute_transform(
             source,
             0,
-            { sort: [{ colIndex: 0, direction: 'desc' }], filters: [] },
+            { sort: [{ colIndex: 0, direction: 'asc' }], filters: [] },
             undefined,
             instrumentation,
         );
 
-        expect(instrumentation.numericSortKeyBuilds).toBe(size);
-        expect(instrumentation.numericSortKeyReuses ?? 0).toBe(0);
-        expect(instrumentation.numericSortKeyInternPeakEntries).toBe(1024);
+        expect([...result.indices!].map((row) => values[row])).toEqual([
+            '-3', '-0', '0', '0.1', '0.10000000000000001', '5', '1e2', '100', '100.0',
+            '9007199254740992', '9007199254740992.0', '9007199254740993',
+        ]);
+        // The three near 2^53, the two near 0.1, and the three hundreds.
+        expect(instrumentation.exactSortKeyBuilds).toBeGreaterThan(0);
+        expect(instrumentation.exactSortKeyBuilds).toBeLessThanOrEqual(8);
     });
 
     it('keeps mixed canonical and number-fallback keys transitive near 2^53', async () => {

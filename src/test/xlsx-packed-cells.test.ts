@@ -55,6 +55,39 @@ describe('.xlsx cells held packed until a sheet is filled', () => {
             .toEqual(Array.from({ length: 20 }, (_unused, i) => `${500 * 20 + i}.5`));
     });
 
+    it('writes a repeated date out once per style, and each style its own way', async () => {
+        const xfs = '<xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="0"/>';
+        const rows = Array.from({ length: 300 }, (_unused, r) => `<row r="${r + 1}"><c r="A${r + 1}"><v>${45_000 + r % 3}</v></c>`
+            + `<c r="B${r + 1}" s="1"><v>${45_000 + r % 3}</v></c><c r="C${r + 1}" s="2"><v>${45_000 + r % 3}</v></c>`
+            + `<c r="D${r + 1}"><f>A1</f><v>45001</v></c></row>`);
+        const raw = workbook([`<sheetData>${rows.join('')}</sheetData>`], [], xfs);
+        const iso = vi.spyOn(Date.prototype, 'toISOString');
+        const source = await XlsxDataSource.create(raw);
+        const written = iso.mock.calls.length;
+        iso.mockRestore();
+        // 900 date cells of three dates in two styles.
+        expect(written).toBe(6);
+        const { rows: read } = source.read_rows(0, 0, 300);
+        for (const r of [0, 1, 2, 298]) {
+            const day = `2023-03-${15 + r % 3}T00:00:00.000Z`;
+            expect(read[r].map((cell) => [cell?.raw, cell?.rawType, cell?.numericRaw])).toEqual([
+                [day, 'date', 45_000 + r % 3], [day, 'date', 45_000 + r % 3], [String(45_000 + r % 3), 'number', undefined],
+                ['2023-03-16T00:00:00.000Z', 'date', 45_001],
+            ]);
+            expect(read[r][0]?.formatted).toBe(`3/${15 + r % 3}/23`);
+            expect(read[r][1]?.formatted).toBe(`3/${15 + r % 3}/23 0:00`);
+        }
+    });
+
+    it('still reads every date of a sheet with more of them than it remembers', async () => {
+        const rows = Array.from({ length: 5_000 }, (_unused, r) => `<row r="${r + 1}"><c r="A${r + 1}"><v>${30_000 + r}</v></c></row>`);
+        const source = await XlsxDataSource.create(workbook([`<sheetData>${rows.join('')}</sheetData>`], [], '<xf numFmtId="14"/>'));
+        const { rows: read } = source.read_rows(0, 0, 5_000);
+        const wrong = read.filter(([cell], r) => cell?.numericRaw !== 30_000 + r
+            || cell.raw !== new Date(Date.UTC(1899, 11, 30) + (30_000 + r) * 86_400_000).toISOString());
+        expect(wrong).toEqual([]);
+    });
+
     it('frees each inflated sheet but never the file it was given', async () => {
         const raw = workbook([dense_sheet(3_000), dense_sheet(10)]);
         const digest = content_digest(raw);

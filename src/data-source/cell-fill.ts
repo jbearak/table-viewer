@@ -146,14 +146,10 @@ function fill_store(working: WorkingSet, sink: CellSink): void {
 
 /** The store form of a parsed cell (`raw === null -> ''`, else `String(raw)`). */
 export function render_cell(cell: CellData): RenderedCell {
+    // Built without spreads: this runs once per cell of a sheet.
     const rendered: RenderedCell = {
         raw: cell.raw === null ? '' : String(cell.raw),
         formatted: cell.formatted,
-        ...(cell.formula !== undefined ? { formula: cell.formula } : {}),
-        ...(cell.formulaResultPending ? { formulaResultPending: true as const } : {}),
-        ...(cell.numericRaw !== undefined
-            ? { numericRaw: cell.numericRaw }
-            : {}),
         bold: cell.bold,
         italic: cell.italic,
         rawType: cell.raw === null
@@ -168,6 +164,9 @@ export function render_cell(cell: CellData): RenderedCell {
                     ? 'boolean'
                     : 'string',
     };
+    if (cell.formula !== undefined) rendered.formula = cell.formula;
+    if (cell.formulaResultPending) rendered.formulaResultPending = true;
+    if (cell.numericRaw !== undefined) rendered.numericRaw = cell.numericRaw;
     if (cell.underline) rendered.underline = true;
     if (cell.strikethrough) rendered.strikethrough = true;
     if (cell.numberFormat) rendered.numberFormat = cell.numberFormat;

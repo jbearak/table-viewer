@@ -682,9 +682,11 @@ export interface Utf8NumberParseDiagnostics {
 export function parse_finite_number_utf8(
     value: Uint8Array,
     diagnostics?: Utf8NumberParseDiagnostics,
+    from = 0,
+    to = value.length,
 ): number | null {
-    let start = 0;
-    let end = value.length;
+    let start = from;
+    let end = to;
     const ascii_space = (code: number): boolean => (
         code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
     );
@@ -713,7 +715,7 @@ export function parse_finite_number_utf8(
         }
         i++;
     }
-    if (value[i] === 0x2e) {
+    if (i < end && value[i] === 0x2e) {
         i++;
         while (i < end && value[i] >= 0x30 && value[i] <= 0x39) {
             const digit = value[i] - 0x30;
@@ -740,7 +742,7 @@ export function parse_finite_number_utf8(
             exponent = Math.min(10_000, exponent * 10 + value[i] - 0x30);
             i++;
         }
-        if (i === exponent_start) return number_fallback(value, diagnostics);
+        if (i === exponent_start) return number_fallback(value.subarray(from, to), diagnostics);
         if (exponent_negative) exponent = -exponent;
     }
     const scale = exponent - fractional_digits;
@@ -748,7 +750,7 @@ export function parse_finite_number_utf8(
     // a decimal scale within the powers Number can apply without a second-rounding
     // disagreement with decimal-to-binary conversion. Wider values use Number().
     if (!saw_digit || i !== end || significant_digits > 15 || scale < -22 || scale > 22) {
-        return number_fallback(value, diagnostics);
+        return number_fallback(value.subarray(from, to), diagnostics);
     }
     if (!saw_nonzero) return negative ? -0 : 0;
     const parsed = scale < 0 ? coefficient / (10 ** -scale) : coefficient * (10 ** scale);
@@ -927,6 +929,8 @@ function parse_worksheet_core(
                 const slot = cells.style_slot(xf_index);
 
                 let raw: string | number | boolean | null = null;
+                /** The number a numeric cell stores, read once. */
+                let num: number | null = null;
                 let formatted = '';
                 let rawType: CellData['rawType'];
                 let richText: RichText | undefined;
@@ -945,7 +949,8 @@ function parse_worksheet_core(
                 const formula = found?.formula;
                 const value = found ? (formula ? found.cache : found.value)
                     : find_first_element(xml, 'v', cell_span.inner_start, cell_span.inner_end) ?? undefined;
-                const v_bytes = value ? xml.subarray(value.inner_start, value.inner_end) : null;
+                const v_start = value ? value.inner_start : 0;
+                const v_end = value ? value.inner_end : 0;
                 const type = formula ? get_tag_attr(xml, formula.start, formula.inner_start, 't') : null;
                 const cached = group_cache_value(xml, value, t, type === 'array');
                 if (formula) {
@@ -998,7 +1003,7 @@ function parse_worksheet_core(
 
                 if (t === 's') {
                     // Shared string (already decoded during SST parsing)
-                    const idx = v_bytes !== null ? parseInt(utf8_text(v_bytes), 10) : -1;
+                    const idx = value ? parseInt(utf8_text(xml, v_start, v_end), 10) : -1;
                     if (idx >= 0 && idx < sst.length) {
                         const entry = sst[idx];
                         raw = typeof entry === 'string' ? entry : entry.text;
@@ -1012,10 +1017,10 @@ function parse_worksheet_core(
                 } else if (t === 'b') {
                     // Boolean
                     if (
-                        v_bytes?.length === 1
-                        && (v_bytes[0] === 0x30 || v_bytes[0] === 0x31)
+                        v_end - v_start === 1
+                        && (xml[v_start] === 0x30 || xml[v_start] === 0x31)
                     ) {
-                        raw = v_bytes[0] === 0x31;
+                        raw = xml[v_start] === 0x31;
                         packed_kind = XLSX_CELL_BOOLEAN;
                         packed_value = raw ? 1 : 0;
                         formatted = raw ? 'TRUE' : 'FALSE';
@@ -1029,7 +1034,7 @@ function parse_worksheet_core(
                 } else if (t === 'str') {
                     // Inline formula string result: an ST_Xstring, escaped
                     // as shared and inline string text is.
-                    raw = v_bytes !== null ? decode_xstring(decode_xml(utf8_text(v_bytes))) : null;
+                    raw = value ? decode_xstring(decode_xml(utf8_text(xml, v_start, v_end))) : null;
                     formatted = raw !== null ? String(raw) : '';
                 } else if (t === 'inlineStr') {
                     // Inline string — same rich-run parsing as shared strings.
@@ -1055,15 +1060,15 @@ function parse_worksheet_core(
                 } else if (t === 'd') {
                     // ISO 8601 date cell
                     whole_cell = true;
-                    if (v_bytes !== null && v_bytes.length > 0) {
-                        const value = utf8_text(v_bytes);
-                        raw = value;
-                        formatted = value;
+                    if (v_end > v_start) {
+                        const text = utf8_text(xml, v_start, v_end);
+                        raw = text;
+                        formatted = text;
                         rawType = 'date';
                     }
                 } else {
                     // Numeric (default) — includes dates, formulas with numeric results
-                    const num = v_bytes === null ? null : parse_finite_number_utf8(v_bytes);
+                    num = value ? parse_finite_number_utf8(xml, undefined, v_start, v_end) : null;
                     if (num !== null) {
                         packed_kind = XLSX_CELL_NUMBER;
                         packed_value = num;
@@ -1142,17 +1147,22 @@ function parse_worksheet_core(
                     return;
                 }
                 const number_format = cells.number_format(slot);
+                // Built without spreads: this runs once per formula of a sheet.
+                const style = cells.font(slot);
                 const cell: CellData = {
                     raw,
                     formatted,
                     rawType,
-                    ...(effective_formula !== undefined ? { formula: effective_formula } : {}),
-                    ...(formula_result_pending ? { formulaResultPending: true as const } : {}),
-                    ...cells.font(slot),
+                    bold: style.bold,
+                    italic: style.italic,
                 };
-                if (rawType === 'date' && v_bytes !== null) {
-                    const parsed_number = parse_finite_number_utf8(v_bytes);
-                    const date_number = parsed_number
+                if (effective_formula !== undefined) cell.formula = effective_formula;
+                if (formula_result_pending) cell.formulaResultPending = true;
+                if (style.underline) cell.underline = true;
+                if (style.strikethrough) cell.strikethrough = true;
+                if (rawType === 'date' && value) {
+                    const date_number = num
+                        ?? parse_finite_number_utf8(xml, undefined, v_start, v_end)
                         ?? (typeof raw === 'string' ? iso_to_serial(raw, datemode) : null);
                     if (date_number !== null) cell.numericRaw = date_number;
                 }

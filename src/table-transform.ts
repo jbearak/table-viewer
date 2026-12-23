@@ -35,7 +35,8 @@ const FILTER_ROWS_PER_CHECKPOINT = 1000;
 const SORT_KEY_BUILDS_PER_CHECKPOINT = 4096;
 const SORT_CHUNK_ROWS = 2048;
 const SORT_OPERATIONS_PER_CHECKPOINT = 4096;
-const NUMERIC_KEY_INTERN_LIMIT = 1024;
+/** A decimal spelled in this many characters or fewer has at most this many digits. */
+const EXACT_IN_DOUBLE_LENGTH = 15;
 const COLLATOR = new Intl.Collator(undefined, {
     sensitivity: 'variant',
     numeric: true,
@@ -52,8 +53,11 @@ export type TransformColumnCache = ColumnAnalysisCache;
 
 /** Optional cumulative counters for deterministic transform performance tests. */
 export interface TransformSortInstrumentation {
+    /** Row values read as sort numbers, one per surviving nonmissing cell. */
     numericSortKeyBuilds: number;
     numericSortComparisons: number;
+    /** Exact keys built because two row values rounded to one double. */
+    exactSortKeyBuilds?: number;
     /** Exact numeric RHS keys built while compiling predicates for a request. */
     numericFilterOperandKeyBuilds?: number;
     /** Case folds performed on insensitive text RHS operands. */
@@ -62,10 +66,7 @@ export interface TransformSortInstrumentation {
     filterRowCaseFolds?: number;
     /** Exact numeric row keys built while evaluating numeric predicates. */
     numericFilterRowKeyBuilds?: number;
-    /** Reused key objects and maximum entries retained by any one interner. */
-    numericSortKeyReuses?: number;
-    numericSortKeyInternPeakEntries?: number;
-    /** Reference slots in request-local numeric-key arrays. */
+    /** Slots in request-local numeric-key arrays. */
     numericSortKeySlots?: number;
     peakNumericSortKeySlots?: number;
     /**
@@ -321,21 +322,13 @@ export async function compute_transform(
                         sort_instrumentation,
                     );
                 }
-                const compare_rows = (a: number, b: number): number =>
-                    numeric_keys
-                        ? compare_precomputed_numeric_values(
-                            column,
-                            numeric_keys,
-                            a,
-                            b,
-                            key.direction,
-                            sort_instrumentation,
-                        )
-                        : compare_values(
-                            column.values[a] ?? null,
-                            column.values[b] ?? null,
-                            key.direction,
-                        );
+                const compare_rows = numeric_keys
+                    ? numeric_row_comparer(column, numeric_keys, key.direction, sort_instrumentation)
+                    : (a: number, b: number): number => compare_values(
+                        column.values[a] ?? null,
+                        column.values[b] ?? null,
+                        key.direction,
+                    );
                 survivors = await cooperative_stable_sort(
                     survivors,
                     compare_rows,
@@ -481,9 +474,16 @@ function release_transform_column(
 }
 
 interface NumericColumnKeys {
-    readonly keys: (NumericSortKey | undefined)[];
+    /**
+     * Each row's value rounded to a double, which settles nearly every
+     * comparison: rounding never puts two values in the wrong order, it can
+     * only make them equal (see {@link compare_equal_doubles}). NaN is a
+     * missing cell, and Infinity a Stata missing value.
+     */
+    readonly doubles: Float64Array;
     readonly rowPositions?: Uint32Array;
-    readonly interner: NumericSortKeyInterner;
+    /** Exact keys by slot, each built the first time a tie needs it. */
+    exact?: (NumericSortKey | undefined)[];
 }
 
 async function prepare_numeric_column_keys(
@@ -493,20 +493,18 @@ async function prepare_numeric_column_keys(
     is_cancelled: () => boolean,
     instrumentation?: TransformSortInstrumentation,
 ): Promise<NumericColumnKeys> {
-    // Exact all-unique inputs inherently retain one parsed key per survivor for
-    // this pass. Processing sort columns sequentially bounds that peak to one
-    // column; the bounded interner adds at most NUMERIC_KEY_INTERN_LIMIT refs.
+    // One double per survivor for this pass. Processing sort columns
+    // sequentially bounds that peak to one column.
     const compact = survivors.length > 0 && survivors.length <= row_count / 2;
     const state: NumericColumnKeys = {
-        keys: new Array(compact ? survivors.length : row_count),
+        doubles: new Float64Array(compact ? survivors.length : row_count),
         rowPositions: compact
             ? allocate_index_buffer(row_count, instrumentation)
             : undefined,
-        interner: new NumericSortKeyInterner(),
     };
     if (instrumentation) {
         instrumentation.numericSortKeySlots =
-            (instrumentation.numericSortKeySlots ?? 0) + state.keys.length;
+            (instrumentation.numericSortKeySlots ?? 0) + state.doubles.length;
         instrumentation.peakNumericSortKeySlots = Math.max(
             instrumentation.peakNumericSortKeySlots ?? 0,
             instrumentation.numericSortKeySlots,
@@ -518,10 +516,12 @@ async function prepare_numeric_column_keys(
             const row = survivors[position];
             const raw = column.values[row];
             if (state.rowPositions) state.rowPositions[row] = position + 1;
+            let double = Number.NaN;
             if (raw !== null && raw !== undefined) {
-                state.keys[state.rowPositions ? position : row] =
-                    state.interner.get(raw, instrumentation);
+                double = stata_missing_rank(raw) === undefined ? Number(raw) : Infinity;
+                if (instrumentation) instrumentation.numericSortKeyBuilds += 1;
             }
+            state.doubles[state.rowPositions ? position : row] = double;
             survivor_iterations += 1;
             if (survivor_iterations >= SORT_KEY_BUILDS_PER_CHECKPOINT) {
                 survivor_iterations = 0;
@@ -548,7 +548,7 @@ function release_numeric_column_keys(
     }
     if (instrumentation) {
         instrumentation.numericSortKeySlots =
-            (instrumentation.numericSortKeySlots ?? 0) - state.keys.length;
+            (instrumentation.numericSortKeySlots ?? 0) - state.doubles.length;
     }
 }
 
@@ -567,30 +567,68 @@ function compare_values(
     return direction === 'asc' ? ascending : -ascending;
 }
 
-function compare_precomputed_numeric_values(
+function numeric_row_comparer(
     column: ColumnAnalysis,
     keys: NumericColumnKeys,
-    a_row: number,
-    b_row: number,
     direction: SortDirection,
     instrumentation?: TransformSortInstrumentation,
-): number {
-    const a = column.values[a_row] ?? null;
-    const b = column.values[b_row] ?? null;
-    const a_missing = a === null;
-    const b_missing = b === null;
-    if (a_missing && b_missing) return 0;
-    if (a_missing) return 1;
-    if (b_missing) return -1;
+): (a_row: number, b_row: number) => number {
+    const { doubles, rowPositions } = keys;
+    const less = direction === 'asc' ? -1 : 1;
+    return (a_row, b_row) => {
+        const a_slot = rowPositions ? rowPositions[a_row] - 1 : a_row;
+        const b_slot = rowPositions ? rowPositions[b_row] - 1 : b_row;
+        const a = doubles[a_slot];
+        const b = doubles[b_slot];
+        // Missing cells come last in either direction.
+        const a_missing = a !== a;
+        const b_missing = b !== b;
+        if (a_missing || b_missing) return a_missing === b_missing ? 0 : a_missing ? 1 : -1;
 
-    if (instrumentation) instrumentation.numericSortComparisons += 1;
-    const a_key_index = keys.rowPositions ? keys.rowPositions[a_row] - 1 : a_row;
-    const b_key_index = keys.rowPositions ? keys.rowPositions[b_row] - 1 : b_row;
-    const ascending = compare_numeric_sort_keys(
-        keys.keys[a_key_index]!,
-        keys.keys[b_key_index]!,
-    );
-    return direction === 'asc' ? ascending : -ascending;
+        if (instrumentation) instrumentation.numericSortComparisons += 1;
+        if (a < b) return less;
+        if (a > b) return -less;
+        const ascending = compare_equal_doubles(
+            keys, column.values[a_row]!, column.values[b_row]!, a_slot, b_slot, instrumentation,
+        );
+        return ascending === 0 ? 0 : direction === 'asc' ? ascending : -ascending;
+    };
+}
+
+/**
+ * Compare two values that round to one double. Different decimals of up to 15
+ * significant digits never do, so two short spellings that reach here (`1` and
+ * `1.0`) are equal. Longer ones (`9007199254740992` and `9007199254740993`),
+ * exponents, and Stata's missing values are compared exactly.
+ */
+function compare_equal_doubles(
+    keys: NumericColumnKeys,
+    a_raw: string,
+    b_raw: string,
+    a_slot: number,
+    b_slot: number,
+    instrumentation?: TransformSortInstrumentation,
+): number {
+    if (a_raw === b_raw) return 0;
+    if (
+        keys.doubles[a_slot] !== Infinity
+        && is_short_plain_decimal(a_raw)
+        && is_short_plain_decimal(b_raw)
+    ) return 0;
+    const exact = keys.exact ??= new Array<NumericSortKey | undefined>(keys.doubles.length);
+    const key_at = (slot: number, raw: string): NumericSortKey => {
+        const known = exact[slot];
+        if (known !== undefined) return known;
+        if (instrumentation) {
+            instrumentation.exactSortKeyBuilds = (instrumentation.exactSortKeyBuilds ?? 0) + 1;
+        }
+        return exact[slot] = build_numeric_sort_key(raw);
+    };
+    return compare_numeric_sort_keys(key_at(a_slot, a_raw), key_at(b_slot, b_raw));
+}
+
+function is_short_plain_decimal(raw: string): boolean {
+    return raw.length <= EXACT_IN_DOUBLE_LENGTH && !raw.includes('e') && !raw.includes('E');
 }
 
 export function matches_filter(
@@ -1050,55 +1088,6 @@ interface StataMissingSortKey {
 }
 
 type NumericSortKey = ExactDecimal | StataMissingSortKey;
-
-/**
- * Reuses exact keys for repeated raw values without retaining an entry for
- * every distinct value. The last-value fast path remains useful after the
- * bounded table fills, while all-unique inputs retain at most the fixed cap.
- */
-class NumericSortKeyInterner {
-    private readonly entries = new Map<string, NumericSortKey>();
-    private lastRaw: string | undefined;
-    private lastKey: NumericSortKey | undefined;
-
-    get(
-        raw: string,
-        instrumentation?: TransformSortInstrumentation,
-    ): NumericSortKey {
-        if (raw === this.lastRaw) {
-            if (instrumentation) {
-                instrumentation.numericSortKeyReuses =
-                    (instrumentation.numericSortKeyReuses ?? 0) + 1;
-            }
-            return this.lastKey!;
-        }
-        const existing = this.entries.get(raw);
-        if (existing) {
-            this.lastRaw = raw;
-            this.lastKey = existing;
-            if (instrumentation) {
-                instrumentation.numericSortKeyReuses =
-                    (instrumentation.numericSortKeyReuses ?? 0) + 1;
-            }
-            return existing;
-        }
-
-        const key = build_numeric_sort_key(raw);
-        if (instrumentation) instrumentation.numericSortKeyBuilds += 1;
-        if (this.entries.size < NUMERIC_KEY_INTERN_LIMIT) {
-            this.entries.set(raw, key);
-            if (instrumentation) {
-                instrumentation.numericSortKeyInternPeakEntries = Math.max(
-                    instrumentation.numericSortKeyInternPeakEntries ?? 0,
-                    this.entries.size,
-                );
-            }
-        }
-        this.lastRaw = raw;
-        this.lastKey = key;
-        return key;
-    }
-}
 
 function parse_canonical_decimal(value: string): ExactDecimal | undefined {
     const match = /^([+-]?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);

@@ -54,7 +54,12 @@ interface CellStyle {
     readonly xf_index: number;
     readonly font: FontEntry;
     readonly number_format: XlsxNumberFormat | undefined;
+    /** The two texts of dates already written out in this style, by serial. */
+    dates?: Map<number, { readonly iso: string; readonly formatted: string }>;
 }
+
+/** Dates whose texts one worksheet keeps at hand: over ten years of days. */
+const MAX_REMEMBERED_DATES = 4096;
 
 export class XlsxCellTable implements PackedCellTable {
     length = 0;
@@ -72,6 +77,7 @@ export class XlsxCellTable implements PackedCellTable {
     /** Resolved runs by (shared string, font style); null for one that resolves to plain. */
     private readonly rich_cache = new Map<number, RichText | null>();
     private readonly number_format_for: (xf_index: number) => XlsxNumberFormat | undefined;
+    private dates_remembered = 0;
 
     /** `capacity`: about how many cells to expect; the arrays grow past it. */
     constructor(private readonly context: XlsxCellContext, capacity: number) {
@@ -170,53 +176,51 @@ export class XlsxCellTable implements PackedCellTable {
         const value = this.values[at];
         const kind = this.kinds[at];
         if (kind === XLSX_CELL_OBJECT) return this.objects[value];
-        const { font, number_format } = this.style_list[this.styles[at]];
-        let cell: CellData;
+        if (kind === XLSX_CELL_NUMBER) return this.numeric_cell(value, this.styles[at]);
+        const style = this.style_list[this.styles[at]];
         switch (kind) {
-            case XLSX_CELL_NUMBER:
-                return this.numeric_cell(value, this.styles[at]);
             case XLSX_CELL_SHARED: {
                 const entry = this.context.sst[value];
-                const text = typeof entry === 'string' ? entry : entry.text;
-                cell = { raw: text, formatted: text, rawType: undefined, ...font };
-                if (typeof entry !== 'string') {
-                    const rich = this.shared_rich(value, font);
-                    if (rich) cell.richText = rich;
-                }
-                break;
+                if (typeof entry === 'string') return styled_cell(entry, entry, undefined, style);
+                const cell = styled_cell(entry.text, entry.text, undefined, style);
+                const rich = this.shared_rich(value, style.font);
+                if (rich) cell.richText = rich;
+                return cell;
             }
-            case XLSX_CELL_TEXT: {
-                const text = this.texts[value];
-                cell = { raw: text, formatted: text, rawType: undefined, ...font };
-                break;
-            }
+            case XLSX_CELL_TEXT:
+                return styled_cell(this.texts[value], this.texts[value], undefined, style);
             case XLSX_CELL_BOOLEAN:
-                cell = { raw: value === 1, formatted: value === 1 ? 'TRUE' : 'FALSE', rawType: undefined, ...font };
-                break;
+                return styled_cell(value === 1, value === 1 ? 'TRUE' : 'FALSE', undefined, style);
             default:
-                cell = { raw: null, formatted: '', rawType: undefined, ...font };
+                return styled_cell(null, '', undefined, style);
         }
-        if (number_format) cell.numberFormat = number_format;
-        return cell;
     }
 
     /** A numeric cell's value as shown: a date format's serial becomes an ISO date. */
     numeric_cell(value: number, slot: number): CellData {
-        const { xf_index, font, number_format } = this.style_list[slot];
+        const style = this.style_list[slot];
+        const { xf_index, number_format } = style;
         const { xfs, format_map, datemode } = this.context;
-        const is_date = number_format !== undefined
-            && number_format_is_date(number_format, value)
-            && is_valid_excel_date_serial(value, datemode);
-        const cell: CellData = {
-            raw: is_date ? serial_to_iso(value, datemode) : value,
-            formatted: number_format
+        // A date column repeats few values, and writing one out is the
+        // costliest step of making its cell.
+        let date = style.dates?.get(value);
+        if (date === undefined) {
+            const formatted = number_format
                 ? format_number_value(value, number_format)
-                : format_value(value, xf_index, xfs, format_map, datemode),
-            rawType: is_date ? 'date' : undefined,
-            ...font,
-        };
-        if (is_date) cell.numericRaw = value;
-        if (number_format) cell.numberFormat = number_format;
+                : format_value(value, xf_index, xfs, format_map, datemode);
+            if (
+                number_format === undefined
+                || !number_format_is_date(number_format, value)
+                || !is_valid_excel_date_serial(value, datemode)
+            ) return styled_cell(value, formatted, undefined, style);
+            date = { iso: serial_to_iso(value, datemode), formatted };
+            if (this.dates_remembered < MAX_REMEMBERED_DATES) {
+                this.dates_remembered += 1;
+                (style.dates ??= new Map()).set(value, date);
+            }
+        }
+        const cell = styled_cell(date.iso, date.formatted, 'date', style);
+        cell.numericRaw = value;
         return cell;
     }
 
@@ -255,4 +259,18 @@ export class XlsxCellTable implements PackedCellTable {
         this.styles = grown(this.styles, new Int32Array(size));
         this.values = grown(this.values, new Float64Array(size));
     }
+}
+
+/** Built without spreads: this runs once per cell of a sheet. */
+function styled_cell(
+    raw: CellData['raw'],
+    formatted: string,
+    rawType: CellData['rawType'],
+    { font, number_format }: CellStyle,
+): CellData {
+    const cell: CellData = { raw, formatted, rawType, bold: font.bold, italic: font.italic };
+    if (font.underline) cell.underline = true;
+    if (font.strikethrough) cell.strikethrough = true;
+    if (number_format) cell.numberFormat = number_format;
+    return cell;
 }

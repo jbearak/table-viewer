@@ -352,3 +352,49 @@ describe('plan_csv_save records of one empty field', () => {
         expect(await save('name\tx\n""\t\n""\n', { '0:1': 'y' }, 'names.tsv')).toBe('name\tx\n\ty\n""\n');
     });
 });
+
+describe('plan_csv_save copies windows no edit touches', () => {
+    const ROWS = 25_000;
+    const lines = (row: (index: number) => string, line_ending: string): string =>
+        `id,note${line_ending}${Array.from({ length: ROWS }, (_, index) => row(index) + line_ending).join('')}`;
+    const plan = async (text: string, edits: Record<string, string> = {}, wanted: string[] = []) => {
+        const bytes = Buffer.from(text, 'utf8');
+        const source = await build_csv_source(bytes, 'big.csv');
+        const encoder = new RecordingEncoder([]);
+        const result = plan_csv_save(
+            { ...save_input(source, edits, new Set(wanted)), file_path: 'big.csv' },
+            encoder,
+        );
+        return { written: Buffer.from(await result.produce(new Uint8Array())), encoder, result, bytes };
+    };
+
+    for (const line_ending of ['\n', '\r\n', '\r']) {
+        it(`serializes only the edited window (${JSON.stringify(line_ending)})`, async () => {
+            const text = lines((index) => `${index},é ${index}`, line_ending);
+            const { written, encoder, result } = await plan(text, { '12345:1': 'x,y' }, ['12345:1']);
+            expect(written.toString('utf8')).toBe(text.replace(`12345,é 12345${line_ending}`, `12345,"x,y"${line_ending}`));
+            expect(result.observed_bases[0].get('12345:1')).toBe('é 12345');
+            // The header, and rows 10,000 to 19,999.
+            expect(encoder.texts).toHaveLength(2);
+        });
+    }
+
+    it('serializes a window that quoting or a stray terminator would change', async () => {
+        const quoted = lines((index) => index === 15_000 ? '15000,"plain"' : `${index},n`, '\n');
+        expect((await plan(quoted)).written.toString('utf8')).toBe(quoted.replace('"plain"', 'plain'));
+
+        const mixed = lines((index) => `${index},n`, '\r\n').replace('21000,n\r\n', '21000,n\n');
+        expect((await plan(mixed)).written.toString('utf8')).toBe(lines((index) => `${index},n`, '\r\n'));
+
+        const unterminated = lines((index) => `${index},n`, '\n').slice(0, -1);
+        expect((await plan(unterminated)).written.toString('utf8')).toBe(`${unterminated}\n`);
+    });
+
+    it('never hands back the source\'s own bytes', async () => {
+        const bytes = Buffer.from('a,b\n1,2\n', 'utf8');
+        const source = await build_csv_source(bytes, 'small.csv');
+        const written = await plan_csv_save({ ...save_input(source), file_path: 'small.csv' }).produce(new Uint8Array());
+        bytes.fill(0x7a);
+        expect(Buffer.from(written).toString('utf8')).toBe('a,b\n1,2\n');
+    });
+});

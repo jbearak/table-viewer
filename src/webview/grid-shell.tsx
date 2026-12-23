@@ -447,6 +447,10 @@ const AUTO_FIT_SAMPLE_ROWS = 2000;
 /** Find loads at most this many loader pages per chunk; the loader's own page
  *  caps (64 Ki cells, 8 MiB) keep eight pages inside its cache budget. */
 const FIND_CHUNK_PAGES = 8;
+/** Once a match is not near the start, chunks grow to this many pages (within
+ *  half the loader's own cap): each chunk costs the grid one re-render. Larger
+ *  ones were little faster and raised the peak heap. */
+const FIND_LATER_CHUNK_PAGES = 16;
 /** Pages a Parquet or .dta Copy Sheet loads before it weighs what they copy. */
 const COPY_SHEET_CHUNK_PAGES = 4;
 /** Bounds one chunk's planning walk across rows that need no page. */
@@ -5639,10 +5643,16 @@ export function GridShell({
                 pages.add(Math.floor(source_display_row / page_size));
             }
         }
-        const ranges = [...pages].map((page) => ({
-            start: page * page_size,
-            end: Math.min(source_row_count, (page + 1) * page_size) - 1,
-        }));
+        // Neighbouring pages load as one range: a load re-renders the grid
+        // when it completes, not for each page of it.
+        const ranges: { start: number; end: number }[] = [];
+        for (const page of [...pages].sort((left, right) => left - right)) {
+            const start = page * page_size;
+            const end = Math.min(source_row_count, start + page_size) - 1;
+            const last = ranges.at(-1);
+            if (last !== undefined && last.end + 1 === start) last.end = end;
+            else ranges.push({ start, end });
+        }
         const pins = ranges.map((range) => pin_rows(range.start, range.end));
         const release = () => {
             for (const pin of pins) unpin_rows(pin);
@@ -5706,6 +5716,7 @@ export function GridShell({
             // A withheld row reads as empty: a pass that saw one says so
             // rather than report a plain no-match.
             let skipped = false;
+            let chunks_loaded = 0;
             const result = await scan_for_match({
                 start: active === undefined ? undefined : { column: active[0], row: active[1] },
                 direction,
@@ -5713,8 +5724,16 @@ export function GridShell({
                 row_count: pending_projection_ref.current.rowCount,
                 column_count: visible_source_columns.length,
                 matches,
-                plan_chunk: plan_find_chunk,
-                load_chunk: load_find_chunk,
+                plan_chunk: (row, toward) => plan_find_chunk(row, toward, chunks_loaded === 0
+                    ? FIND_CHUNK_PAGES
+                    : Math.max(FIND_CHUNK_PAGES, Math.min(
+                        FIND_LATER_CHUNK_PAGES,
+                        Math.floor(get_max_resident_pages() / 2),
+                    ))),
+                load_chunk: (chunk) => {
+                    chunks_loaded += 1;
+                    return load_find_chunk(chunk);
+                },
                 paging_revision: repage_count,
                 text_at: (position) => {
                     const text = find_text_at(position);
@@ -5738,6 +5757,7 @@ export function GridShell({
     }, [
         display_row_withheld,
         find_text_at,
+        get_max_resident_pages,
         load_find_chunk,
         plan_find_chunk,
         repage_count,

@@ -68,10 +68,12 @@ export function prepare_csv_serializer(
         }
         let edited = false;
         for (let c = 0; c < col_count; c++) {
-            const key = `${r}:${c}`;
-            const has_edit = edits !== undefined && Object.prototype.hasOwnProperty.call(edits, key);
+            // A key is built only in a row that holds an edit: most rows of a
+            // large file hold none.
+            const key = max_edit_column === undefined ? undefined : `${r}:${c}`;
+            const has_edit = key !== undefined && Object.prototype.hasOwnProperty.call(edits, key);
             if (has_edit) edited = true;
-            const value = has_edit ? edits[key] : get_raw_cell_text(row[c]?.raw ?? null);
+            const value = has_edit ? edits![key] : get_raw_cell_text(row[c]?.raw ?? null);
             fields.push(quote_field(value, delimiter));
         }
         if (

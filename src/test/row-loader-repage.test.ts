@@ -221,3 +221,47 @@ describe('RowLoader rows already resident when the file changed', () => {
         await expect(reloaded).resolves.toBe(true);
     });
 });
+
+describe('RowLoader change notifications during a bulk load', () => {
+    it('re-renders once for a load of pages out of view, when it completes', async () => {
+        const { loader, requests, reply, serve, on_change } = harness();
+        loader.ensure_rows(0, 40);
+        serve();
+        expect(on_change).toHaveBeenCalledTimes(1);
+
+        const loaded = loader.ensure_rows_loaded(200, 599);
+        const pages = requests.splice(0);
+        expect(pages.length).toBeGreaterThan(2);
+        for (const page of pages.slice(0, -1)) loader.on_row_data(reply(page));
+        expect(on_change).toHaveBeenCalledTimes(1);
+        // Resident already, for a reader that asks the loader.
+        expect(loader.get_source_row(200)).toBe(200);
+
+        loader.on_row_data(reply(pages.at(-1)!));
+        expect(on_change).toHaveBeenCalledTimes(2);
+        await expect(loaded).resolves.toBe(true);
+    });
+
+    it('re-renders at once for a page in view, whatever else is loading', () => {
+        const { loader, requests, reply, on_change } = harness();
+        void loader.ensure_rows_loaded(200, 599);
+        loader.ensure_rows(0, 40);
+        const in_view = requests.find((request) => request.startRow === 0)!;
+        loader.on_row_data(reply(in_view));
+        expect(on_change).toHaveBeenCalledTimes(1);
+    });
+
+    it('re-renders when the view reaches a page that landed unannounced', () => {
+        const { loader, requests, reply, on_change } = harness();
+        loader.ensure_rows(0, 40);
+        loader.on_row_data(reply(requests.shift()!));
+        void loader.ensure_rows_loaded(200, 599);
+        loader.on_row_data(reply(requests.shift()!));
+        expect(on_change).toHaveBeenCalledTimes(1);
+
+        loader.ensure_rows(200, 240);
+        expect(on_change).toHaveBeenCalledTimes(2);
+        loader.ensure_rows(200, 241);
+        expect(on_change).toHaveBeenCalledTimes(2);
+    });
+});
