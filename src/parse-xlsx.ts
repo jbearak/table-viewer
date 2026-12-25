@@ -1671,12 +1671,14 @@ export function parse_written_cells(
     });
 }
 
-/** The shared string table with only the items `cells` name read; the rest are blank. */
+/** The shared string table with only the items `cells` name read; the rest are blank. Throws when a cell names its item in a way not read here. */
 function shared_strings_named_by(zip: ZipPackage, cells: readonly string[]): ParsedXlsxString[] {
     const named = new Set<number>();
     for (const cell of cells) {
-        const index = / t="s"[^>]*><v>\s*(\d{1,10})\s*</.exec(cell)?.[1];
-        if (index !== undefined) named.add(Number(index));
+        if (!/^<c[^>]* t="s"/.test(cell)) continue;
+        const index = /^<c[^>]*><v>\s*(\d{1,10})\s*</.exec(cell)?.[1];
+        if (index === undefined) throw new Error('A shared string index was not read');
+        named.add(Number(index));
     }
     const sst: ParsedXlsxString[] = [];
     const xml = named.size === 0 ? null : get_entry_text(zip, '/xl/sharedStrings.xml');

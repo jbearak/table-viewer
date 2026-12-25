@@ -178,21 +178,31 @@ export async function saved_cells_differential(
                     [{ sheetIndex: sheet_index, keys }], true) as Uint8Array;
                 return { written, saved: plan.saved_cells?.value };
             };
-            let outcome: ReturnType<typeof save>;
             const texts = new Map(keys.map((key) => {
                 const [row, col] = key.split(':').map(Number) as [number, number];
                 return [key, shown(row, col)] as const;
             }));
-            try {
-                outcome = save(source);
-            } catch {
-                result.refused += 1;
-                continue;
-            }
             const report = (difference: string): void => {
                 result.differences.push(`${name}, seed ${seed}, save ${result.saves}, ${JSON.stringify(edits)}: ${difference}`);
             };
-            if (Buffer.compare(save(fresh).written, outcome.written) !== 0) report('the next Save writes other bytes');
+            const attempt = (from: DataSource) => {
+                try {
+                    return save(from);
+                } catch (error) {
+                    return String(error);
+                }
+            };
+            const expected = attempt(fresh);
+            const outcome = attempt(source);
+            if (typeof expected === 'string' || typeof outcome === 'string') {
+                if (expected === outcome) result.refused += 1;
+                else {
+                    const said = (what: typeof outcome) => typeof what === 'string' ? `says ${what}` : 'saves';
+                    report(`a fresh open ${said(expected)}, and this one ${said(outcome)}`);
+                }
+                continue;
+            }
+            if (Buffer.compare(expected.written, outcome.written) !== 0) report('the next Save writes other bytes');
             result.saves += 1;
             bytes = outcome.written;
             const opened = await profile.build_source(bytes, FILE, state);

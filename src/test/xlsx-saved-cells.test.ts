@@ -9,6 +9,7 @@ import { XlsxDataSource } from '../data-source/xlsx-source';
 import type { ViewerHost } from '../host-ports';
 import { make_dirty_entry, type CsvDirtyEntry } from '../types';
 import { profile_for, simulate_process_restart_for_tests } from '../viewer-controller';
+import { ABSENT_CELL } from '../xlsx-cell-versions';
 import { MAX_SAVED_CELLS, type XlsxSavedCell } from '../xlsx-saved-cells';
 import { run_xlsx_workbook_write_job } from '../xlsx-workbook-write-job';
 import { awkward_workbooks, saved_cells_differential, source_differences } from './helpers/saved-cells-differential';
@@ -85,6 +86,34 @@ describe('random Saves against a fresh open of the file each wrote', () => {
         // Every workbook above took some Save over its open source.
         expect(result.adopted_by_workbook.size).toBe(awkward_workbooks().length);
     }, 60_000);
+
+    it.each([
+        ['as usual', 't="s"', true],
+        ['with an entity', 't="&#115;"', false],
+    ])('show the string a removed cell uncovers, its type spelled %s', async (_how, type, adopts) => {
+        // The file stores B2 twice, and an Undo takes out the last, as a cell that was not there.
+        const raw = build_fixture_xlsx({
+            sheets: [{ name: 'Data', body: `<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1" ${type}><v>1</v></c>`
+                + '<c r="B1"><v>2</v></c></row></sheetData>' }],
+            sharedStrings: ['zero', 'one'],
+        });
+        const profile = profile_for(FILE);
+        const source = await profile.build_source(raw, FILE, {});
+        const plan = profile.plan_save!({ source, file_path: FILE, worksheets: [{
+            sheet_index: 0, edits: { '0:1': '' }, wanted_bases: new Set(['0:1']),
+            dirty_edits: { '0:1': make_dirty_entry('', '2', undefined, undefined, undefined, undefined, {
+                storedValue: { value: '', cell: ABSENT_CELL },
+            }) },
+        }] });
+        const written = await plan.produce(raw, () => {}, [{ sheetIndex: 0, keys: ['0:1'] }], true);
+        const opened = await profile.build_source(written, FILE, {});
+        expect(text_at(opened, 0, 0, 1)).toBe('one');
+        const saved = plan.saved_cells?.value;
+        expect(saved !== undefined).toBe(adopts);
+        if (saved !== undefined) {
+            expect(source_differences(profile.build_saved_source!(source, saved, {})!, opened)).toEqual([]);
+        }
+    });
 
     it('hold for the workbooks other programs wrote', async () => {
         const directory = join(__dirname, 'fixtures');

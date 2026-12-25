@@ -3593,9 +3593,10 @@ interface WrittenLiteral {
 
 /**
  * A `<c>` that holds a literal and nothing a parse reads more from: no
- * formula, no runs, no metadata, and no name in a prefix.
+ * formula, no runs, no metadata, no name in a prefix, and no attribute that
+ * reads other than it is spelled.
  */
-const LITERAL_CELL = /^<c(?:\s+[rst]="[^"]*")*\s*(?:\/>|>(?:<v>[^<]*<\/v>|<v\s*\/>|<is><t(?:\s+xml:space="preserve")?>[^<]*<\/t><\/is>)?<\/c>)$/;
+const LITERAL_CELL = /^<c(?:\s+[rst]="[^"&]*")*\s*(?:\/>|>(?:<v>[^<]*<\/v>|<v\s*\/>|<is><t(?:\s+xml:space="preserve")?>[^<]*<\/t><\/is>)?<\/c>)$/;
 
 /** What `XlsxWorkbookWriteOptions.onSavedCells` reports; undefined when it can't be read, which only costs a parse. */
 function saved_cells(
