@@ -136,6 +136,9 @@ interface ColumnPlan {
     readonly chunk_bytes: readonly number[];
     /** Per row group: whether a stored value may decode more than once. */
     readonly repeats: readonly boolean[];
+    /** Whether some chunk's encoding makes a value anew for every row that
+     *  repeats it, where a dictionary's rows share one. */
+    readonly copies: boolean;
 }
 
 /** Columns read together, and those read alone. */
@@ -269,6 +272,7 @@ function plan_column(variable: ParquetVariable, reader_index: number): ColumnPla
         row_bytes,
         chunk_bytes,
         repeats,
+        copies: !fixed && chunks.some((chunk) => chunk?.encodings.includes('DELTA_BYTE_ARRAY')),
     };
 }
 
@@ -1323,6 +1327,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      * row group's dictionary repeats once, but copies it for every row in a
      * call over several: a call passes into another row group only while such
      * copies of the most the chunks store would fit `PARQUET_WINDOW_BUDGET`.
+     * Values that `copies` are copied within a row group too. That is not
+     * limited here: `read_rows_at_call` halves a call the reader has no memory for.
      */
     private *alone_calls(
         column: number,
@@ -1429,13 +1435,16 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      * The rows no one asked for yet must cost the ones wanted now nothing:
      * their text is counted after each reader call (for every cell, though a
      * dictionary's cells share it), and a read that fails is as if it had not
-     * been made, on a new reader in case it stopped the old one.
+     * been made, on a new reader in case it stopped the old one. A column that
+     * `copies` could hold far more than `max_text_bytes` before the first count,
+     * so a file with one is not read ahead.
      */
     read_rows_ahead(
         sheet_index: number,
         row_indices: ArrayLike<number>,
         max_text_bytes: number,
     ): IndexedRows | undefined {
+        if (this.plans.some((plan) => plan.copies)) return undefined;
         let left = max_text_bytes;
         try {
             return this.render_indexed(sheet_index, row_indices, (text_bytes) => {

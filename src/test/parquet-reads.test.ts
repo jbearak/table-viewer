@@ -1045,6 +1045,18 @@ describe('Parquet sorted and filtered views read in order', () => {
         }
     });
 
+    it('does not read ahead in a file with a DELTA_BYTE_ARRAY column, which copies a value for every row', async () => {
+        const source = await FileParquetDataSource.open(path.join(FIXTURES, 'pyarrow_delta.parquet'));
+        try {
+            const calls = spy_read_rows_at();
+            expect(source.read_rows_ahead(0, [0, 5, 9], 8 * 1024 * 1024)).toBeUndefined();
+            expect(calls).toEqual([]);
+            expect(source.read_rows_indexed(0, [0, 5, 9]).rows).toHaveLength(3);
+        } finally {
+            source.close();
+        }
+    });
+
     it('shows the page asked for when a row read ahead stops the reader', async () => {
         const rows = scattered();
         const source = await ParquetDataSource.create(bytes_of(rows));
