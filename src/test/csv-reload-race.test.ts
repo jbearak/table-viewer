@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { posted_cells } from './helpers/row-page';
 import type * as vscode from 'vscode';
 import {
     attach_viewer,
@@ -1214,11 +1215,7 @@ describe('CSV reload races', () => {
             generation: initial.generation,
             sourceGeneration: initial.sourceGeneration,
         });
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'retained-source',
-            rows: [[expect.objectContaining({ raw: 'original' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'retained-source').map((row) => row[0]?.raw)).toEqual(['original']);
         panel.dispose();
         expect(close_spy).toHaveBeenCalledTimes(2);
     });
@@ -2241,11 +2238,7 @@ describe('CSV reload races', () => {
             generation: latest.generation,
             sourceGeneration: latest.sourceGeneration,
         });
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'absorbed-external-wins',
-            rows: [[expect.objectContaining({ raw: 'external' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'absorbed-external-wins').map((row) => row[0]?.raw)).toEqual(['external']);
     });
 
     it('deduplicates a delayed own watcher only for panels that ACKed postSave', async () => {
@@ -2534,11 +2527,7 @@ describe('CSV reload races', () => {
 
         expect(harness.builds()).toBe(2);
         await first_row(panel, 'saved-bytes');
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'saved-bytes',
-            rows: [[expect.objectContaining({ raw: 'saved' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'saved-bytes').map((row) => row[0]?.raw)).toEqual(['saved']);
         expect(panel.__messages).toContainEqual(expect.objectContaining({ type: 'saveResult', success: true }));
     });
 
@@ -2642,11 +2631,7 @@ describe('CSV reload races', () => {
 
         expect(harness.builds()).toBe(3);
         await first_row(panel, 'recovered-tail');
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'recovered-tail',
-            rows: [[expect.objectContaining({ raw: 'saved' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'recovered-tail').map((row) => row[0]?.raw)).toEqual(['saved']);
         vi.useRealTimers();
     });
 
@@ -2734,11 +2719,7 @@ describe('CSV reload races', () => {
 
         expect(builds).toBe(4);
         await first_row(panel, 'recovered-retry');
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'recovered-retry',
-            rows: [[expect.objectContaining({ raw: 'saved' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'recovered-retry').map((row) => row[0]?.raw)).toEqual(['saved']);
     });
 
     it('ends an own watcher’s join when the postSave retries and the retry hangs', async () => {
@@ -2791,11 +2772,7 @@ describe('CSV reload races', () => {
 
         expect(builds).toBe(4);
         await first_row(panel, 'recovered-joined-retry');
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'recovered-joined-retry',
-            rows: [[expect.objectContaining({ raw: 'saved' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'recovered-joined-retry').map((row) => row[0]?.raw)).toEqual(['saved']);
     });
 
     it('lets an own watcher supersede a postSave whose build has not returned', async () => {
@@ -2837,11 +2814,7 @@ describe('CSV reload races', () => {
 
         expect(builds).toBe(3);
         await first_row(panel, 'recovered');
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'recovered',
-            rows: [[expect.objectContaining({ raw: 'saved' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'recovered').map((row) => row[0]?.raw)).toEqual(['saved']);
     });
 
     it('does not let an own watcher whose check ends late supersede a newer event', async () => {
@@ -2913,11 +2886,7 @@ describe('CSV reload races', () => {
             generation: latest.generation,
             sourceGeneration: latest.sourceGeneration,
         });
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'newer-wins',
-            rows: [[expect.objectContaining({ raw: 'other' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'newer-wins').map((row) => row[0]?.raw)).toEqual(['other']);
     });
 
     it('lets a same-stat external watcher supersede a stalled postSave candidate', async () => {
@@ -2969,11 +2938,7 @@ describe('CSV reload races', () => {
             generation: latest.generation,
             sourceGeneration: latest.sourceGeneration,
         });
-        expect(panel.__messages).toContainEqual(expect.objectContaining({
-            type: 'rowData',
-            requestId: 'external-wins',
-            rows: [[expect.objectContaining({ raw: 'other' })]],
-        }));
+        expect(posted_cells(panel.__messages, 'external-wins').map((row) => row[0]?.raw)).toEqual(['other']);
         expect(panel.__messages).toContainEqual(expect.objectContaining({ type: 'saveResult', success: true }));
     });
 

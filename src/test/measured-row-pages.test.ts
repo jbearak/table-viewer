@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { pack_row_page } from '../row-page-codec';
+import { page_cells } from './helpers/row-page';
 import { writeParquet } from 'dta-parser-1.1';
 import type { DataSource, RenderedCell } from '../data-source/interface';
 import { ParquetDataSource } from '../data-source/parquet-source';
@@ -86,7 +88,7 @@ describe('pages of a sheet paged by measured text', () => {
             expect(page).toBe(8);
             const [data] = await request(0, page);
             expect(data.type).toBe('rowData');
-            const rows = (data as Extract<Posted, { type: 'rowData' }>).rows;
+            const rows = page_cells((data as Extract<Posted, { type: 'rowData' }>).rows);
             expect(rows).toHaveLength(8);
             expect(page_bytes(rows)).toBeLessThanOrEqual(MAX_SOURCE_BYTES_PER_PAGE);
             // The text arrives whole.
@@ -124,7 +126,7 @@ describe('pages of a sheet paged by measured text', () => {
         // A withheld row needs one-row pages, not limits of its own size.
         expect(row_bytes).toBe(MAX_SOURCE_BYTES_PER_PAGE + 1);
         const [data] = await request(100, 1);
-        expect(data).toEqual(expect.objectContaining({ type: 'rowData', rows: [[null, null]], sourceRows: [100] }));
+        expect(data).toEqual(expect.objectContaining({ type: 'rowData', rows: pack_row_page([[null, null]]), sourceRows: [100] }));
         expect(withheld).toEqual([[0, 100]]);
     });
 
@@ -144,11 +146,11 @@ describe('pages of a sheet paged by measured text', () => {
             expect(page_rows_for_row_bytes((control as Extract<Posted, { type: 'rowPageSize' }>).estimatedRowBytes)).toBe(1);
             const [blank] = await request(222, 1);
             expect(blank).toEqual(expect.objectContaining({
-                type: 'rowData', rows: [[null, null]], sourceRows: [222], withheld: true,
+                type: 'rowData', rows: pack_row_page([[null, null]]), sourceRows: [222], withheld: true,
             }));
             expect(withheld).toEqual([[0, 222]]);
             const [next] = await request(223, 1);
-            expect((next as Extract<Posted, { type: 'rowData' }>).rows[0].map((cell) => cell?.raw)).toEqual(['223', 'ok']);
+            expect(page_cells((next as Extract<Posted, { type: 'rowData' }>).rows)[0].map((cell) => cell?.raw)).toEqual(['223', 'ok']);
         } finally {
             source.close();
         }
@@ -165,7 +167,7 @@ describe('pages of a sheet paged by measured text', () => {
         const replies = await request(2, 1);
         expect(replies.map((reply) => reply.type)).toEqual(['rowPageSize', 'rowData']);
         expect((replies[0] as Extract<Posted, { type: 'rowPageSize' }>).estimatedRowBytes).toBe(16_000_196);
-        expect((replies[1] as Extract<Posted, { type: 'rowData' }>).rows[0][1]!.raw).toBe(bigger);
+        expect(page_cells((replies[1] as Extract<Posted, { type: 'rowData' }>).rows)[0][1]!.raw).toBe(bigger);
     });
 
     it('posts no page read before a file change found while its raise was posted', async () => {
@@ -200,7 +202,7 @@ describe('pages of a sheet paged by measured text', () => {
         await request(2, 1, 'raised');
         const replies = posted.filter((message) => message.requestId === 'raised');
         expect(replies.map((reply) => reply.type)).toEqual(['rowPageSize', 'rowData']);
-        expect(replies[1]).toMatchObject({ rows: [], unavailable: true });
+        expect(replies[1]).toMatchObject({ rows: pack_row_page([]), unavailable: true });
         expect(reloads).toEqual([core.source_generation]);
     });
 
@@ -209,12 +211,12 @@ describe('pages of a sheet paged by measured text', () => {
         const { request } = serve(new FixtureSource([heavy_sheet(rows)]));
         const [data] = await request(0, 65);
         expect(data.type).toBe('rowData');
-        expect((data as Extract<Posted, { type: 'rowData' }>).rows).toHaveLength(65);
+        expect(page_cells((data as Extract<Posted, { type: 'rowData' }>).rows)).toHaveLength(65);
         // About 20 MB, under the gate.
         const corpus = Array.from({ length: 100 }, (_, i) => [String(i), `${i}`.padEnd(50_000, 'c')]);
         const [page] = await serve(new FixtureSource([heavy_sheet(corpus)])).request(0, 100);
         expect(page.type).toBe('rowData');
-        expect((page as Extract<Posted, { type: 'rowData' }>).rows).toHaveLength(100);
+        expect(page_cells((page as Extract<Posted, { type: 'rowData' }>).rows)).toHaveLength(100);
     });
 
     it('leaves sheets without the flag, Compare, and unknown sheets as they were', async () => {
@@ -223,7 +225,7 @@ describe('pages of a sheet paged by measured text', () => {
         const plain = serve(new FixtureSource([{ name: 'S', rows }]));
         const [data] = await plain.request(0, 100);
         expect(data.type).toBe('rowData');
-        expect((data as Extract<Posted, { type: 'rowData' }>).rows).toHaveLength(100);
+        expect(page_cells((data as Extract<Posted, { type: 'rowData' }>).rows)).toHaveLength(100);
 
         const compare = new CompareDataSource(
             new FixtureSource([heavy_sheet(rows)]),
@@ -232,10 +234,10 @@ describe('pages of a sheet paged by measured text', () => {
         expect(compare.meta().sheets[0].pagedByMeasuredText).toBeUndefined();
         const [compared] = await serve(compare).request(0, 100);
         expect(compared.type).toBe('rowData');
-        expect((compared as Extract<Posted, { type: 'rowData' }>).rows).toHaveLength(100);
+        expect(page_cells((compared as Extract<Posted, { type: 'rowData' }>).rows)).toHaveLength(100);
 
         const [unknown] = await serve(new FixtureSource([heavy_sheet(rows)])).request(0, 100, 5);
-        expect(unknown).toEqual(expect.objectContaining({ type: 'rowData', rows: [] }));
+        expect(unknown).toEqual(expect.objectContaining({ type: 'rowData', rows: pack_row_page([]) }));
     });
 
     it('names withheld rows and says what is lost', () => {
@@ -294,7 +296,7 @@ describe('pages of a sheet paged by measured text', () => {
         const { request } = serve(new FixtureSource([heavy_sheet([['a'], [huge]])]));
         for (let i = 0; i < 2; i++) {
             const [data] = await request(1, 1);
-            expect(data).toEqual(expect.objectContaining({ type: 'rowData', rows: [[null]], sourceRows: [1], withheld: true }));
+            expect(data).toEqual(expect.objectContaining({ type: 'rowData', rows: pack_row_page([[null]]), sourceRows: [1], withheld: true }));
         }
         const [ordinary] = await request(0, 1);
         expect(ordinary).not.toHaveProperty('withheld');

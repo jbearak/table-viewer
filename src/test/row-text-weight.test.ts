@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { pack_row_page } from '../row-page-codec';
+import { page_cells } from './helpers/row-page';
 import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
 import { build_source_from_buffer } from '../data-source/from-buffer';
 import { MAX_ROW_TEXT_BYTES, RowTextWeights, rendered_cell_weight, text_units, TextUnitMemo } from '../data-source/row-text-weight';
@@ -66,7 +68,7 @@ describe('row text weight', () => {
             );
             await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId: 'r', generation: (core as any)._generation } as any);
             const rows = posted.find((m) => m.type === 'rowData');
-            expect(rows).toMatchObject({ startRow: 0, rows: [], sourceRows: [] });
+            expect(rows).toMatchObject({ startRow: 0, rows: pack_row_page([]), sourceRows: [] });
         } finally {
             source.close();
         }
@@ -93,7 +95,7 @@ describe('row text weight', () => {
         const core = new ViewerPanelCore({ webview: { postMessage: async (m: unknown) => { posted.push(m); return true; } } } as any, source);
         try {
             await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 1, requestId: 'r', generation: (core as any)._generation } as any);
-            expect(posted.find((m) => m.type === 'rowData').rows).toHaveLength(1);
+            expect(page_cells(posted.find((m) => m.type === 'rowData').rows)).toHaveLength(1);
         } finally {
             source.close();
         }
@@ -149,7 +151,7 @@ describe('row text weight', () => {
         const core = new ViewerPanelCore({ webview: { postMessage: async (m: unknown) => { posted.push(m); return true; } } } as any, source);
         try {
             await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: 100, requestId: 'r', generation: (core as any)._generation } as any);
-            expect(posted.find((m) => m.type === 'rowData').rows).toHaveLength(1);
+            expect(page_cells(posted.find((m) => m.type === 'rowData').rows)).toHaveLength(1);
         } finally {
             source.close();
         }
@@ -236,7 +238,7 @@ describe('row text weight', () => {
             const count = loader.effective_page_size;
             await core.handle_message({ type: 'requestRows', sheetIndex: 0, startRow: 0, count, requestId: 'r', generation: (core as any)._generation } as any);
             const message = posted.find((m) => m.type === 'rowData');
-            expect(message.rows).toHaveLength(count);
+            expect(page_cells(message.rows)).toHaveLength(count);
             expect(JSON.stringify(message).length).toBeLessThanOrEqual(8 * 1024 * 1024);
         } finally {
             source.close();
@@ -249,8 +251,8 @@ describe('row text weight', () => {
         loader.configure(0, 5, 1, true, 3, 8 * 1024 * 1024 + 1);
         expect(loader.effective_page_size).toBe(1);
         loader.ensure_row_intervals([{ start: 1, end: 2 }]);
-        const reply = (start: number, rows: unknown[][], source_rows: number[]) => loader.on_row_data({
-            type: 'rowData', sheetIndex: 0, startRow: start, rows, sourceRows: source_rows,
+        const reply = (start: number, rows: null[][], source_rows: number[]) => loader.on_row_data({
+            type: 'rowData', sheetIndex: 0, startRow: start, rows: pack_row_page(rows), sourceRows: source_rows,
             requestId: posted.find((message) => message.startRow === start)!.requestId, generation: 1,
         } as never);
         // The host withholds row 1 (an empty one-row page) and sends row 2.

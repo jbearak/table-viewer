@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { pack_row_page } from '../row-page-codec';
 import { MAX_PENDING_PAGE_REQUESTS, RowLoader } from '../webview/row-loader';
 import { PAGE_SIZE } from '../webview/grid-model';
 import type { RenderedCell } from '../data-source/interface';
@@ -27,7 +28,7 @@ function row_data(
         type: 'rowData',
         sheetIndex,
         startRow,
-        rows: make_page(startRow, count),
+        rows: pack_row_page(make_page(startRow, count)),
         sourceRows,
         requestId,
         generation,
@@ -148,7 +149,7 @@ describe('RowLoader', () => {
         loader.ensure_rows(0, 10);
         expect(loader.on_row_data(reply_for(post, 0, 0, 1))).toBe(true);
         expect(on_change).toHaveBeenCalledTimes(1);
-        expect(loader.get_row(5)?.[1]?.raw).toBe('r5c1');
+        expect(loader.get_row(5)?.cell(1)?.raw).toBe('r5c1');
         // Already cached: a repeat ensure must not post again.
         loader.ensure_rows(0, 10);
         expect(post).toHaveBeenCalledTimes(1);
@@ -169,7 +170,7 @@ describe('RowLoader', () => {
             [42, 7, 99],
         );
         expect(loader.on_row_data(reply)).toBe(true);
-        expect(loader.get_row(1)?.[0]?.raw).toBe('r1c0');
+        expect(loader.get_row(1)?.cell(0)?.raw).toBe('r1c0');
         expect(loader.get_source_row(0)).toBe(42);
         expect(loader.get_source_row(1)).toBe(7);
         expect(loader.get_source_row(2)).toBe(99);
@@ -209,7 +210,7 @@ describe('RowLoader', () => {
             // A blank cell and an absent cell must both read as '' when resident:
             // that is exactly get_cell_raw's contract, which the source reader
             // mirrors so `undefined` keeps meaning "unknown, never a conflict".
-            reply.rows = [[cell(''), null], [cell('x'), cell('y')]];
+            reply.rows = pack_row_page([[cell(''), null], [cell('x'), cell('y')]]);
             expect(loader.on_row_data(reply)).toBe(true);
 
             expect(loader.get_cell_raw_for_source(42, 0)).toBe('');
@@ -372,6 +373,28 @@ describe('RowLoader', () => {
         expect(loader.get_row(0)).toBeDefined();
         expect(loader.get_source_row(0)).toBe(10);
         expect(on_change).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a damaged page without consuming the request', () => {
+        const post = vi.fn();
+        const on_change = vi.fn();
+        const loader = new RowLoader(post, on_change);
+        loader.configure(0, 1000, 1);
+        loader.ensure_rows(0, 10);
+        const whole = row_data(0, 0, 1, last_request(post).requestId, 3);
+        const { raw } = whole.rows;
+
+        // Text cut short would shift every later cell's.
+        const cut = { ...whole, rows: { ...whole.rows, raw: { ...raw, text: raw.text.slice(0, -1) } } };
+        expect(loader.on_row_data(cut)).toBe(false);
+        expect(loader.on_row_data({ ...whole, rows: undefined } as never)).toBe(false);
+        expect(loader.on_row_data({ ...whole, rows: make_page(0, 3) } as never)).toBe(false);
+        expect(loader.get_row(0)).toBeUndefined();
+        expect(loader.has_source_row(0)).toBe(false);
+        expect(on_change).not.toHaveBeenCalled();
+
+        expect(loader.on_row_data(whole)).toBe(true);
+        expect(loader.get_row(2)?.cell(1)?.raw).toBe('r2c1');
     });
 
     it('rejects malformed source-row identities without consuming the request', () => {
@@ -638,7 +661,7 @@ describe('RowLoader', () => {
             loader.on_row_data(reply_for(post, 0, 0, 1));
             const sample = loader.sample_loaded_rows(5);
             expect(sample.length).toBe(5);
-            expect(sample[0]?.cells[0]?.raw).toBe('r0c0');
+            expect(sample[0]?.cells.cell(0)?.raw).toBe('r0c0');
             // Each row carries the source row it shows, for measuring its edits.
             expect(sample.map((row) => row.source_row)).toEqual([0, 1, 2, 3, 4]);
         });

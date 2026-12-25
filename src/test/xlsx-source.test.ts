@@ -90,7 +90,7 @@ describe('XlsxDataSource', () => {
         expect(row[1]?.formatted).toContain('Oficina Nacional de Estadísticas, Cuba)');
         expect(row.slice(2, 5)).toEqual([null, null, null]);
 
-        const formatting_off = build_grid_cell(1, row, false) as unknown as {
+        const formatting_off = build_grid_cell(row[1], false) as unknown as {
             kind: unknown;
             allowWrapping?: boolean;
         };

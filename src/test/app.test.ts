@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from 'node:fs';
+import { pack_row_page } from '../row-page-codec';
 import { XlsxDataSource } from '../data-source/xlsx-source';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -14974,7 +14975,7 @@ describe('sorting and filtering', () => {
 
         // The file changed on disk: the host answers rows unavailable.
         await dispatch_host_message({
-            type: 'rowData', sheetIndex: 0, startRow: 0, rows: [], sourceRows: [],
+            type: 'rowData', sheetIndex: 0, startRow: 0, rows: pack_row_page([]), sourceRows: [],
             unavailable: true, requestId: 'rows-x', generation: 1,
         });
         post_message.mockClear();
