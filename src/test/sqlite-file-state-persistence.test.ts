@@ -694,20 +694,41 @@ describe('SQLite file-state persistence', () => {
                 WHERE created_at_ms < ?`).all(1000),
             direct.prepare(`EXPLAIN QUERY PLAN SELECT 1 FROM entry_leases
                 WHERE current_entry_path = ? LIMIT 1`).all('/entry'),
-            // Retention asks these in every write.
-            direct.prepare('EXPLAIN QUERY PLAN SELECT count(*) AS count FROM entries').all(),
-            direct.prepare('EXPLAIN QUERY PLAN SELECT path FROM entries WHERE has_pending_edits = 1').all(),
-            direct.prepare(`EXPLAIN QUERY PLAN SELECT current_entry_path FROM entry_leases
-                WHERE writer_session_id = ?`).all('session'),
         ].flat().map((row) => String(row.detail)).join('\n');
         direct.close();
 
         expect(plans).toContain('entries_by_recency');
         expect(plans).toContain('authority_stages_by_age');
         expect(plans).toContain('entry_leases_by_path');
-        expect(plans).toContain('entry_leases_by_session');
-        expect(plans).toContain('entries_with_pending_edits');
         expect(plans).not.toMatch(/SCAN entries(?! USING COVERING INDEX)/);
         expect(plans).not.toContain('state_json');
+    });
+
+    it('answers what a write asks about the other entries from indexes', async () => {
+        const database = freshDatabase();
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options, () => 2);
+        await opened.store.compare_and_set('/first', 0, { activeSheetIndex: 1 });
+        await opened.store.compare_and_set('/second', 0, { activeSheetIndex: 2 });
+
+        // The statements the store itself prepares, for a write that evicts.
+        const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare');
+        await opened.store.compare_and_set('/third', 0, { activeSheetIndex: 3 });
+        const queries = [...new Set(prepare.mock.calls.map(([sql]) => sql))]
+            .filter((sql) => /^\s*SELECT/i.test(sql));
+        prepare.mockRestore();
+        await opened.close();
+        expect(Object.keys(database.inspect().entries)).toEqual(['/second', '/third']);
+
+        const direct = new DatabaseSync(database.databasePath, { readOnly: true });
+        const plans = queries
+            .flatMap((sql) => direct.prepare(`EXPLAIN QUERY PLAN ${sql}`).all())
+            .map((row) => String(row.detail));
+        direct.close();
+
+        const used = plans.join('\n');
+        expect(used).toContain('entries_by_recency');
+        expect(used).toContain('entry_leases_by_session');
+        expect(used).toContain('entries_with_pending_edits');
+        expect(plans.filter((plan) => /^SCAN (entries|e|entry_leases)\b(?!.* COVERING INDEX)/.test(plan))).toEqual([]);
     });
 });
