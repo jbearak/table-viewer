@@ -440,8 +440,8 @@ describe('state recovery wording', () => {
         const prose = Object.values(state_recovery_wording('compatibility')).join(' ');
 
         expect(prose).not.toMatch(/\bproducts?\b/i);
-        expect(prose).toMatch(/format this version of Frames does not recognize/i);
-        expect(prose).toMatch(/Updating Frames may restore access/i);
+        expect(prose).toMatch(/format this version of Table Viewer does not recognize/i);
+        expect(prose).toMatch(/Updating Table Viewer may restore access/i);
     });
 
     it('makes no ownership or damage claim for either unsupported kind', () => {
@@ -456,7 +456,7 @@ describe('state recovery wording', () => {
 
             expect(prose, kind).not.toMatch(/corrupt|damaged/i);
             expect(prose, kind).not.toMatch(/belong/i);
-            expect(prose, kind).not.toMatch(/different Frames product|another product/i);
+            expect(prose, kind).not.toMatch(/different Table Viewer product|another product/i);
             expect(prose, kind).not.toMatch(/newer version|older version/i);
             expect(prose, kind).not.toMatch(/set(ting)? (these|them|it) aside/i);
             // And each says the honest thing instead: the guarantee is unavailable

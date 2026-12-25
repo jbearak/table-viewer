@@ -7,7 +7,7 @@ import type { AppUpdateWindowState } from '../main/app-update-window';
 describe('application update renderer', () => {
     beforeEach(() => {
         vi.resetModules();
-        document.head.innerHTML = '<title>Frames Update</title>';
+        document.head.innerHTML = '<title>Table Viewer Update</title>';
         document.body.innerHTML = `
           <main><div class="message"><div id="icon"></div><div>
             <h1 id="heading"></h1><p id="detail"></p>
@@ -46,7 +46,7 @@ describe('application update renderer', () => {
 
         await import('../renderer/app-update');
         expect(document.getElementById('heading')?.textContent)
-            .toBe('Frames 2.5.0 is available');
+            .toBe('Table Viewer 2.5.0 is available');
         expect(document.getElementById('dismissalNote')?.textContent)
             .toContain('won’t be notified about it again');
         expect(document.body.textContent).not.toContain('separate window');
@@ -60,7 +60,7 @@ describe('application update renderer', () => {
         state_listener?.(state);
         const downloading_heading = document.getElementById('heading')?.firstChild;
         expect(document.getElementById('heading')?.textContent)
-            .toBe('Downloading Frames 2.5.0');
+            .toBe('Downloading Table Viewer 2.5.0');
         expect(document.getElementById('progressAmount')?.textContent).toBe('38 MB of 82 MB');
         expect(document.getElementById('progressPercent')?.textContent).toBe('46%');
         state_listener?.({
