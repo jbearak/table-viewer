@@ -429,6 +429,8 @@ class TableRowPair implements StoredRowPair {
             text += hold(found, this.room_for(found.part.column, original.length));
             if (text > HELD_TEXT && original.length > 1) {
                 this.rows_per_comparison = original.length >>> 1;
+                // A smaller batch writes over only some of it.
+                for (const held of this.held) if (held?.kind === 'cells') held.values.fill('');
                 return false;
             }
             yield;

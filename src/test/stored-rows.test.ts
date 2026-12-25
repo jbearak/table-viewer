@@ -279,6 +279,21 @@ describe('reads of an alignment', () => {
         expect(Math.max(...counts)).toBe(rows);
     });
 
+    it('lets go of the text of rows that were too many to compare at once', async () => {
+        const rows = 2000;
+        const text = (row: number) => `${row} `.padEnd(5000, 'x');
+        const column = { name: 's', type: 'string', values: Array.from({ length: rows }, (_, row) => text(row)) } as const;
+        const pair = stored_row_pair(await parquet([column]), await parquet([column]), matched)!;
+        const every = Uint32Array.from({ length: rows }, (_, row) => row);
+        const comparing = pair.count_differences(every, every, new Uint32Array(rows));
+        let step = comparing.next();
+        while (!step.done) step = comparing.next();
+        expect(step.value).toBe(false);
+        expect(pair.rows_per_comparison).toBe(rows / 2);
+        const [held] = (pair as unknown as { held: { values: string[] }[] }).held;
+        expect(held.values.some((value) => value !== undefined && value !== '')).toBe(false);
+    });
+
     it('compares long repeated text a part at a time', async () => {
         const long = 'x'.repeat(100_000);
         const labels = (count: number) => Array.from({ length: count }, (_, i) => i % 2 ? long : `${long}y`);
