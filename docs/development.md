@@ -104,7 +104,7 @@ Three rules apply to every route, and all of them live in
   edits stay protected by their own gate, which is about the payload rather than
   about who was holding the row.
 
-  **Automatic eviction follows the same rule.** `entry_is_leased_here` in
+  **Automatic eviction follows the same rule.** `paths_leased_here` in
   `src/state.ts` is deliberately named for what it asks, and `evict_entries` is
   its only caller. Before, a lease left by a killed process pinned an entry
   against the `maxStoredFiles` cap forever *and* made it unclearable by hand —

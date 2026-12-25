@@ -1,13 +1,14 @@
 // Packaged-desktop performance gates (plan: "Measure 10,000-entry metadata
-// scans and large pending-edit FULL-sync writes").
+// scans and large pending-edit FULL-sync writes"). No operation scans metadata
+// any more, so the first gate holds writes and leases to that.
 //
 // What is *asserted* here is bounded I/O and durability; what is *reported* is
 // wall-clock. That split is deliberate. A time budget on a shared CI runner is a
 // flake generator — the same code is fast on an idle machine and slow behind
 // three other jobs — while the properties that actually keep a 10,000-file
-// profile usable are structural: the metadata scan returns metadata-sized rows
-// and executes a bounded number of statements regardless of entry count, and one
-// multi-megabyte pending-edit map commits durably under a verified
+// profile usable are structural: a write returns a few rows and executes a
+// bounded number of statements regardless of entry count, and one multi-megabyte
+// pending-edit map commits durably under a verified
 // `journal_mode = DELETE` / `synchronous = FULL` connection and reads back
 // byte-identical through a fresh, independent store. Those hold on any machine,
 // at any load, and they are what a regression would actually break.
@@ -23,7 +24,7 @@
 //    realistic and why.
 //  * **Prepare-count is not round-trip count.** An N+1 loop reusing one prepared
 //    statement is two statements and ten thousand executions, so executions are
-//    what the gate asserts. See `MAX_SCAN_EXECUTIONS`.
+//    what the gate asserts. See `MAX_OPERATION_EXECUTIONS`.
 //
 // Payload loading is caught by measuring returned bytes, not by counting decodes
 // and not by matching SQL text: a scan can pay the I/O without ever calling the
@@ -44,7 +45,10 @@ import {
     type KeyedFileStatePersistence,
     type KeyedStateReadTransaction,
 } from '../state';
-import { open_sqlite_file_state_store } from '../sqlite-file-state-persistence';
+import {
+    create_sqlite_file_state_persistence_from_runtime,
+    open_sqlite_file_state_store,
+} from '../sqlite-file-state-persistence';
 import { create_sqlite_file_state_read_repository } from '../sqlite-file-state-repository';
 import {
     open_sqlite_runtime,
@@ -55,7 +59,7 @@ import type { CsvDirtyMap, PerFileState, StoredPerFileState } from '../types';
 import { SqliteTestDatabase } from './helpers/sqlite-test-database';
 import { sheet_cells, sheet_edits } from './pending-edits-helper';
 
-/** The scan gate's fixture size — the figure the plan names. */
+/** The first gate's fixture size — the figure the plan names. */
 const SCAN_ENTRY_COUNT = 10_000;
 
 /** Column-width entries per seeded payload; see `scan_payload`. */
@@ -81,60 +85,46 @@ const SCAN_DIRTY_ENTRY_INDEX = 4_320;
 const SCAN_DIRTY_ENTRY_PATH = `/scan/entry-${SCAN_DIRTY_ENTRY_INDEX}.csv`;
 
 /**
- * How many times one metadata scan may *execute* a statement.
+ * How many times one store operation may *execute* a statement, among 10,000
+ * entries.
  *
  * Executions, not preparations, and that distinction is the whole value of this
  * constant. A per-entry loop that prepares one statement and calls `.get()` ten
  * thousand times is the classic N+1 shape — ten thousand round trips — and it
  * prepares only two statements, so a preparation ceiling waved it straight
- * through while claiming to be the thing that pinned it. The measured shape is
- * one execution; the ceiling leaves room for a couple more without leaving room
- * for a loop.
+ * through while claiming to be the thing that pinned it. Every preparation is
+ * executed, so this also catches a statement built per entry: retention once
+ * asked for the lease of each stored entry that way, in every write.
  *
- * Kept alongside the preparation count rather than replacing it: they catch
- * different mistakes (a query built per row vs. a query run per row), and only
- * this one scales with the fixture if it regresses.
+ * The measured operations execute 5 to 18. The ceiling leaves room for a few more
+ * without leaving room for a loop.
  */
-const MAX_SCAN_EXECUTIONS = 4;
+const MAX_OPERATION_EXECUTIONS = 30;
 
 /**
- * How many statements one metadata scan may prepare.
+ * How many bytes of row data one store operation may hand back.
  *
- * `scan_entry_metadata` is one `SELECT … FROM entries ORDER BY recency_order,
- * path` and nothing else. This catches a statement built per entry; see
- * `MAX_SCAN_EXECUTIONS` for the per-entry *execution* it cannot see.
- */
-const MAX_SCAN_STATEMENTS = 4;
-
-/**
- * How many bytes of row data a 10,000-entry metadata scan may hand back.
+ * Every figure was measured on the fixture below, not guessed. Reading the
+ * metadata of all 10,000 entries, as retention once did in every write, returns
+ * **1,127,780 bytes**, and any way of loading payloads returns over 3 MB.
  *
- * Every figure here was measured on the fixture below, not guessed. A correct
- * metadata-only scan returns **1,127,780 bytes** — paths, revisions, counters and
- * the derived flags for 10,000 rows. Each regression shape, measured against the
- * same fixture:
- *
- * | shape | returned |
+ * | operation | returned |
  * |---|---|
- * | whole payload projected or wildcarded | 5.74 MB |
- * | `json_extract(…, '$.columnWidths')` | 5.74 MB |
- * | `json_extract(…, '$.pendingEdits')` | 3.80 MB |
- * | payload loaded only for dirty entries | 4.44 MB |
+ * | write below the limit | 122 bytes |
+ * | write at the limit | 25 KB |
+ * | write that evicts one entry | 49 KB |
+ * | lease, which looks for aliases among all paths | 199 KB |
  *
- * The cheapest of those is 3.4× the correct figure, and that is with deliberately
- * modest fixture payloads: a real profile's `pendingEdits` map runs to megabytes
- * *per entry* (this file's second gate builds one at 4.2 MB), so in production the
- * gap is far wider than the one this bound has to separate.
+ * The two in the middle are the paths of the fixture's 1,250 unsaved drafts: once
+ * to exempt them, and once more among the oldest entries. A real profile has a few.
  *
- * 2 MB sits between them, with ~86% headroom above the correct figure and a ~1.9×
- * margin below the cheapest regression. Wide enough that ordinary growth — another
- * metadata column, longer paths — will not trip it; narrow enough that no
- * payload-loading scan measured so far fits underneath.
- *
- * Unlike the wall-clock ceilings, this is not load-sensitive: it counts bytes the
- * query returned, which is identical on an idle laptop and a saturated CI runner.
+ * Unlike the wall-clock ceilings, these are not load-sensitive: they count bytes
+ * the queries returned, which is identical on an idle laptop and a saturated CI
+ * runner.
  */
-const SCAN_RETURNED_BYTE_CEILING = 2 * 1024 * 1024;
+const WRITE_RETURNED_BYTE_CEILING = 2 * 1024;
+const WRITE_AT_LIMIT_RETURNED_BYTE_CEILING = 128 * 1024;
+const LEASE_RETURNED_BYTE_CEILING = 512 * 1024;
 
 /**
  * The same gate for a single-entry metadata read.
@@ -148,17 +138,13 @@ const SCAN_RETURNED_BYTE_CEILING = 2 * 1024 * 1024;
 const SINGLE_ENTRY_RETURNED_BYTE_CEILING = 400;
 
 /**
- * A generous order-of-magnitude ceiling on the scan, and nothing finer.
+ * A generous order-of-magnitude ceiling on one large FULL-sync commit plus its
+ * reopen and read-back, and nothing finer.
  *
- * The scan is milliseconds of work on any machine that can run the app at all;
- * this only catches a change that made it seconds — a per-entry query, a payload
- * decode, a full-table sort without the recency index. CI runners are shared, so
- * a tighter budget would measure the neighbours rather than this code. Failing
- * here means "something is categorically wrong", never "the runner was busy".
+ * CI runners are shared, so a tighter budget would measure the neighbours rather
+ * than this code. Failing here means "something is categorically wrong", never
+ * "the runner was busy".
  */
-const SCAN_WALL_CLOCK_CEILING_MS = 20_000;
-
-/** Same reasoning, for one large FULL-sync commit plus its reopen and read-back. */
 const PENDING_EDIT_WALL_CLOCK_CEILING_MS = 120_000;
 
 /**
@@ -388,8 +374,8 @@ function value_bytes(value: unknown): number {
 }
 
 /**
- * Watch a read transaction: statements prepared, statements executed, and — the
- * payload gate — how many bytes of row data it actually pulls back.
+ * Watch a transaction: statements executed, and — the payload gate — how many
+ * bytes of row data it actually pulls back.
  *
  * The byte total is the assertion, and getting here took three failed attempts
  * that are worth recording, because each one looked sufficient:
@@ -435,12 +421,10 @@ function value_bytes(value: unknown): number {
  */
 function watch_payload_io(tx: SqliteReadTransactionContext): {
     readonly context: SqliteReadTransactionContext;
-    readonly statements: () => number;
     readonly executions: () => number;
     readonly returned_bytes: () => number;
     readonly payload_rows: () => number;
 } {
-    let prepared = 0;
     let executed = 0;
     let returnedBytes = 0;
     let payloadRows = 0;
@@ -455,7 +439,6 @@ function watch_payload_io(tx: SqliteReadTransactionContext): {
     return {
         context: {
             prepare(sql: string): SqlitePreparedStatement {
-                prepared += 1;
                 const statement = tx.prepare(sql);
                 return {
                     get(...parameters) {
@@ -468,14 +451,16 @@ function watch_payload_io(tx: SqliteReadTransactionContext): {
                         inspect_rows(rows);
                         return rows;
                     },
-                    run: (...parameters) => statement.run(...parameters),
+                    run(...parameters) {
+                        executed += 1;
+                        return statement.run(...parameters);
+                    },
                 };
             },
             safe_integer: (value, name, minimum, maximum) => (
                 tx.safe_integer(value, name, minimum, maximum)
             ),
         },
-        statements: () => prepared,
         executions: () => executed,
         returned_bytes: () => returnedBytes,
         payload_rows: () => payloadRows,
@@ -551,7 +536,7 @@ afterEach(async () => {
 });
 
 describe('SQLite performance gates', () => {
-    it('scans 10,000 entries without decoding a payload or issuing a per-entry statement', async () => {
+    it('writes, evicts, and leases among 10,000 entries without reading them', async () => {
         const database = freshDatabase();
         await database.initialize();
         const seedStarted = performance.now();
@@ -564,51 +549,66 @@ describe('SQLite performance gates', () => {
             clientVersion: 'sqlite-performance',
         });
         try {
-            // A tenth of the fixture becomes logically undecodable, so a scan
-            // that decoded payloads would throw rather than merely be slow.
+            // A tenth of the fixture becomes logically undecodable, so an operation
+            // that decoded other entries would throw rather than merely be slow.
             corrupt_payloads(database.databasePath, SCAN_ENTRY_COUNT / 10);
-            const started = performance.now();
-            const measured = await runtime.read_transaction((tx) => {
-                const watched = watch_payload_io(tx);
-                const repository = create_sqlite_file_state_read_repository(watched.context, {
-                    writerSessionId: runtime.writer_session_id,
-                });
-                const metadata = repository.scan_entry_metadata();
-                return {
-                    count: metadata.length,
-                    statements: watched.statements(),
-                    executions: watched.executions(),
-                    returnedBytes: watched.returned_bytes(),
-                    payloadRows: watched.payload_rows(),
+            let watched: ReturnType<typeof watch_payload_io> | undefined;
+            let limit = SCAN_ENTRY_COUNT;
+            const store = create_keyed_authority_store(
+                create_sqlite_file_state_persistence_from_runtime({
+                    ...runtime,
+                    write_transaction: (kind, body) => runtime.write_transaction(kind, (tx) => {
+                        watched = watch_payload_io(tx);
+                        return body({
+                            ...watched.context,
+                            get changed() { return tx.changed; },
+                            mark_changed: () => tx.mark_changed(),
+                        });
+                    }),
+                }),
+                () => limit,
+            );
+            const oldest = () => runtime.read_transaction((tx) => tx.prepare(`SELECT path FROM entries
+                ORDER BY recency_order LIMIT 2`).all().map((row) => row.path));
+            const measure = async (label: string, operation: () => Promise<unknown>) => {
+                const started = performance.now();
+                await operation();
+                const work = {
+                    executions: watched!.executions(),
+                    returnedBytes: watched!.returned_bytes(),
                 };
-            });
-            const elapsed = performance.now() - started;
-            report('scan 10k entry metadata', elapsed, {
-                entries: measured.count,
-                statements: measured.statements,
-                executions: measured.executions,
-                returnedBytes: measured.returnedBytes,
-            });
+                report(`${label} among 10k entries`, performance.now() - started, work);
+                return work;
+            };
+            const path = '/scan/new.csv';
+            const { revision } = await store.read(path);
 
-            expect(measured.count).toBe(SCAN_ENTRY_COUNT);
-            // The gate: the scan pulls back metadata-sized rows, not payloads.
-            // Any way of dragging the payload along — projected, aliased,
-            // wildcarded, extracted by any path, or computed through a scalar
-            // function — has to return the bytes to be worth doing, and lands
-            // here. See `watch_payload_io` for the three text-matching predicates
-            // this replaced and why each was evadable.
-            expect(measured.returnedBytes).toBeLessThan(SCAN_RETURNED_BYTE_CEILING);
-            // A second, narrower signal: the payload column arriving under its own
-            // name. Redundant with the byte gate for every mutant tried so far,
-            // and kept because it names the specific mistake in the failure output.
-            expect(measured.payloadRows).toBe(0);
-            // Constant round trips over a 10,000-row scan, and constant statements.
-            // The execution count is the one that catches an N+1 loop; the
-            // preparation count alone let one through. See MAX_SCAN_EXECUTIONS.
-            expect(measured.executions).toBeLessThanOrEqual(MAX_SCAN_EXECUTIONS);
-            expect(measured.statements).toBeLessThanOrEqual(MAX_SCAN_STATEMENTS);
-            // Recorded, not budgeted — see SCAN_WALL_CLOCK_CEILING_MS.
-            expect(elapsed).toBeLessThan(SCAN_WALL_CLOCK_CEILING_MS);
+            const lease = await measure('lease', () => store.lease_entry!(path, (key) => key));
+            expect(lease.executions).toBeLessThanOrEqual(MAX_OPERATION_EXECUTIONS);
+            expect(lease.returnedBytes).toBeLessThan(LEASE_RETURNED_BYTE_CEILING);
+
+            // The leased file is exempt, so the store holds one more entry than the
+            // limit from here on, as it does for anyone who has reached the limit.
+            const ordinary = SCAN_ENTRY_COUNT - SCAN_ENTRY_COUNT / SCAN_PENDING_EDIT_EVERY;
+            limit = ordinary;
+            const write = await measure('write', () => store.compare_and_set(path, revision, {
+                activeSheetIndex: 1,
+            }));
+            expect(write.executions).toBeLessThanOrEqual(MAX_OPERATION_EXECUTIONS);
+            expect(write.returnedBytes).toBeLessThan(WRITE_AT_LIMIT_RETURNED_BYTE_CEILING);
+            expect(await oldest()).toEqual(['/scan/entry-0.csv', '/scan/entry-1.csv']);
+
+            limit = ordinary - 1;
+            const evicting = await measure('evicting write', () => store.touch(path));
+            expect(evicting.executions).toBeLessThanOrEqual(MAX_OPERATION_EXECUTIONS);
+            expect(evicting.returnedBytes).toBeLessThan(WRITE_AT_LIMIT_RETURNED_BYTE_CEILING);
+            // The oldest entry holds a draft. The next one was the oldest without.
+            expect(await oldest()).toEqual(['/scan/entry-0.csv', '/scan/entry-2.csv']);
+
+            limit = SCAN_ENTRY_COUNT * 2;
+            const below = await measure('write below the limit', () => store.touch(path));
+            expect(below.executions).toBeLessThanOrEqual(MAX_OPERATION_EXECUTIONS);
+            expect(below.returnedBytes).toBeLessThan(WRITE_RETURNED_BYTE_CEILING);
         } finally {
             await runtime.close();
         }

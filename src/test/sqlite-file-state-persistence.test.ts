@@ -609,7 +609,7 @@ describe('SQLite file-state persistence', () => {
         expect(instrumented.counts).toEqual({ reads: 0, writes: 0, replacements: 0 });
     });
 
-    it('scans metadata without decoding each logical state payload', async () => {
+    it('reads metadata without decoding the logical state payload', async () => {
         const database = freshDatabase();
         const persistence = await database.openPersistence();
         const store = create_keyed_authority_store(persistence);
@@ -622,8 +622,8 @@ describe('SQLite file-state persistence', () => {
         );
         direct.close();
 
-        const [metadata] = await persistence.read_transaction((tx) => tx.scan_entry_metadata());
-        expect(metadata).toMatchObject({ path: '/metadata.csv', stateRevision: 1 });
+        await expect(persistence.read_transaction((tx) => tx.read_entry_metadata('/metadata.csv')))
+            .resolves.toMatchObject({ path: '/metadata.csv', stateRevision: 1 });
         await expect(persistence.read_transaction((tx) => tx.read_entry('/metadata.csv')))
             .rejects.toMatchObject({ category: 'malformed-state' });
         await persistence.close();
@@ -694,12 +694,20 @@ describe('SQLite file-state persistence', () => {
                 WHERE created_at_ms < ?`).all(1000),
             direct.prepare(`EXPLAIN QUERY PLAN SELECT 1 FROM entry_leases
                 WHERE current_entry_path = ? LIMIT 1`).all('/entry'),
+            // Retention asks these in every write.
+            direct.prepare('EXPLAIN QUERY PLAN SELECT count(*) AS count FROM entries').all(),
+            direct.prepare('EXPLAIN QUERY PLAN SELECT path FROM entries WHERE has_pending_edits = 1').all(),
+            direct.prepare(`EXPLAIN QUERY PLAN SELECT current_entry_path FROM entry_leases
+                WHERE writer_session_id = ?`).all('session'),
         ].flat().map((row) => String(row.detail)).join('\n');
         direct.close();
 
         expect(plans).toContain('entries_by_recency');
         expect(plans).toContain('authority_stages_by_age');
         expect(plans).toContain('entry_leases_by_path');
+        expect(plans).toContain('entry_leases_by_session');
+        expect(plans).toContain('entries_with_pending_edits');
+        expect(plans).not.toMatch(/SCAN entries(?! USING COVERING INDEX)/);
         expect(plans).not.toContain('state_json');
     });
 });
