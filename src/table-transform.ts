@@ -5,8 +5,13 @@ import {
 } from './data-source/interface';
 import {
     acquire_column_analysis,
+    with_cell_overrides,
     type ColumnAnalysis,
     type ColumnAnalysisCache,
+    type ColumnNeed,
+    type ColumnOrder,
+    type ColumnValues,
+    type ValueRanks,
 } from './column-analysis';
 import type {
     FilterEntry,
@@ -27,18 +32,25 @@ import {
     raw_value,
     stata_missing_rank,
 } from './transform-values';
+import {
+    cancellation_checkpoint,
+    in_runs,
+    take_turn,
+    throw_if_cancelled,
+} from './work-slices';
 
-// Keep each synchronous source read bounded so cancellation can interrupt a
-// transform inside the old 1,000-row scan interval.
-const SCAN_ROWS_PER_CHECKPOINT = 128;
+const ROW_MAPPINGS_PER_CHECKPOINT = 4096;
 const FILTER_ROWS_PER_CHECKPOINT = 1000;
 const SORT_KEY_BUILDS_PER_CHECKPOINT = 4096;
-const SORT_CHUNK_ROWS = 2048;
+const SORT_CHUNK_ROWS = 512;
 const SORT_OPERATIONS_PER_CHECKPOINT = 4096;
+/** Each may be compared with a dozen or more of the ranks already made. */
+const RANKED_VALUES_PER_CHECKPOINT = 512;
+/** Steps over row and rank numbers alone, a few nanoseconds each. */
+const RANK_STEPS_PER_CHECKPOINT = 65_536;
+const MAX_RADIX_BITS = 16;
 /** A decimal spelled in this many characters or fewer has at most this many digits. */
 const EXACT_IN_DOUBLE_LENGTH = 15;
-/** How many spellings share their exact key between rows. */
-const SHARED_EXACT_KEY_LIMIT = 1024;
 const COLLATOR = new Intl.Collator(undefined, {
     sensitivity: 'variant',
     numeric: true,
@@ -55,26 +67,25 @@ export type TransformColumnCache = ColumnAnalysisCache;
 
 /** Optional cumulative counters for deterministic transform performance tests. */
 export interface TransformSortInstrumentation {
-    /** Row values read as sort numbers, one per surviving nonmissing cell. */
+    /** Column values ranked so far, whether read as numbers or text. */
+    rankedValues?: number;
+    /** Values read as sort numbers, one per value a surviving row holds. */
     numericSortKeyBuilds: number;
     numericSortComparisons: number;
-    /** Exact keys built because two row values rounded to one double. */
+    /** Exact keys built because two values rounded to one double. */
     exactSortKeyBuilds?: number;
     /** Exact numeric RHS keys built while compiling predicates for a request. */
     numericFilterOperandKeyBuilds?: number;
     /** Case folds performed on insensitive text RHS operands. */
     filterOperandCaseFolds?: number;
-    /** Case folds performed on row values while evaluating text predicates. */
+    /** Case folds performed on column values while evaluating text predicates. */
     filterRowCaseFolds?: number;
-    /** Exact numeric row keys built while evaluating numeric predicates. */
+    /** Column values read as numbers while evaluating numeric predicates. */
     numericFilterRowKeyBuilds?: number;
     /** Slots in request-local numeric-key arrays. */
     numericSortKeySlots?: number;
     peakNumericSortKeySlots?: number;
-    /**
-     * Reference slots visible through columns used by the active request.
-     * This is not total cache ownership, object memory, or process RSS.
-     */
+    /** Rows of the columns the active request holds; not what the cache holds. */
     transformColumnValueSlots?: number;
     peakTransformColumnValueSlots?: number;
     /** Exact accounting for live request-local Uint32 index buffers. */
@@ -124,7 +135,9 @@ export async function compute_transform(
             throw new RangeError(`hidden source row ${row} out of range`);
         }
     }
-    await cancellation_checkpoint(is_cancelled);
+    // Even the smallest sheet takes a turn, so a newer request sent right
+    // behind this one replaces it before it reads anything.
+    await take_turn(is_cancelled);
     // Applied as a row mask like hidden rows, so it composes with sorting and
     // filtering instead of being a separate view.
     const only_changed = state.onlyChangedRows && changed_rows !== undefined
@@ -143,19 +156,19 @@ export async function compute_transform(
                 sort_instrumentation,
             );
             survivor_count = 0;
-            for (let start = 0; start < sheet.rowCount; start += SCAN_ROWS_PER_CHECKPOINT) {
+            const projected_rows = new Uint32Array(ROW_MAPPINGS_PER_CHECKPOINT);
+            for (let start = 0; start < sheet.rowCount; start += ROW_MAPPINGS_PER_CHECKPOINT) {
                 const count = Math.min(
-                    SCAN_ROWS_PER_CHECKPOINT,
+                    ROW_MAPPINGS_PER_CHECKPOINT,
                     sheet.rowCount - start,
                 );
-                const projected_rows = Uint32Array.from(
-                    { length: count },
-                    (_, offset) => start + offset,
-                );
+                for (let offset = 0; offset < count; offset++) {
+                    projected_rows[offset] = start + offset;
+                }
                 const source_rows = read_source_row_indices(
                     source,
                     sheet_index,
-                    projected_rows,
+                    projected_rows.subarray(0, count),
                 );
                 for (let offset = 0; offset < source_rows.length; offset++) {
                     const visible = !hidden_rows.has(source_rows[offset])
@@ -178,44 +191,26 @@ export async function compute_transform(
             let first_group = hidden_rows.size === 0 && only_changed === undefined;
             for (const [column_index, filters] of filter_groups) {
                 const overrides = cell_overrides?.get(column_index);
-                // Operands are checked against the saved column, as a restore or a
-                // replay will check them, so a rule unsaved values let in is not
-                // one those refuse. The unsaved values only decide which rows match.
-                // Number operands pass whatever the column, so only a group with
-                // another operand needs the saved column read.
-                if (
-                    overrides !== undefined
-                    && filters.some((filter) => NUMERIC_FILTER_OPERATORS.has(filter.operator)
-                        && (!numeric_operand_text(filter.value)
-                            || (is_range_filter_operator(filter.operator)
-                                && !numeric_operand_text(filter.secondValue))))
-                ) {
-                    const saved = await acquire_transform_column(
-                        source,
-                        sheet_index,
-                        column_index,
-                        sheet.rowCount,
-                        false,
-                        column_cache,
-                        is_cancelled,
-                        sort_instrumentation,
-                    );
-                    const saved_numeric = saved.columnKind === 'numeric';
-                    release_transform_column(saved, sort_instrumentation);
-                    validate_filter_operands(filters, saved_numeric);
-                }
-                const column = await acquire_transform_column(
+                const saved = await acquire_transform_column(
                     source,
                     sheet_index,
                     column_index,
                     sheet.rowCount,
-                    filters.some(filter_uses_identity),
+                    filters.some(filter_uses_identity) ? 'identities' : 'texts',
                     column_cache,
                     is_cancelled,
                     sort_instrumentation,
-                    overrides,
                 );
                 try {
+                    // Operands are checked against the saved column, as a restore or a
+                    // replay will check them, so a rule unsaved values let in is not
+                    // one those refuse. The unsaved values only decide which rows match.
+                    if (overrides !== undefined) {
+                        validate_filter_operands(filters, saved.columnKind === 'numeric');
+                    }
+                    const column = overrides === undefined
+                        ? saved
+                        : await with_cell_overrides(saved, overrides, is_cancelled);
                     const compiled = compile_filter_group(
                         filters,
                         column.columnKind === 'numeric',
@@ -230,32 +225,19 @@ export async function compute_transform(
                             is_cancelled,
                         ),
                     );
+                    // One answer per value, by row code: the first surviving
+                    // row that holds a value asks for the rest.
+                    const verdicts = new Uint8Array(column.valueKinds.length + 1);
                     let group_survivors = 0;
                     for (let row = 0; row < sheet.rowCount; row++) {
                         if (first_group || survivor_mask[row] === 1) {
-                            const raw = column.values[row] ?? null;
-                            const identity = column.filterValues?.[row] ?? raw;
-                            let numeric_key: NumericSortKey | undefined;
-                            let matches = true;
-                            for (const predicate of compiled.predicates) {
-                                if (
-                                    raw !== null
-                                    && predicate.needsNumericKey
-                                    && numeric_key === undefined
-                                ) {
-                                    numeric_key = build_numeric_filter_row_key(
-                                        raw,
-                                        sort_instrumentation,
-                                    );
-                                }
-                                if (!predicate.matches(
-                                    predicate.usesFilterIdentity ? identity : raw,
-                                    numeric_key,
-                                )) {
-                                    matches = false;
-                                    break;
-                                }
+                            const code = column.codes[row];
+                            if (verdicts[code] === UNDECIDED) {
+                                verdicts[code] = code_matches(
+                                    column, code, compiled, sort_instrumentation,
+                                ) ? KEPT : FILTERED_OUT;
                             }
+                            const matches = verdicts[code] === KEPT;
                             survivor_mask[row] = matches ? 1 : 0;
                             if (matches) group_survivors += 1;
                         }
@@ -269,7 +251,7 @@ export async function compute_transform(
                     survivor_count = group_survivors;
                     first_group = false;
                 } finally {
-                    release_transform_column(column, sort_instrumentation);
+                    release_transform_column(saved, sort_instrumentation);
                 }
             }
         }
@@ -301,46 +283,21 @@ export async function compute_transform(
         // input starts in source-row order and equality returns zero, this is
         // equivalent to the former multi-key comparator including source ties.
         for (let key_index = state.sort.length - 1; key_index >= 0; key_index--) {
-            const key = state.sort[key_index];
-            const column = await acquire_transform_column(
+            const { colIndex, direction } = state.sort[key_index];
+            const { codes, ranks } = await rank_column(
                 source,
                 sheet_index,
-                key.colIndex,
+                colIndex,
                 sheet.rowCount,
-                false,
+                survivors,
+                cell_overrides?.get(colIndex),
                 column_cache,
                 is_cancelled,
                 sort_instrumentation,
-                cell_overrides?.get(key.colIndex),
             );
-            let numeric_keys: NumericColumnKeys | undefined;
-            try {
-                if (column.columnKind === 'numeric') {
-                    numeric_keys = await prepare_numeric_column_keys(
-                        column,
-                        survivors,
-                        sheet.rowCount,
-                        is_cancelled,
-                        sort_instrumentation,
-                    );
-                }
-                const compare_rows = numeric_keys
-                    ? numeric_row_comparer(column, numeric_keys, key.direction, sort_instrumentation)
-                    : (a: number, b: number): number => compare_values(
-                        column.values[a] ?? null,
-                        column.values[b] ?? null,
-                        key.direction,
-                    );
-                survivors = await cooperative_stable_sort(
-                    survivors,
-                    compare_rows,
-                    is_cancelled,
-                    sort_instrumentation,
-                );
-            } finally {
-                release_numeric_column_keys(numeric_keys, sort_instrumentation);
-                release_transform_column(column, sort_instrumentation);
-            }
+            survivors = await sort_by_rank(
+                survivors, codes, ranks, direction, is_cancelled, sort_instrumentation,
+            );
         }
 
         returned_result = true;
@@ -353,6 +310,32 @@ export async function compute_transform(
             release_index_buffer(survivors, sort_instrumentation);
         }
     }
+}
+
+/** What a filter group answers for one value, while its rows are read. */
+const UNDECIDED = 0;
+const KEPT = 1;
+const FILTERED_OUT = 2;
+
+/** Whether every predicate keeps the rows that hold the value of `code`. */
+function code_matches(
+    column: ColumnValues,
+    code: number,
+    compiled: CompiledFilterGroup,
+    instrumentation?: TransformSortInstrumentation,
+): boolean {
+    const raw = code === 0 ? null : column.texts!.at(code - 1);
+    const identity = code === 0 ? null : column.identities?.get(code - 1) ?? raw;
+    let number: ComparedNumber | undefined;
+    for (const predicate of compiled.predicates) {
+        if (raw !== null && predicate.needsNumber && number === undefined) {
+            number = read_filter_row_number(raw, instrumentation);
+        }
+        if (!predicate.matches(predicate.usesFilterIdentity ? identity : raw, number)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function filter_uses_identity(entry: FilterEntry): boolean {
@@ -370,11 +353,11 @@ function can_be_current_special_filter_identity(value: string): boolean {
  * spelling. Only when no exact source value exists may that old spelling stand
  * in for the ordinary raw string now escaped out of the special namespace. */
 async function present_special_filter_identities(
-    column: ColumnAnalysis,
+    column: ColumnValues,
     filters: readonly FilterEntry[],
     is_cancelled: () => boolean,
 ): Promise<ReadonlySet<string>> {
-    if (column.filterValues === undefined) return new Set();
+    if (column.identities === undefined) return new Set();
     const candidates = new Set<string>();
     for (const filter of filters) {
         if (filter.operator !== 'isOneOf') continue;
@@ -386,20 +369,14 @@ async function present_special_filter_identities(
         }
     }
     if (candidates.size === 0) return candidates;
-    if (!column.distinct.exceeded) {
-        const present = new Set<string>();
-        for (const entry of column.distinct.entries) {
-            if (entry.value !== null && candidates.has(entry.value)) {
-                present.add(entry.value);
-            }
-        }
-        return present;
-    }
 
     const present = new Set<string>();
-    for (let row = 0; row < column.filterValues.length; row++) {
-        const identity = column.filterValues[row];
-        if (identity !== null && identity !== undefined && candidates.has(identity)) {
+    for (let row = 0; row < column.codes.length; row++) {
+        const code = column.codes[row];
+        const identity = code === 0
+            ? null
+            : column.identities.get(code - 1) ?? column.texts!.at(code - 1);
+        if (identity !== null && candidates.has(identity)) {
             present.add(identity);
             if (present.size === candidates.size) return present;
         }
@@ -407,7 +384,7 @@ async function present_special_filter_identities(
             await cancellation_checkpoint(is_cancelled);
         }
     }
-    if (column.filterValues.length % FILTER_ROWS_PER_CHECKPOINT !== 0) {
+    if (column.codes.length % FILTER_ROWS_PER_CHECKPOINT !== 0) {
         await cancellation_checkpoint(is_cancelled);
     }
     return present;
@@ -431,21 +408,19 @@ async function acquire_transform_column(
     sheet_index: number,
     column_index: number,
     row_count: number,
-    include_filter_identity: boolean,
+    need: ColumnNeed,
     column_cache: TransformColumnCache | undefined,
     is_cancelled: () => boolean,
     instrumentation?: TransformSortInstrumentation,
-    overrides?: ReadonlyMap<number, RawCell | null>,
 ): Promise<ColumnAnalysis> {
     const column = await acquire_column_analysis(
         source,
         sheet_index,
         column_index,
         row_count,
-        include_filter_identity ? 'complete' : 'bounded',
+        need,
         column_cache,
         is_cancelled,
-        overrides,
     );
     track_transform_column(column, instrumentation);
     return column;
@@ -457,7 +432,7 @@ function track_transform_column(
 ): void {
     if (!instrumentation) return;
     instrumentation.transformColumnValueSlots =
-        (instrumentation.transformColumnValueSlots ?? 0) + column.values.length + (column.filterValues?.length ?? 0);
+        (instrumentation.transformColumnValueSlots ?? 0) + column.codes.length;
     instrumentation.peakTransformColumnValueSlots = Math.max(
         instrumentation.peakTransformColumnValueSlots ?? 0,
         instrumentation.transformColumnValueSlots,
@@ -470,172 +445,389 @@ function release_transform_column(
 ): void {
     if (!instrumentation) return;
     instrumentation.transformColumnValueSlots =
-        (instrumentation.transformColumnValueSlots ?? 0)
-        - column.values.length
-        - (column.filterValues?.length ?? 0);
+        (instrumentation.transformColumnValueSlots ?? 0) - column.codes.length;
 }
 
-interface NumericColumnKeys {
-    /**
-     * Each row's value rounded to a double, which settles nearly every
-     * comparison: rounding never puts two values in the wrong order, it can
-     * only make them equal (see {@link compare_equal_doubles}). NaN is a
-     * missing cell, and Infinity a Stata missing value.
-     */
-    readonly doubles: Float64Array;
-    readonly rowPositions?: Uint32Array;
-    /** Exact keys by slot, each built the first time a tie needs it. */
-    exact?: (NumericSortKey | undefined)[];
-    /** The exact keys of the first spellings built, for rows that repeat them. */
-    readonly shared: Map<string, NumericSortKey>;
-}
+const NO_VALUES = new Uint32Array(0);
+/** A column in which no surviving row holds a value. */
+const NO_RANKS: ValueRanks = { ranks: NO_VALUES, count: 0 };
 
-async function prepare_numeric_column_keys(
-    column: ColumnAnalysis,
-    survivors: Uint32Array,
+/**
+ * The ranks a sort orders `rows` by. What it ranks of the saved column it
+ * keeps in the cache, so the next sort of the column finds it done; `overrides`
+ * are ranked among those for this sort alone.
+ */
+async function rank_column(
+    source: DataSource,
+    sheet_index: number,
+    column_index: number,
     row_count: number,
+    rows: Uint32Array,
+    overrides: ReadonlyMap<number, RawCell | null> | undefined,
+    column_cache: TransformColumnCache | undefined,
     is_cancelled: () => boolean,
     instrumentation?: TransformSortInstrumentation,
-): Promise<NumericColumnKeys> {
-    // One double per survivor for this pass. Processing sort columns
-    // sequentially bounds that peak to one column.
-    const compact = survivors.length > 0 && survivors.length <= row_count / 2;
-    const state: NumericColumnKeys = {
-        doubles: new Float64Array(compact ? survivors.length : row_count),
-        rowPositions: compact
-            ? allocate_index_buffer(row_count, instrumentation)
-            : undefined,
-        shared: new Map(),
+): Promise<{ readonly codes: Uint32Array; readonly ranks: ValueRanks }> {
+    let saved = await acquire_transform_column(
+        source,
+        sheet_index,
+        column_index,
+        row_count,
+        overrides === undefined ? 'codes' : 'texts',
+        column_cache,
+        is_cancelled,
+        instrumentation,
+    );
+    try {
+        const unsaved = overrides === undefined
+            ? undefined
+            : await with_cell_overrides(saved, overrides, is_cancelled);
+        // One unsaved text in a number column sorts the whole column as text.
+        const order = (unsaved ?? saved).columnKind === 'numeric' ? 'number' : 'text';
+        const unranked = await unranked_values(saved, order, rows, is_cancelled);
+        if (unranked.length > 0) {
+            if (saved.texts === undefined) {
+                const reread = await acquire_column_analysis(
+                    source, sheet_index, column_index, row_count, 'texts', column_cache, is_cancelled,
+                );
+                // Its own ranks may be fewer: the cache can drop the column meanwhile.
+                saved = { ...reread, ranks: saved.ranks };
+            }
+            const ranks = await rank_values(saved, order, unranked, is_cancelled, instrumentation);
+            saved = { ...saved, ranks: { ...saved.ranks, [order]: ranks } };
+            throw_if_cancelled(is_cancelled);
+            column_cache?.set(sheet_index, column_index, saved);
+        }
+        const saved_ranks = saved.ranks[order] ?? NO_RANKS;
+        if (unsaved === undefined) return { codes: saved.codes, ranks: saved_ranks };
+
+        const column = { ...unsaved, ranks: saved.ranks };
+        const new_values = await unranked_values(column, order, rows, is_cancelled);
+        return {
+            codes: column.codes,
+            ranks: new_values.length === 0
+                ? saved_ranks
+                : await rank_values(column, order, new_values, is_cancelled, instrumentation),
+        };
+    } finally {
+        release_transform_column(saved, instrumentation);
+    }
+}
+
+/** The values that `rows` hold and `column` has not ranked yet, ascending. */
+async function unranked_values(
+    column: ColumnValues,
+    order: ColumnOrder,
+    rows: Uint32Array,
+    is_cancelled: () => boolean,
+): Promise<Uint32Array> {
+    const { codes, valueKinds } = column;
+    const ranks = column.ranks[order]?.ranks;
+    const wanted = new Uint8Array(valueKinds.length);
+    let count = 0;
+    await in_runs(rows.length, RANK_STEPS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+        for (let position = start; position < end; position++) {
+            const code = codes[rows[position]];
+            // Past the end of `ranks` come the unsaved values, which none cover.
+            if (code === 0 || wanted[code - 1] === 1 || ranks?.[code - 1]) continue;
+            wanted[code - 1] = 1;
+            count += 1;
+        }
+    });
+    if (count === 0) return NO_VALUES;
+    const values = new Uint32Array(count);
+    let position = 0;
+    await in_runs(wanted.length, RANK_STEPS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+        for (let value = start; value < end; value++) {
+            if (wanted[value] === 1) values[position++] = value;
+        }
+    });
+    return values;
+}
+
+/**
+ * The column's ranks with `values` ranked too. Only they are sorted: their
+ * places among the ranks already made are then searched for, so a filter that
+ * lets a few more rows through costs a few comparisons.
+ */
+async function rank_values(
+    column: ColumnValues,
+    order: ColumnOrder,
+    values: Uint32Array,
+    is_cancelled: () => boolean,
+    instrumentation?: TransformSortInstrumentation,
+): Promise<ValueRanks> {
+    const texts = column.texts!;
+    const known = column.ranks[order];
+    let doubles: Float64Array | undefined;
+    // Sorted by position in `values`, so what a comparison reads is dense.
+    let sorted: Uint32Array | undefined;
+    try {
+        let compare: (a: number, b: number) => number;
+        if (order === 'number') {
+            doubles = allocate_sort_numbers(values.length, instrumentation);
+            const numbers = doubles;
+            await in_runs(values.length, SORT_KEY_BUILDS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+                for (let position = start; position < end; position++) {
+                    numbers[position] = sort_number(texts.at(values[position]));
+                }
+                if (instrumentation) instrumentation.numericSortKeyBuilds += end - start;
+            });
+            compare = number_comparer(numbers, (position) => texts.at(values[position]), instrumentation);
+        } else {
+            const spellings = new Array<string>(values.length);
+            await in_runs(values.length, SORT_KEY_BUILDS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+                for (let position = start; position < end; position++) {
+                    spellings[position] = texts.at(values[position]);
+                }
+            });
+            compare = (a, b) => COLLATOR.compare(spellings[a], spellings[b]);
+        }
+        const positions = sorted = allocate_index_buffer(values.length, instrumentation);
+        await in_runs(values.length, RANK_STEPS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+            for (let position = start; position < end; position++) positions[position] = position;
+        });
+        const ascending = sorted = await cooperative_stable_sort(
+            positions, compare, is_cancelled, instrumentation,
+        );
+
+        const ranks = new Uint32Array(column.valueKinds.length);
+        let count = 0;
+        const known_values = known && await value_of_each_rank(known, is_cancelled);
+        // Known rank -> its rank among the new values.
+        const moved = new Uint32Array((known?.count ?? 0) + 1);
+        let next_known = 1;
+        const move_known_before = (end: number) => {
+            while (next_known < end) moved[next_known++] = ++count;
+        };
+        await in_runs(ascending.length, RANKED_VALUES_PER_CHECKPOINT, is_cancelled, (start, end) => {
+            for (let position = start; position < end; position++) {
+                if (position === 0 || compare(ascending[position - 1], ascending[position]) !== 0) {
+                    let shares_known_rank = false;
+                    if (known !== undefined && known_values !== undefined) {
+                        const raw = texts.at(values[ascending[position]]);
+                        const compare_known = (rank: number) => compare_spellings(
+                            order, texts.at(known_values[rank]), raw,
+                        );
+                        const place = first_rank_not_below(next_known, known.count, compare_known);
+                        move_known_before(place);
+                        shares_known_rank = place <= known.count && compare_known(place) === 0;
+                        if (shares_known_rank) move_known_before(place + 1);
+                    }
+                    if (!shares_known_rank) count += 1;
+                }
+                ranks[values[ascending[position]]] = count;
+            }
+        });
+        if (known !== undefined) {
+            move_known_before(known.count + 1);
+            await in_runs(known.ranks.length, RANK_STEPS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+                for (let value = start; value < end; value++) {
+                    if (known.ranks[value] !== 0) ranks[value] = moved[known.ranks[value]];
+                }
+            });
+        }
+        if (instrumentation) {
+            instrumentation.rankedValues = (instrumentation.rankedValues ?? 0) + values.length;
+        }
+        return { ranks, count };
+    } finally {
+        if (sorted) release_index_buffer(sorted, instrumentation);
+        if (doubles) release_sort_numbers(doubles, instrumentation);
+    }
+}
+
+/** Rank -> one value that has it. */
+async function value_of_each_rank(
+    { ranks, count }: ValueRanks,
+    is_cancelled: () => boolean,
+): Promise<Uint32Array> {
+    const values = new Uint32Array(count + 1);
+    await in_runs(ranks.length, RANK_STEPS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+        for (let value = start; value < end; value++) values[ranks[value]] = value;
+    });
+    return values;
+}
+
+/**
+ * The first rank from `from` to `last` that does not compare below, or
+ * `last + 1`. The step doubles from `from`, so ranking many values in turn
+ * costs no more than one pass over the ranks.
+ */
+function first_rank_not_below(
+    from: number,
+    last: number,
+    compare: (rank: number) => number,
+): number {
+    let low = from;
+    let high = from;
+    for (let step = 1; high <= last && compare(high) < 0; step *= 2) {
+        low = high + 1;
+        high += step;
+    }
+    high = Math.min(high, last + 1);
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (compare(middle) < 0) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
+/**
+ * Order `rows` by the ranks of the values they hold, equal ranks keeping their
+ * order and missing cells last in either direction. It is a radix sort, so a
+ * million rows take a few passes over whole numbers.
+ */
+async function sort_by_rank(
+    rows: Uint32Array,
+    codes: Uint32Array,
+    { ranks, count }: ValueRanks,
+    direction: SortDirection,
+    is_cancelled: () => boolean,
+    instrumentation?: TransformSortInstrumentation,
+): Promise<Uint32Array> {
+    const missing = count + 1;
+    const bits = 32 - Math.clz32(missing);
+    const passes = Math.ceil(bits / MAX_RADIX_BITS);
+    const digit_bits = Math.ceil(bits / passes);
+    const digit_mask = (1 << digit_bits) - 1;
+    let source = rows;
+    let target: Uint32Array | undefined;
+    try {
+        target = allocate_index_buffer(rows.length, instrumentation);
+        for (let pass = 0; pass < passes; pass++) {
+            const from = source;
+            const to: Uint32Array = target;
+            const shift = pass * digit_bits;
+            const digit_of = (row: number): number => {
+                const code = codes[row];
+                const key = code === 0
+                    ? missing
+                    : direction === 'asc' ? ranks[code - 1] : missing - ranks[code - 1];
+                return (key >>> shift) & digit_mask;
+            };
+            const next = new Uint32Array(digit_mask + 2);
+            await in_runs(from.length, RANK_STEPS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+                for (let position = start; position < end; position++) {
+                    next[digit_of(from[position]) + 1] += 1;
+                }
+            });
+            for (let digit = 1; digit < next.length; digit++) next[digit] += next[digit - 1];
+            await in_runs(from.length, RANK_STEPS_PER_CHECKPOINT, is_cancelled, (start, end) => {
+                for (let position = start; position < end; position++) {
+                    const row = from[position];
+                    to[next[digit_of(row)]++] = row;
+                }
+            });
+            [source, target] = [to, from];
+        }
+        // The caller adopts the buffer the last pass filled, and gave up `rows`.
+        release_index_buffer(target, instrumentation);
+        target = undefined;
+        return source;
+    } finally {
+        // On cancellation the caller still owns `rows`.
+        if (target) release_index_buffer(target === rows ? source : target, instrumentation);
+    }
+}
+
+/**
+ * A number's text and the double it rounds to, which settles nearly every
+ * comparison: rounding never puts two values in the wrong order, it can only
+ * make them equal (see {@link same_number}). A Stata missing value is Infinity.
+ */
+interface ComparedNumber {
+    readonly raw: string;
+    readonly double: number;
+    /** Built the first time a tie needs it. */
+    exact?: NumericSortKey;
+}
+
+function sort_number(raw: string): number {
+    return stata_missing_rank(raw) === undefined ? Number(raw) : Infinity;
+}
+
+/**
+ * Whether two values that round to the same `double` are equal without a look
+ * at their exact digits. Different decimals of up to 15 significant digits
+ * never round alike, so two short spellings that do (`1` and `1.0`) are equal.
+ * Longer ones (`9007199254740992` and `9007199254740993`), exponents, and
+ * Stata's missing values are compared exactly.
+ */
+function same_number(double: number, a_raw: string, b_raw: string): boolean {
+    return a_raw === b_raw || (
+        double !== Infinity && is_short_plain_decimal(a_raw) && is_short_plain_decimal(b_raw)
+    );
+}
+
+function is_short_plain_decimal(raw: string): boolean {
+    return raw.length <= EXACT_IN_DOUBLE_LENGTH && !raw.includes('e') && !raw.includes('E');
+}
+
+function compare_numbers(a: ComparedNumber, b: ComparedNumber): number {
+    if (a.double < b.double) return -1;
+    if (a.double > b.double) return 1;
+    if (same_number(a.double, a.raw, b.raw)) return 0;
+    a.exact ??= build_numeric_sort_key(a.raw);
+    b.exact ??= build_numeric_sort_key(b.raw);
+    return compare_numeric_sort_keys(a.exact, b.exact);
+}
+
+/** {@link compare_numbers} over a dense array of doubles, for a sort. */
+function number_comparer(
+    doubles: Float64Array,
+    raw_at: (position: number) => string,
+    instrumentation?: TransformSortInstrumentation,
+): (a: number, b: number) => number {
+    let exact: (NumericSortKey | undefined)[] | undefined;
+    const exact_at = (position: number, raw: string): NumericSortKey => {
+        exact ??= new Array<NumericSortKey | undefined>(doubles.length);
+        const known = exact[position];
+        if (known !== undefined) return known;
+        if (instrumentation) {
+            instrumentation.exactSortKeyBuilds = (instrumentation.exactSortKeyBuilds ?? 0) + 1;
+        }
+        return exact[position] = build_numeric_sort_key(raw);
     };
+    return (a, b) => {
+        if (instrumentation) instrumentation.numericSortComparisons += 1;
+        if (doubles[a] < doubles[b]) return -1;
+        if (doubles[a] > doubles[b]) return 1;
+        const a_raw = raw_at(a);
+        const b_raw = raw_at(b);
+        return same_number(doubles[a], a_raw, b_raw)
+            ? 0
+            : compare_numeric_sort_keys(exact_at(a, a_raw), exact_at(b, b_raw));
+    };
+}
+
+function compare_spellings(order: ColumnOrder, a: string, b: string): number {
+    return order === 'text'
+        ? COLLATOR.compare(a, b)
+        : compare_numbers({ raw: a, double: sort_number(a) }, { raw: b, double: sort_number(b) });
+}
+
+function allocate_sort_numbers(
+    length: number,
+    instrumentation?: TransformSortInstrumentation,
+): Float64Array {
     if (instrumentation) {
-        instrumentation.numericSortKeySlots =
-            (instrumentation.numericSortKeySlots ?? 0) + state.doubles.length;
+        instrumentation.numericSortKeySlots = (instrumentation.numericSortKeySlots ?? 0) + length;
         instrumentation.peakNumericSortKeySlots = Math.max(
             instrumentation.peakNumericSortKeySlots ?? 0,
             instrumentation.numericSortKeySlots,
         );
     }
-    try {
-        let survivor_iterations = 0;
-        for (let position = 0; position < survivors.length; position++) {
-            const row = survivors[position];
-            const raw = column.values[row];
-            if (state.rowPositions) state.rowPositions[row] = position + 1;
-            let double = Number.NaN;
-            if (raw !== null && raw !== undefined) {
-                double = stata_missing_rank(raw) === undefined ? Number(raw) : Infinity;
-                if (instrumentation) instrumentation.numericSortKeyBuilds += 1;
-            }
-            state.doubles[state.rowPositions ? position : row] = double;
-            survivor_iterations += 1;
-            if (survivor_iterations >= SORT_KEY_BUILDS_PER_CHECKPOINT) {
-                survivor_iterations = 0;
-                await cancellation_checkpoint(is_cancelled);
-            }
-        }
-        if (survivor_iterations > 0 || survivors.length === 0) {
-            await cancellation_checkpoint(is_cancelled);
-        }
-        return state;
-    } catch (error) {
-        release_numeric_column_keys(state, instrumentation);
-        throw error;
-    }
+    return new Float64Array(length);
 }
 
-function release_numeric_column_keys(
-    state: NumericColumnKeys | undefined,
+function release_sort_numbers(
+    numbers: Float64Array,
     instrumentation?: TransformSortInstrumentation,
 ): void {
-    if (!state) return;
-    if (state.rowPositions) {
-        release_index_buffer(state.rowPositions, instrumentation);
-    }
-    if (instrumentation) {
-        instrumentation.numericSortKeySlots =
-            (instrumentation.numericSortKeySlots ?? 0) - state.doubles.length;
-    }
-}
-
-function compare_values(
-    a: string | null,
-    b: string | null,
-    direction: SortDirection,
-): number {
-    const a_missing = a === null;
-    const b_missing = b === null;
-    if (a_missing && b_missing) return 0;
-    if (a_missing) return 1;
-    if (b_missing) return -1;
-
-    const ascending = COLLATOR.compare(a, b);
-    return direction === 'asc' ? ascending : -ascending;
-}
-
-function numeric_row_comparer(
-    column: ColumnAnalysis,
-    keys: NumericColumnKeys,
-    direction: SortDirection,
-    instrumentation?: TransformSortInstrumentation,
-): (a_row: number, b_row: number) => number {
-    const { doubles, rowPositions } = keys;
-    const less = direction === 'asc' ? -1 : 1;
-    return (a_row, b_row) => {
-        const a_slot = rowPositions ? rowPositions[a_row] - 1 : a_row;
-        const b_slot = rowPositions ? rowPositions[b_row] - 1 : b_row;
-        const a = doubles[a_slot];
-        const b = doubles[b_slot];
-        // Missing cells come last in either direction.
-        const a_missing = a !== a;
-        const b_missing = b !== b;
-        if (a_missing || b_missing) return a_missing === b_missing ? 0 : a_missing ? 1 : -1;
-
-        if (instrumentation) instrumentation.numericSortComparisons += 1;
-        if (a < b) return less;
-        if (a > b) return -less;
-        const ascending = compare_equal_doubles(
-            keys, column.values[a_row]!, column.values[b_row]!, a_slot, b_slot, instrumentation,
-        );
-        return ascending === 0 ? 0 : direction === 'asc' ? ascending : -ascending;
-    };
-}
-
-/**
- * Compare two values that round to one double. Different decimals of up to 15
- * significant digits never do, so two short spellings that reach here (`1` and
- * `1.0`) are equal. Longer ones (`9007199254740992` and `9007199254740993`),
- * exponents, and Stata's missing values are compared exactly.
- */
-function compare_equal_doubles(
-    keys: NumericColumnKeys,
-    a_raw: string,
-    b_raw: string,
-    a_slot: number,
-    b_slot: number,
-    instrumentation?: TransformSortInstrumentation,
-): number {
-    if (a_raw === b_raw) return 0;
-    if (
-        keys.doubles[a_slot] !== Infinity
-        && is_short_plain_decimal(a_raw)
-        && is_short_plain_decimal(b_raw)
-    ) return 0;
-    const exact = keys.exact ??= new Array<NumericSortKey | undefined>(keys.doubles.length);
-    const key_at = (slot: number, raw: string): NumericSortKey => {
-        const known = exact[slot] ??= keys.shared.get(raw);
-        if (known !== undefined) return known;
-        if (instrumentation) {
-            instrumentation.exactSortKeyBuilds = (instrumentation.exactSortKeyBuilds ?? 0) + 1;
-        }
-        const built = exact[slot] = build_numeric_sort_key(raw);
-        if (keys.shared.size < SHARED_EXACT_KEY_LIMIT) keys.shared.set(raw, built);
-        return built;
-    };
-    return compare_numeric_sort_keys(key_at(a_slot, a_raw), key_at(b_slot, b_raw));
-}
-
-function is_short_plain_decimal(raw: string): boolean {
-    return raw.length <= EXACT_IN_DOUBLE_LENGTH && !raw.includes('e') && !raw.includes('E');
+    if (!instrumentation) return;
+    instrumentation.numericSortKeySlots = (instrumentation.numericSortKeySlots ?? 0) - numbers.length;
 }
 
 export function matches_filter(
@@ -657,21 +849,21 @@ export function matches_filter(
         present_special,
     );
     const predicate = compiled.predicates[0];
-    const numeric_key = raw !== null && predicate.needsNumericKey
-        ? build_numeric_filter_row_key(raw)
+    const number = raw !== null && predicate.needsNumber
+        ? read_filter_row_number(raw)
         : undefined;
     return predicate.matches(
         predicate.usesFilterIdentity ? identity : raw,
-        numeric_key,
+        number,
     );
 }
 
 interface CompiledFilterPredicate {
-    readonly needsNumericKey: boolean;
+    readonly needsNumber: boolean;
     readonly usesFilterIdentity: boolean;
     readonly matches: (
         raw: string | null,
-        numeric_key: NumericSortKey | undefined,
+        number: ComparedNumber | undefined,
     ) => boolean;
 }
 
@@ -736,7 +928,7 @@ function compile_filter(
 ): CompiledFilterPredicate {
     if (entry.operator === 'isEmpty') {
         return {
-            needsNumericKey: false,
+            needsNumber: false,
             usesFilterIdentity: false,
             matches: (raw) => raw === null,
         };
@@ -744,7 +936,7 @@ function compile_filter(
     if (entry.operator === 'isNotEmpty') {
         // Sight's correction to Raven's stale include-missing bug.
         return {
-            needsNumericKey: false,
+            needsNumber: false,
             usesFilterIdentity: false,
             matches: (raw) => raw !== null,
         };
@@ -762,7 +954,7 @@ function compile_filter(
             }),
         );
         return {
-            needsNumericKey: false,
+            needsNumber: false,
             usesFilterIdentity: filter_uses_identity(entry),
             matches: (identity) => !excluded.has(identity)
                 && (
@@ -805,14 +997,14 @@ function compile_filter(
         }
         const outside = entry.operator === 'notBetween';
         return {
-            needsNumericKey: lower.numeric !== undefined
+            needsNumber: lower.numeric !== undefined
                 || upper.numeric !== undefined,
             usesFilterIdentity: false,
-            matches: (raw, numeric_key) => {
+            matches: (raw, number) => {
                 if (raw === null) return false;
                 const in_range =
-                    compare_compiled_filter_operand(raw, numeric_key, lower) >= 0
-                    && compare_compiled_filter_operand(raw, numeric_key, upper) <= 0;
+                    compare_compiled_filter_operand(raw, number, lower) >= 0
+                    && compare_compiled_filter_operand(raw, number, upper) <= 0;
                 return outside ? !in_range : in_range;
             },
         };
@@ -829,13 +1021,10 @@ function compile_filter(
         );
         const compare = numeric_comparison(entry.operator);
         return {
-            needsNumericKey: true,
+            needsNumber: true,
             usesFilterIdentity: false,
-            matches: (raw, numeric_key) => raw !== null
-                && compare(compare_numeric_sort_keys(
-                    numeric_key!,
-                    numeric_rhs,
-                )),
+            matches: (raw, number) => raw !== null
+                && compare(compare_numbers(number!, numeric_rhs)),
         };
     }
 
@@ -952,12 +1141,12 @@ function text_relational_filter(
 function text_filter(
     matches: CompiledFilterPredicate['matches'],
 ): CompiledFilterPredicate {
-    return { needsNumericKey: false, usesFilterIdentity: false, matches };
+    return { needsNumber: false, usesFilterIdentity: false, matches };
 }
 
 interface CompiledComparisonOperand {
     readonly text: string;
-    readonly numeric: NumericSortKey | undefined;
+    readonly numeric: ComparedNumber | undefined;
 }
 
 function compile_comparison_operand(
@@ -980,11 +1169,11 @@ function compile_comparison_operand(
 
 function compare_compiled_filter_operand(
     raw: string,
-    numeric_key: NumericSortKey | undefined,
+    number: ComparedNumber | undefined,
     operand: CompiledComparisonOperand,
 ): number {
     return operand.numeric
-        ? compare_numeric_sort_keys(numeric_key!, operand.numeric)
+        ? compare_numbers(number!, operand.numeric)
         : COLLATOR.compare(raw, operand.text);
 }
 
@@ -1003,23 +1192,23 @@ function numeric_operand_is_usable(
 function compile_numeric_filter_operand(
     value: string,
     instrumentation?: TransformSortInstrumentation,
-): NumericSortKey {
+): ComparedNumber {
     if (instrumentation) {
         instrumentation.numericFilterOperandKeyBuilds =
             (instrumentation.numericFilterOperandKeyBuilds ?? 0) + 1;
     }
-    return build_numeric_sort_key(value);
+    return { raw: value, double: sort_number(value) };
 }
 
-function build_numeric_filter_row_key(
+function read_filter_row_number(
     raw: string,
     instrumentation?: TransformSortInstrumentation,
-): NumericSortKey {
+): ComparedNumber {
     if (instrumentation) {
         instrumentation.numericFilterRowKeyBuilds =
             (instrumentation.numericFilterRowKeyBuilds ?? 0) + 1;
     }
-    return build_numeric_sort_key(raw);
+    return { raw, double: sort_number(raw) };
 }
 
 export interface TransformedRowWindow {
@@ -1350,18 +1539,4 @@ function release_index_buffer(
         (instrumentation.indexBufferCount ?? 0) - 1;
     instrumentation.indexBufferBytes =
         (instrumentation.indexBufferBytes ?? 0) - buffer.byteLength;
-}
-
-async function cancellation_checkpoint(
-    is_cancelled: () => boolean,
-): Promise<void> {
-    if (is_cancelled()) throw cancelled_error();
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    if (is_cancelled()) throw cancelled_error();
-}
-
-function cancelled_error(): Error {
-    const error = new Error('Transform cancelled');
-    error.name = 'AbortError';
-    return error;
 }
