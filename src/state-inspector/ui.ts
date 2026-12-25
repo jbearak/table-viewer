@@ -140,7 +140,7 @@ function status_cell(entry: StoredFileStateEntry): HTMLTableCellElement {
     // can already see rather than on an invisible criterion. "Not on
     // disk" rather than "missing" because that is exactly what was
     // checked — a stat that found nothing — and it does not imply
-    // Frames lost anything or that the file was deleted rather than
+    // Table Viewer lost anything or that the file was deleted rather than
     // moved or on an unmounted volume.
     if (entry.isMissing) cell.append(element('span', 'badge absent', 'Not on disk'));
     return cell;
