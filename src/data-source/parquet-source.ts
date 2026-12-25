@@ -87,6 +87,13 @@ export const PARQUET_SCAN_BUDGET = 64 * 1024 * 1024;
 export const PARQUET_SCAN_ROWS = 2048;
 /** Columns one read asks for, at most. */
 export const PARQUET_BATCH_COLUMNS = 16;
+/**
+ * Rows one read of a column alone takes, at most, and the bytes more than a
+ * window of them may decode (see `alone_rows`): long text gains nothing from
+ * larger reads, which only hold more of it.
+ */
+export const PARQUET_ALONE_READ_ROWS = 16_384;
+export const PARQUET_ALONE_READ_BUDGET = 4 * 1024 * 1024;
 
 // Bytes counted per decoded value: a number or bigint and its missing code;
 // a text value's array slot and string header (plus twice its length); a
@@ -145,6 +152,19 @@ interface ReadPlan {
     readonly overflow: boolean;
 }
 
+/** What is known of a column with no bound from reading it. */
+interface AloneReads {
+    /** The most rows one read took. */
+    rows: number;
+    /**
+     * The length of the longest value read; infinite once the reader stopped
+     * on more rows than a window.
+     */
+    longest: number;
+    /** Every row before this one has been read. */
+    end: number;
+}
+
 /** One block's decoded columns, by table column. */
 interface DecodedBlock {
     readonly start: number;
@@ -169,6 +189,15 @@ function too_large_text(): Error {
     return new TooLargeText(
         `Parquet text value is too large to show safely (max ${MAX_TEXT_STRL_BYTES} bytes)`,
     );
+}
+
+function longest_value(values: readonly (string | Uint8Array)[]): number {
+    let longest = 0;
+    for (let i = 0; i < values.length; i++) {
+        const { length } = values[i];
+        if (length > longest) longest = length;
+    }
+    return longest;
 }
 
 /** Whether `error` is the reader stopping a read that needed more memory than its module may hold. */
@@ -609,6 +638,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      */
     private readonly unreadable = new Map<number, Set<number>>();
     private readonly unreadable_rows = new Set<number>();
+    /** What the reads so far of a column read alone found, by column (see `alone_rows`). */
+    private readonly alone_reads = new Map<number, AloneReads>();
     /** Cells the reader could not read alone, so a read can tell its descent found one. */
     private unreadable_reads = 0;
 
@@ -945,7 +976,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
      * Read `columns` over rows [start, start + count) in batches bounded by
      * `budget` each, handing each batch to `sink` before reading the next.
      * A column with no bound, or whose bound passes the budget, is read alone
-     * in ranges of 256 rows.
+     * (see `alone_rows`).
      */
     private read_bounded(
         start: number,
@@ -964,14 +995,89 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         for (const column of plan.alone) {
             for (let at = 0; at < count;) {
                 const row = start + at;
-                const chunk_end = (Math.floor(row / DECODE_WINDOW_ROWS) + 1) * DECODE_WINDOW_ROWS;
-                const n = Math.min(this.window_rows_at(row), count - at, chunk_end - row);
-                this.decode_alone(column, start + at, n, (decoded, offset, m) => {
+                const n = Math.min(this.alone_rows(column, row), count - at);
+                const part = (decoded: TableColumn, offset: number, m: number) => {
+                    this.note_values(column, decoded, row + offset, m);
                     sink(position.get(column)!, decoded, 0, at + offset, m);
-                });
+                };
+                if (n <= DECODE_WINDOW_ROWS) this.decode_alone(column, row, n, part);
+                // Too much for one read after all: the next try reads fewer rows.
+                else if (!this.decode_many(column, row, n, part)) continue;
                 at += n;
             }
         }
+    }
+
+    /**
+     * Rows the next read of `column` alone takes from `row`, at most. The
+     * footer does not say how often a few stored values repeat, so the first
+     * read takes one window. Each later one takes four times the rows of the
+     * largest before it, while that many values as long as the longest read
+     * so far fit `PARQUET_ALONE_READ_BUDGET`.
+     */
+    private alone_rows(column: number, row: number): number {
+        const window = this.window_rows_at(row);
+        const reads = this.alone_reads.get(column);
+        if (window === DECODE_WINDOW_ROWS && reads !== undefined && !this.unreadable.has(column)) {
+            const rows = Math.min(reads.rows * 4, PARQUET_ALONE_READ_ROWS, this.rows_that_fit(column, reads));
+            if (rows > DECODE_WINDOW_ROWS) return rows;
+        }
+        return Math.min(window, DECODE_WINDOW_ROWS - row % DECODE_WINDOW_ROWS);
+    }
+
+    private rows_that_fit(column: number, reads: AloneReads): number {
+        return Math.floor(PARQUET_ALONE_READ_BUDGET / (this.plans[column].row_bytes + 2 * reads.longest));
+    }
+
+    /** Record a read of `count` rows of `column` from `start`, for `alone_rows`. */
+    private note_values(column: number, decoded: TableColumn, start: number, count: number): void {
+        if (decoded.kind !== 'string') return;
+        const reads = this.alone_reads.get(column) ?? { rows: 0, longest: 0, end: 0 };
+        reads.longest = Math.max(reads.longest, longest_value(decoded.values));
+        reads.rows = Math.max(reads.rows, count);
+        if (start <= reads.end) reads.end = Math.max(reads.end, start + count);
+        this.alone_reads.set(column, reads);
+    }
+
+    /**
+     * Read `count` rows of `column` alone, more than a window, for `part`.
+     * False when they are too much for one read; fewer are then to be tried.
+     *
+     * A small file can hold a long value that many rows repeat, after short
+     * ones. So of rows not read before, one in each of 256 even stretches,
+     * picked at random, is looked at first, which holds no more than a window
+     * does. That finds any run of long values over two stretches long, and
+     * misses 450 scattered ones less than once in 1,000 reads. Past that the
+     * reader's own memory limit stops the read, as it does a window's.
+     */
+    private decode_many(
+        column: number,
+        start: number,
+        count: number,
+        part: (decoded: TableColumn, at: number, n: number) => void,
+    ): boolean {
+        const reads = this.alone_reads.get(column)!;
+        let decoded: TableColumn;
+        try {
+            if (start + count > reads.end) {
+                const stretch = count / DECODE_WINDOW_ROWS;
+                const rows = Array.from({ length: DECODE_WINDOW_ROWS }, (_, i) =>
+                    start + Math.floor((i + Math.random()) * stretch));
+                for (const [value] of this.read_rows_at(rows, [column])) {
+                    if (typeof value === 'string' || value instanceof Uint8Array) {
+                        reads.longest = Math.max(reads.longest, value.length);
+                    }
+                }
+                if (count > this.rows_that_fit(column, reads)) return false;
+            }
+            [decoded] = this.decode([column], start, count);
+        } catch (error) {
+            if (!this.recover(error)) throw error;
+            reads.longest = Number.POSITIVE_INFINITY;
+            return false;
+        }
+        part(decoded, 0, count);
+        return true;
     }
 
     /**

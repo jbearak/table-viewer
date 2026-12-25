@@ -6,7 +6,7 @@ import { writeParquet } from 'dta-parser-1.1';
 import { ParquetReader, openParquet, type ReadRange } from 'pqparser';
 import { FileParquetDataSource } from '../data-source/file-parquet-source';
 import { DEFERRED_COMPARISON_IDENTITY, type RawCell, type RenderedCell } from '../data-source/interface';
-import { ParquetDataSource } from '../data-source/parquet-source';
+import { PARQUET_ALONE_READ_BUDGET, ParquetDataSource } from '../data-source/parquet-source';
 import { SourceFileChangedError } from '../data-source/source-file';
 import { ViewerPanelCore } from '../panel-core';
 import { transform_schema_for_sheet } from '../types';
@@ -281,6 +281,118 @@ describe('Parquet block cache and bounded reads', () => {
     });
 });
 
+describe('Parquet columns with no size in the footer', () => {
+    const TEXT_ROWS = 40_000;
+
+    /** One text column, which the writer stores as a dictionary. */
+    async function dictionary_source(
+        value: (row: number) => string,
+        rows = TEXT_ROWS,
+    ): Promise<ParquetDataSource> {
+        const bytes = writeParquet({
+            variables: [{
+                name: 'label', type: 'string', values: Array.from({ length: rows }, (_, row) => value(row)),
+            }],
+        });
+        const reader = openParquet(bytes);
+        expect(reader.variables[0].chunks[0]!.dictionaryPageBytes).not.toBeNull();
+        reader.close();
+        return ParquetDataSource.create(bytes);
+    }
+
+    async function scan(source: ParquetDataSource, rows = TEXT_ROWS): Promise<(string | null)[]> {
+        const values: (string | null)[] = [];
+        for (let start = 0; start < rows; start += 4096) {
+            const window = await source.read_raw_columns_async(
+                0, start, Math.min(4096, rows - start), [0], () => false,
+            );
+            for (const [cell] of window.rows) values.push(cell!.raw);
+        }
+        return values;
+    }
+
+    it('reads more rows at a time while the text stays short', async () => {
+        const label = (row: number) => `label ${row % 7}`;
+        const source = await dictionary_source(label);
+        try {
+            const calls = spy_read_columns();
+            expect(await scan(source)).toEqual(Array.from({ length: TEXT_ROWS }, (_, row) => label(row)));
+            expect(calls[0].count).toBe(256);
+            // One read for each 4,096 rows asked for, and a few to get there.
+            expect(calls.length).toBeLessThan(16);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads fewer rows of long repeated text, from the first of it on', async () => {
+        const long = 'x'.repeat(5000);
+        const first_long = 5000;
+        const source = await dictionary_source((row) => row < first_long ? 'short' : long, 6000);
+        try {
+            const calls = spy_read_columns();
+            const values = await scan(source, 6000);
+            expect(values.indexOf(long)).toBe(first_long);
+            expect(values.slice(first_long).every((value) => value === long)).toBe(true);
+            // It begins within a stretch of rows that would be one read, were
+            // the text there as short as all of it before.
+            expect(calls.some((call) => call.start < 4096 && call.count > 2000)).toBe(true);
+            const met = calls.filter((call) => call.start + call.count > first_long);
+            expect(met.length).toBeGreaterThan(1);
+            for (const call of met) {
+                expect(call.count * long.length * 2).toBeLessThanOrEqual(PARQUET_ALONE_READ_BUDGET);
+            }
+        } finally {
+            source.close();
+        }
+    });
+
+    it('looks at a few rows before a larger read, and not again once they were read', async () => {
+        const source = await dictionary_source((row) => `label ${row % 7}`);
+        try {
+            const looks = spy_read_rows_at();
+            await scan(source);
+            expect(looks.length).toBeGreaterThan(0);
+            for (const { rows } of looks) {
+                expect(rows).toHaveLength(256);
+                expect(rows).toEqual([...rows].sort((a, b) => a - b));
+            }
+            looks.length = 0;
+            await scan(source);
+            expect(looks).toEqual([]);
+        } finally {
+            source.close();
+        }
+    });
+
+    it('reads a repeated binary value by the size of its copies', async () => {
+        const rows = 20_000;
+        const first_long = 9000;
+        const [short, long] = [new Uint8Array(4), new Uint8Array(100_000)];
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{
+                name: 'blob', type: 'binary',
+                values: Array.from({ length: rows }, (_, row) => row >= first_long && row < first_long + 300 ? long : short),
+            }],
+        }));
+        try {
+            const calls = spy_read_columns();
+            for (let start = 0; start < rows; start += 4096) {
+                await source.read_raw_columns_async(0, start, Math.min(4096, rows - start), [0], () => false);
+            }
+            expect(calls.some((call) => call.count > 256)).toBe(true);
+            for (const call of calls) {
+                if (call.start < first_long + 300 && call.start + call.count > first_long) {
+                    // Too long for more than a window of them.
+                    expect(call.count).toBeLessThanOrEqual(256);
+                }
+            }
+        } finally {
+            source.close();
+        }
+    });
+});
+
 describe('Parquet reads the reader runs out of memory for', () => {
     const stopped = new WeakSet<ParquetReader>();
     /** Readers that stop, as pqparser's do, on a read of more than `limit` rows or of row `bad`. */
@@ -391,6 +503,23 @@ describe('Parquet reads the reader runs out of memory for', () => {
             expect(source.read_rows(0, 400, 100).rows.map((row) => row[1]?.raw))
                 .toEqual(Array.from({ length: 100 }, (_, i) => `text ${400 + i}`));
             expect(reopen).not.toHaveBeenCalled();
+        } finally {
+            source.close();
+        }
+    });
+
+    it('goes back to windows of a text column once a larger read is too large', async () => {
+        const source = await ParquetDataSource.create(writeParquet({
+            variables: [{ name: 'label', type: 'string', values: Array.from({ length: 8192 }, (_, row) => `label ${row % 7}`) }],
+        }));
+        try {
+            stop_reads(2000);
+            const reopen = vi.spyOn(source as unknown as { reopen_reader(): unknown }, 'reopen_reader');
+            const scan = await source.read_raw_columns_async(0, 0, 8192, [0], () => false);
+            expect(scan.rows.map((row) => row[0]?.raw))
+                .toEqual(Array.from({ length: 8192 }, (_, row) => `label ${row % 7}`));
+            // On the one read of more than 2,000 rows, and none after it.
+            expect(reopen).toHaveBeenCalledTimes(1);
         } finally {
             source.close();
         }
