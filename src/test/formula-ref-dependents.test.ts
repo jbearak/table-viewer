@@ -129,9 +129,11 @@ describe('formulas that use a #REF! formula', () => {
     });
 
     it('counts a pending formula nested too deeply to calculate as one that might break', async () => {
-        // Summary!B1..B5000, saved with no cached values: each names the next,
-        // so evaluating B1 overflows the native stack.
-        const chain = Array.from({ length: 5_000 }, (_, index) => index === 4_999 ? '=1' : `=B${index + 2}+1`);
+        // Summary!B1..B10, saved with no cached values: each names the next
+        // inside thousands of parentheses, so evaluating B1 overflows the
+        // native stack.
+        const chain = Array.from({ length: 10 }, (_, index) =>
+            `=${'('.repeat(4_000)}${index === 9 ? '1' : `B${index + 2}`}${')'.repeat(4_000)}`);
         const source = await prices(['=Data!D6', '=1', '=2'], 4, chain);
         const review = review_formula_divergence(source, [
             // Summary!A2: uses the deep chain and the All total.

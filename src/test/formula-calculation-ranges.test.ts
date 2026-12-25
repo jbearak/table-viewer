@@ -1,0 +1,297 @@
+// Columns of running totals, averages so far and shares of a total: formulas
+// whose ranges overlap share what they read, and nothing else about their
+// results changes. Work is counted in cells read, never in time.
+import { describe, expect, it } from 'vitest';
+import type { ColumnWindow, DataSource, RenderedCell, WorkbookMeta } from '../data-source/interface';
+import {
+    calculate_workbook_formula_steps,
+    calculate_workbook_formulas,
+    calculate_workbook_formulas_bounded,
+    type FormulaCalculationAddress,
+    type FormulaCalculationRequest,
+    type FormulaCalculationResult,
+} from '../formula-calculation';
+import { FormulaRangeMemo } from '../formula-range-memo';
+
+type Cell = number | string | null;
+
+/** Cells in A1 order: a number, a formula or text, `#N/A`, or nothing. */
+function rendered(value: Cell | undefined): RenderedCell | null {
+    if (value === null || value === undefined) return null;
+    const shared = { raw: String(value), formatted: String(value), bold: false, italic: false };
+    if (typeof value === 'number') return { ...shared, rawType: 'number', numericRaw: value };
+    if (value === '#N/A') return { ...shared, rawType: 'error' };
+    if (!value.startsWith('=')) return { ...shared, rawType: 'string' };
+    return { ...shared, raw: '0', formatted: '0', rawType: 'number', formula: value, formulaResultPending: true };
+}
+
+function workbook(...sheets: readonly (readonly (readonly Cell[])[])[]): { source: DataSource; cells_read: () => number } {
+    let cells = 0;
+    const meta: WorkbookMeta = {
+        hasFormatting: false,
+        sheets: sheets.map((rows, index) => ({
+            name: index === 0 ? 'Data' : `Sheet${index + 1}`,
+            rowCount: rows.length,
+            sourceRowCount: rows.length,
+            columnCount: Math.max(...rows.map((row) => row.length)),
+            merges: [],
+            hasFormatting: false,
+        })),
+    };
+    return {
+        cells_read: () => cells,
+        source: {
+            meta: () => meta,
+            read_rows: () => { throw new Error('formula calculation used display rows'); },
+            read_columns: (sheet, start, count, columns): ColumnWindow => {
+                const rows = sheets[sheet].slice(start, start + count);
+                cells += rows.length * columns.length;
+                return { startRow: start, rows: rows.map((row) => columns.map((column) => rendered(row[column]))) };
+            },
+            populated_canonical_rows: (sheet) => sheets[sheet].flatMap((row, index) =>
+                row.some((value) => value !== null) ? [index] : []),
+            close: () => {},
+        },
+    };
+}
+
+const target = (row: number, column: number, sheetIndex = 0): FormulaCalculationAddress => ({ sheetIndex, row, column });
+
+const values = (results: readonly FormulaCalculationResult[]) => results.map((result) => result.value ?? result.error);
+
+function with_budget(source: DataSource, request: FormulaCalculationRequest, max_work: number) {
+    const steps = calculate_workbook_formula_steps(source, request, max_work);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return values(step.value);
+}
+
+/** Decimals whose sum depends on the order they are added in. */
+const amount = (row: number): number => [0.1, 1e15, -3.3, 7 / 3, -1e15, 0.7][row % 6] + row / 7;
+
+/** What Excel shows of a sum, average or quotient. */
+const shown = (value: number): string => String(Number(value.toPrecision(15)));
+
+const ROWS = 1_500;
+const last = ROWS + 1;
+
+describe('formulas whose ranges overlap', () => {
+    const totals = (from: number, to: number, of = amount): number => {
+        let total = 0;
+        for (let row = from; row <= to; row += 1) total += of(row);
+        return total;
+    };
+    // Row 1 is a header, amounts are in A2:A1501, twice as much in B.
+    it.each<[string, (row: number) => string, (row: number) => number]>([
+        ['running totals', (row) => `=SUM($A$2:A${row})`, (row) => totals(2, row)],
+        ['shares of a total', (row) => `=A${row}/SUM($A$2:$A$${last})`, (row) => amount(row) / totals(2, last)],
+        ['averages so far', (row) => `=AVERAGE(A$2:A${row})`, (row) => totals(2, row) / (row - 1)],
+        ['running shares', (row) => `=SUM($A$2:A${row})/SUM($A$2:$A$${last})`, (row) => totals(2, row) / totals(2, last)],
+        ['totals still to come', (row) => `=SUM(A${row}:A$${last})`, (row) => totals(row, last)],
+        ['running totals begun with a number', (row) => `=SUM(0.1,A$2:A${row})`, (row) => {
+            let total = 0.1;
+            for (let index = 2; index <= row; index += 1) total += amount(index);
+            return total;
+        }],
+        ['running totals of two columns', (row) => `=SUM($A$2:B${row})`, (row) => {
+            // Added row by row, not column by column.
+            let total = 0;
+            for (let index = 2; index <= row; index += 1) {
+                total += amount(index);
+                total += amount(index) * 2;
+            }
+            return total;
+        }],
+        ['running totals of another worksheet', (row) => `=SUM(Sheet2!$A$2:A${row})`, (row) => totals(2, row)],
+    ])('reads each cell once for a column of %s', (_name, formula, expected) => {
+        const rows: Cell[][] = [['Amount', 'Twice', 'Result']];
+        for (let row = 2; row <= last; row += 1) rows.push([amount(row), amount(row) * 2, formula(row)]);
+        const { source, cells_read } = workbook(rows, rows);
+        const targets = Array.from({ length: ROWS }, (_, index) => target(index + 1, 2));
+        const results = calculate_workbook_formulas(source, { edits: [], targets });
+        expect(values(results)).toEqual(targets.map(({ row }) => shown(expected(row + 1))));
+        // The amounts, the formulas, and a few short ranges read on their own.
+        // Reading every range afresh was over a million cells.
+        expect(cells_read()).toBeLessThan(ROWS * 6);
+    });
+
+    it('reads each cell once for ranges over formulas, and for ranges with blank rows between', () => {
+        // B: running totals of A. C: running totals of B, itself calculated.
+        // Rows 5,000 to 9,000 are blank, so ranges past them skip rows.
+        const rows: Cell[][] = Array.from({ length: 10_000 }, (_, index) => index >= 5_000 && index < 9_000
+            ? [null, null, null]
+            : [index % 9 - 3.5, `=SUM(A$1:A${index + 1})/1000`, `=SUM(B$1:B${index + 1})`]);
+        const { source, cells_read } = workbook(rows);
+        const targets = rows.flatMap((row, index) => row[0] === null ? [] : [target(index, 2)]);
+        const results = calculate_workbook_formulas(source, { edits: [], targets });
+        let b = 0;
+        let c = 0;
+        expect(values(results)).toEqual(targets.map(({ row }) => {
+            b += rows[row][0] as number;
+            c += b / 1000;
+            return shown(c);
+        }));
+        expect(cells_read()).toBeLessThan(6_000 * 6);
+    });
+
+    it('gives each formula the same result whatever was calculated before it', () => {
+        const rows: Cell[][] = Array.from({ length: 300 }, (_, index) => [
+            index % 7 === 3 ? 'text' : index % 11 === 5 ? null : amount(index),
+            index % 2 === 0 ? `=SUM(A$1:A${index + 1})` : `=AVERAGE(A${index + 1}:A$300)`,
+        ]);
+        const targets = rows.map((_, index) => target(index, 1));
+        const alone = targets.flatMap((one) => values(calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [one] })));
+        const together = (order: readonly FormulaCalculationAddress[]) => {
+            const results = calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: order });
+            return values([...results].sort((a, b) => a.row - b.row));
+        };
+        expect(together(targets)).toEqual(alone);
+        expect(together([...targets].reverse())).toEqual(alone);
+        expect(together([...targets].sort((a, b) => a.row * 97 % 300 - b.row * 97 % 300))).toEqual(alone);
+    });
+
+    it('uses edited cells, and stops every range at the first error it reaches', () => {
+        const rows: Cell[][] = Array.from({ length: 200 }, (_, index) => [index === 120 ? '#N/A' : 1, `=SUM(A$1:A${index + 1})`]);
+        const { source, cells_read } = workbook(rows);
+        const results = calculate_workbook_formulas(source, {
+            edits: [{ ...target(4, 0), value: '10', writesFormula: false }, { ...target(150, 0), value: '=1/0', writesFormula: true }],
+            targets: rows.map((_, index) => target(index, 1)),
+        });
+        expect(values(results)).toEqual(rows.map((_, index) => index >= 120 ? 'numeric error' : String(index + (index >= 4 ? 10 : 1))));
+        expect(cells_read()).toBeLessThan(200 * 6);
+    });
+
+    it('adds up to the error before deciding which failure a sum shows', () => {
+        // Overflowing before the error ends the formula early, which reads as
+        // a parse error; otherwise the sum shows the error it stopped at. The
+        // second sum takes both the part before the error and the error itself
+        // from the first.
+        const failures = (big: number) => {
+            const rows: Cell[][] = Array.from({ length: 80 }, (_, index) => [
+                index < 40 ? big : index === 60 ? '#N/A' : 1,
+                index < 2 ? '=SUM(A$1:A80)' : null,
+            ]);
+            return values(calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [target(0, 1), target(1, 1)] }));
+        };
+        expect(failures(1e308)).toEqual(['parse error', 'parse error']);
+        expect(failures(1)).toEqual(['numeric error', 'numeric error']);
+    });
+
+    it("doesn't take a cell still being followed for one in a cycle", () => {
+        // A40 fails by itself, but on the way there A41 sums a range holding
+        // A40 and finds a cycle. A later sum over A40 shows A40's own error.
+        const rows: Cell[][] = Array.from({ length: 80 }, (_, index) => [index, null]);
+        rows[39][0] = '=1/0+A41';
+        rows[40][0] = '=SUM(A1:A40)';
+        rows[0][1] = '=SUM(A1:A79)';
+        const results = calculate_workbook_formulas(workbook(rows).source, {
+            edits: [], targets: [target(39, 0), target(40, 0), target(0, 1)],
+        });
+        expect(values(results)).toEqual(['numeric error', 'cycle', 'numeric error']);
+    });
+
+    it('charges a shared cell like one read again, so a save stops at the same formula', () => {
+        const rows: Cell[][] = Array.from({ length: 1_000 }, (_, index) => [1, `=SUM(A$1:A${index + 1})`]);
+        const request = { edits: [], targets: rows.map((_, index) => target(index, 1)) };
+        let charged = 0;
+        const affordable = rows.findIndex((row, index) => {
+            charged += 1 + String(row[1]).length + index + 1;
+            return charged > 262_144;
+        });
+        const { source, cells_read } = workbook(rows);
+        expect(calculate_workbook_formulas_bounded(source, request)).toHaveLength(affordable);
+        expect(affordable).toBeLessThan(1_000);
+        expect(cells_read()).toBeLessThan(affordable * 6);
+    });
+
+    it('can be stopped every 8,192 cells while it adds up cells it already has', () => {
+        const rows: Cell[][] = Array.from({ length: 100_000 }, (_, index) => [1, index < 2 ? `=SUM(A${index + 1}:A100000)` : null]);
+        const steps = (count: number): number => {
+            const run = calculate_workbook_formula_steps(workbook(rows).source, {
+                edits: [], targets: [target(0, 1), target(1, 1)].slice(0, count),
+            });
+            let taken = 0;
+            while (!run.next().done) taken += 1;
+            return taken;
+        };
+        expect(steps(2) - steps(1)).toBeGreaterThanOrEqual(100_000 / 8_192);
+    });
+});
+
+describe('long chains of formulas', () => {
+    const chain = (length: number, last_formula = '=1'): Cell[][] =>
+        Array.from({ length }, (_, index) => [index === length - 1 ? last_formula : `=A${index + 2}+1`]);
+
+    it('calculates a chain from its far end, evaluating each formula once', () => {
+        const rows = chain(30_000);
+        const { source, cells_read } = workbook(rows);
+        const results = calculate_workbook_formulas(source, { edits: [], targets: rows.map((_, index) => target(index, 0)) });
+        expect(values(results)).toEqual(rows.map((_, index) => String(30_000 - index)));
+        // Most formulas are run a second time, once the one below has a result.
+        expect(cells_read()).toBeLessThan(30_000 * 3);
+    });
+
+    it('finds a long cycle at the same formula as a short one', () => {
+        // Each names the next and the last names the first. The middle one
+        // has an error of its own to its left, which it passes on instead.
+        const ring = (length: number): string[] => {
+            const rows = chain(length, '=A1');
+            rows[length / 2] = [`=1/0+A${length / 2 + 2}`];
+            return values(calculate_workbook_formulas(workbook(rows).source, {
+                edits: [], targets: rows.map((_, index) => target(index, 0)),
+            }));
+        };
+        for (const length of [20, 400, 5_000]) {
+            expect(ring(length)).toEqual(Array.from({ length }, (_, index) => index <= length / 2 ? 'numeric error' : 'cycle'));
+        }
+    });
+
+    it('charges a chain for each formula once, however deep it is', () => {
+        const rows = chain(400);
+        const { source } = workbook(rows);
+        const request = { edits: [], targets: [target(0, 0)] };
+        const charge = rows.reduce((sum, [formula]) => sum + 1 + String(formula).length, 0);
+        expect(with_budget(source, request, charge)).toEqual(['400']);
+        expect(with_budget(source, request, charge - 1)).toEqual([]);
+    });
+});
+
+describe('FormulaRangeMemo', () => {
+    const column = { sheetIndex: 0, firstColumn: 0, lastColumn: 0 };
+
+    it('holds at most two million cells, then starts over', () => {
+        const memo = new FormulaRangeMemo<string>();
+        for (let block = 0; block < 2_048; block += 1) memo.keep(0, block * 1_024, 0, block);
+        const sum = { total: 0, count: 0 };
+        expect(memo.add(column, 0, 1, sum)).toBe(1);
+        memo.keep(0, 2_048 * 1_024, 0, 7);
+        expect(memo.add(column, 0, 1, sum)).toBe(0);
+        expect(memo.add(column, 2_048 * 1_024, 2_048 * 1_024 + 1, sum)).toBe(2_048 * 1_024 + 1);
+        expect(sum).toEqual({ total: 7, count: 2 });
+    });
+
+    it('adds a row whole or not at all, and up to the cell that stops it', () => {
+        const memo = new FormulaRangeMemo<string>();
+        const wide = { sheetIndex: 0, firstColumn: 0, lastColumn: 2 };
+        [1, undefined, 2].forEach((value, index) => memo.keep(0, 0, index, value));
+        [10, 20].forEach((value, index) => memo.keep(0, 1, index, value));
+        [100, 'stopped'].forEach((value, index) => memo.keep(0, 2, index, value));
+        const sum = { total: 0, count: 0 };
+        expect(memo.add(wide, 0, 3, sum)).toBe(1);
+        expect(sum).toEqual({ total: 3, count: 2 });
+        expect(memo.next_kept_row(wide, 1, 3)).toBe(2);
+        expect(memo.add(wide, 2, 3, sum)).toBe('stopped');
+        expect(sum).toEqual({ total: 103, count: 3 });
+    });
+
+    it('keeps a running total and a grand total with the same start apart', () => {
+        const memo = new FormulaRangeMemo<string>();
+        const finished = (lastRow: number) => ({ lastRow, lastRead: 0, total: lastRow, count: lastRow });
+        memo.finish('A1', undefined, finished(100));
+        memo.finish('A1', memo.longest_finished('A1', 5), finished(5));
+        for (let row = 6; row < 50; row += 1) memo.finish('A1', memo.longest_finished('A1', row), finished(row));
+        expect(memo.longest_finished('A1', 50)?.lastRow).toBe(49);
+        expect(memo.longest_finished('A1', 100)?.lastRow).toBe(100);
+        expect(memo.longest_finished('A1', 4)).toBeUndefined();
+    });
+});
