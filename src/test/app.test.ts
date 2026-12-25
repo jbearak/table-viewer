@@ -18530,6 +18530,44 @@ describe('stale-view banner', () => {
         expect_no_call_to_action();
     });
 
+    it('reads the unsaved edits once per change, not once per render', async () => {
+        await session_sorted_on_column_0();
+        // Walking the edit map lists its keys, so each walk is counted there.
+        let walks = 0;
+        const counted = (edits: Record<string, CsvDirtyEntry>) => new Proxy(edits, {
+            ownKeys(target) {
+                walks += 1;
+                return Reflect.ownKeys(target);
+            },
+        });
+        const edits = counted({
+            '0:0': { value: 'moved', base: 'x', movedFrom: { row: 1, col: 1, order: 1 } },
+            '1:1': { value: '', base: 'moved', observedBase: { value: 'changed' } },
+        });
+        await report_grid_editing(true, true, ['1:1'], edits);
+        expect(banner()?.textContent).toContain(BANNER_TEXT);
+        expect(walks).toBe(1);
+
+        // Opening an editor reports the same map again; nothing in it changed.
+        await report_grid_editing(true, true, ['1:1'], edits);
+        await report_grid_editing(true, true, ['1:1'], edits);
+        expect(walks).toBe(1);
+
+        // The review is the one reader of the related-cell counts.
+        await click_button('Review changes');
+        expect(get_button('Discard all pending edits in 2 related cells')).toBeDefined();
+        await report_grid_editing(true, true, ['1:1'], edits);
+        expect(walks).toBe(2);
+
+        // A new map is read again, by the open review too.
+        await report_grid_editing(true, true, ['1:1'], counted({
+            '1:1': { value: 'alone', base: 'moved', observedBase: { value: 'changed' } },
+        }));
+        expect(get_button('Discard my pending edit')).toBeDefined();
+        expect(banner()).toBeNull();
+        expect(walks).toBe(4);
+    });
+
     it('pluralizes the hidden-cell sentence as one phrase', async () => {
         await session_sorted_on_column_0();
         await report_grid_editing(true, true, [], dirty('0:1', '1:1'));

@@ -8623,6 +8623,31 @@ describe('GridShell source-row edit identity', () => {
         expect(grid_mock.unpin_rows).toHaveBeenCalledWith(token);
     });
 
+    it('reports the same edit map when only an open editor changed', async () => {
+        const statuses: { has_live_uncommitted: boolean; edits: Record<string, unknown> }[] = [];
+        const edit_session = create_edit_session_store({ session_id: 'session-1' });
+        edit_session.commit('session-1', '1:0', { value: 'held', base: 'source-a' });
+        await render_grid(props({
+            editing_session_held: true,
+            csv_editable: true,
+            edit_session_id: 'session-1',
+            edit_session,
+            on_editing_change: (status) => { statuses.push(status as never); },
+        }));
+        const before = statuses.at(-1)!;
+        expect(before.edits).toEqual({ '1:0': { value: 'held', base: 'source-a' } });
+
+        const close_overlay = await open_tracking_overlay([0, 0], 'typed');
+        expect(statuses.at(-1)!.has_live_uncommitted).toBe(true);
+        expect(statuses.at(-1)!.edits).toBe(before.edits);
+        await close_overlay();
+
+        await act(async () => {
+            edit_session.commit('session-1', '1:0', { value: 'again', base: 'source-a' });
+        });
+        expect(statuses.at(-1)!.edits).toEqual({ '1:0': { value: 'again', base: 'source-a' } });
+    });
+
     it('folds an evicted overlay into the save under the key it opened with', async () => {
         // The same drop on the read_live_edit path, which is what collect_save_payload
         // consumes: an overlay the user never closed before hitting Save.

@@ -2619,10 +2619,8 @@ export function dirty_move_component_sizes(
 ): ReadonlyMap<string, number> {
     const index = dirty_move_index(entries);
     const sizes = new Map<string, number>();
-    const remaining = new Set(index.allKeys);
-    while (remaining.size > 0) {
-        const first = remaining.values().next().value as string | undefined;
-        if (first === undefined) break;
+    for (const first of index.allKeys) {
+        if (sizes.has(first)) continue;
         const component = new Set<string>([first]);
         const pending_keys = [first];
         const visited_orders = new Set<number>();
@@ -2640,7 +2638,6 @@ export function dirty_move_component_sizes(
             }
         }
         const dirty_component = [...component].filter((key) => index.allKeys.has(key));
-        for (const key of component) remaining.delete(key);
         for (const key of dirty_component) {
             sizes.set(key, dirty_component.length);
         }
