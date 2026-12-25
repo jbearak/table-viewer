@@ -1,6 +1,6 @@
 # homebrew-table-viewer
 
-Homebrew tap for the standalone [Frames](https://github.com/jbearak/table-viewer)
+Homebrew tap for the standalone [Table Viewer](https://github.com/jbearak/table-viewer)
 macOS app for viewing and diffing Excel, Parquet, Stata, CSV, and TSV tables, with editing for XLSX, CSV, and TSV.
 
 ## Install
@@ -10,14 +10,14 @@ brew install --cask jbearak/table-viewer/table-viewer
 ```
 
 The fully qualified command taps this repository automatically and installs the
-prebuilt Apple Silicon app in `/Applications`. Frames supports macOS 12
+prebuilt Apple Silicon app in `/Applications`. Table Viewer supports macOS 12
 (Monterey) and newer.
 
-If macOS blocks the first launch, right-click **Frames** in Finder and
+If macOS blocks the first launch, right-click **Table Viewer** in Finder and
 choose **Open**, or run:
 
 ```sh
-xattr -dr com.apple.quarantine "/Applications/Frames.app"
+xattr -dr com.apple.quarantine "/Applications/Table Viewer.app"
 ```
 
 ## Upgrade and uninstall
@@ -33,7 +33,7 @@ the app together with its saved settings and view state.
 
 ## Updates
 
-Each Frames release recomputes the dmg checksum from the artifact it just
+Each Table Viewer release recomputes the dmg checksum from the artifact it just
 published and opens a cask bump PR here. The PR is audited and installed on an
 Apple Silicon runner before it merges.
 

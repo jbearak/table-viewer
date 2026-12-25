@@ -1,4 +1,4 @@
-// The table formats Frames opens, and the facts about each that callers
+// The table formats Table Viewer opens, and the facts about each that callers
 // would otherwise re-derive from a path's extension. Dependency-free on
 // purpose: the desktop main process and renderer import it as well as the
 // extension host, so parsers stay behind the `id` switch in each caller, where
@@ -16,7 +16,7 @@ export interface TableFormat {
     /** One table per file, compared as a single unnamed sheet; a workbook
      *  carries named worksheets instead. */
     readonly singleTable: boolean;
-    /** Whether Frames can write changes back to this format. `.xls` is
+    /** Whether Table Viewer can write changes back to this format. `.xls` is
      *  read-only because the writer is an OOXML package splice, and the binary
      *  BIFF container shares nothing with it. */
     readonly editable: boolean;

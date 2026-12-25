@@ -51,7 +51,7 @@ const commit_all = (cwd: string): void => {
     git(
         cwd,
         '-c', 'user.email=table-viewer-test@example.invalid',
-        '-c', 'user.name=Frames Test',
+        '-c', 'user.name=Table Viewer Test',
         'commit', '-qm', 'fixture',
     );
 };

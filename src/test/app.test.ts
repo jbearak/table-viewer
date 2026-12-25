@@ -7731,7 +7731,7 @@ describe('editing session save and release', () => {
         // The design's two lines and three actions, not the pending-row notice.
         expect([...notice!.querySelectorAll('p')].map((line) => line.textContent)).toEqual([
             'Sheet1 changed on disk after you inserted, deleted, or moved rows or columns.',
-            "Frames can't tell where those changes belong in the new version.",
+            "Table Viewer can't tell where those changes belong in the new version.",
         ]);
         expect([...notice!.querySelectorAll('button')].map((button) => button.textContent)).toEqual([
             'Keep new rows at the end',
@@ -13671,7 +13671,7 @@ describe('editing session save and release', () => {
         const review_text = container!
             .querySelector('.external-change-review')?.textContent ?? '';
         expect(review_text).toContain(
-            'Frames can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.',
+            'Table Viewer can\'t confirm this cell\'s stored type after another change to the file. Check it, then Save again.',
         );
         expect(review_text).not.toContain('Type changed in the file');
     });
@@ -20057,7 +20057,7 @@ describe('undo and redo, from the keyboard and the desktop menu', () => {
             .map((message) => message.message);
         await vi.waitUntil(() => warnings().length > 0);
         expect(warnings()).toEqual([
-            "Can't undo appended rows saved by an older version of Frames: "
+            "Can't undo appended rows saved by an older version of Table Viewer: "
                 + "what it recorded can't show that they are safe to remove."
                 + ' The rows were kept, and history moved past this step.',
         ]);

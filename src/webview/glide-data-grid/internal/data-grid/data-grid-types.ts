@@ -326,7 +326,7 @@ export interface BaseGridCell {
     readonly copyNumber?: string;
     /**
      * Workbook-aware clipboard identity. Generic clipboard text still comes
-     * from `copyData`; this payload is emitted only as validated Frames
+     * from `copyData`; this payload is emitted only as validated Table Viewer
      * HTML metadata so an internal paste can preserve formula semantics.
      */
     readonly clipboardData?: {

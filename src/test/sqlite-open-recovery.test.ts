@@ -1312,7 +1312,7 @@ describe('raw preflight and writable rollback-journal recovery', () => {
         // `canPreserve: false` (see `can_preserve` in state-recovery-dialog.ts),
         // so no set-aside is offered at all; the dialog instead names the
         // obstruction and points at the diagnostics folder. The one action that
-        // would clear it — removing something Frames did not create — is
+        // would clear it — removing something Table Viewer did not create — is
         // the one it must not take.
         //
         // Pinned here so the three paths cannot drift into disagreeing about

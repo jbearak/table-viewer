@@ -40,7 +40,7 @@ export interface RenderedCell extends
     formatted: string;        // display text (== raw for CSV)
     /** Effective A1 formula, including the leading `=` used by the editor. */
     formula?: string;
-    /** The formula has no cached result that Frames can display. */
+    /** The formula has no cached result that Table Viewer can display. */
     formulaResultPending?: true;
     /** Underlying finite numeric scalar when display-safe `raw` is text. */
     numericRaw?: number;
