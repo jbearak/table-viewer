@@ -44,11 +44,32 @@ interface StoredColumn {
 export interface ColumnarStoreParts {
     readonly rows: number;
     readonly cols: number;
-    readonly pool: string[];
+    /** Each string's index in the workbook's own list (`SharedStrings`). */
+    readonly pool: Int32Array;
     readonly columns: readonly StoredColumn[];
     readonly flags: Uint8Array;
     readonly types: Uint8Array;
     readonly extras: ReadonlyMap<number, CellExtras>;
+}
+
+/** Looking a string up costs more memory than most strings: past this many, new ones are listed each time. */
+const MAX_LOOKED_UP_STRINGS = 100_000;
+
+/**
+ * The strings of a workbook's sheets, listed once. The sheets share them, but
+ * a string copied to another thread is a new one every time it is named.
+ */
+export class SharedStrings {
+    readonly list: string[] = [];
+    private readonly index = new Map<string, number>();
+
+    add(text: string): number {
+        const known = this.index.get(text);
+        if (known !== undefined) return known;
+        const index = this.list.push(text) - 1;
+        if (index < MAX_LOOKED_UP_STRINGS) this.index.set(text, index);
+        return index;
+    }
 }
 
 export class ColumnarStore {
@@ -64,13 +85,17 @@ export class ColumnarStore {
         private readonly extras: ReadonlyMap<number, CellExtras>,
     ) {}
 
-    static from_parts({ rows, cols, pool, columns, flags, types, extras }: ColumnarStoreParts): ColumnarStore {
-        return new ColumnarStore(rows, cols, pool, columns, flags, types, extras);
+    static from_parts(
+        { rows, cols, pool, columns, flags, types, extras }: ColumnarStoreParts,
+        strings: readonly string[],
+    ): ColumnarStore {
+        return new ColumnarStore(rows, cols, Array.from(pool, (index) => strings[index]), columns, flags, types, extras);
     }
 
     /** The store's own arrays, not copies: once they are moved to another thread, this store is empty. */
-    parts(): ColumnarStoreParts {
-        const { rows, cols, pool, columns, flags, types, extras } = this;
+    parts(strings: SharedStrings): ColumnarStoreParts {
+        const { rows, cols, columns, flags, types, extras } = this;
+        const pool = Int32Array.from(this.pool, (text) => strings.add(text));
         return { rows, cols, pool, columns, flags, types, extras };
     }
 

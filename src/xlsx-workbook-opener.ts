@@ -82,7 +82,8 @@ export function create_worker_xlsx_workbook_opener(
             let end_turn!: () => void;
             last_turn = new Promise((resolve) => { end_turn = resolve; });
             try {
-                await turn;
+                // One cancelled while it waits is let go, bytes and all.
+                await Promise.race([turn, aborted(signal)]);
                 signal?.throwIfAborted();
                 const reply = await run_in_worker(options.worker_path, job, options.resource_limits ?? {
                     // What fits on this thread must fit there.
@@ -107,10 +108,19 @@ export function create_worker_xlsx_workbook_opener(
                     ...(reply.structure === undefined ? {} : { structure: reply.structure }),
                 };
             } finally {
-                end_turn();
+                // Not before the turn it may still have been waiting for.
+                void turn.then(end_turn);
             }
         },
     };
+}
+
+/** Settles only when `signal` aborts. */
+function aborted(signal: AbortSignal | undefined): Promise<void> {
+    return new Promise((resolve) => {
+        if (signal?.aborted) resolve();
+        else signal?.addEventListener('abort', () => resolve(), { once: true });
+    });
 }
 
 /** What every part inflates to, as the package declares it; 0 for bytes that are no package. */

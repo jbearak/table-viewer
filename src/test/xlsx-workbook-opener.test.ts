@@ -206,6 +206,23 @@ describe('the XLSX workbook opener', () => {
         expect(silent.fallbacks).toEqual([]);
     });
 
+    it('lets go at once of one cancelled while it waits, and keeps the others waiting', async () => {
+        const { port } = opener({ worker_path: scripted('waited-for.js', 'setInterval(() => {}, 1000)') });
+        const cancel = [0, 1, 2].map(() => new AbortController());
+        const opens = cancel.map(({ signal }) => port.open({ raw: workbook(), structure: false }, { signal }).catch(() => 'stopped'));
+        await vi.waitFor(() => expect(threads).toMatchObject({ started: 1, live: 1 }));
+        cancel[1]!.abort();
+        // The first is still parsing, and still the only one.
+        expect(await opens[1]).toBe('stopped');
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(threads).toMatchObject({ started: 1, live: 1 });
+        cancel[0]!.abort();
+        await vi.waitFor(() => expect(threads).toMatchObject({ started: 2, live: 1 }));
+        cancel[2]!.abort();
+        expect(await Promise.all(opens)).toEqual(['stopped', 'stopped', 'stopped']);
+        expect(threads.most).toBe(1);
+    });
+
     it('parses one workbook at a time', async () => {
         const { port } = opener();
         const opened = await Promise.all(['a', 'b', 'c'].map((text) => port.open({ raw: workbook(text), structure: false })));

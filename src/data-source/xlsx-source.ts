@@ -27,6 +27,7 @@ import {
     read_xlsx_append_style_tables,
     type AppendStyleTables,
 } from '../xlsx-package';
+import { SharedStrings } from './columnar-store';
 import { sheet_store_from_parts, type SheetStore } from './sparse-row-store';
 import { weighed_sheet_store } from './weighed-store';
 
@@ -51,6 +52,8 @@ interface SheetEntry {
 /** A read workbook as plain data, for another thread to rebuild its source from. */
 export interface XlsxSourceParts {
     readonly sheets: readonly (Omit<SheetEntry, 'store'> & { readonly store: ReturnType<SheetStore['parts']> })[];
+    /** What the sheets' pools index. */
+    readonly strings: readonly string[];
     readonly hasFormatting: boolean;
     readonly warnings: string[];
     readonly styleTables: AppendStyleTables;
@@ -59,9 +62,9 @@ export interface XlsxSourceParts {
 /** The buffers of `parts` that can move to another thread instead of being copied. */
 export function xlsx_source_buffers(parts: XlsxSourceParts): ArrayBuffer[] {
     const arrays = parts.sheets.flatMap(({ store }) => {
-        const { columns, flags, types } = 'inner' in store ? store.inner : store;
+        const { pool, columns, flags, types } = 'inner' in store ? store.inner : store;
         return [
-            flags, types, ...('inner' in store ? [store.populatedRows] : []),
+            pool, flags, types, ...('inner' in store ? [store.populatedRows] : []),
             ...columns.flatMap((column) => Object.values(column) as (Int32Array | Float64Array | undefined)[]),
         ];
     });
@@ -157,17 +160,19 @@ export class XlsxDataSource implements DataSource {
     }
 
     /** The source `parts` was taken from, on the thread the parts were sent to. */
-    static from_parts({ sheets, hasFormatting, warnings, styleTables }: XlsxSourceParts): XlsxDataSource {
+    static from_parts({ sheets, strings, hasFormatting, warnings, styleTables }: XlsxSourceParts): XlsxDataSource {
         return new XlsxDataSource(
-            sheets.map((sheet) => ({ ...sheet, store: sheet_store_from_parts(sheet.store, sheet.merges) })),
+            sheets.map((sheet) => ({ ...sheet, store: sheet_store_from_parts(sheet.store, sheet.merges, strings) })),
             hasFormatting, warnings, styleTables,
         );
     }
 
     /** This source's own arrays, not copies: once they are moved, it can no longer be read. */
     parts(): XlsxSourceParts {
+        const strings = new SharedStrings();
         return {
-            sheets: this.sheets.map((sheet) => ({ ...sheet, store: sheet.store.parts() })),
+            sheets: this.sheets.map((sheet) => ({ ...sheet, store: sheet.store.parts(strings) })),
+            strings: strings.list,
             hasFormatting: this._meta.hasFormatting,
             warnings: this.warnings,
             styleTables: this.style_tables,

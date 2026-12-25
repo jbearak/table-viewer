@@ -3,7 +3,7 @@
 // read. Shared by the .xlsx and .xls sources, so a tiny file declaring a huge
 // DIMENSION costs memory for its cells, not for its declared rectangle.
 
-import { ColumnarStore, type ColumnarStoreParts } from './columnar-store';
+import { ColumnarStore, type ColumnarStoreParts, type SharedStrings } from './columnar-store';
 import type { RenderedCell } from './interface';
 import type { MergeRange } from '../types';
 import { MergeIndex } from '../webview/merge-index';
@@ -13,7 +13,7 @@ import type { SparseCellSink } from './cell-fill';
 export type SheetStore = Pick<ColumnarStore, 'rowCount' | 'read_window' | 'read_rows_indexed' | 'read_columns'> & {
     /** The rows that hold cells, ascending; absent for a dense store. */
     readonly populatedRows?: Int32Array;
-    parts(): ColumnarStoreParts | SparseRowStoreParts;
+    parts(strings: SharedStrings): ColumnarStoreParts | SparseRowStoreParts;
 };
 
 /** A sparse store as plain data; its merges are the sheet's, which travel with the sheet. */
@@ -27,11 +27,13 @@ export interface SparseRowStoreParts {
 export function sheet_store_from_parts(
     parts: ColumnarStoreParts | SparseRowStoreParts,
     merges: readonly MergeRange[],
+    strings: readonly string[],
 ): SheetStore {
-    if (!('inner' in parts)) return ColumnarStore.from_parts(parts);
+    if (!('inner' in parts)) return ColumnarStore.from_parts(parts, strings);
     const { rows, cols, populatedRows, inner } = parts;
     return new SparseRowStore(
-        rows, cols, row_slots(rows, populatedRows), ColumnarStore.from_parts(inner), new MergeIndex(merges), populatedRows,
+        rows, cols, row_slots(rows, populatedRows), ColumnarStore.from_parts(inner, strings), new MergeIndex(merges),
+        populatedRows,
     );
 }
 
@@ -63,8 +65,8 @@ class SparseRowStore implements SheetStore {
 
     get rowCount(): number { return this.rows; }
 
-    parts(): SparseRowStoreParts {
-        return { rows: this.rows, cols: this.cols, populatedRows: this.populatedRows, inner: this.inner.parts() };
+    parts(strings: SharedStrings): SparseRowStoreParts {
+        return { rows: this.rows, cols: this.cols, populatedRows: this.populatedRows, inner: this.inner.parts(strings) };
     }
 
     read_window(start_row: number, count: number): (RenderedCell | null)[][] {
