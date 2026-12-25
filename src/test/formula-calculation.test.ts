@@ -152,8 +152,8 @@ describe('calculate_workbook_formulas', () => {
     });
 
     it('leaves formulas too deep for the stack uncalculated and calculates the rest', async () => {
-        // Evaluating a parenthesis takes native stack, and A1 needs ten cells'
-        // worth of them at once. That used to fail the whole save; now only A1
+        // Evaluating a parenthesis takes native stack, and thousands in one
+        // formula overflow it. That used to fail the whole save; now only A1
         // goes without a result (Save leaves its cache for Excel), and B1
         // after it still calculates.
         const nested = (inner: string) => `=${'('.repeat(4_000)}${inner}${')'.repeat(4_000)}`;

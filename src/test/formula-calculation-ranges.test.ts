@@ -57,6 +57,9 @@ function workbook(...sheets: readonly (readonly (readonly Cell[])[])[]): { sourc
 
 const target = (row: number, column: number, sheetIndex = 0): FormulaCalculationAddress => ({ sheetIndex, row, column });
 
+const column_name = (column: number): string =>
+    (column >= 26 ? String.fromCharCode(64 + Math.floor(column / 26)) : '') + String.fromCharCode(65 + column % 26);
+
 const values = (results: readonly FormulaCalculationResult[]) => results.map((result) => result.value ?? result.error);
 
 function with_budget(source: DataSource, request: FormulaCalculationRequest, max_work: number) {
@@ -227,7 +230,7 @@ describe('long chains of formulas', () => {
         const { source, cells_read } = workbook(rows);
         const results = calculate_workbook_formulas(source, { edits: [], targets: rows.map((_, index) => target(index, 0)) });
         expect(values(results)).toEqual(rows.map((_, index) => String(30_000 - index)));
-        // Most formulas are run a second time, once the one below has a result.
+        // The outer formulas are dropped to save memory, and run a second time.
         expect(cells_read()).toBeLessThan(30_000 * 3);
     });
 
@@ -247,12 +250,60 @@ describe('long chains of formulas', () => {
     });
 
     it('charges a chain for each formula once, however deep it is', () => {
-        const rows = chain(400);
-        const { source } = workbook(rows);
-        const request = { edits: [], targets: [target(0, 0)] };
-        const charge = rows.reduce((sum, [formula]) => sum + 1 + String(formula).length, 0);
-        expect(with_budget(source, request, charge)).toEqual(['400']);
-        expect(with_budget(source, request, charge - 1)).toEqual([]);
+        // The outer formulas of the longer one are run a second time.
+        for (const length of [400, 20_000]) {
+            const rows = chain(length);
+            const { source } = workbook(rows);
+            const request = { edits: [], targets: [target(0, 0)] };
+            const charge = rows.reduce((sum, [formula]) => sum + 1 + String(formula).length, 0);
+            expect(with_budget(source, request, charge)).toEqual([String(length)]);
+            expect(with_budget(source, request, charge - 1)).toEqual([]);
+        }
+    });
+
+    /** Rows whose cells each add one to the cell on their left, and a first worksheet that totals the last column. */
+    const wide_model = (row_count: number, width: number) => {
+        const rows = Array.from({ length: row_count }, (_, row): Cell[] => Array.from({ length: width }, (_, column) =>
+            column === 0 ? row : `=${column_name(column - 1)}${row + 1}+1`));
+        const targets = rows.flatMap((_, row) => Array.from({ length: width - 1 }, (_, column) => target(row, column + 1, 1)));
+        const total = `=SUM(Sheet2!${column_name(width - 1)}1:${column_name(width - 1)}${row_count})`;
+        return {
+            ...workbook([[total]], rows),
+            request: { edits: [], targets: [target(0, 0), ...targets] },
+            expected: [
+                String(row_count * (row_count - 1) / 2 + row_count * (width - 1)),
+                ...targets.map(({ row, column }) => String(row + column)),
+            ],
+        };
+    };
+
+    it('finishes a total of wide rows within the budget of a save', () => {
+        const { source, request, expected } = wide_model(400, 72);
+        expect(expected).toHaveLength(28_401);
+        expect(values(calculate_workbook_formulas_bounded(source, request))).toEqual(expected);
+    });
+
+    it('evaluates each formula of a wide model once, however many rows it has', () => {
+        // Each row nests deeper than one stack holds, inside the total's range.
+        const { source, request, expected, cells_read } = wide_model(1_000, 140);
+        expect(values(calculate_workbook_formulas(source, request))).toEqual(expected);
+        expect(cells_read()).toBeLessThan(1_000 * 140 * 1.5);
+    });
+
+    it('calculates the rest of a save after a chain too long for its budget', () => {
+        const rows = chain(40_000).map((row, index): Cell[] => [...row, index < 200 ? '=2*3' : null]);
+        const rest = [...Array.from({ length: 60 }, (_, index) => target(index, 1)), target(39_990, 0)];
+        const results = calculate_workbook_formulas_bounded(workbook(rows).source, { edits: [], targets: [target(0, 0), ...rest] });
+        expect(values(results)).toEqual([...rest.slice(1).map(() => '6'), '10']);
+        const over = chain(28_000);
+        const charge = over.reduce((sum, [formula]) => sum + 1 + String(formula).length, 0);
+        expect(with_budget(workbook(over).source, { edits: [], targets: [target(0, 0), target(27_990, 0)] }, charge - 30)).toEqual(['10']);
+    });
+
+    it('calculates a chain through parentheses, which take stack too', () => {
+        const rows = chain(3_000).map(([formula]) => [`=${'('.repeat(20)}${String(formula).slice(1)}${')'.repeat(20)}`]);
+        const results = calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [target(0, 0)] });
+        expect(values(results)).toEqual(['3000']);
     });
 });
 
