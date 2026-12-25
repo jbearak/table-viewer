@@ -1,0 +1,217 @@
+import * as fs from 'node:fs';
+import { ParquetPageMap, type ByteRange, type RowRange } from './parquet-page-map';
+
+/** One read of the file asks for at most this, so what one brings in and does not use is bounded. */
+export const PARQUET_READ_BYTES = 8 * 1024 * 1024;
+/** Bytes of the file each source keeps, first read first dropped: a few screens' pages. */
+export const PARQUET_HELD_BYTES = 16 * 1024 * 1024;
+/** Reads kept at most, so finding one stays cheap when pages are tiny. */
+const MAX_HELD_READS = 256;
+/**
+ * Bytes nobody asked for that one read may bring in to save another trip to
+ * the drive, as a share of those asked for.
+ */
+const MAX_WASTE = 1 / 8;
+/** How far one read goes past what was asked for in a file that does not say where its pages are. */
+const MAX_AHEAD_BYTES = 256 * 1024;
+/** Read first when a file opens: most footers and page indexes fit, as Arrow's readers assume. */
+const TAIL_BYTES = 64 * 1024;
+
+/** Columns (as the reader counts them) and rows about to be read. */
+export interface ExpectedRead {
+    readonly columns: readonly number[];
+    readonly rows: readonly RowRange[];
+}
+
+/** Bytes of the file one read returned, kept from `at` of the buffer. */
+interface HeldRead extends ByteRange {
+    readonly at: number;
+}
+
+/**
+ * The reads of one Parquet file. The reader asks for a page or a header at a
+ * time, tens of them for one screen, which on a network drive is a round trip
+ * each while the app waits. Here a read brings in the needed pages that lie
+ * next to it as well, and the last ones are kept for the screens that follow.
+ *
+ * Says nothing about the file changing: the source checks that before it
+ * gives out anything decoded from these bytes, kept ones included.
+ */
+export class ParquetFileReads {
+    /**
+     * What the reads kept are in, written round and round: a new buffer for
+     * each read would cost more than the read of a file on a local disk.
+     */
+    private buffer?: Buffer;
+    private buffer_at = 0;
+    /** First read first. */
+    private held: HeldRead[] = [];
+    private map?: ParquetPageMap;
+    /** Reads planned for what is expected and not made yet, in file order and apart. */
+    private planned: ByteRange[] = [];
+    /** Bytes the reader asked for, less those read from the file, since the last `expect`. */
+    private spare = 0;
+
+    constructor(private readonly fd: number, readonly size: number) {
+        this.planned = [{ start: Math.max(0, size - TAIL_BYTES), end: size }];
+    }
+
+    /** The file's last 8 bytes, or all of a shorter file. */
+    tail(): Uint8Array {
+        const tail = new Uint8Array(Math.min(8, this.size));
+        this.read(tail, this.size - tail.length);
+        return tail;
+    }
+
+    /** Find out where the file's pages are, right after a reader read `footer_bytes` of footer. */
+    map_pages(footer_bytes: number): void {
+        const read = ({ start, end }: ByteRange): Uint8Array | undefined => {
+            // Larger ones are not kept, so would be read from the file twice.
+            if (start < 0 || end > this.size || end - start > PARQUET_READ_BYTES) return undefined;
+            const bytes = new Uint8Array(end - start);
+            this.read(bytes, start);
+            return bytes;
+        };
+        const end = this.size - 8;
+        const footer = read({ start: end - footer_bytes, end });
+        this.map = footer && ParquetPageMap.read(footer, read);
+    }
+
+    /** Drop the bytes kept. */
+    close(): void {
+        this.held = [];
+        this.buffer = undefined;
+        this.planned = [];
+        this.map = undefined;
+    }
+
+    /** Bytes of the file a read of `rows` of `column` needs, as far as its page index says. */
+    needed_bytes(column: number, rows: readonly RowRange[]): number {
+        const ranges = this.map?.ranges(column, rows) ?? [];
+        return ranges.reduce((bytes, { start, end }) => bytes + end - start, 0);
+    }
+
+    /** Plan the file reads for what the reader is about to be asked for, instead of what was expected before. */
+    expect(reads: readonly ExpectedRead[]): void {
+        this.planned = [];
+        this.spare = 0;
+        if (this.map === undefined) return;
+        const needed: ByteRange[] = [];
+        for (const { columns, rows } of reads) {
+            for (const column of columns) {
+                for (const range of this.map.ranges(column, rows)) {
+                    // A larger page is read for the reader alone (see `read`).
+                    if (range.end - range.start > PARQUET_READ_BYTES || range.end > this.size) continue;
+                    if (!this.holds(range)) needed.push(range);
+                }
+            }
+        }
+        needed.sort((a, b) => a.start - b.start);
+        this.planned = joined(needed);
+    }
+
+    /** Fill `into` from `offset` of the file: what the reader calls for every byte it uses. */
+    readonly read = (into: Uint8Array, offset: number): void => {
+        if (offset < 0 || offset + into.length > this.size) throw new RangeError('unexpected end of file');
+        if (into.length > PARQUET_READ_BYTES) {
+            this.read_file(into, offset);
+            return;
+        }
+        this.spare += into.length;
+        const end = offset + into.length;
+        for (let at = offset; at < end;) {
+            const read = this.held_at(at) ?? this.fetch(at, end);
+            const to = Math.min(end, read.end);
+            const from = read.at + at - read.start;
+            into.set(this.buffer!.subarray(from, from + to - at), at - offset);
+            at = to;
+        }
+    };
+
+    /** Read and keep the bytes from `at` on: the read planned there, else those up to `end` or a little more. */
+    private fetch(at: number, end: number): HeldRead {
+        const i = this.planned.findIndex((read) => read.start <= at && at < read.end);
+        const read = i === -1 ? { start: at, end: end + this.ahead(end - at) } : this.planned.splice(i, 1)[0];
+        try {
+            return this.keep(read.start, Math.min(this.size, read.end));
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EIO' || (read.start === at && read.end <= end)) throw error;
+            // The drive may only be unable to read bytes nobody asked for.
+            this.planned = [];
+            return this.keep(at, end);
+        }
+    }
+
+    /**
+     * How far to read past `length` bytes asked for. Without a page index the
+     * reader walks from page to page, asking for 64 KiB at each header, so it
+     * asks for most bytes twice. Reading on by as many as that has spared
+     * saves trips, and never reads more than was asked for.
+     */
+    private ahead(length: number): number {
+        if (this.map !== undefined) return 0;
+        return Math.max(0, Math.min(MAX_AHEAD_BYTES, PARQUET_READ_BYTES - length, this.spare - length));
+    }
+
+    /** Read bytes [start, end), at most `PARQUET_READ_BYTES`, over the ones kept longest. */
+    private keep(start: number, end: number): HeldRead {
+        const length = end - start;
+        // Twice a small file, so what does not fit at the end drops nothing.
+        this.buffer ??= Buffer.allocUnsafeSlow(Math.min(PARQUET_HELD_BYTES, 2 * this.size));
+        const at = this.buffer_at + length <= this.buffer.length ? this.buffer_at : 0;
+        this.held = this.held.filter((read) => read.at >= at + length || read.at + read.end - read.start <= at);
+        if (this.held.length === MAX_HELD_READS) this.held.shift();
+        this.read_file(this.buffer.subarray(at, at + length), start);
+        this.spare -= length;
+        this.buffer_at = at + length;
+        const read = { start, end, at };
+        this.held.push(read);
+        return read;
+    }
+
+    private read_file(into: Uint8Array, offset: number): void {
+        for (let done = 0; done < into.length;) {
+            // Node refuses reads of 2 GiB or more.
+            const length = Math.min(into.length - done, 1 << 30);
+            const bytes_read = fs.readSync(this.fd, into, done, length, offset + done);
+            if (bytes_read === 0) throw new RangeError('unexpected end of file');
+            done += bytes_read;
+        }
+    }
+
+    private holds({ start, end }: ByteRange): boolean {
+        return this.held.some((read) => read.start <= start && read.end >= end);
+    }
+
+    /** The kept read with the byte at `offset`. */
+    private held_at(offset: number): HeldRead | undefined {
+        return this.held.find((read) => read.start <= offset && offset < read.end);
+    }
+}
+
+/**
+ * `ranges` (by start) joined into reads: the next one is joined while the
+ * read stays within `PARQUET_READ_BYTES` and wastes at most `MAX_WASTE` of
+ * what it needs.
+ */
+function joined(ranges: readonly ByteRange[]): ByteRange[] {
+    const reads: { start: number; end: number }[] = [];
+    let needed = 0;
+    for (const { start, end } of ranges) {
+        const last = reads.at(-1);
+        // One already in the read (a page two expected reads share).
+        if (last !== undefined && end <= last.end) continue;
+        const more = end - Math.max(start, last?.end ?? start);
+        if (
+            last !== undefined && end - last.start <= PARQUET_READ_BYTES
+            && end - last.start <= (needed + more) * (1 + MAX_WASTE)
+        ) {
+            last.end = end;
+            needed += more;
+        } else {
+            reads.push({ start: Math.max(start, last?.end ?? start), end });
+            needed = more;
+        }
+    }
+    return reads;
+}

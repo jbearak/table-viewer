@@ -27,6 +27,8 @@ import type {
     RawCell,
     RenderedCell,
 } from './interface';
+import { PARQUET_READ_BYTES, type ParquetFileReads } from './parquet-file-reads';
+import type { RowRange } from './parquet-page-map';
 import { temporal_text, type TemporalColumn } from './parquet-temporal';
 import { raw_stata_missing_cell } from './stata-missing-cell';
 import {
@@ -612,7 +614,11 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     /** Cells the reader could not read alone, so a read can tell its descent found one. */
     private unreadable_reads = 0;
 
-    protected constructor(reader: ParquetReader) {
+    protected constructor(
+        reader: ParquetReader,
+        /** The reader's reads of its file, for one on disk. */
+        protected readonly reads?: ParquetFileReads,
+    ) {
         const readable: { variable: ParquetVariable; index: number }[] = [];
         reader.variables.forEach((variable, index) => {
             if (variable.columnKind !== null) readable.push({ variable, index });
@@ -657,6 +663,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     protected override on_close(): void {
         this.block = undefined;
         this.oversized_block = undefined;
+        this.reads?.close();
     }
 
     /**
@@ -823,7 +830,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         count: number,
     ): TableColumn[] {
         const indices = columns.map((column) => this.plans[column].reader_index);
-        return this.reading(() => this.open_reader().readColumns(indices, { start, count }));
+        return this.reading(() => this.held_reader().readColumns(indices, { start, count }));
     }
 
     protected override async_scan_rows_per_chunk(column_count: number): number {
@@ -842,10 +849,15 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         );
         let bytes = 0;
         const labels = columns.map((column) => this.labels_of(column));
-        this.read_window(start, count, columns, (k, column, from, at, n) => {
-            bytes += this.render_column(
-                rows, k, columns[k], labels[k], column, from, at, n, start,
-            );
+        const block_start = Math.floor(start / this.block_rows) * this.block_rows;
+        this.checked_once(() => {
+            for (const { first, part } of this.parts(columns, block_start, this.block_rows)) {
+                this.read_window(start, count, part, (k, column, from, at, n) => {
+                    bytes += this.render_column(
+                        rows, first + k, part[k], labels[first + k], column, from, at, n, start,
+                    );
+                });
+            }
         });
         this.blank_unreadable(rows, start);
         return { rows, cellCount: count * columns.length, byteCount: bytes };
@@ -857,6 +869,41 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         rows.forEach((row, i) => {
             if (this.unreadable_rows.has(start + i)) row.fill(null);
         });
+    }
+
+    /**
+     * `columns` in parts to read one after another. A part is read in batches
+     * and then a column at a time, going back over the same stretch of the
+     * file, so each needs no more of the file for rows [start, start + count)
+     * than `reads` keeps.
+     */
+    private *parts(
+        columns: readonly number[],
+        start: number,
+        count: number,
+    ): Generator<{ first: number; part: readonly number[] }> {
+        let first = 0;
+        let bytes = 0;
+        if (this.reads !== undefined) {
+            for (let k = 0; k < columns.length; k++) {
+                const needed = this.reads.needed_bytes(this.plans[columns[k]].reader_index, [[start, count]]);
+                if (k > first && bytes + needed > PARQUET_READ_BYTES) {
+                    yield { first, part: columns.slice(first, k) };
+                    first = k;
+                    bytes = 0;
+                }
+                bytes += needed;
+            }
+        }
+        yield { first, part: columns.slice(first) };
+    }
+
+    /** Tell `reads` which rows of which columns are read next. */
+    private expect_reads(...reads: { columns: readonly number[]; start: number; count: number }[]): void {
+        this.reads?.expect(reads.map(({ columns, start, count }) => ({
+            columns: columns.map((column) => this.plans[column].reader_index),
+            rows: [[start, count]],
+        })));
     }
 
     /**
@@ -891,6 +938,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         for (const column of columns) {
             if (!block.columns.has(column) && !block.alone.has(column)) wanted.push(column);
         }
+        let batches: readonly number[][] = [];
         if (wanted.length > 0) {
             const plan = this.plan_reads(
                 wanted, block.start, block.start + block.count,
@@ -910,25 +958,30 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
                 this.read_bounded(start, count, columns, PARQUET_BLOCK_BUDGET, sink);
                 return;
             }
-            for (const batch of plan.batches) {
-                let decoded: TableColumn[];
-                try {
-                    decoded = this.decode(batch, block.start, block.count);
-                } catch (error) {
-                    if (!this.recover(error)) throw error;
-                    const found = this.unreadable_reads;
-                    // Not kept: this window and later ones in the block are read alone.
-                    this.oversized_block = block_start;
-                    this.read_bounded(start, count, columns, PARQUET_BLOCK_BUDGET, sink);
-                    if (this.unreadable_reads === found) this.shrink(block.start, block.start + block.count, block.count);
-                    return;
-                }
-                batch.forEach((column, j) => {
-                    block.columns.set(column, decoded[j]);
-                    block.bytes += this.bound(column, block.start, block.start + block.count);
-                });
-            }
+            batches = plan.batches;
             for (const column of plan.alone) block.alone.add(column);
+        }
+        this.expect_reads(
+            { columns: batches.flat(), start: block.start, count: block.count },
+            { columns: columns.filter((column) => block.alone.has(column)), start, count },
+        );
+        for (const batch of batches) {
+            let decoded: TableColumn[];
+            try {
+                decoded = this.decode(batch, block.start, block.count);
+            } catch (error) {
+                if (!this.recover(error)) throw error;
+                const found = this.unreadable_reads;
+                // Not kept: this window and later ones in the block are read alone.
+                this.oversized_block = block_start;
+                this.read_bounded(start, count, columns, PARQUET_BLOCK_BUDGET, sink);
+                if (this.unreadable_reads === found) this.shrink(block.start, block.start + block.count, block.count);
+                return;
+            }
+            batch.forEach((column, j) => {
+                block.columns.set(column, decoded[j]);
+                block.bytes += this.bound(column, block.start, block.start + block.count);
+            });
         }
         columns.forEach((column, k) => {
             const held = block.columns.get(column);
@@ -956,6 +1009,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     ): void {
         const position = new Map(columns.map((column, k) => [column, k]));
         const plan = this.plan_reads(columns, start, start + count, budget, false);
+        this.expect_reads({ columns, start, count });
         for (const batch of plan.batches) {
             this.decode_batch(batch, start, count, (j, decoded, at, n) => {
                 sink(position.get(batch[j])!, decoded, 0, at, n);
@@ -1217,12 +1271,16 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
             { length: count }, () => new Array<RawCell | null>(columns.length),
         );
         if (columns.length === 0) return rows;
-        this.read_bounded(start, count, columns, PARQUET_SCAN_BUDGET, (k, column, from, at, n) => {
-            const plan = this.plans[columns[k]];
-            for (let i = 0; i < n; i++) {
-                rows[at + i][k] = this.raw_value(
-                    plan, cell_at(column, from + i), start + at + i, columns[k],
-                );
+        this.checked_once(() => {
+            for (const { first, part } of this.parts(columns, start, count)) {
+                this.read_bounded(start, count, part, PARQUET_SCAN_BUDGET, (k, column, from, at, n) => {
+                    const plan = this.plans[part[k]];
+                    for (let i = 0; i < n; i++) {
+                        rows[at + i][first + k] = this.raw_value(
+                            plan, cell_at(column, from + i), start + at + i, part[k],
+                        );
+                    }
+                });
             }
         });
         this.assert_readable(columns, (row) => row >= start && row < end);
@@ -1310,7 +1368,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
 
     private read_rows_at(rows: readonly number[], columns: readonly number[]): TableCell[][] {
         const indices = columns.map((column) => this.plans[column].reader_index);
-        return this.reading(() => this.open_reader().readRowsAt(rows, indices));
+        this.reads?.expect([{ columns: indices, rows: row_ranges(rows) }]);
+        return this.reading(() => this.held_reader().readRowsAt(rows, indices));
     }
 
     /**
@@ -1494,6 +1553,17 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         this.assert_async_active(epoch, is_cancelled);
         return { rows };
     }
+}
+
+/** Sorted `rows` as the runs of consecutive ones they are made of. */
+function row_ranges(rows: readonly number[]): RowRange[] {
+    const ranges: [number, number][] = [];
+    for (const row of rows) {
+        const last = ranges.at(-1);
+        if (last !== undefined && row === last[0] + last[1]) last[1] += 1;
+        else ranges.push([row, 1]);
+    }
+    return ranges;
 }
 
 /** Row `i` of a decoded column, as `readRowsAt` gives it: a null is `MISSING["."]`. */
