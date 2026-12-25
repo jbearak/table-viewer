@@ -27,6 +27,8 @@ const LIST = 9;
 const SET = 10;
 const STRUCT = 12;
 const MAX_DEPTH = 16;
+/** Bytes of the longest varint: 64 bits, 7 in each. */
+const MAX_VARINT_BYTES = 10;
 
 /** Reads the few fields wanted from Thrift's compact protocol, skipping the rest. */
 class CompactReader {
@@ -41,11 +43,14 @@ class CompactReader {
 
     private varint(): number {
         let value = 0;
-        for (let scale = 1; ; scale *= 128) {
+        for (let n = 0, scale = 1; n < MAX_VARINT_BYTES; n++, scale *= 128) {
             const byte = this.byte();
             value += (byte & 0x7f) * scale;
             if (byte < 0x80) return value;
         }
+        // Read on, a damaged one would pass the largest number and give NaN,
+        // and a skip by that never comes to the end of the bytes.
+        throw new RangeError('a number in Parquet metadata is too long');
     }
 
     /** An i16, i32 or i64, exact within the safe integers. */

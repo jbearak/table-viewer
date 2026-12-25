@@ -429,4 +429,13 @@ describe('ParquetPageMap', () => {
         }
         expect(ParquetPageMap.read(content.subarray(start, start + 40), () => undefined)).toBeUndefined();
     });
+
+    it('gives up on a footer with a number too long to be one', () => {
+        const content = fs.readFileSync(path.join(FIXTURES, 'polars_default.parquet'));
+        const footer = content.subarray(content.length - 8 - content.readUInt32LE(content.length - 8), content.length - 8);
+        // An unknown binary field, which is skipped, whose length never ends: pqparser reads such a file.
+        const length = [...new Array<number>(160).fill(0x80), 0];
+        const damaged = Buffer.concat([footer.subarray(0, -1), Buffer.from([0x08, 0xc8, 0x01, ...length, 0])]);
+        expect(ParquetPageMap.read(damaged, () => new Uint8Array(1024))).toBeUndefined();
+    });
 });
