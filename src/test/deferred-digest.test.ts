@@ -492,7 +492,7 @@ describe('state written while the digest is read', () => {
         const held = hold_digests();
         const viewer = await open(new_file(first), await new_store());
         const refused = await viewer.highlight();
-        expect(refused.error).toContain('once Frames has read the whole file');
+        expect(refused.error).toContain('once Table Viewer has read the whole file');
         await viewer.read_digest(held[0]!);
         await viewer.digest_stored();
         const set = await viewer.highlight();

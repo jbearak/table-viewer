@@ -16263,7 +16263,7 @@ export function attach_viewer(
                             ? 'Cell highlights cannot be changed from a preview.'
                             // A highlight is stored with a digest, and no window has read one yet.
                             : is_undigested() && !expected_physical_digest
-                            ? 'Cells can be highlighted once Frames has read the whole file, which can take minutes on a slow drive.'
+                            ? 'Cells can be highlighted once Table Viewer has read the whole file, which can take minutes on a slow drive.'
                             : 'The workbook changed before the highlight request arrived.',
                     );
                     return;
