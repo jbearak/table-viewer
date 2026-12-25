@@ -484,8 +484,12 @@ async function rank_column(
             : await with_cell_overrides(saved, overrides, is_cancelled);
         // One unsaved text in a number column sorts the whole column as text.
         const order = (unsaved ?? saved).columnKind === 'numeric' ? 'number' : 'text';
-        const unranked = await unranked_values(saved, order, rows, is_cancelled);
-        if (unranked.length > 0) {
+        // Only values the rows still hold: a text that an unsaved number replaced
+        // has no place among numbers. The unsaved values are numbered last.
+        const unranked = await unranked_values(unsaved ?? saved, order, rows, is_cancelled);
+        let saved_end = unranked.length;
+        while (saved_end > 0 && unranked[saved_end - 1] >= saved.valueKinds.length) saved_end -= 1;
+        if (saved_end > 0) {
             if (saved.texts === undefined) {
                 const reread = await acquire_column_analysis(
                     source, sheet_index, column_index, row_count, 'texts', column_cache, is_cancelled,
@@ -493,7 +497,9 @@ async function rank_column(
                 // Its own ranks may be fewer: the cache can drop the column meanwhile.
                 saved = { ...reread, ranks: saved.ranks };
             }
-            const ranks = await rank_values(saved, order, unranked, is_cancelled, instrumentation);
+            const ranks = await rank_values(
+                saved, order, unranked.subarray(0, saved_end), is_cancelled, instrumentation,
+            );
             saved = { ...saved, ranks: { ...saved.ranks, [order]: ranks } };
             throw_if_cancelled(is_cancelled);
             column_cache?.set(sheet_index, column_index, saved);
@@ -502,7 +508,7 @@ async function rank_column(
         if (unsaved === undefined) return { codes: saved.codes, ranks: saved_ranks };
 
         const column = { ...unsaved, ranks: saved.ranks };
-        const new_values = await unranked_values(column, order, rows, is_cancelled);
+        const new_values = unranked.subarray(saved_end);
         return {
             codes: column.codes,
             ranks: new_values.length === 0

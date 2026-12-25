@@ -53,8 +53,11 @@ export class ColumnAnalysisLruCache implements ColumnAnalysisCache {
                     ranks: { ...previous.analysis.ranks, ...analysis.ranks },
                 };
             }
-            this.remove(previous);
         }
+        // One too big to keep must not push out the ones that fit.
+        const smallest = text_is_worth_dropping(analysis) ? without_texts(analysis) : analysis;
+        if (column_analysis_bytes(smallest) > Math.min(this.max_bytes, this.max_total_bytes)) return;
+        if (previous !== undefined) this.remove(previous);
         const kept: KeptColumn = {
             cache: this, sheet_index, key, analysis, bytes: column_analysis_bytes(analysis),
         };
@@ -80,6 +83,11 @@ export class ColumnAnalysisLruCache implements ColumnAnalysisCache {
     }
 }
 
+/** Text smaller than the row codes frees too little to be read again for. */
+function text_is_worth_dropping(analysis: ColumnAnalysis): boolean {
+    return column_text_bytes(analysis) > analysis.codes.byteLength;
+}
+
 /**
  * Bring `columns`, least recently used first, within `max_bytes`. Text goes
  * first: a filter reads it back in one scan, where ranks cost a whole sort.
@@ -88,8 +96,7 @@ function trim(columns: readonly KeptColumn[], max_bytes: number): void {
     let excess = columns.reduce((total, { bytes }) => total + bytes, 0) - max_bytes;
     for (const kept of columns) {
         if (excess <= 0) return;
-        // Text smaller than the row codes frees too little to be read again for.
-        if (column_text_bytes(kept.analysis) <= kept.analysis.codes.byteLength) continue;
+        if (!text_is_worth_dropping(kept.analysis)) continue;
         kept.analysis = without_texts(kept.analysis);
         excess -= kept.bytes;
         kept.bytes = column_analysis_bytes(kept.analysis);

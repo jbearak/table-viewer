@@ -162,6 +162,19 @@ describe('sorts and filters over a kept column', () => {
         expect(source.take_scans()).toEqual([]);
     });
 
+    it('sorts as numbers once unsaved numbers replace every text the column holds', async () => {
+        const source = new Source([['3', 'n/a', '1', 'TRUE', '2'].map(text)]);
+        const cache = cache_of();
+        const numbers = new Map([[0, new Map([[1, text('10')], [3, text('0')]])]]);
+        for (const kept of [undefined, cache]) {
+            expect(await order_of(source, sorted_by(0), kept, numbers)).toEqual([3, 2, 4, 0, 1]);
+            expect(await order_of(source, sorted_by(0, 'desc'), kept, numbers)).toEqual([1, 0, 4, 2, 3]);
+        }
+        // Undone, the column is text again; done again, it is numbers.
+        expect(await order_of(source, sorted_by(0), cache)).toEqual(await order_of(source, sorted_by(0)));
+        expect(await order_of(source, sorted_by(0), cache, numbers)).toEqual([3, 2, 4, 0, 1]);
+    });
+
     it('ranks only the values a filter lets through, and adds the rest later', async () => {
         const source = table();
         const cache = cache_of(BYTES);
@@ -291,12 +304,26 @@ describe('the budget for kept columns', () => {
         expect(source.take_scans()).toEqual([]);
     });
 
-    it('keeps nothing of a column whose order alone is over the budget', async () => {
+    it('keeps a column without its order when only that is over the budget', async () => {
         const source = table();
         const cache = cache_of(RANKED - 1);
         const expected = await order_of(source, sorted_by(0));
         expect(await order_of(source, sorted_by(0), cache)).toEqual(expected);
-        expect(cache.get(0, 0)).toBeUndefined();
+        expect(cache.get(0, 0)?.ranks).toEqual({});
+        expect(await order_of(source, sorted_by(0), cache)).toEqual(expected);
+    });
+
+    it('drops no other column for one that is over the budget by itself', async () => {
+        const source = new Source([
+            Array.from({ length: ROWS }, (_, row) => text(`Group ${row % 4}`)),
+            Array.from({ length: ROWS }, (_, row) => text(`Name ${(row * 37) % ROWS}`)),
+        ]);
+        // Room for a row's code, but not for a kind and a place for each row too.
+        const cache = cache_of(ROWS * 4.5);
+        await order_of(source, sorted_by(0), cache);
+        expect(await order_of(source, sorted_by(1), cache)).toEqual(await order_of(source, sorted_by(1)));
+        expect(cache.get(0, 1)).toBeUndefined();
+        expect(cache.get(0, 0)?.ranks.text?.count).toBe(4);
     });
 
     it('holds every open viewer to one total, and takes from the one used longest ago', async () => {
