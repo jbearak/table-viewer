@@ -221,7 +221,7 @@ export function mount_state_inspector(
     const explanation = element(
         'p',
         'explanation',
-        'Frames remembers how you were viewing each file: sorts, filters, '
+        'Table Viewer remembers how you were viewing each file: sorts, filters, '
         + 'column widths, scroll positions, and any unsaved edits. This window '
         + 'shows that record and lets you prune it. Clearing an entry never '
         + 'deletes, moves, or changes the file on disk.',
@@ -444,7 +444,7 @@ export function mount_state_inspector(
                 state.inventory === undefined
                     ? 'Loading…'
                     : state.inventory.totalEntryCount === 0
-                        ? 'Frames has not stored state for any files yet.'
+                        ? 'Table Viewer has not stored state for any files yet.'
                         : 'No entries match this filter.',
             ));
             return;

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/jbearak/table-viewer/conformance/schema-v1.json",
-  "title": "Frames worksheet OOXML conformance corpus",
+  "title": "Table Viewer worksheet OOXML conformance corpus",
   "type": "object",
   "additionalProperties": false,
   "required": ["$schema", "format_version", "corpus", "corpus_version", "api_version", "operation", "encoding", "coordinate_base", "refusal_codes", "cases"],
