@@ -17,6 +17,8 @@ export interface PhysicalSourceObservation {
     /** A file-backed source was content-digested through its own descriptor and
      * bracketed by descriptor/path identity checks during construction. */
     readonly verification?: 'bracketedDigest';
+    /** Which file such a source reads, and at which revision (`ObservedFileSource.fileRevision`). */
+    readonly fileRevision?: string;
     readonly comparisonFingerprint?: string;
     readonly comparisonDigest?: string;
 }

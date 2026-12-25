@@ -321,6 +321,8 @@ interface FileCoordinatorEntry {
     readonly undigestedWrites: Set<Promise<void>>;
     /** Settles once the digest being committed is; undefined when none is. */
     digestCommit?: Promise<void>;
+    /** See `FileCoordinatorAttachment.note_digest`. */
+    digestNoted?: { readonly digest: string; readonly fileRevision: string };
 }
 
 /** Shared, because a no-op gesture is the common case and every one of them
@@ -810,10 +812,19 @@ export interface FileCoordinatorAttachment {
      * once unless a commit is under way.
      */
     write_undigested(write: () => Promise<void>): Promise<void>;
-    /** Commit a digest, after the `write_undigested` under way and before those that arrive meanwhile. */
-    commit_digest(commit: () => Promise<void>): Promise<void>;
+    /**
+     * Commit a digest, after the `write_undigested` under way and before those
+     * that arrive meanwhile. `check` runs right before `commit`, once nothing
+     * is under way, and again when a write began during it; writes do not wait
+     * for it. The digest is not committed when it rejects.
+     */
+    commit_digest(check: () => Promise<void>, commit: () => Promise<void>): Promise<void>;
     /** Settles once the digest being committed is; undefined when none is. */
     digest_commit(): Promise<void> | undefined;
+    /** Remember which file, at which revision, a digest being committed was read of. */
+    note_digest(digest: string, file_revision: string): void;
+    /** Whether the digest of the authority is known to be of exactly this file, at this revision. */
+    authority_is_of(file_revision: string): boolean;
     dispose(): void;
 }
 
@@ -1645,10 +1656,12 @@ export function acquire_file_coordinator(
             }
         },
 
-        async commit_digest(commit) {
-            while (entry.digestCommit !== undefined || entry.undigestedWrites.size > 0) {
-                await Promise.allSettled([entry.digestCommit, ...entry.undigestedWrites]);
-            }
+        async commit_digest(check, commit) {
+            const is_busy = () => entry.digestCommit !== undefined || entry.undigestedWrites.size > 0;
+            do {
+                while (is_busy()) await Promise.allSettled([entry.digestCommit, ...entry.undigestedWrites]);
+                await check();
+            } while (is_busy());
             let end!: () => void;
             entry.digestCommit = new Promise((resolve) => { end = resolve; });
             try {
@@ -1660,6 +1673,13 @@ export function acquire_file_coordinator(
         },
 
         digest_commit: () => entry.digestCommit,
+
+        note_digest(digest, fileRevision) {
+            entry.digestNoted = { digest, fileRevision };
+        },
+
+        authority_is_of: (file_revision) => entry.digestNoted?.fileRevision === file_revision
+            && entry.digestNoted.digest === entry.authority.physicalDigest,
 
         dispose() {
             if (disposed) return;

@@ -21,7 +21,7 @@ import {
     read_source_rows_indexed,
     source_row_projection_signature,
 } from './data-source/interface';
-import { is_source_file_changed } from './data-source/source-file';
+import { assert_file_revision, is_source_file_changed } from './data-source/source-file';
 import {
     InvalidPersistedTransformError,
     TransformAdmissionLapsedError,
@@ -703,6 +703,7 @@ interface FileSourceBuildResult {
     readonly digest: string;
     readonly size: number;
     readonly mtime: number;
+    readonly fileRevision?: string;
 }
 
 interface ViewerProfileBase {
@@ -5685,14 +5686,15 @@ export function attach_viewer(
     let digest_read: DigestRead | undefined;
     /** Whether the file is shown and its digest is not known. */
     const is_undigested = (): boolean => source !== undefined && source_observation === undefined;
-    /** Another window may have recorded the digest of the file this one shows without: follow it, while that is still the file shown. */
+    /**
+     * Another window may have recorded the digest this one is without: follow
+     * it, if it is of the very file shown here. The path may name another by now.
+     */
     function follow_other_windows(): void {
-        const authority = file_coordinator.authority();
-        if (
-            is_undigested()
-            && authority.authorityRevision !== source_authority.authorityRevision
-            && source?.file_changed?.() !== true
-        ) follow_authority(authority);
+        const shown_file = digest_read?.observation.fileRevision;
+        if (is_undigested() && shown_file !== undefined && file_coordinator.authority_is_of(shown_file)) {
+            follow_authority(file_coordinator.authority());
+        }
     }
 
     /** Names the rows a Parquet or .dta sheet showed blank (see
@@ -9693,6 +9695,7 @@ export function attach_viewer(
                     ...(built.digest === '' ? {} : { digest: built.digest }),
                     byteLength: built.size,
                     verification: 'bracketedDigest',
+                    ...(built.fileRevision === undefined ? {} : { fileRevision: built.fileRevision }),
                 };
             } finally {
                 owned_source?.close();
@@ -10280,6 +10283,8 @@ export function attach_viewer(
         );
         if (started.type === 'rejected') return { type: 'rejected' };
         const { token } = started;
+        const { fileRevision } = candidate.observation;
+        if (fileRevision !== undefined) file_coordinator.note_digest(digest, fileRevision);
         const ds = candidate.borrow();
         const planning_input = ds instanceof ExcelHeaderDataSource
             ? ds.planning_input()
@@ -11481,9 +11486,7 @@ export function attach_viewer(
         const is_current = () => !disposed && digest_read === read && source === read.source;
         try {
             const digest = await read.source.read_digest!(() => !is_current());
-            await file_coordinator.commit_digest(() => commit_shown_digest(
-                { ...read.observation, digest }, read.source, is_current,
-            ));
+            await commit_shown_digest({ ...read.observation, digest }, read.source, is_current);
         } catch (error) {
             if (!is_current()) return;
             // What an open does when its file changes, or fails, while it is
@@ -11510,21 +11513,28 @@ export function attach_viewer(
         is_current: () => boolean,
     ): Promise<void> {
         for (let attempt = 0; attempt < READY_STATE_REBASE_COUNT; attempt += 1) {
-            if (!is_current()) return;
-            const committed = await commit_physical_candidate(
-                { observation, borrow: () => shown },
-                load_seq,
-                file_coordinator.authority().authorityRevision,
-                true,
-            );
-            if (!is_current()) return;
-            if (committed.type !== 'committed') continue;
-            const { resultingBasis, stateSnapshot } = committed.receipt;
-            source_observation = observation;
-            follow_authority(resultingBasis);
-            update_session_state_material(stateSnapshot, true);
-            session.record_digest(observation.digest);
-            return;
+            let expected_authority = 0;
+            await file_coordinator.commit_digest(async () => {
+                // Before looking at the file: a commit of another file since then is refused.
+                expected_authority = file_coordinator.authority().authorityRevision;
+                // The writes waited for may have taken long, and the file have changed.
+                await assert_file_revision(uri.fsPath, observation.fileRevision!, file_format.id);
+            }, async () => {
+                if (!is_current()) return;
+                const committed = await commit_physical_candidate(
+                    { observation, borrow: () => shown },
+                    load_seq,
+                    expected_authority,
+                    true,
+                );
+                if (!is_current() || committed.type !== 'committed') return;
+                const { resultingBasis, stateSnapshot } = committed.receipt;
+                source_observation = observation;
+                follow_authority(resultingBasis);
+                update_session_state_material(stateSnapshot, true);
+                session.record_digest(observation.digest);
+            });
+            if (!is_current() || !is_undigested()) return;
         }
         throw new Error('The file authority changed while its digest was recorded.');
     }

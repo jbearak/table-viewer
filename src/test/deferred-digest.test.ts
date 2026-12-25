@@ -603,7 +603,7 @@ describe('two windows on one file', () => {
         const held = hold_digests();
         const store = await new_store();
         const file = new_file(first);
-        return { file, store, held, a: await open(file, store), b: await open(file, store) };
+        return { store, held, a: await open(file, store), b: await open(file, store) };
     }
 
     it('both end under its one revision', async () => {
@@ -624,13 +624,71 @@ describe('two windows on one file', () => {
         expect(await b.state()).toMatchObject(CHOICES[choice]![1]);
     });
 
-    it('stores no row height chosen on rows the file no longer holds', async () => {
-        const { file, held, a, b } = await open_two();
+    it.each([
+        ['a link to another file', (file: string) => {
+            fs.rmSync(file);
+            fs.symlinkSync(new_file(second), file);
+        }],
+        ['in another folder of the same name', (file: string) => {
+            fs.renameSync(path.dirname(file), `${path.dirname(file)}.old`);
+            fs.mkdirSync(path.dirname(file));
+            fs.writeFileSync(file, second);
+        }],
+        ['another file renamed over it', (file: string) => {
+            fs.writeFileSync(`${file}.new`, second);
+            fs.renameSync(`${file}.new`, file);
+        }],
+        ['written in place', (file: string) => overwrite(file, second)],
+    ])('marks nothing on the rows of another file, which its path names by now: %s', async (_how, change) => {
+        const held = hold_digests();
+        const store = await new_store();
+        const file = path.join(fs.mkdtempSync(path.join(directory, 'folder-')), 'rows', 'rows.dta');
+        fs.mkdirSync(path.dirname(file));
+        fs.symlinkSync(new_file(first), file);
+        const a = await open(file, store);
+        change(file);
+        const b = await open(file, store);
+        expect(await b.id_of_row(0)).toBe('1000000');
+        await b.read_digest(held[1]!);
+        await b.digest_stored();
+        // The first window has not heard of the change, and shows the rows it had.
+        const { error } = await a.highlight();
+        expect(error).toBeDefined();
+        await choose(a, 'a row height');
+        const { cellHighlights, rowHeights } = await a.state();
+        expect({ cellHighlights, rowHeights }).toEqual({ cellHighlights: undefined, rowHeights: undefined });
+    });
+
+    it('leaves the digest of a changed file in place of one read before the change', async () => {
+        const held = hold_digests();
+        const store = await new_store();
+        const file = new_file(first);
+        const a = await open(file, store);
+        const write = hold_write(store);
+        const sort = a.sort('desc');
+        await write.begun;
+        const digest = vi.spyOn(SourceFile.prototype, 'read_digest');
         await a.read_digest(held[0]!);
-        await a.digest_stored();
+        await digest.mock.results[0]!.value;
+        // The digest is known to be the file's, and waits for the sort to be committed.
         overwrite(file, second);
-        await choose(b, 'a row height');
-        expect((await b.state()).rowHeights).toBeUndefined();
+        const b = await open(file, store, {
+            compare: { originalUri: vscode_mock.Uri.file(new_file(first)) } as ViewerControllerOptions['compare'],
+        });
+        const changed = await b.authority();
+        expect(changed.physicalDigest).toBe(sha256(second));
+
+        write.end();
+        await sort.received;
+        // The first window loads the file it finds changed.
+        await vi.waitFor(() => expect(a.latest().sourceGeneration).toBe(2), { timeout: 10_000 });
+        await a.applied();
+        expect(await a.id_of_row(0)).toBe('1000000');
+        expect(await a.authority()).toMatchObject({
+            physicalDigest: changed.physicalDigest, physicalRevision: changed.physicalRevision,
+        });
+        await choose(b, 'a hidden column');
+        expect(await b.state()).toMatchObject(CHOICES['a hidden column']![1]);
     });
 
     it('keeps a sort under way in one when the other reads the digest', async () => {

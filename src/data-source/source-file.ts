@@ -38,6 +38,8 @@ export interface ObservedFileSource<S> {
     readonly digest: string;
     readonly size: number;
     readonly mtime: number;
+    /** Which file was opened, and at which revision (see `same_revision`). */
+    readonly fileRevision: string;
 }
 
 function abort_error(format: string): Error {
@@ -70,6 +72,16 @@ export class SourceFileChangedError extends Error {
  */
 function same_revision(left: fs.Stats, right: fs.Stats): boolean {
     return same_descriptor(left, right) && left.ctimeMs === right.ctimeMs;
+}
+
+/** Two are equal when `same_revision` holds. */
+function name_revision({ dev, ino, size, mtimeMs, ctimeMs }: fs.Stats): string {
+    return [dev, ino, size, mtimeMs, ctimeMs].join(':');
+}
+
+/** Rejects with a {@link SourceFileChangedError} unless the path still names the file opened at `revision`, unchanged. */
+export async function assert_file_revision(file_path: string, revision: string, format: string): Promise<void> {
+    if (name_revision(await fs.promises.stat(file_path)) !== revision) throw new SourceFileChangedError(format);
 }
 
 /** Whether `error`, or an error it was raised for, is a {@link SourceFileChangedError}. */
@@ -353,7 +365,7 @@ export async function open_file_source<S extends { close(): void }>(
         if (is_cancelled()) throw abort_error(format);
         const observed = await file.observe(include_digest, is_cancelled);
         file.assert_unchanged();
-        return { source, ...observed };
+        return { source, ...observed, fileRevision: name_revision(opened) };
     } catch (error) {
         if (source !== undefined) source.close();
         else file?.close();
