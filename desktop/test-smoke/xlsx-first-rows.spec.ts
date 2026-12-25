@@ -146,31 +146,38 @@ test('the selection, the scroll position and the pixels stay as the workbook arr
     const selected = page.locator('[id^="glide-cell-2-"][aria-selected="true"]');
     await expect(selected).toHaveCount(1);
     const chosen = await selected.getAttribute('id');
-    // Every frame until the workbook is here, the cells of the visible rows.
+    // Every frame until the workbook is here, the cells of the visible rows. A
+    // GPU smooths the edges of text a little differently each time it draws
+    // it, so only a change one can see counts.
+    interface Watch { __frames: { seen: number; changed: number; remounted: boolean }; __watch: boolean }
     await page.evaluate((canvas_selector) => {
-        const g = window as unknown as { __frames: Set<string>; __watch: boolean };
-        g.__frames = new Set();
+        const g = window as unknown as Watch;
+        g.__frames = { seen: 0, changed: 0, remounted: false };
         g.__watch = true;
         const canvas = document.querySelector<HTMLCanvasElement>(canvas_selector)!;
+        let first: Uint8ClampedArray | undefined;
         const sample = () => {
             const drawn = document.querySelector<HTMLCanvasElement>(canvas_selector);
-            // Rows and columns with data, clear of the status over them.
-            const pixels = drawn?.getContext('2d')?.getImageData(40, 40, 300, 240).data;
-            let hash = drawn === canvas ? 7 : 11;
-            for (const value of pixels ?? []) hash = (hash * 31 + value) | 0;
-            g.__frames.add(String(hash));
+            const pixels = drawn?.getContext('2d')?.getImageData(40, 40, 300, 240).data ?? new Uint8ClampedArray();
+            first ??= pixels;
+            let changed = 0;
+            for (let at = 0; at < first.length; at += 1) if (Math.abs(first[at]! - (pixels[at] ?? 0)) > 96) changed += 1;
+            g.__frames.seen += 1;
+            g.__frames.changed = Math.max(g.__frames.changed, changed);
+            g.__frames.remounted ||= drawn !== canvas;
             if (g.__watch) requestAnimationFrame(sample);
         };
         requestAnimationFrame(sample);
     }, GRID_CANVAS);
-    await expect.poll(() => page.evaluate(() => (window as unknown as { __frames: Set<string> }).__frames.size)).toBeGreaterThan(0);
+    await expect.poll(() => page.evaluate(() => (window as unknown as Watch).__frames.seen)).toBeGreaterThan(0);
     await whole(page);
     const frames = await page.evaluate(() => {
-        const g = window as unknown as { __frames: Set<string>; __watch: boolean };
+        const g = window as unknown as Watch;
         g.__watch = false;
-        return g.__frames.size;
+        return g.__frames;
     });
-    expect(frames).toBe(1);
+    expect(frames).toMatchObject({ remounted: false });
+    expect(frames.changed, 'color values that changed in the worst frame').toBeLessThan(40);
     await expect(page.locator(`#${chosen}`)).toHaveAttribute('aria-selected', 'true');
     expect(await page.locator('.dvn-scroller').evaluate((element) => element.scrollTop)).toBe(24 * 60);
 });
