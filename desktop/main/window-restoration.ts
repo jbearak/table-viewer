@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { is_gone } from './drive-answers';
 
 const OPEN_WINDOWS_FILE_NAME = 'open-windows.json';
 
@@ -37,7 +38,7 @@ export function save_open_window_paths(
     }
 }
 
-/** Consume the last clean quit's viewer files, keeping only paths usable now. */
+/** Consume the last clean quit's viewer files, keeping only paths `can_restore` accepts. */
 export function take_open_window_paths(
     user_data_dir: string,
     can_restore: (file_path: string) => boolean,
@@ -61,4 +62,25 @@ export function take_open_window_paths(
     return raw.filter(
         (candidate): candidate is string => typeof candidate === 'string' && can_restore(candidate),
     );
+}
+
+/**
+ * Open the previous session's files again, in their order, leaving out those
+ * that are gone. A file whose drive has not answered by the end of
+ * `ask_drive`'s patience is opened all the same: its window says "Loading…"
+ * until the drive answers, in its place among the others, where a window left
+ * out would be one the person never hears about.
+ *
+ * Takes each file off `waiting` as it is dealt with, so that a quit meanwhile
+ * can still save the rest.
+ */
+export async function reopen_windows(
+    waiting: string[],
+    open: (file_path: string) => void,
+): Promise<void> {
+    for (const answer of waiting.map(is_gone)) {
+        const gone = await answer;
+        const file_path = waiting.shift()!;
+        if (!gone) open(file_path);
+    }
 }

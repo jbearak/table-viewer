@@ -59,14 +59,17 @@ class VscodeFileRefreshWatcher implements FileRefreshWatcher {
         let poll: FileStampPoll | undefined;
         const emit = (kind: FileRefreshWatcherEventKind, uri: vscode.Uri) => {
             if (!resource_identity_matches(identity, uri)) return;
-            // Tell the poll this state is reported, so it does not report it
-            // again. Every native event still goes through.
-            poll?.note_reported();
-            notify(kind);
+            // Through the poll, so that it does not report this state again.
+            if (poll) poll.report_native(kind);
+            else notify(kind);
         };
         try {
             if (identity.kind === 'file') {
-                poll = new FileStampPoll(identity.filePath, notify, options.poll_interval_ms);
+                poll = new FileStampPoll(identity.filePath, notify, {
+                    poll_interval_ms: options.poll_interval_ms,
+                    // VS Code reads the file, and not in the drive queue's order.
+                    always_block: true,
+                });
                 const started = poll;
                 this.disposables.push({ dispose: () => started.dispose() });
             }

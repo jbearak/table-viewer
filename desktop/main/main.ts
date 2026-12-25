@@ -21,6 +21,7 @@ import {
     shell,
 } from 'electron';
 import { autoUpdater } from 'electron-updater';
+import { stop_drive_calls } from '../../src/drive-queue';
 import type { OpenedSqliteFileStateStore } from '../../src/sqlite-file-state-persistence';
 import {
     canonical_existing_path,
@@ -81,11 +82,17 @@ import {
     open_dialog_directory,
     selected_file_directory,
 } from './open-dialog-directory';
-import { save_open_window_paths, take_open_window_paths } from './window-restoration';
+import { gone_files, PATIENCE_MS } from './drive-answers';
+import {
+    reopen_windows,
+    save_open_window_paths,
+    take_open_window_paths,
+} from './window-restoration';
 import {
     clear_recent_entries,
     is_recent_path,
     read_recent_entries,
+    recent_entry_paths,
     record_recent_entry,
     usable_recent_entries,
     type RecentEntry,
@@ -179,15 +186,6 @@ function is_supported_file(file_path: string): boolean {
     return SUPPORTED_FILE_EXTENSIONS.some((supported) => supported === ext);
 }
 
-function can_restore_file(file_path: string): boolean {
-    if (!is_supported_file(file_path)) return false;
-    try {
-        return fs.statSync(file_path).isFile();
-    } catch {
-        return false;
-    }
-}
-
 /** File arguments from a command line (drop flags and the electron/app paths).
  *  Relative paths resolve against `base_dir` (the invoking process's cwd). */
 function file_args(argv: string[], base_dir: string = process.cwd()): string[] {
@@ -221,6 +219,8 @@ let prefs_renderer_loaded = false;
 let pending_prefs_target: PreferencesTarget | undefined;
 let about_window: BrowserWindow | undefined;
 let state_inspector_window: BrowserWindow | undefined;
+/** The previous session's files whose windows are not open again yet. */
+let files_to_reopen: string[] = [];
 /** Open launcher windows; tracked so opening a file can replace the one it was
  *  launched from (a viewer window that opens a file keeps its own file). */
 const welcome_windows = new Set<BrowserWindow>();
@@ -488,6 +488,9 @@ function create_packaged_app_updates(portable_executable: string | undefined): A
     );
 }
 
+/** Whether some drive still owes an answer now that everything is closed. */
+let exits_with_calls_out = false;
+
 /**
  * The quit barrier's view of the backend.
  *
@@ -499,7 +502,12 @@ function create_packaged_app_updates(portable_executable: string | undefined): A
 const quit_shutdown: AppQuitShutdownPort = {
     begin: () => state_backend.begin_shutdown(),
     abandon: () => state_backend.abandon_shutdown(),
-    drain: () => state_backend.drain(),
+    drain: async () => {
+        const outcome = await state_backend.drain();
+        // A call on a drive that works is back at once.
+        exits_with_calls_out = await stop_drive_calls(PATIENCE_MS);
+        return outcome;
+    },
     /** The category-free case: the store swallowed its own error, so there is
      *  nothing here that could carry a path. The user is told because the quit
      *  proceeds anyway — a close that failed cannot be re-attempted (the
@@ -529,7 +537,10 @@ const coordinate_app_quit = create_app_quit_coordinator(
     () => {
         app_quit_requested = true;
         app_updates?.begin_shutdown();
-        quitting_viewer_files = viewer_windows?.open_file_paths() ?? [];
+        quitting_viewer_files = [
+            ...viewer_windows?.open_file_paths() ?? [],
+            ...files_to_reopen,
+        ];
         return close_desktop_windows(
             () => viewer_windows?.close_all() ?? Promise.resolve(true),
             () => BrowserWindow.getAllWindows(),
@@ -638,7 +649,8 @@ function register_app_protocol(): void {
 function submit_window_request(request: DesktopWindowRequest, source?: BrowserWindow): void {
     lifecycle.submit(() => {
         const action = route_desktop_window_request(request, {
-            hasViewerWindow: viewer_windows?.has_windows() ?? false,
+            hasViewerWindow: files_to_reopen.length > 0
+                || (viewer_windows?.has_windows() ?? false),
             hasLauncherWindow: welcome_windows.size > 0,
         });
         if (action.kind === 'none') return;
@@ -744,13 +756,16 @@ function show_welcome_window(): BrowserWindow {
     return window;
 }
 
-/** The Recent rows worth showing: stored entries whose files are still openable
- *  now, capped at the display limit. Filtered here rather than in the renderer,
- *  which cannot reach the filesystem. */
-function displayable_recent_entries(): RecentEntry[] {
+/** The Recent rows worth showing: stored entries but for those whose files are
+ *  gone, capped at the display limit. A file on a drive that does not answer
+ *  keeps its row. Filtered here rather than in the renderer, which cannot reach
+ *  the filesystem. */
+async function displayable_recent_entries(): Promise<RecentEntry[]> {
+    const entries = read_recent_entries(app.getPath('userData'));
+    const gone = await gone_files(entries.flatMap(recent_entry_paths));
     return usable_recent_entries(
-        read_recent_entries(app.getPath('userData')),
-        can_restore_file,
+        entries,
+        (file_path) => is_supported_file(file_path) && !gone.has(file_path),
     );
 }
 
@@ -758,38 +773,47 @@ function displayable_recent_entries(): RecentEntry[] {
  * What a launcher's Recent click is asking for, or nothing.
  *
  * The renderer sends back the entry it was given, so this re-checks both the
- * shape and the files: an entry is only actionable if its paths are still
- * openable, and the round trip through a renderer is a trust boundary
+ * shape and the files: an entry is not actionable once its files are gone,
+ * and the round trip through a renderer is a trust boundary
  * regardless of where the value originally came from.
  */
-function welcome_recent_request(
+async function welcome_recent_request(
     value: unknown,
-): { kind: 'file'; path: string }
+): Promise<{ kind: 'file'; path: string }
     | { kind: 'comparison'; originalPath: string; modifiedPath: string }
-    | undefined {
+    | undefined> {
+    const can_open = async (...paths: string[]) =>
+        paths.every(is_supported_file) && (await gone_files(paths)).size === 0;
     if (typeof value !== 'object' || value === null) return undefined;
     const entry = value as Record<string, unknown>;
     // Absolute only, like the stored list: a relative path coming back from the
     // renderer would resolve against this launch's cwd, not the one it was
     // opened from.
     if (entry.kind === 'file') {
-        return is_recent_path(entry.path) && can_restore_file(entry.path)
+        return is_recent_path(entry.path) && await can_open(entry.path)
             ? { kind: 'file', path: entry.path }
             : undefined;
     }
     if (entry.kind === 'comparison') {
         const { originalPath, modifiedPath } = entry;
         return is_recent_path(originalPath) && is_recent_path(modifiedPath)
-            && can_restore_file(originalPath) && can_restore_file(modifiedPath)
+            && await can_open(originalPath, modifiedPath)
             ? { kind: 'comparison', originalPath, modifiedPath }
             : undefined;
     }
     return undefined;
 }
 
+let recent_broadcasts = 0;
+
 /** Tell every launcher on screen that the list changed. */
-function broadcast_recent_entries(): void {
-    const entries = displayable_recent_entries();
+async function broadcast_recent_entries(): Promise<void> {
+    recent_broadcasts += 1;
+    if (welcome_windows.size === 0) return;
+    const broadcast = recent_broadcasts;
+    const entries = await displayable_recent_entries();
+    // The list changed again while the drives were asked; that change is sending.
+    if (broadcast !== recent_broadcasts) return;
     for (const window of welcome_windows) {
         if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
             window.webContents.send(CHANNEL_WELCOME_RECENT_CHANGED, entries);
@@ -808,11 +832,11 @@ function remember_recent(entry: RecentEntry): void {
         // Best effort; the document is already open.
         return;
     }
-    broadcast_recent_entries();
+    void broadcast_recent_entries();
 }
 
 async function show_open_dialog(source?: BrowserWindow): Promise<void> {
-    const folder = open_dialog_directory(config_store.settings().lastOpenDirectory);
+    const folder = await open_dialog_directory(config_store.settings().lastOpenDirectory);
     const options: Electron.OpenDialogOptions = {
         ...(folder ? { defaultPath: folder } : {}),
         properties: ['openFile', 'multiSelections'],
@@ -1369,14 +1393,14 @@ function register_ipc(): void {
             BrowserWindow.fromWebContents(event.sender) ?? undefined,
         );
     });
-    ipcMain.on(CHANNEL_WELCOME_OPEN_RECENT, (event, entry: unknown) => {
+    ipcMain.on(CHANNEL_WELCOME_OPEN_RECENT, async (event, entry: unknown) => {
         const source = BrowserWindow.fromWebContents(event.sender) ?? undefined;
         // Re-validated here rather than trusted: the row was rendered from a
         // list read at some earlier point, and the file may have moved since.
         // A vanished entry leaves the launcher up with the row still there —
         // the next refresh drops it, and refusing silently beats closing the
         // launcher to show nothing.
-        const request = welcome_recent_request(entry);
+        const request = await welcome_recent_request(entry);
         if (!request) return;
         if (request.kind === 'file') {
             open_files([request.path], source);
@@ -1396,7 +1420,7 @@ function register_ipc(): void {
         // Both lists, so the launcher and the dock menu cannot disagree about
         // what the app remembers.
         app.clearRecentDocuments();
-        broadcast_recent_entries();
+        void broadcast_recent_entries();
     });
     ipcMain.handle(CHANNEL_WELCOME_GET_RECENT, () => displayable_recent_entries());
     ipcMain.on(CHANNEL_APP_UPDATE_GET_STATE, (event) => {
@@ -1423,7 +1447,7 @@ function register_ipc(): void {
             // so browsing from a tilde path silently landed on the default
             // folder instead of beside the file already named. If there is no
             // usable path in the field, use the last successful picker folder.
-            const folder = open_dialog_directory(
+            const folder = await open_dialog_directory(
                 config_store.settings().lastOpenDirectory,
                 typeof near_path === 'string' ? near_path : undefined,
                 app.getPath('home'),
@@ -1788,6 +1812,16 @@ if (!got_lock) {
 } else {
     app.on('before-quit', coordinate_app_quit);
 
+    // The process exits by way of libuv, which waits for its threads, and one
+    // held by a drive that does not answer would keep a windowless app alive
+    // until it does. By now everything is saved and the state database closed,
+    // so end the process outright. Windows does not wait for them.
+    process.on('exit', () => {
+        if (process.platform !== 'win32' && exits_with_calls_out) {
+            process.kill(process.pid, 'SIGKILL');
+        }
+    });
+
     // Buffered like every other window-making request: a second launch can arrive
     // while this instance is still opening SQLite, and it must neither be dropped
     // nor make a launcher during the quit drain. What it does once admitted — open
@@ -1929,21 +1963,23 @@ if (!got_lock) {
         // `viewer_windows`.
         lifecycle.become_ready();
 
-        // This launch's own files, or — when it has none and nothing else has
-        // produced a window, a buffered open-file from a Finder double-click
-        // included — a launcher. Both are the `startup` arm of the router, and
-        // both go through the gate like every other window-creating path, so a
-        // drain that began during the flush above cannot be followed by a new
-        // window.
-        submit_window_request({
-            kind: 'startup',
-            files: [
-                ...take_open_window_paths(user_data_dir, can_restore_file),
-                ...file_args(without_portable_update_arguments(
-                    process.argv.slice(app.isPackaged ? 1 : 2),
-                )),
-            ],
-        });
+        // The files this launch was asked for come first, whatever the previous
+        // session's are waiting on. Asked for again afterwards, they come forward
+        // over the windows that opened after them, and head the Recent list.
+        const requested = file_args(without_portable_update_arguments(
+            process.argv.slice(app.isPackaged ? 1 : 2),
+        ));
+        files_to_reopen = take_open_window_paths(user_data_dir, is_supported_file);
+        if (files_to_reopen.length > 0) {
+            open_files(requested);
+            await reopen_windows(files_to_reopen, (file) => open_files([file]));
+        }
+        // Or, when there are none and nothing else has produced a window, a
+        // buffered open-file from a Finder double-click included, a launcher.
+        // Every one of these goes through the gate like every other
+        // window-creating path, so a drain that began during the flush above
+        // cannot be followed by a new window.
+        submit_window_request({ kind: 'startup', files: requested });
         await acknowledge_windows_portable_update(
             user_data_dir,
             portable_update_acknowledgement(process.argv),
@@ -2029,7 +2065,7 @@ if (!got_lock) {
         // because a close that failed cannot be re-attempted (the underlying
         // promise is memoized). Either way the process exits — a close that also
         // fails must not turn a reported startup failure into a silent hang.
-        if ((await state_backend.drain()).type === 'close-failed') {
+        if ((await quit_shutdown.drain()).type === 'close-failed') {
             // Wrapped for the same reason, and it matters most here: this is the
             // last statement before `app.exit(1)`, so an EPIPE from it would
             // leave the process running with nothing on screen — the silent hang
