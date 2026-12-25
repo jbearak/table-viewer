@@ -93,7 +93,8 @@ function has_place(drive: Drive): boolean {
     // All its calls are lost, though it has answered a check: one more at a
     // time, so that a drive that works again is served. The check may be wrong
     // and that call lost too, so it ends at one over the share, and the last
-    // place is left for another drive.
+    // place is left for another drive. A drive that has lost that many for
+    // good is asked nothing more until the app restarts.
     return left > 1 && drive.out.size <= SHARE && [...drive.out].every((call) => call.lost);
 }
 

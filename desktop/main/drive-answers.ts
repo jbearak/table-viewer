@@ -1,7 +1,7 @@
 // Asking a file's drive about it without waiting on a drive that does not
 // answer. Kept outside main.ts so it can be tested without loading Electron.
 import * as fs from 'fs';
-import { on_drive } from '../../src/drive-queue';
+import { on_drive, OVERDUE_MS } from '../../src/drive-queue';
 import { find_drive } from '../../src/drives';
 
 /** How long launch, a click or a list waits for a drive before going on without its answer. */
@@ -27,20 +27,39 @@ export async function with_patience<T>(answer: Promise<T>, otherwise: T): Promis
     }
 }
 
-/** Questions still out, so that asking again does not queue another. */
-const asking = new Map<string, Promise<DriveAnswer>>();
+interface Question {
+    readonly answer: Promise<DriveAnswer>;
+    /** When its turn on the drive came; undefined while it waits for one. */
+    readonly made_at?: number;
+}
 
-/** Ask about a path, and wait for the answer however long it takes. */
+/** The last question out about each path, so that asking again does not queue another. */
+const asking = new Map<string, Question>();
+
+/**
+ * Ask about a path, and wait for the answer however long it takes. A question
+ * can be lost for good, even on a drive that works again, so past `OVERDUE_MS`
+ * the path is asked about anew. That one waits behind it, which is what has
+ * the queue find out whether it is lost.
+ */
 export function wait_for_drive(file_path: string): Promise<DriveAnswer> {
-    let answer = asking.get(file_path);
-    if (answer === undefined) {
-        find_drive(file_path);
-        answer = on_drive(file_path, () => fs.promises.stat(file_path)).catch(
-            (error: NodeJS.ErrnoException): DriveAnswer =>
-                error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'silent',
-        ).finally(() => asking.delete(file_path));
-        asking.set(file_path, answer);
-    }
+    const last = asking.get(file_path);
+    const overdue = last?.made_at !== undefined && Date.now() - last.made_at >= OVERDUE_MS;
+    if (last !== undefined && !overdue) return last.answer;
+    find_drive(file_path);
+    // Its turn may come within the call.
+    let made_at: number | undefined;
+    const answer = on_drive(file_path, () => {
+        made_at = Date.now();
+        return fs.promises.stat(file_path);
+    }).catch(
+        (error: NodeJS.ErrnoException): DriveAnswer =>
+            error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'silent',
+    ).finally(() => {
+        if (asking.get(file_path) === question) asking.delete(file_path);
+    });
+    const question: Question = { answer, get made_at() { return made_at; } };
+    asking.set(file_path, question);
     return answer;
 }
 

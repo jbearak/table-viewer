@@ -98,6 +98,8 @@ describe('which drive a file is on', () => {
     it('is looked up afresh when a file is opened again', () => {
         const clock = vi.spyOn(performance, 'now');
         const late = path.join(dir, 'late', 'x.csv');
+        fs.mkdirSync(path.dirname(late));
+        fs.writeFileSync(late, 'late');
         expect(drives.find_drive(late)).toBeUndefined();
         system.mounts.push(path.join(dir, 'late'));
         clock.mockReturnValue(performance.now() + 60_000);
@@ -105,6 +107,22 @@ describe('which drive a file is on', () => {
         expect(drives.drive_of(late)).toBeUndefined();
         expect(drives.find_drive(late)).toBeDefined();
         expect(drives.drive_of(late)).toBeDefined();
+        clock.mockRestore();
+    });
+
+    it('is not forgotten to be a share\'s because the file was asked about while that was away', () => {
+        const clock = vi.spyOn(performance, 'now');
+        const file = '/Volumes/Share/x/y.csv';
+        const share = drives.find_drive(file);
+        expect(share).toBeDefined();
+        const mounted = system.mounts;
+        system.mounts = [nas];
+        clock.mockReturnValue(performance.now() + 60_000);
+        expect(drives.find_drive(file)).toBeUndefined();
+        system.mounts = mounted;
+        clock.mockReturnValue(performance.now() + 60_000);
+        // A window's checks for changes, which ask for no new look.
+        expect(drives.drive_of(file)).toBe(share);
         clock.mockRestore();
     });
 });

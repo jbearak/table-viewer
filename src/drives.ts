@@ -32,7 +32,7 @@ let mounts: ReadonlySet<string> = new Set();
 let own_mounts: ReadonlySet<string> = new Set();
 let mounts_read_at = -Infinity;
 
-/** The drive of each file looked up; undefined for the app's own disks. */
+/** The drive of each file looked up and found; undefined for the app's own disks. */
 const drive_by_file = new Map<string, string | undefined>();
 
 /** Names one folder one way where the file system takes several. */
@@ -104,7 +104,10 @@ export function find_drive(file_path: string): string | undefined {
     refresh_mounts();
     const file = canonical_file_key(file_path);
     const drive = locate(file);
-    drive_by_file.set(file, drive);
+    // Not there, on the app's own disks: it may be on a share that is not
+    // mounted now, so nothing is remembered that would hold once it is again.
+    if (drive === undefined && !fs.existsSync(file)) drive_by_file.delete(file);
+    else drive_by_file.set(file, drive);
     return drive;
 }
 

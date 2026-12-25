@@ -2,9 +2,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { drive_calls_out } from '../../src/drive-queue';
+import { drive_calls_out, OVERDUE_MS } from '../../src/drive-queue';
 import { ration_drives } from '../../src/drives';
-import { ask_drive, gone_files } from '../main/drive-answers';
+import { ask_drive, gone_files, wait_for_drive } from '../main/drive-answers';
 import { open_dialog_directory } from '../main/open-dialog-directory';
 import { check_compare_path } from '../main/compare-path-complete';
 import { PreviousWindows } from '../main/window-restoration';
@@ -88,6 +88,27 @@ describe('asking a drive about a file', () => {
             expect(drive_calls_out()).toBe(0);
         });
         expect(asked).toEqual(files);
+    });
+
+    it('asks again about a file once the first question is lost', async () => {
+        const clock = vi.spyOn(Date, 'now');
+        try {
+            const file = `${DEAD}/lost.csv`;
+            await expect(ask_drive(file)).resolves.toBe('silent');
+            await expect(ask_drive(file)).resolves.toBe('silent');
+            expect(dead.held).toHaveLength(1);
+            clock.mockReturnValue(Date.now() + OVERDUE_MS);
+            // The new question waits behind the lost one, and only one ever does.
+            const asked = [wait_for_drive(file), wait_for_drive(file)];
+            expect(asked[0]).toBe(asked[1]);
+            expect(dead.held).toHaveLength(1);
+            dead.held.splice(0)[0].fail('ETIMEDOUT');
+            await vi.waitFor(() => expect(dead.held).toHaveLength(1));
+            dead.held.splice(0)[0].answer({ isFile: () => true });
+            await expect(asked[0]).resolves.toMatchObject({ isFile: expect.any(Function) });
+        } finally {
+            clock.mockRestore();
+        }
     });
 
     it('starts the file dialog elsewhere when the remembered folder does not answer', async () => {
