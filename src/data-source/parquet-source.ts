@@ -1058,12 +1058,17 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
     }
 
     private rows_that_fit(column: number, reads: AloneReads): number {
-        return Math.floor(PARQUET_ALONE_READ_BUDGET / (this.plans[column].row_bytes + 2 * reads.longest));
+        const { cell, row_bytes } = this.plans[column];
+        // However many rows of a categorical column are read, each level is held once.
+        const shared = cell === 'categorical' && reads.longest < Number.POSITIVE_INFINITY;
+        return Math.floor(PARQUET_ALONE_READ_BUDGET / (row_bytes + (shared ? 0 : 2 * reads.longest)));
     }
 
     /** Record a read of `count` rows of `column` from `start`, for `alone_rows`. */
     private note_values(column: number, decoded: TableColumn, start: number, count: number): void {
-        if (decoded.kind !== 'string') return;
+        // A read of a categorical column decodes every level, however few rows
+        // it takes: at a window each, those reads take longer than the rows.
+        if (decoded.kind !== 'string' && decoded.kind !== 'dictionary') return;
         const reads = this.alone_reads.get(column) ?? { rows: 0, longest: 0, end: 0 };
         reads.longest = Math.max(reads.longest, longest_value(decoded.values));
         reads.rows = Math.max(reads.rows, count);
@@ -1091,7 +1096,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         const reads = this.alone_reads.get(column)!;
         let decoded: TableColumn;
         try {
-            if (start + count > reads.end) {
+            if (start + count > reads.end && this.plans[column].cell !== 'categorical') {
                 const stretch = count / DECODE_WINDOW_ROWS;
                 const rows = Array.from({ length: DECODE_WINDOW_ROWS }, (_, i) =>
                     start + Math.floor((i + Math.random()) * stretch));

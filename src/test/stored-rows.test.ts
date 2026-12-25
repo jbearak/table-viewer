@@ -261,6 +261,24 @@ describe('reads of an alignment', () => {
         expect(cells).toBe(2 * 2 * 2 * rows);
     });
 
+    // Both hold more than one read may take, so the column is read alone.
+    it.each([[9000, 1000], [300, 30_000]])('reads more than 256 rows each time it decodes %i levels of a categorical column', async (count, length) => {
+        const rows = 8000;
+        const levels = Array.from({ length: count }, (_, level) => `${level} `.padEnd(length, 'x'));
+        const column = (edited: number): ParquetVariables => [{
+            name: 's', type: 'categorical', levels,
+            values: Array.from({ length: rows }, (_, row) => row === edited ? count - 1 : row % (count - 1)),
+        }];
+        const [original, modified] = [await parquet(column(-1)), await parquet(column(rows / 2))];
+        const read = vi.spyOn(ParquetReader.prototype, 'readColumns');
+        const alignment = await align_sheet(original, modified, matched);
+        expect(alignment).toMatchObject({ changedCells: 1, changedRowIndices: [rows / 2] });
+        // However long the levels are: the rows of one read share them.
+        const counts = read.mock.calls.map(([, range]) => range!.count!);
+        expect(counts[0]).toBe(256);
+        expect(Math.max(...counts)).toBe(rows);
+    });
+
     it('compares long repeated text a part at a time', async () => {
         const long = 'x'.repeat(100_000);
         const labels = (count: number) => Array.from({ length: count }, (_, i) => i % 2 ? long : `${long}y`);
@@ -337,13 +355,18 @@ describe('moved rows scattered over a table', () => {
         ]);
     });
 
-    it('are the same only when every cell is', async () => {
-        const order = shuffled(4500);
-        const original = await parquet(wide(all(4500)));
+    it.each([
+        ['cells', 1000, false],
+        ['digests', 4500, true],
+    ])('are the same only when every cell is, compared by their %s', async (_by, rows, digested) => {
+        const digest = vi.spyOn(RowRecords.prototype, 'digest');
+        const order = shuffled(rows);
+        const original = await parquet(wide(all(rows)));
         const pair = (edited?: number) => async () =>
             stored_row_pair(original, await parquet(wide(order, edited)), matched)!;
         expect(same_rows(await pair()(), order)).toBe(true);
-        expect(same_rows(await pair(order[4499])(), order)).toBe(false);
+        expect(same_rows(await pair(order[rows - 1])(), order)).toBe(false);
+        expect(digest.mock.calls.length > 0).toBe(digested);
     });
 
     it('are digested alike exactly where their cells are equal', () => {
