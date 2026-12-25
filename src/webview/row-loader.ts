@@ -812,6 +812,11 @@ export class RowLoader {
         this.notify();
     }
 
+    /** The saved cells shown, if any; see {@link present_saved_cells}. */
+    get shown_saved_cells(): SavedCellPatches | undefined {
+        return this.saved_cells;
+    }
+
     /** Whether saved cells are shown. */
     get saved_cells_active(): boolean {
         return this.saved_cells !== undefined;

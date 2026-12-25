@@ -17,7 +17,9 @@ import type {
     StructuralInsertRequest,
 } from '../webview/grid-shell';
 import { matches_filter } from '../table-transform';
-import type { CsvSaveOperation, FilterEntry, SheetTransformState } from '../types';
+import type { CsvSaveOperation, FilterEntry, SheetTransformState, WebviewMessage } from '../types';
+import type { DataSource } from '../data-source/interface';
+import { ViewerPanelCore } from '../panel-core';
 import { CsvDataSource } from '../data-source/csv-source';
 import {
     create_edit_session_store,
@@ -157,6 +159,8 @@ const grid_mock = vi.hoisted(() => ({
     // Whether the host answered rows `unavailable` (the file changed on disk).
     rows_unavailable: false,
     row_bytes: 0,
+    // The cells a Save wrote, while the loader shows them.
+    saved_cells: undefined as import('../webview/row-loader').SavedCellPatches | undefined,
     trim_rows: vi.fn(),
     // Eviction holds. Recorded rather than simulated: what the loader does with a
     // pin is pinned by use-row-loader.test.ts; what matters here is that GridShell
@@ -328,6 +332,7 @@ vi.mock('../webview/use-row-loader', () => ({
                 }),
             ),
             get_page_size: () => grid_mock.page_size,
+            shown_saved_cells: () => grid_mock.saved_cells,
             get_max_resident_pages: () => 50,
             resident_row_ranges: () => grid_mock.resident_row_ranges,
             present_saved_cells: () => {},
@@ -584,6 +589,7 @@ afterEach(() => {
     grid_mock.repage_count = 0;
     grid_mock.rows_unavailable = false;
     grid_mock.row_bytes = 0;
+    grid_mock.saved_cells = undefined;
     grid_mock.trim_rows.mockReset();
     grid_mock.pin_rows.mockReset();
     grid_mock.pin_rows.mockImplementation(() => Symbol('test-pin'));
@@ -11661,6 +11667,44 @@ describe('the cursor and flash an undo leaves behind', () => {
     });
 });
 
+/** Answers Find as the host does, over the rows the mocked loader holds. */
+function answer_find_requests(row_count: number) {
+    const host = { file_changed: false };
+    const source: DataSource = {
+        meta: () => ({
+            hasFormatting: false,
+            sheets: [{
+                ...props().sheet_meta,
+                rowCount: row_count,
+                sourceRowCount: Math.max(row_count, 1_000),
+                pagedByMeasuredText: true,
+            }],
+        }),
+        file_changed: () => host.file_changed,
+        row_unreadable: (_sheet, row) => grid_mock.withheld_rows.has(row),
+        source_row_indices: (_sheet, rows) => Uint32Array.from(rows, (row) => mock_get_source_row(row) ?? row),
+        read_rows: (_sheet, start, count) => ({
+            startRow: start,
+            rows: Array.from({ length: Math.min(count, row_count - start) }, (_, i) => grid_mock.get_row(start + i) ?? []),
+        }),
+        close: () => {},
+    };
+    const core = new ViewerPanelCore({
+        webview: {
+            postMessage: (data) => {
+                window.dispatchEvent(new MessageEvent('message', { data }));
+                return true;
+            },
+        },
+    }, source);
+    grid_mock.post_message.mockImplementation((message: WebviewMessage) => {
+        if (message.type === 'requestFindCells' || message.type === 'cancelFindCells') {
+            void core.handle_message(message);
+        }
+    });
+    return host;
+}
+
 describe('GridShell find', () => {
     type Handle = import('../webview/grid-shell').GridActionsHandle;
 
@@ -11676,15 +11720,35 @@ describe('GridShell find', () => {
         }) as any);
     }
 
+    let find_host: ReturnType<typeof answer_find_requests> | undefined;
+    let rerender_find: ((next: Partial<GridShellProps>) => void) | undefined;
+
+    /** Keep the host from hearing Find's requests until released. */
+    function hold_host() {
+        const answer = grid_mock.post_message.getMockImplementation()!;
+        const held: unknown[] = [];
+        grid_mock.post_message.mockImplementation((message: unknown) => { held.push(message); });
+        return {
+            release() {
+                grid_mock.post_message.mockImplementation(answer);
+                for (const message of held) answer(message);
+            },
+        };
+    }
+
     async function render_find(overrides: Partial<GridShellProps>, row_count: number) {
         const grid_actions_ref = React.createRef<Handle | null>() as
             React.MutableRefObject<Handle | null>;
-        await render_grid(props({
+        const all = (next: Partial<GridShellProps> = {}) => props({
             row_count,
             sheet_meta: { ...props().sheet_meta, rowCount: row_count, sourceRowCount: row_count },
             grid_actions_ref,
             ...overrides,
-        }));
+            ...next,
+        });
+        const GridShell = await render_grid(all());
+        rerender_find = (next) => root!.render(React.createElement(GridShell, all(next)));
+        find_host = answer_find_requests(row_count);
         return grid_actions_ref;
     }
 
@@ -11699,6 +11763,12 @@ describe('GridShell find', () => {
             result = await ref.current!.find(query, direction, inclusive);
         });
         return result!;
+    }
+
+    /** The messages of one type the grid has sent. */
+    function posted(type: string) {
+        return grid_mock.post_message.mock.calls.map(([message]) => message as { type: string })
+            .filter((message) => message.type === type);
     }
 
     function selected_cell() {
@@ -11819,18 +11889,56 @@ describe('GridShell find', () => {
         expect(grid_mock.unpin_rows).toHaveBeenCalled();
     });
 
-    it('loads neighbouring pages as one range, in larger chunks once the search goes on', async () => {
-        rows_of([]);
+    it('loads no row but the match\'s, however far it is', async () => {
+        grid_mock.get_row.mockImplementation(((row?: number) => [
+            cell(row === 4_950 ? 'needle' : 'alpha'), cell('hidden'), cell('beta'),
+        ]) as never);
         const ref = await render_find({}, 5_000);
         grid_mock.ensure_rows_loaded.mockClear();
         expect(await find(ref, 'zzz')).toEqual({ kind: 'none' });
-        const size = grid_mock.page_size;
-        const chunks: [number, number, string][] = [[0, 8 * size - 1, 'abandon']];
-        for (let start = 8 * size; start < 5_000; start += 16 * size) {
-            chunks.push([start, Math.min(5_000, start + 16 * size) - 1, 'abandon']);
-        }
-        expect(chunks.length).toBeGreaterThan(3);
-        expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual(chunks);
+        expect(grid_mock.ensure_rows_loaded).not.toHaveBeenCalled();
+        expect(await find(ref, 'needle')).toMatchObject({ position: { row: 4_950, column: 0 } });
+        expect(grid_mock.ensure_rows_loaded.mock.calls).toEqual([[4_900, 4_999, 'abandon']]);
+    });
+
+    it('names every cell a recalculation can repaint, and finds the text it paints', async () => {
+        rows_of([['1', 'x', '10'], ['2', 'y', '20'], ['3', 'z', '30'], ['4', 'w', '40']]);
+        const get_row = grid_mock.get_row.getMockImplementation()!;
+        grid_mock.get_row.mockImplementation(((row?: number) => {
+            const cells = get_row(row) as { formula?: string }[];
+            return cells?.map((each, column) => column === 2 ? { ...each, formula: '=A1*10' } : each);
+        }) as never);
+        const affected = new Set(['0:2', '1:2']);
+        const impact = {
+            size: 2,
+            has: (row: number, column: number) => affected.has(`${row}:${column}`) || (row === 3 && column === 0),
+            *keys() { yield* affected; },
+            *cells() { yield { row: 0, column: 2 }; yield { row: 1, column: 2 }; },
+            follower: (row: number, column: number) => row === 3 && column === 0,
+            outputs: [{ firstRow: 3, firstColumn: 0, lastRow: 3, lastColumn: 0 }],
+        };
+        const ref = await render_find({
+            edit_syntax: 'markdown',
+            pending_formula_impact: impact,
+            formula_results: new Map([['0:2', '77']]),
+            source_formula_results: new Map([['2:2', '88']]),
+        }, 4);
+        expect(await find(ref, '77')).toMatchObject({ position: { row: 0, column: 1 } });
+        expect(await find(ref, '10 →')).toMatchObject({ position: { row: 0, column: 1 } });
+        // Affected, with no result yet: it paints `20 → ??`.
+        expect(await find(ref, '20 → ??')).toMatchObject({ position: { row: 1, column: 1 } });
+        expect(await find(ref, '88')).toMatchObject({ position: { row: 2, column: 1 } });
+        // An array output with no value of its own paints `??`, not what the file holds.
+        expect(await find(ref, '4', -1)).toMatchObject({ position: { row: 3, column: 1 } });
+        expect(await find(ref, '4', -1, false)).toMatchObject({ position: { row: 3, column: 1 } });
+    });
+
+    it('finds a just-saved cell by the text it shows until the file is read back', async () => {
+        rows_of([['stored-old', 'b', 'c'], ['other', 'b', 'c']]);
+        grid_mock.saved_cells = new Map([[0, new Map([[0, (original) => ({ ...original!, raw: 'saved-new', formatted: 'saved-new' })]])]]);
+        const ref = await render_find({}, 2);
+        expect(await find(ref, 'saved-new')).toMatchObject({ kind: 'match', position: { row: 0, column: 0 } });
+        expect(await find(ref, 'stored-old')).toEqual({ kind: 'none' });
     });
 
     it('a Pending Row edit during a scan stops it rather than reporting stale text', async () => {
@@ -11839,50 +11947,61 @@ describe('GridShell find', () => {
         pending.append_rows('session', ['pending-row-1'], {
             id: 'plain', format: { kind: 'none' },
         }, 1);
-        let finish_load!: (loaded: boolean) => void;
-        grid_mock.ensure_rows_loaded.mockImplementationOnce(() => new Promise((resolve) => {
-            finish_load = resolve;
-        }));
         const ref = await render_find({
             editing_session_held: true,
             csv_editable: true,
             edit_session_id: 'session',
             pending_row_store: pending,
         }, 1);
+        const host = hold_host();
         let scan: Promise<unknown> | undefined;
         act(() => {
             scan = ref.current!.find('zzz', 1, true);
         });
-        await vi.waitFor(() => expect(finish_load).toBeTypeOf('function'));
+        await vi.waitFor(() => expect(posted('requestFindCells')).toHaveLength(1));
         await act(async () => {
             pending.set_cell('session', 'pending-row-1', 0, { value: 'zzz' });
         });
         await act(async () => {
-            finish_load(true);
+            host.release();
             expect(await scan).toEqual({ kind: 'stopped' });
         });
+        expect(selected_cell()).toBeUndefined();
     });
 
-    it('stops a search when rows come back unavailable while it reads one loaded chunk', async () => {
-        let notice_queued = false;
-        grid_mock.get_row.mockImplementation(((row?: number) => {
-            if (row === 9_999 && !notice_queued) {
-                notice_queued = true;
-                // The unavailable reply lands while the scan yields.
-                queueMicrotask(() => { grid_mock.rows_unavailable = true; });
-            }
-            return [cell(row === 10_001 ? 'needle' : 'alpha'), cell('hidden'), cell('beta')];
-        }) as never);
-        grid_mock.ensure_rows_loaded.mockImplementation(async () => !grid_mock.rows_unavailable);
-        const ref = await render_find({}, 10_010);
-        expect(await find(ref, 'needle')).toEqual({ kind: 'stopped' });
-        expect(notice_queued).toBe(true);
+    it.each([
+        ['closing the bar', (ref: { current: Handle | null }) => act(() => ref.current!.cancel_find())],
+        ['a sort, filter or hide', (_ref: unknown, rerender: (next: Partial<GridShellProps>) => void) =>
+            rerender({ view_request_in_flight: true })],
+        ['a reload', (_ref: unknown, rerender: (next: Partial<GridShellProps>) => void) =>
+            rerender({ generation: 2 })],
+    ])('%s stops the search on the host at once, and its late answer changes nothing', async (_name, stop) => {
+        rows_of([['needle', 'b', 'c']]);
+        const ref = await render_find({}, 1);
+        const host = hold_host();
+        let scan: Promise<unknown> | undefined;
+        act(() => { scan = ref.current!.find('needle', 1, true); });
+        await vi.waitFor(() => expect(posted('requestFindCells')).toHaveLength(1));
+        const [{ requestId }] = posted('requestFindCells') as unknown as [{ requestId: string }];
+        await act(async () => { stop(ref, rerender_find!); });
+        // Not answered yet: the search ended without waiting for the host.
+        expect(await scan).toEqual({ kind: 'stopped' });
+        expect(posted('cancelFindCells')).toEqual([{ type: 'cancelFindCells', requestId }]);
+        await act(async () => { host.release(); });
         expect(selected_cell()).toBeUndefined();
-        expect(grid_mock.post_message.mock.calls.filter(([message]) =>
-            (message as { type?: string }).type === 'showWarning')).toEqual([[{
+        expect(grid_mock.ensure_rows_loaded).not.toHaveBeenCalled();
+    });
+
+    it('stops, and says once why, when the file changed on disk during the search', async () => {
+        rows_of([['needle', 'b', 'c']]);
+        const ref = await render_find({}, 1);
+        find_host!.file_changed = true;
+        expect(await find(ref, 'needle')).toEqual({ kind: 'stopped' });
+        expect(selected_cell()).toBeUndefined();
+        expect(posted('showWarning')).toEqual([{
             type: 'showWarning',
             message: expect.stringMatching(/^The file changed on disk/u),
-        }]]);
+        }]);
     });
 
     it('says once why a search stopped when the file changed on disk', async () => {
@@ -11892,7 +12011,7 @@ describe('GridShell find', () => {
             return false;
         });
         const ref = await render_find({}, 1);
-        expect(await find(ref, 'zzz')).toEqual({ kind: 'stopped' });
+        expect(await find(ref, 'alpha')).toEqual({ kind: 'stopped' });
         expect(grid_mock.post_message.mock.calls.filter(([message]) =>
             (message as { type?: string }).type === 'showWarning')).toEqual([[{
             type: 'showWarning',
@@ -11909,7 +12028,7 @@ describe('GridShell find', () => {
         const ref = await render_find({}, 1);
         let scan: Promise<unknown> | undefined;
         act(() => {
-            scan = ref.current!.find('zzz', 1, true);
+            scan = ref.current!.find('alpha', 1, true);
         });
         await vi.waitFor(() => expect(finish_load).toBeTypeOf('function'));
         act(() => ref.current!.cancel_find());
@@ -14462,6 +14581,7 @@ describe('columns: Insert, Delete, Restore, Move, rename, Pending Column cells, 
         const grid_actions_ref = React.createRef<GridActionsHandle | null>() as
             React.MutableRefObject<GridActionsHandle | null>;
         await render_columns({ pending_row_store: pending, grid_actions_ref });
+        answer_find_requests(2);
         let result: Awaited<ReturnType<GridActionsHandle['find']>> | undefined;
         await act(async () => {
             result = await grid_actions_ref.current!.find('spain', 1, true);

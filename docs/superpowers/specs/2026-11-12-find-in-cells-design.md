@@ -1,6 +1,7 @@
 # Find text in cells
 
-Status: design, 2026-11-12.
+Status: design, 2026-11-12. The search moved to the host on 2026-12-25: it was
+a scan of every row in the webview, 10,007 page requests for a million rows.
 
 ## Goal
 
@@ -59,9 +60,9 @@ searches the view, not the file:
   `base → result` when the workbook cached a different base; both sides then
   match). The Diff toggle's and git compare's `before` text is not part of
   `displayed_text`, so it does not match.
-- **Comparison**: case-insensitive substring, folding both sides with
-  `toLocaleLowerCase()`, the fold the **Contains** filter uses
-  (`table-transform.ts`). No other normalization. An empty query matches nothing and clears the status.
+- **Comparison**: case-insensitive substring, folding both sides as
+  `toLocaleLowerCase()` does in the window's locale (`src/text-fold.ts`). No other
+  normalization. An empty query matches nothing and clears the status.
 - **Merged cells**: only the anchor cell carries text; selecting it selects the
   whole merged block (`select_active_display_cell` already snaps).
 
@@ -79,86 +80,77 @@ top-left. Reaching the end wraps to the start; a full lap with no match reports
 
 ## How it works
 
-### Why scan in the webview
+### Who decides what
 
-The host holds the data, but not what the user sees: pending edits, Pending
-Rows, recalculated formula results, and Formatting state live in the webview,
-and `displayed_text` is webview code. A host-side search would need a second
-copy of that overlay logic and a merge step for every class of pending change.
-Scanning in the webview reuses the paint path's inputs, so Find and the grid
-cannot disagree about what a cell says.
+The host holds the rows, but not what the user sees: pending edits, Pending
+Rows, recalculated formula results, and Formatting state live in the webview, and
+`displayed_text` is webview code. So the host never says what matches. It says
+which cells the webview has to look at, and the webview tests the text each one
+paints. There is one definition of a match, `find_matcher` over `displayed_text`.
 
-### Display rows vs loader rows
+The webview describes the grid in its request (`FindCellsRequest`):
 
-The grid's display rows interleave Pending Rows and rows pending removal with
-source-backed rows. The `RowLoader` is indexed by *source display row* (the
-host's transformed order), not by grid row. `get_cell_content` resolves this
-through `pending_projection.row_at(row)` and `sourceDisplayRow`, and the
-viewport path loads `pending_projection.source_display_intervals(...)`. The scan
-does the same: it walks grid display rows, maps each source-backed row through
-`row_at(row).sourceDisplayRow`, and loads the loader pages those rows sit on. Rows
-that are not source-backed come from `pending_projection` and are already in
-memory.
+- which source column each grid column shows, and where the grid shows source
+  rows, as runs (`PendingRowProjection.source_row_runs`). Pending Rows and rows
+  pending removal belong to the webview, which looks at those itself;
+- the cells of source rows whose painted text can differ from the file's
+  (`changed_find_cells` in `grid-shell.tsx`): edits, affected formulas and array
+  outputs, calculated results, a Save's cells until the reload, Pending Column
+  cells, and every formula once rows or columns have moved. Naming too many costs
+  a little time; leaving one out would hide its text. **A new way for a cell to
+  paint something other than the file's text must be added there.**
 
-### The scan
+The host (`src/find-cells.ts`) walks one span of the grid and answers with, in
+walking order, every changed cell it passes, as `requestRows` would send it, and
+the first other cell whose stored text matches, where it stops. The stored text
+is `persisted_displayed_text`, which `displayed_text` itself falls back to. A
+user with one unsaved edit, or ten thousand, gets the same fast search: only
+those cells come back.
 
-`GridShell` owns one scan at a time. For each chunk:
+### The walk
 
-1. A chunk is the longest run of grid rows whose mapped source display
-   intervals touch at most 8 distinct loader pages (at least one grid row).
-   Grid rows alone are not a bound: after row moves or removal gaps, a few
-   grid rows can map to many pages. The loader already shrinks its page so one
-   page holds at most 64 Ki cells and 8 MiB (`RowLoader.configure`); eight
-   pages therefore stay within the cache's 1 M-cell and 64 MiB caps even on a
-   wide sheet, and within `MAX_PENDING_PAGE_REQUESTS`. `RowLoader` exposes its
-   effective `page_size` for this.
-2. Pin the chunk's source display intervals, `await ensure_rows_loaded` for
-   each (resident pages are not re-requested).
-3. Test cells through `find_text_at(display_column, display_row)`, yielding to
-   the event loop every 20,000 cells so a wide chunk does not freeze the UI.
-   Stop at the first match.
-4. Unpin and `trim_rows()` in `finally`, the same pin / load / trim discipline
-   `copy_sheet` uses.
+`scan_for_match` (`find-model.ts`) covers one lap as two spans, either side of the
+wrap, asking again past the last cell an answer covers. An answer is posted once
+it holds 4,096 cells or 4 MiB. Once a match is known its row is loaded, and then
+selected.
 
-`ensure_rows_loaded` returning `false` (cache cleared, loader disabled) ends the
-scan with the status cleared; it never reports `No matches` for rows it did not
-read.
+### Reading few rows
 
-### Reading a cell's text
+- **CSV**: `CsvDataSource.screen_text` tests the file's own text, 256 KiB of whole
+  records at a time, and only blocks that could match are parsed. The test may
+  only rule out records that truly cannot match: `text-screen.ts` says why
+  quotes, folding in context, and locale cannot make it wrong, and a property
+  test checks it. Sorted and filtered views use the same blocks.
+- **Parquet and .dta**, sorted: rows far apart in the file each cost a read of
+  their own. After 1/128 of the rows in the shown order, the rest are read in the
+  file's order, keeping the match that comes first as shown. A filter alone keeps
+  the file's order, so it is read that way from the start.
+- **Others**: rows are read as the grid's pages are, in larger blocks.
 
-`find_text_at` is a text-only helper, not a call into `get_cell_content`, which
-builds a Glide cell, styles, edit values, and formula retargeting for every
-call. The helper shares the pieces that decide text with `get_cell_content`:
+A row too heavy to post, and a page the source cannot read, show no text, as the
+grid shows none (`RowReader`); a pass that saw one says so.
 
-- Source-backed row with no dirty entry and no formula overlay (the common
-  case): `displayed_text(loaded_cell, show_formatting, undefined)`.
-- Otherwise it builds only the text-bearing overlay fields (`dirty_value`,
-  `dirty_display`, `formula_result`, `formula_result_pending`) through the same
-  `value_overlay_for_cell` and `calculated_formula_display` calls
-  `get_cell_content` makes, then calls `displayed_text`.
-- Pending and removal rows read `pending_rendered_rows` /
-  `removal_rendered_rows` as `get_cell_content` does.
+### Staying out of the way
 
-The overlay pieces move into a small shared function that both callers use, so
-the two cannot drift; the rest of `get_cell_content` is unchanged.
+The host scans for at most about 10 ms before it lets other work in, sizing its
+reads by the time the last one took. One synchronous read of a slow disk can
+still take longer, as it does for `requestRows`.
 
-### Invalidation and concurrency
+One search runs at a time. It ends at once, without another read, when a newer
+one arrives, the webview cancels it, a sort or filter request arrives, or the
+file, the view or the window is replaced. The file is checked for a change at
+every slice, and an answer names the generation it was asked in.
+
+### Invalidation
 
 A scan records a *find epoch* when it starts. The epoch changes whenever
 anything that decides text or coordinates changes: the query, Formatting, the
-column projection, `pending_projection`, the dirty store's version, the
-formula result maps (`formula_results`, `source_formula_results`) and
-`pending_formula_impact`, which land asynchronously, the loader generation, or the grid remounting (reload, transform install, sheet switch).
-The scan checks the epoch after every await and every yield; a stale scan stops
-without moving the selection, and the status clears. Nothing restarts
-automatically except the query itself: a new keystroke starts a new incremental
-search, and otherwise the user presses `Enter`.
-
-Only one chunk load is in flight per grid. A new search waits for the previous
-scan's in-flight `ensure_rows_loaded` to settle (it cannot be cancelled, and its
-pin is released in `finally`) before loading anything, so fast typing cannot
-pile up obsolete loads and pins. Only the latest requested search runs once the
-previous one settles; intermediate queries are dropped.
+column projection, the pending rows and columns, the dirty store, the formula
+results and impact, which land asynchronously, the generation, or a sort, filter
+or hide starting. The change cancels the host's search in the same step
+(`stop_find`); a stale scan stops without moving the selection, and the status
+clears. Nothing restarts automatically except the query itself: a new keystroke
+starts a new incremental search, and otherwise the user presses `Enter`.
 
 ### Open cell editor
 
@@ -183,21 +175,23 @@ clears, its epoch is stale) and clears the status; the query stays in the bar.
 ### Why no count
 
 A count or an all-matches tint requires reading every row before showing the
-first answer. For a million-row Parquet file that is thousands of page
-round-trips. Find Next stops at the first hit, which is usually near. A count
+first answer, which takes seconds for a large Parquet file. Find Next stops at
+the first hit, which is usually near. A count
 can be added later, computed in the background after the first match lands,
 without changing this design.
 
 ### Modules
 
-- `src/webview/find-model.ts` (new, pure): `find_query_matches(text, query)`,
-  the cell-order walk (next and previous position with wrap, inclusive or
-  exclusive start), and `scan_for_match({ start, direction, inclusive,
-  row_count, column_count, load_chunk, text_at, is_stale })`, an async loop
-  over chunks. Unit-tested without React or a grid.
-- `src/webview/row-loader.ts`: expose `page_size`.
-- `src/webview/grid-shell.tsx`: `find_text_at` and the shared overlay helper;
-  the `find` action (epoch, single in-flight load, pin / load / trim) and
+- `src/webview/find-model.ts` (pure): `find_matcher` and `scan_for_match`. Tested
+  without React or a grid.
+- `src/webview/find-request.ts` (pure): the row runs and changed cells of a
+  request, and the host's cells and the window's own rows in walking order.
+- `src/find-cells.ts`: the host's search. `panel-core.ts` admits a request, ends
+  it when it is superseded, and posts the answer.
+- `src/data-source/text-screen.ts`, `src/text-fold.ts`,
+  `src/displayed-cell-text.ts`: the text test, the fold, and the stored text,
+  each shared by both sides that need it.
+- `src/webview/grid-shell.tsx`: the `find` action (epoch, request, texts) and
   `select_find_match`. Not `select_active_display_cell`, which writes the
   selection *and* scrolls: Glide already scrolls a controlled selection change
   into view, and the second, imperative scroll in the same tick measures against
@@ -243,10 +237,12 @@ without changing this design.
 
 ## Testing
 
-- `find-model.test.ts`: matching and case folding; row-major order with wrap in
-  both directions; inclusive vs exclusive start; a stale scan returns
-  `undefined` and loads no further chunk; `load_chunk` returning `false` ends
-  the scan without a "no match" result.
+- `find-model.test.ts`: matching; row-major order with wrap in both directions;
+  inclusive vs exclusive start; partial answers; a stale scan asks nothing more.
+- `find-cells.test.ts`: rows parsed for a near, far and absent match; the text
+  screen against random records, damaged bytes and locales; withheld and
+  unreadable rows; slices and cancellation; malformed requests.
+- `find-request.test.ts`: runs over moved, inserted and removed rows; walking order.
 - `find-model.test.ts`: `is_find_hotkey` accepts `Cmd+F` / `Ctrl+F`, rejects
   `Cmd+Ctrl+F`, `Alt`, `Shift`.
 - Grid-level tests (existing GridShell harness): a pending edit's text is found

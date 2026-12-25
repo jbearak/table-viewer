@@ -9,6 +9,7 @@ import {
 import { parse_cell_highlight_key } from './cell-highlights';
 import { CompareDataSource } from './diff-compare/compare-session';
 import { clamp_row_height } from './webview/row-heights';
+import { find_cells, find_cells_request_valid } from './find-cells';
 import { deep_clone_and_freeze } from './immutable';
 import { compute_column_histogram, type ColumnHistogram } from './histograms';
 import type {
@@ -115,6 +116,7 @@ export interface PanelLike {
 }
 
 type SetTransformMessage = Extract<WebviewMessage, { type: 'setTransform' }>;
+type FindAnswer = Extract<HostMessage, { type: 'findCells' }>['answer'];
 type TransformCommit = (
     message: SetTransformMessage,
     state: SheetTransformState,
@@ -531,6 +533,8 @@ export class ViewerPanelCore {
     private readonly histogram_cache: HistogramLruCache;
     private readonly histogram_operations = new Map<string, TransformOperationToken>();
     private formula_calculation_operation = 0;
+    /** The Find search under way: one at a time, the latest. */
+    private active_find?: Extract<WebviewMessage, { type: 'requestFindCells' }>;
     /**
      * Bumped per kind by each formula question (the Save warnings' review,
      * the conflict notice's impact count), so only the latest of each kind
@@ -1055,7 +1059,16 @@ export class ViewerPanelCore {
         if (this.disposed) return;
         if (msg.type === 'requestRows') {
             await this.handle_row_request(msg);
+        } else if (msg.type === 'requestFindCells') {
+            await this.handle_find_cells(msg);
+        } else if (msg.type === 'cancelFindCells') {
+            if (this.active_find?.requestId === msg.requestId) this.active_find = undefined;
         } else if (msg.type === 'setTransform') {
+            // The rows are about to move, and the search would take turns with
+            // the sort. Said to the window, which may not have ended it itself.
+            const search = this.active_find;
+            this.active_find = undefined;
+            if (search !== undefined) void this.post_find_answer(search, 'stopped', this.receiver_epoch);
             await this.handle_set_transform(msg);
         } else if (msg.type === 'requestFilterHistogram') {
             await this.handle_histogram_request(msg);
@@ -1070,6 +1083,50 @@ export class ViewerPanelCore {
         } else if (msg.type === 'requestFormulaImpact') {
             await this.handle_formula_impact(msg);
         }
+    }
+
+    /**
+     * Answer one Find request. Nothing is posted once a newer search, a
+     * cancel, a reload, another view or another window has replaced it: the
+     * window has stopped waiting for it by then.
+     */
+    private async handle_find_cells(
+        msg: Extract<WebviewMessage, { type: 'requestFindCells' }>,
+    ): Promise<void> {
+        if (msg.generation !== this._generation || typeof msg.requestId !== 'string') return;
+        const receiver_epoch = this.receiver_epoch;
+        const source_generation = this._source_generation;
+        this.active_find = msg;
+        const cancelled = () => this.disposed
+            || this.active_find !== msg
+            || this.receiver_epoch !== receiver_epoch
+            || this._generation !== msg.generation;
+        let answer: FindAnswer | undefined = 'stopped';
+        try {
+            if (find_cells_request_valid(msg, this.source, (sheet_index) => (
+                this.transform_indices.get(sheet_index)?.length
+                    ?? this.source.meta().sheets[sheet_index].rowCount
+            ))) {
+                answer = await find_cells(
+                    this.source, this.transform_indices.get(msg.sheetIndex), msg, cancelled,
+                );
+            }
+        } catch (error) {
+            if (is_source_file_changed(error)) answer = 'unavailable';
+            else console.error('Find failed', error);
+            this.note_read_failure(error, source_generation);
+        }
+        if (answer === undefined || cancelled()) return;
+        this.active_find = undefined;
+        await this.post_find_answer(msg, answer, receiver_epoch);
+    }
+
+    private post_find_answer(
+        { requestId, generation }: Extract<WebviewMessage, { type: 'requestFindCells' }>,
+        answer: FindAnswer,
+        receiver_epoch: number,
+    ): Promise<boolean> {
+        return this.post({ type: 'findCells', requestId, generation, answer }, receiver_epoch);
     }
 
     private cancel_formula_calculation(

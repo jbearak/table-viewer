@@ -9,6 +9,7 @@ import {
     type RichTextSegment,
 } from './rich-text-layout';
 import { choose_diff_mode, word_diff } from './word-diff';
+import { persisted_displayed_text } from '../displayed-cell-text';
 import { UNKNOWN_XLSX_FORMULA_RESULT } from '../xlsx-formula';
 
 /**
@@ -206,14 +207,6 @@ function formula_result_replaces_base(base: string): boolean {
     // value for, not a value the user changed — a strikethrough "?? → result"
     // would misread as a diff, so the calculated result simply stands in.
     return base === '' || base === UNKNOWN_XLSX_FORMULA_RESULT;
-}
-
-function persisted_displayed_text(
-    c: RenderedCell | null | undefined,
-    show_formatting: boolean,
-): string {
-    if (c?.formulaResultPending) return UNKNOWN_XLSX_FORMULA_RESULT;
-    return show_formatting ? c?.formatted ?? '' : c?.raw ?? '';
 }
 
 /**
