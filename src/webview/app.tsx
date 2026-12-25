@@ -180,6 +180,7 @@ import {
     normalize_complete_per_file_state,
     normalize_workbook_snapshot_state,
     type ExcelHeaderSnapshotResult,
+    type NormalizedPerFileState,
     type RetainedSnapshotCommandResult,
     type StructuralEditingCapability,
     type UnresolvedLfsObject,
@@ -1281,6 +1282,20 @@ interface TailRemovalRefusal {
     readonly tailRemovalId: string;
 }
 
+type StoredLayout = Pick<NormalizedPerFileState, 'activeSheetIndex' | 'showFormatting' | 'tabOrientation'>;
+
+/** The parts of the layout that are no longer as they were `shown`. */
+function layout_chosen_since(shown: StoredLayout, now: PerFileState | StoredLayout): Partial<StoredLayout> {
+    const current: StoredLayout = {
+        activeSheetIndex: now.activeSheetIndex ?? 0,
+        showFormatting: now.showFormatting,
+        tabOrientation: now.tabOrientation ?? null,
+    };
+    return Object.fromEntries((Object.keys(current) as (keyof StoredLayout)[])
+        .filter((part) => JSON.stringify(current[part]) !== JSON.stringify(shown[part]))
+        .map((part) => [part, current[part]]));
+}
+
 export function App(): React.JSX.Element {
     const [meta, set_meta] = useState<WorkbookMeta | null>(null);
     const [generation, set_generation] = useState(0);
@@ -1736,6 +1751,8 @@ export function App(): React.JSX.Element {
     /** The one sheet with rows to show while the rest of the workbook is read. */
     const [first_rows_of, set_first_rows_of] = useState<number | undefined>(undefined);
     const first_rows_of_ref = useRef<number | undefined>(undefined);
+    /** The stored layout they were shown with, to tell what is chosen on them. */
+    const first_rows_layout_ref = useRef<StoredLayout | undefined>(undefined);
     /** Those rows are of a workbook that could not be read. */
     const [first_rows_withdrawn, set_first_rows_withdrawn] = useState(false);
     // A side of this panel is an unfetched Git LFS object. Snapshot-delivered
@@ -5886,15 +5903,14 @@ export function App(): React.JSX.Element {
                             : undefined;
                     // The rest of a workbook follows its first rows. The host
                     // stores nothing for those, so the layout chosen on them is
-                    // only here, and is sent again below.
-                    const keeps_early_layout = first_rows_of_ref.current !== undefined && !sheets_moved;
+                    // only here, and is sent again below. What was not chosen
+                    // here may have been in another window meanwhile.
+                    const early_layout = first_rows_layout_ref.current === undefined || sheets_moved
+                        ? {}
+                        : layout_chosen_since(first_rows_layout_ref.current, state_ref.current);
+                    const keeps_early_layout = Object.keys(early_layout).length > 0;
                     const refresh_authoritative_state = durable_refresh_state && keeps_early_layout
-                        ? {
-                            ...durable_refresh_state,
-                            activeSheetIndex: state_ref.current.activeSheetIndex ?? 0,
-                            showFormatting: state_ref.current.showFormatting,
-                            tabOrientation: state_ref.current.tabOrientation ?? null,
-                        }
+                        ? { ...durable_refresh_state, ...early_layout }
                         : durable_refresh_state;
                     // Normalization derives the current renderable highlight
                     // projection, so compute it once for the 'initial' branch.
@@ -6612,6 +6628,9 @@ export function App(): React.JSX.Element {
                     // `lfs_resolving`.
                     set_unresolved_lfs(snapshot.configuration.unresolvedLfs);
                     first_rows_of_ref.current = snapshot.configuration.firstRowsOf;
+                    first_rows_layout_ref.current = snapshot.configuration.firstRowsOf === undefined
+                        ? undefined
+                        : initial_normalized_state ?? durable_refresh_state;
                     set_first_rows_of(snapshot.configuration.firstRowsOf);
                     set_first_rows_withdrawn(false);
                     meta_ref.current = snapshot.meta;

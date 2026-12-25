@@ -57,7 +57,8 @@ function held_opener() {
     return { port, jobs, hold(next = true) { hold = next; } };
 }
 
-function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_opener>; state?: PerFileState; bytes?: Uint8Array } = {}) {
+function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_opener>; state?: PerFileState; bytes?: Uint8Array;
+    store?: ReturnType<typeof versioned_state_store> } = {}) {
     const files = new Map([[FILE, { bytes: options.bytes ?? workbook('b', 'a', 'c'), mtime: 1 }], [ORIGINAL, { bytes: workbook('b'), mtime: 1 }]]);
     const file = files.get(FILE)!;
     const at = (resource: unknown) => files.get((resource as { fsPath: string }).fsPath)!;
@@ -69,7 +70,7 @@ function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_op
     });
     const opener = options.opener ?? held_opener();
     const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
-    const store = versioned_state_store({ excelFirstRowHeaders: { Data: 'off' }, ...options.state });
+    const store = options.store ?? versioned_state_store({ excelFirstRowHeaders: { Data: 'off' }, ...options.state });
     const controller: ViewerController = attach_viewer(
         panel as unknown as Parameters<typeof attach_viewer>[0],
         vscode_mock.Uri.file(FILE) as unknown as vscode.Uri,
@@ -411,6 +412,42 @@ describe('an .xlsx whose first rows are shown while it parses', () => {
         void second.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
         await parsing(second, 1);
         expect(second.opener.jobs[0]!.firstRowsOf).toBeUndefined();
+    });
+
+    it('reads the workbook again, still showing first rows, when another window changes the header row', async () => {
+        // The file is known already, so the change is to the very revision shown.
+        const loaded = async (store?: Viewer['store']) => {
+            const viewer = attach({ bytes: long_workbook(), store });
+            void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+            await vi.waitFor(() => expect(viewer.snapshots().at(-1)?.configuration).not.toHaveProperty('firstRowsOf'));
+            expect(viewer.snapshots()).not.toEqual([]);
+            await viewer.applied();
+            return viewer;
+        };
+        const before = await loaded();
+        const viewer = attach({ bytes: long_workbook(), store: before.store });
+        before.panel.dispose();
+        await before.controller.drain();
+        viewer.opener.hold();
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(1));
+        expect(viewer.snapshots()[0]!.configuration.firstRowsOf).toBe(0);
+        await viewer.applied();
+
+        const other = await loaded(before.store);
+        const shown = other.snapshots().at(-1)!;
+        await other.send({ type: 'setExcelFirstRowHeader', requestId: 'header', sheetIndex: 0, sheetName: 'Data', enabled: true,
+            generation: shown.generation, sourceGeneration: shown.sourceGeneration } as WebviewMessage);
+        await parsing(viewer, 2);
+        expect(viewer.opener.jobs[0]!.signal.aborted).toBe(true);
+        await idle();
+        expect(viewer.snapshots().at(-1)!.configuration.firstRowsOf).toBe(0);
+        request(viewer, 'far', LONG - 50);
+        await idle();
+        expect(rows(viewer, 'far')).toBeUndefined();
+
+        const last = await whole(viewer, 1);
+        expect(last.meta.sheets[0]).toMatchObject({ rowCount: LONG - 1, excelFirstRowHeader: { active: true } });
     });
 
     it('asks for none again on a reload', async () => {

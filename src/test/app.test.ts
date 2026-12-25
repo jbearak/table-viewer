@@ -34992,6 +34992,26 @@ describe('the first rows of an .xlsx, shown while the rest is read', () => {
         ]);
     });
 
+    it('takes the layout another window stored meanwhile, but for what was chosen here', async () => {
+        const post_message = await show_first_rows();
+        const formatted = grid_stub().getAttribute('data-show-formatting') === 'true';
+        post_message.mockClear();
+        await show_whole({ state: { showFormatting: [!formatted], tabOrientation: 'vertical' } });
+        expect(grid_stub().getAttribute('data-show-formatting')).toBe(String(!formatted));
+        expect(sent(post_message, 'stateChanged')).toEqual([]);
+    });
+
+    it('stores only what was chosen here over what another window stored meanwhile', async () => {
+        const post_message = await show_first_rows();
+        const formatted = grid_stub().getAttribute('data-show-formatting') === 'true';
+        await click_sheet_tab('Other');
+        post_message.mockClear();
+        await show_whole({ state: { showFormatting: [!formatted] } });
+        expect(sent(post_message, 'stateChanged')).toEqual([
+            expect.objectContaining({ state: expect.objectContaining({ activeSheetIndex: 1, showFormatting: [!formatted] }) }),
+        ]);
+    });
+
     it('takes no edit, and offers no size, highlight, column or header change, until the rest is here', async () => {
         const { post_message } = await render_app();
         const headed = make_meta(['Large']);

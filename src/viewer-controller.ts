@@ -11105,6 +11105,9 @@ export function attach_viewer(
                     if (
                         exact_basis
                         && core
+                        // Only the first rows are here: what this publishes
+                        // would pass them for the whole workbook.
+                        && (first_rows === undefined || source_observation !== undefined)
                         && source instanceof ExcelHeaderDataSource
                         && current_adoption?.resources.source === source
                         && current_adoption.resources.core === core
