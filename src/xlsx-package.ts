@@ -68,10 +68,12 @@ import {
     get_tag_attr,
     index_of_bytes,
     opening_tag_text,
+    indexed_row_elements,
     scan_rows,
     utf8_text,
     worksheet_scan_input,
     xml_character_data,
+    type RowElementIndex,
     type Span,
 } from './ooxml-worksheet-scan';
 import {
@@ -585,17 +587,18 @@ export function capture_xlsx_append_row_format(
     header_source_row?: number,
     viewer_row_height?: number,
     anchor_row?: number | null,
+    row_elements?: RowElementIndex,
 ): XlsxPendingRowFormat {
-    return capture_xlsx_append_row_formats(raw, sheet_index, [{
+    return xlsx_append_row_format_reader(raw, sheet_index, [{
         source_row_count,
         column_count,
         ...(header_source_row === undefined ? {} : { header_source_row }),
         ...(viewer_row_height === undefined ? {} : { viewer_row_height }),
         ...(anchor_row === undefined ? {} : { anchor_row }),
-    }])[0];
+    }], row_elements)(0);
 }
 
-/** One {@link capture_xlsx_append_row_format} request, for the batch form. */
+/** One {@link capture_xlsx_append_row_format} request, for {@link xlsx_append_row_format_reader}. */
 export interface XlsxAppendRowFormatRequest {
     readonly source_row_count: number;
     readonly column_count: number;
@@ -606,31 +609,20 @@ export interface XlsxAppendRowFormatRequest {
 
 /**
  * {@link capture_xlsx_append_row_format} for several rows of one worksheet,
- * opening the package and scanning the worksheet once for all of them. A save
- * that appends many rows captures each one's format: one scan per row made it
- * rows × worksheet size.
- */
-export function capture_xlsx_append_row_formats(
-    raw: Uint8Array,
-    sheet_index: number,
-    requests: readonly XlsxAppendRowFormatRequest[],
-): XlsxPendingRowFormat[] {
-    const format_at = xlsx_append_row_format_reader(raw, sheet_index, requests);
-    return requests.map((_request, index) => format_at(index));
-}
-
-/**
- * The batch capture, one request at a time: the package is opened and the
- * worksheet scanned up front, and each request's own checks run only when it
- * is read, so a caller comparing rows in order sees the first row's error or
- * mismatch first, as it did with one capture per row.
+ * opening the package and reading the worksheet once for all of them. That is
+ * done up front, and each request's own checks run only when it is read, so a
+ * caller reading rows in order sees the first row's error or mismatch first,
+ * as it did with one capture per row.
+ *
+ * For `row_elements`, see {@link xlsx_saved_append_row_reader}.
  */
 export function xlsx_append_row_format_reader(
     raw: Uint8Array,
     sheet_index: number,
     requests: readonly XlsxAppendRowFormatRequest[],
+    row_elements?: RowElementIndex,
 ): (index: number) => XlsxPendingRowFormat {
-    return xlsx_saved_append_row_reader(raw, sheet_index, requests).format_at;
+    return xlsx_saved_append_row_reader(raw, sheet_index, requests, row_elements).format_at;
 }
 
 const COMMENTS_RELATIONSHIP_SUFFIX = '/relationships/comments';
@@ -1251,12 +1243,6 @@ function moved_note_parts(
 }
 
 /**
- * {@link xlsx_append_row_format_reader}, plus the rows of the same worksheet
- * that carry a note, read from the same opened package. A saved appended row
- * that another program has since given a note is no longer the row that was
- * saved: removing it would leave the note behind for the next row there.
- */
-/**
  * What a stored `<c>` is, as one letter: `f` for any formula (whatever the
  * reader renders of it, a What-If data table or a shared formula without its
  * master included), `t` text (shared, inline or a formula-less `str`), `b`
@@ -1459,10 +1445,22 @@ function holds_text(xml: Uint8Array, name: string, from: number, to: number, eve
     return false;
 }
 
+/**
+ * {@link xlsx_append_row_format_reader}, plus the rows of the same worksheet
+ * that carry a note, read from the same opened package. A saved appended row
+ * that another program has since given a note is no longer the row that was
+ * saved: removing it would leave the note behind for the next row there.
+ *
+ * `row_elements` is the worksheet's index from the structural support scan of
+ * these same bytes, which has also shown that the worksheet is writable. With
+ * it only the requested rows are read; without it, or for a row that several
+ * elements describe, the whole worksheet is checked and scanned.
+ */
 export function xlsx_saved_append_row_reader(
     raw: Uint8Array,
     sheet_index: number,
     requests: readonly XlsxAppendRowFormatRequest[],
+    row_elements?: RowElementIndex,
 ): {
     readonly format_at: (index: number) => XlsxPendingRowFormat;
     readonly note_rows: () => ReadonlySet<number>;
@@ -1528,38 +1526,45 @@ export function xlsx_saved_append_row_reader(
     const content = read_part_bytes(zip, `/${part.path}`);
     if (!content) throw new Error('Could not read a worksheet to append');
     const xml = worksheet_scan_input(content);
-    const sheet_data = writable_worksheet_sheet_data(xml).element;
+    const wanted_rows = new Set<number>();
+    for (const row of template_rows) if (row !== null) wanted_rows.add(row);
+    const elements = row_elements && indexed_row_elements(row_elements, wanted_rows);
+    const sheet_data = elements === undefined ? writable_worksheet_sheet_data(xml).element : undefined;
 
     const styles = read_part_bytes(zip, '/xl/styles.xml') ?? new Uint8Array();
 
-    // One scan for every template row: each row's cells in document order,
-    // with their raw `s` attribute.
-    const wanted_rows = new Set<number>();
-    for (const row of template_rows) if (row !== null) wanted_rows.add(row);
+    // Each template row's cells in document order, with their raw `s` attribute.
     const shared_indices = new Set<number>();
     const row_cells = new Map<number, { col: number; raw_style: string | null; kind: string | null }[]>();
-    const rows: ReturnType<typeof scan_rows> = wanted_rows.size === 0
-        ? new Map()
-        : scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
-            capture_cell: (row) => wanted_rows.has(row),
-            on_cell: (row, col, cell) => {
-                let cells = row_cells.get(row);
-                if (cells === undefined) {
-                    cells = [];
-                    row_cells.set(row, cells);
-                }
-                const type = get_tag_attr(xml, cell.start, cell.inner_start, 't');
-                if (type === 's') {
-                    const value = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
-                    if (value) shared_indices.add(Number(xml_character_data(xml, value.inner_start, value.inner_end)));
-                }
-                cells.push({
-                    col,
-                    raw_style: get_tag_attr(xml, cell.start, cell.inner_start, 's'),
-                    kind: stored_kind_of_cell(xml, cell, type),
-                });
-            },
+    const on_cell = (row: number, col: number, cell: Span): void => {
+        let cells = row_cells.get(row);
+        if (cells === undefined) {
+            cells = [];
+            row_cells.set(row, cells);
+        }
+        const type = get_tag_attr(xml, cell.start, cell.inner_start, 't');
+        if (type === 's') {
+            const value = find_first_element(xml, 'v', cell.inner_start, cell.inner_end);
+            if (value) shared_indices.add(Number(xml_character_data(xml, value.inner_start, value.inner_end)));
+        }
+        cells.push({
+            col,
+            raw_style: get_tag_attr(xml, cell.start, cell.inner_start, 's'),
+            kind: stored_kind_of_cell(xml, cell, type),
         });
+    };
+    let rows: ReturnType<typeof scan_rows> = new Map();
+    if (sheet_data !== undefined && wanted_rows.size > 0) {
+        rows = scan_rows(xml, sheet_data.inner_start, sheet_data.inner_end, {
+            capture_cell: (row) => wanted_rows.has(row),
+            on_cell,
+        });
+    }
+    for (const [row, { start, end }] of elements ?? []) {
+        // A row's element can also hold cells that name another row.
+        const owners = scan_rows(xml, start, end, { capture_cell: (cell_row) => cell_row === row, on_cell }).get(row);
+        if (owners) rows.set(row, owners);
+    }
 
     const styles_text = styles.length === 0 ? null : Buffer.from(styles).toString('utf8');
     let parsed_styles: {
@@ -1740,7 +1745,7 @@ export function xlsx_saved_append_row_reader(
     let row_digest: ReturnType<typeof row_xml_digest_reader> | undefined;
     const digest_reader = () => row_digest ??= row_xml_digest_reader(
         xml,
-        sheet_data,
+        sheet_data ?? worksheet_sheet_data_element(xml)!,
         shared_indices,
         () => read_part_bytes(zip, '/xl/sharedStrings.xml'),
         // Checked: a part that doesn't parse throws, and leaves a row

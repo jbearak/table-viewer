@@ -1,7 +1,7 @@
 /**
  * What the host learns about an `.xlsx` package's structure once per source
- * generation: the per-part digests its Structural Basis is made of, and the
- * structural support scan.
+ * generation: the per-part digests its Structural Basis is made of, the
+ * structural support scan, and where that scan found each worksheet's rows.
  *
  * The design ("External changes") makes an `.xlsx` worksheet's Structural
  * Basis the SHA-256 digests of the parts the save planner reads to restructure
@@ -28,7 +28,9 @@ import {
     unanchorable_formula_refusal,
     type FormulaAnchorabilityCheck,
     type WorksheetStructuralSupport,
+    type XlsxStructuralSupportOptions,
 } from './xlsx-structural-support';
+import { index_row_elements, type RowElementIndex } from './ooxml-worksheet-scan';
 import { release_bytes } from './release-bytes';
 import { ZipPackage } from './zip-package';
 
@@ -50,6 +52,12 @@ export interface XlsxStructuralObservation {
     readonly parts?: XlsxPartDigests;
     /** Per worksheet in reader order; undefined when the scan itself failed. */
     readonly support?: readonly WorksheetStructuralSupport[];
+    /**
+     * Per worksheet in reader order: where its rows are, noted by the support
+     * scan so that inserting a row reads one row and not the whole worksheet.
+     * A worksheet the cell writer refuses has none.
+     */
+    readonly rowElements?: readonly (RowElementIndex | undefined)[];
 }
 
 /** Rule 5 of the allowlist: the reference tokenizer decides what can be anchored. */
@@ -87,20 +95,26 @@ export function xlsx_part_digests(raw: Uint8Array): XlsxPartDigests | undefined 
 }
 
 /** The structural support scan with the tokenizer wired in, or undefined when it cannot run. */
-export function xlsx_structural_support(raw: Uint8Array): readonly WorksheetStructuralSupport[] | undefined {
+export function xlsx_structural_support(
+    raw: Uint8Array,
+    on_rows?: XlsxStructuralSupportOptions['on_rows'],
+): readonly WorksheetStructuralSupport[] | undefined {
     try {
-        return Object.freeze(scan_xlsx_structural_support(raw, { formula_is_anchorable }));
+        return Object.freeze(scan_xlsx_structural_support(raw, { formula_is_anchorable, on_rows }));
     } catch {
         return undefined;
     }
 }
 
-/** Both, for one source generation's bytes. */
+/** All of it, for one source generation's bytes. */
 export function observe_xlsx_structure(raw: Uint8Array): XlsxStructuralObservation {
     const parts = xlsx_part_digests(raw);
-    const support = parts === undefined ? undefined : xlsx_structural_support(raw);
+    const rowElements: (RowElementIndex | undefined)[] = [];
+    const support = parts === undefined ? undefined : xlsx_structural_support(raw, (sheet_index, rows) => {
+        rowElements[sheet_index] = index_row_elements(rows);
+    });
     return Object.freeze({
         ...(parts === undefined ? {} : { parts }),
-        ...(support === undefined ? {} : { support }),
+        ...(support === undefined ? {} : { support, rowElements }),
     });
 }
