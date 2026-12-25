@@ -64,7 +64,7 @@ import {
 import { prepare_csv_serializer, serialize_delimited_values } from './serialize-csv';
 import { SqliteFileStateError } from './sqlite-file-state-errors';
 import { pending_version_ids, stored_cell_kind_of, VersionDirectoryFullError } from './cell-version-pages';
-import { XlsxCellVersions, version_keys, capture_written_cells, ABSENT_CELL } from './xlsx-cell-versions';
+import { XlsxCellVersions, version_keys, ABSENT_CELL } from './xlsx-cell-versions';
 import { is_cell_version, stored_cell_reads_as, stored_cells_match, type StoredCell, type StoredCellWrite } from './stored-cell';
 import {
     MAX_STORED_CELL_RECEIPT_CELLS,
@@ -77,7 +77,6 @@ import {
 import {
     create_xlsx_formula_write_plan,
     capture_xlsx_append_row_format,
-    write_xlsx_workbook_cell_edits,
     xlsx_append_style_dependency_fingerprint,
     xlsx_stored_cell_kinds,
     xlsx_stored_cell_reader,
@@ -86,7 +85,9 @@ import {
     type XlsxFormulaWritePlan,
 } from './xlsx-package';
 import {
+    run_xlsx_workbook_write_job,
     xlsx_workbook_write_job,
+    type XlsxWorkbookWriteOutput,
     type XlsxWorkbookWriterPort,
 } from './xlsx-workbook-write-job';
 import {
@@ -2467,27 +2468,21 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                 options?: Parameters<typeof xlsx_workbook_write_job>[2],
                 stored?: typeof on_stored_cells,
             ): Uint8Array | Promise<Uint8Array> => {
-                if (input.xlsx_workbook_writer === undefined) {
-                    const bytes = write_xlsx_workbook_cell_edits(raw, planned, {
-                        ...options,
-                        onCellsAsValues: (counts) => { cells_as_values.counts = counts; },
-                        ...(stored === undefined || capture_revisions ? {} : { onStoredCells: stored }),
-                        ...(stored === undefined || stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
-                    });
-                    if (capture_revisions && stored) capture_written_cells(raw, bytes, stored_cell_keys ?? [], stored);
-                    return bytes;
-                }
-                return input.xlsx_workbook_writer.write(xlsx_workbook_write_job(raw, planned, stored === undefined
+                const job = xlsx_workbook_write_job(raw, planned, stored === undefined
                     ? options
                     : {
                         ...options,
                         captureStoredCells: capture_revisions ? 'revisions' : true,
                         ...(stored_cell_keys === undefined ? {} : { storedCellKeys: stored_cell_keys }),
-                    })).then((output) => {
+                    });
+                const finish = (output: XlsxWorkbookWriteOutput): Uint8Array => {
                     if (output.cellsAsValues !== undefined) cells_as_values.counts = output.cellsAsValues;
                     for (const sheet of output.storedCells ?? []) stored?.(sheet.sheetIndex, sheet.cells);
                     return output.bytes;
-                });
+                };
+                return input.xlsx_workbook_writer === undefined
+                    ? finish(run_xlsx_workbook_write_job(job))
+                    : input.xlsx_workbook_writer.write(job).then(finish);
             };
             if (!structural_save) {
                 return write(

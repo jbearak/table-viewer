@@ -239,8 +239,8 @@ export interface XlsxWriteOptions {
     /**
      * Told of each cell element this write replaces or inserts, from the pass
      * that writes it: the element it replaces (`null` where none was) and
-     * the one it writes. For a Save's receipt of what it wrote over, at no
-     * cost of another read of the worksheet.
+     * the one it writes (`''` where it leaves none). For a Save's receipt of
+     * what it wrote over, at no cost of another read of the worksheet.
      */
     readonly on_cell_written?: (row: number, col: number, before: XlsxWrittenCellXml | null, after: string) => void;
 }
@@ -2909,6 +2909,9 @@ function apply_cell_edits_bytes(
         else by_row.set(e.row, [e]);
     }
     const cells_by_row = new Map<number, Map<number, Span>>();
+    // Where a file names a cell twice, the element before the last: the one
+    // that shows once the last is taken out.
+    const shadowed = new Map<string, Span>();
     const rows = assert_writable_sheet_data(xml, structure, {
         capture_cell: (row) => by_row.has(row),
         on_cell: (row, col, cell) => {
@@ -2917,6 +2920,8 @@ function apply_cell_edits_bytes(
                 cells = new Map();
                 cells_by_row.set(row, cells);
             }
+            const earlier = cells.get(col);
+            if (earlier !== undefined) shadowed.set(`${row}:${col}`, earlier);
             cells.set(col, cell);
         },
     });
@@ -3047,13 +3052,14 @@ function apply_cell_edits_bytes(
                         existing_date_serial(xml, cell_span, existing_type, xf, options),
                     );
                 splices.push({ start: cell_span.start, end: cell_span.end, text });
+                const left = text === '' ? shadowed.get(`${e.row}:${e.col}`) : undefined;
                 options.on_cell_written?.(e.row, e.col, {
                     name: /^<([^\s/>]+)/.exec(cell_open_tag)?.[1] ?? 'c',
                     open: cell_open_tag,
                     inner: cell_span.inner_end > cell_span.inner_start
                         ? utf8_text(xml, cell_span.inner_start, cell_span.inner_end)
                         : '',
-                }, text);
+                }, left === undefined ? text : utf8_text(xml, left.start, left.end));
             } else {
                 let inserts = inserts_by_owner.get(row_span);
                 if (!inserts) {

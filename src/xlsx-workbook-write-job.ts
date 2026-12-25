@@ -12,6 +12,7 @@ import {
     type XlsxWorkbookWriteOptions,
     type XlsxWorksheetCellEdits,
     type CellsWrittenAsValues,
+    type XlsxWrittenCells,
 } from './xlsx-package';
 import type { AnchorWorksheetInput } from './formula-anchor-layout';
 import type { StructuredFormulaColumnRename } from './xlsx-formula';
@@ -56,7 +57,7 @@ export interface XlsxWorkbookWriterPort {
 export function xlsx_workbook_write_job(
     raw: Uint8Array,
     worksheets: readonly XlsxWorksheetCellEdits[],
-    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure' | 'onCellsAsValues' | 'onStoredCells'> & {
+    options?: Omit<XlsxWorkbookWriteOptions, 'formulaDependencies' | 'structure' | 'onCellsAsValues' | 'onStoredCells' | 'onWrittenCells'> & {
         readonly structure?: Omit<NonNullable<XlsxWorkbookWriteOptions['structure']>, 'onRestructured'>;
         readonly captureStoredCells?: true | 'revisions';
     },
@@ -89,6 +90,7 @@ export function xlsx_workbook_write_job(
 export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWorkbookWriteOutput {
     let as_values: CellsWrittenAsValues | undefined;
     const stored_cells: { sheetIndex: number; cells: readonly StoredCellWrite[] }[] = [];
+    const written = new Map<number, XlsxWrittenCells>();
     const options: XlsxWorkbookWriteOptions = {
         onCellsAsValues: (counts) => { as_values = counts; },
         ...(job.structure === undefined ? {} : { structure: job.structure }),
@@ -102,14 +104,19 @@ export function run_xlsx_workbook_write_job(job: XlsxWorkbookWriteJob): XlsxWork
             onStoredCells: (sheetIndex: number, cells: readonly StoredCellWrite[]) => {
                 stored_cells.push({ sheetIndex, cells });
             },
-            ...(job.storedCellKeys === undefined ? {} : { storedCellKeys: job.storedCellKeys }),
         } : {}),
+        ...(job.captureStoredCells === 'revisions' ? {
+            onWrittenCells: (sheetIndex: number, cells: XlsxWrittenCells) => { written.set(sheetIndex, cells); },
+        } : {}),
+        ...(job.captureStoredCells === undefined || job.storedCellKeys === undefined
+            ? {}
+            : { storedCellKeys: job.storedCellKeys }),
     };
     const bytes = write_xlsx_workbook_cell_edits(job.raw, job.worksheets, options);
     if (job.captureStoredCells === 'revisions') {
         capture_written_cells(job.raw, bytes, job.storedCellKeys ?? [], (sheetIndex, cells) => {
             stored_cells.push({ sheetIndex, cells });
-        });
+        }, written);
     }
     return {
         bytes,
