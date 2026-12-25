@@ -7,6 +7,7 @@ import { CsvDataSource } from './data-source/csv-source';
 import {
     build_source_from_buffer,
     csv_source_from_buffer,
+    type FromBufferOptions,
 } from './data-source/from-buffer';
 import { ExcelHeaderDataSource } from './data-source/excel-header-source';
 import { WithheldRowNotices } from './data-source/row-text-weight';
@@ -314,7 +315,9 @@ import {
     observe_xlsx_structure,
     xlsx_part_digests,
     xlsx_structural_support,
+    type XlsxStructuralObservation,
 } from './xlsx-structural-observation';
+import { is_xlsx_open_out_of_memory } from './xlsx-workbook-opener';
 import type { StructuralAxis } from './xlsx-structural-support';
 import {
     delimited_column_writer,
@@ -692,6 +695,8 @@ export interface ViewerSourceBuildOptions {
     readonly onOpenEstimate?: (bytes: number) => void;
     /** Observable cancellation for long-running file-backed opens. */
     readonly isCancelled?: () => boolean;
+    /** Reads an .xlsx's bytes into its source (`FromBufferOptions.openXlsx`). */
+    readonly openXlsx?: FromBufferOptions['openXlsx'];
 }
 
 interface FileSourceBuildResult {
@@ -869,16 +874,24 @@ function is_watcher_refresh(event: FileRefreshEvent): boolean {
         || event.reason === 'watcherDelete';
 }
 
+/**
+ * `reading`: it may never return, as a read from a stalled disk does not.
+ * `parsing`: a worker has the bytes, and always answers. `built`: returned.
+ */
+type SourceBuildStage = 'reading' | 'parsing' | 'built';
+
 /** A postSave refresh in flight: its load and the bytes it reads. */
 interface PostSaveRefresh {
     readonly seq: number;
     readonly saved_digest: string;
     readonly completion: Promise<FileRefreshSubscriberResult>;
-    /** Whether the current attempt's source build has returned. */
-    built: boolean;
+    /** Where the current attempt's source build is (`SourceBuildStage`). */
+    stage: SourceBuildStage;
+    /** Settles when the current attempt's source build returns. */
+    built: Promise<void>;
     /** Settles when the next attempt starts. */
     next_attempt: Promise<void>;
-    start_next_attempt: () => void;
+    enter(stage: SourceBuildStage): void;
 }
 
 /**
@@ -1091,6 +1104,8 @@ const size_refusal_files = new WeakMap<FileSizeLimitExceededError, string>();
 interface PanelLoadRequest {
     readonly seq: number;
     readonly refreshEvent?: FileRefreshEvent;
+    /** Told as each attempt's source build moves on. */
+    readonly on_build_stage?: (stage: SourceBuildStage) => void;
     /**
      * The sizes the user confirmed with Open Anyway during this load, kept
      * through its stability retries so a deterministic downstream error does
@@ -2829,6 +2844,7 @@ function excel_profile(format: TableFormat): ViewerProfile {
     const base: ViewerProfileBase = {
         build_source(raw, file_path, state, options) {
             return build_source_from_buffer(raw, file_path, {
+                openXlsx: options?.openXlsx,
                 maxOpenBytes: options?.maxOpenBytes,
                 onOpenEstimate: options?.onOpenEstimate,
                 excelHeaderOverrides: sanitize_excel_header_overrides(
@@ -3802,6 +3818,8 @@ export function attach_viewer(
     }
     const transform_commit_barriers = new Set<TransformAuthority>();
     let load_seq = 0;
+    /** Aborted when a newer load supersedes this one, or the panel closes. */
+    let load_abort = new AbortController();
     let latest_refresh_event: FileRefreshEvent | undefined;
     /**
      * The bytes the latest save wrote, until this panel adopts a source. A
@@ -9530,6 +9548,8 @@ export function attach_viewer(
     function supersede_panel_load(): number {
         reset_reload_retry();
         cancel_refresh_retry_wait();
+        load_abort.abort();
+        load_abort = new AbortController();
         return ++load_seq;
     }
 
@@ -9553,9 +9573,12 @@ export function attach_viewer(
              * out of supersede cancellation, which is the failure this
              * parameter exists to prevent. Every caller has a request in hand.
              */
-            load: Pick<PanelLoadRequest, 'seq' | 'refreshEvent'>;
+            load: Pick<PanelLoadRequest, 'seq' | 'refreshEvent' | 'on_build_stage'>;
         },
     ): Promise<SourceCandidate> {
+        // Every caller has just checked that its load is the current one.
+        const { signal } = load_abort;
+        load_request.on_build_stage?.('reading');
         const state = (await read_file_state()).state as PerFileState;
         const stat = await host.fs.stat(uri);
         const max_mib = host.config.max_file_size_mib();
@@ -9661,8 +9684,18 @@ export function attach_viewer(
         // or fails, is discarded, and its original's failure with it.
         let original_failure: { readonly error: unknown } | undefined;
         const original_promise = includeCompareOriginal
-            ? build_compare_original(state, admission, (error) => { original_failure = { error }; })
+            ? build_compare_original(state, admission, signal, (error) => { original_failure = { error }; })
             : Promise.resolve(undefined);
+        // The structure of the bytes `observation.digest` covers, once per
+        // source generation: the snapshot capability, insert admission, and
+        // the save precheck read this one answer. Only bytes that were read
+        // as they are (not an LFS substitute) describe the file a save checks.
+        const observes_structure = structural_editing_enabled
+            && editing_supported
+            && file_format.id === 'xlsx'
+            && raw !== undefined
+            && raw === observed_raw;
+        let xlsx_structure: XlsxStructuralObservation | undefined;
         let modified: DataSource;
         try {
             modified = file_backed_source ?? await profile.build_source(
@@ -9671,6 +9704,10 @@ export function attach_viewer(
                     ...(load_all_csv_rows ? { loadAllRows: true } : {}),
                     ...(open_limit === undefined ? {} : { maxOpenBytes: open_limit }),
                     onOpenEstimate: (bytes: number) => { open_estimate = bytes; },
+                    ...open_xlsx_with(signal, observes_structure, {
+                        on_worker: () => load_request.on_build_stage?.('parsing'),
+                        on_structure: (structure) => { xlsx_structure = structure; },
+                    }),
                 },
             );
         } catch (error) {
@@ -9680,6 +9717,12 @@ export function attach_viewer(
             throw error;
         }
         const original = await original_promise;
+        if (signal.aborted) {
+            // The original may have failed only because this load was stopped.
+            modified.close();
+            original?.source.close();
+            throw signal.reason;
+        }
         if (original_failure !== undefined) warn_compare_unavailable(original_failure.error);
         let adopted = modified;
         let comparison_observation: Readonly<PhysicalSourceObservation> | undefined;
@@ -9759,17 +9802,7 @@ export function attach_viewer(
                 warn_compare_unavailable(error);
             }
         }
-        // The structure of the bytes `observation.digest` covers, once per
-        // source generation: the snapshot capability, insert admission, and
-        // the save precheck read this one answer. Only bytes that were read
-        // as they are (not an LFS substitute) describe the file a save checks.
-        const xlsx_structure = structural_editing_enabled
-            && editing_supported
-            && file_format.id === 'xlsx'
-            && raw !== undefined
-            && raw === observed_raw
-            ? observe_xlsx_structure(raw)
-            : undefined;
+        if (observes_structure) xlsx_structure ??= observe_xlsx_structure(raw!);
         const candidate = new SourceCandidate(adopted, {
             ...observation,
             ...(xlsx_structure === undefined ? {} : { xlsxStructure: xlsx_structure }),
@@ -9791,6 +9824,26 @@ export function attach_viewer(
         return candidate;
     }
 
+    /** Build options that parse an .xlsx off this thread, where the host can, until `signal` aborts. */
+    function open_xlsx_with(
+        signal: AbortSignal,
+        structure: boolean,
+        { on_worker, on_structure }: {
+            readonly on_worker?: () => void;
+            readonly on_structure?: (structure: XlsxStructuralObservation | undefined) => void;
+        } = {},
+    ): Pick<ViewerSourceBuildOptions, 'openXlsx'> {
+        const opener = host.xlsxWorkbookOpener;
+        if (opener === undefined) return {};
+        return {
+            async openXlsx(raw) {
+                const opened = await opener.open({ raw, structure }, { signal, ...(on_worker ? { on_worker } : {}) });
+                on_structure?.(opened.structure);
+                return opened.source;
+            },
+        };
+    }
+
     /**
      * Build the git original through the same profile and per-file state as
      * the modified side, so both sides share projection policy (CSV row caps,
@@ -9803,6 +9856,7 @@ export function attach_viewer(
         state: PerFileState,
         /** The modified side's Open Anyway, which the original shares. */
         admission: FileSizeAdmission | undefined,
+        signal: AbortSignal,
         /** Told why the original could not be built, which degrades to a plain open. */
         on_failure: (error: unknown) => void,
     ): Promise<{
@@ -9876,6 +9930,7 @@ export function attach_viewer(
                     {
                         ...(load_all_csv_rows ? { loadAllRows: true } : {}),
                         ...(open_limit === undefined ? {} : { maxOpenBytes: open_limit }),
+                        ...open_xlsx_with(signal, false),
                     },
                 ),
                 observation: {
@@ -11346,12 +11401,6 @@ export function attach_viewer(
         force: boolean,
         reason: 'ready' | 'fileReload' | 'recovery',
         initial = false,
-        /**
-         * Told, for the current attempt, whether its source build has
-         * returned a candidate: false as each attempt starts, true when its
-         * build returns one.
-         */
-        on_build_state?: (built: boolean) => void,
     ): Promise<FileRefreshSubscriberResult> {
         let attempts = 0;
         let include_compare_original = true;
@@ -11370,7 +11419,6 @@ export function attach_viewer(
             try {
                 const expected_authority = file_coordinator.authority().authorityRevision;
                 const bytes_save_revision = file_coordinator.save_revision();
-                on_build_state?.(false);
                 const build = await build_source_with_file_size_decision(
                     request,
                     initial,
@@ -11379,7 +11427,7 @@ export function attach_viewer(
                 if (build.type === 'stale') return inactive_refresh_result();
                 if (build.type === 'stopped') return { type: 'completed' };
                 candidate = build.candidate;
-                on_build_state?.(true);
+                request.on_build_stage?.('built');
                 if (!load_is_current(request.seq, request.refreshEvent)) {
                     return inactive_refresh_result();
                 }
@@ -11495,6 +11543,7 @@ export function attach_viewer(
                 }
                 last_error = error;
                 file_failure = true;
+                if (is_xlsx_open_out_of_memory(error)) attempts = RELOAD_RETRY_COUNT;
             } finally {
                 dispose_unadopted_candidate(candidate);
             }
@@ -11682,6 +11731,7 @@ export function attach_viewer(
         } catch (error) {
             if (!load_is_current(request.seq)) return false;
             if (error instanceof AlignmentCancelledError) return false;
+            if (is_xlsx_open_out_of_memory(error)) reload_retry_attempts = RELOAD_RETRY_COUNT;
             if (!await schedule_local_refresh_retry_after_file_failure(
                 request,
                 force,
@@ -11753,17 +11803,15 @@ export function attach_viewer(
         if (is_watcher_refresh(event) && post_save !== undefined) {
             // A watcher reporting the save's own write while the postSave
             // refresh is still reading it: as a change, or as a create when
-            // the write replaced the file. A large workbook parses
-            // synchronously, so this report is delivered only once that parse
-            // returns; superseding it would read and parse the same bytes a
-            // second time. Bytes that differ are another writer's, and
-            // supersede as any change does.
+            // the write replaced the file. Superseding the refresh would read
+            // and parse the same bytes a second time. Bytes that differ are
+            // another writer's, and supersede as any change does.
             //
             // The event joins the postSave refresh only once the build of the
-            // attempt it is on has returned, which is when a synchronous parse
-            // lets the report through. A build still running may never return; the
-            // event then supersedes it as before, so a hung parse can still
-            // be recovered by a fresh one.
+            // attempt it is on has returned, or is being parsed by a worker,
+            // which always answers. A build that is still reading may never
+            // return; the event then supersedes it as before, so a hung read
+            // can still be recovered by a fresh one.
             //
             // The check reads the file, so the postSave refresh may finish
             // first. It then covers this event too when no load has started
@@ -11783,7 +11831,7 @@ export function attach_viewer(
             //
             // After its build the postSave has only its currency check,
             // commit and adoption left, which take milliseconds. A joined
-            // event that has waited `POST_SAVE_JOIN_LIMIT_MS` for them takes
+            // event that has then waited `POST_SAVE_JOIN_LIMIT_MS` for them takes
             // the postSave as stalled and refreshes, as it would have before
             // joining; so does one whose postSave starts another attempt.
             session.wake_delivery();
@@ -11792,20 +11840,21 @@ export function attach_viewer(
                 if (
                     await file_holds_bytes(post_save.saved_digest)
                     && load_seq === post_save.seq
-                    && post_save.built
+                    && post_save.stage !== 'reading'
                 ) {
-                    // Joined to the attempt whose build returned: a retry
-                    // starting after it ends the join, since its build may
-                    // never return either.
+                    // Joined to the attempt that is being, or was, parsed: a
+                    // retry starting after it ends the join, since its build
+                    // may never return.
+                    const ended = Promise.race([
+                        post_save.completion.catch(() => undefined),
+                        post_save.next_attempt.then(() => undefined),
+                    ]);
+                    await Promise.race([ended, post_save.built]);
                     let stall_timer: ReturnType<typeof setTimeout> | undefined;
                     const stalled = new Promise<undefined>((resolve) => {
                         stall_timer = setTimeout(() => resolve(undefined), POST_SAVE_JOIN_LIMIT_MS);
                     });
-                    const result = await Promise.race([
-                        post_save.completion.catch(() => undefined),
-                        post_save.next_attempt.then(() => undefined),
-                        stalled,
-                    ]);
+                    const result = await Promise.race([ended, stalled]);
                     clearTimeout(stall_timer);
                     const covered = result !== undefined
                         && load_seq === post_save.seq
@@ -11841,9 +11890,11 @@ export function attach_viewer(
         latest_refresh_event = event;
         if (event.reason === 'postSave') unadopted_saved_digest = event.savedDigest;
         session.wake_delivery();
-        const request = {
+        let tracked: PostSaveRefresh | undefined;
+        const request: PanelLoadRequest = {
             seq: supersede_panel_load(),
             refreshEvent: event,
+            on_build_stage: (stage) => tracked?.enter(stage),
         };
         const projection_recovery = event.reason === 'projectionRecovery';
         // A watcher can supersede the ready-triggered load before any source is
@@ -11851,33 +11902,32 @@ export function attach_viewer(
         // an ordinary reload would leave an empty renderer on "Loading..." after
         // the superseded dialog correctly declines to close a newer request.
         const initial = source_observation === undefined;
-        let tracked: PostSaveRefresh | undefined;
         const completion = run_physical_refresh(
             request,
             projection_recovery,
             projection_recovery ? 'recovery' : 'fileReload',
             initial,
-            (built) => {
-                if (tracked === undefined) return;
-                tracked.built = built;
-                if (!built) tracked.start_next_attempt();
-            },
         );
         watch_refresh_end(completion, request.seq, event);
         if (event.reason === 'postSave' && event.savedDigest !== undefined) {
-            let start_next_attempt!: () => void;
-            const next_attempt = new Promise<void>((resolve) => { start_next_attempt = resolve; });
+            let settle_built!: () => void;
+            let settle_next_attempt!: () => void;
+            const attempt = () => ({
+                built: new Promise<void>((resolve) => { settle_built = resolve; }),
+                next_attempt: new Promise<void>((resolve) => { settle_next_attempt = resolve; }),
+            });
             tracked = {
                 seq: request.seq,
                 saved_digest: event.savedDigest,
                 completion,
-                built: false,
-                next_attempt,
-                start_next_attempt: () => {
-                    const settle_this = start_next_attempt;
-                    tracked!.next_attempt = new Promise<void>((resolve) => {
-                        start_next_attempt = resolve;
-                    });
+                stage: 'reading',
+                ...attempt(),
+                enter: (stage) => {
+                    tracked!.stage = stage;
+                    if (stage === 'built') settle_built();
+                    if (stage !== 'reading') return;
+                    const settle_this = settle_next_attempt;
+                    Object.assign(tracked!, attempt());
                     settle_this();
                 },
             };
@@ -20340,6 +20390,7 @@ export function attach_viewer(
                 'Viewer controller was disposed before the pending-edit flush completed.',
             ));
             load_seq++;
+            load_abort.abort();
             reset_reload_retry();
             cancel_refresh_retry_wait();
             cancel_ready_state_retry_waits();

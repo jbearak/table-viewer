@@ -8,6 +8,7 @@
 // out around, and zoom is simply per-window.
 import { randomUUID } from 'node:crypto';
 import * as path from 'path';
+import { create_worker_xlsx_workbook_opener } from '../../src/xlsx-workbook-opener';
 import { capture_in_worker } from '../../src/xlsx-worker';
 import {
     BrowserWindow,
@@ -78,6 +79,12 @@ const desktop_xlsx_workbook_writer = create_worker_xlsx_workbook_writer({
     worker_path: path.join(__dirname, 'xlsx-workbook-write-worker.js'),
     min_worker_bytes: DEFAULT_MIN_WORKER_BYTES,
     on_fallback: (error) => console.error('The XLSX write worker failed; writing on the main thread', error),
+});
+
+// Shared by every window, so that they parse one at a time. Built beside main.js.
+const desktop_xlsx_workbook_opener = create_worker_xlsx_workbook_opener({
+    worker_path: path.join(__dirname, 'xlsx-workbook-open-worker.js'),
+    on_fallback: (error) => console.error('The XLSX open worker failed; parsing on the main thread', error),
 });
 
 const ERR_ABORTED = -3;
@@ -1665,6 +1672,7 @@ export class ViewerWindowManager {
                 });
                 return response === 0;
             }, this.trusted_git_directories),
+            xlsxWorkbookOpener: desktop_xlsx_workbook_opener,
             xlsxWorkbookWriter: desktop_xlsx_workbook_writer,
             captureXlsxCells: capture_in_worker,
         };

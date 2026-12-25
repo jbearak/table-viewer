@@ -1,0 +1,256 @@
+// The controller while an .xlsx parses on another thread: the panel stays
+// live for all of it, where a parse on this thread let nothing through.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as vscode from 'vscode';
+import { attach_viewer, profile_for, type ViewerController } from '../viewer-controller';
+import { with_in_memory_authority_transactions } from '../state-authority';
+import { XlsxDataSource } from '../data-source/xlsx-source';
+import { transform_schema_for_sheet, type HostMessage, type PerFileState, type WebviewMessage } from '../types';
+import type { WorkbookSnapshot } from '../viewer-snapshot';
+import type { XlsxWorkbookOpenerPort } from '../xlsx-workbook-opener';
+import * as structure from '../xlsx-structural-observation';
+import { build_fixture_xlsx } from './helpers/xlsx-structure-fixture';
+import { versioned_state_store } from './helpers/versioned-state-store';
+import { fake_viewer_host } from './mocks/host-ports';
+import * as vscode_mock from './mocks/vscode';
+
+const FILE = '/tmp/xlsx-open-off-thread.xlsx';
+const ORIGINAL = '/tmp/xlsx-open-off-thread-original.xlsx';
+
+const workbook = (...values: string[]) => build_fixture_xlsx({ sheets: [{ name: 'Data', body: `<sheetData>${
+    values.map((value, index) => `<row r="${index + 1}"><c r="A${index + 1}" t="inlineStr"><is><t>${value}</t></is></c></row>`).join('')
+}</sheetData>` }] });
+
+/** A worker each of whose parses waits to be let go. */
+function held_opener() {
+    const jobs: { raw: Uint8Array; signal: AbortSignal; finish(): void; fail(error: Error): void }[] = [];
+    let hold = false;
+    const port: XlsxWorkbookOpenerPort = {
+        async open(job, { signal, on_worker } = {}) {
+            on_worker?.();
+            await new Promise<void>((resolve, reject) => {
+                jobs.push({ raw: job.raw, signal: signal!, finish: resolve, fail: reject });
+                signal!.addEventListener('abort', () => reject(signal!.reason));
+                if (!hold) resolve();
+            });
+            return {
+                source: await XlsxDataSource.create(job.raw),
+                ...(job.structure ? { structure: structure.observe_xlsx_structure(job.raw) } : {}),
+            };
+        },
+    };
+    return { port, jobs, hold(next = true) { hold = next; } };
+}
+
+function attach(options: { compare?: boolean; opener?: ReturnType<typeof held_opener>; state?: PerFileState } = {}) {
+    const files = new Map([[FILE, { bytes: workbook('b', 'a', 'c'), mtime: 1 }], [ORIGINAL, { bytes: workbook('b'), mtime: 1 }]]);
+    const file = files.get(FILE)!;
+    const at = (resource: unknown) => files.get((resource as { fsPath: string }).fsPath)!;
+    vscode_mock.__setStatImplementation(async (resource) => ({ size: at(resource).bytes.length, mtime: at(resource).mtime }));
+    vscode_mock.__setReadFileImplementation(async (resource) => at(resource).bytes);
+    vscode_mock.__setWriteFileImplementation(async (resource, content) => {
+        at(resource).bytes = content;
+        at(resource).mtime += 1;
+    });
+    const opener = options.opener ?? held_opener();
+    const panel = vscode_mock.window.createWebviewPanel('tableViewer.editor', 'table');
+    const store = versioned_state_store({ excelFirstRowHeaders: { Data: 'off' }, ...options.state });
+    const controller: ViewerController = attach_viewer(
+        panel as unknown as Parameters<typeof attach_viewer>[0],
+        vscode_mock.Uri.file(FILE) as unknown as vscode.Uri,
+        with_in_memory_authority_transactions(store.store),
+        profile_for(FILE),
+        { ...fake_viewer_host, xlsxWorkbookOpener: opener.port },
+        {
+            structuralEditingEnabled: true,
+            requestClose: () => panel.dispose(),
+            ...(options.compare ? { compare: { originalUri: vscode_mock.Uri.file(ORIGINAL) as unknown as vscode.Uri } } : {}),
+        } as Parameters<typeof attach_viewer>[5],
+    );
+    panel.onDidDispose(() => controller.dispose());
+    const messages = () => panel.__messages as HostMessage[];
+    const snapshots = () => messages().flatMap((message): WorkbookSnapshot[] =>
+        message.type === 'workbookSnapshot' ? [message.snapshot] : []);
+    const send = (message: WebviewMessage) => panel.__receive(message);
+    return {
+        file, files, opener, panel, controller, messages, snapshots, send,
+        applied: () => send({ type: 'snapshotApplied', identity: snapshots().at(-1)!.identity, disposition: 'applied' }),
+        change(bytes: Uint8Array) {
+            file.bytes = bytes;
+            file.mtime += 1;
+            return vscode_mock.__getActiveWatchers()[0]!.__fireChange();
+        },
+        /** The first column as the grid would show it now. */
+        async column(request: string) {
+            const { meta } = snapshots().at(-1)!;
+            const { rowCount } = meta.sheets[0]!;
+            const generation = messages().reduce((latest, message) =>
+                message.type === 'workbookSnapshot' ? message.snapshot.generation
+                    : message.type === 'transformInstalled' ? message.view.basis.generation : latest, 0);
+            await send({ type: 'requestRows', sheetIndex: 0, startRow: 0, count: rowCount, requestId: request, generation });
+            const answer = await vi.waitFor(() => {
+                const found = messages().find((message) => message.type === 'rowData' && message.requestId === request);
+                expect(found).toBeDefined();
+                return found as Extract<HostMessage, { type: 'rowData' }>;
+            });
+            return answer.rows.map((row) => row[0]?.raw);
+        },
+    };
+}
+
+type Viewer = ReturnType<typeof attach>;
+async function opened(options: Parameters<typeof attach>[0] = {}): Promise<Viewer> {
+    const viewer = attach(options);
+    await viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+    await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(1));
+    await viewer.applied();
+    return viewer;
+}
+const parsing = (viewer: Viewer, count: number) => vi.waitFor(() => expect(viewer.opener.jobs).toHaveLength(count));
+
+describe('an .xlsx parsed off the main thread', () => {
+    beforeEach(() => vscode_mock.__reset());
+    afterEach(() => {
+        for (const panel of vscode_mock.__getPanels()) panel.dispose();
+        vi.restoreAllMocks();
+    });
+
+    it('opens with the structure the worker found, without scanning it again', async () => {
+        const viewer = attach();
+        viewer.opener.hold();
+        const scans = vi.spyOn(structure, 'observe_xlsx_structure');
+        void viewer.send({ type: 'ready', structuralLayout: 1, cellVersions: true });
+        await parsing(viewer, 1);
+        expect(viewer.snapshots()).toHaveLength(0);
+        viewer.opener.jobs[0]!.finish();
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(1));
+        expect(scans).toHaveBeenCalledTimes(1); // The held worker's own.
+        expect(viewer.snapshots()[0]!.capabilities.structuralEditing!.sheets[0]).toMatchObject({ rows: { supported: true } });
+    });
+
+    it('stops the worker when the panel closes', async () => {
+        const viewer = attach();
+        viewer.opener.hold();
+        const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
+        const ready = viewer.send({ type: 'ready' });
+        await parsing(viewer, 1);
+        viewer.panel.dispose();
+        expect(viewer.opener.jobs[0]!.signal.aborted).toBe(true);
+        await ready;
+        await viewer.controller.drain();
+        expect(viewer.opener.jobs).toHaveLength(1);
+        expect(error).not.toHaveBeenCalled();
+    });
+
+    it('stops the worker when the file changes again, and shows the newest bytes', async () => {
+        const viewer = await opened();
+        viewer.opener.hold();
+        const first = viewer.change(workbook('older'));
+        await parsing(viewer, 2);
+        const second = viewer.change(workbook('newer'));
+        await parsing(viewer, 3);
+        expect(viewer.opener.jobs[1]!.signal.aborted).toBe(true);
+        viewer.opener.jobs[2]!.finish();
+        await Promise.all([first, second]);
+        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(2));
+        await viewer.applied();
+        expect(await viewer.column('after')).toEqual(['newer']);
+    });
+
+    it('parses a save once when its own watcher reports it during the parse', async () => {
+        const viewer = await opened();
+        await viewer.send({ type: 'requestEditSession', requestId: 'edit' });
+        const { editSessionId } = viewer.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
+        viewer.opener.hold();
+        const save = viewer.send({ type: 'saveCsv', operation: { editSessionId, saveRequestId: 'save', worksheets: [{
+            sheetIndex: 0, sheetName: 'Data', edits: { '0:0': 'saved' }, dirtyEdits: { '0:0': { value: 'saved', base: 'b' } },
+        }] } });
+        await parsing(viewer, 2);
+        const reads = vi.fn();
+        const read = viewer.file.bytes;
+        vscode_mock.__setReadFileImplementation(async () => { reads(); return read; });
+        const watcher = vscode_mock.__getActiveWatchers()[0]!.__fireChange();
+        // The report has read the file, found the save's own bytes and joined.
+        await vi.waitFor(() => expect(reads).toHaveBeenCalled());
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(viewer.opener.jobs[1]!.signal.aborted).toBe(false);
+        viewer.opener.jobs[1]!.finish();
+        await Promise.all([save, watcher]);
+        await viewer.controller.drain();
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.reason).toBe('save'));
+        await viewer.applied();
+        expect(viewer.opener.jobs).toHaveLength(2);
+        expect(await viewer.column('saved')).toEqual(['saved', 'a', 'c']);
+    });
+
+    it('keeps an edit and a sort made while a reload parses, and parses once', async () => {
+        const viewer = await opened();
+        await viewer.send({ type: 'requestEditSession', requestId: 'edit' });
+        const { editSessionId } = viewer.messages().find((message) => message.type === 'editSessionResult') as { editSessionId: string };
+        viewer.opener.hold();
+        const reload = viewer.change(workbook('b', 'a', 'c', 'd'));
+        await parsing(viewer, 2);
+        await viewer.send({ type: 'pendingEditsChanged', editSessionId, sequence: 1, sheetIndex: 0, sheetName: 'Data',
+            edits: { '1:0': { value: 'typed', base: 'a' } } });
+        const shown = viewer.snapshots().at(-1)!;
+        await viewer.send({ type: 'setTransform', sheetIndex: 0, requestId: 'sort', generation: shown.generation,
+            sourceGeneration: shown.sourceGeneration, intent: 'user',
+            state: { sort: [{ colIndex: 0, direction: 'desc' }], filters: [], schema: transform_schema_for_sheet(shown.meta.sheets[0]!) } });
+        await vi.waitFor(() => expect(viewer.messages()).toContainEqual(
+            expect.objectContaining({ type: 'transformSettled', requestId: 'sort' })));
+        expect(await viewer.column('sorted')).toEqual(['c', 'b', 'a']);
+        viewer.opener.jobs[1]!.finish();
+        await reload;
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)!.meta.sheets[0]!.rowCount).toBe(4));
+        await viewer.applied();
+        expect(viewer.opener.jobs).toHaveLength(2);
+        const latest = viewer.snapshots().at(-1)!;
+        expect(JSON.stringify(latest.state.pendingEdits)).toContain('typed');
+        expect(latest.state.transforms?.[0]?.sort).toEqual([{ colIndex: 0, direction: 'desc' }]);
+    });
+
+    it('does not call the comparison unavailable because the load was superseded', async () => {
+        const viewer = attach({ compare: true });
+        viewer.opener.hold();
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage');
+        const ready = viewer.send({ type: 'ready' });
+        await parsing(viewer, 2);
+        // This file is read; its original is still parsing when the file changes.
+        viewer.opener.jobs.find(({ raw }) => raw === viewer.file.bytes)!.finish();
+        await new Promise((resolve) => setImmediate(resolve));
+        viewer.opener.hold(false);
+        await Promise.all([ready, viewer.change(workbook('b', 'x'))]);
+        await vi.waitFor(() => expect(viewer.snapshots().at(-1)?.meta.sheets[0]!.rowCount).toBe(2));
+        expect(viewer.snapshots().at(-1)!.configuration).toHaveProperty('gitCompare');
+        expect(warning).not.toHaveBeenCalled();
+    });
+
+    it('says there is not enough memory after one try', async () => {
+        const viewer = await opened();
+        const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
+        viewer.opener.hold();
+        const reload = viewer.change(workbook('large'));
+        await parsing(viewer, 2);
+        viewer.opener.jobs[1]!.fail(Object.assign(
+            new Error('There is not enough memory to open this workbook.'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+        await reload;
+        await vi.waitFor(() => expect(error)
+            .toHaveBeenCalledWith('Failed to reload: There is not enough memory to open this workbook.'));
+        expect(viewer.opener.jobs).toHaveLength(2);
+        // The rows shown before are still there.
+        expect(await viewer.column('kept')).toEqual(['b', 'a', 'c']);
+    });
+
+    it('closes a window that cannot be opened for want of memory after one try', async () => {
+        const viewer = attach();
+        const error = vi.spyOn(vscode_mock.window, 'showErrorMessage');
+        viewer.opener.hold();
+        const ready = viewer.send({ type: 'ready' });
+        await parsing(viewer, 1);
+        viewer.opener.jobs[0]!.fail(Object.assign(new Error('no memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+        await ready;
+        await vi.waitFor(() => expect(error).toHaveBeenCalledWith('no memory'));
+        expect(viewer.opener.jobs).toHaveLength(1);
+        expect(viewer.snapshots()).toHaveLength(0);
+    });
+});

@@ -3,7 +3,7 @@
 // read. Shared by the .xlsx and .xls sources, so a tiny file declaring a huge
 // DIMENSION costs memory for its cells, not for its declared rectangle.
 
-import { ColumnarStore } from './columnar-store';
+import { ColumnarStore, type ColumnarStoreParts } from './columnar-store';
 import type { RenderedCell } from './interface';
 import type { MergeRange } from '../types';
 import { MergeIndex } from '../webview/merge-index';
@@ -13,7 +13,34 @@ import type { SparseCellSink } from './cell-fill';
 export type SheetStore = Pick<ColumnarStore, 'rowCount' | 'read_window' | 'read_rows_indexed' | 'read_columns'> & {
     /** The rows that hold cells, ascending; absent for a dense store. */
     readonly populatedRows?: Int32Array;
+    parts(): ColumnarStoreParts | SparseRowStoreParts;
 };
+
+/** A sparse store as plain data; its merges are the sheet's, which travel with the sheet. */
+export interface SparseRowStoreParts {
+    readonly rows: number;
+    readonly cols: number;
+    readonly populatedRows: Int32Array;
+    readonly inner: ColumnarStoreParts;
+}
+
+export function sheet_store_from_parts(
+    parts: ColumnarStoreParts | SparseRowStoreParts,
+    merges: readonly MergeRange[],
+): SheetStore {
+    if (!('inner' in parts)) return ColumnarStore.from_parts(parts);
+    const { rows, cols, populatedRows, inner } = parts;
+    return new SparseRowStore(
+        rows, cols, row_slots(rows, populatedRows), ColumnarStore.from_parts(inner), new MergeIndex(merges), populatedRows,
+    );
+}
+
+/** Row -> its position in `populated`, or -1. */
+function row_slots(row_count: number, populated: Int32Array): Int32Array {
+    const row_slot = new Int32Array(row_count).fill(-1);
+    populated.forEach((row, slot) => { row_slot[row] = slot; });
+    return row_slot;
+}
 
 const blank_cell = (): RenderedCell => ({ raw: '', formatted: '', bold: false, italic: false, rawType: 'empty' });
 
@@ -35,6 +62,10 @@ class SparseRowStore implements SheetStore {
     ) {}
 
     get rowCount(): number { return this.rows; }
+
+    parts(): SparseRowStoreParts {
+        return { rows: this.rows, cols: this.cols, populatedRows: this.populatedRows, inner: this.inner.parts() };
+    }
 
     read_window(start_row: number, count: number): (RenderedCell | null)[][] {
         return this.read_range(start_row, count, (slot, n) => this.inner.read_window(slot, n),
@@ -121,9 +152,7 @@ export class SparseRowStoreBuilder implements SparseCellSink {
     constructor(private readonly row_count: number, private readonly col_count: number) {}
 
     rows(populated: Int32Array): void {
-        const row_slot = new Int32Array(this.row_count).fill(-1);
-        populated.forEach((row, slot) => { row_slot[row] = slot; });
-        this.row_slot = row_slot;
+        this.row_slot = row_slots(this.row_count, populated);
         this.populated = populated;
         this.inner = new ColumnarStore.Builder(populated.length, this.col_count);
     }

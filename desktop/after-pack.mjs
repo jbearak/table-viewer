@@ -26,10 +26,11 @@ const REQUIRED_NOTICES = [
     'LICENSES.chromium.html',
 ];
 const WINDOWS_PORTABLE_UPDATE_HELPER = 'windows-portable-update-helper.exe';
-// Loaded by path from main.js's directory (desktop/main/xlsx-workbook-writer.ts).
-// Without it every large XLSX save falls back to the main thread, which works
-// and so would go unnoticed.
-const XLSX_WRITE_WORKER = join('dist', 'desktop', 'xlsx-workbook-write-worker.js');
+// Loaded by path from main.js's directory (desktop/main/viewer-windows.ts).
+// Without them every large XLSX open or save falls back to the main thread,
+// which works and so would go unnoticed.
+const XLSX_WORKERS = ['xlsx-workbook-open-worker.js', 'xlsx-workbook-write-worker.js']
+    .map((name) => join('dist', 'desktop', name));
 const PE_MACHINE = new Map([
     [Arch.x64, 0x8664],
     [Arch.arm64, 0xaa64],
@@ -123,8 +124,10 @@ export default async function after_pack(context) {
         }
     }
 
-    if (!await app_has_nonempty_file(resources, XLSX_WRITE_WORKER)) {
-        missing.push(`${XLSX_WRITE_WORKER} (built beside main.js by desktop/build.mjs)`);
+    for (const worker of XLSX_WORKERS) {
+        if (!await app_has_nonempty_file(resources, worker)) {
+            missing.push(`${worker} (built beside main.js by desktop/build.mjs)`);
+        }
     }
 
     if (missing.length > 0) {

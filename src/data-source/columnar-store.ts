@@ -40,6 +40,17 @@ interface StoredColumn {
     numericRaw?: Float64Array;
 }
 
+/** A store's cells as plain data, for another thread to rebuild it from. */
+export interface ColumnarStoreParts {
+    readonly rows: number;
+    readonly cols: number;
+    readonly pool: string[];
+    readonly columns: readonly StoredColumn[];
+    readonly flags: Uint8Array;
+    readonly types: Uint8Array;
+    readonly extras: ReadonlyMap<number, CellExtras>;
+}
+
 export class ColumnarStore {
     private constructor(
         private readonly rows: number,
@@ -52,6 +63,16 @@ export class ColumnarStore {
         /** Keyed by linear cell index (row * cols + col). */
         private readonly extras: ReadonlyMap<number, CellExtras>,
     ) {}
+
+    static from_parts({ rows, cols, pool, columns, flags, types, extras }: ColumnarStoreParts): ColumnarStore {
+        return new ColumnarStore(rows, cols, pool, columns, flags, types, extras);
+    }
+
+    /** The store's own arrays, not copies: once they are moved to another thread, this store is empty. */
+    parts(): ColumnarStoreParts {
+        const { rows, cols, pool, columns, flags, types, extras } = this;
+        return { rows, cols, pool, columns, flags, types, extras };
+    }
 
     get poolSize(): number { return this.pool.length; }
     get rowCount(): number { return this.rows; }

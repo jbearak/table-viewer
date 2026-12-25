@@ -10,6 +10,8 @@ import type { ExcelHeaderOverride } from './interface';
 import { parser_format_for } from '../table-format';
 
 export interface FromBufferOptions {
+    /** Reads an .xlsx's bytes into its source. Default: parse them on this thread. */
+    readonly openXlsx?: (raw: Uint8Array) => Promise<XlsxDataSource>;
     /** CSV/TSV row cap; callers pass the configured limit. Default: unlimited. */
     readonly csvMaxRows?: number;
     /** Excel first-row-header persisted overrides (auto-detect when absent). */
@@ -68,7 +70,7 @@ export async function build_source_from_buffer(
         case 'xlsx':
         case 'xls': {
             const physical = format.id === 'xlsx'
-                ? await XlsxDataSource.create(raw)
+                ? await (options.openXlsx ?? XlsxDataSource.create)(raw)
                 : await XlsDataSource.create(
                     Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength),
                     { maxOpenBytes: options.maxOpenBytes, onOpenEstimate: options.onOpenEstimate },

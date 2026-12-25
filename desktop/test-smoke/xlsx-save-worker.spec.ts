@@ -1,5 +1,5 @@
-// A large XLSX save rebuilds the workbook on a worker thread, so the main
-// process keeps running while it does.
+// A large XLSX workbook is parsed, and rebuilt by a save, on a worker thread,
+// so the main process keeps running while it is.
 //
 // No menu is used and nothing depends on the window holding OS focus.
 import * as fs from 'fs';
@@ -32,7 +32,7 @@ test.afterEach(async () => {
 
 const cell = (column: number, row: number) => page.locator(`#glide-cell-${column}-${row}`);
 
-test('a large XLSX save writes the workbook on a worker thread', async () => {
+test('a large XLSX workbook opens and saves on worker threads', async () => {
     test.setTimeout(240_000);
     const file = path.join(root, 'large.xlsx');
     const rows: string[] = [];
@@ -102,7 +102,13 @@ test('a large XLSX save writes the workbook on a worker thread', async () => {
         description: probe.max_gap.toFixed(1),
     });
     expect(probe.workers.filter((script) => script.endsWith('xlsx-workbook-write-worker.js'))).toHaveLength(1);
+    // The reload after the save.
+    await expect.poll(() => app!.evaluate(() => (globalThis as unknown as { __xlsx_save_probe: { workers: string[] } })
+        .__xlsx_save_probe.workers.filter((script) => script.endsWith('xlsx-workbook-open-worker.js')).length),
+    { timeout: 60_000 }).toBeGreaterThan(0);
     expect(stderr).not.toContain('The XLSX write worker failed');
+    // Neither at launch nor since.
+    expect(stderr).not.toContain('The XLSX open worker failed');
 
     // The file holds the edit, read back the way the viewer reads it.
     await expect.poll(async () => {

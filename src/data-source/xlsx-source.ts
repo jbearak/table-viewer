@@ -9,7 +9,6 @@
 // representations of the same sheet — the transient 2× peak is gone.
 
 import { parse_xlsx_streaming } from '../parse-xlsx';
-import { ColumnarStore } from './columnar-store';
 import type {
     ColumnWindow,
     DataSource,
@@ -23,10 +22,12 @@ import type {
     SheetMeta,
 } from './interface';
 import type { MergeRange } from '../types';
-import { create_xlsx_append_style_dependency_fingerprinter } from '../xlsx-package';
-import { MergeIndex } from '../webview/merge-index';
-import type { RenderedCell } from './interface';
-import { SparseRowStoreBuilder, type SheetStore } from './sparse-row-store';
+import {
+    append_style_dependency_fingerprint_from,
+    read_xlsx_append_style_tables,
+    type AppendStyleTables,
+} from '../xlsx-package';
+import { sheet_store_from_parts, type SheetStore } from './sparse-row-store';
 import { weighed_sheet_store } from './weighed-store';
 
 interface SheetEntry {
@@ -47,26 +48,40 @@ interface SheetEntry {
     store: SheetStore;
 }
 
+/** A read workbook as plain data, for another thread to rebuild its source from. */
+export interface XlsxSourceParts {
+    readonly sheets: readonly (Omit<SheetEntry, 'store'> & { readonly store: ReturnType<SheetStore['parts']> })[];
+    readonly hasFormatting: boolean;
+    readonly warnings: string[];
+    readonly styleTables: AppendStyleTables;
+}
+
+/** The buffers of `parts` that can move to another thread instead of being copied. */
+export function xlsx_source_buffers(parts: XlsxSourceParts): ArrayBuffer[] {
+    const arrays = parts.sheets.flatMap(({ store }) => {
+        const { columns, flags, types } = 'inner' in store ? store.inner : store;
+        return [
+            flags, types, ...('inner' in store ? [store.populatedRows] : []),
+            ...columns.flatMap((column) => Object.values(column) as (Int32Array | Float64Array | undefined)[]),
+        ];
+    });
+    return arrays.flatMap((array) => array === undefined ? [] : [array.buffer as ArrayBuffer]);
+}
+
 export class XlsxDataSource implements DataSource {
     private readonly sheets: SheetEntry[];
     /** Structurally immutable after construction; built once (see constructor). */
     private readonly _meta: WorkbookMeta;
     readonly warnings: string[];
-    private readonly style_dependency_fingerprint: (
-        indexes: readonly (number | null)[],
-        row_style_index?: number,
-    ) => string;
 
     private constructor(
         sheets: SheetEntry[],
         hasFormatting: boolean,
         warnings: string[],
-        raw: Uint8Array,
+        private readonly style_tables: AppendStyleTables,
     ) {
         this.sheets = sheets;
         this.warnings = warnings;
-        this.style_dependency_fingerprint
-            = create_xlsx_append_style_dependency_fingerprinter(raw);
         this._meta = {
             hasFormatting,
             sheets: sheets.map((s) => ({
@@ -136,7 +151,27 @@ export class XlsxDataSource implements DataSource {
                 store,
             };
         });
-        return new XlsxDataSource(sheets, has_formatting, [...parsed.warnings, ...sheet_warnings], buf);
+        return new XlsxDataSource(
+            sheets, has_formatting, [...parsed.warnings, ...sheet_warnings], read_xlsx_append_style_tables(buf),
+        );
+    }
+
+    /** The source `parts` was taken from, on the thread the parts were sent to. */
+    static from_parts({ sheets, hasFormatting, warnings, styleTables }: XlsxSourceParts): XlsxDataSource {
+        return new XlsxDataSource(
+            sheets.map((sheet) => ({ ...sheet, store: sheet_store_from_parts(sheet.store, sheet.merges) })),
+            hasFormatting, warnings, styleTables,
+        );
+    }
+
+    /** This source's own arrays, not copies: once they are moved, it can no longer be read. */
+    parts(): XlsxSourceParts {
+        return {
+            sheets: this.sheets.map((sheet) => ({ ...sheet, store: sheet.store.parts() })),
+            hasFormatting: this._meta.hasFormatting,
+            warnings: this.warnings,
+            styleTables: this.style_tables,
+        };
     }
 
     meta(): WorkbookMeta {
@@ -147,7 +182,7 @@ export class XlsxDataSource implements DataSource {
         cell_style_indexes: readonly (number | null)[],
         row_style_index?: number,
     ): string {
-        return this.style_dependency_fingerprint(cell_style_indexes, row_style_index);
+        return append_style_dependency_fingerprint_from(this.style_tables, cell_style_indexes, row_style_index);
     }
 
     read_rows(sheet_index: number, start_row: number, count: number): RowWindow {
