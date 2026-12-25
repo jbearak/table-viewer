@@ -4,8 +4,9 @@
 // `XlsxDataSource.with_saved_cells`).
 //
 // Any other Save reports nothing and its file is parsed: a cut, a link or
-// formula edit, a value a formula reads, rich text, a renamed column, and a
-// row or column change each alter more than the cells they name.
+// formula edit, a value a formula reads, rich text, a renamed column that a
+// formula names, and a row or column change each alter more than the cells
+// they name.
 import type { RenderedCell } from './data-source/interface';
 
 /** Survives structured clone. */
