@@ -41,14 +41,14 @@ export function rows_are_windowed(count: number): boolean {
  *
  * `place` keeps the same row at the top when one table replaces another. A pixel
  * offset would not: the heights of undrawn rows are estimates, and a new table
- * starts with new ones.
+ * starts with new ones. Without it the list starts at its top.
  */
 export function windowed_rows(
     scroller: HTMLElement,
     table: HTMLTableElement,
     count: number,
     build_row: (index: number) => HTMLTableRowElement,
-    place: RowPlace = { index: 0, offset: 0 },
+    place?: RowPlace,
 ): WindowedRows {
     const blocks: RowBlock[] = [];
     for (let first = 0; first < count; first += ROWS_PER_BLOCK) {
@@ -109,14 +109,17 @@ export function windowed_rows(
             .forEach(({ block, height }) => reserve_block(block, height));
     }
 
-    const start = blocks[Math.min(blocks.length - 1, Math.floor(place.index / ROWS_PER_BLOCK))];
+    const start = blocks[Math.min(blocks.length - 1, Math.floor((place?.index ?? 0) / ROWS_PER_BLOCK))];
     draw_block(start);
     const row_height = start.body.offsetHeight / start.count;
     for (const block of blocks) {
         if (block !== start) reserve_block(block, row_height * block.count);
     }
-    const row = start.body.rows[Math.min(start.count - 1, place.index - start.first)];
-    scroller.scrollTop = row.offsetTop + place.offset;
+    // The top is not the first row's own: the table's header is above that row,
+    // and stays on screen over whatever is scrolled to it.
+    scroller.scrollTop = place === undefined
+        ? 0
+        : start.body.rows[Math.min(start.count - 1, place.index - start.first)].offsetTop + place.offset;
     draw();
 
     return {

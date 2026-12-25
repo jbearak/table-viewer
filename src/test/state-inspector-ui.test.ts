@@ -590,6 +590,7 @@ describe('entries left leased by a departed session', () => {
 
 describe('a list too long to draw whole', () => {
     const ROW = 40;
+    const HEADER = 30;
     const VIEWPORT = 400;
     const COUNT = 2000;
     // Every size is the same, so the default order is by path.
@@ -607,6 +608,7 @@ describe('a list too long to draw whole', () => {
     /** jsdom lays nothing out, so stand in for the few numbers the list reads. */
     beforeEach(() => {
         const height_of = (node: Element): number => {
+            if (node.tagName === 'THEAD') return HEADER;
             if (node instanceof HTMLTableRowElement) {
                 return node.style.height ? parseFloat(node.style.height) : ROW;
             }
@@ -615,7 +617,7 @@ describe('a list too long to draw whole', () => {
         const top_of = (node: Element): number => {
             let top = node instanceof HTMLTableRowElement ? top_of(node.parentElement!) : 0;
             for (let before = node.previousElementSibling; before; before = before.previousElementSibling) {
-                if (before.tagName !== 'THEAD') top += height_of(before);
+                top += height_of(before);
             }
             return top;
         };
@@ -625,8 +627,8 @@ describe('a list too long to draw whole', () => {
         tops.mockImplementation(function (this: HTMLElement) { return top_of(this); });
         vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(VIEWPORT);
         vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
-            return Array.from(this.querySelectorAll('tbody'))
-                .reduce((total, body) => total + height_of(body), 0);
+            return Array.from(this.querySelectorAll('thead, tbody'))
+                .reduce((total, part) => total + height_of(part), 0);
         });
     });
     afterEach(() => { vi.restoreAllMocks(); });
@@ -670,6 +672,16 @@ describe('a list too long to draw whole', () => {
         await click(root.querySelector<HTMLElement>('th[aria-sort]')!);
         expect(checkboxes_built()).toBeLessThan(200);
         expect(root.querySelector('.summary')!.textContent).toContain('2000 files');
+    });
+
+    it('opens at its top, where the pinned header covers no row', async () => {
+        const { root } = await mount(MANY);
+        const scroller = root.querySelector('.table-scroll')!;
+        expect(scroller.scrollTop).toBe(0);
+
+        // Drawing the list again leaves it there.
+        await search(root, 'files');
+        expect(scroller.scrollTop).toBe(0);
     });
 
     it('selects and clears everything the filter shows, drawn or not', async () => {
@@ -719,7 +731,7 @@ describe('a list too long to draw whole', () => {
         const { root } = await mount(MANY);
         await click(checkbox(root, '/files/even-0004.csv')!);
         const height = root.querySelector('.table-scroll')!.scrollHeight;
-        expect(height).toBe(COUNT * ROW);
+        expect(height).toBe(HEADER + COUNT * ROW);
 
         scroll_to(root, height - VIEWPORT);
         expect(drawn(root).at(-1)).toBe('/files/odd-1999.csv');
