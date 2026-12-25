@@ -4280,7 +4280,6 @@ export interface TransformSettledProjection {
     readonly mappingGeneration: number;
 }
 
-/** Messages from extension host to webview. */
 /**
  * One span of a displayed sheet for the host to search (see find-cells.ts).
  * Rows and columns are the grid's own, which the host cannot derive: the
@@ -4328,6 +4327,7 @@ export interface FindCellsAnswer {
     readonly skipped?: true;
 }
 
+/** Messages from extension host to webview. */
 export type HostMessage =
     | { type: 'cellVersionsCaptured'; requestId: string; cells: Readonly<Record<string, import('./stored-cell').CellVersion>> }
     | { type: 'fontChanged'; fontFamily: string | null; fontSize: number | null }
