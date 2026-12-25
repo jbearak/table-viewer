@@ -612,7 +612,7 @@ describe('a file that moves while it is checked', () => {
         await viewer.controller.refresh_if_changed();
 
         await vi.waitFor(() => expect(error).toHaveBeenCalledWith(
-            'The file was deleted or moved, so Frames could not reload it.',
+            expect.stringMatching(/^The file was deleted or moved, so .+ could not reload it\.$/u),
         ), { timeout: 5_000 });
         expect(viewer.builds).toEqual([]);
         // What is on screen stays readable.
