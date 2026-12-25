@@ -2,17 +2,16 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { node_file_system_port } from '../main/desktop-host-ports';
-import { drive_calls_out, on_drive, OVERDUE_MS } from '../../src/drive-queue';
+import { drive_calls_out, OVERDUE_MS } from '../../src/drive-queue';
 import { file_refresh_watch_identity } from '../../src/file-refresh-watcher';
 import { NodeFileRefreshWatcherFactory } from '../../src/node-file-refresh-watcher';
 
 /**
- * A folder that stands for a network drive: its files carry another device
- * number, every call on it is counted, and while it is silent its
- * asynchronous calls stay out until it answers. `fs.watch` reports only what a
- * test fires by hand.
+ * A folder that stands for a network drive: the list of mounts has it, every
+ * call on it is counted, and while it is silent its asynchronous calls stay
+ * out until it answers. `fs.watch` reports only what a test fires by hand.
  */
 const share = vi.hoisted(() => ({
     root: '',
@@ -26,12 +25,11 @@ const share = vi.hoisted(() => ({
     listeners: [] as Array<(event_type: string, filename: string) => void>,
 }));
 
+vi.mock('../../src/mount-points', () => ({ read_mount_points: () => ['/', share.root] }));
+
 vi.mock('fs', async (import_original) => {
     const actual = await import_original<typeof import('fs')>();
     const on_share = (file: unknown) => share.root !== '' && String(file).startsWith(share.root);
-    const from_share = <T>(stat: T): T => Object.assign(stat as object, {
-        dev: typeof (stat as { dev: unknown }).dev === 'bigint' ? 987_654n : 987_654,
-    }) as T;
     const asynchronous = (name: 'stat' | 'open') => async (file: string, ...rest: never[]) => {
         const call = actual.promises[name] as (...args: unknown[]) => Promise<unknown>;
         if (!on_share(file)) return call(file, ...rest);
@@ -39,14 +37,11 @@ vi.mock('fs', async (import_original) => {
         if (share.silent) {
             await new Promise<void>((answer) => share.held.push({ name, file, answer }));
         }
-        const result = await call(file, ...rest);
-        return name === 'stat' ? from_share(result) : result;
+        return call(file, ...rest);
     };
-    const statSync = (file: string, ...rest: never[]) => {
-        const stat = (actual.statSync as (...args: unknown[]) => fs.Stats)(file, ...rest);
-        if (!on_share(file)) return stat;
-        share.sync.push(`statSync ${file}`);
-        return from_share(stat);
+    const synchronous = (name: 'statSync' | 'readlinkSync') => (file: string, ...rest: never[]) => {
+        if (on_share(file)) share.sync.push(`${name} ${file}`);
+        return (actual[name] as (...args: unknown[]) => unknown)(file, ...rest);
     };
     const watch = (directory: string, listener: (event_type: string, filename: string) => void) => {
         if (on_share(directory)) share.sync.push(`watch ${directory}`);
@@ -56,7 +51,8 @@ vi.mock('fs', async (import_original) => {
         });
     };
     const mocked = {
-        statSync,
+        statSync: synchronous('statSync'),
+        readlinkSync: synchronous('readlinkSync'),
         watch,
         promises: { ...actual.promises, stat: asynchronous('stat'), open: asynchronous('open') },
     };
@@ -68,7 +64,7 @@ const WAIT = { timeout: 5000, interval: 10 };
 const cleanups: Array<() => void> = [];
 let temp_dir: string;
 
-beforeEach(() => {
+beforeAll(() => {
     temp_dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tv-silent-drive-')));
     share.root = path.join(temp_dir, 'share');
     fs.mkdirSync(share.root);
@@ -79,9 +75,13 @@ afterEach(async () => {
     for (const cleanup of cleanups.splice(0)) cleanup();
     answer();
     await vi.waitFor(() => expect(drive_calls_out()).toBe(0), WAIT);
-    Object.assign(share, { root: '', silent: false, held: [], calls: [], sync: [], listeners: [] });
-    fs.rmSync(temp_dir, { recursive: true, force: true });
+    Object.assign(share, { silent: false, held: [], calls: [], sync: [], listeners: [] });
+    for (const name of fs.readdirSync(share.root)) {
+        fs.rmSync(path.join(share.root, name), { recursive: true, force: true });
+    }
 });
+
+afterAll(() => fs.rmSync(temp_dir, { recursive: true, force: true }));
 
 /** The drive works again, and answers all it was asked. */
 function answer(): void {
@@ -105,12 +105,6 @@ function watch(file: string): string[] {
     return events;
 }
 
-/** Watch as the desktop app does: the drive is asked about the file first. */
-function open(file: string): string[] {
-    void on_drive(file, () => fs.promises.stat(file), true).catch(() => {});
-    return watch(file);
-}
-
 function fire_native(event_type: 'change' | 'rename', file: string): void {
     for (const listener of [...share.listeners]) listener(event_type, path.basename(file));
 }
@@ -127,13 +121,13 @@ async function polled_again(file: string): Promise<void> {
 const resource = (file: string) => file_refresh_watch_identity(file).uri;
 
 describe('watching files on a drive that stops answering', () => {
-    it('holds one thread for ten watched files, and a local file still reads', async () => {
+    it('holds two of four threads for ten watched files, and a local file still reads', async () => {
         const files = Array.from({ length: 10 }, (_, i) => share_file(`folder-${i}/book.csv`));
-        files.forEach(open);
+        files.forEach(watch);
         for (const file of files) await polled_again(file);
 
         share.silent = true;
-        await vi.waitFor(() => expect(share.held).toHaveLength(1), WAIT);
+        await vi.waitFor(() => expect(share.held).toHaveLength(2), WAIT);
         // Late native events, and the reloads a person asks for, on every window.
         for (const file of files) fire_native('change', file);
         const loads = files.map((file) => node_file_system_port.stat(resource(file)));
@@ -142,7 +136,7 @@ describe('watching files on a drive that stops answering', () => {
         await expect(node_file_system_port.stat(resource(local))).resolves.toMatchObject({ size: 5 });
         await expect(node_file_system_port.read_file(resource(local)))
             .resolves.toEqual(Buffer.from('local'));
-        expect(share.held).toHaveLength(1);
+        expect(share.held).toHaveLength(2);
 
         answer();
         await expect(Promise.all(loads)).resolves.toHaveLength(10);
@@ -151,7 +145,7 @@ describe('watching files on a drive that stops answering', () => {
     it('opens and watches a silent drive\'s file without a synchronous call on it', async () => {
         const file = share_file('book.csv');
         share.silent = true;
-        const events = open(file);
+        const events = watch(file);
         await vi.waitFor(() => expect(share.held).toHaveLength(1), WAIT);
         expect(share.sync).toEqual([]);
 
@@ -168,7 +162,7 @@ describe('watching files on a drive that stops answering', () => {
 
     it('reports a change made while the drive was silent, once', async () => {
         const file = share_file('book.csv');
-        const events = open(file);
+        const events = watch(file);
         await polled_again(file);
         share.silent = true;
         await vi.waitFor(() => expect(share.held).toHaveLength(1), WAIT);
@@ -181,7 +175,7 @@ describe('watching files on a drive that stops answering', () => {
 
     it('reports a file deleted and then recreated on such a drive', async () => {
         const file = share_file('book.csv');
-        const events = open(file);
+        const events = watch(file);
         await polled_again(file);
         fs.rmSync(file);
         await vi.waitFor(() => expect(events).toEqual(['delete']), WAIT);
@@ -192,15 +186,14 @@ describe('watching files on a drive that stops answering', () => {
     it('stamps a file before its first load reads it', async () => {
         const file = share_file('book.csv');
         share.silent = true;
-        const events = open(file);
+        const events = watch(file);
         const loaded = node_file_system_port.stat(resource(file))
             .then(() => node_file_system_port.read_file(resource(file)));
-        // The question asked on opening, then the watcher's stamp, then the load:
-        // each made only once the one before has answered.
-        for (const made of [1, 2, 3]) {
+        // The watcher's stamp, then the load: made only once the stamp is in.
+        for (const made of [1, 2]) {
             await vi.waitFor(() => expect(share.held).toHaveLength(made), WAIT);
             expect(share.calls).toHaveLength(made);
-            if (made < 3) share.held[made - 1].answer();
+            if (made < 2) share.held[made - 1].answer();
         }
         // Between the stamp and the load's read: the load sees it, and since it
         // might not have, the poll reports it.
@@ -212,7 +205,7 @@ describe('watching files on a drive that stops answering', () => {
 
     it('reports a native event with a stamp taken before the reload, and not again', async () => {
         const file = share_file('book.csv');
-        const events = open(file);
+        const events = watch(file);
         await polled_again(file);
         await vi.waitFor(() => expect(share.listeners).toHaveLength(1), WAIT);
         const reads: string[] = [];
@@ -235,16 +228,12 @@ describe('watching files on a drive that stops answering', () => {
     it('reports a change it cannot place when the first stamp was overdue', async () => {
         const file = share_file('book.csv');
         share.silent = true;
-        const events = open(file);
-        const clock = vi.spyOn(Date, 'now');
-        for (const made of [1, 2]) {
-            await vi.waitFor(() => expect(share.held).toHaveLength(made), WAIT);
-            // The queue may have let a load past the stamp by now, so nobody can
-            // say whether that load saw what the stamp did.
-            const late = performance.timeOrigin + performance.now() + made * 2 * OVERDUE_MS;
-            clock.mockImplementation(() => late + performance.now());
-            if (made < 2) share.held[0].answer();
-        }
+        const events = watch(file);
+        await vi.waitFor(() => expect(share.held).toHaveLength(1), WAIT);
+        // The queue may have let a load past the stamp by now, so nobody can
+        // say whether that load saw what the stamp did.
+        const late = Date.now() + 2 * OVERDUE_MS;
+        vi.spyOn(Date, 'now').mockImplementation(() => late + performance.now());
         answer();
         await vi.waitFor(() => expect(events).toEqual(['change']), WAIT);
         await polled_again(file);
@@ -253,7 +242,7 @@ describe('watching files on a drive that stops answering', () => {
 
     it('reports nothing after dispose, however late the drive answers', async () => {
         const file = share_file('book.csv');
-        const events = open(file);
+        const events = watch(file);
         await polled_again(file);
         share.silent = true;
         await vi.waitFor(() => expect(share.held).toHaveLength(1), WAIT);

@@ -12,7 +12,7 @@ import type {
 } from '../../src/host-ports';
 import type { ResourceUriLike } from '../../src/resource-identity';
 import { write_file_atomic } from '../../src/atomic-file-write';
-import { note_device, on_drive } from '../../src/drive-queue';
+import { on_drive } from '../../src/drive-queue';
 import { incremental_content_digest } from '../../src/content-digest';
 
 function file_path_of(resource: ResourceUriLike): string {
@@ -64,7 +64,6 @@ export const node_file_system_port: FileSystemPort = {
     async stat(resource) {
         const file_path = file_path_of(resource);
         const stat = await on_drive(file_path, () => fs.promises.stat(file_path));
-        note_device(file_path, stat);
         assert_regular_file(stat);
         return { size: stat.size, mtime: stat.mtime.getTime() };
     },

@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drive_calls_out } from '../../src/drive-queue';
 import { ask_drive, gone_files } from '../main/drive-answers';
 import { open_dialog_directory } from '../main/open-dialog-directory';
-import { reopen_windows } from '../main/window-restoration';
+import { check_compare_path } from '../main/compare-path-complete';
+import { PreviousWindows } from '../main/window-restoration';
 
 /** Files under `/Volumes/Dead` are on a drive that answers only when told to. */
 const DEAD = '/Volumes/Dead';
@@ -13,6 +14,8 @@ const dead = vi.hoisted(() => ({
     held: [] as Array<{ file: string; fail: (code: string) => void }>,
     sync: [] as string[],
 }));
+
+vi.mock('../../src/mount-points', () => ({ read_mount_points: () => ['/', '/Volumes/Dead'] }));
 
 vi.mock('fs', async (import_original) => {
     const actual = await import_original<typeof import('fs')>();
@@ -22,11 +25,13 @@ vi.mock('fs', async (import_original) => {
             fail: (code) => reject(Object.assign(new Error(code), { code })),
         }))
         : (actual.promises.stat as (...args: unknown[]) => Promise<unknown>)(file, ...rest);
-    const statSync = (file: string, ...rest: never[]) => {
-        if (String(file).startsWith('/Volumes/Dead')) dead.sync.push(file);
-        return (actual.statSync as (...args: unknown[]) => unknown)(file, ...rest);
-    };
-    const mocked = { statSync, promises: { ...actual.promises, stat } };
+    const synchronous = Object.fromEntries((['statSync', 'readdirSync', 'readlinkSync'] as const).map(
+        (name) => [name, (file: string, ...rest: never[]) => {
+            if (String(file).startsWith('/Volumes/Dead')) dead.sync.push(`${name} ${file}`);
+            return (actual[name] as (...args: unknown[]) => unknown)(file, ...rest);
+        }],
+    ));
+    const mocked = { ...synchronous, promises: { ...actual.promises, stat } };
     return { ...actual, default: { ...actual, ...mocked }, ...mocked };
 });
 
@@ -66,10 +71,10 @@ describe('asking a drive about a file', () => {
         await expect(answer).resolves.toBe('silent');
     });
 
-    it('has one question out however often a silent drive is asked', async () => {
+    it('does not ask a silent drive the same thing twice', async () => {
         const files = Array.from({ length: 8 }, (_, i) => `${DEAD}/book-${i}.csv`);
         for (let refresh = 0; refresh < 3; refresh += 1) await gone_files(files);
-        expect(dead.held.map(({ file }) => file)).toEqual([files[0]]);
+        expect(dead.held.map(({ file }) => file)).toEqual(files.slice(0, 2));
         // Asking again queued nothing: one question per file is left to ask.
         const asked: string[] = [];
         await vi.waitFor(() => {
@@ -88,24 +93,67 @@ describe('asking a drive about a file', () => {
     });
 });
 
+describe('checking a path typed into the Compare dialog', () => {
+    const check = (candidate: string) =>
+        check_compare_path(candidate, dir, dir, (file) => file.endsWith('.csv'));
+
+    it('says what the drive says of a file, a folder, a prefix and nothing', async () => {
+        const here = local_file('here.csv');
+        await expect(check(here)).resolves
+            .toEqual({ exists: true, supported: true, extension: 'csv' });
+        await expect(check('~/here.csv')).resolves.toMatchObject({ exists: true });
+        await expect(check('here.csv')).resolves.toMatchObject({ exists: true });
+        await expect(check(dir)).resolves.toMatchObject({ exists: false, isDirectory: true });
+        await expect(check(path.join(dir, 'he'))).resolves
+            .toMatchObject({ exists: false, completion: here });
+        const none = await check(path.join(dir, 'nothing.csv'));
+        expect(none).toEqual({ exists: false, supported: true, extension: 'csv' });
+        await expect(check('')).resolves.not.toHaveProperty('isDirectory');
+    });
+
+    it('does not call a file missing because its drive is silent, or wait for it', async () => {
+        await expect(check(`${DEAD}/book.csv`)).resolves
+            .toEqual({ exists: true, supported: true, extension: 'csv' });
+    });
+});
+
 describe('reopening the previous session', () => {
     it('keeps the order, leaves out what is gone, and keeps a file whose drive is silent', async () => {
         const [first, last] = [local_file('first.csv'), local_file('last.csv')];
         const silent = `${DEAD}/silent.csv`;
-        const waiting = [first, path.join(dir, 'gone.csv'), silent, last];
         const opened: string[] = [];
-        await reopen_windows(waiting, (file) => opened.push(file));
+        const windows = new PreviousWindows(() => true, (file) => opened.push(file));
+        await windows.reopen([first, path.join(dir, 'gone.csv'), silent, last]);
         expect(opened).toEqual([first, silent, last]);
-        expect(waiting).toEqual([]);
+        expect(windows.waiting).toEqual([]);
     });
 
     it('opens a file that answers without waiting for a later silent one', async () => {
         const first = local_file('first.csv');
         const rest = [`${DEAD}/silent.csv`, local_file('last.csv')];
-        const waiting = [first, ...rest];
         // What a quit in the middle still has to save.
-        const left_at_open: string[][] = [];
-        await reopen_windows(waiting, () => left_at_open.push([...waiting]));
+        const left_at_open: (readonly string[])[] = [];
+        const windows = new PreviousWindows(() => true, () => left_at_open.push(windows.waiting));
+        await windows.reopen([first, ...rest]);
         expect(left_at_open).toEqual([rest, rest.slice(1), []]);
+    });
+
+    it('stops for a quit, and goes on when the quit is refused', async () => {
+        const files = ['first.csv', 'second.csv', 'third.csv'].map(local_file);
+        const opened: string[] = [];
+        let quitting = false;
+        const windows = new PreviousWindows(() => !quitting, (file) => {
+            opened.push(file);
+            quitting = opened.length === 1;
+        });
+        await windows.reopen(files);
+        expect(opened).toEqual(files.slice(0, 1));
+        // What the quit saves, had it gone through.
+        expect(windows.waiting).toEqual(files.slice(1));
+        quitting = false;
+        // Refused twice in a row, as impatient clicks do: no file is opened twice.
+        await Promise.all([windows.resume(), windows.resume()]);
+        expect(opened).toEqual(files);
+        expect(windows.waiting).toEqual([]);
     });
 });

@@ -1,7 +1,8 @@
 // Asking a file's drive about it without waiting on a drive that does not
 // answer. Kept outside main.ts so it can be tested without loading Electron.
 import * as fs from 'fs';
-import { note_device, on_drive } from '../../src/drive-queue';
+import { on_drive } from '../../src/drive-queue';
+import { find_drive } from '../../src/drives';
 
 /** How long launch, a click or a list waits for a drive before going on without its answer. */
 export const PATIENCE_MS = 300;
@@ -13,36 +14,43 @@ export const PATIENCE_MS = 300;
  */
 export type DriveAnswer = fs.Stats | 'missing' | 'silent';
 
+/** `answer`, or `otherwise` once `PATIENCE_MS` have passed without it. */
+async function with_patience<T>(answer: Promise<T>, otherwise: T): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const silence = new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(otherwise), PATIENCE_MS);
+    });
+    try {
+        return await Promise.race([answer, silence]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 /** Questions still out, so that asking again does not queue another. */
 const asking = new Map<string, Promise<DriveAnswer>>();
 
-function answer_for(file_path: string): Promise<DriveAnswer> {
+/** Ask about a path, and settle for `silent` after `PATIENCE_MS`. */
+export function ask_drive(file_path: string): Promise<DriveAnswer> {
     let answer = asking.get(file_path);
     if (answer === undefined) {
-        answer = on_drive(file_path, () => fs.promises.stat(file_path), true).then(
-            (stat): DriveAnswer => {
-                note_device(file_path, stat);
-                return stat;
-            },
+        find_drive(file_path);
+        answer = on_drive(file_path, () => fs.promises.stat(file_path)).catch(
             (error: NodeJS.ErrnoException): DriveAnswer =>
                 error.code === 'ENOENT' || error.code === 'ENOTDIR' ? 'missing' : 'silent',
         ).finally(() => asking.delete(file_path));
         asking.set(file_path, answer);
     }
-    return answer;
+    return with_patience(answer, 'silent');
 }
 
-/** Ask about a path, and settle for `silent` after `PATIENCE_MS`. */
-export async function ask_drive(file_path: string): Promise<DriveAnswer> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const silence = new Promise<DriveAnswer>((resolve) => {
-        timer = setTimeout(() => resolve('silent'), PATIENCE_MS);
-    });
-    try {
-        return await Promise.race([answer_for(file_path), silence]);
-    } finally {
-        clearTimeout(timer);
-    }
+/** What a folder holds; nothing when it cannot be read or its drive is silent. */
+export function list_folder(folder: string): Promise<fs.Dirent[]> {
+    find_drive(folder);
+    return with_patience(
+        on_drive(folder, () => fs.promises.readdir(folder, { withFileTypes: true })).catch(() => []),
+        [],
+    );
 }
 
 /** Whether the drive has said that a path is not a file. */

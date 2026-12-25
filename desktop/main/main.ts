@@ -7,6 +7,7 @@
 // spreadsheets can be resized and placed side by side. With no file open the app
 // shows a small welcome window instead — the launcher for File → Open and
 // File → New Window.
+import './thread-pool';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -74,9 +75,8 @@ import {
 } from './theme';
 import { notices_file_path } from './notices-path';
 import {
-    is_existing_directory,
+    check_compare_path,
     resolve_compare_path,
-    unique_completion,
 } from './compare-path-complete';
 import {
     open_dialog_directory,
@@ -84,7 +84,7 @@ import {
 } from './open-dialog-directory';
 import { gone_files, PATIENCE_MS } from './drive-answers';
 import {
-    reopen_windows,
+    PreviousWindows,
     save_open_window_paths,
     take_open_window_paths,
 } from './window-restoration';
@@ -219,8 +219,11 @@ let prefs_renderer_loaded = false;
 let pending_prefs_target: PreferencesTarget | undefined;
 let about_window: BrowserWindow | undefined;
 let state_inspector_window: BrowserWindow | undefined;
-/** The previous session's files whose windows are not open again yet. */
-let files_to_reopen: string[] = [];
+/** Opens the last session's files again, as far as a quit lets it. */
+const previous_windows = new PreviousWindows(
+    () => lifecycle.phase === 'ready',
+    (file) => open_files([file]),
+);
 /** Open launcher windows; tracked so opening a file can replace the one it was
  *  launched from (a viewer window that opens a file keeps its own file). */
 const welcome_windows = new Set<BrowserWindow>();
@@ -501,7 +504,10 @@ let exits_with_calls_out = false;
  */
 const quit_shutdown: AppQuitShutdownPort = {
     begin: () => state_backend.begin_shutdown(),
-    abandon: () => state_backend.abandon_shutdown(),
+    abandon: () => {
+        state_backend.abandon_shutdown();
+        void previous_windows.resume();
+    },
     drain: async () => {
         const outcome = await state_backend.drain();
         // A call on a drive that works is back at once.
@@ -539,7 +545,7 @@ const coordinate_app_quit = create_app_quit_coordinator(
         app_updates?.begin_shutdown();
         quitting_viewer_files = [
             ...viewer_windows?.open_file_paths() ?? [],
-            ...files_to_reopen,
+            ...previous_windows.waiting,
         ];
         return close_desktop_windows(
             () => viewer_windows?.close_all() ?? Promise.resolve(true),
@@ -649,7 +655,7 @@ function register_app_protocol(): void {
 function submit_window_request(request: DesktopWindowRequest, source?: BrowserWindow): void {
     lifecycle.submit(() => {
         const action = route_desktop_window_request(request, {
-            hasViewerWindow: files_to_reopen.length > 0
+            hasViewerWindow: previous_windows.waiting.length > 0
                 || (viewer_windows?.has_windows() ?? false),
             hasLauncherWindow: welcome_windows.size > 0,
         });
@@ -1473,44 +1479,15 @@ function register_ipc(): void {
             return filePaths[0];
         },
     );
-    /**
-     * What the main process is willing to say about a candidate path.
-     *
-     * Shared by the check and the submit so the boundary that opens a window
-     * applies the same test the dialog was told to trust — a renderer that
-     * skipped, raced, or lied about the check gets the same answer.
-     */
-    const check_compare_path = (file_path: unknown): ComparePathCheck => {
-        const candidate = typeof file_path === 'string' ? file_path : '';
-        const home = app.getPath('home');
-        // The same resolution the submit handler opens with, so the file
-        // checked here is the file that opens.
-        const resolved = resolve_compare_path(candidate, home, process.cwd());
-        const extension = path.extname(resolved).toLowerCase().replace(/^\./, '');
-        let exists = false;
-        try {
-            exists = fs.statSync(resolved).isFile();
-        } catch {
-            exists = false;
-        }
-        // A directory and a unique completion are both reasons *not* to call a
-        // path missing: the first says the user is navigating, the second that
-        // they have typed enough to be unambiguous but not to the last letter.
-        const is_directory = is_existing_directory(candidate, home);
-        const completion = exists || is_directory
-            ? undefined
-            : unique_completion(candidate, home);
-        return {
-            exists,
-            supported: is_supported_file(resolved),
-            extension,
-            ...(is_directory ? { isDirectory: true } : {}),
-            ...(completion !== undefined ? { completion } : {}),
-        };
-    };
+    const check_path = (file_path: unknown): Promise<ComparePathCheck> => check_compare_path(
+        typeof file_path === 'string' ? file_path : '',
+        app.getPath('home'),
+        process.cwd(),
+        is_supported_file,
+    );
     ipcMain.handle(CHANNEL_COMPARE_CHECK_PATH, (_event, file_path: unknown) =>
-        check_compare_path(file_path));
-    ipcMain.handle(CHANNEL_COMPARE_SUBMIT, (_event, request: unknown): CompareSubmitResult => {
+        check_path(file_path));
+    ipcMain.handle(CHANNEL_COMPARE_SUBMIT, async (event, request: unknown): Promise<CompareSubmitResult> => {
         // Re-validated here rather than trusted from the renderer: the dialog
         // has already checked, but this is the boundary that opens a window,
         // and the file may have gone away since the check in any case.
@@ -1519,10 +1496,12 @@ function register_ipc(): void {
         if (typeof originalPath !== 'string' || typeof modifiedPath !== 'string') {
             return { accepted: false };
         }
-        const checks = {
-            original: check_compare_path(originalPath),
-            modified: check_compare_path(modifiedPath),
-        };
+        const [original, modified] = await Promise.all(
+            [originalPath, modifiedPath].map(check_path),
+        );
+        const checks = { original, modified };
+        // Cancelled while the drives were asked.
+        if (event.sender.isDestroyed()) return { accepted: false };
         // The fresh verdicts go back either way. Returning silently on failure
         // left the dialog showing its stale successful checks, with Compare
         // enabled and every further click doing nothing visible.
@@ -1969,10 +1948,10 @@ if (!got_lock) {
         const requested = file_args(without_portable_update_arguments(
             process.argv.slice(app.isPackaged ? 1 : 2),
         ));
-        files_to_reopen = take_open_window_paths(user_data_dir, is_supported_file);
-        if (files_to_reopen.length > 0) {
+        const previous = take_open_window_paths(user_data_dir, is_supported_file);
+        if (previous.length > 0) {
             open_files(requested);
-            await reopen_windows(files_to_reopen, (file) => open_files([file]));
+            await previous_windows.reopen(previous);
         }
         // Or, when there are none and nothing else has produced a window, a
         // buffered open-file from a Finder double-click included, a launcher.

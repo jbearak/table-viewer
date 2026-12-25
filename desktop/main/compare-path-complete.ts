@@ -4,8 +4,9 @@
 // Separate from main.ts so it can be tested against a real temp directory
 // without an Electron app, and separate from shared/compare-dialog-model.ts
 // because that module is deliberately filesystem-free.
-import * as fs from 'fs';
 import * as path from 'path';
+import type { ComparePathCheck } from '../shared/ipc';
+import { ask_drive, list_folder } from './drive-answers';
 
 /**
  * The one existing entry `candidate` is a proper prefix of, or undefined.
@@ -18,10 +19,10 @@ import * as path from 'path';
  * `tilde_home` is the home directory `~` stands for, passed in rather than read
  * from the environment so the expansion is testable.
  */
-export function unique_completion(
+export async function unique_completion(
     candidate: string,
     tilde_home?: string,
-): string | undefined {
+): Promise<string | undefined> {
     if (candidate.trim() === '') return undefined;
     const expanded = expand_tilde(candidate, tilde_home);
     // A trailing separator already names a directory; there is no partial
@@ -30,13 +31,7 @@ export function unique_completion(
     const parent = path.dirname(expanded);
     const partial = path.basename(expanded);
     if (partial === '') return undefined;
-    let entries: fs.Dirent[];
-    try {
-        entries = fs.readdirSync(parent, { withFileTypes: true });
-    } catch {
-        return undefined;
-    }
-    const matches = entries.filter((entry) =>
+    const matches = (await list_folder(parent)).filter((entry) =>
         entry.name.startsWith(partial) && entry.name !== partial);
     if (matches.length !== 1) return undefined;
     const completed = path.join(parent, matches[0].name);
@@ -77,15 +72,50 @@ export function resolve_compare_path(
     return path.resolve(base_dir, expand_tilde(candidate, tilde_home));
 }
 
-/** Whether the path names an existing directory. */
-export function is_existing_directory(
+/** Whether the path names an existing directory, as far as its drive says. */
+export async function is_existing_directory(
     candidate: string,
     tilde_home?: string,
-): boolean {
+): Promise<boolean> {
     if (candidate.trim() === '') return false;
-    try {
-        return fs.statSync(expand_tilde(candidate, tilde_home)).isDirectory();
-    } catch {
-        return false;
-    }
+    const answer = await ask_drive(expand_tilde(candidate, tilde_home));
+    return typeof answer === 'object' && answer.isDirectory();
+}
+
+/**
+ * What the main process is willing to say about a candidate path.
+ *
+ * Shared by the dialog's check and its submit so the boundary that opens a
+ * window applies the same test the dialog was told to trust — a renderer that
+ * skipped, raced, or lied about the check gets the same answer.
+ *
+ * A file whose drive does not answer counts as there: nobody has said it is
+ * not, and its side of the comparison loads when the drive answers.
+ */
+export async function check_compare_path(
+    candidate: string,
+    tilde_home: string,
+    base_dir: string,
+    is_supported: (file_path: string) => boolean,
+): Promise<ComparePathCheck> {
+    // The same resolution the submit handler opens with, so the file
+    // checked here is the file that opens.
+    const resolved = resolve_compare_path(candidate, tilde_home, base_dir);
+    const answer = await ask_drive(resolved);
+    const exists = answer === 'silent' || (answer !== 'missing' && answer.isFile());
+    // A directory and a unique completion are both reasons *not* to call a
+    // path missing: the first says the user is navigating, the second that
+    // they have typed enough to be unambiguous but not to the last letter.
+    const is_directory = candidate.trim() !== ''
+        && typeof answer === 'object' && answer.isDirectory();
+    const completion = exists || is_directory
+        ? undefined
+        : await unique_completion(candidate, tilde_home);
+    return {
+        exists,
+        supported: is_supported(resolved),
+        extension: path.extname(resolved).toLowerCase().replace(/^\./, ''),
+        ...(is_directory ? { isDirectory: true } : {}),
+        ...(completion !== undefined ? { completion } : {}),
+    };
 }

@@ -1,5 +1,6 @@
 import * as fs from 'fs';
-import { may_block_on, note_device, on_drive, OVERDUE_MS } from './drive-queue';
+import { on_drive, OVERDUE_MS } from './drive-queue';
+import { drive_of, find_drive } from './drives';
 import type { FileRefreshWatcherEventKind } from './file-refresh-watcher';
 
 export const DEFAULT_FILE_STAMP_POLL_INTERVAL_MS = 1000;
@@ -15,14 +16,13 @@ const ABSENT_FILE_STAMP: FileStamp = 'absent';
 /** Stands for a state that was never seen, so that any sample differs from it. */
 const UNSEEN_FILE_STAMP: FileStamp = 'unseen';
 
-function stamp_of(file_path: string, stat: fs.BigIntStats): FileStamp {
-    note_device(file_path, stat);
+function stamp_of(stat: fs.BigIntStats): FileStamp {
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
 function read_file_stamp(file_path: string): FileStamp {
     try {
-        return stamp_of(file_path, fs.statSync(file_path, { bigint: true }));
+        return stamp_of(fs.statSync(file_path, { bigint: true }));
     } catch {
         return ABSENT_FILE_STAMP;
     }
@@ -77,6 +77,7 @@ export class FileStampPoll {
         private readonly options: FileStampPollOptions = {},
     ) {
         this.on_prompt_answer = options.on_prompt_answer;
+        find_drive(file_path);
         if (this.may_block()) {
             this.last_stamp = read_file_stamp(file_path);
             this.drive_is_prompt();
@@ -86,8 +87,9 @@ export class FileStampPoll {
         }
     }
 
+    /** Whether stamps are synchronous: the file is on one of the app's own disks. */
     private may_block(): boolean {
-        return this.options.always_block === true || may_block_on(this.file_path);
+        return this.options.always_block === true || drive_of(this.file_path) === undefined;
     }
 
     /** Ask for the stamp in the drive's turn. `on_ask` runs as the stat is made. */
@@ -97,7 +99,7 @@ export class FileStampPoll {
             asked_at = Date.now();
             on_ask?.();
             return fs.promises.stat(this.file_path, { bigint: true });
-        }, true).then((stat) => stamp_of(this.file_path, stat), () => ABSENT_FILE_STAMP);
+        }).then(stamp_of, () => ABSENT_FILE_STAMP);
         return { stamp, took_ms: Date.now() - asked_at };
     }
 

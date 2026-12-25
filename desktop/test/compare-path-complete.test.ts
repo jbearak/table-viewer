@@ -26,52 +26,52 @@ afterAll(() => {
 });
 
 describe('unique_completion', () => {
-    it('completes a prefix that only one file matches', () => {
-        expect(unique_completion(path.join(dir, 'me')))
+    it('completes a prefix that only one file matches', async () => {
+        expect(await unique_completion(path.join(dir, 'me')))
             .toBe(path.join(dir, 'merp.xlsx'));
     });
 
-    it('refuses an ambiguous prefix rather than picking one', () => {
+    it('refuses an ambiguous prefix rather than picking one', async () => {
         // 'zebra.csv' and 'zebu.csv' both match. Choosing either would silently
         // open a file the user did not name.
-        expect(unique_completion(path.join(dir, 'zeb'))).toBeUndefined();
+        expect(await unique_completion(path.join(dir, 'zeb'))).toBeUndefined();
     });
 
-    it('completes a directory with a trailing separator, so typing continues', () => {
-        expect(unique_completion(path.join(dir, 'nes')))
+    it('completes a directory with a trailing separator, so typing continues', async () => {
+        expect(await unique_completion(path.join(dir, 'nes')))
             .toBe(path.join(dir, 'nested') + path.sep);
     });
 
-    it('offers nothing for a path that is already complete', () => {
-        expect(unique_completion(path.join(dir, 'merp.xlsx'))).toBeUndefined();
+    it('offers nothing for a path that is already complete', async () => {
+        expect(await unique_completion(path.join(dir, 'merp.xlsx'))).toBeUndefined();
     });
 
-    it('offers nothing for a prefix nothing matches, or an unreadable parent', () => {
-        expect(unique_completion(path.join(dir, 'qqq'))).toBeUndefined();
-        expect(unique_completion(path.join(dir, 'no-such-dir', 'x'))).toBeUndefined();
+    it('offers nothing for a prefix nothing matches, or an unreadable parent', async () => {
+        expect(await unique_completion(path.join(dir, 'qqq'))).toBeUndefined();
+        expect(await unique_completion(path.join(dir, 'no-such-dir', 'x'))).toBeUndefined();
     });
 
-    it('offers nothing once the path already names a folder', () => {
+    it('offers nothing once the path already names a folder', async () => {
         // A trailing separator means there is no partial segment to finish.
-        expect(unique_completion(path.join(dir, 'nested') + path.sep)).toBeUndefined();
+        expect(await unique_completion(path.join(dir, 'nested') + path.sep)).toBeUndefined();
     });
 
-    it('expands ~ against the supplied home before looking', () => {
-        expect(unique_completion(`~${path.sep}me`, dir))
+    it('expands ~ against the supplied home before looking', async () => {
+        expect(await unique_completion(`~${path.sep}me`, dir))
             .toBe(path.join(dir, 'merp.xlsx'));
     });
 });
 
 describe('is_existing_directory', () => {
-    it('separates a folder from a file and from nothing at all', () => {
-        expect(is_existing_directory(dir)).toBe(true);
-        expect(is_existing_directory(path.join(dir, 'merp.xlsx'))).toBe(false);
-        expect(is_existing_directory(path.join(dir, 'nope'))).toBe(false);
-        expect(is_existing_directory('   ')).toBe(false);
+    it('separates a folder from a file and from nothing at all', async () => {
+        expect(await is_existing_directory(dir)).toBe(true);
+        expect(await is_existing_directory(path.join(dir, 'merp.xlsx'))).toBe(false);
+        expect(await is_existing_directory(path.join(dir, 'nope'))).toBe(false);
+        expect(await is_existing_directory('   ')).toBe(false);
     });
 
-    it('recognizes ~ itself as the home directory', () => {
-        expect(is_existing_directory('~', dir)).toBe(true);
+    it('recognizes ~ itself as the home directory', async () => {
+        expect(await is_existing_directory('~', dir)).toBe(true);
     });
 });
 

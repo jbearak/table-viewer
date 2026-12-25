@@ -65,22 +65,39 @@ export function take_open_window_paths(
 }
 
 /**
- * Open the previous session's files again, in their order, leaving out those
+ * Opens the previous session's files again, in their order, leaving out those
  * that are gone. A file whose drive has not answered by the end of
  * `ask_drive`'s patience is opened all the same: its window says "Loading…"
  * until the drive answers, in its place among the others, where a window left
  * out would be one the person never hears about.
- *
- * Takes each file off `waiting` as it is dealt with, so that a quit meanwhile
- * can still save the rest.
  */
-export async function reopen_windows(
-    waiting: string[],
-    open: (file_path: string) => void,
-): Promise<void> {
-    for (const answer of waiting.map(is_gone)) {
-        const gone = await answer;
-        const file_path = waiting.shift()!;
-        if (!gone) open(file_path);
+export class PreviousWindows {
+    /** The files not dealt with yet, for a quit meanwhile to save again. */
+    waiting: readonly string[] = [];
+    private reopening: Promise<void> = Promise.resolve();
+
+    constructor(
+        /** Whether a window opened now would be let through. */
+        private readonly may_open: () => boolean,
+        private readonly open: (file_path: string) => void,
+    ) {}
+
+    reopen(file_paths: readonly string[]): Promise<void> {
+        this.waiting = file_paths;
+        return this.resume();
+    }
+
+    /** Go on where a quit stopped it, now that the quit has been refused. */
+    resume(): Promise<void> {
+        this.reopening = this.reopening.then(async () => {
+            for (const answer of this.waiting.map(is_gone)) {
+                const gone = await answer;
+                if (!this.may_open()) return;
+                const [file_path, ...rest] = this.waiting;
+                this.waiting = rest;
+                if (!gone) this.open(file_path);
+            }
+        });
+        return this.reopening;
     }
 }

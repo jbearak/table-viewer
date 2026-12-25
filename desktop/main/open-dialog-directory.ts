@@ -1,14 +1,7 @@
 // Filesystem-facing policy for native file-picker starting directories. Kept
 // outside main.ts so fallback behavior can be tested without loading Electron.
 import * as path from 'path';
-import { expand_tilde } from './compare-path-complete';
-import { ask_drive } from './drive-answers';
-
-async function is_reachable_directory(directory: string): Promise<boolean> {
-    if (directory.trim() === '') return false;
-    const answer = await ask_drive(directory);
-    return typeof answer === 'object' && answer.isDirectory();
-}
+import { expand_tilde, is_existing_directory } from './compare-path-complete';
 
 /**
  * Pick a usable directory for a native file dialog.
@@ -26,9 +19,9 @@ export async function open_dialog_directory(
 ): Promise<string | undefined> {
     if (nearby_file && nearby_file.trim() !== '') {
         const nearby_directory = path.dirname(expand_tilde(nearby_file, tilde_home));
-        if (await is_reachable_directory(nearby_directory)) return nearby_directory;
+        if (await is_existing_directory(nearby_directory)) return nearby_directory;
     }
-    return await is_reachable_directory(remembered_directory)
+    return await is_existing_directory(remembered_directory)
         ? remembered_directory
         : undefined;
 }

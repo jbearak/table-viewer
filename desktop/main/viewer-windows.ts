@@ -39,7 +39,6 @@ import {
     type HistoryMenuState,
 } from './history-menu-model';
 import { create_desktop_ui_port, node_file_system_port } from './desktop-host-ports';
-import { ask_drive } from './drive-answers';
 import {
     create_worker_xlsx_workbook_writer,
     DEFAULT_MIN_WORKER_BYTES,
@@ -485,11 +484,6 @@ export class ViewerWindowManager {
             window.focus();
             return window;
         }
-
-        // Asked before the viewer attaches: with the question out, its watcher
-        // knows not to make a synchronous call on a drive that may not answer.
-        void ask_drive(file_path);
-        if (compare) void ask_drive(compare.originalPath);
 
         const title = compare
             ? `${path.basename(compare.originalPath)} ↔ ${path.basename(file_path)}`
