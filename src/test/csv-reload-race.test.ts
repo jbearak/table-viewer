@@ -2289,7 +2289,8 @@ describe('CSV reload races', () => {
         await vscode_mock.__getActiveWatchers()[0].__fireChange();
         await vi.advanceTimersByTimeAsync(500);
 
-        expect(owner_builds).toBeGreaterThanOrEqual(3);
+        // The owner shows these bytes, so it does not parse them again.
+        expect(owner_builds).toBe(2);
         expect(peer_builds).toBeGreaterThanOrEqual(3);
         expect(source_refresh_snapshots(owner)).toHaveLength(1);
         expect(source_refresh_snapshots(peer).length).toBeGreaterThanOrEqual(2);
@@ -2298,8 +2299,12 @@ describe('CSV reload races', () => {
 
     it('keeps the saved rows when the watcher arrives as a menu acquires an edit session', async () => {
         let bytes = enc.encode('h\na\n');
+        let reads = 0;
         vscode_mock.__setStatImplementation(async () => ({ size: bytes.byteLength, mtime: 1 }));
-        vscode_mock.__setReadFileImplementation(async () => bytes);
+        vscode_mock.__setReadFileImplementation(async () => {
+            reads += 1;
+            return bytes;
+        });
         vscode_mock.__setWriteFileImplementation(async (_uri, content) => {
             bytes = new Uint8Array(content);
         });
@@ -2319,11 +2324,14 @@ describe('CSV reload races', () => {
         expect(grant.reason).toBe('other');
         expect(grant.capabilities.csvEditSessionId).toBeDefined();
 
-        // The watcher returns before the refresh finishes. It closes either
-        // the unused candidate or, after posting a reload, the replaced source.
+        // The refresh reads the file, finds the saved bytes and keeps their
+        // source: a reload would close it.
         const close = vi.spyOn(CsvDataSource.prototype, 'close');
+        reads = 0;
         await vscode_mock.__getActiveWatchers()[0].__fireChange();
-        await vi.waitFor(() => expect(close).toHaveBeenCalled());
+        await vi.waitFor(() => expect(reads).toBe(1));
+        await flush_promises();
+        expect(close).not.toHaveBeenCalled();
         expect(source_refresh_snapshots(panel).map((snapshot) => snapshot.reason)).toEqual(['save']);
     });
 
@@ -2653,7 +2661,8 @@ describe('CSV reload races', () => {
     it('refreshes after an own watcher joined a postSave that installed other bytes', async () => {
         // Another writer replaced the saved bytes before the postSave read
         // them, so it installs those; the watcher's check still saw the saved
-        // bytes. The postSave's completion is not an answer for them.
+        // bytes. The postSave's completion is not an answer for them, so the
+        // watcher's own refresh reads the file again.
         const harness = post_save_stalled_after_build('/tmp/post-save-own-watcher-other-bytes.csv');
         const { panel } = harness;
         await panel.__receive({ type: 'ready' });
@@ -2667,13 +2676,22 @@ describe('CSV reload races', () => {
         await check.started;
         check.release();
         await flush_promises();
+        const own_refresh = harness.gate_check();
         harness.release_post_save();
+        await own_refresh.started;
+        own_refresh.release();
         await Promise.all([save, watcher]);
         await flush_promises();
 
-        // The ready build, the postSave build of the other bytes, and the
-        // watcher's own refresh.
-        expect(harness.builds()).toBe(3);
+        // The ready build and the postSave build of the other bytes, which
+        // the watcher's refresh finds on screen.
+        expect(harness.builds()).toBe(2);
+        await first_row(panel, 'other-bytes');
+        expect(panel.__messages).toContainEqual(expect.objectContaining({
+            type: 'rowData',
+            requestId: 'other-bytes',
+            rows: [[expect.objectContaining({ raw: 'other' })]],
+        }));
     });
 
     it('lets an own watcher supersede a postSave retry whose build has not returned', async () => {

@@ -1088,6 +1088,16 @@ function admitted_limits(
 /** The file (URI and stat fingerprint) a size refusal was about. */
 const size_refusal_files = new WeakMap<FileSizeLimitExceededError, string>();
 
+/** What a refresh commits: a new candidate, or the adopted source it keeps. */
+type BuiltSource = Pick<SourceCandidate, 'observation' | 'borrow'>;
+
+type SourceBuild =
+    | { type: 'candidate'; candidate: SourceCandidate }
+    /** The files hold the adopted source's bytes, so nothing was parsed. */
+    | { type: 'unchanged'; kept: BuiltSource }
+    /** A newer load took over. */
+    | { type: 'stale' };
+
 interface PanelLoadRequest {
     readonly seq: number;
     readonly refreshEvent?: FileRefreshEvent;
@@ -3685,6 +3695,10 @@ export function attach_viewer(
     );
     const structural_editing_enabled = options.structuralEditingEnabled
         ?? STRUCTURAL_EDITING_ENABLED;
+    /** Whether a build scans the workbook's structure (`PhysicalSourceObservation.xlsxStructure`). */
+    const observes_xlsx_structure = structural_editing_enabled
+        && editing_supported
+        && file_format.id === 'xlsx';
     /**
      * The snapshot's `structuralEditing` capability: present only while
      * structural editing is enabled for a panel that can edit at all.
@@ -5837,8 +5851,8 @@ export function attach_viewer(
     // comparison is only the modified side. The original is just as live —
     // regenerate it and the window would otherwise keep showing a diff against
     // bytes that no longer exist — so it gets a watcher of its own here.
-    // `refresh_if_changed` re-stats both sides and rebuilds only on a real
-    // change, so an event that turns out to be noise costs two stats.
+    // `refresh_if_changed` hashes both sides and rebuilds only on a real
+    // change, so an event that turns out to be noise costs a read of each.
     if (compare_original_uri) {
         try {
             const original_watcher = host.refreshWatcherFactory.create(
@@ -9537,6 +9551,7 @@ export function attach_viewer(
         {
             admission,
             includeCompareOriginal = true,
+            keepUnchanged = false,
             load: load_request,
         }: {
             /**
@@ -9546,6 +9561,8 @@ export function attach_viewer(
              */
             admission?: FileSizeAdmission;
             includeCompareOriginal?: boolean;
+            /** Build nothing when the files still hold the adopted source's bytes. */
+            keepUnchanged?: boolean;
             /**
              * The load this build serves, so a superseded alignment can stop.
              *
@@ -9555,10 +9572,11 @@ export function attach_viewer(
              */
             load: Pick<PanelLoadRequest, 'seq' | 'refreshEvent'>;
         },
-    ): Promise<SourceCandidate> {
+    ): Promise<SourceBuild> {
         const state = (await read_file_state()).state as PerFileState;
         const stat = await host.fs.stat(uri);
         const max_mib = host.config.max_file_size_mib();
+        const limits = source_limits();
         const limit_bytes = file_size_limit_bytes(max_mib);
         // Past an admission, only a file more than twice what the user
         // admitted asks again. The dialog still names the configured limit.
@@ -9577,6 +9595,13 @@ export function attach_viewer(
         const use_file_backed_source = uri.scheme.toLowerCase() === 'file'
             && profile.build_file_source !== undefined
             && (profile.prefer_file_source || stat.size > MAX_WHOLE_FILE_READ_BYTES);
+        // Before the read and the parse, which blocks every window for seconds
+        // on a large workbook. A file-backed source has neither: its build is
+        // the hash and a footer.
+        if (keepUnchanged && !use_file_backed_source) {
+            const checked = await observe_unchanged_source(stat, limits, load_request);
+            if (checked !== undefined) return checked;
+        }
         let observation: PhysicalSourceObservation;
         let raw: Uint8Array | undefined;
         // The bytes `observation.digest` covers, when they were read whole.
@@ -9642,7 +9667,10 @@ export function attach_viewer(
                 // The comparison is moot when the file itself has no content: there
                 // is nothing to diff against, and fetching the original would spend
                 // a download on an alignment against an empty grid.
-                return new SourceCandidate(new UnresolvedLfsDataSource(), observation);
+                return {
+                    type: 'candidate',
+                    candidate: new SourceCandidate(new UnresolvedLfsDataSource(), observation),
+                };
             }
         }
         // Only this side's record is cleared. A blanket clear here would run
@@ -9763,9 +9791,7 @@ export function attach_viewer(
         // source generation: the snapshot capability, insert admission, and
         // the save precheck read this one answer. Only bytes that were read
         // as they are (not an LFS substitute) describe the file a save checks.
-        const xlsx_structure = structural_editing_enabled
-            && editing_supported
-            && file_format.id === 'xlsx'
+        const xlsx_structure = observes_xlsx_structure
             && raw !== undefined
             && raw === observed_raw
             ? observe_xlsx_structure(raw)
@@ -9777,6 +9803,7 @@ export function attach_viewer(
                 ? {
                     comparisonFingerprint: comparison_observation.fingerprint,
                     comparisonDigest: comparison_observation.digest,
+                    comparisonByteLength: comparison_observation.byteLength,
                 }
                 : {}),
         });
@@ -9788,7 +9815,96 @@ export function attach_viewer(
             fileBytes: Math.max(stat.size, observation.byteLength ?? 0),
             ...(open_estimate === undefined ? {} : { openBytes: open_estimate }),
         });
-        return candidate;
+        candidate_limits.set(candidate, limits);
+        return { type: 'candidate', candidate };
+    }
+
+    /** The settings a build's outcome depends on besides the files' bytes. */
+    function source_limits(): string {
+        return JSON.stringify([
+            host.config.max_file_size_mib(),
+            host.config.csv_max_rows(),
+            load_all_csv_rows,
+        ]);
+    }
+
+    /**
+     * The adopted source, observed again, when the files still hold the bytes
+     * it was parsed from: only an attribute changed, or a program wrote the
+     * same output again. Undefined when a build is needed, or might be.
+     *
+     * The file is hashed between two stats and not kept in memory where the
+     * host can do that, so nothing has to read it a second time.
+     */
+    async function observe_unchanged_source(
+        stat: FileStat,
+        limits: string,
+        load_request: Pick<PanelLoadRequest, 'seq' | 'refreshEvent'>,
+    ): Promise<Extract<SourceBuild, { type: 'unchanged' | 'stale' }> | undefined> {
+        const kept = source;
+        const observed = source_observation;
+        if (
+            kept === undefined
+            || observed === undefined
+            || !may_keep_acknowledged_source(observed)
+            // A Save whose bytes are not on screen yet.
+            || unadopted_saved_digest !== undefined
+            || limits !== adopted_limits
+            // Only a build that finds no Git LFS pointer clears the notice.
+            || unresolved_lfs !== undefined
+            || (observes_xlsx_structure && observed.xlsxStructure === undefined)
+            // Another size is other bytes, known without reading them.
+            || stat.size !== observed.byteLength
+        ) return undefined;
+        const comparison_fingerprint = compare_original_uri
+            ? await unchanged_original_fingerprint(compare_original_uri, observed)
+            : undefined;
+        const unchanged = (!compare_original_uri || comparison_fingerprint !== undefined)
+            && (await read_file_digest(uri)).digest === observed.digest;
+        if (!load_is_current(load_request.seq, load_request.refreshEvent)) return { type: 'stale' };
+        if (!unchanged) return undefined;
+        const fingerprint = `${stat.mtime}:${stat.size}`;
+        const after = await host.fs.stat(uri);
+        if (`${after.mtime}:${after.size}` !== fingerprint) {
+            throw new Error('The file changed while it was being refreshed.');
+        }
+        // Asked again: hashing takes long enough for the answer to change.
+        if (!may_keep_acknowledged_source(observed)) return undefined;
+        return {
+            type: 'unchanged',
+            kept: {
+                borrow: () => kept,
+                observation: {
+                    ...observed,
+                    fingerprint,
+                    ...(comparison_fingerprint === undefined
+                        ? {}
+                        : { comparisonFingerprint: comparison_fingerprint }),
+                },
+            },
+        };
+    }
+
+    /**
+     * The comparison original's fingerprint when it still holds the bytes it
+     * was compared as. Undefined when it does not, was never compared, or
+     * cannot be read: the build then compares it or degrades to a plain view.
+     */
+    async function unchanged_original_fingerprint(
+        original_uri: typeof uri,
+        observed: Readonly<PhysicalSourceObservation>,
+    ): Promise<string | undefined> {
+        try {
+            const before = await host.fs.stat(original_uri);
+            if (before.size !== observed.comparisonByteLength) return undefined;
+            if ((await read_file_digest(original_uri)).digest !== observed.comparisonDigest) return undefined;
+            const after = await host.fs.stat(original_uri);
+            return after.mtime === before.mtime && after.size === before.size
+                ? `${before.mtime}:${before.size}`
+                : undefined;
+        } catch {
+            return undefined;
+        }
     }
 
     /**
@@ -9888,6 +10004,7 @@ export function attach_viewer(
                     // substitute here would make every resolved comparison
                     // permanently stale and the resolve itself never land.
                     digest: content_digest(read_raw),
+                    byteLength: read_raw.byteLength,
                 },
             };
         } catch (error) {
@@ -10035,6 +10152,10 @@ export function attach_viewer(
     /** Each built candidate's sizes, which become the admission if one confirmed with Open Anyway is adopted. */
     const candidate_sizes = new WeakMap<SourceCandidate, FileSizeAdmission>();
     const candidate_workbooks = new WeakMap<SourceCandidate, Uint8Array>();
+    /** Each built candidate's `source_limits`, which become the adopted source's. */
+    const candidate_limits = new WeakMap<SourceCandidate, string>();
+    /** Undefined for the empty table shown in place of a Git LFS pointer: nothing was built. */
+    let adopted_limits: string | undefined;
     /** Candidates built under this load's Open Anyway, admitted once adopted. */
     const admitted_candidates = new WeakSet<SourceCandidate>();
 
@@ -10042,27 +10163,28 @@ export function attach_viewer(
     function admit_adopted_candidate(candidate: SourceCandidate): void {
         const bytes = candidate_workbooks.get(candidate);
         if (bytes) cell_versions.remember(candidate.observation.digest, bytes);
+        adopted_limits = candidate_limits.get(candidate);
         if (!admitted_candidates.has(candidate)) return;
         file_size_admission = candidate_sizes.get(candidate);
     }
 
     async function build_source_with_file_size_decision(
         request: PanelLoadRequest,
+        force: boolean,
         initial: boolean,
         include_compare_original = true,
-    ): Promise<
-        | { type: 'candidate'; candidate: SourceCandidate }
-        | { type: 'stopped' }
-        | { type: 'stale' }
-    > {
+    ): Promise<SourceBuild | { type: 'stopped' }> {
         try {
-            const candidate = await build_source({
+            const build = await build_source({
                 admission: request.admission ?? file_size_admission,
                 includeCompareOriginal: include_compare_original,
+                keepUnchanged: !force && include_compare_original,
                 load: request,
             });
-            if (request.admission !== undefined) admitted_candidates.add(candidate);
-            return { type: 'candidate', candidate };
+            if (build.type === 'candidate' && request.admission !== undefined) {
+                admitted_candidates.add(build.candidate);
+            }
+            return build;
         } catch (error) {
             if (!(error instanceof FileSizeLimitExceededError)) throw error;
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
@@ -10090,7 +10212,7 @@ export function attach_viewer(
                         ? described === undefined ? {} : { described }
                         : { openBytes: error.estimatedOpenBytes }),
                 };
-                return build_source_with_file_size_decision(request, initial, include_compare_original);
+                return build_source_with_file_size_decision(request, force, initial, include_compare_original);
             }
             if (choice === 'configure') {
                 await host.ui.open_setting('maxFileSizeMiB');
@@ -10120,7 +10242,7 @@ export function attach_viewer(
 
     async function built_source_currency(
         seq: number,
-        candidate: SourceCandidate,
+        candidate: BuiltSource,
         refresh_event?: FileRefreshEvent,
     ): Promise<'current' | 'stale' | 'comparison-stale'> {
         if (!load_is_current(seq, refresh_event)) return 'stale';
@@ -10169,7 +10291,7 @@ export function attach_viewer(
     }
 
     async function commit_physical_candidate(
-        candidate: SourceCandidate,
+        candidate: BuiltSource,
         seq: number,
         expected_authority_revision: number,
         already_verified = false,
@@ -11277,15 +11399,40 @@ export function attach_viewer(
      * changed. Not while a header result is parked: the header lives in file
      * state, not in the bytes compared here, and only an adoption settles it.
      */
-    function may_keep_acknowledged_source(candidate: SourceCandidate): boolean {
+    function may_keep_acknowledged_source(observation: Readonly<PhysicalSourceObservation>): boolean {
         // A source whose descriptor refuses every read is replaced even when
         // the file's bytes are the ones it opened over: a later, unforced
         // load (a watcher's) may supersede the forced one it asked for.
         return header_settlement_waiter === undefined
             && (core === undefined || core.source_generation !== changed_source_generation)
-            && session.can_reuse_source(candidate.observation.digest)
-            && candidate.observation.comparisonDigest
-                === source_observation?.comparisonDigest;
+            && session.can_reuse_source(observation.digest)
+            && observation.comparisonDigest === source_observation?.comparisonDigest;
+    }
+
+    /**
+     * Commit a refresh that found the adopted source's own bytes, and keep that
+     * source. False when the commit was refused, or a newer load took over.
+     */
+    async function commit_kept_source(
+        build: Extract<SourceBuild, { type: 'candidate' | 'unchanged' }>,
+        request: PanelLoadRequest,
+        expected_authority: number,
+    ): Promise<boolean> {
+        const built = build.type === 'candidate' ? build.candidate : build.kept;
+        const committed = await commit_physical_candidate(
+            built, request.seq, expected_authority, true, request.refreshEvent,
+        );
+        if (
+            committed.type !== 'committed'
+            || !load_is_current(request.seq, request.refreshEvent)
+        ) return false;
+        source_observation = built.observation;
+        if (build.type === 'candidate') admit_adopted_candidate(build.candidate);
+        source_authority = committed.receipt.resultingBasis;
+        unadopted_saved_digest = undefined;
+        spend_own_saved(built.observation.digest);
+        update_session_state_material(committed.receipt.stateSnapshot, true);
+        return true;
     }
 
     function source_row_projections_match(
@@ -11373,21 +11520,24 @@ export function attach_viewer(
                 on_build_state?.(false);
                 const build = await build_source_with_file_size_decision(
                     request,
+                    force,
                     initial,
                     include_compare_original,
                 );
                 if (build.type === 'stale') return inactive_refresh_result();
                 if (build.type === 'stopped') return { type: 'completed' };
-                candidate = build.candidate;
+                if (build.type === 'candidate') candidate = build.candidate;
                 on_build_state?.(true);
                 if (!load_is_current(request.seq, request.refreshEvent)) {
                     return inactive_refresh_result();
                 }
-                const currency = await built_source_currency(
-                    request.seq,
-                    candidate,
-                    request.refreshEvent,
-                );
+                const currency = candidate === undefined
+                    ? 'current'
+                    : await built_source_currency(
+                        request.seq,
+                        candidate,
+                        request.refreshEvent,
+                    );
                 if (currency !== 'current') {
                     if (!load_is_current(request.seq, request.refreshEvent)) {
                         return inactive_refresh_result();
@@ -11398,29 +11548,14 @@ export function attach_viewer(
                         ? unstable_comparison_error()
                         : new Error('The file changed while it was being refreshed.');
                 } else if (
-                    !force
-                    && may_keep_acknowledged_source(candidate)
+                    candidate === undefined
+                    || (!force && may_keep_acknowledged_source(candidate.observation))
                 ) {
-                    const deduplicated = await commit_physical_candidate(
-                        candidate,
-                        request.seq,
-                        expected_authority,
-                        true,
-                        request.refreshEvent,
-                    );
+                    const kept = await commit_kept_source(build, request, expected_authority);
                     if (!load_is_current(request.seq, request.refreshEvent)) {
                         return inactive_refresh_result();
                     }
-                    if (deduplicated.type === 'committed') {
-                        source_observation = candidate.observation;
-                        admit_adopted_candidate(candidate);
-                        source_authority = deduplicated.receipt.resultingBasis;
-                        unadopted_saved_digest = undefined;
-                        spend_own_saved(candidate.observation.digest);
-                        update_session_state_material(
-                            deduplicated.receipt.stateSnapshot,
-                            true,
-                        );
+                    if (kept) {
                         if (comparison_fallback_error) {
                             warn_compare_unavailable(comparison_fallback_error);
                         }
@@ -11552,12 +11687,15 @@ export function attach_viewer(
             const bytes_save_revision = file_coordinator.save_revision();
             const build = await build_source_with_file_size_decision(
                 request,
+                force,
                 initial,
                 include_compare_original,
             );
-            if (build.type !== 'candidate') return false;
-            candidate = build.candidate;
-            const currency = await built_source_currency(request.seq, candidate);
+            if (build.type === 'stale' || build.type === 'stopped') return false;
+            if (build.type === 'candidate') candidate = build.candidate;
+            const currency = candidate === undefined
+                ? 'current'
+                : await built_source_currency(request.seq, candidate);
             if (currency !== 'current') {
                 const retry_scheduled = currency === 'comparison-stale'
                     ? schedule_local_refresh_retry(
@@ -11599,17 +11737,11 @@ export function attach_viewer(
                 }
                 return false;
             }
-            if (!force && may_keep_acknowledged_source(candidate)) {
-                const deduplicated = await commit_physical_candidate(
-                    candidate, request.seq, expected_authority, true,
-                );
-                if (deduplicated.type === 'committed' && load_is_current(request.seq)) {
-                    source_observation = candidate.observation;
-                    admit_adopted_candidate(candidate);
-                    source_authority = deduplicated.receipt.resultingBasis;
-                    unadopted_saved_digest = undefined;
-                    spend_own_saved(candidate.observation.digest);
-                    update_session_state_material(deduplicated.receipt.stateSnapshot, true);
+            if (
+                candidate === undefined
+                || (!force && may_keep_acknowledged_source(candidate.observation))
+            ) {
+                if (await commit_kept_source(build, request, expected_authority)) {
                     if (!include_compare_original) {
                         warn_compare_unavailable(unstable_comparison_error());
                     }
