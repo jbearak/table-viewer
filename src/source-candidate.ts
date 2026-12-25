@@ -21,6 +21,13 @@ export interface PhysicalSourceObservation {
     readonly comparisonDigest?: string;
 }
 
+/**
+ * What is known of a file shown before its digest was read. A type of its own,
+ * so that nothing takes a digest not read yet as equal to, or different from,
+ * another.
+ */
+export type UndigestedObservation = Omit<PhysicalSourceObservation, 'digest'> & { readonly digest?: undefined };
+
 type OwnershipState = 'owned' | 'transferring' | 'transferred' | 'disposed';
 
 export type SourceCandidateInstaller = (
@@ -33,15 +40,17 @@ export type SourceCandidateInstaller = (
  * panel or disposes the unadopted candidate. Physical observations are captured
  * with the source so verification and authority commit use the same build.
  */
-export class SourceCandidate {
-    readonly observation: Readonly<PhysicalSourceObservation>;
+export class SourceCandidate<
+    Observation extends PhysicalSourceObservation | UndigestedObservation = PhysicalSourceObservation,
+> {
+    readonly observation: Readonly<Observation>;
     private state: OwnershipState = 'owned';
 
     constructor(
         private readonly source: DataSource,
-        observation: PhysicalSourceObservation,
+        observation: Observation,
     ) {
-        this.observation = Object.freeze({ ...observation });
+        this.observation = Object.freeze({ ...observation }) as Readonly<Observation>;
     }
 
     borrow(): DataSource {

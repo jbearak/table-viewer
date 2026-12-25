@@ -110,6 +110,11 @@ export class FileParquetDataSource extends ParquetReaderSource {
         this.file?.close();
     }
 
+    async read_digest(is_cancelled: () => boolean): Promise<string> {
+        if (this.file === null) throw new Error('Parquet source is closed');
+        return this.file.read_digest(is_cancelled);
+    }
+
     async physical_content_matches(
         expected_digest: string,
         is_cancelled: () => boolean,

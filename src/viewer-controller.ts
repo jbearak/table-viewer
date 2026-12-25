@@ -171,6 +171,7 @@ import {
 import { reconcile_finalization } from './finalization-reconciliation';
 import {
     SourceCandidate,
+    type UndigestedObservation,
     same_physical_observation,
     type PhysicalSourceObservation,
 } from './source-candidate';
@@ -692,10 +693,13 @@ export interface ViewerSourceBuildOptions {
     readonly onOpenEstimate?: (bytes: number) => void;
     /** Observable cancellation for long-running file-backed opens. */
     readonly isCancelled?: () => boolean;
+    /** Leave the digest to the source's `read_digest`, so the file is shown before it is read whole. */
+    readonly deferDigest?: boolean;
 }
 
 interface FileSourceBuildResult {
     readonly source: DataSource;
+    /** Empty when `deferDigest` left it to be read. */
     readonly digest: string;
     readonly size: number;
     readonly mtime: number;
@@ -851,6 +855,25 @@ const RELOAD_RETRY_MS = 50;
 // Node/Electron's whole-file read rejects at this boundary even on 64-bit
 // systems. Local DTA files beyond it use the parser's descriptor-backed path.
 const MAX_WHOLE_FILE_READ_BYTES = 2 * 1024 * 1024 * 1024 - 1;
+
+/**
+ * A file read on demand is shown before its digest is read when it is larger.
+ * A smaller one is read whole in well under a second on all but the slowest
+ * drives, and then nothing has to wait for its digest.
+ */
+const DEFERRED_DIGEST_BYTES = 4 * 1024 * 1024;
+
+/** Messages that write the file's stored state, checked against the authority they arrive under. */
+const STATE_WRITE_MESSAGES: ReadonlySet<WebviewMessage['type']> = new Set([
+    'applyCellHighlights',
+    'clearAllCellHighlights',
+    'setColumnVisibility',
+    'setColumnWidths',
+    'setRowHeights',
+    'setSourceRowHeights',
+    'setTransform',
+    'stateChanged',
+]);
 const READY_STATE_RETRY_COUNT = 3;
 const READY_STATE_RETRY_MS = 50;
 const READY_STATE_REBASE_COUNT = 16;
@@ -1047,6 +1070,26 @@ type PhysicalAuthorityCommitResult =
     | { type: 'stale' }
     | { type: 'rejected' }
     | { type: 'advanced' };
+
+/** What a physical commit reads of a source: a new candidate, or the adopted source it keeps. */
+type BuiltSource = Pick<SourceCandidate, 'observation' | 'borrow'>;
+
+type UndigestedCandidate = SourceCandidate<UndigestedObservation>;
+
+type SourceBuild =
+    | { type: 'candidate'; candidate: SourceCandidate }
+    /** To be shown now, and committed once its file's digest is read. */
+    | { type: 'undigested'; candidate: UndigestedCandidate };
+
+/** The stored state and authority a source is adopted under. */
+type AdoptionBasis =
+    | Extract<PhysicalAuthorityCommitResult, { type: 'committed' }>
+    | {
+        /** Nothing was committed: whether the file still is what the authority names is not known yet. */
+        readonly type: 'undigested';
+        readonly authority: FileAuthoritySnapshot;
+        readonly stateSnapshot: FileStateSnapshot;
+    };
 
 /** What an Open Anyway admitted: the file's size and, for an .xls, its estimated memory. */
 interface FileSizeAdmission {
@@ -2850,6 +2893,7 @@ function excel_profile(format: TableFormat): ViewerProfile {
 function file_backed_profile(
     open: (
         file_path: string,
+        include_digest: boolean,
         is_cancelled: (() => boolean) | undefined,
     ) => Promise<FileSourceBuildResult>,
 ): ViewerProfile {
@@ -2860,7 +2904,7 @@ function file_backed_profile(
             return build_source_from_buffer(raw, file_path);
         },
         build_file_source(file_path, _state, options) {
-            return open(file_path, options?.isCancelled);
+            return open(file_path, options?.deferDigest !== true, options?.isCancelled);
         },
     };
 }
@@ -3553,14 +3597,14 @@ export function profile_for(file_path: string, config?: ConfigPort): ViewerProfi
         case 'tsv':
             return csv_table_profile(config);
         case 'dta':
-            return file_backed_profile(async (path, is_cancelled) => {
+            return file_backed_profile(async (path, include_digest, is_cancelled) => {
                 const { FileDtaDataSource } = await import('./data-source/file-dta-source');
-                return FileDtaDataSource.open_observed(path, true, is_cancelled);
+                return FileDtaDataSource.open_observed(path, include_digest, is_cancelled);
             });
         case 'parquet':
-            return file_backed_profile(async (path, is_cancelled) => {
+            return file_backed_profile(async (path, include_digest, is_cancelled) => {
                 const { FileParquetDataSource } = await import('./data-source/file-parquet-source');
-                return FileParquetDataSource.open_observed(path, true, is_cancelled);
+                return FileParquetDataSource.open_observed(path, include_digest, is_cancelled);
             });
         case 'xlsx':
         case 'xls':
@@ -5612,6 +5656,19 @@ export function attach_viewer(
         compare_diff_sidecars.add(sidecar);
         if (msg.mergeAnchor) return sidecar;
     }
+
+    /** The digest of a file shown before it was read (see `show_undigested_candidate`). */
+    interface DigestRead {
+        readonly source: DataSource;
+        readonly observation: Readonly<UndigestedObservation>;
+        /** Settles once the digest is committed, or will not be. */
+        done: Promise<void>;
+    }
+    let digest_read: DigestRead | undefined;
+    /** `STATE_WRITE_MESSAGES` being handled while a digest is read. */
+    const state_writes = new Set<Promise<void>>();
+    /** Set while a digest is being committed. */
+    let digest_commit: Promise<void> | undefined;
 
     /** Names the rows a Parquet or .dta sheet showed blank (see
      *  ViewerPanelCore's `onRowWithheld`), each once per source. */
@@ -9537,6 +9594,7 @@ export function attach_viewer(
         {
             admission,
             includeCompareOriginal = true,
+            mayDeferDigest = false,
             load: load_request,
         }: {
             /**
@@ -9546,6 +9604,8 @@ export function attach_viewer(
              */
             admission?: FileSizeAdmission;
             includeCompareOriginal?: boolean;
+            /** Whether a large file read on demand may be shown before it is read whole. */
+            mayDeferDigest?: boolean;
             /**
              * The load this build serves, so a superseded alignment can stop.
              *
@@ -9555,7 +9615,7 @@ export function attach_viewer(
              */
             load: Pick<PanelLoadRequest, 'seq' | 'refreshEvent'>;
         },
-    ): Promise<SourceCandidate> {
+    ): Promise<SourceBuild> {
         const state = (await read_file_state()).state as PerFileState;
         const stat = await host.fs.stat(uri);
         const max_mib = host.config.max_file_size_mib();
@@ -9577,7 +9637,7 @@ export function attach_viewer(
         const use_file_backed_source = uri.scheme.toLowerCase() === 'file'
             && profile.build_file_source !== undefined
             && (profile.prefer_file_source || stat.size > MAX_WHOLE_FILE_READ_BYTES);
-        let observation: PhysicalSourceObservation;
+        let observation: PhysicalSourceObservation | UndigestedObservation;
         let raw: Uint8Array | undefined;
         // The bytes `observation.digest` covers, when they were read whole.
         let observed_raw: Uint8Array | undefined;
@@ -9590,6 +9650,7 @@ export function attach_viewer(
                     state,
                     {
                         ...(load_all_csv_rows ? { loadAllRows: true } : {}),
+                        deferDigest: mayDeferDigest && stat.size > DEFERRED_DIGEST_BYTES,
                         isCancelled: () => !load_is_current(
                             load_request.seq,
                             load_request.refreshEvent,
@@ -9604,7 +9665,7 @@ export function attach_viewer(
                 owned_source = undefined;
                 observation = {
                     fingerprint,
-                    digest: built.digest,
+                    ...(built.digest === '' ? {} : { digest: built.digest }),
                     byteLength: built.size,
                     verification: 'bracketedDigest',
                 };
@@ -9642,7 +9703,10 @@ export function attach_viewer(
                 // The comparison is moot when the file itself has no content: there
                 // is nothing to diff against, and fetching the original would spend
                 // a download on an alignment against an empty grid.
-                return new SourceCandidate(new UnresolvedLfsDataSource(), observation);
+                return {
+                    type: 'candidate',
+                    candidate: new SourceCandidate(new UnresolvedLfsDataSource(), observation),
+                };
             }
         }
         // Only this side's record is cleared. A blanket clear here would run
@@ -9770,6 +9834,16 @@ export function attach_viewer(
             && raw === observed_raw
             ? observe_xlsx_structure(raw)
             : undefined;
+        const sizes: FileSizeAdmission = {
+            // The size checks read both the stat and the bytes read.
+            fileBytes: Math.max(stat.size, observation.byteLength ?? 0),
+            ...(open_estimate === undefined ? {} : { openBytes: open_estimate }),
+        };
+        if (observation.digest === undefined) {
+            const undigested: UndigestedCandidate = new SourceCandidate(adopted, observation);
+            candidate_sizes.set(undigested, sizes);
+            return { type: 'undigested', candidate: undigested };
+        }
         const candidate = new SourceCandidate(adopted, {
             ...observation,
             ...(xlsx_structure === undefined ? {} : { xlsxStructure: xlsx_structure }),
@@ -9783,12 +9857,8 @@ export function attach_viewer(
         if (editing_supported && file_format.id === 'xlsx' && raw !== undefined && raw === observed_raw) {
             candidate_workbooks.set(candidate, raw);
         }
-        candidate_sizes.set(candidate, {
-            // The size checks read both the stat and the bytes read.
-            fileBytes: Math.max(stat.size, observation.byteLength ?? 0),
-            ...(open_estimate === undefined ? {} : { openBytes: open_estimate }),
-        });
-        return candidate;
+        candidate_sizes.set(candidate, sizes);
+        return { type: 'candidate', candidate };
     }
 
     /**
@@ -10033,15 +10103,16 @@ export function attach_viewer(
      */
     let file_size_admission: FileSizeAdmission | undefined;
     /** Each built candidate's sizes, which become the admission if one confirmed with Open Anyway is adopted. */
-    const candidate_sizes = new WeakMap<SourceCandidate, FileSizeAdmission>();
-    const candidate_workbooks = new WeakMap<SourceCandidate, Uint8Array>();
+    const candidate_sizes = new WeakMap<SourceCandidate | UndigestedCandidate, FileSizeAdmission>();
+    const candidate_workbooks = new WeakMap<SourceCandidate | UndigestedCandidate, Uint8Array>();
     /** Candidates built under this load's Open Anyway, admitted once adopted. */
-    const admitted_candidates = new WeakSet<SourceCandidate>();
+    const admitted_candidates = new WeakSet<SourceCandidate | UndigestedCandidate>();
 
     /** Called as a candidate is adopted: its sizes are admitted if the user confirmed it. */
-    function admit_adopted_candidate(candidate: SourceCandidate): void {
+    function admit_adopted_candidate(candidate: SourceCandidate | UndigestedCandidate): void {
         const bytes = candidate_workbooks.get(candidate);
-        if (bytes) cell_versions.remember(candidate.observation.digest, bytes);
+        const { digest } = candidate.observation;
+        if (bytes && digest !== undefined) cell_versions.remember(digest, bytes);
         if (!admitted_candidates.has(candidate)) return;
         file_size_admission = candidate_sizes.get(candidate);
     }
@@ -10050,19 +10121,17 @@ export function attach_viewer(
         request: PanelLoadRequest,
         initial: boolean,
         include_compare_original = true,
-    ): Promise<
-        | { type: 'candidate'; candidate: SourceCandidate }
-        | { type: 'stopped' }
-        | { type: 'stale' }
-    > {
+    ): Promise<SourceBuild | { type: 'stopped' } | { type: 'stale' }> {
         try {
-            const candidate = await build_source({
+            const build = await build_source({
                 admission: request.admission ?? file_size_admission,
                 includeCompareOriginal: include_compare_original,
+                // A comparison reads both files whole to align them.
+                mayDeferDigest: initial && !compare_mode,
                 load: request,
             });
-            if (request.admission !== undefined) admitted_candidates.add(candidate);
-            return { type: 'candidate', candidate };
+            if (request.admission !== undefined) admitted_candidates.add(build.candidate);
+            return build;
         } catch (error) {
             if (!(error instanceof FileSizeLimitExceededError)) throw error;
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
@@ -10120,7 +10189,7 @@ export function attach_viewer(
 
     async function built_source_currency(
         seq: number,
-        candidate: SourceCandidate,
+        candidate: Pick<SourceCandidate | UndigestedCandidate, 'observation'>,
         refresh_event?: FileRefreshEvent,
     ): Promise<'current' | 'stale' | 'comparison-stale'> {
         if (!load_is_current(seq, refresh_event)) return 'stale';
@@ -10169,7 +10238,7 @@ export function attach_viewer(
     }
 
     async function commit_physical_candidate(
-        candidate: SourceCandidate,
+        candidate: BuiltSource,
         seq: number,
         expected_authority_revision: number,
         already_verified = false,
@@ -10393,9 +10462,9 @@ export function attach_viewer(
         }
     }
 
-    function adopt_committed_candidate(
-        candidate: SourceCandidate,
-        committed: Extract<PhysicalAuthorityCommitResult, { type: 'committed' }>,
+    function adopt_candidate(
+        candidate: SourceCandidate | UndigestedCandidate,
+        basis: AdoptionBasis,
         seq: number,
         reason: 'ready' | 'fileReload' | 'recovery' | 'save' = 'fileReload',
         projected_state?: FileStateSnapshot,
@@ -10409,10 +10478,14 @@ export function attach_viewer(
         // ownership with the candidate unless this exact load is still current at
         // the synchronous installation boundary.
         if (!load_is_current(seq, refresh_event)) return undefined;
+        const { authority, stateSnapshot: stored_state } = basis.type === 'committed'
+            ? { authority: basis.receipt.resultingBasis, stateSnapshot: basis.receipt.stateSnapshot }
+            : basis;
+        const observation = candidate.observation.digest === undefined ? undefined : candidate.observation;
         const inspected = candidate.borrow();
         if (inspected instanceof ExcelHeaderDataSource) {
             const committed_state = normalize_host_state(
-                committed.receipt.stateSnapshot.state,
+                stored_state.state,
                 inspected.meta().sheets,
             );
             inspected.replace_overrides(sanitize_excel_header_overrides(
@@ -10464,7 +10537,7 @@ export function attach_viewer(
                     // reconciled leaf answers.
                     const next_sheets = next.meta().sheets;
                     const reconciled_snapshot = reconciled_against(
-                        projected_state ?? committed.receipt.stateSnapshot,
+                        projected_state ?? stored_state,
                         next,
                     );
                     const adoption_state = project_state_for_panel(
@@ -10507,10 +10580,11 @@ export function attach_viewer(
                         lost_all_edited_sheets = true;
                     }
                     const adoption: PanelAdoption = {
-                        source: 'commitReceipt',
+                        ...(basis.type === 'committed'
+                            ? { source: 'commitReceipt', receipt: basis.receipt }
+                            : { source: 'observed', authority, stateSnapshot: stored_state, undigested: true }),
                         canonicalFileId: file_key,
                         resources: { source: next, core: installed },
-                        receipt: committed.receipt,
                         core: material.core,
                         diagnostics: material.diagnostics,
                         warnings: Object.freeze([...(next.warnings ?? [])]),
@@ -10540,7 +10614,7 @@ export function attach_viewer(
                                     profile,
                                 ),
                                 ...projected_structural_editing(
-                                    candidate.observation,
+                                    observation,
                                     next,
                                 ),
                                 ...(owns_edit_session() && active_edit_session_id && may_retain_capability()
@@ -10630,19 +10704,19 @@ export function attach_viewer(
                     const previous_digest = source_authority.physicalDigest;
                     const fingerprints_before = source !== undefined
                         && previous_digest !== undefined
-                        && previous_digest === committed.receipt.resultingBasis.physicalDigest
+                        && previous_digest === authority.physicalDigest
                         ? worksheet_schema_fingerprints(source.meta().sheets)
                         : undefined;
                     // Until this adoption's snapshot is acknowledged, the renderer
                     // still indexes sheets using the preceding workbook projection.
                     core = installed;
                     source = next;
-                    source_authority = committed.receipt.resultingBasis;
+                    source_authority = authority;
                     if (fingerprints_before !== undefined) {
                         follow_reprojected_schema(fingerprints_before);
                     }
                     observe_unresolved_structural_save(
-                        committed.receipt.stateSnapshot.state as PerFileState,
+                        stored_state.state as PerFileState,
                     );
                     // An unspent replay lease is bound to the source and core
                     // being replaced here, so it can no longer be spent. Its own
@@ -10661,7 +10735,7 @@ export function attach_viewer(
                     settle_header_on_adoption(adoption_state.state, fingerprints_before);
                     session.replace_adoption(adoption, () => {
                         confirm_transfer();
-                        source_observation = candidate.observation;
+                        source_observation = observation;
                         admit_adopted_candidate(candidate);
                         adopted = next;
                     });
@@ -11314,7 +11388,7 @@ export function attach_viewer(
         });
     }
 
-    function dispose_unadopted_candidate(candidate: SourceCandidate | undefined): void {
+    function dispose_unadopted_candidate(candidate: SourceCandidate | UndigestedCandidate | undefined): void {
         if (!candidate) return;
         try {
             candidate.dispose();
@@ -11341,6 +11415,118 @@ export function attach_viewer(
         return new FileSettleTracker({ min_retry_ms: RELOAD_RETRY_MS });
     }
 
+    /**
+     * Show a file before its digest is read: its first rows need a few reads,
+     * the digest all of it. Until then the panel is under the authority
+     * stored for the file, as if nothing had changed since it was last open,
+     * which is all that stored state is checked against; and the digest is
+     * unknown, not the stored one: nothing to compare another with. Throws
+     * when the file is no longer the one the candidate opened.
+     */
+    async function show_undigested_candidate(
+        candidate: UndigestedCandidate,
+        request: PanelLoadRequest,
+        reason: 'ready' | 'fileReload' | 'recovery',
+    ): Promise<void> {
+        try {
+            const shown = candidate.borrow();
+            const current = await built_source_currency(request.seq, candidate, request.refreshEvent) === 'current';
+            const stateSnapshot = await read_file_state(false);
+            const adopted = current && adopt_candidate(
+                candidate,
+                { type: 'undigested', authority: file_coordinator.authority(), stateSnapshot },
+                request.seq,
+                reason,
+                undefined,
+                request.refreshEvent,
+            );
+            if (!adopted) throw new Error('The file changed while it was being opened.');
+            const read: DigestRead = { source: shown, observation: candidate.observation, done: Promise.resolve() };
+            digest_read = read;
+            read.done = finish_digest_read(read);
+        } finally {
+            dispose_unadopted_candidate(candidate);
+        }
+    }
+
+    /** Read the digest of the file shown, commit it, and settle; never rejects. */
+    async function finish_digest_read(read: DigestRead): Promise<void> {
+        const is_current = () => !disposed && digest_read === read && source === read.source;
+        try {
+            const digest = await read.source.read_digest!(() => !is_current());
+            await commit_shown_digest({ ...read.observation, digest }, read.source, is_current);
+        } catch (error) {
+            if (!is_current()) return;
+            // What an open does when its file changes, or fails, while it is
+            // read whole: load it again, and say so if that fails too.
+            if (is_source_file_changed(error) && core !== undefined) {
+                reload_changed_source(core.source_generation);
+            } else {
+                log_sanitized_failure('Failed to read the whole file behind its rows', error);
+                void refresh_panel_source(true, 'fileReload');
+            }
+        } finally {
+            if (digest_read === read) digest_read = undefined;
+        }
+    }
+
+    /**
+     * Commit the digest of the file shown, as its open would have, under the
+     * same source and core. A file not seen before, or changed since, moves
+     * the authority. State writes under way were admitted under the authority
+     * before, so they end first, and ones arriving meanwhile wait.
+     */
+    async function commit_shown_digest(
+        observation: Readonly<PhysicalSourceObservation>,
+        shown: DataSource,
+        is_current: () => boolean,
+    ): Promise<void> {
+        for (let attempt = 0; attempt < READY_STATE_REBASE_COUNT; attempt += 1) {
+            while (state_writes.size > 0) await Promise.allSettled([...state_writes]);
+            if (!is_current()) return;
+            let end_commit!: () => void;
+            digest_commit = new Promise<void>((resolve) => { end_commit = resolve; });
+            try {
+                const committed = await commit_physical_candidate(
+                    { observation, borrow: () => shown },
+                    load_seq,
+                    file_coordinator.authority().authorityRevision,
+                    true,
+                );
+                if (!is_current()) return;
+                if (committed.type !== 'committed') continue;
+                source_observation = observation;
+                source_authority = committed.receipt.resultingBasis;
+                update_session_state_material(committed.receipt.stateSnapshot, true);
+                session.record_digest(committed.receipt);
+                return;
+            } finally {
+                digest_commit = undefined;
+                end_commit();
+            }
+        }
+        throw new Error('The file authority changed while its digest was recorded.');
+    }
+
+    /**
+     * Before a refresh: have the digest of the file shown, which the refresh
+     * compares the file with. Not read on when the refresh replaces the
+     * source whatever the file holds, or when the file is another by now.
+     */
+    async function settle_digest_read(force: boolean): Promise<void> {
+        const read = digest_read;
+        if (read === undefined) return;
+        if (!force && read.source.file_changed?.() !== true) {
+            try {
+                const stat = await host.fs.stat(uri);
+                if (`${stat.mtime}:${stat.size}` === read.observation.fingerprint) return await read.done;
+            } catch {
+                // Gone, or not to be reached: the refresh says so.
+            }
+        }
+        if (digest_read === read) digest_read = undefined;
+    }
+
     async function run_physical_refresh(
         request: PanelLoadRequest,
         force: boolean,
@@ -11358,6 +11544,7 @@ export function attach_viewer(
         let comparison_fallback_error: Error | undefined;
         let last_error: unknown = new Error('The file changed while it was being refreshed.');
         const settle = new_file_settle_tracker();
+        if (digest_read !== undefined) await settle_digest_read(force);
         for (;;) {
             if (!load_is_current(request.seq, request.refreshEvent)) {
                 return inactive_refresh_result();
@@ -11378,6 +11565,10 @@ export function attach_viewer(
                 );
                 if (build.type === 'stale') return inactive_refresh_result();
                 if (build.type === 'stopped') return { type: 'completed' };
+                if (build.type === 'undigested') {
+                    await show_undigested_candidate(build.candidate, request, reason);
+                    return { type: 'completed' };
+                }
                 candidate = build.candidate;
                 on_build_state?.(true);
                 if (!load_is_current(request.seq, request.refreshEvent)) {
@@ -11457,7 +11648,7 @@ export function attach_viewer(
                             && source_row_projections_match(source, candidate.borrow())
                             ? 'save'
                             : reason;
-                        const adopted = adopt_committed_candidate(
+                        const adopted = adopt_candidate(
                             candidate,
                             committed,
                             request.seq,
@@ -11545,6 +11736,7 @@ export function attach_viewer(
         initial: boolean,
         include_compare_original = true,
     ): Promise<boolean> {
+        if (digest_read !== undefined) await settle_digest_read(force);
         if (!load_is_current(request.seq)) return false;
         let candidate: SourceCandidate | undefined;
         try {
@@ -11555,7 +11747,12 @@ export function attach_viewer(
                 initial,
                 include_compare_original,
             );
-            if (build.type !== 'candidate') return false;
+            if (build.type === 'stale' || build.type === 'stopped') return false;
+            if (build.type === 'undigested') {
+                await show_undigested_candidate(build.candidate, request, reason);
+                reset_reload_retry();
+                return true;
+            }
             candidate = build.candidate;
             const currency = await built_source_currency(request.seq, candidate);
             if (currency !== 'current') {
@@ -11660,7 +11857,7 @@ export function attach_viewer(
                 }
                 return false;
             }
-            const adopted = adopt_committed_candidate(
+            const adopted = adopt_candidate(
                 candidate,
                 committed,
                 request.seq,
@@ -11850,7 +12047,7 @@ export function attach_viewer(
         // adopted. Its failure is still an initial-load failure: treating it as
         // an ordinary reload would leave an empty renderer on "Loading..." after
         // the superseded dialog correctly declines to close a newer request.
-        const initial = source_observation === undefined;
+        const initial = source === undefined;
         let tracked: PostSaveRefresh | undefined;
         const completion = run_physical_refresh(
             request,
@@ -15356,7 +15553,24 @@ export function attach_viewer(
         });
     }
 
-    const receive_webview_message = async (msg: WebviewMessage): Promise<void> => {
+    const receive_webview_message = (msg: WebviewMessage): Promise<void> =>
+        digest_read !== undefined && STATE_WRITE_MESSAGES.has(msg.type)
+            ? handle_state_write(msg)
+            : handle_webview_message(msg);
+
+    /** Handle a state write while a digest is read: not during its commit, which waits for those under way. */
+    async function handle_state_write(msg: WebviewMessage): Promise<void> {
+        if (digest_commit !== undefined) await digest_commit;
+        const handled = handle_webview_message(msg);
+        state_writes.add(handled);
+        try {
+            await handled;
+        } finally {
+            state_writes.delete(handled);
+        }
+    }
+
+    const handle_webview_message = async (msg: WebviewMessage): Promise<void> => {
         options.integrationTestPort?.on_webview_message(msg);
         if (disposed) return;
         if (
@@ -16025,6 +16239,8 @@ export function attach_viewer(
                     await reject_highlight_command(
                         profile.previewMode === true
                             ? 'Cell highlights cannot be changed from a preview.'
+                            : digest_read !== undefined && !expected_physical_digest
+                            ? 'Frames is still reading this file. Try the highlight again in a moment.'
                             : 'The workbook changed before the highlight request arrived.',
                     );
                     return;
@@ -20292,6 +20508,11 @@ export function attach_viewer(
             if (append_tail !== undefined) {
                 drain_work.push({ kind: 'appendAdmission', completion: append_tail });
             }
+            // State writes that arrived during it join the tails above after it.
+            const digest_tail = digest_commit;
+            if (digest_tail !== undefined) {
+                drain_work.push({ kind: 'digestCommit', completion: digest_tail });
+            }
             options.integrationTestPort?.on_controller_drain_wait?.(
                 Object.freeze(drain_work.map(({ kind }) => kind)),
             );
@@ -20307,6 +20528,7 @@ export function attach_viewer(
                 && transform_commit_barriers.size === 0
                 && compare_diff_sidecars.size === 0
                 && header_commits.size === 0
+                && digest_tail === undefined
             ) return;
         }
     }

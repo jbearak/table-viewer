@@ -1,7 +1,36 @@
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { promisify } from 'node:util';
 
 const FILE_DIGEST_CHUNK_BYTES = 4 * 1024 * 1024;
+/** Read at a time while a window shows the file, so a page it asks for waits for one at most. */
+const BACKGROUND_CHUNK_BYTES = 1024 * 1024;
+/** How long a drive's tables have read nothing before a digest reads on. */
+const QUIET_MS = 250;
+/** How long a digest waits for the first rows to be read, which a hidden window may never ask for. */
+const FIRST_ROWS_MS = 5_000;
+
+const fstat = promisify(fs.fstat);
+
+/** What the open sources of one drive share, so that digests give way to rows. */
+interface Drive {
+    /** When one of them last read, or looked at, its file. */
+    last_read: number;
+    /** The digest being read, and those waiting for it: one at a time. */
+    digests: Promise<void>;
+}
+const drives = new Map<number, Drive>();
+
+function drive_of(device: number): Drive {
+    let drive = drives.get(device);
+    if (drive === undefined) drives.set(device, drive = { last_read: 0, digests: Promise.resolve() });
+    return drive;
+}
+
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /** A file-backed source, with what was observed of its file when it opened. */
 export interface ObservedFileSource<S> {
@@ -69,6 +98,11 @@ function same_descriptor(left: fs.Stats, right: fs.Stats): boolean {
 export class SourceFile {
     private fd: number | null;
     private _changed = false;
+    private readonly drive: Drive;
+    /** When the file was last looked at, which every read of it does. */
+    private last_read = performance.now();
+    /** Calls of `read_digest` still using the descriptor, which `close` leaves open for them. */
+    private digest_reads = 0;
 
     /**
      * @param opened The descriptor's file before anything was read through
@@ -81,6 +115,8 @@ export class SourceFile {
         private readonly opened: fs.Stats,
     ) {
         this.fd = fd;
+        this.drive = drive_of(opened.dev);
+        this.drive.last_read = this.last_read;
     }
 
     /**
@@ -99,6 +135,7 @@ export class SourceFile {
      * looked at (its volume gone) counts as changed: it is loaded again.
      */
     check_changed(): boolean {
+        this.drive.last_read = this.last_read = performance.now();
         if (this._changed || this.fd === null) return this._changed;
         let current: fs.Stats | undefined;
         try {
@@ -132,7 +169,7 @@ export class SourceFile {
         if (this.fd === null) return;
         const fd = this.fd;
         this.fd = null;
-        fs.closeSync(fd);
+        if (this.digest_reads === 0) fs.closeSync(fd);
     }
 
     async physical_content_matches(
@@ -165,15 +202,66 @@ export class SourceFile {
         return { digest, size: after.size, mtime: after.mtime.getTime() };
     }
 
+    /**
+     * The file's digest, read while a window already shows the file: once the
+     * first rows were read, a chunk at a time whenever nothing else reads
+     * from the drive, and after any other file's on it. Never blocks the
+     * thread, on a drive that stops answering either. Throws a
+     * {@link SourceFileChangedError} when the file is not the one opened any
+     * more, or its path names another.
+     */
+    async read_digest(is_cancelled: () => boolean): Promise<string> {
+        const fd = this.descriptor;
+        const asked_at = performance.now();
+        const stopped = () => is_cancelled() || this.fd === null;
+        const turn = this.drive.digests;
+        let end_turn!: () => void;
+        this.drive.digests = new Promise((resolve) => { end_turn = resolve; });
+        this.digest_reads += 1;
+        try {
+            await turn;
+            const digest = await this.digest(fd, this.opened.size, stopped, BACKGROUND_CHUNK_BYTES, async () => {
+                await this.quiet(asked_at, stopped);
+                // A read of a row found it changed: this digest says nothing.
+                if (this._changed) throw new SourceFileChangedError(this.format);
+            });
+            const [current, at_path] = await Promise.all([fstat(fd), fs.promises.stat(this.file_path)]);
+            if (stopped()) throw abort_error(this.format);
+            if (!same_revision(this.opened, current) || !same_descriptor(current, at_path)) {
+                this._changed = true;
+                throw new SourceFileChangedError(this.format);
+            }
+            return digest;
+        } finally {
+            this.digest_reads -= 1;
+            if (this.fd === null && this.digest_reads === 0) fs.closeSync(fd);
+            end_turn();
+        }
+    }
+
+    /** Resolves once rows were read since `asked_at`, and the drive's tables have read nothing for `QUIET_MS`. */
+    private async quiet(asked_at: number, stopped: () => boolean): Promise<void> {
+        while (!stopped()) {
+            const rows_by = this.last_read > asked_at ? 0 : asked_at + FIRST_ROWS_MS;
+            const wait = Math.max(rows_by, this.drive.last_read + QUIET_MS) - performance.now();
+            if (wait <= 0) return;
+            // No longer than `QUIET_MS`, to see the first rows when they are read.
+            await delay(Math.min(wait, QUIET_MS));
+        }
+    }
+
     private async digest(
         fd: number,
         size: number,
         is_cancelled: () => boolean,
+        chunk_bytes = FILE_DIGEST_CHUNK_BYTES,
+        before_chunk?: () => Promise<void>,
     ): Promise<string> {
         const digest = createHash('sha256');
-        const chunk = Buffer.allocUnsafe(Math.min(FILE_DIGEST_CHUNK_BYTES, Math.max(1, size)));
+        const chunk = Buffer.allocUnsafe(Math.min(chunk_bytes, Math.max(1, size)));
         let position = 0;
         while (position < size) {
+            await before_chunk?.();
             if (is_cancelled()) throw abort_error(this.format);
             const length = Math.min(chunk.byteLength, size - position);
             const bytes_read = await new Promise<number>((resolve, reject) => {
