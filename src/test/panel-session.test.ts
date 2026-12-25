@@ -193,17 +193,6 @@ function ack(
 }
 
 describe('a file shown before its digest was read', () => {
-    /** The commit of `digest`, at the revision it leaves the file at. */
-    function commit(digest: string, revision: number): AuthorityCommitReceiptBase {
-        return {
-            operationKind: 'physical',
-            operationOrdinal: 1,
-            previousBasis: authority(),
-            resultingBasis: { ...authority(revision), physicalDigest: digest },
-            stateSnapshot: { state: {}, revision: 7 },
-        };
-    }
-
     async function shown() {
         const opened = make_session();
         opened.session.replace_adoption(adoption({ undigested: true }));
@@ -220,35 +209,28 @@ describe('a file shown before its digest was read', () => {
         expect(session.can_reuse_source('another')).toBe(false);
         expect(session.acknowledged_physical_digest()).toBeUndefined();
 
-        session.record_digest(commit('authority-digest', 3));
+        session.record_digest('authority-digest');
         expect(session.can_reuse_source('authority-digest')).toBe(true);
         expect(session.acknowledged_physical_digest()).toBe('authority-digest');
-        // The file is as it was, so the renderer has all of it already.
         await settle();
         expect(posted).toHaveLength(1);
         expect(session.acknowledged_current()).toBe(true);
     });
 
-    it('is refreshed under the revision its commit moved it to', async () => {
+    it('goes on under the authority the renderer was shown, whatever the digest is', async () => {
         const { session, posted } = await shown();
         ack(session, snapshot(posted));
-        session.record_digest(commit('new-digest', 4));
+        const { authority: shown_authority, sourceBasis } = snapshot(posted).identity;
+        session.record_digest('new-digest');
         await settle();
-        expect(posted).toHaveLength(2);
-        expect(snapshot(posted)).toMatchObject({
-            presentation: 'refresh', generation: 5, sourceGeneration: 4, identity: { authority: { revision: 4 } },
-        });
-        // Nothing may be written under the old identity, nor yet under the new one.
-        expect(session.acknowledged_current()).toBe(false);
-        ack(session, snapshot(posted));
+        // What the renderer asks for against these rows is still current.
+        expect(posted).toHaveLength(1);
+        expect(session.acknowledged_identity()).toEqual(snapshot(posted).identity);
         expect(session.acknowledged_physical_digest()).toBe('new-digest');
-    });
 
-    it('is still delivered as new when the renderer applied nothing before the commit', async () => {
-        const { session, posted } = await shown();
-        session.record_digest(commit('new-digest', 4));
+        session.deliver_current_material();
         await settle();
-        expect(posted.map((message) => message.snapshot.presentation)).toEqual(['initial', 'initial']);
+        expect(snapshot(posted).identity).toMatchObject({ authority: shown_authority, sourceBasis });
     });
 
     it('changes nothing about an adoption that was committed', async () => {
@@ -257,7 +239,7 @@ describe('a file shown before its digest was read', () => {
         session.ready();
         await settle();
         ack(session, snapshot(posted));
-        session.record_digest(commit('new-digest', 4));
+        session.record_digest('new-digest');
         await settle();
         expect(posted).toHaveLength(1);
         expect(session.can_reuse_source('authority-digest')).toBe(true);

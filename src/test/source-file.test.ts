@@ -9,6 +9,8 @@ import { is_source_file_changed, open_file_source, type SourceFile } from '../da
 const io = vi.hoisted(() => ({
     reads: [] as { fd: number; length: number; position: number }[],
     closed: [] as number[],
+    /** Descriptors whose close fails, having closed. */
+    failing: new Set<number>(),
     hold: undefined as Promise<void> | undefined,
 }));
 vi.mock('node:fs', async (import_original) => {
@@ -22,8 +24,13 @@ vi.mock('node:fs', async (import_original) => {
     const closeSync = (fd: number) => {
         io.closed.push(fd);
         real.closeSync(fd);
+        if (io.failing.has(fd)) throw new Error('EIO: i/o error, close');
     };
-    return { ...real, read, closeSync, default: { ...real, read, closeSync } };
+    const close = ((fd: number, done: (error: Error | null) => void) => {
+        io.closed.push(fd);
+        real.close(fd, (error) => done(io.failing.has(fd) ? new Error('EIO: i/o error, close') : error ?? null));
+    }) as unknown as typeof real.close;
+    return { ...real, read, close, closeSync, default: { ...real, read, close, closeSync } };
 });
 
 describe('open_file_source', () => {
@@ -76,9 +83,12 @@ describe('a digest read behind the rows', () => {
         opened = [];
         io.reads = [];
         io.closed = [];
+        io.failing.clear();
         io.hold = undefined;
     });
     afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
         io.hold = undefined;
         for (const source of opened) source.close();
         fs.rmSync(directory, { recursive: true, force: true });
@@ -177,5 +187,83 @@ describe('a digest read behind the rows', () => {
         read_rows(b.file);
         expect(await second).toBe(sha256(content(2)));
         expect(io.reads.every(({ fd }) => fd === b.fd)).toBe(true);
+    });
+
+    /** Hold every read made from here on until the returned function is called. */
+    function hold_reads(): () => void {
+        let release!: () => void;
+        io.hold = new Promise((resolve) => { release = resolve; });
+        return () => { io.hold = undefined; release(); };
+    }
+    const outcome = (digest: Promise<string>) => digest.then(() => undefined, (error: unknown) => error);
+
+    it('lets the next file have its turn when closing its own fails', async () => {
+        const [a, b] = [await open('a', content(1)), await open('b', content(2))];
+        const release = hold_reads();
+        const first = outcome(a.file.read_digest(never));
+        const second = b.file.read_digest(never);
+        read_rows(a.file);
+        await vi.waitFor(() => expect(io.reads).toHaveLength(1), { timeout: 5_000 });
+        // Closed by the read's end, where nobody could be told.
+        io.failing.add(a.fd);
+        a.file.close();
+        release();
+        expect(await first).toMatchObject({ name: 'AbortError' });
+        expect(io.closed).toContain(a.fd);
+        read_rows(b.file);
+        expect(await second).toBe(sha256(content(2)));
+    });
+
+    it('lets go of its file at once when closed while another has the turn', async () => {
+        const [a, b, c] = [await open('a', content(1)), await open('b', content(2)), await open('c', content(3))];
+        const release = hold_reads();
+        const first = a.file.read_digest(never);
+        const waiting = outcome(b.file.read_digest(never));
+        const third = c.file.read_digest(never);
+        for (const { file } of [a, b, c]) read_rows(file);
+        await vi.waitFor(() => expect(io.reads).toHaveLength(1), { timeout: 5_000 });
+        b.file.close();
+        expect(io.closed).toEqual([b.fd]);
+        // Settled with the first still held.
+        expect(await waiting).toMatchObject({ name: 'AbortError' });
+        release();
+        expect(await first).toBe(sha256(content(1)));
+        expect(await third).toBe(sha256(content(3)));
+        expect(io.reads.some(({ fd }) => fd === b.fd)).toBe(false);
+    });
+
+    it('gives up a read that never comes back once the drive answers others, and only then', async () => {
+        const [a, b] = [await open('a', content(1)), await open('b', content(2))];
+        // The clock and what watches a read by it are the test's; the waits for the drive are not.
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        const now = performance.now.bind(performance);
+        let later = 0;
+        vi.spyOn(performance, 'now').mockImplementation(() => now() + later);
+        const release = hold_reads();
+        let settled = false;
+        const first = outcome(a.file.read_digest(never)).finally(() => { settled = true; });
+        const second = b.file.read_digest(never);
+        read_rows(a.file);
+        read_rows(b.file);
+        await vi.waitFor(() => expect(io.reads).toHaveLength(1), { timeout: 5_000 });
+        // The later ones come back.
+        io.hold = undefined;
+
+        // A minute later nothing on the drive was read since: it may be silent.
+        later = 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(settled).toBe(false);
+        expect(io.reads).toHaveLength(1);
+
+        read_rows(b.file);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(settled).toBe(true);
+        expect(await first).toBeInstanceOf(Error);
+        expect(await second).toBe(sha256(content(2)));
+        // The lost read still has the descriptor, until it does come back.
+        a.file.close();
+        expect(io.closed).not.toContain(a.fd);
+        release();
+        await vi.waitFor(() => expect(io.closed).toContain(a.fd), { timeout: 5_000 });
     });
 });

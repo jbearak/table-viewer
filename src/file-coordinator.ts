@@ -317,6 +317,10 @@ interface FileCoordinatorEntry {
     readonly warnedKeys: Set<string>;
     /** See `FileCoordinatorAttachment.save_revision`. */
     saveRevision: number;
+    /** State writes under way; see `FileCoordinatorAttachment.write_undigested`. */
+    readonly undigestedWrites: Set<Promise<void>>;
+    /** Settles once the digest being committed is; undefined when none is. */
+    digestCommit?: Promise<void>;
 }
 
 /** Shared, because a no-op gesture is the common case and every one of them
@@ -517,6 +521,7 @@ function entry_for(
             pendingRefreshFlushes: 0,
             warnedKeys: new Set(),
             saveRevision: 0,
+            undigestedWrites: new Set(),
         };
         entries.set(identity.key, entry);
     }
@@ -798,6 +803,17 @@ export interface FileCoordinatorAttachment {
     save_revision(): number;
     /** Count a Save's write starting, or ending however it ended; returns the new revision. */
     bump_save_revision(): number;
+    /**
+     * Run a state write of a panel that shows the file before its digest was
+     * read. A `commit_digest`, that panel's or another's, can move the
+     * authority the write is checked against, so the two take turns. Runs at
+     * once unless a commit is under way.
+     */
+    write_undigested(write: () => Promise<void>): Promise<void>;
+    /** Commit a digest, after the `write_undigested` under way and before those that arrive meanwhile. */
+    commit_digest(commit: () => Promise<void>): Promise<void>;
+    /** Settles once the digest being committed is; undefined when none is. */
+    digest_commit(): Promise<void> | undefined;
     dispose(): void;
 }
 
@@ -1617,6 +1633,33 @@ export function acquire_file_coordinator(
             entry.saveRevision += 1;
             return entry.saveRevision;
         },
+
+        async write_undigested(write) {
+            while (entry.digestCommit !== undefined) await entry.digestCommit;
+            const written = write();
+            entry.undigestedWrites.add(written);
+            try {
+                await written;
+            } finally {
+                entry.undigestedWrites.delete(written);
+            }
+        },
+
+        async commit_digest(commit) {
+            while (entry.digestCommit !== undefined || entry.undigestedWrites.size > 0) {
+                await Promise.allSettled([entry.digestCommit, ...entry.undigestedWrites]);
+            }
+            let end!: () => void;
+            entry.digestCommit = new Promise((resolve) => { end = resolve; });
+            try {
+                await commit();
+            } finally {
+                entry.digestCommit = undefined;
+                end();
+            }
+        },
+
+        digest_commit: () => entry.digestCommit,
 
         dispose() {
             if (disposed) return;

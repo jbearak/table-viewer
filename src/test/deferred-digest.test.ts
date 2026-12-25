@@ -16,7 +16,12 @@ import { SourceFile } from '../data-source/source-file';
 import type { ViewerHost } from '../host-ports';
 import { open_sqlite_file_state_store } from '../sqlite-file-state-persistence';
 import type { AuthorityFileStateStore } from '../state';
-import { transform_schema_for_sheet, type HostMessage, type PerFileState } from '../types';
+import {
+    transform_schema_for_sheet,
+    type HostMessage,
+    type PerFileState,
+    type WebviewMessage,
+} from '../types';
 import { attach_viewer, profile_for, type ViewerControllerOptions } from '../viewer-controller';
 import { fake_viewer_host } from './mocks/host-ports';
 import * as vscode_mock from './mocks/vscode';
@@ -133,6 +138,32 @@ function hold_digests(): HeldDigest[] {
     return held;
 }
 
+/** Hold the next commit of a digest: `begun` once it is under way, until `end`ed. */
+function hold_commit(store: AuthorityFileStateStore): { begun: Promise<void>; end(): void } {
+    const gate = deferred();
+    const begun = deferred();
+    const finalize = store.finalize_authority_transaction.bind(store);
+    vi.spyOn(store, 'finalize_authority_transaction').mockImplementationOnce(async (...args) => {
+        begun.resolve();
+        await gate.promise;
+        return finalize(...args);
+    });
+    return { begun: begun.promise, end: gate.resolve };
+}
+
+/** Hold the next write of a file's stored state: `begun` once it is under way, until `end`ed. */
+function hold_write(store: AuthorityFileStateStore): { begun: Promise<void>; end(): void } {
+    const gate = deferred();
+    const begun = deferred();
+    const compare_and_set = store.compare_and_set.bind(store);
+    vi.spyOn(store, 'compare_and_set').mockImplementationOnce(async (...args) => {
+        begun.resolve();
+        await gate.promise;
+        return compare_and_set(...args);
+    });
+    return { begun: begun.promise, end: gate.resolve };
+}
+
 async function open(file: string, store: AuthorityFileStateStore, options: ViewerControllerOptions = {}) {
     const host: ViewerHost = {
         ...fake_viewer_host,
@@ -166,9 +197,12 @@ async function open(file: string, store: AuthorityFileStateStore, options: Viewe
     const snapshots = (): Snapshot[] => messages().flatMap((message) =>
         message.type === 'workbookSnapshot' ? [message.snapshot] : []);
     const latest = () => snapshots().at(-1)!;
-    const applied = () => panel.__receive({
-        type: 'snapshotApplied', identity: latest().identity, disposition: 'applied',
-    });
+    /** The snapshot the window shows, which its choices name: the last one it `applied`. */
+    let shown!: Snapshot;
+    const applied = () => {
+        shown = latest();
+        return panel.__receive({ type: 'snapshotApplied', identity: shown.identity, disposition: 'applied' });
+    };
     let requests = 0;
     const answer = async <T extends HostMessage['type']>(type: T, request_id: string) => {
         const found = () => messages().find((message) => message.type === type
@@ -181,6 +215,7 @@ async function open(file: string, store: AuthorityFileStateStore, options: Viewe
     await applied();
     return {
         panel, close, snapshots, latest, applied, messages, answer,
+        shown: () => shown,
         authority: () => store.read_authority(file),
         state: async () => (await store.read(file)).state as PerFileState,
         async id_of_row(row: number): Promise<string | null | undefined> {
@@ -203,6 +238,14 @@ async function open(file: string, store: AuthorityFileStateStore, options: Viewe
             });
             return { received, requestId };
         },
+        /** Highlight the first cell; resolves with the host's answer. */
+        async highlight() {
+            const requestId = `highlight-${requests += 1}`;
+            await panel.__receive({ ...CHOICES['a highlight']![0](shown), requestId } as WebviewMessage);
+            return answer('cellHighlightsChanged', requestId);
+        },
+        digest_stored: () => vi.waitFor(async () => expect((await store.read_authority(file)).physicalDigest)
+            .toBe(sha256(fs.readFileSync(file))), { timeout: 10_000 }),
         /** Let a held digest be read, after the first rows as in a window. */
         async read_digest(hold: HeldDigest): Promise<void> {
             await hold.release();
@@ -212,12 +255,63 @@ async function open(file: string, store: AuthorityFileStateStore, options: Viewe
     };
 }
 
-/** Open `file` and close it again once its digest is stored. */
-async function open_once(file: string, store: AuthorityFileStateStore): Promise<void> {
+type Viewer = Awaited<ReturnType<typeof open>>;
+
+/**
+ * Everything a window asks to have stored, as it sends it against the rows it
+ * shows, and what is stored then.
+ */
+const CHOICES: Record<string, [(shown: Snapshot) => WebviewMessage, Partial<PerFileState>]> = {
+    'a hidden column': [({ identity, sourceGeneration, meta }) => ({
+        type: 'setColumnVisibility', sheetIndex: 0, sheetName: meta.sheets[0]!.name, requestId: 'choice',
+        state: { hiddenColumns: [1], schema: transform_schema_for_sheet(meta.sheets[0]!) },
+        sourceGeneration, snapshotIdentity: identity,
+    }), { columnVisibility: [expect.objectContaining({ hiddenColumns: [1] })] }],
+    'the place of its tabs': [({ identity, sourceGeneration, state }) => ({
+        type: 'stateChanged', state: { ...state, tabOrientation: 'vertical' } as PerFileState,
+        sourceGeneration, snapshotIdentity: identity,
+    }), { tabOrientation: 'vertical' }],
+    'a highlight': [({ identity, generation, sourceGeneration, meta }) => ({
+        type: 'applyCellHighlights', sheetIndex: 0, sheetName: meta.sheets[0]!.name, requestId: 'choice',
+        selection: { displayRows: [{ start: 0, end: 0 }], sourceColumns: [0] }, mutation: { type: 'set', color: 'yellow' },
+        generation, sourceGeneration, snapshotIdentity: identity,
+    }), { cellHighlights: expect.objectContaining({
+        sheets: [expect.objectContaining({ cells: { '0:0': 'yellow' } })],
+    }) }],
+    'a column width': [({ sourceGeneration, meta }) => ({
+        type: 'setColumnWidths', requestId: 'choice', sourceGeneration,
+        sheets: [{ sheetIndex: 0, sheetName: meta.sheets[0]!.name, widths: [{ column: 0, width: 222 }] }],
+    }), { columnWidths: [{ 0: 222 }] }],
+    'a row height': [({ generation, sourceGeneration }) => ({
+        type: 'setRowHeights', requestId: 'choice', sheetIndex: 0, rows: [{ start: 2, end: 2 }], height: 60,
+        generation, sourceGeneration,
+    }), { rowHeights: [{ 2: 60 }] }],
+    'a row height undone': [({ sourceGeneration, meta }) => ({
+        type: 'setSourceRowHeights', requestId: 'choice', sheetIndex: 0, sheetName: meta.sheets[0]!.name,
+        sourceGeneration, rows: [{ start: 3, end: 3, height: 70 }],
+    }), { rowHeights: [{ 3: 70 }] }],
+    'a sort': [({ generation, sourceGeneration, meta }) => ({
+        type: 'setTransform', sheetIndex: 0, requestId: 'choice', generation, sourceGeneration, intent: 'user',
+        state: {
+            sort: [{ colIndex: 0, direction: 'desc' }], filters: [],
+            schema: transform_schema_for_sheet(meta.sheets[0]!),
+        },
+    }), { transforms: [expect.objectContaining({ sort: [{ colIndex: 0, direction: 'desc' }] })] }],
+};
+const choices = Object.keys(CHOICES);
+/** Make a choice in the window; resolves once the host has dealt with it. */
+const choose = (viewer: Viewer, choice: string) => viewer.panel.__receive(CHOICES[choice]![0](viewer.shown()));
+
+/** Open `file` and close it again once its digest is stored, and `use` is through; the state it leaves. */
+async function open_once(
+    file: string, store: AuthorityFileStateStore, use?: (viewer: Viewer) => Promise<void>,
+): Promise<PerFileState> {
     const viewer = await open(file, store);
     await viewer.id_of_row(0);
-    await vi.waitFor(async () => expect((await viewer.authority()).physicalDigest).toBeDefined(), { timeout: 10_000 });
+    await viewer.digest_stored();
+    await use?.(viewer);
     viewer.close();
+    return viewer.state();
 }
 
 describe('a large file shown before its digest is read', () => {
@@ -245,22 +339,21 @@ describe('a large file shown before its digest is read', () => {
         }), { timeout: 10_000 });
     });
 
-    it('tells the window of the revision a new file gets, over the same rows', async () => {
+    it('tells the window nothing when a new file gets its revision', async () => {
         const held = hold_digests();
         const viewer = await open(new_file(first), await new_store());
-        const shown = viewer.latest();
-        expect(shown.identity.sourceBasis.physicalRevision).toBe(0);
         await viewer.read_digest(held[0]!);
-        await vi.waitFor(() => expect(viewer.snapshots()).toHaveLength(2), { timeout: 10_000 });
-        expect(viewer.latest()).toMatchObject({
-            presentation: 'refresh', generation: shown.generation, sourceGeneration: shown.sourceGeneration,
-            identity: { authority: { revision: 1 }, sourceBasis: { physicalRevision: 1 } },
+        await viewer.digest_stored();
+        expect(await viewer.authority()).toMatchObject({ authorityRevision: 1, physicalRevision: 1 });
+        await choose(viewer, 'a hidden column');
+        // The choice's own delivery is the first, and the rows are the ones shown.
+        const [shown, after] = viewer.snapshots();
+        expect(viewer.snapshots()).toHaveLength(2);
+        expect(after).toMatchObject({
+            generation: shown!.generation, sourceGeneration: shown!.sourceGeneration,
+            identity: { authority: shown!.identity.authority, sourceBasis: shown!.identity.sourceBasis },
+            state: { columnVisibility: [{ hiddenColumns: [1] }] },
         });
-        await viewer.applied();
-        // What the window asks under the new revision is stored.
-        const sort = viewer.sort('desc');
-        await sort.received;
-        expect((await viewer.state()).transforms?.[0]?.sort).toEqual([{ colIndex: 0, direction: 'desc' }]);
     });
 
     it('sends nothing more for a file that is as it was when last open', async () => {
@@ -288,7 +381,24 @@ describe('a large file shown before its digest is read', () => {
         await vi.waitFor(async () => expect(await viewer.authority()).toMatchObject({
             physicalDigest: sha256(second), physicalRevision: 2,
         }), { timeout: 10_000 });
-        expect(viewer.latest().identity.sourceBasis.physicalRevision).toBe(2);
+        expect(viewer.snapshots()).toHaveLength(1);
+    });
+
+    it('leaves a changed file the state it had, and what is chosen before its digest is known', async () => {
+        const store = await new_store();
+        const file = new_file(first);
+        await open_once(file, store, async (viewer) => { await choose(viewer, 'a column width'); });
+        overwrite(file, second);
+        const held = hold_digests();
+        const viewer = await open(file, store);
+        await choose(viewer, 'a highlight');
+        await viewer.read_digest(held[0]!);
+        await viewer.digest_stored();
+        await choose(viewer, 'a hidden column');
+        expect(await viewer.state()).toMatchObject({
+            ...CHOICES['a column width']![1], ...CHOICES['a hidden column']![1],
+            cellHighlights: { sourceDigest: sha256(second), sheets: [{ cells: { '0:0': 'yellow' } }] },
+        });
     });
 
     it('waits for the digest of a small file, and of a comparison', async () => {
@@ -307,19 +417,12 @@ describe('state written while the digest is read', () => {
     it('keeps a sort made before the digest, whose commit waits for the sort', async () => {
         const held = hold_digests();
         const store = await new_store();
-        const write = deferred();
-        const writing = deferred();
-        const compare_and_set = store.compare_and_set.bind(store);
-        vi.spyOn(store, 'compare_and_set').mockImplementationOnce(async (...args) => {
-            writing.resolve();
-            await write.promise;
-            return compare_and_set(...args);
-        });
+        const write = hold_write(store);
         const finalize = vi.spyOn(store, 'finalize_authority_transaction');
         const viewer = await open(new_file(first), store);
         const digest = vi.spyOn(SourceFile.prototype, 'read_digest');
         const sort = viewer.sort('desc');
-        await writing.promise;
+        await write.begun;
 
         await viewer.read_digest(held[0]!);
         await digest.mock.results[0]!.value;
@@ -327,37 +430,77 @@ describe('state written while the digest is read', () => {
         await viewer.id_of_row(3);
         expect(finalize).not.toHaveBeenCalled();
 
-        write.resolve();
+        write.end();
         await sort.received;
-        expect((await viewer.state()).transforms?.[0]?.sort).toEqual([{ colIndex: 0, direction: 'desc' }]);
-        await vi.waitFor(async () => expect((await viewer.authority()).physicalDigest).toBe(sha256(first)), { timeout: 10_000 });
-        expect((await viewer.state()).transforms?.[0]?.sort).toEqual([{ colIndex: 0, direction: 'desc' }]);
-        await vi.waitFor(() => expect(viewer.snapshots().length).toBeGreaterThan(1));
-        await viewer.applied();
-        expect(await viewer.id_of_row(0)).toBe(String(ROWS - 1));
+        await viewer.digest_stored();
+        expect(await viewer.state()).toMatchObject(CHOICES['a sort']![1]);
     });
 
-    it('stores a sort that arrives during the commit under the revision it leads to', async () => {
+    it.each(choices)('stores %s chosen while the digest is committed', async (choice) => {
         const held = hold_digests();
         const store = await new_store();
-        const commit = deferred();
-        const committing = deferred();
-        const finalize = store.finalize_authority_transaction.bind(store);
-        vi.spyOn(store, 'finalize_authority_transaction').mockImplementationOnce(async (...args) => {
-            committing.resolve();
-            await commit.promise;
-            return finalize(...args);
-        });
+        const commit = hold_commit(store);
         const viewer = await open(new_file(first), store);
         await viewer.read_digest(held[0]!);
-        await committing.promise;
-        const sort = viewer.sort('desc');
+        await commit.begun;
+        const chosen = choose(viewer, choice);
         // Rows do not wait for the commit.
         expect(await viewer.id_of_row(7)).toBe('7');
-        commit.resolve();
-        await sort.received;
-        expect((await viewer.authority()).physicalRevision).toBe(1);
-        expect((await viewer.state()).transforms?.[0]?.sort).toEqual([{ colIndex: 0, direction: 'desc' }]);
+        commit.end();
+        await chosen;
+        expect(await viewer.state()).toMatchObject(CHOICES[choice]![1]);
+    });
+
+    it.each(choices)('stores %s chosen after the commit, by a window told nothing of it', async (choice) => {
+        const held = hold_digests();
+        const viewer = await open(new_file(first), await new_store());
+        await viewer.read_digest(held[0]!);
+        await viewer.digest_stored();
+        // By now a snapshot would have been sent, and not been applied yet.
+        await viewer.id_of_row(3);
+        await choose(viewer, choice);
+        expect(await viewer.state()).toMatchObject(CHOICES[choice]![1]);
+    });
+
+    it('clears the highlights of a changed file while its digest is committed, and after', async () => {
+        const store = await new_store();
+        const file = new_file(first);
+        await open_once(file, store, async (viewer) => { await choose(viewer, 'a highlight'); });
+        overwrite(file, second);
+        const held = hold_digests();
+        const commit = hold_commit(store);
+        const viewer = await open(file, store);
+        const clear = () => {
+            const { generation, sourceGeneration, identity } = viewer.shown();
+            return viewer.panel.__receive({
+                type: 'clearAllCellHighlights', requestId: 'clear', generation, sourceGeneration, snapshotIdentity: identity,
+            });
+        };
+        await viewer.read_digest(held[0]!);
+        await commit.begun;
+        const cleared = clear();
+        commit.end();
+        await cleared;
+        expect((await viewer.state()).cellHighlights).toBeUndefined();
+        await choose(viewer, 'a highlight');
+        expect((await viewer.state()).cellHighlights).toBeDefined();
+        await clear();
+        expect((await viewer.state()).cellHighlights).toBeUndefined();
+    });
+
+    it('says that a highlight on a file never seen before has to wait for its digest', async () => {
+        const held = hold_digests();
+        const viewer = await open(new_file(first), await new_store());
+        const refused = await viewer.highlight();
+        expect(refused.error).toContain('once Frames has read the whole file');
+        await viewer.read_digest(held[0]!);
+        await viewer.digest_stored();
+        const set = await viewer.highlight();
+        expect(set.error).toBeUndefined();
+        expect(set.state).toMatchObject(CHOICES['a highlight']![1].cellHighlights!);
+        // The window drops an answer that names another revision than its rows'.
+        const { physicalRevision } = viewer.shown().identity.sourceBasis;
+        expect([refused.physicalRevision, set.physicalRevision]).toEqual([physicalRevision, physicalRevision]);
     });
 });
 
@@ -456,19 +599,67 @@ describe('closing the window', () => {
 });
 
 describe('two windows on one file', () => {
-    it('both end under its one revision', async () => {
+    async function open_two() {
         const held = hold_digests();
         const store = await new_store();
         const file = new_file(first);
-        const [a, b] = [await open(file, store), await open(file, store)];
+        return { file, store, held, a: await open(file, store), b: await open(file, store) };
+    }
+
+    it('both end under its one revision', async () => {
+        const { held, a, b } = await open_two();
         await b.read_digest(held[1]!);
-        await vi.waitFor(async () => expect((await b.authority()).physicalRevision).toBe(1), { timeout: 10_000 });
+        await b.digest_stored();
         await a.read_digest(held[0]!);
-        await vi.waitFor(() => expect(a.latest().identity.sourceBasis.physicalRevision).toBe(1), { timeout: 10_000 });
-        await a.applied();
-        const sort = a.sort('desc');
-        await sort.received;
-        expect((await a.state()).transforms?.[0]?.sort).toEqual([{ colIndex: 0, direction: 'desc' }]);
+        await vi.waitFor(async () => expect((await a.highlight()).error).toBeUndefined(), { timeout: 10_000 });
         expect(await a.authority()).toMatchObject({ physicalRevision: 1, physicalDigest: sha256(first) });
+        expect(await a.state()).toMatchObject(CHOICES['a highlight']![1]);
+    });
+
+    it.each(choices)('stores %s chosen in one after the digest of the other', async (choice) => {
+        const { held, a, b } = await open_two();
+        await a.read_digest(held[0]!);
+        await a.digest_stored();
+        await choose(b, choice);
+        expect(await b.state()).toMatchObject(CHOICES[choice]![1]);
+    });
+
+    it('stores no row height chosen on rows the file no longer holds', async () => {
+        const { file, held, a, b } = await open_two();
+        await a.read_digest(held[0]!);
+        await a.digest_stored();
+        overwrite(file, second);
+        await choose(b, 'a row height');
+        expect((await b.state()).rowHeights).toBeUndefined();
+    });
+
+    it('keeps a sort under way in one when the other reads the digest', async () => {
+        const { store, held, a, b } = await open_two();
+        const write = hold_write(store);
+        const finalize = vi.spyOn(store, 'finalize_authority_transaction');
+        const digest = vi.spyOn(SourceFile.prototype, 'read_digest');
+        const sort = b.sort('desc');
+        await write.begun;
+        await a.read_digest(held[0]!);
+        await digest.mock.results[0]!.value;
+        await a.id_of_row(3);
+        expect(finalize).not.toHaveBeenCalled();
+        write.end();
+        await sort.received;
+        await a.digest_stored();
+        expect(await b.state()).toMatchObject(CHOICES['a sort']![1]);
+    });
+
+    it('shows in one, still without its digest, what is highlighted in the other', async () => {
+        const { held, a, b } = await open_two();
+        const opens = vi.spyOn(FileDtaDataSource, 'open_observed');
+        await a.read_digest(held[0]!);
+        await a.digest_stored();
+        expect((await a.highlight()).error).toBeUndefined();
+        await vi.waitFor(() => expect(b.messages().at(-1)).toMatchObject({
+            type: 'cellHighlightsChanged', state: CHOICES['a highlight']![1].cellHighlights,
+            physicalRevision: b.shown().identity.sourceBasis.physicalRevision,
+        }));
+        expect(opens).not.toHaveBeenCalled();
     });
 });

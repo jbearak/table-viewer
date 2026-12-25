@@ -443,33 +443,22 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
     }
 
     /**
-     * The commit that recorded the digest of the current, undigested adoption.
-     * Its source, core and rows stay as they are, so the renderer is told only
-     * when the commit moved the file's authority, which its requests name.
+     * The digest of the current, undigested adoption is known now. That
+     * changes nothing the renderer shows, so it is not told: what it is sent
+     * under this adoption goes on naming the authority it was adopted under,
+     * whatever recording the digest moved the file's to.
      */
-    record_digest(receipt: AuthorityCommitReceiptBase): void {
+    record_digest(digest: string): void {
         if (
             this._lifecycle === 'disposed'
             || this.current?.material.source !== 'observed'
             || this.current.material.undigested !== true
         ) return;
-        const { source: _source, authority, stateSnapshot: _state, undigested: _undigested, ...common }
-            = this.current.material;
+        const { authority, undigested: _undigested, ...common } = this.current.material;
         this.current.material = deep_clone_and_freeze({
             ...common,
-            source: 'commitReceipt' as const,
-            receipt: {
-                operationKind: receipt.operationKind,
-                operationOrdinal: receipt.operationOrdinal,
-                previousBasis: receipt.previousBasis,
-                resultingBasis: receipt.resultingBasis,
-                stateSnapshot: receipt.stateSnapshot,
-            },
+            authority: { ...authority, physicalDigest: digest },
         });
-        if (authority.authorityRevision === receipt.resultingBasis.authorityRevision) return;
-        // A slow or hidden renderer may not have applied anything to refresh yet.
-        if (this.receiver_baseline_file_id === common.canonicalFileId) this.deliver_material_refresh();
-        else this.deliver_material_refresh('initial', common.reason);
     }
 
     current_adoption(): PanelAdoption | undefined {
@@ -715,10 +704,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
      *  reason nothing can be delivered — no adoption, no receiver yet, a receiver
      *  still behind the ready gate, or an adoption already marked stale — so a
      *  caller that needs to know cannot read success from mere material existing. */
-    private deliver_material_refresh(
-        presentation: WorkbookSnapshot['presentation'] = 'refresh',
-        reason: WorkbookSnapshotReason = 'other',
-    ): boolean {
+    private deliver_material_refresh(): boolean {
         if (
             !this.current
             || this._lifecycle === 'disposed'
@@ -730,7 +716,7 @@ export class PanelSession<Handle = ReturnType<typeof setTimeout>> {
         this.supersede_desired();
         // Keep the last ACK for source reuse. The new delivery still needs
         // its own ACK before acknowledged_current() can authorize a write.
-        this.create_desired(presentation, reason);
+        this.create_desired('refresh', 'other');
         return true;
     }
 
