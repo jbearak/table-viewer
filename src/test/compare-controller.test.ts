@@ -745,12 +745,14 @@ describe('compare mode controller', () => {
     it('degrades after the original disappears during candidate validation', async () => {
         const base_profile = csv_table_profile();
         let throw_on_original_close = false;
+        let original_disappeared = false;
         const profile: ViewerProfile = {
             ...base_profile,
             async build_source(...args) {
                 const original = new TextDecoder().decode(args[0]) === ORIGINAL;
                 const source = await base_profile.build_source(...args);
                 if (original && throw_on_original_close) {
+                    original_disappeared = true;
                     source.close = () => {
                         throw new Error('rejected original close failed');
                     };
@@ -769,17 +771,17 @@ describe('compare mode controller', () => {
         await vi.waitFor(() => expect(posted(panel, 'workbookSnapshot')).toHaveLength(1));
         throw_on_original_close = true;
 
-        let original_stat_calls = 0;
+        // The modified side changed, so both sides are built again.
+        const changed = `${MODIFIED}c\n`;
         vscode_mock.__setStatImplementation(async (uri) => {
             if (String(uri.fsPath ?? uri).includes('original')) {
-                original_stat_calls += 1;
-                if (original_stat_calls >= 2) throw new Error('git object disappeared');
+                if (original_disappeared) throw new Error('git object disappeared');
                 return { size: ORIGINAL.length, mtime: 1 };
             }
-            return { size: MODIFIED.length, mtime: 1 };
+            return { size: changed.length, mtime: 1 };
         });
         vscode_mock.__setReadFileImplementation(async (uri) =>
-            enc.encode(String(uri.fsPath ?? uri).includes('original') ? ORIGINAL : MODIFIED));
+            enc.encode(String(uri.fsPath ?? uri).includes('original') ? ORIGINAL : changed));
 
         await expect(controller.refresh_if_changed()).resolves.toBe(false);
         await vi.waitFor(() => expect(posted(panel, 'workbookSnapshot')).toHaveLength(2));

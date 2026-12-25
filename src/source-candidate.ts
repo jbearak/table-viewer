@@ -19,6 +19,8 @@ export interface PhysicalSourceObservation {
     readonly verification?: 'bracketedDigest';
     readonly comparisonFingerprint?: string;
     readonly comparisonDigest?: string;
+    /** Byte length of the original's bytes `comparisonDigest` covers. */
+    readonly comparisonByteLength?: number;
 }
 
 type OwnershipState = 'owned' | 'transferring' | 'transferred' | 'disposed';
