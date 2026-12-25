@@ -1102,3 +1102,74 @@ describe('GridShell telling App held keys have reached an editor, or will not', 
         await vi.waitFor(() => expect(on_gesture_unrecorded).toHaveBeenCalledTimes(2));
     });
 });
+
+describe('the grid over only the first rows of a workbook', () => {
+    const first_rows = { first_rows_only: true, edits_paused: true } satisfies Partial<GridShellProps>;
+
+    it('keeps nothing typed, deleted or pasted, wherever it was typed', async () => {
+        source_rows();
+        const { request } = session_request();
+        const store = create_edit_session_store({ session_id: 'session' });
+        const { rerender } = await render_grid(base_props({ edit_session: store, ...no_session(request), ...first_rows }));
+        const cancel = vi.fn();
+        const key = (value: string) => act(() => prop<(args: unknown) => void>('onKeyDown')({
+            key: value, shiftKey: false, altKey: false, metaKey: false, ctrlKey: false,
+            rawEvent: { target: document.querySelector('.data-editor-stub') }, cancel, preventDefault: vi.fn(),
+        }));
+        await select_cell([0, 0]);
+        key('a');
+        await select_cell([2, 0]);
+        for (const typed of ['b', 'h', 'j', 'Delete']) key(typed);
+        expect(prop('onOverlayOpenRequest')).toBeUndefined();
+        expect(prop('onPaste')).toBe(false);
+        const readonly = () => [0, 1].map((column) => (cell_content([column, 0]) as { readonly?: boolean }).readonly === true);
+        expect(readonly()).toEqual([true, true]);
+        const edits = prop<(items: unknown[], source: string) => unknown>('onCellsEdited');
+        for (const source of ['delete', 'paste', 'fill']) {
+            expect(edits([{ location: [0, 0], value: { ...plain('x'), data: 'x' } }], source)).toBe('refused');
+        }
+        // None of them moved the selection, as a letter does on a sheet that is only read.
+        expect(prop<{ current: { cell: number[] } }>('gridSelection').current.cell).toEqual([2, 0]);
+
+        // The rest arrives, and a session with it.
+        await rerender({ first_rows_only: false, edits_paused: false });
+        await flush();
+        expect(readonly()).toEqual([false, false]);
+        expect(request).not.toHaveBeenCalled();
+        await rerender(granted_session);
+        await flush();
+        expect(grid_mock.open_overlay).not.toHaveBeenCalled();
+        expect(store.snapshot().size).toBe(0);
+        expect(grid_mock.post_message).not.toHaveBeenCalled();
+    });
+
+    it('offers no resize until the rest is here', async () => {
+        source_rows();
+        const { rerender } = await render_grid(base_props(first_rows));
+        const resize = () => ['onColumnResizeStart', 'onColumnResize', 'onColumnResizeEnd'].map((name) => typeof prop(name));
+        expect(resize()).toEqual(['undefined', 'undefined', 'undefined']);
+        await rerender({ first_rows_only: false, edits_paused: false });
+        expect(resize()).toEqual(['function', 'function', 'function']);
+    });
+
+    it('offers no highlight, and lists hiding a column as waiting, until the rest is here', async () => {
+        source_rows();
+        const { rerender } = await render_grid(base_props({ ...first_rows, transform_sections: true }));
+        await select_cell([1, 0]);
+        const event = {
+            preventDefault: vi.fn(), bounds: { x: 0, y: 0, width: 10, height: 10 }, localEventX: 1, localEventY: 1,
+        };
+        const listed = async () => {
+            await act(async () => prop<(cell: [number, number], event: unknown) => void>('onCellContextMenu')([1, 0], event));
+            const highlights = [...document.querySelectorAll('[role="menuitem"]')]
+                .some(({ textContent }) => textContent!.startsWith('Highlight'));
+            await act(async () => prop<(column: number, event: unknown) => void>('onHeaderContextMenu')(1, event));
+            const hide = [...document.querySelectorAll('[role="menuitem"]')]
+                .find(({ textContent }) => textContent!.startsWith('Hide column'))!;
+            return { highlights, hide_disabled: hide.getAttribute('aria-disabled') === 'true' };
+        };
+        expect(await listed()).toEqual({ highlights: false, hide_disabled: true });
+        await rerender({ first_rows_only: false, edits_paused: false });
+        expect(await listed()).toEqual({ highlights: true, hide_disabled: false });
+    });
+});

@@ -32,7 +32,12 @@ import {
     transform_states_equal,
     type PanelLike,
 } from './panel-core';
-import { capture_published_draft, PanelSession, type PanelAdoption } from './panel-session';
+import {
+    capture_published_draft,
+    PanelSession,
+    type PanelAdoption,
+    type PanelAdoptionProjection,
+} from './panel-session';
 import {
     get_delimiter,
     type ConfigPort,
@@ -47,6 +52,7 @@ import type {
     StructuralEditingCapability,
     UnresolvedLfsObject,
     WorkbookSnapshotCompare,
+    WorkbookSnapshotConfiguration,
 } from './viewer-snapshot';
 import type { GitLfsResolveOutcome } from './host-ports';
 import { MAX_POINTER_BYTES, parse_git_lfs_pointer } from './git-lfs-pointer';
@@ -317,7 +323,12 @@ import {
     xlsx_structural_support,
     type XlsxStructuralObservation,
 } from './xlsx-structural-observation';
-import { is_xlsx_open_out_of_memory } from './xlsx-workbook-opener';
+import type { XlsxFirstRows } from './xlsx-first-rows';
+import {
+    is_xlsx_open_out_of_memory,
+    type OpenedXlsxWorkbook,
+    type XlsxWorkbookOpenOptions,
+} from './xlsx-workbook-opener';
 import type { StructuralAxis } from './xlsx-structural-support';
 import {
     delimited_column_writer,
@@ -851,6 +862,19 @@ function allocate_edit_session_id(file_key: string): string {
     return `${file_key}:host:${next_edit_session_host_epoch}`;
 }
 
+/** What a window showing an .xlsx's first rows may say or ask before the whole of it is read. */
+const ANSWERED_WITHOUT_THE_WORKBOOK: ReadonlySet<WebviewMessage['type']> = new Set<WebviewMessage['type']>([
+    'ready',
+    'snapshotApplied',
+    // Closing the window must not wait.
+    'pendingEditsFlush',
+    'pendingChangesFlush',
+    'pendingEditsFlushFailed',
+    'pendingChangesFlushFailed',
+    'showWarning',
+    'openExternal',
+]);
+
 const RELOAD_RETRY_COUNT = 3;
 const RELOAD_RETRY_MS = 50;
 // Node/Electron's whole-file read rejects at this boundary even on 64-bit
@@ -879,6 +903,22 @@ function is_watcher_refresh(event: FileRefreshEvent): boolean {
  * `parsing`: a worker has the bytes, and always answers. `built`: returned.
  */
 type SourceBuildStage = 'reading' | 'parsing' | 'built';
+
+/**
+ * The first rows of an .xlsx shown while the rest parses. They are an adoption
+ * like any other to the renderer, but were never committed: they write nothing
+ * and answer only for their own rows. What they cannot answer waits for
+ * `whole`.
+ */
+interface ShownFirstRows {
+    readonly adoption: Extract<PanelAdoption, { readonly source: 'observed' }>;
+    readonly sheetIndex: number;
+    /** Canonical rows below this one can be shown. */
+    readonly rows: number;
+    /** Settles once the renderer has the whole workbook. */
+    readonly whole: Promise<void>;
+    readonly settle: () => void;
+}
 
 /** A postSave refresh in flight: its load and the bytes it reads. */
 interface PostSaveRefresh {
@@ -3760,6 +3800,8 @@ export function attach_viewer(
     let source: DataSource | undefined;
     let source_observation: Readonly<PhysicalSourceObservation> | undefined;
     let source_authority = file_coordinator.authority();
+    /** The first rows of an .xlsx, on screen until the whole of it is. */
+    let first_rows: ShownFirstRows | undefined;
     const transform_authorities = new Map<
         Extract<WebviewMessage, { type: 'setTransform' }>,
         TransformAuthority
@@ -5720,6 +5762,10 @@ export function attach_viewer(
         },
         onCurrentAdoptionAcknowledged: (adoption) => {
             if (disposed || session.current_adoption() !== adoption) return;
+            if (first_rows !== undefined && adoption !== first_rows.adoption) {
+                first_rows.settle();
+                first_rows = undefined;
+            }
             const digest = adoption.source === 'commitReceipt'
                 ? adoption.receipt.resultingBasis.physicalDigest
                 : adoption.authority.physicalDigest;
@@ -9579,7 +9625,8 @@ export function attach_viewer(
         // Every caller has just checked that its load is the current one.
         const { signal } = load_abort;
         load_request.on_build_stage?.('reading');
-        const state = (await read_file_state()).state as PerFileState;
+        const state_snapshot = await read_file_state();
+        const state = state_snapshot.state as PerFileState;
         const stat = await host.fs.stat(uri);
         const max_mib = host.config.max_file_size_mib();
         const limit_bytes = file_size_limit_bytes(max_mib);
@@ -9696,6 +9743,8 @@ export function attach_viewer(
             && raw !== undefined
             && raw === observed_raw;
         let xlsx_structure: XlsxStructuralObservation | undefined;
+        let keeps_first_rows = false;
+        const first_rows_of = raw !== undefined && raw === observed_raw ? first_rows_sheet(state) : undefined;
         let modified: DataSource;
         try {
             modified = file_backed_source ?? await profile.build_source(
@@ -9706,7 +9755,20 @@ export function attach_viewer(
                     onOpenEstimate: (bytes: number) => { open_estimate = bytes; },
                     ...open_xlsx_with(signal, observes_structure, {
                         on_worker: () => load_request.on_build_stage?.('parsing'),
-                        on_structure: (structure) => { xlsx_structure = structure; },
+                        ...(first_rows_of === undefined ? {} : {
+                            first_rows_of,
+                            on_first_rows: (first: XlsxFirstRows) => {
+                                try {
+                                    show_first_rows(first, state_snapshot, observation.digest);
+                                } catch (error) {
+                                    log_sanitized_failure('Failed to show the first rows of a workbook', error);
+                                }
+                            },
+                        }),
+                        on_opened: (opened) => {
+                            xlsx_structure = opened.structure;
+                            keeps_first_rows = opened.firstRowsKept === true;
+                        },
                     }),
                 },
             );
@@ -9816,6 +9878,7 @@ export function attach_viewer(
         if (editing_supported && file_format.id === 'xlsx' && raw !== undefined && raw === observed_raw) {
             candidate_workbooks.set(candidate, raw);
         }
+        if (keeps_first_rows) candidates_keeping_first_rows.add(candidate);
         candidate_sizes.set(candidate, {
             // The size checks read both the stat and the bytes read.
             fileBytes: Math.max(stat.size, observation.byteLength ?? 0),
@@ -9828,20 +9891,127 @@ export function attach_viewer(
     function open_xlsx_with(
         signal: AbortSignal,
         structure: boolean,
-        { on_worker, on_structure }: {
-            readonly on_worker?: () => void;
-            readonly on_structure?: (structure: XlsxStructuralObservation | undefined) => void;
+        { on_opened, first_rows_of, ...told }: Pick<XlsxWorkbookOpenOptions, 'on_worker' | 'on_first_rows'> & {
+            readonly first_rows_of?: number;
+            readonly on_opened?: (opened: OpenedXlsxWorkbook) => void;
         } = {},
     ): Pick<ViewerSourceBuildOptions, 'openXlsx'> {
         const opener = host.xlsxWorkbookOpener;
         if (opener === undefined) return {};
         return {
             async openXlsx(raw) {
-                const opened = await opener.open({ raw, structure }, { signal, ...(on_worker ? { on_worker } : {}) });
-                on_structure?.(opened.structure);
+                const opened = await opener.open(
+                    { raw, structure, ...(first_rows_of === undefined ? {} : { firstRowsOf: first_rows_of }) },
+                    { signal, ...told },
+                );
+                on_opened?.(opened);
                 return opened.source;
             },
         };
+    }
+
+    /**
+     * The sheet whose first rows may be shown before the whole workbook is
+     * read, or undefined when they might mislead: a draft or an unfinished
+     * save belongs to rows not read yet, a saved sort, filter or hidden row
+     * takes every row to apply, a comparison needs both files, and another
+     * window's changes to this file would arrive before there is a workbook
+     * to apply them to.
+     */
+    function first_rows_sheet(state: PerFileState): number | undefined {
+        if (source_observation !== undefined) return undefined;
+        // Asked again on a retry, to learn whether they still hold.
+        if (first_rows !== undefined) return first_rows.sheetIndex;
+        return file_format.id === 'xlsx'
+            && !compare_mode
+            && (file_edit_state?.attachments ?? 1) === 1
+            && !has_any_pending_edits(state.pendingEdits)
+            && state.structuralRekeyIntent === undefined
+            && !state.transforms?.some(transform_has_entries)
+            ? state.activeSheetIndex ?? 0
+            : undefined;
+    }
+
+    /**
+     * Put the first rows on screen. They are planned against the stored state
+     * as a commit would, but only in memory.
+     */
+    function show_first_rows(
+        { source: physical, sheetIndex, rows }: XlsxFirstRows,
+        { revision, state: stored }: Readonly<FileStateSnapshot>,
+        digest: string,
+    ): void {
+        if (disposed || core !== undefined) return;
+        const next = new ExcelHeaderDataSource(
+            physical, sanitize_excel_header_overrides((stored as PerFileState).excelFirstRowHeaders),
+        );
+        const { sheets } = next.meta();
+        const state = normalize_host_state(stored, sheets);
+        const plan = plan_excel_candidate_state(state, next.planning_input());
+        // Custom heights that the plan would move are read from the stored
+        // state, which it does not write here.
+        if (plan.changed && state.rowHeights?.some((heights) => heights !== undefined)) return;
+        adopt_source_into_core(undefined, panel, undefined, next, core_options(), (installed) => {
+            installed.begin_receiver_epoch(session.current_receiver_epoch);
+            const material = installed.snapshot_material();
+            const state_snapshot = project_state_for_panel({ revision, state: {
+                ...plan.state,
+                cellHighlights: reconcile_physical_cell_highlights(plan.state.cellHighlights, digest),
+            } }, false, sheets);
+            const adoption: ShownFirstRows['adoption'] = {
+                source: 'observed',
+                canonicalFileId: file_key,
+                resources: { source: next, core: installed },
+                authority: { ...file_coordinator.authority(), physicalDigest: digest },
+                stateSnapshot: state_snapshot,
+                core: material.core,
+                diagnostics: material.diagnostics,
+                reason: 'ready',
+                project: () => panel_projection(next, undefined, { firstRowsOf: sheetIndex }),
+            };
+            let settle!: () => void;
+            const whole = new Promise<void>((resolve) => { settle = resolve; });
+            core = installed;
+            source = next;
+            first_rows = { adoption, sheetIndex, rows, whole, settle };
+            session.replace_adoption(adoption);
+        });
+    }
+
+    /**
+     * Whether `next` is the whole of the workbook whose first rows are shown,
+     * with those rows, and the header taken from them, as they are on screen.
+     */
+    function completes_first_rows(candidate: SourceCandidate, next: DataSource): boolean {
+        if (
+            first_rows === undefined
+            || source_observation !== undefined
+            || candidate.observation.digest !== first_rows.adoption.authority.physicalDigest
+            || !candidates_keeping_first_rows.has(candidate)
+        ) return false;
+        const { sheetIndex } = first_rows;
+        const [shown, whole] = [first_rows.adoption.resources.source, next]
+            .map((of) => JSON.stringify(of.meta().sheets[sheetIndex].excelFirstRowHeader));
+        return shown === whole;
+    }
+
+    /** Whether `msg` can be answered with only the first rows here. */
+    function first_rows_answer({ adoption, sheetIndex, rows }: ShownFirstRows, msg: WebviewMessage): boolean {
+        if (ANSWERED_WITHOUT_THE_WORKBOOK.has(msg.type)) return true;
+        // No sort or filter is installed, so it takes no cells.
+        if (msg.type === 'resolveHiddenRows') return msg.sheetIndex === sheetIndex;
+        if (msg.type !== 'requestRows') return false;
+        if (session.current_adoption() !== adoption || core === undefined) return true;
+        const sheet = source!.meta().sheets[sheetIndex];
+        const last = Math.min(msg.startRow + msg.count, sheet.rowCount) - 1;
+        return msg.sheetIndex === sheetIndex
+            && (last < 0 || core.map_display_rows_to_source(sheetIndex, [{ start: last, end: last }])[0] < rows);
+    }
+
+    /** The read failed: they must not pass for the file. */
+    function withdraw_first_rows(): void {
+        if (first_rows === undefined || source_observation !== undefined) return;
+        void post_to_receiver({ type: 'firstRowsWithdrawn' });
     }
 
     /**
@@ -10090,6 +10260,8 @@ export function attach_viewer(
     /** Each built candidate's sizes, which become the admission if one confirmed with Open Anyway is adopted. */
     const candidate_sizes = new WeakMap<SourceCandidate, FileSizeAdmission>();
     const candidate_workbooks = new WeakMap<SourceCandidate, Uint8Array>();
+    /** Candidates whose parse found the first rows sent ahead of it unchanged. */
+    const candidates_keeping_first_rows = new WeakSet<SourceCandidate>();
     /** Candidates built under this load's Open Anyway, admitted once adopted. */
     const admitted_candidates = new WeakSet<SourceCandidate>();
 
@@ -10448,6 +10620,59 @@ export function attach_viewer(
         }
     }
 
+    function core_options(): Parameters<typeof adopt_source_into_core>[4] {
+        return {
+            onTransformCommit: persist_transform_commit,
+            onInvalidRestore: cleanup_invalid_restore,
+            durablePendingEditKeys: durable_pending_edit_keys,
+            durableRowHeights: durable_row_heights,
+            ...(compare_mode ? { onRowWindowServed: start_compare_diff } : {}),
+            onRowWithheld: note_row_withheld,
+            onSourceChanged: reload_changed_source,
+            onTransformAnswered: note_transform_answered,
+            settleTransforms: true,
+            transformCommit: transform_commit_record,
+        };
+    }
+
+    /** What the panel tells the renderer about `next` beside its rows and state. */
+    function panel_projection(
+        next: DataSource,
+        observation: Readonly<PhysicalSourceObservation> | undefined,
+        configuration: Partial<WorkbookSnapshotConfiguration> = {},
+    ): PanelAdoptionProjection {
+        return {
+            configuration: {
+                defaultTabOrientation: host.config.default_tab_orientation(),
+                previewMode: profile.previewMode === true,
+                diffOnByDefault: host.config.diff_on_by_default(),
+                ...compare_configuration(next),
+                ...lfs_configuration(),
+                ...configuration,
+            },
+            capabilities: {
+                csvEditingSupported: editing_supported,
+                csvEditable: editing_supported
+                    && may_retain_capability()
+                    && !next.truncationMessage,
+                csvSaveLifecycle: projected_save_lifecycle(),
+                appendRowCeiling: projected_append_row_ceiling(
+                    profile,
+                ),
+                ...projected_structural_editing(
+                    observation,
+                    next,
+                ),
+                ...(owns_edit_session() && active_edit_session_id && may_retain_capability()
+                    ? { csvEditSessionId: active_edit_session_id }
+                    : {}),
+                ...(editing_supported && profile.edit_syntax
+                    ? { editSyntax: profile.edit_syntax }
+                    : {}),
+            },
+        };
+    }
+
     function adopt_committed_candidate(
         candidate: SourceCandidate,
         committed: Extract<PhysicalAuthorityCommitResult, { type: 'committed' }>,
@@ -10492,18 +10717,7 @@ export function attach_viewer(
                 panel,
                 undefined,
                 next,
-                {
-                    onTransformCommit: persist_transform_commit,
-                    onInvalidRestore: cleanup_invalid_restore,
-                    durablePendingEditKeys: durable_pending_edit_keys,
-                    durableRowHeights: durable_row_heights,
-                    ...(compare_mode ? { onRowWindowServed: start_compare_diff } : {}),
-                    onRowWithheld: note_row_withheld,
-                    onSourceChanged: reload_changed_source,
-                    onTransformAnswered: note_transform_answered,
-                    settleTransforms: true,
-                    transformCommit: transform_commit_record,
-                },
+                { ...core_options(), completesFirstRows: completes_first_rows(candidate, next) },
                 (installed) => {
                     installed.begin_receiver_epoch(session.current_receiver_epoch);
                     const material = installed.snapshot_material();
@@ -10578,33 +10792,7 @@ export function attach_viewer(
                             : {}),
                         ...(bytes_save_revision === undefined ? {} : { bytesSaveRevision: bytes_save_revision }),
                         project: () => ({
-                            configuration: {
-                                defaultTabOrientation: host.config.default_tab_orientation(),
-                                previewMode: profile.previewMode === true,
-                                diffOnByDefault: host.config.diff_on_by_default(),
-                                ...compare_configuration(next),
-                                ...lfs_configuration(),
-                            },
-                            capabilities: {
-                                csvEditingSupported: editing_supported,
-                                csvEditable: editing_supported
-                                    && may_retain_capability()
-                                    && !next.truncationMessage,
-                                csvSaveLifecycle: projected_save_lifecycle(),
-                                appendRowCeiling: projected_append_row_ceiling(
-                                    profile,
-                                ),
-                                ...projected_structural_editing(
-                                    candidate.observation,
-                                    next,
-                                ),
-                                ...(owns_edit_session() && active_edit_session_id && may_retain_capability()
-                                    ? { csvEditSessionId: active_edit_session_id }
-                                    : {}),
-                                ...(editing_supported && profile.edit_syntax
-                                    ? { editSyntax: profile.edit_syntax }
-                                    : {}),
-                            },
+                            ...panel_projection(next, candidate.observation),
                             stateSnapshot: adoption_state,
                         }),
                     };
@@ -10684,6 +10872,7 @@ export function attach_viewer(
                     // it is (a redo is refused, never relabelled).
                     const previous_digest = source_authority.physicalDigest;
                     const fingerprints_before = source !== undefined
+                        && source_observation !== undefined
                         && previous_digest !== undefined
                         && previous_digest === committed.receipt.resultingBasis.physicalDigest
                         ? worksheet_schema_fingerprints(source.meta().sheets)
@@ -11303,6 +11492,7 @@ export function attach_viewer(
         request: Pick<PanelLoadRequest, 'seq' | 'refreshEvent'>,
         post_save = false,
     ): Promise<void> {
+        withdraw_first_rows();
         if (initial) {
             await host.ui.show_error(
                 error instanceof Error ? error.message : String(error),
@@ -11335,8 +11525,10 @@ export function attach_viewer(
     function may_keep_acknowledged_source(candidate: SourceCandidate): boolean {
         // A source whose descriptor refuses every read is replaced even when
         // the file's bytes are the ones it opened over: a later, unforced
-        // load (a watcher's) may supersede the forced one it asked for.
+        // load (a watcher's) may supersede the forced one it asked for. Nor
+        // are the first rows of a workbook it.
         return header_settlement_waiter === undefined
+            && source_observation !== undefined
             && (core === undefined || core.source_generation !== changed_source_generation)
             && session.can_reuse_source(candidate.observation.digest)
             && candidate.observation.comparisonDigest
@@ -15406,9 +15598,23 @@ export function attach_viewer(
         });
     }
 
-    const receive_webview_message = async (msg: WebviewMessage): Promise<void> => {
+    const receive_webview_message = (msg: WebviewMessage): Promise<void> => {
         options.integrationTestPort?.on_webview_message(msg);
-        if (disposed) return;
+        if (disposed) return Promise.resolve();
+        return first_rows === undefined || first_rows_answer(first_rows, msg)
+            ? handle_webview_message(msg)
+            : handle_after_first_rows(msg, first_rows.whole);
+    };
+
+    async function handle_after_first_rows(msg: WebviewMessage, whole: Promise<void>): Promise<void> {
+        const receiver_epoch = session.current_receiver_epoch;
+        await whole;
+        // Asked by a renderer that has since reloaded: nobody waits for it.
+        if (disposed || session.current_receiver_epoch !== receiver_epoch) return;
+        await handle_webview_message(msg);
+    }
+
+    const handle_webview_message = async (msg: WebviewMessage): Promise<void> => {
         if (
             msg.type !== 'ready'
             && msg.type !== 'snapshotApplied'
@@ -20391,6 +20597,7 @@ export function attach_viewer(
             ));
             load_seq++;
             load_abort.abort();
+            first_rows?.settle();
             reset_reload_retry();
             cancel_refresh_retry_wait();
             cancel_ready_state_retry_waits();

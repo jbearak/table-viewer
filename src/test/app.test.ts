@@ -34939,3 +34939,132 @@ describe('a Save conflict over a stored type that could not be trusted (r26 revi
         expect(store().get(key)).toEqual(unknown ? unconfirmed : pending);
     });
 });
+
+describe('the first rows of an .xlsx, shown while the rest is read', () => {
+    const meta = make_meta(['Large', 'Other']);
+    const caps = { csvEditable: true, csvEditingSupported: true };
+    const sent = (post_message: ReturnType<typeof vi.fn>, type: WebviewMessage['type']) => post_message.mock.calls
+        .map((call) => call[0] as WebviewMessage).filter((message) => message.type === type);
+    const status = () => document.querySelector('.first-rows-status');
+    const loading = () => document.querySelector('.loading')?.textContent;
+
+    async function show_first_rows() {
+        const { post_message } = await render_app();
+        await dispatch_host_message(initial_snapshot_message(meta, { configuration: { firstRowsOf: 0 }, capabilities: caps }));
+        post_message.mockClear();
+        return post_message;
+    }
+    /** The rest, delivered as the host does when the rows on screen hold. */
+    const show_whole = (extra: SnapshotExtra = {}) => dispatch_host_message(refresh_snapshot_message(meta, {
+        generation: 1, sourceGeneration: 1, reason: 'ready', capabilities: caps, ...extra }));
+
+    it('says so over the grid, which stays mounted when the rest arrives', async () => {
+        await show_first_rows();
+        expect(status()?.textContent).toBe('Loading the rest of the workbook... Editing is disabled until all rows are loaded.');
+        const mounted = grid_stub().getAttribute('data-mount-id');
+        await show_whole();
+        expect(status()).toBeNull();
+        expect(grid_stub().getAttribute('data-mount-id')).toBe(mounted);
+    });
+
+    it('shows no rows of another worksheet, keeps it chosen, and stores the choice once it can', async () => {
+        const post_message = await show_first_rows();
+        await click_sheet_tab('Other');
+        expect(document.querySelector('.grid-shell-stub')).toBeNull();
+        expect(loading()).toBe('Loading...');
+        post_message.mockClear();
+        await show_whole();
+        expect(grid_stub().getAttribute('data-sheet-index')).toBe('1');
+        expect(sent(post_message, 'stateChanged')).toEqual([
+            expect.objectContaining({ state: expect.objectContaining({ activeSheetIndex: 1 }) }),
+        ]);
+    });
+
+    it('keeps the formatting choice made meanwhile, and sends it to be stored', async () => {
+        const post_message = await show_first_rows();
+        await click_button('Formatting');
+        const chosen = grid_stub().getAttribute('data-show-formatting');
+        post_message.mockClear();
+        await show_whole();
+        expect(grid_stub().getAttribute('data-show-formatting')).toBe(chosen);
+        expect(sent(post_message, 'stateChanged')).toEqual([
+            expect.objectContaining({ state: expect.objectContaining({ showFormatting: [chosen === 'true'] }) }),
+        ]);
+    });
+
+    it('takes no edit, and offers no size, highlight, column or header change, until the rest is here', async () => {
+        const { post_message } = await render_app();
+        const headed = make_meta(['Large']);
+        headed.sheets[0]!.excelFirstRowHeader = { active: true, available: true, mode: 'auto', sourceRow: 0 } as never;
+        const snapshot = { capabilities: caps, generation: 1, sourceGeneration: 1 };
+        await dispatch_host_message(initial_snapshot_message(headed, { ...snapshot, configuration: { firstRowsOf: 0 } }));
+        const props = () => grid_shell_mock.latest_props as unknown as GridShellProps;
+        const disabled = () => ['Highlight', 'Header Row', 'Choose visible columns.', 'Auto-fit Columns'].map((label) => {
+            const button = document.querySelector<HTMLButtonElement>(`.toolbar button[aria-label="${label}"]`)
+                ?? [...document.querySelectorAll<HTMLButtonElement>('.toolbar button')].find(({ textContent }) => textContent === label);
+            expect(button, label).toBeDefined();
+            return button!.disabled || button!.getAttribute('aria-disabled') === 'true';
+        });
+        expect(props()).toMatchObject({ first_rows_only: true, edits_paused: true, on_row_fit: undefined });
+        expect(disabled()).toEqual([true, true, true, true]);
+        post_message.mockClear();
+        // Whatever still reaches App from an open menu or a drag begun before.
+        await act(async () => {
+            props().on_edit_paused_gesture?.();
+            props().on_hide_column?.(0);
+            props().on_highlight_selection?.({ rows: [], columns: [] } as never, { type: 'clear' });
+        });
+        expect(post_message.mock.calls.map(([message]) => message)).toEqual([]);
+
+        await dispatch_host_message(refresh_snapshot_message(headed, { ...snapshot, reason: 'ready' }));
+        expect(props()).toMatchObject({ first_rows_only: false, edits_paused: false, on_row_fit: expect.any(Function) });
+        expect(disabled().slice(1)).toEqual([false, false, false]);
+    });
+
+    it('sends each sort chosen meanwhile, for the newest to replace the others', async () => {
+        const post_message = await show_first_rows();
+        await click_stub_button('.stub-header-transform');
+        await click_stub_button('.stub-shortcut-transform');
+        expect(sent(post_message, 'setTransform')).toEqual([
+            expect.objectContaining({ state: expect.objectContaining({ sort: [{ colIndex: 0, direction: 'desc' }] }) }),
+            expect.objectContaining({ state: expect.objectContaining({ sort: [{ colIndex: 0, direction: 'asc' }] }) }),
+        ]);
+        expect(sent(post_message, 'showWarning')).toEqual([]);
+    });
+
+    it('keeps the place scrolled to, also for a worksheet left and come back to', async () => {
+        await show_first_rows();
+        const props = () => grid_shell_mock.latest_props as unknown as GridShellProps;
+        await act(async () => props().on_scroll_position_change?.({ top: 480, left: 0 }));
+        await show_whole();
+        await click_sheet_tab('Other');
+        await click_sheet_tab('Large');
+        expect(props().initial_scroll_position).toEqual({ top: 480, left: 0 });
+    });
+
+    it('starts a search over when the rest of the workbook ends it', async () => {
+        await show_first_rows();
+        let end!: (result: { kind: 'stopped' }) => void;
+        grid_shell_mock.find.mockReset();
+        grid_shell_mock.find.mockImplementationOnce(() => new Promise((resolve) => { end = resolve; }));
+        grid_shell_mock.find.mockImplementation(async () => ({ kind: 'none' }));
+        await dispatch_host_message({ type: 'editCommand', command: 'find' });
+        const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'far down');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await vi.waitFor(() => expect(grid_shell_mock.find).toHaveBeenCalledTimes(1));
+        await show_whole();
+        await act(async () => { end({ kind: 'stopped' }); });
+        expect(grid_shell_mock.find.mock.calls.map(([query]) => query)).toEqual(['far down', 'far down']);
+        expect(document.body.textContent).not.toContain('Search stopped');
+    });
+
+    it('takes the rows away when the workbook cannot be read', async () => {
+        await show_first_rows();
+        await dispatch_host_message({ type: 'firstRowsWithdrawn' });
+        expect(document.querySelector('.grid-shell-stub')).toBeNull();
+        expect(loading()).toBe('Loading...');
+    });
+});

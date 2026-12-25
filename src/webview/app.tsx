@@ -281,6 +281,7 @@ import {
 } from './history-replay-coordinator';
 import {
     COLUMN_WRITE_REFUSED_MESSAGE,
+    FIRST_ROWS_WAIT_MESSAGE,
     FOLD_REFUSED_MESSAGE,
     REDO_REPLACED_BY_FOLD_MESSAGE,
     REOPEN_REQUIRED_MESSAGE,
@@ -1732,6 +1733,11 @@ export function App(): React.JSX.Element {
     // the git original, read-only. Snapshot-delivered like the capabilities.
     const [git_compare, set_git_compare] =
         useState<WorkbookSnapshotCompare | undefined>(undefined);
+    /** The one sheet with rows to show while the rest of the workbook is read. */
+    const [first_rows_of, set_first_rows_of] = useState<number | undefined>(undefined);
+    const first_rows_of_ref = useRef<number | undefined>(undefined);
+    /** Those rows are of a workbook that could not be read. */
+    const [first_rows_withdrawn, set_first_rows_withdrawn] = useState(false);
     // A side of this panel is an unfetched Git LFS object. Snapshot-delivered
     // beside `git_compare` because it is the same kind of fact: host-owned
     // state about what this panel is showing, not about the grid's contents.
@@ -5871,13 +5877,25 @@ export function App(): React.JSX.Element {
                     }
                     // Capture authoritative edits before generation/source updates
                     // can remount the grid.
-                    const refresh_authoritative_state =
+                    const durable_refresh_state =
                         snapshot.presentation === 'refresh'
                             ? normalize_workbook_snapshot_state(
                                 snapshot.state,
                                 snapshot.meta,
                             )
                             : undefined;
+                    // The rest of a workbook follows its first rows. The host
+                    // stores nothing for those, so the layout chosen on them is
+                    // only here, and is sent again below.
+                    const keeps_early_layout = first_rows_of_ref.current !== undefined && !sheets_moved;
+                    const refresh_authoritative_state = durable_refresh_state && keeps_early_layout
+                        ? {
+                            ...durable_refresh_state,
+                            activeSheetIndex: state_ref.current.activeSheetIndex ?? 0,
+                            showFormatting: state_ref.current.showFormatting,
+                            tabOrientation: state_ref.current.tabOrientation ?? null,
+                        }
+                        : durable_refresh_state;
                     // Normalization derives the current renderable highlight
                     // projection, so compute it once for the 'initial' branch.
                     const initial_normalized_state = snapshot.presentation === 'initial'
@@ -6593,6 +6611,9 @@ export function App(): React.JSX.Element {
                     // mid-download. Only the matching `lfsResolveEnded` clears
                     // `lfs_resolving`.
                     set_unresolved_lfs(snapshot.configuration.unresolvedLfs);
+                    first_rows_of_ref.current = snapshot.configuration.firstRowsOf;
+                    set_first_rows_of(snapshot.configuration.firstRowsOf);
+                    set_first_rows_withdrawn(false);
                     meta_ref.current = snapshot.meta;
                     set_meta(snapshot.meta);
                     const source_changed =
@@ -7207,7 +7228,7 @@ export function App(): React.JSX.Element {
                             transforms: next_transforms,
                             columnVisibility: next_column_visibility,
                             cellHighlights: authoritative_state.cellHighlights,
-                        });
+                        }) || keeps_early_layout;
                         set_column_widths(next_column_widths);
                         // The choice is stored for the file, so another window
                         // on it can change it, and `state_ref` below takes the
@@ -8400,10 +8421,12 @@ export function App(): React.JSX.Element {
      * Whether an edit may be recorded now: `history_free`, and no sort, filter,
      * or hide of this window still in flight. That one records its step only
      * when it installs, so an edit recorded meanwhile would enter history ahead
-     * of the gesture the person made first.
+     * of the gesture the person made first. Nor while only the first rows of a
+     * workbook are here, when nothing but its view can be changed.
      */
     const edit_gestures_admitted = useCallback(
         (options?: GestureAdmissionOptions) => history_free(options)
+            && first_rows_of_ref.current === undefined
             && view_action_ref.current === undefined
             && !pending_view_transforms_ref.current.some((pending) => pending !== undefined),
         [history_free],
@@ -10293,6 +10316,7 @@ export function App(): React.JSX.Element {
     const find_bar_ref = useRef<FindBarHandle>(null);
     // Only the latest search may write the status.
     const find_sequence_ref = useRef(0);
+    const run_find_ref = useRef<(query: string, direction: FindDirection, inclusive: boolean) => void>(() => {});
     const run_find = useCallback((
         query: string,
         direction: FindDirection,
@@ -10306,8 +10330,14 @@ export function App(): React.JSX.Element {
             return;
         }
         set_find_status('searching');
+        const on_first_rows = first_rows_of_ref.current !== undefined;
         handle.find(query, direction, inclusive).then((result) => {
             if (find_sequence_ref.current !== sequence) return;
+            if (result.kind === 'stopped' && on_first_rows && first_rows_of_ref.current === undefined) {
+                // The rest of the workbook, which it was waiting for, ended it.
+                run_find_ref.current(query, direction, inclusive);
+                return;
+            }
             // A scan that stopped short (rows that would not load, or pages
             // that kept shrinking) did not search every cell: say so.
             set_find_status(
@@ -10320,6 +10350,7 @@ export function App(): React.JSX.Element {
             if (find_sequence_ref.current === sequence) set_find_status('idle');
         });
     }, [active_sheet_index]);
+    run_find_ref.current = run_find;
     // Opening Find folds an open cell editor first, so its text is searchable
     // and no overlay is left behind when a match moves the selection. A refused
     // commit keeps the editor open and the bar closed.
@@ -12702,6 +12733,7 @@ export function App(): React.JSX.Element {
                     totalRows: msg.totalRows,
                 });
             }
+            if (msg.type === 'firstRowsWithdrawn') set_first_rows_withdrawn(true);
             if (msg.type === 'fontChanged') {
                 apply_font_family(msg.fontFamily);
                 apply_font_size(msg.fontSize);
@@ -13410,6 +13442,7 @@ export function App(): React.JSX.Element {
             !sheet
             || !identity
             || preview_mode_ref.current
+            || first_rows_of_ref.current !== undefined
             || pending_highlight_request_ref.current
         ) {
             pending_gesture?.cancel();
@@ -15007,7 +15040,7 @@ export function App(): React.JSX.Element {
             formula_review_key, formula_review.answer, formula_review.current, dismissed_notices,
             pending_structure, pending_cells, formula_anchor_workbook],
     );
-    if (!meta) {
+    if (!meta || first_rows_withdrawn) {
         return compare_progress
             ? (
                 <CompareProgress
@@ -15134,7 +15167,8 @@ export function App(): React.JSX.Element {
     // or a transform already in flight holds the controls back.
     const excel_header_change_pending = excel_header_pending
         || header_fence
-        || excel_header_queue !== null;
+        || excel_header_queue !== null
+        || first_rows_of !== undefined;
     const excel_header_disabled = !!excel_header && (
         (!excel_header_candidate_available
             && !excel_header.active
@@ -15213,6 +15247,8 @@ export function App(): React.JSX.Element {
             : 'Updating column names…'
         : header_fence
         ? 'Saving your changes before changing the header row…'
+        : first_rows_of !== undefined
+        ? FIRST_ROWS_WAIT_MESSAGE
         : 'Wait for sorting and filtering to finish.';
     const effective_row_count = installed_view?.rowCount ?? current_sheet.rowCount;
     const visibility_reset_key = [
@@ -15227,8 +15263,8 @@ export function App(): React.JSX.Element {
     // It needs a column to measure only to turn on: putting heights back
     // measures nothing.
     const auto_fit_rows_on = row_auto_fit[active_sheet_index] !== undefined;
-    const auto_fit_rows_start_blocked = no_visible_columns || transform_pending;
-    auto_fit_rows_start_blocked_ref.current = auto_fit_rows_start_blocked;
+    const auto_fit_blocked = no_visible_columns || transform_pending || first_rows_of !== undefined;
+    auto_fit_rows_start_blocked_ref.current = auto_fit_blocked;
     const auto_fit_scope_menu: ToolbarScopeMenu = {
         aria_label: 'Auto-fit options',
         items: [
@@ -15236,8 +15272,7 @@ export function App(): React.JSX.Element {
                 ? [
                     {
                         label: `Auto-fit columns on ${all_sheets}`,
-                        disabled: no_visible_columns
-                            || transform_pending
+                        disabled: auto_fit_blocked
                             || sheet_indices.every((index) => auto_fit_active[index]),
                         on_click: handle_auto_fit_all_sheets,
                     },
@@ -15258,7 +15293,7 @@ export function App(): React.JSX.Element {
             {
                 label: 'Auto-fit Rows',
                 checked: auto_fit_rows_on,
-                disabled: !auto_fit_rows_on && auto_fit_rows_start_blocked,
+                disabled: !auto_fit_rows_on && auto_fit_blocked,
                 on_click: handle_toggle_auto_fit_rows,
             },
         ],
@@ -15303,7 +15338,8 @@ export function App(): React.JSX.Element {
     const header_capable_sheets = meta.sheets.filter(
         (sheet) => sheet.excelFirstRowHeader !== undefined,
     );
-    const header_queue_busy = pending_excel_header !== null
+    const header_queue_busy = first_rows_of !== undefined
+        || pending_excel_header !== null
         || header_fence
         || excel_header_queue !== null
         || pending_transforms.some(Boolean);
@@ -15733,9 +15769,10 @@ export function App(): React.JSX.Element {
             row_heights={row_height_projection[active_sheet_index] ?? NO_ROW_HEIGHTS}
             row_height_overlay={active_row_height_overlay}
             on_row_resize={handle_row_resize}
-            on_row_fit={handle_row_fit}
+            on_row_fit={first_rows_of === undefined ? handle_row_fit : undefined}
             merges={merges_flattened ? [] : current_sheet.merges}
             preview_mode={preview_mode}
+            first_rows_only={first_rows_of !== undefined}
             editing_session_held={editing_session_held}
             // Present exactly while an editing gesture should be accepted with
             // no session behind it yet: the file can be edited, and nothing
@@ -15761,7 +15798,8 @@ export function App(): React.JSX.Element {
             edit_activation_id={edit_activation_id}
             highlight_in_flight={highlight_request_pending}
             view_request_in_flight={view_request_pending}
-            edits_paused={header_fence || reopen_required}
+            // Over the first rows, `.first-rows-status` says why.
+            edits_paused={header_fence || reopen_required || first_rows_of !== undefined}
             on_edit_paused_gesture={warn_edit_paused}
             on_save_paused={warn_save_paused}
             append_in_flight={append_request_pending}
@@ -15904,7 +15942,12 @@ export function App(): React.JSX.Element {
         }
     };
 
-    const sheet_pane = (
+    // A sheet of a workbook still being read, other than the one whose first
+    // rows are here. Nothing is known of it but its name.
+    const sheet_loading = first_rows_of !== undefined && first_rows_of !== active_sheet_index;
+    const sheet_pane = sheet_loading ? (
+        <div className="sheet-pane"><div className="loading">Loading...</div></div>
+    ) : (
         <div className="sheet-pane">
             <StateStrip
                 transform={requested_transform}
@@ -15940,6 +15983,12 @@ export function App(): React.JSX.Element {
                 on_cancel_transform={handle_cancel_transform}
             />
             {grid}
+            {first_rows_of !== undefined && (
+                // Over the grid, so that its going moves nothing.
+                <div className="first-rows-status" role="status">
+                    Loading the rest of the workbook... Editing is disabled until all rows are loaded.
+                </div>
+            )}
             {notices.length > 0 && (
                 // Docked under the grid rather than above it, so a notice that
                 // appears or goes after a gesture never moves the row under
@@ -15999,7 +16048,7 @@ export function App(): React.JSX.Element {
                     on_clear_all: handle_clear_all_highlights,
                     selection_available: highlight_selection_available,
                     pending: highlight_request_pending,
-                    disabled: preview_mode,
+                    disabled: preview_mode || first_rows_of !== undefined,
                     status: highlight_status,
                 }}
                 column_visibility={{
@@ -16013,17 +16062,19 @@ export function App(): React.JSX.Element {
                     on_toggle: handle_toggle_column,
                     on_show_all: handle_show_all_columns,
                     on_hide_all: handle_hide_all_columns,
-                    disabled: current_sheet.columnCount === 0,
+                    disabled: current_sheet.columnCount === 0 || first_rows_of !== undefined,
                 }}
                 auto_fit_active={auto_fit_active[active_sheet_index] ?? false}
                 on_toggle_auto_fit={handle_toggle_auto_fit}
                 auto_fit_scope_menu={auto_fit_scope_menu}
-                auto_fit_disabled={no_visible_columns || transform_pending}
+                auto_fit_disabled={auto_fit_blocked}
                 auto_fit_disabled_reason={
                     no_visible_columns
                         ? current_sheet.columnCount === 0
                             ? 'No columns are available to auto-fit.'
                             : 'Show at least one column before using auto-fit.'
+                        : first_rows_of !== undefined
+                        ? FIRST_ROWS_WAIT_MESSAGE
                         : 'Wait for sorting and filtering to finish.'
                 }
                 editable={csv_editing_supported}

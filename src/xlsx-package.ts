@@ -534,10 +534,10 @@ export function xlsx_append_style_dependency_fingerprint(
 }
 
 /** Retain only the styles part needed to re-key a reconciled append template. */
-export function read_xlsx_append_style_tables(raw: Uint8Array): AppendStyleTables {
+export function read_xlsx_append_style_tables(raw: Uint8Array | ZipPackage): AppendStyleTables {
     let zip: ZipPackage;
     try {
-        zip = ZipPackage.open(raw);
+        zip = raw instanceof ZipPackage ? raw : ZipPackage.open(raw);
     } catch {
         throw new Error('Not a valid .xlsx file');
     }

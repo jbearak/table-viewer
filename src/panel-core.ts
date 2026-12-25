@@ -902,13 +902,20 @@ export class ViewerPanelCore {
      * Adopt a new physical source or logical projection without posting metadata.
      * Object identity is deliberately irrelevant: an in-place Excel projection is
      * still a new source/view generation. A disposed core refuses ownership.
+     *
+     * `completes_first_rows`: the source is the whole of the one it replaces,
+     * whose rows the window keeps. Nothing it holds or has asked for is out of
+     * date, so the generations stay. Only the first rows can be replaced this
+     * way: nothing is sorted, filtered or hidden while they stand in.
      */
-    adopt_source(source: DataSource): AdoptSourceResult {
+    adopt_source(source: DataSource, completes_first_rows = false): AdoptSourceResult {
         if (this.disposed) return { type: 'refused' };
         this.source = source;
         this.source_epoch += 1;
-        this._generation += 1;
-        this._source_generation += 1;
+        if (!completes_first_rows) {
+            this._generation += 1;
+            this._source_generation += 1;
+        }
         this.formula_calculation_cache = undefined;
         this.transform_indices.clear();
         this.inverse_transform_indices.clear();
@@ -2691,12 +2698,14 @@ export function adopt_source_into_core(
         onTransformAnswered?: TransformAnswered;
         settleTransforms?: boolean;
         transformCommit?: TransformCommitLookup;
+        /** See `ViewerPanelCore.adopt_source`. */
+        completesFirstRows?: boolean;
     },
     on_installed?: (installed: ViewerPanelCore) => void,
 ): AdoptSourceIntoCoreResult {
     let installed: ViewerPanelCore;
     if (core) {
-        if (core.adopt_source(next).type === 'refused') return { type: 'refused' };
+        if (core.adopt_source(next, opts?.completesFirstRows).type === 'refused') return { type: 'refused' };
         installed = core;
     } else {
         installed = new ViewerPanelCore(panel, next, opts);

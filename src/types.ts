@@ -4295,6 +4295,11 @@ export type HostMessage =
      * alignment is by definition finished.
      */
     | { type: 'compareProgress'; scannedRows: number; totalRows: number }
+    /**
+     * The workbook whose first rows are shown (`configuration.firstRowsOf`)
+     * could not be read: stop showing them, so that they do not pass for it.
+     */
+    | { type: 'firstRowsWithdrawn' }
     /** Select a worksheet after the renderer has acknowledged its workbook snapshot. */
     | { type: 'selectSheet'; sheetIndex: number }
     // Desktop only: the native Edit menu consumes Cmd/Ctrl+C, Cmd/Ctrl+A and

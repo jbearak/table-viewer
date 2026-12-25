@@ -27,6 +27,7 @@ import {
     read_xlsx_append_style_tables,
     type AppendStyleTables,
 } from '../xlsx-package';
+import type { ZipPackage } from '../zip-package';
 import { SharedStrings } from './columnar-store';
 import { sheet_store_from_parts, type SheetStore } from './sparse-row-store';
 import { weighed_sheet_store } from './weighed-store';
@@ -116,7 +117,8 @@ export class XlsxDataSource implements DataSource {
         };
     }
 
-    static async create(buf: Uint8Array): Promise<XlsxDataSource> {
+    /** `buf`: the file, or its package with some parts replaced (see xlsx-first-rows.ts). */
+    static async create(buf: Uint8Array | ZipPackage): Promise<XlsxDataSource> {
         const parsed = await parse_xlsx_streaming(buf);
         const has_formatting = parsed.hasFormatting;
         const sheet_warnings: string[] = [];
