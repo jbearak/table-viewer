@@ -73,6 +73,14 @@ on disk. There is deliberately no "clear everything" button: selecting all and
 clearing says the same thing while respecting the filter and showing the user
 every row they are about to act on.
 
+A long list keeps only the rows near the screen in the document
+(`src/state-inspector/windowed-rows.ts`): with ten thousand files remembered,
+building every row took over half a second per keystroke in the filter. The rest
+are blank rows of the right height, so the scrollbar is true to the whole list,
+and `aria-rowcount` and `aria-rowindex` give screen readers the real count. What
+is drawn is never what is selected: "select all" and clearing work on the entries
+the filter shows, whether or not their rows exist yet.
+
 The word throughout the interface is *clear*, never *delete*, and a standing
 paragraph at the top of the window says that clearing never touches the file on
 disk. Both exist because "delete" next to a list of filenames reads as though it

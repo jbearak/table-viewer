@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount_state_inspector } from '../state-inspector/ui';
 import type {
     StateInspectorRequest,
@@ -585,5 +585,197 @@ describe('entries left leased by a departed session', () => {
         const row = rows(harness.root)[0];
         expect(row.textContent).not.toContain('Open');
         expect(row.querySelector<HTMLInputElement>('input')!.disabled).toBe(false);
+    });
+});
+
+describe('a list too long to draw whole', () => {
+    const ROW = 40;
+    const VIEWPORT = 400;
+    const COUNT = 2000;
+    // Every size is the same, so the default order is by path.
+    const MANY: StoredFileStateEntry[] = Array.from({ length: COUNT }, (_, index) => ({
+        path: `/files/${index % 2 ? 'odd' : 'even'}-${String(index).padStart(4, '0')}.csv`,
+        sizeBytes: 100,
+        hasPendingEdits: index === 1999,
+        isProtected: index === 1997,
+        openHere: index === 1997,
+    }));
+    const ODD_CLEARABLE = MANY
+        .filter((entry) => entry.path.includes('odd') && !entry.isProtected)
+        .map((entry) => entry.path);
+
+    /** jsdom lays nothing out, so stand in for the few numbers the list reads. */
+    beforeEach(() => {
+        const height_of = (node: Element): number => {
+            if (node instanceof HTMLTableRowElement) {
+                return node.style.height ? parseFloat(node.style.height) : ROW;
+            }
+            return Array.from(node.children).reduce((total, child) => total + height_of(child), 0);
+        };
+        const top_of = (node: Element): number => {
+            let top = node instanceof HTMLTableRowElement ? top_of(node.parentElement!) : 0;
+            for (let before = node.previousElementSibling; before; before = before.previousElementSibling) {
+                if (before.tagName !== 'THEAD') top += height_of(before);
+            }
+            return top;
+        };
+        const heights = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get');
+        heights.mockImplementation(function (this: HTMLElement) { return height_of(this); });
+        const tops = vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get');
+        tops.mockImplementation(function (this: HTMLElement) { return top_of(this); });
+        vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(VIEWPORT);
+        vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function (this: Element) {
+            return Array.from(this.querySelectorAll('tbody'))
+                .reduce((total, body) => total + height_of(body), 0);
+        });
+    });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    function drawn(root: HTMLElement): string[] {
+        return Array.from(root.querySelectorAll('tbody td.path'))
+            .map((cell) => cell.textContent!);
+    }
+
+    function checkbox(root: HTMLElement, path: string): HTMLInputElement | undefined {
+        return Array.from(root.querySelectorAll<HTMLInputElement>('tbody input'))
+            .find((candidate) => candidate.getAttribute('aria-label') === `Select ${path}`);
+    }
+
+    function scroll_to(root: HTMLElement, top: number): void {
+        const scroller = root.querySelector('.table-scroll')!;
+        scroller.scrollTop = top;
+        scroller.dispatchEvent(new Event('scroll'));
+    }
+
+    async function search(root: HTMLElement, text: string): Promise<void> {
+        const filter = root.querySelector<HTMLInputElement>('.filter-input')!;
+        filter.value = text;
+        filter.dispatchEvent(new Event('input'));
+        await settle();
+    }
+
+    it('builds only the rows near the screen, on opening, searching and sorting', async () => {
+        const created = vi.spyOn(document, 'createElement');
+        const checkboxes_built = (): number => {
+            const built = created.mock.calls.filter(([tag]) => tag === 'input').length;
+            created.mockClear();
+            return built;
+        };
+
+        const { root } = await mount(MANY);
+        expect(checkboxes_built()).toBeLessThan(200);
+
+        await search(root, 'files');
+        expect(checkboxes_built()).toBeLessThan(200);
+        await click(root.querySelector<HTMLElement>('th[aria-sort]')!);
+        expect(checkboxes_built()).toBeLessThan(200);
+        expect(root.querySelector('.summary')!.textContent).toContain('2000 files');
+    });
+
+    it('selects and clears everything the filter shows, drawn or not', async () => {
+        const harness = await mount(MANY);
+        await search(harness.root, 'odd');
+        expect(drawn(harness.root).length).toBeLessThan(200);
+
+        await clearAll(harness.root);
+        await click(button(dialog(harness.root), 'Clear'));
+        // The one with unsaved edits is the last row, nowhere near the screen.
+        expect(dialog(harness.root).querySelector('.file-list')!.textContent)
+            .toBe('/files/odd-1999.csv');
+        await click(button(dialog(harness.root), 'Discard Edits and Clear'));
+
+        expect(harness.trimmed()).toEqual({
+            kind: 'trim',
+            paths: ODD_CLEARABLE,
+            confirmedPendingEditPaths: ['/files/odd-1999.csv'],
+        });
+    });
+
+    it('unticks "select all" when one row is unticked, with the rest undrawn', async () => {
+        const { root } = await mount(MANY);
+        const select_all = root.querySelector<HTMLInputElement>('thead input')!;
+        await click(select_all);
+        const header = root.querySelector<HTMLInputElement>('thead input')!;
+        expect(header.checked).toBe(true);
+
+        await click(checkbox(root, '/files/even-0000.csv')!);
+        expect(header.checked).toBe(false);
+        expect(clearButton(root).textContent).toBe('Clear 1998 entries…');
+        await click(checkbox(root, '/files/even-0000.csv')!);
+        expect(header.checked).toBe(true);
+    });
+
+    it('keeps the same rows in place while boxes are ticked', async () => {
+        const { root } = await mount(MANY);
+        const before = rows(root);
+
+        await click(checkbox(root, '/files/even-0004.csv')!);
+
+        expect(rows(root)).toEqual(before);
+        rows(root).forEach((row, index) => expect(row).toBe(before[index]));
+    });
+
+    it('draws rows where the list is scrolled to and remembers their ticks', async () => {
+        const { root } = await mount(MANY);
+        await click(checkbox(root, '/files/even-0004.csv')!);
+        const height = root.querySelector('.table-scroll')!.scrollHeight;
+        expect(height).toBe(COUNT * ROW);
+
+        scroll_to(root, height - VIEWPORT);
+        expect(drawn(root).at(-1)).toBe('/files/odd-1999.csv');
+        expect(drawn(root).length).toBeLessThan(200);
+        expect(checkbox(root, '/files/even-0004.csv')).toBeUndefined();
+        expect(root.querySelector('.table-scroll')!.scrollHeight).toBe(height);
+
+        scroll_to(root, 0);
+        expect(checkbox(root, '/files/even-0004.csv')!.checked).toBe(true);
+        expect(checkbox(root, '/files/even-0006.csv')!.checked).toBe(false);
+    });
+
+    it('stays at the same row when "select all" or Deselect redraws the list', async () => {
+        const { root } = await mount(MANY);
+        const scroller = root.querySelector('.table-scroll')!;
+        scroll_to(root, 1000 * ROW + 15);
+        const before = drawn(root);
+        expect(before).toContain('/files/odd-0001.csv');
+
+        await click(root.querySelector<HTMLInputElement>('thead input')!);
+        expect([scroller.scrollTop, drawn(root)]).toEqual([1000 * ROW + 15, before]);
+        await click(button(root, 'Deselect'));
+        expect([scroller.scrollTop, drawn(root)]).toEqual([1000 * ROW + 15, before]);
+    });
+
+    it('keeps a focused checkbox, and the row after it, when scrolled away', async () => {
+        const { root } = await mount(MANY);
+        // The last row of its block, so the next row belongs to another one.
+        const focused = checkbox(root, '/files/even-0098.csv')!;
+        focused.focus();
+
+        scroll_to(root, 1500 * ROW);
+        expect(document.activeElement).toBe(focused);
+        expect(checkbox(root, '/files/even-0100.csv')).toBeDefined();
+
+        focused.blur();
+        scroll_to(root, 1500 * ROW + 1);
+        expect(checkbox(root, '/files/even-0098.csv')).toBeUndefined();
+    });
+
+    it('tells a screen reader how long the list is and where each row sits', async () => {
+        const { root } = await mount(MANY);
+        scroll_to(root, 1000 * ROW);
+
+        expect(root.querySelector('table')!.getAttribute('aria-rowcount')).toBe('2001');
+        expect(root.querySelector('thead tr')!.getAttribute('aria-rowindex')).toBe('1');
+        const by_path = [...MANY].sort((left, right) => left.path.localeCompare(right.path));
+        for (const row of rows(root)) {
+            const index = row.getAttribute('aria-rowindex');
+            if (index === null) expect(row.getAttribute('aria-hidden')).toBe('true');
+            else expect(row.querySelector('.path')!.textContent).toBe(by_path[Number(index) - 2].path);
+        }
+    });
+
+    it('says nothing of the kind about a list that is all there', async () => {
+        const { root } = await mount();
+        expect(root.querySelector('[aria-rowcount], [aria-rowindex], [aria-hidden="true"] td')).toBeNull();
     });
 });

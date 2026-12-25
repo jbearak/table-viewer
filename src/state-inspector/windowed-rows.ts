@@ -1,0 +1,137 @@
+/**
+ * Draws a long table's rows only near the part of it that is on screen.
+ *
+ * Rows differ in height, because a long path wraps, so a row's position cannot
+ * be worked out from its index. The rows are cut into blocks instead, one
+ * `<tbody>` each. A block near the viewport holds its real rows; any other holds
+ * one empty row of the same height. The browser still lays out the whole list,
+ * so the scrollbar has its true length and any place in it is one jump away.
+ */
+
+const ROWS_PER_BLOCK = 50;
+
+interface RowBlock {
+    readonly body: HTMLTableSectionElement;
+    /** Index of the block's first row. */
+    readonly first: number;
+    readonly count: number;
+    drawn: boolean;
+}
+
+/** The row at the top of the viewport, and how far it is scrolled past. */
+export interface RowPlace {
+    readonly index: number;
+    readonly offset: number;
+}
+
+export interface WindowedRows {
+    /** Draw what is near the viewport, and drop what no longer is. */
+    draw(): void;
+    /** Where the list is scrolled to, for handing to the table that replaces it. */
+    place(): RowPlace;
+}
+
+/** Whether a table of this many rows is ever missing some of them. */
+export function rows_are_windowed(count: number): boolean {
+    return count > ROWS_PER_BLOCK;
+}
+
+/**
+ * Fill `table`, already inside `scroller`, with `count` rows.
+ *
+ * `place` keeps the same row at the top when one table replaces another. A pixel
+ * offset would not: the heights of undrawn rows are estimates, and a new table
+ * starts with new ones.
+ */
+export function windowed_rows(
+    scroller: HTMLElement,
+    table: HTMLTableElement,
+    count: number,
+    build_row: (index: number) => HTMLTableRowElement,
+    place: RowPlace = { index: 0, offset: 0 },
+): WindowedRows {
+    const blocks: RowBlock[] = [];
+    for (let first = 0; first < count; first += ROWS_PER_BLOCK) {
+        const body = document.createElement('tbody');
+        blocks.push({ body, first, count: Math.min(ROWS_PER_BLOCK, count - first), drawn: false });
+    }
+    table.append(...blocks.map((block) => block.body));
+
+    function draw_block(block: RowBlock): void {
+        block.body.replaceChildren(
+            ...Array.from({ length: block.count }, (_, index) => build_row(block.first + index)),
+        );
+        block.drawn = true;
+    }
+
+    function reserve_block(block: RowBlock, height: number): void {
+        const reserved = document.createElement('tr');
+        reserved.setAttribute('aria-hidden', 'true');
+        reserved.style.height = `${height}px`;
+        block.body.replaceChildren(reserved);
+        block.drawn = false;
+    }
+
+    /** The blocks that should be drawn, given where everything is now. */
+    function near_blocks(): Set<RowBlock> {
+        const reach = scroller.clientHeight;
+        const top = scroller.scrollTop - reach;
+        const bottom = scroller.scrollTop + 2 * reach;
+        // The block with the keyboard focus stays, wherever it is, and so do its
+        // neighbours: dropping it would drop the focus, and Tab from its last
+        // row has to find the next one.
+        const focused = blocks.findIndex((block) => block.body.contains(document.activeElement));
+        return new Set(blocks.filter(({ body }, index) => {
+            const start = body.offsetTop;
+            return (start <= bottom && start + body.offsetHeight >= top)
+                || (focused >= 0 && Math.abs(index - focused) <= 1);
+        }));
+    }
+
+    function draw(): void {
+        const at_end = scroller.scrollTop > 0
+            && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+        let near = near_blocks();
+        // Repeated because rows shorter than their estimate leave room for the
+        // next block. It ends because it only ever adds rows.
+        for (;;) {
+            const missing = [...near].filter((block) => !block.drawn);
+            if (missing.length === 0) break;
+            missing.forEach(draw_block);
+            // Rows taller than their estimate would otherwise push the last one
+            // out of view for someone who pressed End.
+            if (at_end) scroller.scrollTop = scroller.scrollHeight;
+            near = near_blocks();
+        }
+        // Every height is read before any is written, so this costs one layout.
+        blocks.filter((block) => block.drawn && !near.has(block))
+            .map((block) => ({ block, height: block.body.offsetHeight }))
+            .forEach(({ block, height }) => reserve_block(block, height));
+    }
+
+    const start = blocks[Math.min(blocks.length - 1, Math.floor(place.index / ROWS_PER_BLOCK))];
+    draw_block(start);
+    const row_height = start.body.offsetHeight / start.count;
+    for (const block of blocks) {
+        if (block !== start) reserve_block(block, row_height * block.count);
+    }
+    const row = start.body.rows[Math.min(start.count - 1, place.index - start.first)];
+    scroller.scrollTop = row.offsetTop + place.offset;
+    draw();
+
+    return {
+        draw,
+        place() {
+            const top = scroller.scrollTop;
+            for (const { body, first } of blocks) {
+                if (body.offsetTop + body.offsetHeight <= top) continue;
+                const rows = Array.from(body.rows);
+                const found = rows.findIndex((row) => row.offsetTop + row.offsetHeight > top);
+                // None only when rounding puts the block's end past its last row's.
+                const index = found < 0 ? rows.length - 1 : found;
+                return { index: first + index, offset: top - rows[index].offsetTop };
+            }
+            return { index: 0, offset: 0 };
+        },
+    };
+}

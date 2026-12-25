@@ -194,6 +194,39 @@ describe('SQLite file-state persistence', () => {
         } finally { reader.close(); await fresh.close(); }
     });
 
+    it('looks for a few files at a time when listing, and matches each answer to its entry', async () => {
+        const database = freshDatabase();
+        const asked: string[] = [];
+        const waiting: (() => void)[] = [];
+        let most = 0;
+        const opened = await open_sqlite_file_state_store(database.databasePath, database.options, undefined, {
+            fileExists: (file) => new Promise((resolve) => {
+                asked.push(file);
+                waiting.push(() => resolve(!file.includes('gone')));
+                most = Math.max(most, waiting.length);
+            }),
+        });
+        try {
+            const untitled = 'tableViewer.resource.v1:untitled';
+            const files = Array.from({ length: 100 }, (_, index) => `/${index % 3 ? 'here' : 'gone'}-${index}.csv`);
+            for (const file of [...files, untitled]) {
+                await opened.store.compare_and_set(file, 0, { activeSheetIndex: 0 });
+            }
+
+            let listed = false;
+            const listing = opened.maintenance.inspect().finally(() => { listed = true; });
+            // Newest first, so answers come back out of order.
+            await vi.waitUntil(() => { waiting.pop()?.(); return listed; }, { interval: 0 });
+            const { entries } = await listing;
+
+            expect(most).toBeGreaterThan(1);
+            expect(most).toBeLessThan(files.length / 2);
+            expect(asked.sort()).toEqual([...files].sort());
+            expect(entries.map((entry) => entry.path)).toEqual([...files, untitled].sort());
+            for (const entry of entries) expect(entry.isMissing).toBe(entry.path.includes('gone'));
+        } finally { await opened.close(); }
+    });
+
     it('keeps the schema stable near the paging threshold and never merges a stale change', async () => {
         const database = freshDatabase();
         const first = await open_sqlite_file_state_store(database.databasePath, database.options);

@@ -185,6 +185,8 @@ td.path {
   font-family: var(--vscode-editor-font-family, monospace);
   min-width: 240px;
 }
+/* Takes no height, but its cells still count towards the column widths. */
+tr.column-sizer { visibility: collapse; }
 tbody tr:hover { background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.12)); }
 tr.protected td.path { opacity: 0.75; }
 
