@@ -16,10 +16,16 @@ import { canonical_file_key } from './resource-identity';
  * - A drive may have no more calls out than there are places left. A silent
  *   one so takes at most half of what the silent ones before it left, and a
  *   healthy one that comes after still has several.
+ * - A save takes a place but never waits for one: the last look at the file
+ *   comes right before it, and a wait between the two would let another
+ *   program's change through. That look does wait its turn, so a drive that
+ *   has gone silent is never sent a save.
  *
  * Calls on one file are made in the order they were asked for, each after the
  * last has answered. `FileStampPoll` relies on that: a stamp asked for before
  * a load is taken before the load reads.
+ *
+ * What is rationed is for src/drives.ts to say; in VS Code nothing is.
  */
 
 /**
@@ -30,10 +36,14 @@ import { canonical_file_key } from './resource-identity';
 const THREADS = process.platform === 'win32' ? 4 : Number(process.env.UV_THREADPOOL_SIZE) || 4;
 const PLACES = Math.max(1, THREADS - 1);
 
+/** The most calls one drive has out while none is lost. */
+const SHARE = Math.ceil(PLACES / 2);
+
 /**
  * How long a call is out before the drive is asked whether it is lost. One can
  * be, for good, on a drive that works again. If the drive answers, the calls
- * overdue on it no longer hold up those behind them, the same file's included.
+ * overdue on it are lost: those behind them on the same file go ahead. A lost
+ * call still holds its thread, so it still counts; see `has_place`.
  */
 export const OVERDUE_MS = 10_000;
 
@@ -41,10 +51,11 @@ interface Call {
     readonly file: string;
     readonly make: () => void;
     made_at: number;
+    lost: boolean;
 }
 
 interface Drive {
-    /** The calls it owes an answer, without any written off as lost. */
+    /** The calls it has not answered, the lost ones too. */
     readonly out: Set<Call>;
     readonly waiting: Call[];
     /** Set while its overdue calls are watched. */
@@ -53,7 +64,7 @@ interface Drive {
 
 /** The drives with calls out or waiting. */
 const drives = new Map<string, Drive>();
-/** Every call holding a thread, the lost ones too. */
+/** The calls of all drives that hold a thread. */
 const calls_out = new Set<Call>();
 /** Set by `stop_drive_calls`. */
 let stopped = false;
@@ -76,20 +87,35 @@ export async function stop_drive_calls(patience_ms: number): Promise<boolean> {
     return calls_out.size > 0;
 }
 
+function has_place(drive: Drive): boolean {
+    const left = PLACES - calls_out.size;
+    if (drive.out.size < left) return true;
+    // All its calls are lost, though it has answered a check: one more at a
+    // time, so that a drive that works again is served. The check may be wrong
+    // and that call lost too, so it ends at one over the share, and the last
+    // place is left for another drive.
+    return left > 1 && drive.out.size <= SHARE && [...drive.out].every((call) => call.lost);
+}
+
+function make(call: Call, drive: Drive): void {
+    drive.out.add(call);
+    calls_out.add(call);
+    call.made_at = Date.now();
+    call.make();
+}
+
 function make_waiting_calls(drive: Drive): void {
     if (stopped) return;
-    while (drive.out.size < PLACES - calls_out.size) {
-        const busy = new Set([...drive.out].map((call) => call.file));
+    while (has_place(drive)) {
+        const busy = new Set([...drive.out].filter((call) => !call.lost).map((call) => call.file));
         const index = drive.waiting.findIndex((call) => !busy.has(call.file));
         if (index < 0) break;
         const [next] = drive.waiting.splice(index, 1);
-        drive.out.add(next);
-        calls_out.add(next);
-        next.made_at = Date.now();
-        next.make();
+        make(next, drive);
     }
-    const [oldest] = drive.out;
-    if (drive.waiting.length === 0 || oldest === undefined) return;
+    const oldest = [...drive.out].find((call) => !call.lost);
+    // Windows gives up on a share's calls by itself, within minutes.
+    if (process.platform === 'win32' || drive.waiting.length === 0 || oldest === undefined) return;
     drive.overdue_timer ??= setTimeout(
         () => void write_off_lost_calls(drive),
         // At least a second, for a drive that could not even be asked.
@@ -99,17 +125,22 @@ function make_waiting_calls(drive: Drive): void {
 }
 
 async function write_off_lost_calls(drive: Drive): Promise<void> {
-    const overdue = [...drive.out].filter((call) => Date.now() - call.made_at >= OVERDUE_MS);
+    const overdue = [...drive.out].filter((call) =>
+        !call.lost && Date.now() - call.made_at >= OVERDUE_MS);
     if (overdue.length > 0 && await drive_answers(overdue[0].file, OVERDUE_MS)) {
-        for (const call of overdue) drive.out.delete(call);
+        for (const call of overdue) call.lost = true;
     }
     drive.overdue_timer = undefined;
     make_waiting_calls(drive);
 }
 
 /** Make `call`, one asynchronous file system call on `file_path`, when its
- *  drive's turn comes. */
-export function on_drive<T>(file_path: string, call: () => Promise<T>): Promise<T> {
+ *  drive's turn comes, or `at_once` if it is a save. */
+export function on_drive<T>(
+    file_path: string,
+    call: () => Promise<T>,
+    at_once = false,
+): Promise<T> {
     const name = drive_of(file_path);
     if (name === undefined) return call();
     let drive = drives.get(name);
@@ -119,6 +150,7 @@ export function on_drive<T>(file_path: string, call: () => Promise<T>): Promise<
         const entry: Call = {
             file: canonical_file_key(file_path),
             made_at: 0,
+            lost: false,
             make: () => {
                 void (async () => call())().then(resolve, reject).finally(() => {
                     queue.out.delete(entry);
@@ -131,7 +163,8 @@ export function on_drive<T>(file_path: string, call: () => Promise<T>): Promise<
                 });
             },
         };
-        queue.waiting.push(entry);
+        if (at_once) make(entry, queue);
+        else queue.waiting.push(entry);
         make_waiting_calls(queue);
     });
 }

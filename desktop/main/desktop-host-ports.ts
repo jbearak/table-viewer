@@ -102,7 +102,8 @@ export const node_file_system_port: FileSystemPort = {
         });
     },
     async write_file(resource, content) {
-        const outcome = await write_file_atomic(file_path_of(resource), content);
+        const file_path = file_path_of(resource);
+        const outcome = await on_drive(file_path, () => write_file_atomic(file_path, content), true);
         if (outcome.mode === 'in-place') {
             console.warn(`Saved in place, not atomically, because ${outcome.reason}.`);
         }

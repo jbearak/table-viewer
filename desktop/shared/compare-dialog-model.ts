@@ -6,6 +6,8 @@ import { table_format_for_extension } from '../../src/table-format';
 
 export type ComparePathState =
     | { readonly kind: 'empty' }
+    /** Its drive has yet to answer. */
+    | { readonly kind: 'checking'; readonly path: string }
     | { readonly kind: 'ok'; readonly path: string; readonly extension: string }
     | { readonly kind: 'missing'; readonly path: string }
     | { readonly kind: 'unsupported'; readonly path: string }
@@ -18,13 +20,18 @@ export type ComparePathState =
         readonly completion?: string;
     };
 
-/** Report a checked path as the state the field should render. */
-export function path_state(path: string, check: ComparePathCheck | undefined): ComparePathState {
+/** Report a checked path as the state the field should render. `checking` is
+ *  for a check that has been out long enough to say so. */
+export function path_state(
+    path: string,
+    check: ComparePathCheck | 'checking' | undefined,
+): ComparePathState {
     // Trimmed only to decide emptiness. The path itself is carried through as
     // typed, because a filename may legitimately begin or end with a space and
     // the state must name the file that was actually checked.
     if (path.trim() === '') return { kind: 'empty' };
     if (!check) return { kind: 'empty' };
+    if (check === 'checking') return { kind: 'checking', path };
     if (!check.exists) {
         // Reported before "missing", because both of these mean the path is
         // unfinished rather than wrong. Accusing someone of a nonexistent file
@@ -44,9 +51,12 @@ export function path_state(path: string, check: ComparePathCheck | undefined): C
     return { kind: 'ok', path, extension: check.extension };
 }
 
-/** The message a field shows under itself, or undefined when it is fine. */
-export function path_error(state: ComparePathState): string | undefined {
+/** The message a field shows under itself, or undefined when it is fine. All
+ *  but that of `checking` name something to fix. */
+export function path_message(state: ComparePathState): string | undefined {
     switch (state.kind) {
+        case 'checking':
+            return 'Still checking this file. Its drive has not answered yet.';
         case 'missing':
             return 'That file does not exist.';
         case 'unsupported':

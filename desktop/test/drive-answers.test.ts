@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drive_calls_out } from '../../src/drive-queue';
+import { ration_drives } from '../../src/drives';
 import { ask_drive, gone_files } from '../main/drive-answers';
 import { open_dialog_directory } from '../main/open-dialog-directory';
 import { check_compare_path } from '../main/compare-path-complete';
@@ -11,7 +12,7 @@ import { PreviousWindows } from '../main/window-restoration';
 /** Files under `/Volumes/Dead` are on a drive that answers only when told to. */
 const DEAD = '/Volumes/Dead';
 const dead = vi.hoisted(() => ({
-    held: [] as Array<{ file: string; fail: (code: string) => void }>,
+    held: [] as Array<{ file: string; answer: (stat: object) => void; fail: (code: string) => void }>,
     sync: [] as string[],
 }));
 
@@ -20,8 +21,9 @@ vi.mock('../../src/mount-points', () => ({ read_mount_points: () => ['/', '/Volu
 vi.mock('fs', async (import_original) => {
     const actual = await import_original<typeof import('fs')>();
     const stat = (file: string, ...rest: never[]) => String(file).startsWith('/Volumes/Dead')
-        ? new Promise((_resolve, reject) => dead.held.push({
+        ? new Promise((resolve, reject) => dead.held.push({
             file,
+            answer: resolve,
             fail: (code) => reject(Object.assign(new Error(code), { code })),
         }))
         : (actual.promises.stat as (...args: unknown[]) => Promise<unknown>)(file, ...rest);
@@ -35,6 +37,7 @@ vi.mock('fs', async (import_original) => {
     return { ...actual, default: { ...actual, ...mocked }, ...mocked };
 });
 
+ration_drives();
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tv-drive-answers-')); });
 afterEach(async () => {
@@ -111,9 +114,22 @@ describe('checking a path typed into the Compare dialog', () => {
         await expect(check('')).resolves.not.toHaveProperty('isDirectory');
     });
 
-    it('does not call a file missing because its drive is silent, or wait for it', async () => {
-        await expect(check(`${DEAD}/book.csv`)).resolves
-            .toEqual({ exists: true, supported: true, extension: 'csv' });
+    it.each([
+        ['a file', (is: 'file' | 'folder') => is === 'file', { exists: true }],
+        ['a folder', (is: 'file' | 'folder') => is === 'folder', { exists: false, isDirectory: true }],
+        ['nothing', undefined, { exists: false }],
+    ])('has no verdict while the drive is silent, then the right one for %s', async (_what, is, verdict) => {
+        const checked = check(`${DEAD}/book.csv`);
+        const settled = vi.fn();
+        void checked.then(settled);
+        // `ask_drive` asks the same thing, and has lost patience by the time it returns.
+        await expect(ask_drive(`${DEAD}/book.csv`)).resolves.toBe('silent');
+        expect(settled).not.toHaveBeenCalled();
+        expect(dead.held).toHaveLength(1);
+        const [{ answer, fail }] = dead.held.splice(0);
+        if (is) answer({ isFile: () => is('file'), isDirectory: () => is('folder') });
+        else fail('ENOENT');
+        await expect(checked).resolves.toEqual({ supported: true, extension: 'csv', ...verdict });
     });
 });
 

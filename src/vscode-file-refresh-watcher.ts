@@ -67,8 +67,6 @@ class VscodeFileRefreshWatcher implements FileRefreshWatcher {
             if (identity.kind === 'file') {
                 poll = new FileStampPoll(identity.filePath, notify, {
                     poll_interval_ms: options.poll_interval_ms,
-                    // VS Code reads the file, and not in the drive queue's order.
-                    always_block: true,
                 });
                 const started = poll;
                 this.disposables.push({ dispose: () => started.dispose() });

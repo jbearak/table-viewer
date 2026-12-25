@@ -30,8 +30,6 @@ function read_file_stamp(file_path: string): FileStamp {
 
 export interface FileStampPollOptions {
     readonly poll_interval_ms?: number;
-    /** Take every stamp synchronously; see `FileStampPoll`. */
-    readonly always_block?: boolean;
     /** Called once, after the first stamp, when the drive answers fast enough
      *  for synchronous calls such as `fs.watch`. */
     readonly on_prompt_answer?: () => void;
@@ -54,13 +52,12 @@ export interface FileStampPollOptions {
  * reported only partway through.
  *
  * All of that needs each stamp to be no newer than what the reader it is for
- * then reads. On the app's own disks the stamp is a synchronous stat, taken
+ * then reads. Where calls are not rationed (see src/drives.ts: in VS Code, and
+ * on the desktop app's own disks) the stamp is a synchronous stat, taken
  * before anything else can run. On any other drive that stat could stop the
  * main thread for as long as the drive is silent, so the stamp waits its turn
  * on the drive's queue instead: an event is reported once its stamp is in,
- * and the first load, asked for after the first stamp, reads after it. That
- * takes a host whose loads go through the queue too; one whose loads do not
- * has `always_block` set, and keeps to synchronous stamps.
+ * and the first load, asked for after the first stamp, reads after it.
  */
 export class FileStampPoll {
     /** Undefined until the drive first answers. */
@@ -87,9 +84,9 @@ export class FileStampPoll {
         }
     }
 
-    /** Whether stamps are synchronous: the file is on one of the app's own disks. */
+    /** Whether stamps are synchronous. */
     private may_block(): boolean {
-        return this.options.always_block === true || drive_of(this.file_path) === undefined;
+        return drive_of(this.file_path) === undefined;
     }
 
     /** Ask for the stamp in the drive's turn. `on_ask` runs as the stat is made. */
@@ -116,7 +113,7 @@ export class FileStampPoll {
         if (this.disposed) return;
         // Off the queue's promise of order: a load or a newer stamp may have
         // been let past, so this one says nothing about what they saw.
-        if (took_ms >= OVERDUE_MS) this.last_stamp ??= UNSEEN_FILE_STAMP;
+        if (took_ms >= OVERDUE_MS && !this.may_block()) this.last_stamp ??= UNSEEN_FILE_STAMP;
         else if (this.last_stamp === undefined) this.last_stamp = stamp;
         else if (stamp !== this.last_stamp) this.reconcile(stamp);
         if (took_ms < PROMPT_ANSWER_MS) this.drive_is_prompt();

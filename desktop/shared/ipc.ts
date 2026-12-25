@@ -135,10 +135,11 @@ export const CHANNEL_COMPARE_SUBMIT = 'compare:submit';
 /** Main's answer to a submit: which side failed re-validation, if either. */
 export interface CompareSubmitResult {
     readonly accepted: boolean;
-    /** Fresh verdicts for the paths that were re-checked, by side. */
+    /** Fresh verdicts for the paths that were re-checked, by side. A side
+     *  whose drive has yet to answer has none, and nothing was opened. */
     readonly checks?: {
-        readonly original: ComparePathCheck;
-        readonly modified: ComparePathCheck;
+        readonly original?: ComparePathCheck;
+        readonly modified?: ComparePathCheck;
     };
 }
 /** Renderer → main: close the dialog without comparing. */

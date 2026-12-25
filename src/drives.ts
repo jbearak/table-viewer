@@ -10,6 +10,17 @@ import { canonical_file_key } from './resource-identity';
  * that has stopped answering is exactly what this is for avoiding.
  */
 
+/** Until this is set every file counts as on the app's own disks, and nothing
+ *  is looked up. */
+let rationing = false;
+
+/** Tell drives apart from here on, so that src/drive-queue.ts rations the
+ *  calls on them. For the desktop app; VS Code has threads and a file service
+ *  of its own, and other extensions to share them with. */
+export function ration_drives(): void {
+    rationing = true;
+}
+
 /** How long the list of mounts serves before a file is looked up in a new one. */
 const MOUNTS_FRESH_MS = 1000;
 /** As many links as the system itself follows, about. */
@@ -89,6 +100,7 @@ function locate(file: string): string | undefined {
  * afresh; every other call on it goes by `drive_of`.
  */
 export function find_drive(file_path: string): string | undefined {
+    if (!rationing) return undefined;
     refresh_mounts();
     const file = canonical_file_key(file_path);
     const drive = locate(file);
@@ -103,23 +115,24 @@ export function drive_of(file_path: string): string | undefined {
     return drive_by_file.has(file) ? drive_by_file.get(file) : find_drive(file);
 }
 
+/** Reads a byte of a file, or the names in a folder: that of the file, when it
+ *  is gone. One process, whichever it does, for a kill to end. */
+const READ_SCRIPT = '[ -e "$1" ] || set -- "${1%/*}"; '
+    + '[ -d "$1" ] && exec ls -f "$1" >/dev/null; exec head -c 1 "$1" >/dev/null';
+
 /**
- * Whether a file's drive says anything about it, if only that it is missing,
- * within `patience_ms`. Another process asks: it takes none of this one's file
- * threads, and can be ended if no answer comes. It reads a byte, because the
- * system can go on answering for a dead share's file attributes from memory.
+ * Whether a file can be read within `patience_ms`. Another process tries: it
+ * takes none of this one's file threads, and can be ended if no answer comes.
+ * Only a read that works counts, because the system can go on answering for a
+ * dead share's file attributes from memory, and fail other calls by itself.
  */
 export function drive_answers(file_path: string, patience_ms: number): Promise<boolean> {
-    const [command, args] = process.platform === 'win32'
-        ? [path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'attrib.exe'), [file_path]]
-        : ['/usr/bin/head', ['-c', '1', file_path]];
     return new Promise((resolve) => {
         execFile(
-            command,
-            args,
-            { timeout: patience_ms, killSignal: 'SIGKILL', windowsHide: true },
-            // Any exit code is an answer; ended by a signal or never started is not.
-            (error) => resolve(error === null || typeof error.code === 'number'),
+            '/bin/sh',
+            ['-c', READ_SCRIPT, 'sh', file_path],
+            { timeout: patience_ms, killSignal: 'SIGKILL' },
+            (error) => resolve(error === null),
         );
     });
 }

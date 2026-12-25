@@ -6,7 +6,7 @@
 // because that module is deliberately filesystem-free.
 import * as path from 'path';
 import type { ComparePathCheck } from '../shared/ipc';
-import { ask_drive, list_folder } from './drive-answers';
+import { ask_drive, list_folder, wait_for_drive } from './drive-answers';
 
 /**
  * The one existing entry `candidate` is a proper prefix of, or undefined.
@@ -89,8 +89,8 @@ export async function is_existing_directory(
  * window applies the same test the dialog was told to trust — a renderer that
  * skipped, raced, or lied about the check gets the same answer.
  *
- * A file whose drive does not answer counts as there: nobody has said it is
- * not, and its side of the comparison loads when the drive answers.
+ * Waits for as long as the drive takes to say. The dialog tells the user that
+ * it is still checking, and submit has a patience of its own.
  */
 export async function check_compare_path(
     candidate: string,
@@ -101,8 +101,8 @@ export async function check_compare_path(
     // The same resolution the submit handler opens with, so the file
     // checked here is the file that opens.
     const resolved = resolve_compare_path(candidate, tilde_home, base_dir);
-    const answer = await ask_drive(resolved);
-    const exists = answer === 'silent' || (answer !== 'missing' && answer.isFile());
+    const answer = await wait_for_drive(resolved);
+    const exists = typeof answer === 'object' && answer.isFile();
     // A directory and a unique completion are both reasons *not* to call a
     // path missing: the first says the user is navigating, the second that
     // they have typed enough to be unambiguous but not to the last letter.

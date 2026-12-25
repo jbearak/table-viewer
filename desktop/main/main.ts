@@ -82,7 +82,7 @@ import {
     open_dialog_directory,
     selected_file_directory,
 } from './open-dialog-directory';
-import { gone_files, PATIENCE_MS } from './drive-answers';
+import { gone_files, PATIENCE_MS, with_patience } from './drive-answers';
 import {
     PreviousWindows,
     save_open_window_paths,
@@ -1497,7 +1497,8 @@ function register_ipc(): void {
             return { accepted: false };
         }
         const [original, modified] = await Promise.all(
-            [originalPath, modifiedPath].map(check_path),
+            [originalPath, modifiedPath].map((file_path) =>
+                with_patience(check_path(file_path), undefined)),
         );
         const checks = { original, modified };
         // Cancelled while the drives were asked.
@@ -1505,7 +1506,7 @@ function register_ipc(): void {
         // The fresh verdicts go back either way. Returning silently on failure
         // left the dialog showing its stale successful checks, with Compare
         // enabled and every further click doing nothing visible.
-        const usable = (check: ComparePathCheck) => check.exists && check.supported;
+        const usable = (check?: ComparePathCheck) => check?.exists === true && check.supported;
         if (!usable(checks.original) || !usable(checks.modified)) {
             return { accepted: false, checks };
         }

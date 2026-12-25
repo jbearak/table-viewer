@@ -5,6 +5,7 @@ import * as path from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { node_file_system_port } from '../main/desktop-host-ports';
 import { drive_calls_out, OVERDUE_MS } from '../../src/drive-queue';
+import { ration_drives } from '../../src/drives';
 import { file_refresh_watch_identity } from '../../src/file-refresh-watcher';
 import { NodeFileRefreshWatcherFactory } from '../../src/node-file-refresh-watcher';
 
@@ -30,7 +31,7 @@ vi.mock('../../src/mount-points', () => ({ read_mount_points: () => ['/', share.
 vi.mock('fs', async (import_original) => {
     const actual = await import_original<typeof import('fs')>();
     const on_share = (file: unknown) => share.root !== '' && String(file).startsWith(share.root);
-    const asynchronous = (name: 'stat' | 'open') => async (file: string, ...rest: never[]) => {
+    const asynchronous = (name: 'stat' | 'open' | 'realpath') => async (file: string, ...rest: never[]) => {
         const call = actual.promises[name] as (...args: unknown[]) => Promise<unknown>;
         if (!on_share(file)) return call(file, ...rest);
         share.calls.push(`${name} ${file.slice(share.root.length + 1)}`);
@@ -54,7 +55,12 @@ vi.mock('fs', async (import_original) => {
         statSync: synchronous('statSync'),
         readlinkSync: synchronous('readlinkSync'),
         watch,
-        promises: { ...actual.promises, stat: asynchronous('stat'), open: asynchronous('open') },
+        promises: {
+            ...actual.promises,
+            stat: asynchronous('stat'),
+            open: asynchronous('open'),
+            realpath: asynchronous('realpath'),
+        },
     };
     return { ...actual, default: { ...actual, ...mocked }, ...mocked };
 });
@@ -65,6 +71,7 @@ const cleanups: Array<() => void> = [];
 let temp_dir: string;
 
 beforeAll(() => {
+    ration_drives();
     temp_dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tv-silent-drive-')));
     share.root = path.join(temp_dir, 'share');
     fs.mkdirSync(share.root);
@@ -140,6 +147,28 @@ describe('watching files on a drive that stops answering', () => {
 
         answer();
         await expect(Promise.all(loads)).resolves.toHaveLength(10);
+    });
+
+    it('counts a save, so that one the drive never finishes leaves local files a thread', async () => {
+        const files = Array.from({ length: 10 }, (_, i) => share_file(`folder-${i}/book.csv`));
+        files.forEach(watch);
+        for (const file of files) await polled_again(file);
+        share.silent = true;
+        await vi.waitFor(() => expect(share.held).toHaveLength(2), WAIT);
+        const saving = node_file_system_port.write_file(resource(files[0]), Buffer.from('saved'));
+        expect(share.held.map(({ name }) => name)).toEqual(['stat', 'stat', 'realpath']);
+        expect(drive_calls_out()).toBe(3);
+        const loads = files.map((file) => node_file_system_port.stat(resource(file)));
+        expect(share.held).toHaveLength(3);
+        const local = path.join(temp_dir, 'local.csv');
+        fs.writeFileSync(local, 'local');
+        await expect(node_file_system_port.read_file(resource(local)))
+            .resolves.toEqual(Buffer.from('local'));
+
+        answer();
+        await saving;
+        await Promise.all(loads);
+        expect(fs.readFileSync(files[0], 'utf8')).toBe('saved');
     });
 
     it('opens and watches a silent drive\'s file without a synchronous call on it', async () => {

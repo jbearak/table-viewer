@@ -15,7 +15,7 @@ export const PATIENCE_MS = 300;
 export type DriveAnswer = fs.Stats | 'missing' | 'silent';
 
 /** `answer`, or `otherwise` once `PATIENCE_MS` have passed without it. */
-async function with_patience<T>(answer: Promise<T>, otherwise: T): Promise<T> {
+export async function with_patience<T>(answer: Promise<T>, otherwise: T): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const silence = new Promise<T>((resolve) => {
         timer = setTimeout(() => resolve(otherwise), PATIENCE_MS);
@@ -30,8 +30,8 @@ async function with_patience<T>(answer: Promise<T>, otherwise: T): Promise<T> {
 /** Questions still out, so that asking again does not queue another. */
 const asking = new Map<string, Promise<DriveAnswer>>();
 
-/** Ask about a path, and settle for `silent` after `PATIENCE_MS`. */
-export function ask_drive(file_path: string): Promise<DriveAnswer> {
+/** Ask about a path, and wait for the answer however long it takes. */
+export function wait_for_drive(file_path: string): Promise<DriveAnswer> {
     let answer = asking.get(file_path);
     if (answer === undefined) {
         find_drive(file_path);
@@ -41,16 +41,18 @@ export function ask_drive(file_path: string): Promise<DriveAnswer> {
         ).finally(() => asking.delete(file_path));
         asking.set(file_path, answer);
     }
-    return with_patience(answer, 'silent');
+    return answer;
 }
 
-/** What a folder holds; nothing when it cannot be read or its drive is silent. */
+/** Ask about a path, and settle for `silent` after `PATIENCE_MS`. */
+export function ask_drive(file_path: string): Promise<DriveAnswer> {
+    return with_patience(wait_for_drive(file_path), 'silent');
+}
+
+/** What a folder holds, however long that takes; nothing when it cannot be read. */
 export function list_folder(folder: string): Promise<fs.Dirent[]> {
     find_drive(folder);
-    return with_patience(
-        on_drive(folder, () => fs.promises.readdir(folder, { withFileTypes: true })).catch(() => []),
-        [],
-    );
+    return on_drive(folder, () => fs.promises.readdir(folder, { withFileTypes: true })).catch(() => []);
 }
 
 /** Whether the drive has said that a path is not a file. */

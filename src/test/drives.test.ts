@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -7,15 +8,14 @@ const system = vi.hoisted(() => ({
     mounts: [] as string[],
     /** Paths a call was made on, other than to set a test up. */
     touched: [] as string[],
-    ended: null as object | null,
+    /** Times the list of mounts was read. */
+    looked: 0,
 }));
 
-vi.mock('../mount-points', () => ({ read_mount_points: () => ['/', ...system.mounts] }));
-
-vi.mock('child_process', async (import_original) => ({
-    ...await import_original<typeof import('child_process')>(),
-    execFile: (_command: string, _args: string[], _options: object, done: (error: unknown) => void) => {
-        done(system.ended);
+vi.mock('../mount-points', () => ({
+    read_mount_points: () => {
+        system.looked += 1;
+        return ['/', ...system.mounts];
     },
 }));
 
@@ -54,11 +54,12 @@ afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 beforeEach(async () => {
     vi.resetModules();
     drives = await import('../drives');
-    system.mounts = [nas, '/Volumes/Share'];
-    system.touched = [];
+    Object.assign(system, { mounts: [nas, '/Volumes/Share'], touched: [], looked: 0 });
 });
 
 describe('which drive a file is on', () => {
+    beforeEach(() => drives.ration_drives());
+
     it('is the mount above it, whatever the path looks like', () => {
         const files = ['a.csv', 'deep/b.csv', 'deep/er/c.csv', 'not/there/d.csv'];
         const found = files.map((file) => drives.drive_of(path.join(nas, file)));
@@ -108,14 +109,41 @@ describe('which drive a file is on', () => {
     });
 });
 
-describe('asking a drive from another process', () => {
-    it.each([
-        ['an exit without error', null, true],
-        ['an exit that says the file is missing', { code: 1, killed: false }, true],
-        ['being ended for want of an answer', { code: null, killed: true, signal: 'SIGKILL' }, false],
-        ['not starting at all', { code: 'EAGAIN' }, false],
-    ])('takes %s for %s', async (_how, ended, answers) => {
-        system.ended = ended;
-        await expect(drives.drive_answers('/Volumes/Share/x.csv', 1000)).resolves.toBe(answers);
+it('looks nothing up until the app asks for drives to be told apart', () => {
+    const file = path.join(nas, 'deep', 'far.csv');
+    expect(drives.find_drive(file)).toBeUndefined();
+    expect(drives.drive_of(file)).toBeUndefined();
+    expect(system.looked).toBe(0);
+    expect(system.touched).toEqual([]);
+    drives.ration_drives();
+    expect(drives.drive_of(file)).toBeDefined();
+});
+
+describe.skipIf(process.platform === 'win32')('reading a file from another process', () => {
+    const answers = (name: string, patience_ms = 10_000) =>
+        drives.drive_answers(path.join(dir, name), patience_ms);
+
+    it('takes a file, an empty one or a folder that can be read for an answer', async () => {
+        fs.writeFileSync(path.join(dir, 'empty.csv'), '');
+        fs.writeFileSync(path.join(dir, "it's $(a) \"name\".csv"), 'x');
+        await expect(answers('nas/deep/far.csv')).resolves.toBe(true);
+        await expect(answers('empty.csv')).resolves.toBe(true);
+        await expect(answers("it's $(a) \"name\".csv")).resolves.toBe(true);
+        await expect(answers('nas/deep')).resolves.toBe(true);
+        // Gone, says the folder it was in.
+        await expect(answers('nas/deep/gone.csv')).resolves.toBe(true);
+    });
+
+    it('takes an error for none, and does not wait for ever', async () => {
+        await expect(answers('no/such/folder.csv')).resolves.toBe(false);
+        // Nobody writes to it, so reading it hangs as on a dead drive.
+        execFileSync('mkfifo', [path.join(dir, 'hangs.csv')]);
+        await expect(answers('hangs.csv', 200)).resolves.toBe(false);
+        if (process.getuid?.() !== 0) {
+            const locked = path.join(dir, 'locked');
+            fs.mkdirSync(locked, { mode: 0o000 });
+            await expect(answers('locked')).resolves.toBe(false);
+            fs.chmodSync(locked, 0o700);
+        }
     });
 });

@@ -272,6 +272,96 @@ describe('compare dialog renderer', () => {
         expect(element('originalError').hidden).toBe(true);
     });
 
+    describe('on a drive that is slow to answer', () => {
+        /** Paths under `/slow` are answered only when a test says so. */
+        const answers: Array<(check: ComparePathCheck) => void> = [];
+        const check_path = () => vi.fn((path: string) => (
+            path.startsWith('/slow')
+                ? new Promise<ComparePathCheck>((resolve) => { answers.push(resolve); })
+                : Promise.resolve(ok())
+        ));
+        const still_checking = () => vi.waitFor(() => {
+            expect(element('originalError').textContent).toMatch(/still checking/iu);
+        });
+        beforeEach(() => { answers.length = 0; });
+
+        it('says it is still checking, and takes the answer when it comes', async () => {
+            await mount({ check_path: check_path() });
+            await type_into('modifiedPath', 'b.csv');
+            await type_into('originalPath', '/slow/a.csv');
+            expect(element('originalError').hidden).toBe(true);
+            await still_checking();
+            expect(element('originalError').hidden).toBe(false);
+            expect(element('originalError').classList.contains('error')).toBe(false);
+            expect(input('originalPath').classList.contains('invalid')).toBe(false);
+            expect(compare_button().disabled).toBe(true);
+
+            answers[0](missing());
+            await settle();
+            expect(element('originalError').textContent).toMatch(/does not exist/u);
+            expect(element('originalError').classList.contains('error')).toBe(true);
+            expect(compare_button().disabled).toBe(true);
+
+            input('originalPath').dispatchEvent(new Event('blur'));
+            await still_checking();
+            answers[1](ok());
+            await settle();
+            expect(element('originalError').hidden).toBe(true);
+            expect(compare_button().disabled).toBe(false);
+        });
+
+        it('completes the path once the answer comes, unless the text has moved on', async () => {
+            await mount({ check_path: check_path() });
+            await type_into('originalPath', '/slow/a');
+            await still_checking();
+            answers[0](completable('/tmp/a.csv'));
+            await settle();
+            expect(input('originalPath').value).toBe('/tmp/a.csv');
+
+            await type_into('originalPath', '/slow/b');
+            input('originalPath').value = '/slow/other';
+            input('originalPath').dispatchEvent(new Event('input'));
+            answers[1](completable('/tmp/b.csv'));
+            await settle();
+            expect(input('originalPath').value).toBe('/slow/other');
+        });
+
+        it('asks again on the other side after Swap', async () => {
+            const api = await mount({ check_path: check_path() });
+            await type_into('modifiedPath', 'b.csv');
+            await type_into('originalPath', '/slow/a.csv');
+            await still_checking();
+            element<HTMLButtonElement>('swap').click();
+            expect(element('modifiedError').textContent).toMatch(/still checking/iu);
+            expect(element('originalError').hidden).toBe(true);
+            expect(api.check_path).toHaveBeenCalledTimes(3);
+            answers[1](ok());
+            await settle();
+            expect(compare_button().disabled).toBe(false);
+        });
+
+        it('waits for the drive again when it stopped answering before the submit', async () => {
+            const check = vi.fn(async (_path: string) => ok());
+            const api = await mount({
+                check_path: check,
+                submit: vi.fn(async (): Promise<CompareSubmitResult> => ({
+                    accepted: false, checks: { original: undefined, modified: ok() },
+                })),
+            });
+            await type_into('originalPath', '/slow/a.csv');
+            await type_into('modifiedPath', 'b.csv');
+            check.mockImplementation(check_path());
+            compare_button().click();
+            await settle();
+            expect(api.submit).toHaveBeenCalledTimes(1);
+            expect(element('originalError').textContent).toMatch(/still checking/iu);
+            expect(compare_button().disabled).toBe(true);
+            answers[0](ok());
+            await settle();
+            expect(compare_button().disabled).toBe(false);
+        });
+    });
+
     it('shows the failure when main rejects a submit it re-validated', async () => {
         // The file went away between the dialog's check and the click. Returning
         // silently left Compare enabled on a stale verdict, so further clicks
