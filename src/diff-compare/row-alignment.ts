@@ -19,19 +19,18 @@ import {
     materialize_cell_comparison_text,
 } from '../cell-display';
 import type { SheetPairing } from './compare-source';
+import {
+    ABSENT,
+    place_by_content,
+    row_ids,
+    too_far_apart,
+    type AlignedRow,
+    type PlacedRows,
+    type RowIds,
+} from './row-placement';
+import { stored_row_pair, type RowHashes, type StoredRowPair } from './stored-rows';
 
-/** Absent from one side. Exactly one of a row's indexes may be this. */
-export const ABSENT = -1;
-
-/**
- * One row of the unified grid. `original`/`modified` are row indexes into each
- * side's projected row space, or {@link ABSENT}. Both being ABSENT is not a
- * representable state any producer here emits.
- */
-export interface AlignedRow {
-    readonly original: number;
-    readonly modified: number;
-}
+export { ABSENT, type AlignedRow } from './row-placement';
 
 export interface SheetAlignment {
     readonly rows: readonly AlignedRow[];
@@ -64,9 +63,10 @@ export interface SheetAlignment {
      */
     readonly moveSearchTruncated: boolean;
     /**
-     * The aligner exceeded its effort cap and returned the positional identity
-     * alignment instead. Callers must say so: an all-changed grid produced this
-     * way is not a finding about the files.
+     * The aligner exceeded its effort cap, and rows could not be placed by what
+     * they hold either (too few are on both sides, or too many repeat), and
+     * returned the positional identity alignment instead. Callers must say so:
+     * an all-changed grid produced this way is not a finding about the files.
      */
     readonly degraded: boolean;
 }
@@ -75,7 +75,8 @@ export interface AlignSheetOptions {
     /**
      * Cap on the diff's edit distance (D in Myers' O(ND)). Exceeding it means
      * the files are too dissimilar to align usefully — two unrelated exports,
-     * or one re-sorted — so alignment degrades to positional. This bounds the
+     * or one re-sorted — so alignment degrades to positional, unless the rows
+     * are compared as stored and `place_by_content` can place them. This bounds the
      * semantic search distance; a separate internal ceiling bounds cumulative
      * frontier work. A wholly one-sided run costs nothing to search and is
      * allowed through however long it is.
@@ -181,6 +182,14 @@ const MYERS_STEPS_PER_CHECKPOINT = 256;
 const MYERS_WORK_PER_CHECKPOINT = 1_000_000;
 /** Cumulative frontier diagonals and snake cells allowed in one Myers diff. */
 const MYERS_TOTAL_WORK_CEILING = 100_000_000;
+/** The same for each row, for placing rows by what they hold after a diff that gave up or would have at once. */
+const PLACEMENT_WORK_PER_ROW = 5;
+/** Work between event-loop turns of an alignment of stored rows, in ms. */
+const STORED_TURN_MS = 8;
+/** Rows of a side hashed between its progress reports. */
+const STORED_ROWS_PER_PROGRESS = 16_384;
+/** Rows between checkpoints of the steps that only move row numbers about. */
+const STORED_ROWS_PER_CHECKPOINT = 65_536;
 
 /**
  * Yield to a real event-loop turn, not just a microtask.
@@ -482,7 +491,7 @@ export function identity_alignment(
 
 /** A hunk of the middle diff: `count` rows consumed from each side, or from
  *  one side only when the other has none. */
-interface EditScript {
+export interface EditScript {
     /** Paired runs and one-sided runs, in unified order. */
     readonly ops: readonly { kind: 'equal' | 'delete' | 'insert'; count: number }[];
     readonly degraded: boolean;
@@ -512,6 +521,8 @@ async function myers_diff(
     right: Uint32Array,
     max_distance: number,
     options: AlignSheetOptions,
+    /** Shared by several diffs that are bounded together. */
+    ceiling: CumulativeWorkCeiling = { limit: MYERS_TOTAL_WORK_CEILING, used: 0 },
 ): Promise<EditScript> {
     const builder = new OpBuilder();
     const frontier_extent = Math.min(
@@ -520,7 +531,7 @@ async function myers_diff(
     );
     const frontiers = new MiddleSnakeFrontiers(frontier_extent);
     const work_state: MyersWorkState = {
-        ceiling: { limit: MYERS_TOTAL_WORK_CEILING, used: 0 },
+        ceiling,
         sinceCheckpoint: 0,
     };
     let steps = 0;
@@ -859,11 +870,19 @@ export async function align_sheet(
     const max_distance = options.maxEditDistance ?? DEFAULT_MAX_EDIT_DISTANCE;
     const hash_work: HashWorkState = { sinceCheckpoint: 0 };
 
+    const stored = stored_row_pair(original, modified, pairing);
+    if (stored !== undefined) {
+        const aligned = await align_stored_rows(
+            stored, original, modified, pairing, original_rows, modified_rows, max_distance, options,
+        );
+        if (aligned !== undefined) return aligned;
+    }
+
     for (let attempt = 0; attempt < ROW_HASH_SEEDS.length; attempt++) {
         // The first scan owns user-visible progress. A collision retry starts
         // only after that scan reached its end, so reporting its rows from zero
         // would make the progress bar run backwards.
-        const hash_options = attempt === 0
+        const hash_options = attempt === 0 && stored === undefined
             ? options
             : { ...options, onProgress: undefined };
         const seed = ROW_HASH_SEEDS[attempt];
@@ -892,19 +911,7 @@ export async function align_sheet(
 
         // Trim matching ends. Cheap, and on a normal edit it leaves the Myers step
         // a handful of rows regardless of how large the file is.
-        let prefix = 0;
-        const shortest = Math.min(original_rows, modified_rows);
-        while (
-            prefix < shortest
-            && original_hashes[prefix] === modified_hashes[prefix]
-        ) prefix++;
-        let suffix = 0;
-        while (
-            suffix < shortest - prefix
-            && original_hashes[original_rows - 1 - suffix]
-                === modified_hashes[modified_rows - 1 - suffix]
-        ) suffix++;
-
+        const { prefix, suffix } = matching_ends(original_hashes, modified_hashes);
         const script = await myers_diff(
             original_hashes.subarray(prefix, original_rows - suffix),
             modified_hashes.subarray(prefix, modified_rows - suffix),
@@ -943,6 +950,9 @@ export async function align_sheet(
             original_hashes,
             modified_hashes,
             options,
+            (candidates, claim) => verify_exact_move_candidates(
+                original, modified, pairing, candidates, claim, options,
+            ),
         );
         if (detected.hashCollision) continue;
         const { rows, movedRowIndices, moveSearchTruncated } = detected;
@@ -978,6 +988,266 @@ export async function align_sheet(
         modified_sheet,
         options,
     );
+}
+
+/** How many rows the two sides share at their start, and at their end after that. */
+function matching_ends(
+    original: Uint32Array,
+    modified: Uint32Array,
+): { prefix: number; suffix: number } {
+    const shortest = Math.min(original.length, modified.length);
+    let prefix = 0;
+    while (prefix < shortest && original[prefix] === modified[prefix]) prefix++;
+    let suffix = 0;
+    while (
+        suffix < shortest - prefix
+        && original[original.length - 1 - suffix] === modified[modified.length - 1 - suffix]
+    ) suffix++;
+    return { prefix, suffix };
+}
+
+/** Runs `work` to its end, giving the event loop a turn when one is due at a yield. */
+async function run_in_turns<T>(
+    work: Generator<void, T>,
+    turn: () => Promise<void> | undefined,
+): Promise<T> {
+    return alignment_source_read(async () => {
+        for (;;) {
+            const step = work.next();
+            if (step.done) return step.value;
+            const waiting = turn();
+            if (waiting !== undefined) await waiting;
+        }
+    });
+}
+
+/** Throws once cancelled, and gives the event loop a turn after `STORED_TURN_MS` of work. */
+function turn_giver(is_cancelled: () => boolean): () => Promise<void> | undefined {
+    let began = performance.now();
+    const check = () => { if (is_cancelled()) throw new AlignmentCancelledError(); };
+    return () => {
+        check();
+        if (performance.now() - began < STORED_TURN_MS) return undefined;
+        return new Promise<void>((resolve) => { setImmediate(resolve); }).then(() => {
+            began = performance.now();
+            check();
+        });
+    };
+}
+
+/**
+ * `align_sheet` for two sheets whose rows are stored alike: the same trim,
+ * diff and move search over hashes of the rows as they are stored. Each side
+ * is read once for them and once more to compare the pairs of rows, and a side
+ * whose moved rows are scattered once again for those (see `same_rows`).
+ * Where the diff gives up, rows are placed by what they hold instead.
+ *
+ * Undefined when two different rows were paired because their hashes agree.
+ * The caller then compares raw cells, with other hashes.
+ */
+async function align_stored_rows(
+    stored: StoredRowPair,
+    original: DataSource,
+    modified: DataSource,
+    pairing: Extract<SheetPairing, { status: 'matched' }>,
+    original_rows: number,
+    modified_rows: number,
+    max_distance: number,
+    options: AlignSheetOptions,
+): Promise<SheetAlignment | undefined> {
+    const turn = turn_giver(options.isCancelled ?? NEVER_CANCELLED);
+    // Building rows does far less per row than reading them, so a checkpoint
+    // at every few thousand would mostly wait.
+    const row_options = {
+        ...options,
+        rowsPerCheckpoint: options.rowsPerCheckpoint ?? STORED_ROWS_PER_CHECKPOINT,
+    };
+    const ids = await run_in_turns(row_ids(
+        await hash_stored_rows(stored, original_rows, modified_rows, turn, options),
+        original_rows,
+    ), turn);
+    const { prefix, suffix } = matching_ends(ids.original, ids.modified);
+    const middle: RowIds = {
+        original: ids.original.subarray(prefix, original_rows - suffix),
+        modified: ids.modified.subarray(prefix, modified_rows - suffix),
+        count: ids.count,
+    };
+    // A diff sure to exceed its distance limit is not begun.
+    const too_far = await run_in_turns(too_far_apart(middle, max_distance), turn);
+    const script = too_far
+        ? undefined
+        : await myers_diff(middle.original, middle.modified, max_distance, options);
+    let rows: readonly AlignedRow[];
+    let placed: PlacedRows | undefined;
+    if (script !== undefined && !script.degraded) {
+        rows = await build_rows(
+            script, prefix, suffix, original_rows, modified_rows, row_options,
+        );
+    } else {
+        // The work of a diff that was not begun is free to use, unless the
+        // numbers of rows alone would have ended it. No pair is to take longer
+        // than the diff and a comparison by position would have.
+        const lengths_apart = Math.abs(original_rows - modified_rows);
+        const ceiling = {
+            limit: too_far && lengths_apart <= max_distance
+                ? MYERS_TOTAL_WORK_CEILING
+                : PLACEMENT_WORK_PER_ROW * (original_rows + modified_rows),
+            used: 0,
+        };
+        placed = await place_by_content(
+            middle, prefix, suffix, turn,
+            (left, right) => myers_diff(left, right, max_distance, options, ceiling),
+        );
+        if (placed === undefined) {
+            rows = identity_alignment(original_rows, modified_rows);
+            const counted = await count_stored_changes(stored, rows, [], turn);
+            return {
+                rows,
+                degraded: true,
+                movedRowIndices: [],
+                moveSearchTruncated: false,
+                ...changes_without_collision(counted),
+            };
+        }
+        rows = placed.rows;
+    }
+    const detected = await detect_moves(
+        original, modified, pairing, rows, ids.original, ids.modified, row_options,
+        // Every pair is compared below, and a wrong one discards them all.
+        async (candidates, claim) => {
+            for (const { originalRow, modifiedRow } of candidates) claim(originalRow, modifiedRow);
+            return false;
+        },
+    );
+    const moved = placed === undefined
+        ? detected.movedRowIndices
+        : all_moved_rows(detected.rows, detected.movedRowIndices, placed.origins);
+    const counted = await count_stored_changes(stored, detected.rows, moved, turn, ids);
+    if (counted.hashCollision) return undefined;
+    return {
+        rows: detected.rows,
+        degraded: false,
+        movedRowIndices: moved,
+        moveSearchTruncated: detected.moveSearchTruncated,
+        ...changes_without_collision(counted),
+    };
+}
+
+/** The hashes of both sides' rows, the original's first. */
+async function hash_stored_rows(
+    stored: StoredRowPair,
+    original_rows: number,
+    modified_rows: number,
+    turn: () => Promise<void> | undefined,
+    options: AlignSheetOptions,
+): Promise<RowHashes> {
+    const total = original_rows + modified_rows;
+    const hashes = { a: new Int32Array(total), b: new Int32Array(total) };
+    const step = options.rowsPerCheckpoint === undefined
+        ? STORED_ROWS_PER_PROGRESS
+        : rows_per_checkpoint(options.rowsPerCheckpoint);
+    for (const [side, rows, offset] of [
+        ['original', original_rows, 0],
+        ['modified', modified_rows, original_rows],
+    ] as const) {
+        for (let start = 0; start < rows; start += step) {
+            const count = Math.min(step, rows - start);
+            await run_in_turns(stored.hash_rows(side, start, count, hashes, offset), turn);
+            if (count === step) options.onProgress?.(offset + start + count, total);
+        }
+    }
+    return hashes;
+}
+
+/**
+ * `count_changes` for rows compared as they are stored, `moved` being the grid
+ * rows that moved. With `ids`, two rows paired as equal that turn out to
+ * differ are a hash collision.
+ */
+async function count_stored_changes(
+    stored: StoredRowPair,
+    rows: readonly AlignedRow[],
+    moved: readonly number[],
+    turn: () => Promise<void> | undefined,
+    ids?: RowIds,
+): Promise<CountedChanges> {
+    const changes = {
+        addedRows: 0,
+        deletedRows: 0,
+        changedCells: 0,
+        changedRowIndices: [] as number[],
+        hashCollision: false,
+    };
+    // Rows that stayed are in the same order on both sides, so each side is
+    // read once for them. Rows that moved are kept apart: at most
+    // `MOVE_SEARCH_LIMIT` of those differ, and the rest are equal by their ids.
+    // Where most rows moved, equal ones that stayed are taken with them: a
+    // re-sorted file is not read once more for the few still in order.
+    const mostly_moved = moved.length * 2 > rows.length;
+    const stayed = new Uint32Array(rows.length);
+    const same = new Uint32Array(mostly_moved ? rows.length : moved.length);
+    const edited: number[] = [];
+    let stayed_count = 0;
+    let same_count = 0;
+    for (let grid_row = 0, next = 0; grid_row < rows.length; grid_row++) {
+        const row = rows[grid_row];
+        if (row.modified === ABSENT) changes.deletedRows++;
+        else if (row.original === ABSENT) changes.addedRows++;
+        else {
+            const has_moved = moved[next] === grid_row;
+            if (has_moved) next++;
+            const equal = ids?.original[row.original] === ids?.modified[row.modified];
+            if (equal && (has_moved || mostly_moved)) same[same_count++] = grid_row;
+            else if (has_moved) edited.push(grid_row);
+            else stayed[stayed_count++] = grid_row;
+        }
+        if (grid_row % STORED_ROWS_PER_CHECKPOINT === STORED_ROWS_PER_CHECKPOINT - 1) await turn();
+    }
+    const originals = (grid_rows: Uint32Array) => grid_rows.map((row) => rows[row].original);
+    const modifieds = (grid_rows: Uint32Array) => grid_rows.map((row) => rows[row].modified);
+
+    for (const grid_rows of [stayed.subarray(0, stayed_count), Uint32Array.from(edited)]) {
+        for (let next = 0; next < grid_rows.length;) {
+            const batch = grid_rows.subarray(next, next + stored.rows_per_comparison);
+            const [original, modified] = [originals(batch), modifieds(batch)];
+            const counts = new Uint32Array(batch.length);
+            if (!await run_in_turns(stored.count_differences(original, modified, counts), turn)) continue;
+            next += batch.length;
+            for (let i = 0; i < batch.length; i++) {
+                if (counts[i] === 0) continue;
+                changes.changedCells += counts[i];
+                changes.changedRowIndices.push(batch[i]);
+                if (ids !== undefined && ids.original[original[i]] === ids.modified[modified[i]]) {
+                    changes.hashCollision = true;
+                }
+            }
+        }
+    }
+    if (edited.length > 0) changes.changedRowIndices.sort((left, right) => left - right);
+    if (same_count > 0 && !changes.hashCollision) {
+        const grid_rows = same.subarray(0, same_count);
+        await turn();
+        changes.hashCollision = !await run_in_turns(
+            stored.same_rows(originals(grid_rows), modifieds(grid_rows)), turn,
+        );
+    }
+    return changes;
+}
+
+/** The grid rows `place_by_content` moved, with the ones found after it. */
+function all_moved_rows(
+    rows: readonly AlignedRow[],
+    found: readonly number[],
+    origins: Int32Array,
+): number[] {
+    const moved: number[] = [];
+    let next = 0;
+    for (let row = 0; row < rows.length; row++) {
+        if (found[next] === row) next++;
+        else if (rows[row].modified === ABSENT || origins[rows[row].modified] === ABSENT) continue;
+        moved.push(row);
+    }
+    return moved;
 }
 
 function changes_without_collision(counted: CountedChanges): Pick<
@@ -1554,6 +1824,11 @@ async function detect_moves(
     original_hashes: Uint32Array,
     modified_hashes: Uint32Array,
     options: AlignSheetOptions,
+    /** Claims the candidates that hold up; whether one's hashes agree and its cells do not. */
+    verify: (
+        candidates: readonly ExactMoveCandidate[],
+        claim: (original_row: number, modified_row: number) => void,
+    ) => Promise<boolean>,
 ): Promise<{
     rows: readonly AlignedRow[];
     movedRowIndices: number[];
@@ -1628,15 +1903,7 @@ async function detect_moves(
                 modifiedRow: entry.row,
             });
             if (exact_candidates.length === HASH_READ_BATCH) {
-                const hash_collision = await verify_exact_move_candidates(
-                    original,
-                    modified,
-                    pairing,
-                    exact_candidates,
-                    claim,
-                    options,
-                );
-                if (hash_collision) {
+                if (await verify(exact_candidates, claim)) {
                     return {
                         rows,
                         movedRowIndices: [],
@@ -1650,23 +1917,13 @@ async function detect_moves(
         const yielding = charge_work();
         if (yielding !== undefined) await yielding;
     }
-    if (exact_candidates.length > 0) {
-        const hash_collision = await verify_exact_move_candidates(
-            original,
-            modified,
-            pairing,
-            exact_candidates,
-            claim,
-            options,
-        );
-        if (hash_collision) {
-            return {
-                rows,
-                movedRowIndices: [],
-                moveSearchTruncated: false,
-                hashCollision: true,
-            };
-        }
+    if (exact_candidates.length > 0 && await verify(exact_candidates, claim)) {
+        return {
+            rows,
+            movedRowIndices: [],
+            moveSearchTruncated: false,
+            hashCollision: true,
+        };
     }
 
     const unmatched_deleted: Leftover[] = [];

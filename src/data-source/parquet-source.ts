@@ -26,12 +26,15 @@ import type {
     IndexedRows,
     RawCell,
     RenderedCell,
+    StoredColumn,
+    StoredColumnPart,
 } from './interface';
 import { temporal_text, type TemporalColumn } from './parquet-temporal';
 import { raw_stata_missing_cell } from './stata-missing-cell';
 import {
     DECODE_WINDOW_ROWS,
     MAX_TEXT_STRL_BYTES,
+    STORED_BYTES_PER_READ,
     TableReaderSource,
     assert_value_label_limits,
     is_missing_code,
@@ -178,6 +181,14 @@ interface DecodedBlock {
 /** Receives decoded column `k` (a position in the columns asked for). */
 type ColumnSink = (k: number, column: TableColumn, from: number, at: number, count: number) => void;
 
+/** Rows [at, at + count) of column `k` of a bounded read, decoded. */
+interface BoundedPart {
+    readonly k: number;
+    readonly decoded: TableColumn;
+    readonly at: number;
+    readonly count: number;
+}
+
 function utf8_bytes_at_least(text: string, limit: number): boolean {
     return text.length * 3 + 1 > limit && Buffer.byteLength(text) + 1 > limit;
 }
@@ -189,6 +200,12 @@ function too_large_text(): Error {
     return new TooLargeText(
         `Parquet text value is too large to show safely (max ${MAX_TEXT_STRL_BYTES} bytes)`,
     );
+}
+
+function assert_text_size(value: string | Uint8Array): void {
+    if (typeof value === 'string' && utf8_bytes_at_least(value, MAX_TEXT_STRL_BYTES)) {
+        throw too_large_text();
+    }
 }
 
 function longest_value(values: readonly (string | Uint8Array)[]): number {
@@ -974,10 +991,43 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
 
     /**
      * Read `columns` over rows [start, start + count) in batches bounded by
-     * `budget` each, handing each batch to `sink` before reading the next.
-     * A column with no bound, or whose bound passes the budget, is read alone
-     * (see `alone_rows`).
+     * `budget` each, giving each batch before reading the next. A column with
+     * no bound, or whose bound passes the budget, is read alone (see
+     * `alone_rows`).
      */
+    private *bounded_parts(
+        start: number,
+        count: number,
+        columns: readonly number[],
+        budget: number,
+    ): Generator<BoundedPart, void> {
+        const position = new Map(columns.map((column, k) => [column, k]));
+        const plan = this.plan_reads(columns, start, start + count, budget, false);
+        for (const batch of plan.batches) {
+            const parts: BoundedPart[] = [];
+            this.decode_batch(batch, start, count, (j, decoded, at, n) => {
+                parts.push({ k: position.get(batch[j])!, decoded, at, count: n });
+            });
+            yield* parts;
+        }
+        for (const column of plan.alone) {
+            for (let at = 0; at < count;) {
+                const row = start + at;
+                const n = Math.min(this.alone_rows(column, row), count - at);
+                const parts: BoundedPart[] = [];
+                const part = (decoded: TableColumn, offset: number, m: number) => {
+                    this.note_values(column, decoded, row + offset, m);
+                    parts.push({ k: position.get(column)!, decoded, at: at + offset, count: m });
+                };
+                if (n <= DECODE_WINDOW_ROWS) this.decode_alone(column, row, n, part);
+                // Too much for one read after all: the next try reads fewer rows.
+                else if (!this.decode_many(column, row, n, part)) continue;
+                yield* parts;
+                at += n;
+            }
+        }
+    }
+
     private read_bounded(
         start: number,
         count: number,
@@ -985,26 +1035,8 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         budget: number,
         sink: ColumnSink,
     ): void {
-        const position = new Map(columns.map((column, k) => [column, k]));
-        const plan = this.plan_reads(columns, start, start + count, budget, false);
-        for (const batch of plan.batches) {
-            this.decode_batch(batch, start, count, (j, decoded, at, n) => {
-                sink(position.get(batch[j])!, decoded, 0, at, n);
-            });
-        }
-        for (const column of plan.alone) {
-            for (let at = 0; at < count;) {
-                const row = start + at;
-                const n = Math.min(this.alone_rows(column, row), count - at);
-                const part = (decoded: TableColumn, offset: number, m: number) => {
-                    this.note_values(column, decoded, row + offset, m);
-                    sink(position.get(column)!, decoded, 0, at + offset, m);
-                };
-                if (n <= DECODE_WINDOW_ROWS) this.decode_alone(column, row, n, part);
-                // Too much for one read after all: the next try reads fewer rows.
-                else if (!this.decode_many(column, row, n, part)) continue;
-                at += n;
-            }
+        for (const part of this.bounded_parts(start, count, columns, budget)) {
+            sink(part.k, part.decoded, 0, part.at, part.count);
         }
     }
 
@@ -1287,7 +1319,7 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         }
         if (value instanceof Uint8Array) return this.binary_raw_cell(value, row, column);
         if (typeof value === 'string') {
-            if (utf8_bytes_at_least(value, MAX_TEXT_STRL_BYTES)) throw too_large_text();
+            assert_text_size(value);
             return { raw: value, rawType: plan.cell === 'decimal' ? 'number' : 'string' };
         }
         return { raw: String(value), rawType: 'number' };
@@ -1333,6 +1365,31 @@ export class ParquetReaderSource extends TableReaderSource<ParquetReader> {
         });
         this.assert_readable(columns, (row) => row >= start && row < end);
         return rows;
+    }
+
+    protected override stored_kind(column: number): StoredColumn['kind'] {
+        const plan = this.plans[column];
+        if (plan.cell === 'bigint') return 'bigint';
+        return plan.fixed ? 'number' : 'text';
+    }
+
+    protected override *stored_parts(
+        start: number,
+        count: number,
+    ): Generator<StoredColumnPart, void> {
+        const still_open = this.lifecycle_check();
+        const parts = this.bounded_parts(start, count, this.all_columns, STORED_BYTES_PER_READ);
+        for (const { k, decoded, at, count: rows } of parts) {
+            const values = stored_column(decoded);
+            if (values.kind === 'text') {
+                // A column read alone was measured as it was read.
+                const longest = this.alone_reads.get(k)?.longest ?? longest_value(values.values);
+                if (longest * 3 + 1 > MAX_TEXT_STRL_BYTES) values.values.forEach(assert_text_size);
+            }
+            yield { column: k, values, at, count: rows };
+            still_open();
+        }
+        this.assert_readable(this.all_columns, (row) => row >= start && row < start + count);
     }
 
     // ------------------------------------------------------------ sparse reads
@@ -1613,6 +1670,18 @@ function cell_at(column: TableColumn, i: number): TableCell {
             return column.missing?.[i] ? MISSING['.'] : column.values[column.codes[i]];
         default:
             return column.missing?.[i] ? MISSING['.'] : column.values[i];
+    }
+}
+
+function stored_column(column: TableColumn): StoredColumn {
+    switch (column.kind) {
+        case 'number':
+        case 'bigint':
+            return column;
+        case 'dictionary':
+            return { kind: 'text', values: column.values, codes: column.codes, nulls: column.missing };
+        default:
+            return { kind: 'text', values: column.values, nulls: column.missing };
     }
 }
 

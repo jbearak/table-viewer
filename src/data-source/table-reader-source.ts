@@ -31,6 +31,9 @@ import {
     type RawColumnWindow,
     type RenderedCell,
     type RowWindow,
+    type StoredColumn,
+    type StoredColumnPart,
+    type StoredRows,
     type WorkbookMeta,
 } from './interface';
 
@@ -78,6 +81,11 @@ export const MAX_TEXT_STRL_BYTES = 16 * 1024 * 1024;
 /** Cells decoded between cooperative yields in the async paths. */
 const ASYNC_CELLS_PER_CHUNK = 64 * 1024;
 export const ASYNC_MAX_ROWS_PER_CHUNK = 4096;
+/** Cells `stored_parts` decodes at a time, and bytes, as the file stores them. */
+const STORED_CELLS_PER_READ = 512 * 1024;
+export const STORED_BYTES_PER_READ = 8 * 1024 * 1024;
+/** Rows it decodes at a time of a table with a strL, which many rows may share. */
+const STORED_STRL_ROWS_PER_READ = 512;
 const BINARY_IDENTITY_CHUNK_BYTES = 256 * 1024;
 const BINARY_GSO_PREVIEW_BYTES = 32;
 const BINARY_GSO_COMPARISON_PREFIX = 'stata-binary:sha256:';
@@ -370,6 +378,51 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         }
         this.assert_async_active(epoch, is_cancelled);
         return { startRow: start, rows: project(rows, columns, column_indices) };
+    }
+
+    stored_rows(sheet_index: number): StoredRows {
+        this.assert_sheet(sheet_index);
+        return {
+            kind: 'table',
+            column_kinds: this.all_columns.map((column) => this.stored_kind(column)),
+            parts: (start, count) => this.stored_parts(start, count),
+        };
+    }
+
+    protected stored_kind(column: number): StoredColumn['kind'] {
+        return this.variables[column].type.startsWith('str') ? 'text' : 'number';
+    }
+
+    /** See `StoredTableRows.parts`. */
+    protected *stored_parts(start: number, count: number): Generator<StoredColumnPart, void> {
+        const still_open = this.lifecycle_check();
+        if (this.all_columns.length === 0) return;
+        const strl = this.variables.some((variable) => variable.type === 'strL');
+        const row_bytes = this._meta.sheets[0].estimatedRowBytes!;
+        const per_read = Math.max(1, Math.min(
+            strl ? STORED_STRL_ROWS_PER_READ : Number.POSITIVE_INFINITY,
+            Math.floor(STORED_CELLS_PER_READ / this.all_columns.length),
+            Math.floor(STORED_BYTES_PER_READ / Math.max(1, row_bytes)),
+        ));
+        for (let at = 0; at < count; at += per_read) {
+            const rows = Math.min(per_read, count - at);
+            const decoded = this.decode(this.all_columns, start + at, rows) as Column[];
+            for (let column = 0; column < decoded.length; column++) {
+                const values = decoded[column];
+                if (values.kind === 'string' && this.variables[column].type === 'strL') {
+                    values.values.forEach(assert_text_strl_size);
+                }
+                yield {
+                    column,
+                    values: values.kind === 'number'
+                        ? { kind: 'number', values: values.values, missing: missingCodes(values) }
+                        : { kind: 'text', values: values.values },
+                    at,
+                    count: rows,
+                };
+                still_open();
+            }
+        }
     }
 
     async read_raw_columns_indexed_async(
@@ -717,16 +770,7 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         if (cell instanceof Uint8Array) return this.binary_raw_cell(cell, row, column);
         if (isMissing(cell)) return raw_stata_missing_cell(cell.missing);
         if (typeof cell === 'string') {
-            if (
-                strl
-                && cell.length * 3 + 1 > MAX_TEXT_STRL_BYTES
-                && Buffer.byteLength(cell) + 1 > MAX_TEXT_STRL_BYTES
-            ) {
-                throw new Error(
-                    `Stata text strL payload is too large to decode safely `
-                    + `(max ${MAX_TEXT_STRL_BYTES} bytes)`,
-                );
-            }
+            if (strl) assert_text_strl_size(cell);
             return { raw: cell, rawType: 'string' };
         }
         return { raw: String(cell), rawType: 'number' };
@@ -868,6 +912,12 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
         return this.lifecycle_epoch;
     }
 
+    /** Throws an `AbortError` once the source closed since this was called. */
+    protected lifecycle_check(): () => void {
+        const epoch = this.capture_lifecycle_epoch();
+        return () => { if (epoch !== this.lifecycle_epoch) throw this.abort_error(); };
+    }
+
     protected assert_async_active(epoch: number, is_cancelled: () => boolean): void {
         if (epoch !== this.lifecycle_epoch || this.reader_handle === undefined) {
             throw this.abort_error();
@@ -907,6 +957,19 @@ export class TableReaderSource<R extends SourceReader = SourceReader> implements
                 `column index ${column} out of range (${this.variables.length} columns)`,
             );
         }
+    }
+}
+
+function assert_text_strl_size(value: string | Uint8Array): void {
+    if (
+        typeof value === 'string'
+        && value.length * 3 + 1 > MAX_TEXT_STRL_BYTES
+        && Buffer.byteLength(value) + 1 > MAX_TEXT_STRL_BYTES
+    ) {
+        throw new Error(
+            `Stata text strL payload is too large to decode safely `
+            + `(max ${MAX_TEXT_STRL_BYTES} bytes)`,
+        );
     }
 }
 

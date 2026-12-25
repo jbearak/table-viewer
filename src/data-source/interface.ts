@@ -246,6 +246,61 @@ export interface WorkbookMeta {
     hasFormatting: boolean;
 }
 
+/**
+ * A sheet's rows as its source stores them, which Compare hashes and compares
+ * without an object for every cell. They say what the raw cells say: two cells
+ * are equal here exactly when `cells_exactly_equal` finds their raw cells equal.
+ */
+export type StoredRows = StoredTextRows | StoredTableRows;
+
+/** Rows of a delimited text: valid UTF-8, with every quoted field closed. */
+export interface StoredTextRows {
+    readonly kind: 'text';
+    readonly delimiter: string;
+    readonly bytes: Uint8Array;
+    /** Where a row's bytes begin and end, its line end included. */
+    row_start(row: number): number;
+    row_end(row: number): number;
+}
+
+/** Rows of a table whose columns each hold one kind of value. */
+export interface StoredTableRows {
+    readonly kind: 'table';
+    readonly column_kinds: readonly StoredColumn['kind'][];
+    /**
+     * Every column of rows [start, start + count), in parts and in no set
+     * order. The caller may wait between parts; a source closed meanwhile
+     * throws an `AbortError`. A value a raw read would refuse fails here too.
+     */
+    parts(start: number, count: number): Generator<StoredColumnPart, void>;
+}
+
+export interface StoredColumnPart {
+    /** The column's index in the sheet. */
+    readonly column: number;
+    readonly values: StoredColumn;
+    /** The row of the first value, counted from the first row asked for. */
+    readonly at: number;
+    readonly count: number;
+}
+
+/** `missing[i]` is a missing value's code (1 for `.`, 2 to 27 for `.a` to `.z`), or 0. */
+export type StoredColumn =
+    | { readonly kind: 'number'; readonly values: Float64Array; readonly missing: Uint8Array }
+    | {
+        readonly kind: 'bigint';
+        readonly values: BigInt64Array | BigUint64Array;
+        readonly missing: Uint8Array;
+    }
+    | {
+        readonly kind: 'text';
+        /** Row `i` holds `values[i]`, or `values[codes[i]]` when there are codes. */
+        readonly values: readonly (string | Uint8Array)[];
+        readonly codes?: Uint32Array;
+        /** 1 where the value is null, which is not an empty string. */
+        readonly nulls?: Uint8Array;
+    };
+
 export interface DataSource {
     /** Workbook structure only — no cell data. Cheap; safe to call repeatedly. */
     meta(): WorkbookMeta;
@@ -359,6 +414,9 @@ export interface DataSource {
         column_indices: readonly number[],
         is_cancelled: () => boolean,
     ): Promise<IndexedRawColumns>;
+    /** The sheet's rows as they are stored (see `StoredRows`). Undefined, or
+     * absent, for a sheet that Compare must read as raw cells. */
+    stored_rows?(sheet_index: number): StoredRows | undefined;
     /** Optional source semantics used by filter analysis. This must not change
      * raw identity: labels are display-only and category codes remain raw keys. */
     column_filter_metadata?(
