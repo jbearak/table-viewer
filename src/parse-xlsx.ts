@@ -28,14 +28,18 @@ import {
 } from './xlsx-formula-dependencies';
 import {
     densify,
+    first_formatted_cell,
     make_streaming_sheet,
     packed_has_formatting,
     packed_to_working,
+    render_cell,
     visit_live_records,
+    type FormattedCell,
     type PackedSheet,
     type StreamingSheet,
     type StreamingWorkbook,
 } from './data-source/cell-fill';
+import type { XlsxSavedCell, XlsxSavedSheetCells } from './xlsx-saved-cells';
 import {
     bounded_number_format_code,
 } from './spreadsheet-format';
@@ -1553,7 +1557,7 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
     const sheets: StreamingSheet[] = [];
     // Computed per sheet rather than over a list of every sheet's working set,
     // so each sheet's cells and merges are released once its store is filled.
-    let has_formatting = false;
+    let formatted_cell: FormattedCell | undefined;
     const three_d: number[][] = [];
     const on_edit: number[][] = [];
 
@@ -1581,7 +1585,10 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         );
         // The working set holds packed values and decoded text, no view of the part.
         release_bytes(ws_content);
-        has_formatting ||= packed_has_formatting([working]);
+        if (formatted_cell === undefined) {
+            const cell = first_formatted_cell(working);
+            if (cell !== undefined) formatted_cell = { sheetIndex: sheet_index, ...cell };
+        }
         three_d.push(working.three_d_formula_dependencies);
         on_edit.push(working.formula_cache.onEdit);
         const sheet = make_streaming_sheet(
@@ -1611,5 +1618,70 @@ export async function parse_xlsx_streaming(buffer: Uint8Array): Promise<Streamin
         if (layout) first.layout = layout.inputs;
         if (names) first.names = names.graph;
     }
-    return { sheets, hasFormatting: has_formatting, warnings: [] };
+    return {
+        sheets,
+        hasFormatting: formatted_cell !== undefined,
+        ...(formatted_cell === undefined ? {} : { formattedCell: formatted_cell }),
+        warnings: [],
+    };
+}
+
+/**
+ * Literal cells just written to a workbook, as a parse of the whole file reads
+ * them, without reading the worksheets they are in: a literal's value and
+ * style need only the workbook's own tables. `zip` is the written package,
+ * and each `xml` an unprefixed `<c>` of its worksheet, holding no formula.
+ */
+export function parse_written_cells(
+    zip: ZipPackage,
+    worksheets: readonly {
+        readonly path: string;
+        readonly cells: readonly { readonly row: number; readonly col: number; readonly xml: string }[];
+    }[],
+): Pick<XlsxSavedSheetCells, 'extent' | 'cells'>[] {
+    const workbook = get_entry_bytes(zip, '/xl/workbook.xml');
+    if (workbook === null) throw new Error('No workbook data found in .xlsx file');
+    const { datemode } = parse_workbook_xml(utf8_text(workbook));
+    const styles_xml = get_entry_text(zip, '/xl/styles.xml');
+    const { fonts, xfs, format_map } = styles_xml
+        ? parse_styles(styles_xml)
+        : { fonts: [], xfs: [], format_map: new Map<number, string>() };
+    const sst = shared_strings_named_by(zip, worksheets.flatMap(({ cells }) => cells.map(({ xml }) => xml)));
+    return worksheets.map(({ path, cells }) => {
+        const xml = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            + cells.map((cell) => `<row r="${cell.row + 1}">${cell.xml}</row>`).join('')
+            + '</sheetData></worksheet>';
+        const { table } = parse_worksheet_core(
+            worksheet_scan_input(Buffer.from(xml, 'utf8')), sst, xfs, fonts, format_map, datemode,
+            create_workbook_budget(), new Map(), 0, [''], new TableDependencies(zip, []), group_context(zip, workbook),
+        );
+        const parsed: XlsxSavedCell[] = [];
+        for (let at = 0; at < table.length; at++) {
+            parsed.push({
+                row: table.row(at), col: table.col(at),
+                cell: render_cell(table.cell(at)), formatted: table.has_formatting(at),
+            });
+        }
+        const written = get_entry_bytes(zip, path);
+        const dimension = written === null ? null : parse_dimension(worksheet_scan_input(written));
+        return {
+            ...(dimension === null ? {} : { extent: { rows: dimension.row_count, columns: dimension.col_count } }),
+            cells: parsed,
+        };
+    });
+}
+
+/** The shared string table with only the items `cells` name read; the rest are blank. */
+function shared_strings_named_by(zip: ZipPackage, cells: readonly string[]): ParsedXlsxString[] {
+    const named = new Set<number>();
+    for (const cell of cells) {
+        const index = / t="s"[^>]*><v>\s*(\d{1,10})\s*</.exec(cell)?.[1];
+        if (index !== undefined) named.add(Number(index));
+    }
+    const sst: ParsedXlsxString[] = [];
+    const xml = named.size === 0 ? null : get_entry_text(zip, '/xl/sharedStrings.xml');
+    if (xml !== null) iter_elements(xml, 'si', (_open, inner) => {
+        sst.push(named.has(sst.length) ? parse_xlsx_string_item(inner) : '');
+    });
+    return sst;
 }

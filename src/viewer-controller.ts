@@ -7,6 +7,8 @@ import { CsvDataSource } from './data-source/csv-source';
 import {
     build_source_from_buffer,
     csv_source_from_buffer,
+    source_with_saved_cells,
+    type FromBufferOptions,
 } from './data-source/from-buffer';
 import { ExcelHeaderDataSource } from './data-source/excel-header-source';
 import { WithheldRowNotices } from './data-source/row-text-weight';
@@ -311,8 +313,10 @@ import {
     type RowLayout,
 } from './worksheet-layout';
 import { content_digest } from './content-digest';
+import type { XlsxSavedCells } from './xlsx-saved-cells';
 import {
     observe_xlsx_structure,
+    structure_with_saved_cells,
     xlsx_part_digests,
     xlsx_structural_support,
 } from './xlsx-structural-observation';
@@ -535,6 +539,8 @@ export interface SavePlan {
      * written as their values, past the most a Save copies of stored cells.
      */
     readonly cells_as_values?: { readonly counts?: import('./xlsx-package').CellsWrittenAsValues };
+    /** Set with them when cells' literal values are all they change (`xlsx-saved-cells.ts`). */
+    readonly saved_cells?: { readonly value?: XlsxSavedCells };
     /** Canonical identity transition committed by the bytes this plan produces. */
     readonly receipt?: import('./types').PendingChangesSaveReceipt;
     /**
@@ -710,6 +716,12 @@ interface ViewerProfileBase {
         state: PerFileState,
         options?: ViewerSourceBuildOptions,
     ): Promise<DataSource>;
+    /**
+     * What `build_source` makes of the file `source` was built from after a
+     * Save changed only the cells `saved` names, without its bytes; undefined
+     * when they have to be parsed.
+     */
+    build_saved_source?(source: DataSource, saved: XlsxSavedCells, state: PerFileState): DataSource | undefined;
     /** Node-local random-access source used when one whole-file Uint8Array is
      * impossible or needlessly expensive. Only file: resources may select it. */
     build_file_source?(
@@ -1093,7 +1105,12 @@ const size_refusal_files = new WeakMap<FileSizeLimitExceededError, string>();
 type BuiltSource = Pick<SourceCandidate, 'observation' | 'borrow'>;
 
 type SourceBuild =
-    | { type: 'candidate'; candidate: SourceCandidate }
+    | {
+        type: 'candidate';
+        candidate: SourceCandidate;
+        /** The build hashed the file between two stats, so nothing has to check the candidate against it again. */
+        verified?: true;
+    }
     /** The files hold the adopted source's bytes, so nothing was parsed. */
     | { type: 'unchanged'; kept: BuiltSource }
     /** A newer load took over. */
@@ -1520,6 +1537,7 @@ function materialize_replay_cells(
 function plan_xlsx_save(input: SavePlanInput): SavePlan {
     const { source: src } = input;
     const cells_as_values: { counts?: import('./xlsx-package').CellsWrittenAsValues } = {};
+    const saved_cells: { value?: XlsxSavedCells } = {};
     // A pending formula with stored anchors is written as it renders for the
     // layout the save produces, never as its stored text: discarding an
     // earlier appended row compacts the band, so the stored text of a
@@ -2421,6 +2439,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
         observed_rich: planned.map(({ observed_rich }) => observed_rich),
         observed_links: planned.map(({ observed_links }) => observed_links),
         cells_as_values,
+        saved_cells,
         produce: (raw, on_stored_cells, stored_cell_keys, capture_revisions) => {
             if (structural_save) verify_xlsx_structural_save(raw, planned);
             for (const worksheet of planned) {
@@ -2487,6 +2506,7 @@ function plan_xlsx_save(input: SavePlanInput): SavePlan {
                     });
                 const finish = (output: XlsxWorkbookWriteOutput): Uint8Array => {
                     if (output.cellsAsValues !== undefined) cells_as_values.counts = output.cellsAsValues;
+                    if (output.savedCells !== undefined) saved_cells.value = output.savedCells;
                     for (const sheet of output.storedCells ?? []) stored?.(sheet.sheetIndex, sheet.cells);
                     return output.bytes;
                 };
@@ -2831,21 +2851,33 @@ function xlsx_save_structure(
 }
 
 function excel_profile(format: TableFormat): ViewerProfile {
+    const header_options = (
+        state: PerFileState,
+    ): Pick<FromBufferOptions, 'excelHeaderOverrides' | 'excelHiddenRows'> => ({
+        excelHeaderOverrides: sanitize_excel_header_overrides(
+            state.excelFirstRowHeaders,
+        ),
+        excelHiddenRows: (physical_sheets) =>
+            excel_hidden_rows_for_source(physical_sheets, state.transforms),
+    });
     const base: ViewerProfileBase = {
         build_source(raw, file_path, state, options) {
             return build_source_from_buffer(raw, file_path, {
                 maxOpenBytes: options?.maxOpenBytes,
                 onOpenEstimate: options?.onOpenEstimate,
-                excelHeaderOverrides: sanitize_excel_header_overrides(
-                    state.excelFirstRowHeaders,
-                ),
-                excelHiddenRows: (physical_sheets) =>
-                    excel_hidden_rows_for_source(physical_sheets, state.transforms),
+                ...header_options(state),
             });
         },
     };
     return format.editable
-        ? { ...base, editing: true, plan_save: plan_xlsx_save, edit_syntax: 'markdown' as const }
+        ? {
+            ...base,
+            build_saved_source: (source, saved, state) =>
+                source_with_saved_cells(source, saved, header_options(state)),
+            editing: true,
+            plan_save: plan_xlsx_save,
+            edit_syntax: 'markdown' as const,
+        }
         : { ...base, editing: false };
 }
 
@@ -3828,6 +3860,18 @@ export function attach_viewer(
      * claim to the recovery that replaces it.
      */
     let own_saved: { readonly digest: string; readonly saveRequestId: string } | undefined;
+    /**
+     * This panel's last Save, when it changed only literal cells, until a
+     * source is adopted: what its refresh needs to take those cells over the
+     * source it was planned on instead of parsing the file.
+     */
+    let own_saved_cells: {
+        readonly base: DataSource;
+        readonly structure: PhysicalSourceObservation['xlsxStructure'];
+        readonly digest: string;
+        readonly raw: Uint8Array;
+        readonly cells: XlsxSavedCells;
+    } | undefined;
     const own_save_claim = (digest: string | undefined): string | undefined =>
         own_saved !== undefined && own_saved.digest === digest ? own_saved.saveRequestId : undefined;
     /**
@@ -9597,6 +9641,8 @@ export function attach_viewer(
             const checked = await observe_unchanged_source(stat, limits, load_request);
             if (checked !== undefined) return checked;
         }
+        const saved = await build_saved_candidate(stat, state, limits, load_request);
+        if (saved !== undefined) return saved;
         let observation: PhysicalSourceObservation;
         let raw: Uint8Array | undefined;
         // The bytes `observation.digest` covers, when they were read whole.
@@ -9812,6 +9858,53 @@ export function attach_viewer(
         });
         candidate_limits.set(candidate, limits);
         return { type: 'candidate', candidate };
+    }
+
+    /**
+     * The candidate for the bytes this panel's own Save wrote: the open source
+     * with the cells the writer reported over it, which costs no parse. Only
+     * once the file is read back and hashes to the bytes written, so a change
+     * another program made during or after the Save is parsed as any is.
+     * Undefined when the file has to be parsed.
+     */
+    async function build_saved_candidate(
+        stat: FileStat,
+        state: PerFileState,
+        limits: string,
+        load_request: Pick<PanelLoadRequest, 'seq' | 'refreshEvent'>,
+    ): Promise<Extract<SourceBuild, { type: 'candidate' | 'stale' }> | undefined> {
+        const saved = own_saved_cells;
+        if (saved === undefined) return undefined;
+        const structure = observes_xlsx_structure
+            ? structure_with_saved_cells(saved.structure, saved.cells)
+            : undefined;
+        const overlaid = saved.base === source
+            && !compare_original_uri
+            && stat.size === saved.raw.byteLength
+            && (structure !== undefined || !observes_xlsx_structure)
+            ? profile.build_saved_source?.(saved.base, saved.cells, state)
+            : undefined;
+        const held = overlaid === undefined ? undefined : await read_file_digest(uri);
+        if (!load_is_current(load_request.seq, load_request.refreshEvent)) return { type: 'stale' };
+        if (overlaid === undefined || held?.digest !== saved.digest) {
+            own_saved_cells = undefined;
+            return undefined;
+        }
+        const fingerprint = `${stat.mtime}:${stat.size}`;
+        const after = await host.fs.stat(uri);
+        if (`${after.mtime}:${after.size}` !== fingerprint) {
+            throw new Error('The file changed while it was being refreshed.');
+        }
+        const candidate = new SourceCandidate(overlaid, {
+            fingerprint,
+            digest: saved.digest,
+            byteLength: saved.raw.byteLength,
+            ...(structure === undefined ? {} : { xlsxStructure: structure }),
+        });
+        candidate_workbooks.set(candidate, saved.raw);
+        candidate_sizes.set(candidate, { fileBytes: stat.size });
+        candidate_limits.set(candidate, limits);
+        return { type: 'candidate', candidate, verified: true };
     }
 
     /** The settings a build's outcome depends on besides the files' bytes. */
@@ -10164,6 +10257,7 @@ export function attach_viewer(
     function admit_adopted_candidate(candidate: SourceCandidate): void {
         const bytes = candidate_workbooks.get(candidate);
         if (bytes) cell_versions.remember(candidate.observation.digest, bytes);
+        own_saved_cells = undefined;
         adopted_limits = candidate_limits.get(candidate);
         if (!admitted_candidates.has(candidate)) return;
         file_size_admission = candidate_sizes.get(candidate);
@@ -11532,11 +11626,11 @@ export function attach_viewer(
                 if (!load_is_current(request.seq, request.refreshEvent)) {
                     return inactive_refresh_result();
                 }
-                const currency = candidate === undefined
+                const currency = build.type === 'unchanged' || build.verified
                     ? 'current'
                     : await built_source_currency(
                         request.seq,
-                        candidate,
+                        build.candidate,
                         request.refreshEvent,
                     );
                 if (currency !== 'current') {
@@ -11694,9 +11788,9 @@ export function attach_viewer(
             );
             if (build.type === 'stale' || build.type === 'stopped') return false;
             if (build.type === 'candidate') candidate = build.candidate;
-            const currency = candidate === undefined
+            const currency = build.type === 'unchanged' || build.verified
                 ? 'current'
-                : await built_source_currency(request.seq, candidate);
+                : await built_source_currency(request.seq, build.candidate);
             if (currency !== 'current') {
                 const retry_scheduled = currency === 'comparison-stale'
                     ? schedule_local_refresh_retry(
@@ -14447,6 +14541,7 @@ export function attach_viewer(
         // acknowledged digest: an xlsx save splices into exactly those bytes, so
         // it cannot be built before we know which bytes they are.
         let saved_bytes: Uint8Array;
+        let saved_cells: typeof own_saved_cells;
         // Definitely assigned on every path that reaches the success tail: the
         // normal one, and recovery after a completed write.
         let saved_digest!: string;
@@ -14808,6 +14903,13 @@ export function attach_viewer(
                 }
             }
             saved_digest = content_digest(saved_bytes);
+            saved_cells = plan.saved_cells?.value && {
+                base: src,
+                structure: expected_observation.xlsxStructure,
+                digest: saved_digest,
+                raw: saved_bytes,
+                cells: plan.saved_cells.value,
+            };
 
             // Step 3: a save that writes any live layout change records how it
             // renumbers rows and columns before the file changes, in its own
@@ -15292,6 +15394,7 @@ export function attach_viewer(
 
         refresh_end_notice.save_requested(succeeded_lifecycle.revision);
         own_saved = { digest: saved_digest, saveRequestId: identity.saveRequestId };
+        own_saved_cells = saved_cells;
         void refresh_subscription.request('postSave', saved_digest).catch((error) => {
             if (disposed) return;
             log_sanitized_failure('Post-save refresh request failed (file was written)', error);
