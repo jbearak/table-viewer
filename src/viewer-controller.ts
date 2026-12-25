@@ -12,6 +12,7 @@ import { ExcelHeaderDataSource } from './data-source/excel-header-source';
 import { WithheldRowNotices } from './data-source/row-text-weight';
 import type {
     DataSource,
+    PackedNumbers,
     RenderedCell,
     SheetMeta,
     WorkbookMeta,
@@ -2669,7 +2670,7 @@ function prospective_formula_sheet(
     coordinates: WorksheetCoordinateMap,
 ): Pick<SheetMeta, 'name' | 'formulaCells' | 'formulaDependencies' | 'optionalFormulaDependencies'
     | 'structuredFormulaReferences'> {
-    const map_strided = (packed: readonly number[] | undefined, stride: number): number[] | undefined => {
+    const map_strided = (packed: PackedNumbers | undefined, stride: number): number[] | undefined => {
         if (packed === undefined) return undefined;
         const out: number[] = [];
         for (let offset = 0; offset + stride <= packed.length; offset += stride) {

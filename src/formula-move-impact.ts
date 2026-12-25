@@ -3,6 +3,7 @@ import {
     workbook_impact_with_cells, type FormulaDependencySheet, type WorkbookCellAddress as Address,
     type WorkbookFormulaEdit, type WorkbookFormulaGraph, type WorkbookFormulaImpact, type WorkbookFormulaPlan,
 } from './formula-dependencies';
+import type { PackedNumbers } from './data-source/interface';
 import type { FormulaLayoutInputs } from './formula-layout-impact';
 import { output_walk_budget } from './formula-output-readers';
 import { MAX_WORKBOOK_FORMULA_REFERENCES } from './spreadsheet-safety';
@@ -80,7 +81,7 @@ const MAX_ARRAY_INVALIDATION_ROUNDS = 64;
  * matched moved names by spelling across scopes, including shadowed names.
  * Keep its bounded array walk identical for previews and raw writes. */
 export function moved_name_impact(
-    inputs: FormulaLayoutInputs, changed: ReadonlySet<string>, initial: readonly Address[],
+    inputs: FormulaLayoutInputs<PackedNumbers>, changed: ReadonlySet<string>, initial: readonly Address[],
     sheets: readonly FormulaDependencySheet[], graph: WorkbookFormulaGraph,
     outputBudget: { remaining: number },
 ): WorkbookFormulaImpact {
