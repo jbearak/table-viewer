@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { transform_states_equal } from './transform-state-equality';
-import type { DataSource, RawCell, SheetMeta } from './data-source/interface';
+import type { DataSource, RawCell, RenderedCell, SheetMeta } from './data-source/interface';
 import { is_source_file_changed, SourceFileChangedError } from './data-source/source-file';
 import {
     projected_row_for_source,
@@ -306,6 +306,9 @@ function allocate_transform_operation_token(): TransformOperationToken {
 const DEFAULT_MAX_CACHED_PAGES = 64;
 const DEFAULT_MAX_CACHED_ROW_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_ROW_BYTES = 64 * 1024 * 1024;
+/** Rows, and bytes, one read of a page with pages past it takes at most (see `read_ahead`). */
+const READ_AHEAD_ROWS = 1_000;
+const READ_AHEAD_BYTES = 8 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_TRANSFORM_CELLS = 1_000_000;
 const DEFAULT_MAX_CACHED_TRANSFORM_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_CACHED_HISTOGRAM_BYTES = 16 * 1024 * 1024;
@@ -488,7 +491,8 @@ export interface PreparedTransformReconciliation {
  * Owns:
  *  - monotonic view/source generations advanced by logical adoption, with view
  *    generation also advancing after a successfully installed transform;
- *  - an LRU cache of already-served row windows keyed by sheet/start/count;
+ *  - an LRU cache of row windows served, or read ahead of a request, keyed by
+ *    sheet/start/count;
  *  - the `requestRows` -> `rowData` handler with a generation guard and
  *    boundary validation.
  *
@@ -501,6 +505,8 @@ export class ViewerPanelCore {
     private readonly cache = new Map<string, CachedRowWindow>();
     private cached_row_cells = 0;
     private cached_row_bytes = 0;
+    /** Rows read ahead in these views could not be read, or held too much text: read no more ahead. */
+    private read_ahead_failed = false;
     /**
      * Per sheet paged by measured text: the heaviest row weight the grid has
      * been told to page by (see `rowPageSize`). Only rises while the source
@@ -2403,7 +2409,11 @@ export class ViewerPanelCore {
             this.cache.set(key, cached);
         } else {
             try {
-                window = transformed_window(
+                // Never for rows heavy enough to have been paged down.
+                const ahead = measured && floor === 0
+                    ? this.read_ahead(msg.sheetIndex, start_row, msg.count)
+                    : undefined;
+                window = ahead ?? transformed_window(
                     this.source,
                     msg.sheetIndex,
                     start_row,
@@ -2424,11 +2434,9 @@ export class ViewerPanelCore {
                 // given key, so caching the empty result is safe.
                 window = { startRow: start_row, rows: [], sourceRows: [] };
             }
-            const row_unreadable = this.source.row_unreadable?.bind(this.source);
-            const unreadable = measured && row_unreadable !== undefined
-                ? window.sourceRows.map((row) => row_unreadable(msg.sheetIndex, row))
+            const measure = measured
+                ? measure_window(window, msg.count, floor, this.unreadable_rows(msg.sheetIndex, window))
                 : undefined;
-            const measure = measured ? measure_window(window, msg.count, floor, unreadable) : undefined;
             if (measure?.kind === 'pageSize') {
                 // Not cached: a request at the smaller size is answered from
                 // the source's own decoded-window cache.
@@ -2502,6 +2510,83 @@ export class ViewerPanelCore {
             startRow: window.startRow,
             sourceRows: window.sourceRows,
         }, receiver_epoch);
+    }
+
+    /**
+     * A page of a sorted or filtered view, read together with pages past it,
+     * which are cached: a source that decompresses whole pages to reach a few
+     * scattered rows reads many in little more time (see
+     * `DataSource.read_rows_ahead`). Only when the grid is going through the
+     * view in order, and then at most three times the pages the cache holds in
+     * a row up to this one, so a jump reads its own page. Undefined when the
+     * page is to be read by itself.
+     */
+    private read_ahead(
+        sheet_index: number,
+        start_row: number,
+        count: number,
+    ): TransformedRowWindow | undefined {
+        const indices = this.transform_indices.get(sheet_index);
+        if (
+            indices === undefined || start_row >= indices.length
+            || this.source.read_rows_ahead === undefined || this.read_ahead_failed
+        ) return undefined;
+        const key = (start: number) => `${sheet_index}:${start}:${count}`;
+        const step = this.cache.has(key(start_row - count)) ? count : -count;
+        let behind = 0;
+        let bytes = 0;
+        for (let at = start_row - step; behind * count < READ_AHEAD_ROWS; at -= step) {
+            const page = this.cache.get(key(at));
+            if (page === undefined) break;
+            behind += 1;
+            bytes += page.bytes;
+        }
+        if (behind === 0) return undefined;
+        const pages = Math.min(
+            1 + 3 * behind,
+            Math.floor(READ_AHEAD_ROWS / count),
+            // As heavy as the pages behind.
+            Math.floor(READ_AHEAD_BYTES / Math.max(1, bytes / behind)),
+        );
+        let from = start_row;
+        let to = start_row + count;
+        while (to - from < pages * count) {
+            const next = step > 0 ? to : from - count;
+            if (next < 0 || next >= indices.length || this.cache.has(key(next))) break;
+            if (step > 0) to += count;
+            else from = next;
+        }
+        if (to - from === count) return undefined;
+        const logical_rows = indices.subarray(from, to);
+        const rows = this.source.read_rows_ahead(sheet_index, logical_rows, READ_AHEAD_BYTES)?.rows;
+        if (rows === undefined) {
+            this.read_ahead_failed = true;
+            return undefined;
+        }
+        const source_rows = Array.from(read_source_row_indices(this.source, sheet_index, logical_rows));
+        const page = (start: number): TransformedRowWindow => ({
+            startRow: start,
+            rows: rows.slice(start - from, start - from + count),
+            sourceRows: source_rows.slice(start - from, start - from + count),
+        });
+        for (let at = from; at < to; at += count) {
+            if (at === start_row) continue;
+            const window = page(at);
+            // One that could not be posted as it is answers when it is asked for.
+            if (measure_window(window, count, 0, this.unreadable_rows(sheet_index, window)).kind === 'post') {
+                this.cache_window(key(at), { window, ...this.row_window_weight(window) });
+            }
+        }
+        return page(start_row);
+    }
+
+    /** Which rows of a window the source could not read and gave blank; undefined for a source that always can. */
+    private unreadable_rows(
+        sheet_index: number,
+        window: Pick<TransformedRowWindow, 'sourceRows'>,
+    ): boolean[] | undefined {
+        const row_unreadable = this.source.row_unreadable?.bind(this.source);
+        return row_unreadable && window.sourceRows.map((row) => row_unreadable(sheet_index, row));
     }
 
     /**
@@ -2597,6 +2682,7 @@ export class ViewerPanelCore {
         this.cache.clear();
         this.cached_row_cells = 0;
         this.cached_row_bytes = 0;
+        this.read_ahead_failed = false;
     }
 
     private evict_excess(): void {
