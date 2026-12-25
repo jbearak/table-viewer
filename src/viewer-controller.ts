@@ -10154,7 +10154,13 @@ export function attach_viewer(
     const candidate_workbooks = new WeakMap<SourceCandidate, Uint8Array>();
     /** Each built candidate's `source_limits`, which become the adopted source's. */
     const candidate_limits = new WeakMap<SourceCandidate, string>();
-    /** Undefined for the empty table shown in place of a Git LFS pointer: nothing was built. */
+    /**
+     * The `source_limits` of the last build that was adopted, or whose bytes
+     * matched the adopted source's: that build is discarded and the source
+     * stays, so the source itself may have been built under older ones.
+     * Undefined for the empty table shown in place of a Git LFS pointer:
+     * nothing was built.
+     */
     let adopted_limits: string | undefined;
     /** Candidates built under this load's Open Anyway, admitted once adopted. */
     const admitted_candidates = new WeakSet<SourceCandidate>();
