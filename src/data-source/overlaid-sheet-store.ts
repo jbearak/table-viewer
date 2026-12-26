@@ -74,6 +74,15 @@ export class OverlaidSheetStore implements SheetStore {
         );
     }
 
+    get poolSize(): number {
+        return this.base.poolSize;
+    }
+
+    /** Only a sheet just parsed is sent to another thread. */
+    parts(): never {
+        throw new Error('A sheet with saved cells over it stays on its thread.');
+    }
+
     /** Where the base starts reading for `start_row`. */
     private clamped(start_row: number): number {
         return Math.max(0, Math.min(start_row, this.rowCount));
