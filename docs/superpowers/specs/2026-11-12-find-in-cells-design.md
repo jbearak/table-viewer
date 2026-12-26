@@ -113,8 +113,11 @@ those cells come back.
 
 `scan_for_match` (`find-model.ts`) covers one lap as two spans, either side of the
 wrap, asking again past the last cell an answer covers. An answer is posted once
-it holds 4,096 cells or 4 MiB. Once a match is known its row is loaded, and then
-selected.
+it holds 4,096 cells or 4 MiB, or has held a changed cell for 50 ms, because the
+match may be among those. When the grid has rows of its own, which the host
+cannot search, there is an answer every 50 ms, so that they are searched on the
+way. Once a match is known its row is loaded, and then selected. If the grid
+shows that row empty after all, as in a damaged Parquet file, the walk goes on.
 
 ### Reading few rows
 
