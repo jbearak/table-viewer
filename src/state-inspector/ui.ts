@@ -296,18 +296,24 @@ export function mount_state_inspector(
     const tableScroll = element('div', 'table-scroll');
     let tableRows: WindowedRows | undefined;
     tableScroll.addEventListener('scroll', () => tableRows?.draw());
-    window.addEventListener('resize', () => tableRows?.draw());
     // End and Home scroll smoothly to where the ends were when the key was
     // pressed, and the rows drawn on the way move them.
     let bound_for: 'start' | 'end' | undefined;
-    window.addEventListener('keydown', ({ key, metaKey }) => {
-        bound_for = key === 'End' || (metaKey && key === 'ArrowDown') ? 'end'
+    window.addEventListener('keydown', ({ key, metaKey, target }) => {
+        // In a text box they move the caret.
+        const typing = target instanceof HTMLInputElement && target.type !== 'checkbox';
+        bound_for = typing ? undefined
+            : key === 'End' || (metaKey && key === 'ArrowDown') ? 'end'
             : key === 'Home' || (metaKey && key === 'ArrowUp') ? 'start'
             : undefined;
     }, true);
     for (const type of ['wheel', 'pointerdown']) {
         window.addEventListener(type, () => { bound_for = undefined; }, { capture: true, passive: true });
     }
+    window.addEventListener('resize', () => {
+        bound_for = undefined;
+        tableRows?.draw();
+    });
     tableScroll.addEventListener('scrollend', () => {
         if (bound_for === undefined) return;
         tableScroll.scrollTop = bound_for === 'end' ? tableScroll.scrollHeight : 0;

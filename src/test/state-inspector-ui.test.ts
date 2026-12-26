@@ -865,7 +865,9 @@ describe('a list too long to draw whole', () => {
             scroll_to(root, top);
             scroller.dispatchEvent(new Event('scrollend'));
         };
-        const press = (key: string): void => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); };
+        const press = (key: string, on: Element = document.body): void => {
+            on.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        };
 
         press('End');
         stop_at(1500 * ROW);
@@ -877,6 +879,15 @@ describe('a list too long to draw whole', () => {
         // Turning the wheel on the way takes over from the key.
         press('End');
         document.body.dispatchEvent(new Event('wheel', { bubbles: true }));
+        stop_at(1500 * ROW);
+        expect(scroller.scrollTop).toBe(1500 * ROW);
+        // In the search box End only moves the caret, so a later scroll is not its doing.
+        press('End', root.querySelector('.filter-input')!);
+        stop_at(1400 * ROW);
+        expect(scroller.scrollTop).toBe(1400 * ROW);
+        // Nor is one that resizing the window causes.
+        press('End');
+        window.dispatchEvent(new Event('resize'));
         stop_at(1500 * ROW);
         expect(scroller.scrollTop).toBe(1500 * ROW);
     });
