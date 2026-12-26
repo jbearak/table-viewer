@@ -191,6 +191,30 @@ describe('reading a window of a Parquet file', () => {
         }
     });
 
+    it('finds its reads again however many small ones a window takes', async () => {
+        const rows = 2_048;
+        let seed = 5;
+        const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+        const content = writeParquet({
+            variables: [
+                ...['a', 'b', 'c'].map((name) => ({
+                    name, type: 'double' as const, values: Array.from({ length: rows }, (_, r) => r + random()),
+                })),
+                { name: 'd', type: 'string' as const, values: Array.from({ length: rows }, (_, r) => `category ${r % 2}`) },
+            ],
+        }, { rowGroupSize: 4 });
+        const source = await FileParquetDataSource.open(write_file(content));
+        try {
+            const reads = watch_reads();
+            expect(cells(source, 0)[255]![3]![0]).toBe('category 1');
+            expect(reads.length).toBeGreaterThan(256);
+            const needed = asked_for(content, [0, 1, 2, 3], [[0, rows]]).reduce((sum, range) => sum + range.end - range.start, 0);
+            expect(total(reads)).toBeLessThanOrEqual(needed * 9 / 8);
+        } finally {
+            source.close();
+        }
+    });
+
     it('looks at the file once before a window and once after it, not around every read', async () => {
         const source = await FileParquetDataSource.open(write_file(bytes ??= table()));
         try {

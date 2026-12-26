@@ -106,8 +106,8 @@ class CompactReader {
 
 /**
  * Pages kept in memory once read from the index, counting each chunk as
- * `CHUNK_COST` more. Past this all are read again as they are asked for: a
- * file can have tens of thousands of chunks.
+ * `CHUNK_COST` more. Past this only the last chunk's are, and the others are
+ * read again when asked for: a file can have tens of thousands of chunks.
  */
 const MAX_KEPT_PAGES = 1 << 16;
 const CHUNK_COST = 16;

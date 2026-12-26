@@ -5,8 +5,8 @@ import { ParquetPageMap, type ByteRange, type RowRange } from './parquet-page-ma
 export const PARQUET_READ_BYTES = 8 * 1024 * 1024;
 /** Bytes of the file each source keeps, first read first dropped: a few screens' pages. */
 export const PARQUET_HELD_BYTES = 16 * 1024 * 1024;
-/** Reads kept at most, so finding one stays cheap when pages are tiny. */
-const MAX_HELD_READS = 256;
+/** Reads kept at most: a page can be so tiny that what is noted of it takes more than its bytes. */
+const MAX_HELD_READS = 16_384;
 /**
  * Bytes nobody asked for that one read may bring in to save another trip to
  * the drive, as a share of those asked for.
@@ -44,8 +44,10 @@ export class ParquetFileReads {
      */
     private buffer?: Buffer;
     private buffer_at = 0;
-    /** First read first. */
-    private held: HeldRead[] = [];
+    /** The reads kept, by where they are in the buffer: past `buffer_at`, the one read first comes first. */
+    private by_place: HeldRead[] = [];
+    /** Those of them not within another, by `start`, so by `end` as well. */
+    private by_start: HeldRead[] = [];
     private map?: ParquetPageMap;
     /** Reads planned for what is expected and not made yet, in file order and apart. */
     private planned: ByteRange[] = [];
@@ -79,7 +81,8 @@ export class ParquetFileReads {
 
     /** Drop the bytes kept. */
     close(): void {
-        this.held = [];
+        this.by_place = [];
+        this.by_start = [];
         this.buffer = undefined;
         this.planned = [];
         this.map = undefined;
@@ -137,8 +140,10 @@ export class ParquetFileReads {
 
     /** Read and keep the bytes from `at` on: the read planned there, else those up to `end` or a little more. */
     private fetch(at: number, end: number): HeldRead {
-        const i = this.planned.findIndex((read) => read.start <= at && at < read.end);
-        const read = i === -1 ? { start: at, end: end + this.ahead(end - at) } : this.planned.splice(i, 1)[0];
+        const i = last_from(this.planned, (read) => read.start <= at);
+        const read = i >= 0 && at < this.planned[i].end
+            ? this.planned.splice(i, 1)[0]
+            : { start: at, end: end + this.ahead(end - at) };
         try {
             return this.keep(read.start, Math.min(this.size, read.end));
         } catch (error) {
@@ -166,14 +171,30 @@ export class ParquetFileReads {
         // Twice a small file, so what does not fit at the end drops nothing.
         this.buffer ??= Buffer.allocUnsafeSlow(Math.min(PARQUET_HELD_BYTES, 2 * this.size));
         const at = this.buffer_at + length <= this.buffer.length ? this.buffer_at : 0;
-        this.held = this.held.filter((read) => read.at >= at + length || read.at + read.end - read.start <= at);
-        if (this.held.length === MAX_HELD_READS) this.held.shift();
+        const over = last_from(this.by_place, (read) => read.at < at) + 1;
+        const before = over > 0 && place_end(this.by_place[over - 1]) > at ? over - 1 : over;
+        const past = last_from(this.by_place, (read) => read.at < at + length) + 1;
+        for (const read of this.by_place.splice(before, past - before)) this.forget(read);
+        if (this.by_place.length === MAX_HELD_READS) {
+            this.forget(this.by_place.splice(before === this.by_place.length ? 0 : before, 1)[0]);
+        }
         this.read_file(this.buffer.subarray(at, at + length), start);
         this.spare -= length;
         this.buffer_at = at + length;
         const read = { start, end, at };
-        this.held.push(read);
+        this.by_place.splice(last_from(this.by_place, (other) => other.at < at) + 1, 0, read);
+        // Reads within this one, or this one within a read, need not be found.
+        const last = last_from(this.by_start, (other) => other.start <= start);
+        if (last >= 0 && this.by_start[last].end >= end) return read;
+        const from = last >= 0 && this.by_start[last].start === start ? last : last + 1;
+        this.by_start.splice(from, last_from(this.by_start, (other) => other.end <= end) + 1 - from, read);
         return read;
+    }
+
+    /** Nothing is found in `read` from here on: its place in the buffer is taken. */
+    private forget(read: HeldRead): void {
+        const i = last_from(this.by_start, (other) => other.start <= read.start);
+        if (this.by_start[i] === read) this.by_start.splice(i, 1);
     }
 
     private read_file(into: Uint8Array, offset: number): void {
@@ -187,13 +208,28 @@ export class ParquetFileReads {
     }
 
     private holds({ start, end }: ByteRange): boolean {
-        return this.held.some((read) => read.start <= start && read.end >= end);
+        return (this.held_at(start)?.end ?? 0) >= end;
     }
 
-    /** The kept read with the byte at `offset`. */
+    /** The kept read with the byte at `offset`: of several, the one that reaches furthest. */
     private held_at(offset: number): HeldRead | undefined {
-        return this.held.find((read) => read.start <= offset && offset < read.end);
+        const read = this.by_start[last_from(this.by_start, ({ start }) => start <= offset)];
+        return read !== undefined && offset < read.end ? read : undefined;
     }
+}
+
+const place_end = ({ at, start, end }: HeldRead) => at + end - start;
+
+/** Index of the last of `items` that `is_before`, as all those ahead of it are, or -1. */
+function last_from<T>(items: readonly T[], is_before: (item: T) => boolean): number {
+    let low = 0;
+    let high = items.length;
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (is_before(items[middle])) low = middle + 1;
+        else high = middle;
+    }
+    return low - 1;
 }
 
 /**
