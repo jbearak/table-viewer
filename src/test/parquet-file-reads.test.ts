@@ -559,27 +559,32 @@ describe('ParquetFileReads', () => {
 });
 
 describe('ParquetPageMap', () => {
+    /** In Thrift's compact protocol, a number and a signed one. */
+    const varint = (value: number): number[] => value < 128 ? [value] : [(value % 128) | 128, ...varint(Math.floor(value / 128))];
+    const int = (value: number) => varint(value * 2);
+    /** The footer of a file of one row group, with a column for each `index`. */
+    const footer_of = (rows: number, indexes: readonly { start: number; bytes: number }[]) => Uint8Array.from([
+        // The schema: a root with a child for each column.
+        0x29, (indexes.length + 1) << 4 | 0x0c, 0x55, ...int(indexes.length), 0, ...indexes.map(() => 0),
+        0x29, 0x1c, 0x19, indexes.length << 4 | 0x0c,
+        ...indexes.flatMap(({ start, bytes }) => [0x46, ...int(start), 0x15, ...int(bytes), 0]),
+        0x26, ...int(rows), 0, 0,
+    ]);
+
     it('reads the index of a column once, though columns read together have many pages', () => {
-        // An `OffsetIndex` of Thrift's compact protocol: 50,000 pages of 20 bytes and 32 rows.
+        // Pages of 20 bytes and 32 rows, listed for each of two columns.
         const count = 50_000;
-        const bytes: number[] = [0x19, 0xfc];
-        const varint = (value: number) => {
-            for (; value > 127; value = Math.floor(value / 128)) bytes.push((value % 128) | 128);
-            bytes.push(value);
-        };
-        varint(count);
-        for (let page = 0; page < count; page++) {
-            for (const [field, value] of [[0x16, 100 + page * 20], [0x15, 20], [0x16, page * 32]]) {
-                bytes.push(field);
-                varint(value * 2);
-            }
-            bytes.push(0);
-        }
-        bytes.push(0);
-        const index = Uint8Array.from(bytes);
+        const one = [0x19, 0xfc, ...varint(count), ...Array.from({ length: count }, (_, page) =>
+            [0x16, ...int(100 + page * 20), 0x15, ...int(20), 0x16, ...int(page * 32), 0]).flat(), 0];
+        const index = Uint8Array.from([...one, ...one]);
         const subarray = vi.spyOn(index, 'subarray');
-        const chunks = [0, 1].map(() => ({ start: 100, all_dictionary: false, index: { start: 0, end: index.length } }));
-        const map: ParquetPageMap = Reflect.construct(ParquetPageMap, [[0, 1], [{ first_row: 0, end_row: count * 32, chunks }], 0, index]);
+        const map = ParquetPageMap.read(
+            footer_of(count * 32, [{ start: 4, bytes: one.length }, { start: 4 + one.length, bytes: one.length }]),
+            (range) => {
+                expect(range).toEqual({ start: 4, end: 4 + index.length });
+                return index;
+            },
+        )!;
         for (const row of [0, 700_000, 1_599_999]) {
             for (const column of [0, 1]) {
                 const start = 100 + Math.floor(row / 32) * 20;
@@ -587,6 +592,14 @@ describe('ParquetPageMap', () => {
             }
         }
         expect(subarray).toHaveBeenCalledTimes(2);
+    });
+
+    it('has none of a damaged file whose columns name the same bytes as their index', () => {
+        const read = vi.fn((range: { start: number; end: number }) => new Uint8Array(range.end - range.start));
+        expect(ParquetPageMap.read(footer_of(10, [{ start: 4, bytes: 50 }, { start: 54, bytes: 50 }]), read)).toBeDefined();
+        expect(read).toHaveBeenCalledOnce();
+        expect(ParquetPageMap.read(footer_of(10, [{ start: 4, bytes: 50 }, { start: 5, bytes: 50 }]), read)).toBeUndefined();
+        expect(read).toHaveBeenCalledOnce();
     });
 
     it('names the bytes the reader asks for, in every file with a page index', () => {

@@ -292,6 +292,7 @@ export class ParquetPageMap {
         const groups: RowGroup[] = [];
         let start = Number.POSITIVE_INFINITY;
         let end = 0;
+        let listed = 0;
         try {
             const reader = new CompactReader(footer);
             reader.struct((id) => {
@@ -310,6 +311,7 @@ export class ParquetPageMap {
                         if (index.end <= index.start) continue;
                         start = Math.min(start, index.start);
                         end = Math.max(end, index.end);
+                        listed += index.end - index.start;
                     }
                     const first_row = groups.at(-1)?.end_row ?? 0;
                     groups.push({ first_row, end_row: first_row + rows, chunks });
@@ -320,6 +322,9 @@ export class ParquetPageMap {
             if (error instanceof RangeError) return undefined;
             throw error;
         }
+        // Each chunk's is its own. In a damaged file any number could name the
+        // same bytes, and take that many times as long to read.
+        if (listed > end - start) return undefined;
         const index = end > start ? read_index({ start, end }) : undefined;
         return index && new ParquetPageMap(first_leaves(children), groups, start, index);
     }
