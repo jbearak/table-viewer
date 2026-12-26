@@ -1,6 +1,7 @@
 import * as fs from 'fs';
-import { on_drive, OVERDUE_MS } from './drive-queue';
+import { drive_answered } from './data-source/source-file';
 import { drive_of, find_drive } from './drives';
+import { on_drive, OVERDUE_MS } from './drive-queue';
 import type { FileRefreshWatcherEventKind } from './file-refresh-watcher';
 
 export const DEFAULT_FILE_STAMP_POLL_INTERVAL_MS = 1000;
@@ -17,6 +18,7 @@ const ABSENT_FILE_STAMP: FileStamp = 'absent';
 const UNSEEN_FILE_STAMP: FileStamp = 'unseen';
 
 function stamp_of(stat: fs.BigIntStats): FileStamp {
+    drive_answered(Number(stat.dev));
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
