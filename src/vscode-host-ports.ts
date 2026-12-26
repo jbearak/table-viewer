@@ -8,6 +8,7 @@ import { capture_in_worker } from './xlsx-worker';
 import {
     file_size_limit_dialog_detail,
     file_size_limit_dialog_message,
+    saved_view_reset_dialog,
     type ConfigPort,
     type FileSizeLimitDialogChoice,
     type FileSystemPort,
@@ -94,6 +95,11 @@ export const vscode_host_ui_port: HostUiPort = {
     },
     show_error(message) {
         return Promise.resolve(vscode.window.showErrorMessage(message)).then(() => {});
+    },
+    async show_saved_view_reset_dialog() {
+        const { message, detail, action } = saved_view_reset_dialog;
+        const choice = await vscode.window.showWarningMessage(message, { modal: true, detail }, action);
+        return choice === action ? 'reset' : 'cancel';
     },
     async show_file_size_limit_dialog(details): Promise<FileSizeLimitDialogChoice> {
         const choice = await vscode.window.showWarningMessage(

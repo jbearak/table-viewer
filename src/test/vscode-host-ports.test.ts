@@ -11,6 +11,19 @@ beforeEach(() => {
 });
 
 describe('VS Code host UI port', () => {
+    it('requires an explicit reset in the saved view warning', async () => {
+        const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
+            .mockResolvedValueOnce(undefined as never)
+            .mockResolvedValueOnce('Reset and Open' as never);
+        await expect(vscode_host_ui_port.show_saved_view_reset_dialog()).resolves.toBe('cancel');
+        expect(warning).toHaveBeenCalledWith(
+            "Table Viewer can't read this file's saved view.",
+            { modal: true, detail: expect.stringContaining('Other files') },
+            'Reset and Open',
+        );
+        await expect(vscode_host_ui_port.show_saved_view_reset_dialog()).resolves.toBe('reset');
+    });
+
     it('maps the oversized-file warning actions', async () => {
         const warning = vi.spyOn(vscode_mock.window, 'showWarningMessage')
             .mockResolvedValue('Open Anyway' as never);

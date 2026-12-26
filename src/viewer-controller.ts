@@ -10635,7 +10635,7 @@ export function attach_viewer(
         file_size_admission = candidate_sizes.get(candidate);
     }
 
-    async function build_source_with_file_size_decision(
+    async function build_source_with_open_decisions(
         request: PanelLoadRequest,
         force: boolean,
         initial: boolean,
@@ -10658,6 +10658,25 @@ export function attach_viewer(
             }
             return build;
         } catch (error) {
+            if (initial && state_store.prepare_saved_view_reset) {
+                const current = () => load_is_current(request.seq, request.refreshEvent);
+                if (!current()) return { type: 'stale' };
+                const reset = await state_store.prepare_saved_view_reset(error);
+                if (!current()) return { type: 'stale' };
+                if (reset) {
+                    if (reset !== 'retry') {
+                        const choice = await host.ui.show_saved_view_reset_dialog();
+                        if (!current()) return { type: 'stale' };
+                        if (choice !== 'reset') {
+                            await options.requestClose?.();
+                            return { type: 'stopped' };
+                        }
+                        await reset(current);
+                        if (!current()) return { type: 'stale' };
+                    }
+                    return build_source_with_open_decisions(request, force, initial, include_compare_original);
+                }
+            }
             if (!(error instanceof FileSizeLimitExceededError)) throw error;
             if (!load_is_current(request.seq, request.refreshEvent)) return { type: 'stale' };
             const choice = await host.ui.show_file_size_limit_dialog({
@@ -10684,7 +10703,7 @@ export function attach_viewer(
                         ? described === undefined ? {} : { described }
                         : { openBytes: error.estimatedOpenBytes }),
                 };
-                return build_source_with_file_size_decision(request, force, initial, include_compare_original);
+                return build_source_with_open_decisions(request, force, initial, include_compare_original);
             }
             if (choice === 'configure') {
                 await host.ui.open_setting('maxFileSizeMiB');
@@ -12167,7 +12186,7 @@ export function attach_viewer(
             try {
                 const expected_authority = file_coordinator.authority().authorityRevision;
                 const bytes_save_revision = file_coordinator.save_revision();
-                const build = await build_source_with_file_size_decision(
+                const build = await build_source_with_open_decisions(
                     request,
                     force,
                     initial,
@@ -12340,7 +12359,7 @@ export function attach_viewer(
         try {
             const expected_authority = file_coordinator.authority().authorityRevision;
             const bytes_save_revision = file_coordinator.save_revision();
-            const build = await build_source_with_file_size_decision(
+            const build = await build_source_with_open_decisions(
                 request,
                 force,
                 initial,

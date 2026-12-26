@@ -159,11 +159,18 @@ export function file_size_limit_dialog_detail(
     return `${size} Table Viewer is configured to ask before opening files larger than ${mib(limitBytes)} MiB. Opening it may use significant memory or take some time, depending on your computer and the file.`;
 }
 
+export const saved_view_reset_dialog = {
+    message: "Table Viewer can't read this file's saved view.",
+    detail: "The file itself hasn't been changed. Resetting removes its saved view, such as column sizes, sorting, filters and highlights. Other files won't be affected.",
+    action: 'Reset and Open',
+};
+
 /** User-facing notifications and modal decision dialogs. */
 export interface HostUiPort {
     show_warning(message: string): void;
     /** When asynchronous, resolves after the host has dismissed the error. */
     show_error(message: string): void | Promise<void>;
+    show_saved_view_reset_dialog(): Promise<'reset' | 'cancel'>;
     show_file_size_limit_dialog(
         details: FileSizeLimitDialogDetails,
     ): Promise<FileSizeLimitDialogChoice>;

@@ -144,6 +144,20 @@ describe('VS Code state database open', () => {
             .toMatchObject({ activeSheetIndex: 4 });
     });
 
+    it('activates with an unreadable saved view and keeps other files usable', async () => {
+        const first = await open();
+        await first.database.store.compare_and_set('/a.csv', 0, {});
+        await first.database.store.compare_and_set('/b.csv', 0, { activeSheetIndex: 4 });
+        await first.database.close();
+        const db = new DatabaseSync(first.database.databasePath);
+        try {
+            db.prepare("UPDATE entries SET state_json = ? WHERE path = '/a.csv'").run('{"columnWidths":"oops"}');
+        } finally { db.close(); }
+        const { database } = await open();
+        await expect(database.store.read('/a.csv')).rejects.toMatchObject({ category: 'malformed-state' });
+        expect((await database.store.read('/b.csv')).state).toEqual({ activeSheetIndex: 4 });
+    });
+
     it('passes the deterministic identity, client kind, and busy timeout to the opener', async () => {
         const openStore = vi.fn(open_sqlite_file_state_store);
 

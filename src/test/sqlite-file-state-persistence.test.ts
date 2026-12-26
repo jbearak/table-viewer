@@ -517,6 +517,7 @@ describe('SQLite file-state persistence', () => {
             'finalize_authority_transaction',
             'inspect_authority_transaction',
             'lease_entry',
+            'prepare_saved_view_reset',
             'read',
             'read_authority',
             'stage_authority_transaction',

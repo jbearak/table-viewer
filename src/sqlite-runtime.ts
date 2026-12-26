@@ -278,6 +278,7 @@ function normalize_options(options: SqliteRuntimeOptions): NormalizedOptions {
                 timeoutMs: options.timeoutMs,
                 validate(database) {
                     validate_sqlite_file_state_database(database, {
+                        deferSavedViews: true,
                         identity: options.identity,
                         supportedProtocol,
                         requiresPendingEditRecovery: options.requiresPendingEditRecovery,
@@ -448,6 +449,7 @@ function enqueue<T>(runtime: RuntimeState, operation: () => Promise<T>): Promise
 
 function validate_opened(runtime: RuntimeState, opened: SqliteOpenedDatabase): ValidatedSqliteFileStateMetadata {
     return validate_sqlite_file_state_database(opened.database, {
+        deferSavedViews: true,
         identity: runtime.options.identity,
         supportedProtocol: runtime.options.supportedProtocol,
         requiresPendingEditRecovery: runtime.options.requiresPendingEditRecovery,
@@ -683,6 +685,7 @@ async function reconcile_ambiguous_commit<T>(
             timeoutMs: runtime.options.timeoutMs,
             validate(database) {
                 validate_sqlite_file_state_database(database, {
+                    deferSavedViews: true,
                     identity: runtime.options.identity,
                     supportedProtocol: runtime.options.supportedProtocol,
                     requiresPendingEditRecovery: runtime.options.requiresPendingEditRecovery,

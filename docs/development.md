@@ -53,6 +53,12 @@ handle is skipped, matching SQLite's own Windows posture. Once a directory handl
 is reachable, a filesystem that rejects fsync is still a refusal, because that one
 the user can act on by moving their storage.
 
+Both products check the database and all unsaved edits at launch. They check
+other saved views when opening the corresponding file. If a view is unreadable,
+Table Viewer offers to reset just that view unless the entry has unsaved edits
+or a staged change. It checks again before deleting the entry in case another
+window changed it while the dialog was open.
+
 If the database genuinely cannot be opened, activation fails with an error naming
 the database path and the underlying cause, and suggesting the two things that
 help: close other windows using it, or move the file aside to start fresh.

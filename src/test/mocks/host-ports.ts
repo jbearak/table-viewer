@@ -44,6 +44,7 @@ export const fake_host_ui_port: HostUiPort = {
     show_error(message) {
         return Promise.resolve(vscode_mock.window.showErrorMessage(message)).then(() => {});
     },
+    async show_saved_view_reset_dialog() { return 'cancel'; },
     async show_file_size_limit_dialog(details): Promise<FileSizeLimitDialogChoice> {
         const choice = await vscode_mock.window.showWarningMessage(
             file_size_limit_dialog_message(details),

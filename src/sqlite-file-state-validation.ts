@@ -26,6 +26,8 @@ type SqliteRow = Record<string, unknown>;
 export interface SqliteFileStateValidationOptions {
     readonly identity: SqliteFileStateIdentity;
     readonly supportedProtocol?: number;
+    /** Only for a live database. Installation candidates and integrity probes check every row. */
+    readonly deferSavedViews?: boolean;
     /** True for remote canonical databases whose pending edits require companion evidence. */
     readonly requiresPendingEditRecovery?: boolean;
 }
@@ -228,9 +230,10 @@ function validate_pragmas(database: DatabaseSync, identity: SqliteFileStateIdent
     }
 }
 
-function validate_integer_storage(database: DatabaseSync): void {
+function validate_integer_storage(database: DatabaseSync, entryFilter: string): void {
     for (const [tableName, columns] of Object.entries(INTEGER_COLUMNS)) {
-        for (const value of rows(database, `SELECT ${columns.join(', ')} FROM ${tableName}`)) {
+        const filter = tableName === 'entries' ? entryFilter : '';
+        for (const value of rows(database, `SELECT ${columns.join(', ')} FROM ${tableName}${filter}`)) {
             for (const column of columns) {
                 if (value[column] !== null) bigint_value(value[column]);
             }
@@ -258,9 +261,10 @@ function validate_entries(
     requiresRecovery: boolean,
     nextRevision: number,
     paged: boolean,
+    entryFilter: string,
 ): Map<string, boolean> {
     const pendingByPath = new Map<string, boolean>();
-    const entryRows = rows(database, 'SELECT * FROM entries ORDER BY path');
+    const entryRows = rows(database, `SELECT * FROM entries${entryFilter} ORDER BY path`);
     for (const entry of entryRows) {
         const path = text(entry.path);
         const payload = paged ? read_draft_pages(database, path, text(entry.state_json)) : undefined;
@@ -558,7 +562,8 @@ function validate_snapshot(
 ): ValidatedSqliteFileStateMetadata {
     validate_pragmas(database, options.identity);
     const paged = validate_schema_objects(database, options.identity);
-    validate_integer_storage(database);
+    const entryFilter = options.deferSavedViews ? ' WHERE has_pending_edits = 1' : '';
+    validate_integer_storage(database, entryFilter);
     validate_foreign_keys(database);
     validate_migration_history(database, options.identity);
     const { meta, entryCount } = validate_identity_and_counters(database, options);
@@ -569,7 +574,10 @@ function validate_snapshot(
     if (paged !== requiresPages || (paged && !row(database, 'SELECT 1 FROM draft_pages LIMIT 1'))) {
         throw sqlite_file_state_schema_error();
     }
-    const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision, paged);
+    // A detached draft must not disappear behind the ordinary-view filter.
+    if (paged && row(database, `SELECT 1 FROM draft_pages p JOIN entries e ON e.path = p.entry_path
+        WHERE e.has_pending_edits = 0 LIMIT 1`)) throw sqlite_file_state_malformed_error();
+    const pending = validate_entries(database, requiresPendingEditRecovery, nextRevision, paged, entryFilter);
     validate_stages(database, nextRevision);
     validate_coordination(database, meta);
     validate_legacy(database, options.identity, meta, pending);

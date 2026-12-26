@@ -263,8 +263,7 @@ function scan_payload(index: number): string {
  * The rows are written through the same schema the store writes through, so the
  * scan under test reads exactly what it would in production.
  *
- * Every payload is valid here, because the open path validates the whole
- * database structurally before handing back a connection. Undecodable payloads
+ * The open path validates all drafts before handing back a connection. Undecodable payloads
  * are introduced afterwards by `corrupt_payloads`.
  *
  * The payloads are deliberately substantial, and a minority of them carry a real
@@ -323,7 +322,7 @@ function seed_entries(databasePath: string, count: number): void {
  *
  * This is what makes the "no payload decode" assertion unfakeable: a scan that
  * decoded these would throw rather than merely be slow. It has to run after the
- * open, because `validate_sqlite_file_state_database` decodes every payload once
+ * open, because `validate_sqlite_file_state_database` decodes every draft
  * on open by design — a database that arrived on disk holding one of these is a
  * `malformed-state` condition, not a performance fixture.
  *
