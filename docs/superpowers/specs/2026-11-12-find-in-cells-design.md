@@ -126,13 +126,15 @@ shows that row empty after all, as in a damaged Parquet file, the walk goes on.
   only rule out records that truly cannot match: `text-screen.ts` says why
   quotes, folding in context, and locale cannot make it wrong, and a property
   test checks it. Sorted and filtered views use the same blocks.
-- **Parquet and .dta**, sorted: rows far apart in the file each cost a read of
-  their own. After 1/128 of the rows in the shown order, the rest are read in the
-  file's order, keeping the match that comes first as shown. A filter alone keeps
-  the file's order, so it is read that way from the start. Where a filter shows
-  one row in eight or fewer, only the rows shown are read, a grid page or more
-  together, still in the file's order; so are rows heavy enough for the grid to page
-  them by fewer.
+- **Parquet and .dta**, sorted or filtered: rows far apart in the file each cost
+  a read of their own, so the rows are taken in the order shown a piece at a
+  time (256 rows, then 512, and so on), and those of a piece are read in the
+  file's order, keeping the match that comes first as shown. Once a piece took
+  about a quarter of the reads the whole file would, all that is left is searched
+  the same way at once. So a near match takes a few reads, and a far one little
+  more than reading the file. Where a view shows one row in eight or fewer, only
+  the rows shown are read, up to 256 together; so are rows heavy enough for the
+  grid to page them by fewer, as many together as the grid reads.
 - **Others**: rows are read as the grid's pages are, in larger blocks.
 
 A row too heavy to post, and a page the source cannot read, show no text, as the
