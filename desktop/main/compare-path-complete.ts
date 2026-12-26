@@ -99,6 +99,8 @@ export async function check_compare_path(
     tilde_home: string,
     base_dir: string,
     is_supported: (file_path: string) => boolean,
+    /** Whether to look for what a path that names nothing is the start of. */
+    completes = true,
 ): Promise<ComparePathCheck> {
     // The same resolution the submit handler opens with, so the file
     // checked here is the file that opens.
@@ -110,7 +112,7 @@ export async function check_compare_path(
     // they have typed enough to be unambiguous but not to the last letter.
     const is_directory = candidate.trim() !== ''
         && typeof answer === 'object' && answer.isDirectory();
-    const completion = exists || is_directory
+    const completion = exists || is_directory || !completes
         ? undefined
         : await unique_completion(candidate, tilde_home);
     return {

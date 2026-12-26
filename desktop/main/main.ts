@@ -1480,11 +1480,12 @@ function register_ipc(): void {
             return filePaths[0];
         },
     );
-    const check_path = (file_path: unknown): Promise<ComparePathCheck> => check_compare_path(
+    const check_path = (file_path: unknown, completes?: boolean): Promise<ComparePathCheck> => check_compare_path(
         typeof file_path === 'string' ? file_path : '',
         app.getPath('home'),
         process.cwd(),
         is_supported_file,
+        completes,
     );
     ipcMain.handle(CHANNEL_COMPARE_CHECK_PATH, (_event, file_path: unknown) =>
         check_path(file_path));
@@ -1498,7 +1499,10 @@ function register_ipc(): void {
             return { accepted: false };
         }
         const { usable, checks } = await checks_for_submit(
-            { original: originalPath, modified: modifiedPath }, check_path, is_supported_file,
+            { original: originalPath, modified: modifiedPath },
+            // Listing the folder of a file that is gone would only delay the news.
+            (file_path) => check_path(file_path, false),
+            is_supported_file,
         );
         // Cancelled while the drives were asked.
         if (event.sender.isDestroyed()) return { accepted: false };

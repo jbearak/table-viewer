@@ -292,6 +292,30 @@ describe('watching files on a drive that stops answering', () => {
         await wait_until(() => expect(events).toEqual(['change', 'change']));
     });
 
+    it('reports a change on a drive that takes longer than the queue waits, every time', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        cleanups.push(() => vi.useRealTimers());
+        const file = share_file('book.csv');
+        const events = watch(file);
+        await vi.advanceTimersByTimeAsync(5 * POLL_MS);
+        await vi.waitFor(() => expect(share.calls.length).toBeGreaterThan(1), WAIT);
+        fs.writeFileSync(file, 'changed');
+        share.silent = true;
+        const slow_answer = async () => {
+            await vi.waitFor(async () => {
+                await vi.advanceTimersByTimeAsync(POLL_MS);
+                expect(share.held).toHaveLength(1);
+            }, WAIT);
+            await vi.advanceTimersByTimeAsync(OVERDUE_MS + 500);
+            share.held.shift()!.answer();
+        };
+        await slow_answer();
+        await vi.waitFor(() => expect(events).toEqual(['change']), WAIT);
+        fs.writeFileSync(file, 'changed again');
+        await slow_answer();
+        await vi.waitFor(() => expect(events).toEqual(['change', 'change']), WAIT);
+    });
+
     it('starts no native watcher on a drive that answers fast with an error of its own', async () => {
         const file = share_file('book.csv');
         share.fails = 'EHOSTDOWN';

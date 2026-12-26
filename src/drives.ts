@@ -47,7 +47,7 @@ function mount_holding(folder: string): string {
     }
 }
 
-/** Whether the list was read just now. */
+/** Whether the list is one read just now. */
 function refresh_mounts(): boolean {
     if (performance.now() - mounts_read_at < MOUNTS_FRESH_MS) return false;
     const found = read_mount_points();
@@ -62,7 +62,7 @@ function refresh_mounts(): boolean {
         }
     }));
     mounts_read_at = performance.now();
-    return true;
+    return found.length > 0;
 }
 
 function link_target(entry: string): string | undefined {

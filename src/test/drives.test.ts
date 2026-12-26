@@ -10,12 +10,14 @@ const system = vi.hoisted(() => ({
     touched: [] as string[],
     /** Times the list of mounts was read. */
     looked: 0,
+    /** The list of mounts cannot be read. */
+    unreadable: false,
 }));
 
 vi.mock('../mount-points', () => ({
     read_mount_points: () => {
         system.looked += 1;
-        return ['/', ...system.mounts];
+        return system.unreadable ? [] : ['/', ...system.mounts];
     },
 }));
 
@@ -54,7 +56,7 @@ afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 beforeEach(async () => {
     vi.resetModules();
     drives = await import('../drives');
-    Object.assign(system, { mounts: [nas, '/Volumes/Share'], touched: [], looked: 0 });
+    Object.assign(system, { mounts: [nas, '/Volumes/Share'], touched: [], looked: 0, unreadable: false });
 });
 
 describe('which drive a file is on', () => {
@@ -144,6 +146,18 @@ it('does not take a share for the app\'s own disk by a list read before it came 
     clock.mockReturnValue(at + 60_000);
     expect(drives.drive_of(files[0])).toBeDefined();
     expect(drives.drive_of(files[1])).toBe(drives.drive_of(files[0]));
+
+    // Nor by an older list, when a new one cannot be read.
+    const later = path.join(dir, 'later');
+    fs.mkdirSync(later);
+    fs.writeFileSync(path.join(later, 'c.csv'), 'c');
+    system.mounts.push(later);
+    system.unreadable = true;
+    clock.mockReturnValue(at + 120_000);
+    expect(drives.drive_of(path.join(later, 'c.csv'))).toBeUndefined();
+    system.unreadable = false;
+    clock.mockReturnValue(at + 180_000);
+    expect(drives.drive_of(path.join(later, 'c.csv'))).toBeDefined();
     clock.mockRestore();
 });
 

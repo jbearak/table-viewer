@@ -59,7 +59,7 @@ function local_file(name: string): string {
 
 describe('submitting a comparison', () => {
     const is_supported = (file: string) => file.endsWith('.csv');
-    const check = (file: string) => check_compare_path(file, os.homedir(), dir, is_supported);
+    const check = (file: string) => check_compare_path(file, os.homedir(), dir, is_supported, false);
 
     it('goes on when a drive the dialog has heard from does not answer in time', async () => {
         const local = local_file('local.csv');
@@ -69,13 +69,16 @@ describe('submitting a comparison', () => {
             .toBe(false);
     });
 
-    it('stops at a file that has gone away since', async () => {
+    it('stops at a file that has gone away since, without listing its folder', async () => {
+        const list = vi.spyOn(fs.promises, 'readdir').mockReturnValue(new Promise(() => {}));
         const checked = checks_for_submit({ original: local_file('local.csv'), modified: `${DEAD}/gone.csv` }, check, is_supported);
         await vi.waitFor(() => expect(dead.held).toHaveLength(1));
         dead.held.shift()!.fail('ENOENT');
         const { usable, checks } = await checked;
         expect(usable).toBe(false);
         expect(checks.modified).toMatchObject({ exists: false });
+        expect(list).not.toHaveBeenCalled();
+        list.mockRestore();
     });
 });
 
