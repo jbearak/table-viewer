@@ -82,6 +82,12 @@ describe('RowLoader', () => {
         expect([0, 10, 79, 80, 99].map(kept)).toEqual([false, true, false, true, true]);
         loader.on_row_data(reply_for(post, 0, 100, 1));
         expect([100, 120, 121].map(kept)).toEqual([true, true, false]);
+        // The anchor of a merged block that is not kept here for the view.
+        loader.ensure_row_intervals([{ start: 100, end: 120 }], [{ row: 7, column: 1 }]);
+        expect([6, 7, 80, 100].map(kept)).toEqual([false, true, false, true]);
+        // Only rows of its own on screen.
+        loader.ensure_row_intervals([]);
+        expect([7, 100].map(kept)).toEqual([false, false]);
     });
 
     it('requests the first page when the viewport opens', () => {

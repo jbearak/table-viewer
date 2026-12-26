@@ -144,7 +144,7 @@ export class RowLoader {
      */
     private viewport: readonly { readonly start: number; readonly end: number }[] = [{ start: 0, end: 0 }];
     private viewport_set = false;
-    /** The rows of `viewport` that are here, which keep the cells they build. */
+    /** The rows the view paints that are here, which keep the cells they build. */
     private rows_in_view: ReadonlySet<PackedRow> = new Set();
     private enabled = true;
     private page_size = PAGE_SIZE;
@@ -876,6 +876,12 @@ export class RowLoader {
                     Math.max(0, start - page_start), Math.max(0, end + 1 - page_start),
                 ) ?? []) rows.add(row);
             }
+        }
+        // While their pages are here, these are painted from them.
+        for (const row of this.anchors.rows()) {
+            const location = this.locate(row);
+            const anchor = location?.page.rows[location.offset];
+            if (anchor !== undefined) rows.add(anchor);
         }
         for (const row of this.rows_in_view) if (!rows.has(row)) row.keep_cells(false);
         for (const row of rows) row.keep_cells(true);
