@@ -10287,13 +10287,19 @@ export function attach_viewer(
         // authority moves: that is stored first, and what comes later waits.
         if (fileRevision !== undefined && !in_commit_digest) {
             let committed: PhysicalAuthorityCommitResult = { type: 'stale' };
-            await file_coordinator.commit_digest(async () => {}, async () => {
-                // The wait may have been long.
-                if (await built_source_currency(seq, candidate, refresh_event) !== 'current') return;
-                committed = await commit_physical_candidate(
-                    candidate, seq, expected_authority_revision, true, refresh_event, true,
+            try {
+                await file_coordinator.commit_digest(
+                    // The wait may have been long.
+                    () => assert_file_revision(uri.fsPath, fileRevision, file_format.id),
+                    async () => {
+                        committed = await commit_physical_candidate(
+                            candidate, seq, expected_authority_revision, true, refresh_event, true,
+                        );
+                    },
                 );
-            });
+            } catch (error) {
+                if (!is_source_file_changed(error)) throw error;
+            }
             return committed;
         }
         const started = file_coordinator.begin_physical(
@@ -11471,23 +11477,20 @@ export function attach_viewer(
      * stored for the file, as if nothing had changed since it was last open,
      * which is all that stored state is checked against; and the digest is
      * unknown, not the stored one: nothing to compare another with. Throws
-     * when the file is no longer the one the candidate opened, or another
-     * window has read what the path names since the open began.
+     * when the file is no longer the one the candidate opened.
      */
     async function show_undigested_candidate(
         candidate: UndigestedCandidate,
         request: PanelLoadRequest,
-        expected_authority_revision: number,
         reason: 'ready' | 'fileReload' | 'recovery',
     ): Promise<void> {
         try {
             const shown = candidate.borrow();
             const current = await built_source_currency(request.seq, candidate, request.refreshEvent) === 'current';
             const stateSnapshot = await read_file_state(false);
-            const authority = file_coordinator.authority();
-            const adopted = current && authority.authorityRevision === expected_authority_revision && adopt_candidate(
+            const adopted = current && adopt_candidate(
                 candidate,
-                { type: 'undigested', authority, stateSnapshot },
+                { type: 'undigested', authority: file_coordinator.authority(), stateSnapshot },
                 request.seq,
                 reason,
                 undefined,
@@ -11620,7 +11623,7 @@ export function attach_viewer(
                 if (build.type === 'stale') return inactive_refresh_result();
                 if (build.type === 'stopped') return { type: 'completed' };
                 if (build.type === 'undigested') {
-                    await show_undigested_candidate(build.candidate, request, expected_authority, reason);
+                    await show_undigested_candidate(build.candidate, request, reason);
                     return { type: 'completed' };
                 }
                 candidate = build.candidate;
@@ -11803,7 +11806,7 @@ export function attach_viewer(
             );
             if (build.type === 'stale' || build.type === 'stopped') return false;
             if (build.type === 'undigested') {
-                await show_undigested_candidate(build.candidate, request, expected_authority, reason);
+                await show_undigested_candidate(build.candidate, request, reason);
                 reset_reload_retry();
                 return true;
             }
@@ -15608,6 +15611,30 @@ export function attach_viewer(
     }
 
     const receive_webview_message = (msg: WebviewMessage): Promise<void> =>
+        digest_read !== undefined && (msg.type === 'applyCellHighlights' || msg.type === 'clearAllCellHighlights')
+            ? take_highlight_message(msg, digest_read.done)
+            : take_webview_message(msg);
+
+    /**
+     * A highlight is stored with the digest of the file whose rows it was made
+     * on, so it waits until that is known. If the window shows the same rows
+     * then, it does not matter that it was sent another snapshot of them.
+     */
+    async function take_highlight_message(
+        msg: Extract<WebviewMessage, { type: 'applyCellHighlights' | 'clearAllCellHighlights' }>,
+        digested: Promise<void>,
+    ): Promise<void> {
+        const shown = session.acknowledged_identity();
+        const was_current = shown !== undefined && same_snapshot_identity(msg.snapshotIdentity, shown);
+        const made_on = core;
+        await digested;
+        const now = session.acknowledged_identity();
+        await take_webview_message(
+            was_current && now !== undefined && core === made_on ? { ...msg, snapshotIdentity: now } : msg,
+        );
+    }
+
+    const take_webview_message = (msg: WebviewMessage): Promise<void> =>
         STATE_WRITE_MESSAGES.has(msg.type) && (is_undigested() || file_coordinator.digest_commit() !== undefined)
             ? file_coordinator.write_undigested(() => {
                 follow_other_windows();
@@ -16279,13 +16306,14 @@ export function attach_viewer(
                     !command_source
                     || !command_core
                     || !expected_physical_digest
+                    || is_undigested()
                     || !command_is_current()
                 ) {
                     await reject_highlight_command(
                         profile.previewMode === true
                             ? 'Cell highlights cannot be changed from a preview.'
-                            // A highlight is stored with a digest, and no window has read one yet.
-                            : is_undigested() && !expected_physical_digest
+                            // It waited for the digest, which could not be read.
+                            : is_undigested()
                             ? 'Cells can be highlighted once Table Viewer has read the whole file, which can take minutes on a slow drive.'
                             : 'The workbook changed before the highlight request arrived.',
                     );
@@ -18877,9 +18905,6 @@ export function attach_viewer(
         // renderer's own queue is not covered, and does not need to be: it will
         // disagree with what is read here and refuse as a conflict.
         await pending_edit_writes.catch(() => {});
-        // The file is checked against its digest below, which reads it whole
-        // anyway. So one shown before its digest is read waits for that.
-        await digest_read?.done;
 
         const adoption = session.current_adoption();
         const src = source;
