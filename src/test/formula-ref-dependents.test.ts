@@ -114,6 +114,22 @@ describe('formulas that use a #REF! formula', () => {
         ]);
     });
 
+    it('sees the error of pending formulas in a loop that the grid shows, whichever formula leads to it', async () => {
+        // A1 enters the loop at A3, where A2 shows `cycle`. The grid enters it at A2, as the first pending one.
+        const source = await prices(['=A3+Data!D6', '=1', '=1', '=A2+2']);
+        const review = review_formula_divergence(source, [
+            { sheetIndex: 1, row: 1, column: 0, value: '=A3', writesFormula: true },
+            { sheetIndex: 1, row: 2, column: 0, value: '=Data!D6+A2', writesFormula: true },
+        ], price_deleted(source));
+        expect(listed(review)).toEqual([
+            '0!5:2 =SUM(C2:C5) ref',
+            '1!0:0 =A3+Data!C6 ref',
+            '1!1:0 =A3 ref',
+            '1!2:0 =Data!C6+A2 ref',
+            '1!3:0 =A2+2 ref',
+        ]);
+    });
+
     it('says a pending formula it cannot calculate might break when it uses a broken one', async () => {
         const source = await prices(['=ROUND(Data!D6,2)', '=1']);
         const review = review_formula_divergence(source, [
