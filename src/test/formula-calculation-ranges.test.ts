@@ -309,6 +309,17 @@ describe('long chains of formulas', () => {
         expect(with_budget(workbook(over).source, { edits: [], targets: [target(0, 0), target(27_990, 0)] }, charge - 30)).toEqual(['10']);
     });
 
+    it('calculates every other formula of a save, though a deep one before them uses up its budget', () => {
+        const length = 200;
+        const rows = Array.from({ length: 3_000 }, (_, index): Cell[] => [
+            index < length ? `=A${index + 2}+1` : index === length ? '=SUM(C1:C3000)' : null,
+            index < 100 ? '=2*3' : null, 1,
+        ]);
+        const others = Array.from({ length: 100 }, (_, index) => target(index, 1));
+        const results = with_budget(workbook(rows).source, { edits: [], targets: [target(0, 0), ...others] }, 4_000);
+        expect(results).toEqual(others.map(() => '6'));
+    });
+
     it('calculates a chain through parentheses, which take stack too', () => {
         const rows = chain(3_000).map(([formula]) => [`=${'('.repeat(20)}${String(formula).slice(1)}${')'.repeat(20)}`]);
         const results = calculate_workbook_formulas(workbook(rows).source, { edits: [], targets: [target(0, 0)] });
