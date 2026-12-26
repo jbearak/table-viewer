@@ -4304,6 +4304,8 @@ export interface FindCellsRequest {
     readonly from: { readonly row: number; readonly column: number };
     readonly to: { readonly row: number; readonly column: number };
     readonly direction: 1 | -1;
+    /** Rows only the window has are among these too, for it to search each time the host has got some way. */
+    readonly inParts?: true;
 }
 
 /** A cell the window has to look at, as `requestRows` would send it. */

@@ -5840,6 +5840,7 @@ export function GridShell({
                 changed: changed_find_cells(),
                 pageRows: get_page_size(),
                 direction,
+                ...(own_rows.length > 0 ? { inParts: true as const } : {}),
             };
             // A withheld row reads as empty: a pass that saw one says so
             // rather than report a plain no-match.

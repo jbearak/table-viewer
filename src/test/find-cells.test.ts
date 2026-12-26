@@ -419,12 +419,61 @@ describe('find_cells', () => {
         }
     });
 
+    it('says no more was searched than the run of rows it is in, though a text block goes on', async () => {
+        const { source } = memory_source(Array.from({ length: 300 }, () => [text_cell('b')]));
+        let now = 0;
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+        try {
+            source.screen_text = () => ({
+                block_at: () => {
+                    now += 60;
+                    return { first: 0, last: 299, may_match: false };
+                },
+            });
+            // Row 200 is shown after row 100, and both ways the answer ends in the first run.
+            const rowRuns = [0, 0, 101, 101, 200, 1, 102, 101, 99, 201, 201, 99];
+            for (const [from, to, reached] of [[0, 299, 100], [100, 0, 0]] as const) {
+                const direction = from < to ? 1 : -1;
+                expect(await search(source, {
+                    rowRuns, direction, changed: [0, 50, 50],
+                    from: { row: from, column: 0 }, to: { row: to, column: 0 },
+                })).toMatchObject({ cells: [{ row: 50 }], reached: { row: reached } });
+            }
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it('answers in parts for a window with rows of its own, whatever it finds', async () => {
+        const { source, read_rows } = memory_source(Array.from({ length: 6_000 }, () => [text_cell('a')]));
+        const read = read_rows.getMockImplementation()!;
+        let now = 0;
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+        try {
+            read_rows.mockImplementation((sheet, start, count) => {
+                now += count * 0.05;
+                return read(sheet, start, count);
+            });
+            const { cells, reached } = (await search(source, { inParts: true }))!;
+            expect(cells).toEqual([]);
+            expect(reached.row).toBeLessThan(2_000);
+            expect((await search(source))!.reached.row).toBe(5_999);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
     it('reads no more heavy rows at once than the grid, after however many light ones', async () => {
         const { source, read_rows } = memory_source(
             Array.from({ length: 1_024 }, () => [text_cell('a')]), { readsFileOnDemand: true, pagedByMeasuredText: true },
         );
         await search(source, { pageRows: 10 });
         expect(Math.max(...read_rows.mock.calls.map(([, , count]) => count))).toBe(10);
+        // Nor out of the file's order, a few rows of a sorted sheet at a time.
+        const indexed = vi.fn((_sheet: number, wanted: ArrayLike<number>) => ({ rows: Array.from(wanted, () => [text_cell('a')]) }));
+        source.read_rows_indexed = indexed;
+        await search(source, { pageRows: 3 }, Uint32Array.from({ length: 1_024 }, (_, row) => 1_023 - row));
+        expect(Math.max(...indexed.mock.calls.map(([, wanted]) => wanted.length))).toBe(3);
     });
 
     it('does not split a read that is slow however few rows it is for', async () => {

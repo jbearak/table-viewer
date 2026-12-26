@@ -11878,6 +11878,8 @@ describe('GridShell find', () => {
             kind: 'match',
             position: { row: 1, column: 1 },
         });
+        // The host lets the window look at its own rows on the way.
+        expect(posted('requestFindCells')).toEqual([expect.objectContaining({ inParts: true })]);
     });
 
     it('stops without selecting when the rows cannot be loaded', async () => {

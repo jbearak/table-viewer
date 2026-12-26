@@ -50,7 +50,7 @@ const SCATTERED_READ_ROWS = 16;
 /** An answer is posted once it holds this much; the window asks for the rest. */
 const MAX_FOUND_CELLS = 4_096;
 const MAX_FOUND_BYTES = 4 * 1024 * 1024;
-/** Or once it has held a changed cell this long: whether that matches is for the window to say. */
+/** Or once it has held a changed cell, or a search `inParts`, this long: the window may have the match. */
 const HELD_MS = 50;
 
 type Position = FindCellsAnswer['reached'];
@@ -102,8 +102,8 @@ class CellSearch {
     private readonly cells: FoundCell[] = [];
     private bytes = 0;
     private skipped = false;
-    /** When the first cell of the answer was found. */
-    private held_since = 0;
+    /** When the first cell of the answer was found, or `inParts` the search began. */
+    private held_since = performance.now();
     private slice_began = performance.now();
 
     constructor(
@@ -129,7 +129,7 @@ class CellSearch {
         // A grid page or less, and no fewer rows later on: a read that is slow
         // however few rows it is for (a disk's) must not be split into more of them.
         const least_read_rows = Math.max(1, Math.min(
-            on_demand && this.indices !== undefined ? SCATTERED_READ_ROWS : pageRows,
+            on_demand && this.indices !== undefined ? Math.min(SCATTERED_READ_ROWS, max_read_rows) : pageRows,
             Math.floor(LEAST_READ_CELLS / this.sheet.columnCount),
         ));
         let read_rows = least_read_rows;
@@ -160,8 +160,11 @@ class CellSearch {
                     else if (took < READ_MS / 2) read_rows = Math.min(max_read_rows, read_rows * 2);
                     left_in_shown_order -= picked.length;
                 }
-                if (this.cells.length > 0 && performance.now() - this.held_since > HELD_MS) {
-                    const row = run.grid + display - direction - run.display;
+                const holds = this.cells.length > 0 || this.request.inParts === true;
+                if (holds && performance.now() - this.held_since > HELD_MS) {
+                    // A text block passed by can go on past the end of the run.
+                    const last = direction === 1 ? Math.min(display - 1, end) : Math.max(display + 1, end);
+                    const row = run.grid + last - run.display;
                     return this.answer({ row, column: this.columns_of(row)[1] });
                 }
                 await this.pause();
@@ -286,7 +289,7 @@ class CellSearch {
         // Its text can be a slice of all that was read with it, and keep it
         // until the answer is posted: so can the memo, which holds long texts.
         const own = rows_with_own_text([[cell]])[0]![0]!;
-        if (this.cells.length === 0) this.held_since = performance.now();
+        if (this.cells.length === 0 && this.request.inParts !== true) this.held_since = performance.now();
         this.cells.push({
             ...position,
             ...(row.withheld === 'absent' ? {} : { sourceRow: row.source_row }),
