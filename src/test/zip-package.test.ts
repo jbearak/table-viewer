@@ -475,4 +475,15 @@ describe('ZipPackage.writes_within_read_limits', () => {
         zip.remove('xl/member.bin');
         expect(zip.writes_within_read_limits()).toBe(true);
     });
+
+    it('is false for a package that was over the limit, though what it writes is not', () => {
+        // Its optional parts were not read, and a fresh open would read them.
+        const raw = single_member_zip({ content: Buffer.from('part'), trailing_compressed_byte: true });
+        const { central, local } = zip_member(raw, 'xl/member.bin');
+        put_u32(raw, central + 24, 512 * 1024 * 1024 + 1);
+        put_u32(raw, local + 22, 512 * 1024 * 1024 + 1);
+        const zip = ZipPackage.open(raw);
+        zip.replace('xl/member.bin', Buffer.from('part'));
+        expect(zip.writes_within_read_limits()).toBe(false);
+    });
 });
