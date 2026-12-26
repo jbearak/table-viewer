@@ -313,11 +313,11 @@ function* dependent_steps(
         return edit.writesFormula && !direct.has(key) && !untargeted.has(key);
     }).map(({ sheetIndex, row, column }) => ({ sheetIndex, row, column }));
     // The calculator answers targets in order but skips one nested too deeply
-    // to calculate, so results are matched by cell. After the pending formulas
-    // come the source formulas the graph says use a broken one, in the order
-    // the grid calculates them: which error a loop shows depends on that.
+    // to calculate, so results are matched by cell; the first `from_graph`
+    // targets are source formulas the graph says use a broken one.
     let targets: FormulaCalculationAddress[] = [];
     let calculated = new Map<string, FormulaCalculationResult>();
+    let from_graph = 0;
     const output_budget = output_visit_budget();
     while (true) {
         const used = new Map<string, FormulaCalculationAddress>();
@@ -345,13 +345,18 @@ function* dependent_steps(
         if (used.size === 0 && pending.length === 0) return { items: [], ref: 0, unchecked: 0 };
         // The traversal and the calculator's setup each take a slice on a large workbook.
         yield;
-        targets = [...pending, ...used.values()];
-        calculated = new Map((yield* calculate_workbook_formula_steps(source, { edits: calculation_edits, targets, layouts }, undefined, output_budget))
+        targets = [...used.values(), ...pending];
+        from_graph = used.size;
+        // By plain recursion: which error a loop shows depends on where it is
+        // entered, and that must not depend on formulas too deep to count here.
+        calculated = new Map((yield* calculate_workbook_formula_steps(
+            source, { edits: calculation_edits, targets, layouts }, undefined, output_budget, 'recurse',
+        ))
             .map((result) => [address_key(result), result]));
         // A pending formula that breaks passes it on to the source formulas that use its cell.
         let grew = false;
-        for (const target of pending) {
-            if (calculated.get(address_key(target))?.error === 'invalid reference' && add_root(target)) grew = true;
+        for (let index = from_graph; index < targets.length; index += 1) {
+            if (calculated.get(address_key(targets[index]!))?.error === 'invalid reference' && add_root(targets[index]!)) grew = true;
         }
         if (!grew) break;
     }
@@ -368,7 +373,7 @@ function* dependent_steps(
         const error = result?.error;
         if (error === 'invalid reference') ref.push(targets[index]!);
         else if (result === undefined || (error !== undefined && UNCHECKED_ERRORS.has(error))) {
-            (index < pending.length ? unchecked_pending : unchecked).push(targets[index]!);
+            (index < from_graph ? unchecked : unchecked_pending).push(targets[index]!);
         }
     }
     // The graph knows only source formulas. A pending formula the calculator

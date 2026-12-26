@@ -492,12 +492,17 @@ export function output_visit_budget() {
  *
  * Yields between bounded pieces of work, so a caller that is itself a
  * generator (the Save warnings' review) can run it in the same slices.
+ *
+ * `nested_deep` says what happens to formulas nested past
+ * `MAX_NESTING_PER_STACK`: they go on a stack of their own, they recurse until
+ * the native stack is full, or their target is skipped.
  */
 export function* calculate_workbook_formula_steps(
     source: DataSource,
     request: FormulaCalculationRequest,
     max_work?: number,
     output_budget = output_visit_budget(),
+    nested_deep: 'stack' | 'recurse' | 'skip' = 'stack',
 ): Generator<void, readonly FormulaCalculationResult[], void> {
     const sheets = source.meta().sheets;
     const layouts = request.layouts !== undefined && request.layouts.length === sheets.length
@@ -732,12 +737,6 @@ export function* calculate_workbook_formula_steps(
     /** What is being evaluated inside one another on the current stack, and the cells read for it. */
     let nesting = 0;
     let held_cells = 0;
-    /**
-     * What happens to formulas nested past `MAX_NESTING_PER_STACK`: they go on
-     * a stack of their own, they recurse until the native stack is full, or
-     * their target is skipped.
-     */
-    let nested_deep: 'stack' | 'recurse' | 'skip' = 'stack';
     /** Whether any formula has needed a stack of its own. */
     let outgrew_stack = false;
     /** What formulas came to before the calculation started over. */
