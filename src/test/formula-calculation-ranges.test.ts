@@ -341,8 +341,8 @@ describe('formulas too deep for the native stack', () => {
                 return values(calculate_workbook_formulas_bounded(workbook(rows).source, { edits: [], targets: [...first, ...readers] }));
             };
             const alone = calculated([], () => null);
-            // How deep fits depends on the machine; past that there is nothing to compare.
-            if (alone.length === 0) continue;
+            // How deep fits depends on the machine, and grows as the calculator is compiled.
+            if (alone.length < readers.length) continue;
             shown += 1;
             // 127 formulas before it leave it less stack.
             expect(calculated([target(0, 0)], (index) => `=A${index + 2}+1`)).toEqual(['128', ...alone]);
